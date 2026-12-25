@@ -8,6 +8,7 @@ import { z as z4 } from 'zod/v4';
 import { Agent, AgentFlow, AgentTeam, Parallel, Task, handoff, parallelHandoffs } from '../../../src';
 import { EnhancedAgent } from '../../../src/agent/enhanced';
 import { Logger } from '../../../src/utils/logger';
+import { resetParityNotices } from '../../../src/utils/parity-notice';
 
 const Facts = z.object({ topic: z.string(), found: z.array(z.string()) });
 const Draft = z4.object({ title: z4.string(), words: z4.number().default(100) });
@@ -133,6 +134,63 @@ describe('a team', () => {
     await new AgentTeam({ tasks: [task], ...quiet }).start();
     expect(task.value).toEqual({ title: 'Better', words: 100 });
     expect(said(server.requests[1].body)).toContain('The guardrail changed the answer');
+  });
+
+  it.each([['an object', Draft, DRAFT], ['a list', z4.array(Draft), `[${DRAFT}]`]] as const)('gives JSON as the text, the file and the value of a guardrail (%s)', async (_, output, json) => {
+    const outputFile = `typed-guardrail-${process.pid}.json`;
+    const run = async (change: (raw: string) => string) => {
+      const task = new Task({ name: 'draft', description: 'Write', agent: member('BEN'), output, outputFile, maxRetries: 1, guardrail: ({ raw }) => [true, change(raw)] });
+      const { tasks } = await new AgentTeam({ tasks: [task], ...quiet }).start(undefined, { returnResult: true });
+      return { task, result: tasks[0] };
+    };
+    await serve(() => ({ text: json }));
+    try {
+      const mixed = await run((raw) => `Approved by legal. ${raw}`);
+      expect(mixed.result).toMatchObject({ status: 'failed', result: '', error: expect.stringContaining('The guardrail changed the answer') });
+      expect(fs.existsSync(outputFile)).toBe(false);
+      const fenced = await run((raw) => `\`\`\`json\n${raw}\n\`\`\``);
+      expect(fenced.result).toMatchObject({ status: 'completed', result: json });
+      expect(JSON.parse(fs.readFileSync(outputFile, 'utf8'))).toEqual(JSON.parse(json));
+      expect([fenced.task.value].flat()).toEqual([{ title: 'Tea', words: 100 }]);
+    } finally {
+      fs.rmSync(outputFile, { force: true });
+    }
+  });
+
+  it('takes a text from a guardrail where the schema asks for one, and no JSON with words around it from a handler', async () => {
+    await serve(() => ({ text: '"Tea"' }));
+    const text = new Task({ description: 'Name it', agent: member('BEN'), output: z.string(), guardrail: () => [true, 'Green, see [1]'] });
+    const mixed = new Task({ name: 'mixed', description: 'd', handler: () => `Here: ${DRAFT}`, output: Draft });
+    const { tasks } = await new AgentTeam({ tasks: [text, mixed], ...quiet }).start(undefined, { returnResult: true });
+    expect(tasks[0]).toMatchObject({ result: 'Green, see [1]', value: 'Green, see [1]' });
+    expect(tasks[0].warnings).toBeUndefined();
+    expect(tasks[1]).toMatchObject({ status: 'completed', result: `Here: ${DRAFT}`, warnings: [expect.stringContaining('output parse')] });
+    expect(() => mixed.value).toThrow('has no checked answer');
+  });
+
+  it('says that execute() does not fill in the value', async () => {
+    await serve(() => ({ text: DRAFT }));
+    const task = new Task({ name: 'draft', description: 'Write', agent: member('BEN'), output: Draft });
+    expect(await member('BEN').execute(task)).toBe(DRAFT);
+    expect(() => task.value).toThrow(/it is not started. Run it with an AgentTeam or an AgentFlow: agent\.execute\(task\)/);
+  });
+
+  it('names an option that is written as in Python', () => {
+    const silent = process.env.PRAISONAI_PARITY_SILENT;
+    delete process.env.PRAISONAI_PARITY_SILENT;
+    resetParityNotices();
+    const warned = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const options = { description: 'd', expected_output: 'x', output_json: Draft, depends_on: [], my_id: 1, human_input: undefined };
+      new Task(options);
+      new Task(options);
+    } finally {
+      if (silent !== undefined) process.env.PRAISONAI_PARITY_SILENT = silent;
+    }
+    expect(warned.mock.calls.map(([line]) => line)).toEqual([
+      '[praisonai] Task: option "output_json" has no effect here. Write outputJson.',
+      '[praisonai] Task: option "depends_on" has no effect here. Write dependsOn.',
+    ]);
   });
 
   it('says what is wrong when a handler does not keep to the schema', async () => {

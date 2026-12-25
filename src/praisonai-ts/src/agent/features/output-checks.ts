@@ -1,5 +1,6 @@
 /** `rules` and `guardrails` on the answer of an Agent. Loaded by the first answer that has to pass one. */
 import { GuardrailRetry, type Guardrail, type GuardrailContext } from '../../guardrails';
+import { cancelledOr } from '../../llm/answer-outcome';
 import type { RulesManager } from '../../memory/rules-manager';
 import { Logger } from '../../utils/logger';
 
@@ -20,6 +21,8 @@ export async function applyGuardrails(guardrails: readonly Guardrail[], response
   let current = response;
   for (const guardrail of guardrails) {
     const result = await guardrail.run(current, context);
+    // What a check says that was cut short is no verdict.
+    if (context.signal?.aborted) throw cancelledOr(undefined, context.signal, response);
     const changed = typeof result.modifiedContent === 'string' ? result.modifiedContent : undefined;
     if (result.status !== 'failed') {
       current = changed ?? current;

@@ -130,7 +130,7 @@ const cases: Record<string, Case> = {
   'data without a space, and in two lines': { stream: true, answer: events('data:{"a":1}\n\ndata: {"choices":\ndata: []}\n\n', DONE) },
   'text after [DONE]': { stream: true, answer: events(`${chunk('a')}\n\n${DONE}${chunk('late')}\n\n`) },
   'a usage chunk': { stream: true, answer: events(`${chunk('a', 'stop')}\n\ndata: {"choices":[],"usage":{"total_tokens":3}}\n\n`, DONE) },
-  'an error inside a stream': { stream: true, answer: events(`${chunk('a')}\n\ndata: {"error":{"message":"overloaded","code":"server_error"}}\n\n`, 500) },
+  'an error inside a stream': { stream: true, answer: events(`${chunk('a')}\n\ndata: {"error":{"message":"bad token","code":"bad_token"}}\n\n`, 500) },
   'a stream that ends inside an event': { stream: true, answer: events(`${chunk('a')}\n\ndata: {"choi`) },
   'a stream that breaks': { stream: true, answer: events(`${chunk('a')}\n\n`, 10, null) },
   'an empty stream': { stream: true, answer: events() },
@@ -162,6 +162,13 @@ it('a key that no header can hold is named, not quoted', async () => {
 it('an error in another shape names the reason', async () => {
   const { error } = await outcome(OpenAIFetchClient, { answer: json({ detail: 'nope' }, 400) }) as any;
   expect(error).toMatchObject({ kind: 'BadRequestError', status: 400, message: '400 {"detail":"nope"}' });
+});
+
+// Of the class it would have with that status, so that `isTransientError` and `instanceof` see what kind it is.
+it.each([['server_error', 'InternalServerError', 500], [429, 'RateLimitError', 429]])('an error inside a stream that says it will pass has a status (%s)', async (code, kind, status) => {
+  const { error, chunks } = await outcome(OpenAIFetchClient, { stream: true, answer: events(`${chunk('a')}\n\n`, `data: ${JSON.stringify({ error: { message: 'busy', code } })}\n\n`, 500) }) as any;
+  expect(error).toMatchObject({ kind, isAPIError: true, status, code, error: { message: 'busy', code } });
+  expect(chunks).toHaveLength(1);
 });
 
 // Not compared: the package tells a timeout by `instanceof Error`, which jest's sandbox breaks.

@@ -61,6 +61,7 @@ export function schemaFor(provider: 'claude' | 'gemini', schema: unknown): Json 
     if (!isObject(given) || NOT_KEPT.some((name) => name in given)) throw CANNOT_SAY;
     const { const: only, oneOf, ...json } = given;
     if (only !== undefined) json.enum = [only];
+    // Neither knows "exactly one". The check of the answer does.
     if (oneOf) json.anyOf = oneOf;
     if (!('type' in json || json.enum || json.anyOf || json.$ref)) throw CANNOT_SAY;
 

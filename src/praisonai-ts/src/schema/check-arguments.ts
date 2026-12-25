@@ -129,7 +129,8 @@ function checkJson(schema: any, value: any, path: PropertyKey[], issues: Issue[]
   if (allowed && !allowed.some((one: unknown) => same(one, value))) return refuse(issues, path, `expected one of ${JSON.stringify(allowed)}`);
   if (Array.isArray(schema.allOf)) for (const part of schema.allOf) checkJson(part, value, path, issues, rules);
   if (Array.isArray(schema.anyOf)) checkOptions(schema.anyOf, value, path, issues, rules);
-  if (Array.isArray(schema.oneOf)) checkOptions(schema.oneOf, value, path, issues, rules);
+  // Only of an answer is it asked that no second one fits. A choice by `discriminator` (OpenAPI) need not say what tells its options apart.
+  if (Array.isArray(schema.oneOf)) checkOptions(schema.oneOf, value, path, issues, rules, Boolean(rules.limits) && !schema.discriminator);
 
   if (Array.isArray(value)) {
     const { items } = schema;
@@ -181,14 +182,27 @@ function checkField(schema: any, value: any, key: PropertyKey, path: PropertyKey
   path.pop();
 }
 
-/** `anyOf`: one option has to fit. */
-function checkOptions(options: any[], value: any, path: PropertyKey[], issues: Issue[], rules: Rules): void {
+/** `anyOf`: one option has to fit. `onlyOne`, for `oneOf`: and no other. */
+function checkOptions(options: any[], value: any, path: PropertyKey[], issues: Issue[], rules: Rules, onlyOne = false): void {
   const failures: Issue[][] = [];
+  const fitting: any[] = [];
   for (const option of options) {
+    // Quickly, or every node of a tree would be checked against every kind of node.
+    if (fitting.length && isOtherKind(option, value, rules.root)) continue;
     const found: Issue[] = [];
     checkJson(option, value, path, found, rules);
-    if (!found.length) return;
-    failures.push(found);
+    if (found.length) {
+      failures.push(found);
+    } else {
+      if (!onlyOne) return;
+      fitting.push(option);
+    }
+  }
+  if (fitting.length) {
+    if (fitting.length > 1 && fitting.filter(option => isCheckedInFull(option, rules.root)).length > 1) {
+      refuse(issues, path, 'fits more than one of the forms of which it may be only one');
+    }
+    return;
   }
   // Say what is wrong with the option it was meant to be, if that is clear.
   const near = failures.filter(found => found.some(issue => issue.path!.length > path.length));
@@ -198,6 +212,35 @@ function checkOptions(options: any[], value: any, path: PropertyKey[], issues: I
     const message = [...new Set(failures.flat().map(issue => issue.message))].join(', or ');
     issues.push({ path: [...path], message, unionErrors: failures.map(found => ({ issues: found })) });
   }
+}
+
+/** Rules that are not checked here. Two forms with one of them may differ in just that. */
+const NOT_CHECKED = [
+  'format', 'multipleOf', 'uniqueItems', 'minProperties', 'maxProperties', 'not', 'if', 'patternProperties', 'contains', 'propertyNames',
+  'dependentRequired', 'dependentSchemas', 'dependencies', 'unevaluatedProperties', 'unevaluatedItems', 'additionalItems',
+];
+
+/** Whether a field such as `type: { const: 'circle' }` says that `value` is not this option. */
+function isOtherKind(option: any, value: any, root: any): boolean {
+  if (!value || typeof value !== 'object') return false;
+  const { properties } = (typeof option?.$ref === 'string' ? targetOf(option.$ref, root) : option) ?? {};
+  return Object.entries<any>(properties ?? {}).some(([key, field]) => {
+    const allowed = Array.isArray(field?.enum) ? field.enum : field && typeof field === 'object' && 'const' in field ? [field.const] : undefined;
+    return allowed && hasOwn(value, key) && value[key] !== null && !allowed.some((one: unknown) => same(one, value[key]));
+  });
+}
+
+function isCheckedInFull(schema: any, root: any, seen = new Set<unknown>()): boolean {
+  if (!schema || typeof schema !== 'object' || seen.has(schema)) return true;
+  seen.add(schema);
+  if (Array.isArray(schema)) return schema.every(each => isCheckedInFull(each, root, seen));
+  if (NOT_CHECKED.some(rule => rule in schema)) return false;
+  if (typeof schema.$ref === 'string') {
+    const target = targetOf(schema.$ref, root);
+    if (!target || !isCheckedInFull(target, root, seen)) return false;
+  }
+  return [...Object.values(schema.properties ?? {}), schema.items, schema.prefixItems, schema.additionalProperties, schema.anyOf, schema.oneOf, schema.allOf]
+    .every(each => isCheckedInFull(each, root, seen));
 }
 
 // ------------------------------------------- values that JSON or a model writes differently

@@ -15,6 +15,12 @@ export function openaiEffort(model: string, effort: string | undefined): string 
   return effort === 'minimal' && /^gpt-(5\.|6(?:$|[.-]))/i.test(bare(model)) ? 'low' : effort || undefined;
 }
 
+const LUNA_RE = /^gpt-6-luna(?:$|-)/i;
+
+/** Whether a request keeps `model` from reasoning only because it has a `temperature`: see `openaiSamplingParams`. */
+export const temperatureStopsReasoning = (model: string, temperature: number | undefined, hasTools: boolean): boolean =>
+  temperature !== undefined && !hasTools && LUNA_RE.test(bare(model));
+
 /** "Newer models reject an explicit `n`, even `n=1`" (OpenAI's reference). */
 export const refusesN = (model: string): boolean => /^gpt-6(?:$|[.-])/i.test(bare(model));
 
@@ -44,7 +50,7 @@ export function openaiSettings(model: string, settings: ModelSettings & OpenAIOn
     Object.assign(refused, steering, { stop: settings.stop }, refusesN(model) && { n: settings.n });
     const sampled = Object.values(sampling).some((value) => value !== undefined);
     // Luna takes these when it does not reason.
-    if (sampled && !effort && /^gpt-6-luna(?:$|-)/i.test(bare(model))) effort = 'none';
+    if (sampled && !effort && LUNA_RE.test(bare(model))) effort = 'none';
     if (effort !== 'none') Object.assign(refused, sampling);
   }
   const fields: Record<string, unknown> = {

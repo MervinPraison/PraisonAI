@@ -172,3 +172,104 @@ describe('checkAnswer', () => {
     expect(await problem({ type: 'array', items: city }, [{ city: 'a' }, { city: 1 }])).toBe('1.city: expected string, received number');
   });
 });
+
+describe('an answer with more than its JSON', () => {
+  const person = z.object({ name: z.string(), age: z.number() });
+  const example = '{"name":"x","age":1}';
+  const ada = '{"name":"Ada","age":36}';
+
+  it.each([
+    ['after a thought with braces', `<think>is {a} ok?</think>${ada}`],
+    ['after a thought with a draft', `<think>maybe ${example}</think>\n${ada}`],
+    ['after a thought that is only closed', `maybe ${example}</think>${ada}`],
+    ['after an example', `Example: ${example}. Final: ${ada}`],
+    ['in the second code fence', `\`\`\`python\nx={}\n\`\`\`\n\`\`\`json\n${ada}\n\`\`\``],
+    ['before an object that does not fit', `${ada} (not {"name":"Bob"})`],
+    ['before a note', `Use [1 or { "as is": ${ada} See [1] and [[2]].`.replace('{ "as is":', '{ like this:')],
+    ['in a fence, before a sketch of the form', `\`\`\`json\n${ada}\n\`\`\`\nAs asked: {"name": ..., "age": ...}`],
+  ])('is found %s', async (_, text) => {
+    await serve(() => ({ text }));
+    expect(await agent().chat('who', undefined, undefined, { output: person } as any)).toEqual({ name: 'Ada', age: 36 });
+    expect(await agent({ llm: 'anthropic/claude-sonnet-4-5' }).chat('who', undefined, undefined, { output: person } as any)).toEqual({ name: 'Ada', age: 36 });
+  });
+
+  it.each([
+    ['only in a thought', `<think>maybe ${example}</think>I do not know.`],
+    ['only in a thought that never ends', `<think>maybe ${example} or`],
+    ['only as an example, and the answer is broken', `Example: ${example}. Final: {"name":"Ada","age":36,}`],
+    ['only as an example, and the answer is cut', `Example: ${example}. Final: {"name":"Ada`],
+    ['only within an object that is broken', `{"name":"Bob","child":${example},}`],
+    ['only within a list that is cut', `[${example}, {"name":"Ada`],
+    ['nowhere', 'First {"a":1}, then {"name":"Ada"}'],
+  ])('does not fit when JSON that would is %s', async (_, text) => {
+    await serve(() => ({ text }));
+    await expect(agent().chat('who', undefined, undefined, { output: person } as any)).rejects.toMatchObject({ code: 'INVALID_OUTPUT', partialText: text });
+  });
+
+  it('says what is wrong with the last one', async () => {
+    expect(await checkAnswer(person, 'First {"a":1}, then {"name":"Ada"}')).toEqual({ problem: expect.stringMatching(/^age: /) });
+  });
+
+  it('keeps text for a schema of a string, and finds other values in a fence', async () => {
+    expect(await checkAnswer(z.string(), 'From {"a":1} to {"b":2}')).toHaveProperty('value', 'From {"a":1} to {"b":2}');
+    expect(await checkAnswer(z.number(), 'So:\n```json\n42\n```')).toEqual({ text: '42', value: 42 });
+    expect(await checkAnswer(z.array(z.number()), 'Not [1, "a"] but [1, 2]')).toHaveProperty('value', [1, 2]);
+  });
+
+  it('reads a long text with many open braces in one go', async () => {
+    const started = Date.now();
+    expect(await checkAnswer(person, `${'{ [ x '.repeat(100_000)} ${ada}`)).toHaveProperty('value', { name: 'Ada', age: 36 });
+    expect(Date.now() - started).toBeLessThan(5000);
+  });
+});
+
+describe('oneOf', () => {
+  const problem = async (schema: any, value: unknown) => {
+    const checked = await checkAnswer(schema, JSON.stringify(value));
+    return 'problem' in checked ? checked.problem : undefined;
+  };
+  const form = (properties: object, required: string[]) => ({ type: 'object', properties, required });
+  const card = form({ card: { type: 'string' } }, ['card']);
+  const iban = form({ iban: { type: 'string' } }, ['iban']);
+
+  it('wants exactly one form', async () => {
+    const pay = { type: 'object', properties: { by: { oneOf: [card, iban] } } };
+    expect(await problem(pay, { by: { card: '1' } })).toBeUndefined();
+    expect(await problem(pay, { by: { card: '1', iban: '2' } })).toBe('by: fits more than one of the forms of which it may be only one');
+    expect(await problem({ anyOf: [card, iban] }, { card: '1', iban: '2' })).toBeUndefined();
+    await serve(() => ({ text: '{"by":{"card":"1","iban":"2"}}' }));
+    await expect(agent({ outputSchema: pay }).chat('q')).rejects.toMatchObject({ code: 'INVALID_OUTPUT' });
+  });
+
+  it('takes a discriminated union, also within itself', async () => {
+    const node = { oneOf: ['a', 'b', 'c', 'd', 'e'].map((kind) => form({ kind: { const: kind }, left: { $ref: '#' }, right: { $ref: '#' } }, ['kind'])) };
+    let tree: any = { kind: 'a' };
+    for (let i = 0; i < 12; i++) tree = { kind: 'a', left: tree };
+    expect(await problem(node, tree)).toBeUndefined();
+    expect(await problem(node, { kind: 'x' })).toEqual(expect.any(String));
+  });
+
+  it.each([
+    [{ oneOf: [{ type: 'string', format: 'date' }, { type: 'string', format: 'email' }] }, '2026-01-02'],
+    [{ oneOf: [{ type: 'object', not: { required: ['b'] } }, { type: 'object', required: ['b'] }] }, { b: 1 }],
+    [{ oneOf: [{ $ref: '#/$defs/a' }, card], $defs: { a: { type: 'object', minProperties: 2 } } }, { card: '1' }],
+    [{ oneOf: [card, { ...card, title: 'other' }], discriminator: { propertyName: 'kind' } }, { card: '1' }],
+  ])('leaves %j alone, where only a rule that is not checked tells the forms apart', async (schema, value) => {
+    expect(await problem(schema, value)).toBeUndefined();
+  });
+});
+
+it('reflection asks for the improved answer in the schema, and keeps the first one when that is cut', async () => {
+  const critique = (satisfactory: string) => ({ text: JSON.stringify({ reflection: 'make it Rome', satisfactory }) });
+  for (const llm of ['gpt-4o-mini', 'anthropic/claude-sonnet-4-5']) {
+    const ask = () => agent({ llm, reflection: { minIterations: 1, maxIterations: 2 } }).chat('where', undefined, undefined, { output: zodCity } as any);
+    await serve([{ text: '{"city":"Paris"}' }, critique('no'), { text: '{"city":"Rome"}' }, critique('yes')]);
+    expect(await ask()).toEqual({ city: 'Rome' });
+    const formats = server.requests.map(({ body }) => JSON.stringify(body.response_format ?? body.output_config?.format));
+    expect(formats[2]).toBe(formats[0]);
+    expect(formats[2]).toContain('city');
+    server.setScript([{ text: '{"city":"Paris"}' }, critique('no'), { text: '{"city":"Ro', finish: 'length' }, critique('yes')]);
+    expect(await ask()).toEqual({ city: 'Paris' });
+    await server.close();
+  }
+});

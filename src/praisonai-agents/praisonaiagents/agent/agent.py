@@ -619,20 +619,22 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
                 "Install with: pip install praisonai"
             )
     
+    def _declared_tool(self, name):
+        """The tool of this Agent that ``name`` stands for, or None."""
+        # Only declared tools: never globals() or __main__, which execution
+        # refuses too (see ToolExecutionMixin._execute_tool_impl).
+        for tool in self.tools:
+            if callable(tool) and getattr(tool, '__name__', '') == name:
+                return tool
+        return None
+
     def _generate_tool_definition(self, function_name):
         """
         Generate a tool definition from a function name by inspecting the function.
         """
         logger.debug(f"Attempting to generate tool definition for: {function_name}")
 
-        # Only declared tools: never globals() or __main__, which execution
-        # refuses too (see ToolExecutionMixin._execute_tool_impl).
-        func = None
-        for tool in self.tools:
-            if callable(tool) and getattr(tool, '__name__', '') == function_name:
-                func = tool
-                break
-
+        func = self._declared_tool(function_name)
         logger.debug(f"Looking for {function_name} in agent tools: {func is not None}")
 
         if not func or not callable(func):
@@ -2589,8 +2591,27 @@ Your Role: {self.role}
         """
         import copy
         fork = copy.copy(self)
+        # Its own turn locks too: with the source's, the branches would run one by one.
+        for lock in ("_turn_lock", "_turn_loop_locks"):
+            fork.__dict__.pop(lock, None)
+        fork.__dict__.setdefault("_fork_of", self)  # a handoff tool is bound to the source
+        # Memory connections and approvals stay the source's: a collected fork must not release them.
+        fork._closed = True
         fork.__chat_history_state = AsyncSafeState(list(self.chat_history))
         return fork
+
+    def _adopt_fork(self, fork: "Agent", known) -> None:
+        """Take over the turns of an idle ``fork``. ``known`` holds the ids of the messages it began with.
+
+        A result that a background job of the fork adds later comes here too.
+        """
+        with fork.__chat_history_state.lock() as history:
+            turns = [m for m in history if id(m) not in known]
+            fork.__chat_history_state = self.__chat_history_state
+        self._append_to_chat_history(*turns)
+        for name in ("_last_stop_reason", "_last_error"):
+            if name in fork.__dict__:
+                setattr(self, name, fork.__dict__[name])
 
     def clone_for_channel(self) -> "Agent":
         """Return a fully independent copy of this agent for a gateway channel.
@@ -5666,7 +5687,7 @@ Summary:"""
                 return  # A concurrent caller ingested them while we waited, or has just failed to
             # Initialize Knowledge with config from retrieval_config
             from praisonaiagents.knowledge import Knowledge
-            from praisonaiagents.knowledge.indexing import partition_key, stored_entries
+            from praisonaiagents.knowledge.indexing import partition_entries, partition_key
             
             knowledge_config = None
             if self._retrieval_config is not None:
@@ -5685,7 +5706,8 @@ Summary:"""
             self.knowledge._agent_partitions = {self.agent_id: self._knowledge_partition}
 
             # Process all knowledge sources
-            stored = stored_entries(self.knowledge, self._knowledge_partition)
+            stored = partition_entries(
+                self.knowledge, self._knowledge_partition, self._knowledge_agent_id or self.agent_id)
             if stored is None:
                 # Storing now could duplicate every source; a later use tries again
                 self._knowledge_retry_at = time.monotonic() + self._KNOWLEDGE_RETRY_SECONDS
@@ -6093,20 +6115,7 @@ Answer:"""
         elif isinstance(self.guardrail, str):
             # Create LLM-based guardrail
             from ..guardrails import LLMGuardrail
-            # Prefer the configured LLM instance (with api_key/base_url/client
-            # overrides) over the bare model-name string in self.llm.
-            llm = getattr(self, 'llm_instance', None) or getattr(self, 'llm', None)
-            # Guardrail validation is an internal, non-user-facing LLM call.
-            # When it would fall back to the bare primary model-name string
-            # (no explicit LLM instance), route through the auxiliary
-            # ``small_model`` (unset -> primary model, i.e. unchanged behaviour).
-            if isinstance(llm, str):
-                try:
-                    from ..config.loader import get_small_model
-                    llm = get_small_model(primary_model=llm, fallback=llm) or llm
-                except Exception:
-                    logger.debug("Small-model lookup for the guardrail failed; using %s", llm, exc_info=True)
-            self._guardrail_fn = LLMGuardrail(description=self.guardrail, llm=llm)
+            self._guardrail_fn = LLMGuardrail(description=self.guardrail, llm=self._judge_model())
             # A string guardrail is an output-quality validator. Although the
             # resulting LLMGuardrail also exposes ``validate_input`` (via
             # GuardrailProtocol), it must NOT be invoked as an input gate here:
@@ -6538,6 +6547,7 @@ Answer:"""
                 current_response = self._completion_text(response).strip()
             except Exception as e:
                 logger.error(f"Agent {self.name}: Error during guardrail retry: {e}")
+                self._call_on_error(e)  # the turn ends with a "blocked" reply, not as a failed one
                 raise Exception(f"Agent {self.name} guardrail retry failed: {e}")
 
         return current_response
@@ -6559,6 +6569,10 @@ Answer:"""
         See ``_apply_guardrail_with_retry`` for the ``messages`` contract.
         """
         from ..llm._helpers import _capture_tool_turns, _tool_turns_for_response
+        from .tool_execution import _active_turn_cancel
+
+        turn = _active_turn_cancel.get()
+        cancel_token = turn[1] if turn and turn[0] is self else None
 
         retry_count = 0
         current_response = response_text
@@ -6623,7 +6637,7 @@ Answer:"""
                 # setting, which would make the retry stream when nothing reads
                 # the deltas.
                 with _capture_tool_turns(enabled=tool_turns is not None, replayed=tool_turns) as captured:
-                    response = await self._execute_unified_achat_completion(list(retry_messages), temperature, tools, stream=False, task_name=task_name, task_description=task_description, task_id=task_id, response_format=response_format)
+                    response = await self._execute_unified_achat_completion(list(retry_messages), temperature, tools, stream=False, task_name=task_name, task_description=task_description, task_id=task_id, cancel_token=cancel_token, response_format=response_format)
                 if tool_turns is not None:
                     # Append, never replace: a retry that makes no tool call must
                     # not drop the evidence behind the answer it just corrected.
@@ -6631,6 +6645,7 @@ Answer:"""
                 current_response = self._completion_text(response).strip()
             except Exception as e:
                 logger.error(f"Agent {self.name}: Error during guardrail retry: {e}")
+                self._call_on_error(e)  # the turn ends with a "blocked" reply, not as a failed one
                 raise Exception(f"Agent {self.name} guardrail retry failed: {e}")
 
         return current_response

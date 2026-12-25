@@ -319,7 +319,12 @@ export type TerminalReason =
   | 'cancelled'
   | 'aborted'
   | 'failed'
+  /** The provider's filter withheld a part of the answer. The rest is in `text`. */
   | 'content_filtered'
+  /**
+   * There is no answer that can be used, because the model or the provider's filter refused: the error
+   * code is `REFUSED`. A refusal in words, where no schema was asked for, is an answer: `completed`.
+   */
   | 'refused'
   | 'length_truncated';
 
@@ -416,7 +421,11 @@ export class RunOutcome<T = string> {
   readonly text: string;
   /** The error that the run would have thrown. */
   readonly cause?: unknown;
-  /** Each call of the model with the tools it led to, oldest first. */
+  /**
+   * Each answer of the model with the tools it led to, oldest first, also one that `reflection` had
+   * written again or that broke off. A request that failed before any text came is not among them, and
+   * what is asked beside the answer (a plan, a critique, the verdict of a judge) only counts in `usage`.
+   */
   readonly steps: readonly RunStep[];
   /** What the run added, or would have added, to the conversation. */
   readonly messages: readonly AgentMessage[];

@@ -18,6 +18,8 @@ from typing import Any, Optional, Set
 
 logger = logging.getLogger(__name__)
 _outbox_managed_send = ContextVar("outbox_managed_send", default=False)
+# A send from the outbox does not sit out a longer platform wait: the outbox can.
+_MAX_OUTBOX_WAIT = 120.0
 
 
 @dataclass
@@ -600,8 +602,18 @@ async def deliver_with_retry(
     
     if _outbox_managed_send.get():
         parked_store = None
-    last_error = None
     attempt = 0
+
+    async def park(error: Exception) -> None:
+        if parked_store is None or reply_data is None:
+            return
+        try:
+            await parked_store.enqueue_outbound(
+                platform=platform, error=f"{type(error).__name__}: {error}", **reply_data
+            )
+            logger.info(f"[{platform}] Parked failed outbound message for later replay")
+        except Exception as dlq_exc:
+            logger.error(f"Failed to park outbound message: {dlq_exc}")
     
     # Handle unlimited retries when max_attempts is 0
     while True:
@@ -609,40 +621,15 @@ async def deliver_with_retry(
         try:
             return await send_func()
         except Exception as e:
-            last_error = e
-            
-            # Check if error is recoverable
-            if not is_recoverable(e):
-                # Non-recoverable, park and raise
-                if parked_store is not None and reply_data is not None:
-                    try:
-                        await parked_store.enqueue_outbound(
-                            platform=platform,
-                            error=f"{type(e).__name__}: {e}",
-                            **reply_data
-                        )
-                        logger.info(f"[{platform}] Parked failed outbound message for later replay")
-                    except Exception as dlq_exc:
-                        logger.error(f"Failed to park outbound message: {dlq_exc}")
-                raise
-            
-            # Check if we've exceeded max attempts (if limited)
-            if policy.max_attempts > 0 and attempt >= policy.max_attempts:
-                # Park the message for later replay if DLQ is configured
-                if parked_store is not None and reply_data is not None:
-                    try:
-                        await parked_store.enqueue_outbound(
-                            platform=platform,
-                            error=f"{type(e).__name__}: {e}",
-                            **reply_data
-                        )
-                        logger.info(f"[{platform}] Parked failed outbound message for later replay")
-                    except Exception as dlq_exc:
-                        logger.error(f"Failed to park outbound message: {dlq_exc}")
+            # Not worth a retry, or no attempts left: keep it for later replay.
+            if not is_recoverable(e) or 0 < policy.max_attempts <= attempt:
+                await park(e)
                 raise
             
             # Honour a server-mandated wait if present, else generic backoff.
             mandated = server_retry_after(e)
+            if mandated is not None and mandated > _MAX_OUTBOX_WAIT and _outbox_managed_send.get():
+                raise  # the outbox keeps the message and the wait, and frees this task
             delay = mandated if mandated is not None else compute_backoff(policy, attempt)
             attempts_display = f"{attempt}/{policy.max_attempts}" if policy.max_attempts > 0 else f"{attempt}/∞"
             hint = " (server Retry-After)" if mandated is not None else ""
@@ -651,7 +638,11 @@ async def deliver_with_retry(
                 f"{e}; retrying in {delay:.1f}s{hint}"
             )
             
-            await asyncio.sleep(delay)
+            try:
+                await asyncio.sleep(delay)
+            except asyncio.CancelledError:
+                await park(e)  # the bot stops before the retry
+                raise
 
 
 def __getattr__(name: str) -> Any:

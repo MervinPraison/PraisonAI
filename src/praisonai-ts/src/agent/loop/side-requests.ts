@@ -26,7 +26,7 @@ export async function askAside(agent: Agent, { model, connection, ...request }: 
   if (connection || (model !== undefined && model !== agent['llm'])) agent = standInFor(agent, model, connection);
   return Logger.quietly(() => untilAnswered(agent, async (current) => {
     await current['ensureAuthCredentials']();
-    return current['modelPort']().ask({ ...request, temperature: request.temperature ?? current['defaultTemperature'], mayBeEmpty: true });
+    return current['portToOwnModel']().ask({ ...request, temperature: request.temperature ?? current['defaultTemperature'], mayBeEmpty: true });
   }, () => !request.signal?.aborted, request.signal));
 }
 

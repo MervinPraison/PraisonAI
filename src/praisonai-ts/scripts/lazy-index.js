@@ -1,6 +1,7 @@
 // Writes dist/index.js and dist/core.js, so that `require('praisonai')` loads only
 // what is used of it: each name loads the module that makes it when the name is read, so
 // `const { Agent } = require('praisonai')` loads 100 files, not all 400.
+// They can be redefined, as in the file that tsc writes: `jest.spyOn(praisonai, 'Agent', 'get')` does that.
 // (An ES module cannot do this: its names must exist before it runs. See join-esm.js.)
 
 const fs = require('fs');
@@ -21,7 +22,7 @@ function writeLazyIndex(dist, entry, modules) {
 Object.defineProperty(exports, '__esModule', { value: true });
 const from = (load, names) => names.split(' ').forEach((entry) => {
 const [there, here = there] = entry.split(':');
-Object.defineProperty(exports, here, { enumerable: true, get: () => load()[there] });
+Object.defineProperty(exports, here, { enumerable: true, configurable: true, get: () => load()[there] });
 });
 ${lines.join('\n')}
 0 && (module.exports = { ${names.join(', ')} });

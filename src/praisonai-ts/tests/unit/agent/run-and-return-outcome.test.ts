@@ -2,7 +2,7 @@
 import { startModelServer, type ModelScript, type ModelServer, type ScriptedReply } from '../../helpers/http-model-server';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { Agent, type SimpleAgentConfig } from '../../../src/agent/simple';
+import { Agent, type AgentRunOptions, type SimpleAgentConfig } from '../../../src/agent/simple';
 import { RunOutcome } from '../../../src/agent/run-outcome';
 import { MemoryDbAdapter } from '../../../src/db';
 import { openaiCompatible } from '../../../src/openai-compatible';
@@ -172,7 +172,7 @@ describe('returnOutcome', () => {
   });
 
   it.each([
-    ['withheld', { finish: 'content_filter' }, 'content_filtered', ''],
+    ['withheld', { finish: 'content_filter' }, 'refused', ''],
     ['withheld in part', { text: 'Well,', finish: 'content_filter' }, 'content_filtered', 'Well,'],
     ['cut before it began', { finish: 'length' }, 'length_truncated', ''],
     ['cut', { text: 'Once upon', finish: 'length' }, 'length_truncated', 'Once upon'],
@@ -184,7 +184,34 @@ describe('returnOutcome', () => {
 
   it('names it also when the part that is there does not fit the schema', async () => {
     const run = await agentWith({}, [{ text: '{"sk', finish: 'content_filter', usage }]).run('go', { ...outcome, output: { type: 'object', properties: { sky: { type: 'string' } } } });
-    expect(run).toMatchObject({ succeeded: false, reason: 'content_filtered', stopReason: 'content_filtered', text: '{"sk' });
+    expect(run).toMatchObject({ succeeded: false, reason: 'refused', stopReason: 'content_filtered', text: '{"sk' });
+  });
+
+  it('has the reason refused when a model declines to answer in a schema', async () => {
+    const said = { body: { choices: [{ index: 0, message: { role: 'assistant', content: null, refusal: 'I cannot help.' }, finish_reason: 'stop' }], usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 } } };
+    const run = await agentWith({}, [said]).run('go', { ...outcome, output: { type: 'object', properties: { sky: { type: 'string' } } } });
+    expect(run).toMatchObject({ succeeded: false, reason: 'refused', text: 'I cannot help.', cause: { code: 'REFUSED' }, steps: [{ text: 'I cannot help.' }] });
+    // Without a schema the words are the answer.
+    expect(await agentWith({}, [said]).run('go', outcome)).toMatchObject({ reason: 'completed', output: 'I cannot help.' });
+  });
+
+  it('has a step for an answer that ended the run, and none for a request that failed', async () => {
+    const spent = await agentWith({ maxBudget: 0.01 }, [{ text: 'a long answer', usage: { prompt: 100, completion: 90000 } }]).run('go', outcome);
+    expect(spent).toMatchObject({ reason: 'failed', text: 'a long answer', usage: { llmCalls: 1 }, steps: [{ step: 1, text: 'a long answer', toolCalls: [] }] });
+    const cut = await agentWith({}, [{ finish: 'length', usage }]).run('go', outcome);
+    expect(cut).toMatchObject({ reason: 'length_truncated', usage: { llmCalls: 1 }, steps: [{ step: 1, text: '' }] });
+    const failed = await agentWith({}, [{ status: 401, error: { message: 'bad key' } }]).run('go', outcome);
+    expect(failed).toMatchObject({ reason: 'failed', steps: [] });
+  });
+
+  it('has a step for each answer that reflection had written again', async () => {
+    let written = 0;
+    const agent = agentWith({ reflection: { minIterations: 1, maxIterations: 2 } }, ({ body }) => (
+      /Reflect on your/.test(question(body)) ? { text: '{"reflection":"meh","satisfactory":"no"}' } : { text: `v${++written}` }));
+    const run = await agent.run('go', outcome);
+    expect(run.output).toBe('v2');
+    expect(run.steps.map(({ step, text }) => [step, text])).toEqual([[1, 'v1'], [2, 'v2']]);
+    expect(run.usage.llmCalls).toBe(4);
   });
 
   it('tells each answer that a guardrail sent back, and does not return a blocked one', async () => {
@@ -378,13 +405,19 @@ describe('lastStopReason', () => {
 });
 
 /** Checked by the compiler, never run. */
-export async function types(agent: Agent, how: 'start' | 'chat', options: { returnOutcome: true; seed: number }, maybe: { returnOutcome: boolean }) {
+export async function types(agent: Agent, how: 'start' | 'chat', options: { returnOutcome: true; seed: number }, maybe: { returnOutcome: boolean }, any: AgentRunOptions) {
   const text: string = await agent[how]('hi');
   const outcomes: RunOutcome[] = [await agent.run('hi', options), await agent.start('hi', options), await agent.chat('hi', options)];
-  const either: string | RunOutcome = await agent.run('hi', maybe);
+  outcomes.push(await agent.chat('hi', undefined, undefined, { returnOutcome: true }));
+  const eithers: Array<string | RunOutcome> = [
+    await agent.run('hi', maybe), await agent.start('hi', maybe), await agent.chat('hi', maybe),
+    await agent.run('hi', any), await agent.start('hi', any), await agent.chat('hi', any), await agent.chat('hi', undefined, undefined, any),
+  ];
+  // @ts-expect-error it may be an outcome
+  const sure: string = await agent.start('hi', any);
   const plain: string = await agent.run('hi', { seed: 1 });
   const result: Awaited<ReturnType<Agent['start']>> = text;
   // @ts-expect-error not known to have succeeded
   const output: string = outcomes[0].output;
-  return [either, plain, result, output];
+  return [eithers, sure, plain, result, output];
 }

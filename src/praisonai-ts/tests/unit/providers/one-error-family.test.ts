@@ -235,6 +235,25 @@ describe.each(Object.keys(ways))('%s', (way) => {
     expect(error).toMatchObject({ provider: used.provider, modelName: used.model, message: expect.stringMatching(shown) });
   });
 
+  // The packages of the AI SDK read the stream themselves, and drop what is no event.
+  if (!way.startsWith('AI SDK')) {
+    it.each([
+      ['a page', '<html>\n\n<p>Log in</p>\n</html>', 'text/html', { message: expect.stringMatching(/did not send an answer of a model but "<html>[^]*Log in/), isRetryable: false }],
+      ['a page after a comment', ': wait\n\n<html>Log in</html>', 'text/event-stream', { message: expect.stringMatching(/Log in/), isRetryable: false }],
+      ['an error', JSON.stringify({ error: { message: 'Upstream died', code: 502 } }, null, 2), 'application/json', { message: expect.stringMatching(/Upstream died/), status: 502, isRetryable: true }],
+      ['an error in words', '{"error":{"message":"Busy","type":"overloaded_error"}}', 'application/json', { message: expect.stringMatching(/Busy/), errorCategory: 'overloaded', isRetryable: true }],
+    ])('a stream that is %s is an error that shows it', async (_what, body, type, expected) => {
+      const error = await failure(calls.streamText(withKey(used.client, { fetch: async () => new Response(body, { headers: { 'content-type': type } }) })));
+      expect(error).toBeInstanceOf(LLMError);
+      expect(error).toMatchObject({ provider: used.provider, modelName: used.model, ...expected });
+    });
+
+    it.each(['', ': wait\n\n', 'event: ping\n\n'])('a stream that ends after %j is still one that was cut', async (body) => {
+      const error = await failure(calls.streamText(withKey(used.client, { fetch: async () => new Response(body, { headers: { 'content-type': 'text/event-stream' } }) })));
+      expect(error).toMatchObject({ code: 'INCOMPLETE' });
+    });
+  }
+
   it('an answer that is cut off is a lost connection', async () => {
     const http = await import('node:http');
     const cutting = http.createServer((_req, res) => {
@@ -273,6 +292,12 @@ it('a key with a line break is an LLMError too', async () => {
     expect(printed(error)).not.toContain(ODD_KEY);
   }
   expect(server.requests).toHaveLength(0);
+});
+
+it('a wrong key at an own address names the setting', async () => {
+  server.setScript(() => ({ status: 401, error: { message: 'Wrong key' } }));
+  const { message } = await failure(calls.generateText(ways['OpenAI chat'].client()));
+  expect(message).toMatch(/Check your openai-compatible API key: the apiKey option, or OPENAI_API_KEY \(/);
 });
 
 it('an error can be written down', async () => {

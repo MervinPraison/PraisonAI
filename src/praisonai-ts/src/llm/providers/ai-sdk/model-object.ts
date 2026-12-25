@@ -62,7 +62,7 @@ export class AISDKModelProvider extends BaseProvider {
     return {
       text,
       toolCalls: this.toolCallsOf(parts, mark),
-      usage: toPraisonUsage(result.usage) ?? { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+      usage: toPraisonUsage(result.usage, result.providerMetadata) ?? { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
       finishReason: mapFinishReasonToProvider(finishReason),
       raw: result,
     };
@@ -97,7 +97,7 @@ export class AISDKModelProvider extends BaseProvider {
       // Without a finish reason the stream counts as cut short.
       yield {
         toolCalls,
-        usage: toPraisonUsage(part.usage),
+        usage: toPraisonUsage(part.usage, part.providerMetadata),
         finishReason: neverFinished(part.finishReason) ? undefined : mapFinishReasonToProvider(reason),
       };
     }
@@ -134,8 +134,8 @@ export class AISDKModelProvider extends BaseProvider {
     const parts = v1 ? contentOfV1(result) : (result.content ?? []).map(toPromptPart);
     const text = asTool ? result.toolCalls?.[0]?.args ?? '' : textOf(parts);
     return {
-      object: this.objectIn<T>(text, mapFinishReasonToProvider(finishReasonOf(result.finishReason))),
-      usage: toPraisonUsage(result.usage) ?? { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+      object: await this.objectIn<T>(text, mapFinishReasonToProvider(finishReasonOf(result.finishReason)), options.schema),
+      usage: toPraisonUsage(result.usage, result.providerMetadata) ?? { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
       raw: result,
     };
   }

@@ -137,6 +137,10 @@ describe('bundlers', () => {
 });
 
 describe('types for `import`', () => {
+  it('has an entry for praisonai/index of its own, which TypeScript 7 needs', () => {
+    expect(pkg.exports['./index']).toEqual(pkg.exports['.']);
+  });
+
   it('sit next to the ES module they describe', () => {
     for (const [subpath, target] of Object.entries<any>(pkg.exports)) {
       if (typeof target === 'string') continue;

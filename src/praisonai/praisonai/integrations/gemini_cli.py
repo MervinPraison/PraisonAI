@@ -26,6 +26,7 @@ Usage:
     tool = gemini.as_tool()
 """
 
+import contextlib
 import json
 import os
 from typing import AsyncIterator, Dict, Any, Optional, List, Tuple
@@ -201,13 +202,9 @@ class GeminiCLIIntegration(BaseCLIIntegration):
         options.pop("output_format", None)
         cmd = self._build_command(prompt, output_format="stream-json", **options)
         
-        async for line in self.stream_async(cmd):
-            if line.strip():
-                try:
-                    event = json.loads(line)
-                    yield event
-                except json.JSONDecodeError:
-                    yield {"type": "text", "content": line}
+        async with contextlib.aclosing(self.stream_json_events(cmd)) as events:
+            async for event in events:
+                yield event
     
     def get_last_stats(self) -> Optional[Dict[str, Any]]:
         """

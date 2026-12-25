@@ -5,6 +5,7 @@
  */
 import type { LearnManager } from '../../memory/learn';
 import { Logger } from '../../utils/logger';
+import { throwIfCancelled, untilAborted } from '../cancelled';
 import type { LearnConfig } from './learn';
 import { loadNodeOnly } from './node-only';
 
@@ -80,16 +81,21 @@ function nudge(learning: Learning, toolCalls: number): string | undefined {
 
 /**
  * Python `_process_auto_learning`: `agentic` stores what the turn taught, `propose`
- * queues it for a person to approve. It must never break the turn, so a failure is only logged.
+ * queues it for a person to approve. It must never break the turn, so a failure is only logged,
+ * and once `signal` aborts the turn does not wait for it.
  */
 export async function captureLearnings(
-  { manager, config }: Learning, agentName: string, prompt: string, response: string, ask: (prompt: string, model?: string) => Promise<string>,
+  { manager, config }: Learning, agentName: string, prompt: string, response: string,
+  ask: (prompt: string, model?: string, signal?: AbortSignal) => Promise<string>, signal?: AbortSignal,
 ): Promise<void> {
   if (!manager || (config.mode !== 'agentic' && config.mode !== 'propose')) return;
   try {
     await manager.processAutoLearning(
       [{ role: 'user', content: prompt }, { role: 'assistant', content: response }],
-      (extractionPrompt: string) => ask(extractionPrompt, config.llm),
+      async (extractionPrompt: string) => {
+        throwIfCancelled(signal);
+        return untilAborted(ask(extractionPrompt, config.llm, signal), signal);
+      },
     );
   } catch (error) {
     await Logger.debug(`Agent ${agentName}: auto-learning extraction failed`, error);

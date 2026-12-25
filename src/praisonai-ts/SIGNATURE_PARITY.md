@@ -26,8 +26,8 @@ This complements `PARITY.md`, which only tracks whether an export exists.
 | `Agent.__init__` | 42 | 30 | 8 | 2 | 2 | 0 | 7 | 7 | 19 / 65 |
 | `AgentTeam.__init__` | 24 | 20 | 4 | 0 | 0 | 0 | 1 | 1 | 3 / 27 |
 | `Task.__init__` | 62 | 31 | 31 | 0 | 0 | 0 | 8 | 8 | 2 / 65 |
-| `Agent.start` | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 24 / 25 |
-| `Agent.chat` | 17 | 7 | 9 | 1 | 0 | 0 | 0 | 0 | 5 / 23 |
+| `Agent.start` | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 22 / 23 |
+| `Agent.chat` | 17 | 7 | 9 | 1 | 0 | 0 | 0 | 0 | 4 / 21 |
 | `AgentTeam.start` | 3 | 2 | 1 | 0 | 0 | 0 | 0 | 0 | 4 / 7 |
 | `Handoff.__init__` | 7 | 2 | 2 | 3 | 0 | 0 | 2 | 2 | 14 / 22 |
 | `LLM.__init__` | 26 | 8 | 16 | 1 | 0 | 1 | 1 | 2 | 3 / 28 |
@@ -40,14 +40,14 @@ This complements `PARITY.md`, which only tracks whether an export exists.
 | `PraisonAIError.__init__` | 6 | 2 | 4 | 0 | 0 | 0 | 1 | 1 | 1 / 7 |
 | `FileTracker.__init__` | 1 | 0 | 1 | 0 | 0 | 0 | 0 | 0 | 0 / 1 |
 | `Knowledge.__init__` | 2 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 / 2 |
-| **Total (17 surfaces)** | 228 | 124 | 93 | 8 | 2 | 1 | 29 | 30 | 106 / 340 |
+| **Total (17 surfaces)** | 228 | 124 | 93 | 8 | 2 | 1 | 29 | 30 | 103 / 336 |
 
 ## Surfaces
 
 ### `Agent.__init__`
 
-- Python: `src/praisonai-agents/praisonaiagents/agent/agent.py:672`
-- TypeScript: `src/praisonai-ts/src/agent/options.ts:39` (ctor `src/praisonai-ts/src/agent/simple.ts:665`)
+- Python: `src/praisonai-agents/praisonaiagents/agent/agent.py:674`
+- TypeScript: `src/praisonai-ts/src/agent/options.ts:39` (ctor `src/praisonai-ts/src/agent/simple.ts:683`)
 - Counts: 42 python params: 30 exact, 8 camelCase, 2 alias, 2 flattened, 0 missing; 7 mismatches; 7 waived; 19 TS-only of 65
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
@@ -99,8 +99,8 @@ TS-only members: `config`, `outputSchema`?, `outputSchemaName`?, `verbose`?, `st
 
 ### `AgentTeam.__init__`
 
-- Python: `src/praisonai-agents/praisonaiagents/agents/agents.py:955`
-- TypeScript: `src/praisonai-ts/src/agent/team.ts:121` (ctor `src/praisonai-ts/src/agent/team.ts:475`)
+- Python: `src/praisonai-agents/praisonaiagents/agents/agents.py:961`
+- TypeScript: `src/praisonai-ts/src/agent/team.ts:121` (ctor `src/praisonai-ts/src/agent/team.ts:477`)
 - Python aliases: PraisonAIAgents, Agents
 - Counts: 24 python params: 20 exact, 4 camelCase, 0 alias, 0 flattened, 0 missing; 1 mismatches; 1 waived; 3 TS-only of 27
 
@@ -136,7 +136,7 @@ TS-only members: `configOrAgents`, `verbose`?, `pretty`?
 ### `Task.__init__`
 
 - Python: `src/praisonai-agents/praisonaiagents/task/task.py:65`
-- TypeScript: `src/praisonai-ts/src/agent/types.ts:131` (ctor `src/praisonai-ts/src/agent/types.ts:433`)
+- TypeScript: `src/praisonai-ts/src/agent/types.ts:131` (ctor `src/praisonai-ts/src/agent/types.ts:434`)
 - Counts: 62 python params: 31 exact, 31 camelCase, 0 alias, 0 flattened, 0 missing; 8 mismatches; 8 waived; 2 TS-only of 65
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
@@ -208,21 +208,21 @@ TS-only members: `expectedOutput`?, `dependencies`?
 
 ### `Agent.start`
 
-- Python: `src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1143`
-- TypeScript: `src/praisonai-ts/src/agent/simple.ts:1765`
-- Counts: 1 python params: 1 exact, 0 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 24 TS-only of 25
+- Python: `src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1164`
+- TypeScript: `src/praisonai-ts/src/agent/simple.ts:1780`
+- Counts: 1 python params: 1 exact, 0 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 22 TS-only of 23
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
 |---|---|---|---|---|---|---|---|---|
 | `prompt` | positional | null | `Optional[str]` | exact | `prompt` | undefined | `string` | ok |
 
-TS-only members: `previousResult`?, `onToken`?, `signal`?, `onEvent`?, `options`?, `temperature`?, `tools`?, `signal`?, `output`?, `stream`?, `attachments`?, `toolChoice`?, `seed`?, `outputJson`?, `outputPydantic`?, `previousResult`?, `skipRetrieval`?, `forceRetrieval`?, `reasoningSteps`?, `taskName`?, `taskDescription`?, `taskId`?, `config`?, `returnOutcome`?
+TS-only members: `previousResult`?, `onToken`?, `signal`?, `onEvent`?, `options`?, `temperature`?, `tools`?, `output`?, `stream`?, `attachments`?, `toolChoice`?, `seed`?, `outputJson`?, `outputPydantic`?, `skipRetrieval`?, `forceRetrieval`?, `reasoningSteps`?, `taskName`?, `taskDescription`?, `taskId`?, `config`?, `returnOutcome`?
 
 ### `Agent.chat`
 
-- Python: `src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5313`
-- TypeScript: `src/praisonai-ts/src/agent/simple.ts:2635`
-- Counts: 17 python params: 7 exact, 9 camelCase, 1 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 5 TS-only of 23
+- Python: `src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5500`
+- TypeScript: `src/praisonai-ts/src/agent/simple.ts:2680`
+- Counts: 17 python params: 7 exact, 9 camelCase, 1 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 4 TS-only of 21
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
 |---|---|---|---|---|---|---|---|---|
@@ -244,12 +244,12 @@ TS-only members: `previousResult`?, `onToken`?, `signal`?, `onEvent`?, `options`
 | `seed` | positional | null | `Optional[int]` | exact | `seed` | undefined | `number` | ok |
 | `cancel_token` | positional | null | `Optional[Any]` | alias | `signal` | undefined | `AbortSignal` | ok |
 
-TS-only members: `previousResult`?, `options`?, `output`?, `previousResult`?, `returnOutcome`?
+TS-only members: `previousResult`?, `options`?, `output`?, `returnOutcome`?
 
 ### `AgentTeam.start`
 
-- Python: `src/praisonai-agents/praisonaiagents/agents/agents.py:3060`
-- TypeScript: `src/praisonai-ts/src/agent/team.ts:1523`
+- Python: `src/praisonai-agents/praisonaiagents/agents/agents.py:3117`
+- TypeScript: `src/praisonai-ts/src/agent/team.ts:1537`
 - Counts: 3 python params: 2 exact, 1 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 4 TS-only of 7
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
@@ -262,7 +262,7 @@ TS-only members: `options`?, `returnResult`?, `signal`?, `rerun`?
 
 ### `Handoff.__init__`
 
-- Python: `src/praisonai-agents/praisonaiagents/agent/handoff.py:598`
+- Python: `src/praisonai-agents/praisonaiagents/agent/handoff.py:606`
 - TypeScript: `src/praisonai-ts/src/agent/handoff.ts:525` (ctor `src/praisonai-ts/src/agent/handoff.ts:760`)
 - Counts: 7 python params: 2 exact, 2 camelCase, 3 alias, 0 flattened, 0 missing; 2 mismatches; 2 waived; 14 TS-only of 22
 
@@ -280,7 +280,7 @@ TS-only members: `condition`?, `output`?, `contextPolicy`?, `maxContextTokens`?,
 
 ### `LLM.__init__`
 
-- Python: `src/praisonai-agents/praisonaiagents/llm/llm.py:935`
+- Python: `src/praisonai-agents/praisonaiagents/llm/llm.py:948`
 - TypeScript: `src/praisonai-ts/src/llm/index.ts:200` (ctor `src/praisonai-ts/src/llm/index.ts:392`)
 - Counts: 26 python params: 8 exact, 16 camelCase, 1 alias, 0 flattened, 1 missing; 1 mismatches; 2 waived; 3 TS-only of 28
 
@@ -336,7 +336,7 @@ TS-only members: `config`?, `id`?, `parent`?, `db`?, `ttl`?
 ### `tool()`
 
 - Python: `src/praisonai-agents/praisonaiagents/tools/decorator.py:267`
-- TypeScript: `src/praisonai-ts/src/tools/decorator.ts:62` (ctor `src/praisonai-ts/src/tools/decorator.ts:256`)
+- TypeScript: `src/praisonai-ts/src/tools/decorator.ts:63` (ctor `src/praisonai-ts/src/tools/decorator.ts:257`)
 - Counts: 13 python params: 5 exact, 7 camelCase, 1 alias, 0 flattened, 0 missing; 3 mismatches; 3 waived; 4 TS-only of 17
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
@@ -449,7 +449,7 @@ TS-only members: none
 
 ### `Knowledge.__init__`
 
-- Python: `src/praisonai-agents/praisonaiagents/knowledge/knowledge.py:81`
+- Python: `src/praisonai-agents/praisonaiagents/knowledge/knowledge.py:97`
 - TypeScript: `src/praisonai-ts/src/knowledge/knowledge.ts:210`
 - Counts: 2 python params: 2 exact, 0 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 0 TS-only of 2
 

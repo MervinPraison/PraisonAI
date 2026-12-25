@@ -78,6 +78,7 @@ await team.start();
 ### 3. An Answer You Can Compute With
 
 Give a call a schema as `output`. The answer is checked against it, and TypeScript knows its type.
+This one is written with zod: `npm install zod`. A plain JSON Schema object works too.
 
 ```typescript
 import { Agent } from 'praisonai';
@@ -163,6 +164,7 @@ requests, pass `{ rerun: true }`: every run then gets its own answers.
 import { AutoAgents } from 'praisonai';
 
 const answers = await new AutoAgents({ pattern: 'sequential' }).start('Write a short article about tea');
+console.log(answers[answers.length - 1]); // the last agent's answer
 ```
 
 ### 5. A Single Agent

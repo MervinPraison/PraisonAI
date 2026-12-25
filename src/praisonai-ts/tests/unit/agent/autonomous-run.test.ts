@@ -19,6 +19,26 @@ const TASK = 'Refactor the auth module and then update every test';
 const working = (i: number) => ({ text: `Still working on part ${i}` });
 
 describe('runAutonomous', () => {
+  it.each([
+    ['its limit of turns', { maxIterations: 2 }, 'max_iterations', 'max_steps'],
+    ['its limit of tokens', { autonomy: { level: 'full_auto', maxTokens: 1 } }, 'budget_exhausted', 'max_steps'],
+  ])('says in lastStopReason that %s stopped it', async (_what, { autonomy = 'full_auto', maxIterations }: any, completionReason, reason) => {
+    await serve((_, i) => ({ ...working(i), usage: { prompt: 5, completion: 5 } }));
+    const a = agent({ autonomy });
+    expect(await a.runAutonomous(TASK, { completionPromise: 'X', maxIterations })).toMatchObject({ success: false, completionReason });
+    expect(a.lastStopReason).toBe(reason);
+  });
+
+  it('says it for runGoal() too, and leaves a run that got there completed', async () => {
+    await serve(({ messages }) => ({ text: /DONE|verdict|judge/i.test(JSON.stringify(messages[0])) ? '{"verdict":"continue","reason":"more"}' : 'working' }));
+    const a = agent();
+    expect(await a.runGoal(TASK, 'all tests pass', { maxTurns: 2 })).toMatchObject({ success: false });
+    expect(a.lastStopReason).toBe('max_steps');
+    server.setScript([{ text: 'ok <promise>X</promise>' }]);
+    expect(await a.runAutonomous(TASK, { completionPromise: 'X' })).toMatchObject({ success: true });
+    expect(a.lastStopReason).toBe('completed');
+  });
+
   it('repeats the task until the answer has the promise', async () => {
     await serve((_, i) => (i < 3 ? working(i) : { text: 'All parts work. <promise>SHIPPED</promise>' }));
     const a = agent();

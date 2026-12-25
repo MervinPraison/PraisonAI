@@ -44,3 +44,4 @@ export async function openSavedTurn(db: DbAdapter, run: RecordedRun) {
     },
   };
 }
+export type SavedTurn = Awaited<ReturnType<typeof openSavedTurn>>;

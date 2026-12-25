@@ -615,8 +615,8 @@ class _BaseAgentScheduler:
         Shared by both the sync and async schedulers.
         """
         try:
-            from praisonai.scheduler._delivery import SchedulerDelivery
-            job_id = self.config.get("agent_id", "") if self.config else ""
+            from praisonai.scheduler._delivery import SchedulerDelivery, job_identity
+            job_id = job_identity(self.agent, self.task, self.config)
             # Pass the persisted origin (if any) so a ``deliver="origin"``
             # target resolves to the concrete channel the job was created
             # in — without the full gateway.

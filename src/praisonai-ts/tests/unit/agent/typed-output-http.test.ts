@@ -6,7 +6,8 @@ import { createOpenAI } from '@ai-sdk/openai';
 import { jsonSchema } from 'ai';
 import { z as z3 } from 'zod';
 import { z as z4 } from 'zod/v4';
-import { Agent, type AgentEvent } from '../../../src/index';
+import { Agent, AgentTeam, Task, type AgentEvent } from '../../../src/index';
+import { EnhancedAgent } from '../../../src/agent/enhanced';
 import { runScopeOf, withRunScope } from '../../../src/agent/run-scope';
 import { withTypedOutput } from '../../../src/agent/loop/typed-output';
 
@@ -126,6 +127,57 @@ it('gives the value of a schema that is no object', async () => {
   expect(await a.start('x', { output: z4.array(z4.number()) })).toEqual([1, 2]);
   expect(await a.start('x', { output: z4.string() })).toBe('Paris');
   expect(await a.start('x', { output: { type: 'integer' } })).toBe(7);
+});
+
+describe('a schema that is no object, on a server that takes only objects', () => {
+  /** OpenAI's rule: https://developers.openai.com/api/docs/guides/structured-outputs#supported-schemas */
+  const strict = (answers: unknown[]): ModelScript => ({ body, messages }) => {
+    const { schema } = body.response_format?.json_schema ?? body.text?.format ?? {};
+    if (!schema) return { text: 'Let me see.' };
+    if (schema.type !== 'object' || schema.anyOf) return { status: 400, error: { message: `Invalid schema for response_format 'response': schema must be a JSON Schema of 'type: "object"', got 'type: "${schema.type}"'.` } };
+    expect(JSON.stringify(messages)).not.toContain('final_answer');
+    return { text: JSON.stringify({ final_answer: answers.shift() }) };
+  };
+  const Fruit = z4.enum(['apple', 'pear']);
+  const Either = z4.union([z4.object({ a: z4.string() }), z4.object({ b: z4.number() })]);
+
+  it.each([{}, { api: 'responses' }])('gives the value, and shows nobody the wrapper (%j)', async (llm) => {
+    serve(strict([['x', 'y'], 'pear', true, { b: 2 }]));
+    const hooked: unknown[] = [];
+    const a = agent({ llm: { model: 'gpt-4o-mini', ...llm }, hooks: { post_llm_call: ({ response }: any) => { hooked.push(response); } } });
+    const events = await eventsOf(a.streamEvents('1', { output: z4.array(z4.string()) }));
+    expect(events).toEqual([{ type: 'finish', text: '["x","y"]', output: ['x', 'y'] }]);
+    expect(await a.start('2', { output: Fruit })).toBe('pear');
+    expect(await a.chat('3', { output: z4.boolean() })).toBe(true);
+    expect(await a.chat('4', { outputPydantic: Either })).toBe('{"b":2}');
+    expect(a.getHistory().map(({ content }) => content)).toEqual(['1', '["x","y"]', '2', '"pear"', '3', 'true', '4', '{"b":2}']);
+    expect(hooked).toEqual(['["x","y"]', '"pear"', 'true', '{"b":2}']);
+  });
+
+  it('also after tools, in stream(), in a task, and in an EnhancedAgent', async () => {
+    serve(strict([['x'], ['y'], ['z'], ['w'], 'pear']));
+    const output = z4.array(z4.string());
+    expect(await agent({ tools: [function look() { return 'x'; }] }).start('x', { output })).toEqual(['x']);
+    const pieces: string[] = [];
+    for await (const piece of agent().stream('x', { output })) pieces.push(piece);
+    expect(pieces).toEqual(['["y"]']);
+
+    const task = new Task({ description: 'List them.', agent: agent(), output });
+    const [result] = await new AgentTeam({ agents: [task.agent as any], tasks: [task], verbose: false } as any).start();
+    expect(task.value).toEqual(['z']);
+    expect(result).toBe('["z"]');
+
+    const enhanced = new EnhancedAgent({ instructions: 'x', llm: 'openai/gpt-4o-mini', apiKey: 'test', baseURL: server.url, outputSchema: output } as any);
+    const shown: string[] = [];
+    expect(await enhanced.chat('x', { stream: true, onToken: (token) => shown.push(token) })).toMatchObject({ text: '["w"]', structured: ['w'] });
+    expect(shown).toEqual(['["w"]']);
+    expect(await enhanced.chat('x', { outputSchema: Fruit })).toMatchObject({ text: '"pear"', structured: 'pear' });
+  });
+
+  it('says what is wrong with the answer itself', async () => {
+    serve(strict([['x', 1]]));
+    await expect(agent().start('x', { output: z4.array(z4.string()) })).rejects.toMatchObject({ code: 'INVALID_OUTPUT', partialText: '["x",1]' });
+  });
 });
 
 it('stream() yields the checked text in one piece', async () => {

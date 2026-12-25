@@ -10,7 +10,7 @@ import type { Agent, AgentChatOptions } from './simple';
 import { supportsRunScope, withRunScope } from './run-scope';
 import { traced } from '../trace/active';
 import {
-  abortableTimer, holdTasks, messageOf, settleAll, startMember, tasksInUse, teamResultOf, withTeamResult,
+  abortableTimer, holdTasks, messageOf, settleAll, showsItsAnswer, startMember, tasksInUse, teamResultOf, withTeamResult,
   type TeamEvent, type TeamEventSource, type TeamResult, type TeamRun,
 } from './team-run';
 import { throwIfCancelled, untilAborted } from './cancelled';
@@ -305,6 +305,8 @@ interface TeamTask extends RunnerEntry {
   value?: unknown;
   /** Why it failed. */
   error?: string;
+  /** The answer that the agent has printed itself. */
+  shown?: string;
   /** Name of the agent that had it in this run. */
   ranOn?: string;
   /** The agent a hierarchical manager delegated this task to, overriding the default. */
@@ -865,6 +867,7 @@ export class AgentTeam extends TeamState {
           entry.status = 'failed';
           entry.result = '';
           task.markFailed();
+          this.stopAfter(entry, task);
           return '';
         }
         result = handled;
@@ -877,6 +880,7 @@ export class AgentTeam extends TeamState {
         try {
           result = await startMember(agent!, run, source, feedback ? `${finalPrompt}\n${feedback}` : finalPrompt, previousResult, scoped);
           throwIfCancelled(run.signal);
+          entry.shown = !run.emit && showsItsAnswer(agent!) ? result : undefined;
         } catch (error) {
           if (run.signal?.aborted) throw error;
           const { name, message, code, partialText } = (error ?? {}) as Partial<Error & { code: unknown; partialText: string }>;
@@ -1024,8 +1028,13 @@ export class AgentTeam extends TeamState {
     entry.error = message;
     if (reason !== undefined && task.maxRetries === 0 && !task.continuesOnDependencyFailure()) throw new Error(message);
     await Logger.error(message);
-    if (task.onError === 'stop' && !task.skipOnFailure && this.process !== 'hierarchical') this.failedStop = entry;
+    this.stopAfter(entry, task);
     return '';
+  }
+
+  /** The run ends with this failed task, unless the task says otherwise or a manager is in charge (Python `_enforce_on_error`). */
+  private stopAfter(entry: TeamTask, task: Task): void {
+    if (task.onError === 'stop' && !task.skipOnFailure && this.process !== 'hierarchical') this.failedStop = entry;
   }
 
   /** `outputFile`: save the finished answer. A file that cannot be written does not fail the task (as in Python). */
@@ -1280,7 +1289,7 @@ export class AgentTeam extends TeamState {
   }
 
   /**
-   * After a rejected task stopped the run: the tasks that depend on it are still
+   * After a failed task stopped the run: the tasks that depend on it are still
    * visited, to run when they opted into that and to be marked failed when not.
    */
   private runsAfterFailure(index: number): boolean {
@@ -1461,6 +1470,7 @@ export class AgentTeam extends TeamState {
       task.result = undefined;
       task.value = undefined;
       task.error = undefined;
+      task.shown = undefined;
       task.ranOn = undefined;
       task.assignedAgent = undefined;
       task.sentBack = undefined;
@@ -1509,11 +1519,15 @@ export class AgentTeam extends TeamState {
   /**
    * Run every task.
    *
-   * Throws when a task fails and does not say how to go on (`onError`,
-   * `skipOnFailure`), and when the run is cancelled. Tasks that run at the same
-   * time are finished first, and the error carries every answer there is as
-   * `error.teamResult` (see {@link TeamRunError}). Pass `returnResult: true` to get
-   * that {@link TeamResult} back instead, whatever happens.
+   * Throws when a model call fails in a task that does not say how to go on
+   * (`onError: 'continue'`, `skipOnFailure`), and when the run is cancelled. Tasks that
+   * run at the same time are finished first, and the error carries every answer there
+   * is as `error.teamResult` (see {@link TeamRunError}). Pass `returnResult: true` to
+   * get that {@link TeamResult} back instead, whatever happens.
+   *
+   * A task whose `handler` throws, or whose answers a guardrail or a reviewer rejected,
+   * ends the run too, but does not throw, as in Python: it and the tasks after it have
+   * the answer ''. `returnResult: true` says which task failed and why.
    *
    * @param content - Python parity: content. Added to every task's context.
    * @param options - How to run (`signal`, `rerun`, `output`) and what to return:
@@ -1647,6 +1661,8 @@ export class AgentTeam extends TeamState {
       if (printResults) {
         await Logger.info('AgentTeam execution completed.');
         for (let i = 0; i < results.length; i++) {
+          // What the agent has printed itself is not printed again.
+          if (results[i] && this.tasks[i].shown === results[i]) continue;
           await Logger.section(`Result from Agent ${i + 1}`, results[i]);
         }
       }

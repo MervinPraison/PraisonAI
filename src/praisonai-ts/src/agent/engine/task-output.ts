@@ -71,6 +71,17 @@ export function cleanJsonOutput(raw: string): string {
     return text.trim();
 }
 
+/** The JSON that `text` is, without a fence around it; `undefined` when it is something else, or has other words around it. */
+export function wholeJson(text: string): string | undefined {
+    const cleaned = cleanJsonOutput(text);
+    try {
+        JSON.parse(cleaned);
+        return cleaned;
+    } catch {
+        return undefined;
+    }
+}
+
 /**
  * Build the `TaskOutput` for `raw`.
  *
@@ -120,17 +131,27 @@ export function buildTaskOutput(task: Task, raw: string, agentName = 'Agent'): T
 /**
  * {@link buildTaskOutput}, with the checked answer as `value` when the task has a
  * schema. An agent has made its answer fit already; what a `handler` or a guardrail
- * wrote may not, and is then a non-fatal error.
+ * wrote may not, and is then a non-fatal error. So is JSON with other words around it:
+ * who reads the text or the output file could not parse it.
  */
 export async function checkedTaskOutput(task: Task, raw: string, agentName?: string): Promise<TaskOutput> {
     const before = task.nonFatalErrors.length;
     const output = buildTaskOutput(task, raw, agentName);
     const schema = task.outputJson ?? task.outputPydantic;
     if (!isSchema(schema)) return output; // `outputJson: true` asks for JSON of any form
-    const { TypedOutput } = await import('../loop/typed-output');
+    const [{ TypedOutput }, { outOfResponseTemplate }] = await Promise.all([import('../loop/typed-output'), import('../features/templates')]);
     try {
         const { _templates: templates } = (task.agent ?? {}) as { _templates?: TemplateConfig };
-        output.value = await new TypedOutput(schema, templates).read(raw);
+        const typed = new TypedOutput(schema, templates);
+        const text = outOfResponseTemplate(templates, raw);
+        if (wholeJson(text) !== undefined) {
+            output.value = await typed.read(raw);
+        } else {
+            const checked = await typed.check(text, true); // a text, where the schema asks for one
+            if ('problem' in checked) throw new Error(checked.problem);
+            if (checked.text !== text) throw new Error('other words stand around the JSON');
+            output.value = checked.value;
+        }
         task.nonFatalErrors.length = before; // a list or a text is no JSON object, but may be what was asked for
     } catch (error) {
         if (task.nonFatalErrors.length === before) task.nonFatalErrors.push(error instanceof Error ? error.message : String(error));

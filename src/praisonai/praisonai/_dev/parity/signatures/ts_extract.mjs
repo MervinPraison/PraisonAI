@@ -703,6 +703,8 @@ function extractMethod(ts, sf, target, location) {
     for (const m of membersWithInherited(ts, ifaceFile, iface)) {
       if (!ts.isPropertySignature(m) && !ts.isMethodSignature(m)) continue;
       const name = m.name.getText(ifaceFile);
+      // One parameter, given in either place: `start(prompt, signal)` or `start(prompt, { signal })`.
+      if ([...params, ...flattened].some((known) => known.name === name)) continue;
       const typeText = ts.isMethodSignature(m)
         ? compact(m.getText(ifaceFile).replace(/^[^(]*/, ''))
         : (m.type ? compact(m.type.getText(ifaceFile)) : 'any');

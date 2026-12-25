@@ -6,9 +6,9 @@
  * The error keeps the class and the fields it had, so code that catches
  * `OpenAI.RateLimitError` or reads `error.status` goes on working.
  */
-import { COUNTS_AS, LLMError, PraisonAIError, type AgentErrorKind } from '../errors-base';
+import { COUNTS_AS, LLMError, modelErrorIn, PraisonAIError, type AgentErrorKind } from '../errors-base';
 import { withoutKeys } from '../utils/hidden';
-import { isDroppedConnection } from './answer-outcome';
+import { isDroppedConnection, ModelAnswerError, type ModelAnswerErrorCode } from './answer-outcome';
 import { isOutOfCredit, isTransientError } from './retry';
 
 /** Python parity: `LLM.classify_error_kind`. */
@@ -100,14 +100,54 @@ function place(url: string | undefined): string {
 
 const check = (...what: string[]): string => `Check ${what.filter(Boolean).join(' and ')}.`;
 
-/** `text` without what {@link explain} says of the server that was asked: where the model runs is nothing for the visitors of a server. */
-export const withoutPlace = (text: string): string => text
-  .replace(/\b(connection error|fetch failed): .*?\.?(?= Check the |$)/gis, '$1.')
-  .replace(/(did not send an answer of a model) but .*?(?=\. Check the )/gs, '$1')
-  .replace(/ and the address \S+(?=\.(?:\s|$))/g, '')
-  .replace(/ Check the address \S+\.(?=\s|$)/g, '');
+/**
+ * `text` without the address that {@link explain} wrote into it, for an error that only quotes
+ * a failed model call. Whole sentences of ours, or a tool's own words would go too.
+ */
+const withoutPlace = (text: string): string => text
+  .replace(/\b(connection error|fetch failed): [^\n]*?(\)?\. Check the network) and the address https?:\/\/\S+(?=\.(?:\s|$))/gi, '$1$2')
+  .replace(/( Check the model name "[^"\n]*") and the address https?:\/\/\S+(?=\.(?:\s|$))/g, '$1')
+  .replace(/( Check the network) and the address https?:\/\/\S+(?=\.(?:\s|$))/g, '$1')
+  .replace(/(The server did not send an answer of a model) but .*?\. Check the (?:address https?:\/\/\S+|base URL)(?=\.(?:\s|$))/gs, '$1');
 
-const KEY_NAMES: Record<string, string> = { openai: 'OPENAI_API_KEY', anthropic: 'ANTHROPIC_API_KEY', google: 'GOOGLE_API_KEY' };
+const ENDED: Record<ModelAnswerErrorCode, string> = {
+  CANCELLED: 'The request was cancelled.',
+  TIME_LIMIT: 'The agent reached its time limit.',
+  INCOMPLETE: 'The model stream ended before the answer was complete.',
+  TOKEN_LIMIT: 'The model reached its token limit before the answer was complete.',
+  INVALID_OUTPUT: 'The answer does not fit the output schema.',
+  REFUSED: 'The model, or the safety filter of its provider, refused to answer.',
+};
+
+/** What went wrong with a model call, in words that say nothing of the server, its answer or the settings. */
+function publicMessage(error: any): string {
+  if (error instanceof ModelAnswerError) return ENDED[error.code];
+  const last = error.lastError ?? error; // the AI SDK, after several tries
+  const { kind, category } = kindOf(last);
+  const known = error.errorCategory ?? category;
+  const what = (known === 'unknown' ? kind : known).replace('_permanent', '').replace(/_/g, ' ');
+  const status = statusOf(last);
+  return `The model call failed${what === 'unknown' ? '' : `: ${what}`}${status ? ` (status ${status})` : ''}.`;
+}
+
+/**
+ * What the visitors of a server may read of `error`, or of `text` that quotes it. A failed model
+ * call is only named: what the provider said and what to do about it are for the log. All else stays whole.
+ */
+export function visitorText(error: any, text = String(error?.message || error)): string {
+  const failed = modelErrorIn(error);
+  if (!failed) return withoutPlace(text);
+  const said = publicMessage(failed);
+  return withoutPlace(failed.message ? text.split(failed.message).join(said) : said);
+}
+
+const KEY_NAMES: Record<string, string> = {
+  openai: 'OPENAI_API_KEY',
+  // An own address keeps the key of OpenAI; the other two ways to such a server never send that one.
+  'openai-compatible': 'OPENAI_API_KEY (OPENAI_COMPATIBLE_API_KEY for openaiCompatible() and openai-compatible/ models)',
+  anthropic: 'ANTHROPIC_API_KEY',
+  google: 'GOOGLE_API_KEY',
+};
 
 /** What to do about it. A request that the provider calls wrong gets none: the provider says what is. */
 function advice(kind: LLMErrorKind, category: AgentErrorKind, status: number | undefined, { provider, model, url }: AskedModel): string {
@@ -214,9 +254,21 @@ export async function readJson(response: Response, url?: string): Promise<any> {
   }
 }
 
-/** The status in the error of an answer that itself has status 200, as gateways send it. */
-export function statusIn({ code }: { code?: unknown }): number | undefined {
-  return Number(code) >= 400 && Number(code) < 600 ? Number(code) : undefined;
+/** The status in the error of an answer that itself has status 200, as gateways send it: a number, or a word for a passing failure. */
+export function statusIn({ code, status, type }: { code?: unknown; status?: unknown; type?: unknown }): number | undefined {
+  const number = [code, status].map(Number).find((each) => each >= 400 && each < 600);
+  if (number) return number;
+  const words = `${code} ${type}`;
+  return /rate_?limit/i.test(words) ? 429 : /overloaded|unavailable/i.test(words) ? 503 : /server_?error/i.test(words) ? 500 : undefined;
+}
+
+/** `text` as JSON, or as it is. */
+export function jsonOrText(text: string): any {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
 }
 
 /** The words of the first cause: a runtime only says that the connection failed. */

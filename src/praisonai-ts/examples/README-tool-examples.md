@@ -46,7 +46,8 @@ await agent.start("What's the weather in Paris, France?");
 
 ## Method 3: The `toolFunctions` object
 
-The key is the name of the tool. The function gets **one object** with all arguments.
+The key is the name of the tool. Take the arguments out of **one object**, as here, or give the
+function a parameter for each: `(location: string) => ...` gets them one by one, as in Method 2.
 
 ```typescript
 import { Agent } from 'praisonai';
@@ -61,10 +62,13 @@ const agent = new Agent({
 await agent.start("What's the weather in Paris, France?");
 ```
 
+Do not write `(args) => args.location`: the model would be offered one argument named `args`.
+And `(query) => find(query)` gives `find` the value, not `{ query }`.
+
 ## Method 4: Your own tool definitions
 
 Put definitions in the format of OpenAI in `tools`, and the functions that do the work in
-`toolFunctions` under the same names.
+`toolFunctions` under the same names. Here a function always gets **one object** with all arguments.
 
 ```typescript
 import { Agent } from 'praisonai';

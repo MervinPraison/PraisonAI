@@ -1,6 +1,7 @@
 /** Names that moved to another file still come from the file that 1.13.0 had them in: `praisonai/<path>` is an export. */
 import { applyPromptTemplate, responseTemplateIsWrapper } from '../../../src/agent/features/templates';
 import { REFLECTION_PRESETS, resolveReflection, type ReflectionConfig } from '../../../src/agent/features/reflection';
+import { resolveSelfImprove, runSkillReviewTurn } from '../../../src/agent/features/self-improve';
 import type { SelfImproveConfig, SelfImproveMode, SkillProposal, SkillReviewPolicy, SkillReviewTrajectory } from '../../../src/agent/features/self-improve';
 import { searchKnowledge, warnOfStore, type ResolvedKnowledge } from '../../../src/agent/features/knowledge-input';
 import { summarizeAnswers } from '../../../src/agent/features/conversation-summary';
@@ -28,6 +29,15 @@ describe('deep imports of 1.13.0', () => {
     await warnOfStore({ sources: [] } as unknown as ResolvedKnowledge, 'No store', new Error('gone'));
     expect(warned).toHaveBeenCalledWith('No store: gone');
     warned.mockRestore();
+  });
+
+  it('self-improve', async () => {
+    const on = resolveSelfImprove('background');
+    expect([on.enabled, on.mode, on.policy.shouldReview({ prompt: '', response: '', toolsUsed: ['t'] })]).toEqual([true, 'background', true]);
+    const ask = async () => [{ toolName: 'skill_manage', args: { action: 'create', name: 'tea' } }];
+    const trajectory = { prompt: 'q', response: 'a', toolsUsed: ['t'] };
+    await expect(runSkillReviewTurn(on, trajectory, ask)).resolves.toMatchObject([{ action: 'create', name: 'tea' }]);
+    await expect(runSkillReviewTurn(resolveSelfImprove(false), trajectory, ask)).resolves.toEqual([]);
   });
 
   it('conversation-summary', async () => {

@@ -6,6 +6,7 @@ import type { ContextManager } from '../../context/manager';
 import type { Guardrail } from '../../guardrails';
 import { cancelledOr } from '../../llm/answer-outcome';
 import type { RulesManager } from '../../memory/rules-manager';
+import { jsonSchemaOf } from '../../schema/to-json-schema';
 import { Logger } from '../../utils/logger';
 import { completeHooks, type HookedAgent } from '../features/agent-hooks';
 import type { AgentMemory } from '../features/agent-memory';
@@ -31,9 +32,9 @@ export interface FinishHost {
   learning?: Learning;
   selfImprove?: SelfImproveConfig;
   /** Asks a model something beside the run; the agent's own unless `model` is given. */
-  ask(prompt: string, model?: string): Promise<string>;
+  ask(prompt: string, model?: string, signal?: AbortSignal): Promise<string>;
   /** Asks the agent's model with this tool and no other. */
-  askWithTool(prompt: string, tool: object): Promise<RawSkillToolCall[]>;
+  askWithTool(prompt: string, tool: object, signal?: AbortSignal): Promise<RawSkillToolCall[]>;
   /** Hears what a skill review proposed. */
   proposed(proposals: SkillProposal[]): void;
 }
@@ -67,6 +68,8 @@ export async function reflectOn(
     ],
     config,
     complete,
+    // As plain JSON Schema: the provider only asks for it, and the agent checks and reads the answer.
+    answerSchema: jsonSchemaOf(turn.outputSchema),
     signal,
     onReflection: (round) => { void Logger.debug(`Agent ${agentName} self reflection`, round); },
   });
@@ -90,7 +93,7 @@ export async function finishTurn(
     const sessionId = agent.getSessionId();
     checks ??= await import('../features/output-checks');
     if (rules) final = checks.applyRules(rules, final, agent.name, sessionId);
-    if (guardrails.length > 0) final = await checks.applyGuardrails(guardrails, final, { role: 'output', agentName: agent.name, sessionId });
+    if (guardrails.length > 0) final = await checks.applyGuardrails(guardrails, final, { role: 'output', agentName: agent.name, sessionId, signal });
   }
   if (signal?.aborted) throw cancelledOr(undefined, signal, response);
   final = await completeHooks(agent, prompt, final, withTaskContext({}, task));
@@ -99,7 +102,7 @@ export async function finishTurn(
   // From here on the turn is kept (context, memory, history, session): the
   // last point where a cancelled one can still leave nothing behind.
   if (signal?.aborted) throw cancelledOr(undefined, signal, response);
-  keepTurn(signal);
+  const beside = keepTurn(signal);
   if (context) {
     context.addUser(prompt);
     context.addAssistant(final);
@@ -111,11 +114,11 @@ export async function finishTurn(
   if (host.learning) {
     host.learning.toolCalls += toolCalls;
     learning ??= await import('../features/learning');
-    await learning.captureLearnings(host.learning, agent.name, prompt, final, host.ask);
+    await learning.captureLearnings(host.learning, agent.name, prompt, final, host.ask, beside);
   }
   if (host.selfImprove) {
     const { reviewRun } = await import('../features/self-improve');
-    await reviewRun(agent, host.selfImprove, { prompt, response: final, toolsUsed: [...toolsUsed] }, host.askWithTool, host.proposed);
+    await reviewRun(agent, host.selfImprove, { prompt, response: final, toolsUsed: [...toolsUsed] }, host.askWithTool, host.proposed, beside);
   }
   return final;
 }

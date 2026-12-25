@@ -17,7 +17,7 @@ import type {
 import { isSchemaObject } from '../../../schema/to-json-schema';
 import { toolCallInput } from '../../tool-arguments';
 import { pictureOf, withoutEmptyText } from '../image-parts';
-import { tokenUsage } from '../usage';
+import { claudeUsage, tokenUsage } from '../usage';
 import { importAISDK } from './import-ai';
 
 /**
@@ -304,15 +304,25 @@ export function extractToolCallsFromContent(content: unknown[]): ToolCall[] {
  * Normalize AI SDK usage to praisonai-ts token counts. AI SDK v5+ reports
  * `inputTokens`/`outputTokens`; v4 reported `promptTokens`/`completionTokens`.
  * The model objects of v6+ give each count as `{ total, ... }`.
+ *
+ * Before v6 the packages for Claude and Bedrock count the cache apart from the input, as
+ * their servers do, and name what was written there only in `metadata`, the `providerMetadata`.
  */
-export function toPraisonUsage(usage: any): PraisonTokenUsage | undefined {
+export function toPraisonUsage(usage: any, metadata?: any): PraisonTokenUsage | undefined {
   if (!usage) return undefined;
   const num = (v: any): number => (typeof v === 'number' && Number.isFinite(v) ? v : v?.total ? num(v.total) : 0);
   // ai 5 has `cachedInputTokens`, ai 6 and 7 `inputTokenDetails`, and their model objects `inputTokens: { cacheRead }`.
   const { inputTokens: read, outputTokens: written, inputTokenDetails: details } = usage;
-  return tokenUsage(num(read ?? usage.promptTokens), num(written ?? usage.completionTokens), {
-    cachedTokens: num(read?.cacheRead ?? details?.cacheReadTokens ?? usage.cachedInputTokens),
-    cacheWriteTokens: num(read?.cacheWrite ?? details?.cacheWriteTokens),
+  const own = metadata?.anthropic ?? metadata?.bedrock;
+  const input = num(read ?? usage.promptTokens);
+  const cachedTokens = num(read?.cacheRead ?? details?.cacheReadTokens ?? usage.cachedInputTokens ?? own?.cacheReadInputTokens);
+  const cacheWriteTokens = num(read?.cacheWrite ?? details?.cacheWriteTokens ?? own?.cacheCreationInputTokens ?? own?.usage?.cacheWriteInputTokens);
+  // v6+ says how much was not cached. A gateway may have added the cache already.
+  const apart = own && (read?.noCache ?? details?.noCacheTokens) === undefined
+    && !(own.usage?.input_tokens !== undefined && input === claudeUsage(own.usage).promptTokens);
+  return tokenUsage(input + (apart ? cachedTokens + cacheWriteTokens : 0), num(written ?? usage.completionTokens), {
+    cachedTokens,
+    cacheWriteTokens,
     reasoningTokens: num(written?.reasoning ?? usage.outputTokenDetails?.reasoningTokens ?? usage.reasoningTokens),
   });
 }
@@ -332,6 +342,7 @@ export function fromAISDKResult(result: {
   content?: unknown[];
   toolCalls?: AISDKToolCall[];
   usage?: { promptTokens: number; completionTokens: number };
+  providerMetadata?: unknown;
   finishReason?: string;
 }): GenerateTextResult {
   // Extract text from content or use text directly
@@ -349,7 +360,7 @@ export function fromAISDKResult(result: {
   }
   
   // Map usage - provide defaults if not available
-  const usage: PraisonTokenUsage = toPraisonUsage(result.usage) ?? {
+  const usage: PraisonTokenUsage = toPraisonUsage(result.usage, result.providerMetadata) ?? {
     promptTokens: 0,
     completionTokens: 0,
     totalTokens: 0
@@ -441,6 +452,7 @@ export function fromAISDKStreamChunk(chunk: {
   input?: unknown;
   finishReason?: string;
   usage?: { promptTokens: number; completionTokens: number };
+  providerMetadata?: unknown;
 }): PraisonStreamChunk | null {
   switch (chunk.type) {
     case 'text-delta':
@@ -484,7 +496,7 @@ export function fromAISDKStreamChunk(chunk: {
       return {
         type: 'finish',
         finishReason: mapFinishReason(chunk.finishReason),
-        usage: toPraisonUsage(chunk.usage)
+        usage: toPraisonUsage(chunk.usage, chunk.providerMetadata)
       };
       
     default:

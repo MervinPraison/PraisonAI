@@ -1,5 +1,7 @@
 """The two RAG schema providers: what each one accepts, refuses and maps."""
 
+import os
+
 import pytest
 
 from praisonai_code.cli.fallback_schema import BasicRAGSchema, BasicRAGSchemaProvider
@@ -47,6 +49,8 @@ def test_full_provider_leaves_cli_defaults_unset():
 
 
 def test_environment_values_are_converted(monkeypatch):
+    for name in [n for n in os.environ if n.startswith("PRAISONAI_")]:
+        monkeypatch.delenv(name)
     monkeypatch.setenv("PRAISONAI_HYBRID", "on")
     monkeypatch.setenv("PRAISONAI_TOP_K", "many")
     monkeypatch.setenv("PRAISONAI_MIN_SCORE", "0.5")

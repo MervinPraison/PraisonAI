@@ -2,11 +2,12 @@
  * Enhanced Agent - Agent with session management, provider abstraction, and tool support
  */
 
+import { askWhenNeeded } from './features/approval-gate';
 import { type LLMProvider, type ToolCall } from '../llm/providers';
-import { cancelledOr, readObject } from '../llm/answer-outcome';
+import { cancelledOr, invalidOutputError } from '../llm/answer-outcome';
 import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
 import { connectionOf } from '../llm/openaiClientOptions';
-import { providerFor, type ConnectionOptions } from '../llm/provider-for';
+import { backendFor, type ConnectionOptions } from '../llm/provider-for';
 import { setHidden } from '../utils/hidden';
 import { Session, getSessionManager, type Trace } from '../session';
 import { completeToolRounds, replayedMessages } from './features/conversation-window';
@@ -14,7 +15,7 @@ import { RepeatGuard } from './features/step-limit';
 import { planToolRound, runToolRound } from './features/tool-round';
 import { providerPort } from './loop/model-port';
 import { runLoop } from './loop/run-loop';
-import type { LoopMessage, LoopToolCall } from './loop/types';
+import type { LoopMessage, LoopToolCall, ModelReply } from './loop/types';
 import { parseToolArguments } from '../tools/agent-tools';
 import { FunctionTool, ToolRegistry, tool } from '../tools/decorator';
 import { Logger } from '../utils/logger';
@@ -68,6 +69,8 @@ export class EnhancedAgent {
   
   private provider: LLMProvider | null = null;
   private providerPromise: Promise<LLMProvider> | null = null;
+  /** The provider is the AI SDK, which checks an answer against a schema object itself. */
+  private checksSchemas = false;
   private llmModel: string;
   private readonly connection!: ConnectionOptions;
   private session: Session;
@@ -196,8 +199,9 @@ export class EnhancedAgent {
 
     if (!this.providerPromise) {
       this.providerPromise = (async () => {
-        this.provider = await providerFor(this.llmModel, this.connection);
-        return this.provider;
+        const { provider, source } = await backendFor(this.llmModel, this.connection);
+        this.checksSchemas = source === 'ai-sdk';
+        return (this.provider = provider);
       })();
     }
 
@@ -230,7 +234,7 @@ export class EnhancedAgent {
         description: t.description,
         parameters: t.parameters,
         // Called on its own object: a tool may be an instance of a class.
-        execute: (args, context) => t.execute(args, context),
+        execute: async (args: any, context: any) => t.execute(await askWhenNeeded(t.name, t, args, context), context),
       }));
     }
     return this;
@@ -266,8 +270,9 @@ export class EnhancedAgent {
       const allToolCalls: ToolCall[] = [];
       const repeats = new RepeatGuard();
 
-      const { text } = await runLoop({
-        port: providerPort(this.metered(await this.getProvider(), options.maxTokens ?? this.maxTokens, usage)),
+      const provider = this.metered(await this.getProvider(), options.maxTokens ?? this.maxTokens, usage);
+      const reply = await runLoop({
+        port: providerPort(provider, { checksSchemas: this.checksSchemas }),
         messages,
         tools: this.toolRegistry.list().length > 0 ? this.toolRegistry.getDefinitions() : undefined,
         schema,
@@ -281,8 +286,8 @@ export class EnhancedAgent {
           return this.runTools(calls, repeats, trace, run.id, signal);
         },
       }).catch((error) => { throw cancelledOr(error, signal); });
-      const structured = schema && readObject(text, false);
-      // In one piece, once it is known to be JSON; with tools the text before it was only a draft.
+      const { text, structured } = schema ? await readStructured(schema, reply) : { text: reply.text, structured: undefined };
+      // In one piece, once it is known to fit; with tools the text before it was only a draft.
       if (schema) onToken?.(text);
 
       // Add assistant message to session
@@ -331,4 +336,16 @@ export class EnhancedAgent {
   clearHistory(): void {
     this.session.clearMessages();
   }
+}
+
+/** A structured answer as JSON text and as a value. Throws when it does not fit. */
+async function readStructured(schema: any, { text, decoded, fits }: ModelReply): Promise<{ text: string; structured: any }> {
+  // The provider took the quotes off a single string.
+  const json = decoded ? JSON.stringify(text) : text;
+  // What the AI SDK has checked it also transformed: that need not fit again.
+  if (fits) return { text: json, structured: JSON.parse(json) };
+  const { checkAnswer } = await import('../schema/check-answer');
+  const checked = await checkAnswer(schema, json);
+  if ('problem' in checked) throw invalidOutputError(checked.problem, json);
+  return { text: checked.text, structured: checked.value };
 }

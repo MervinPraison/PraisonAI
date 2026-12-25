@@ -3,6 +3,7 @@
  * answers it reads. {@link runToolCalls} is the whole way of a call, top to bottom.
  */
 import type { ApprovalManager } from '../../ai/tool-approval';
+import { MODEL_FAILURE, modelErrorIn } from '../../errors-base';
 import { wait } from '../../llm/retry';
 import { parseToolArguments } from '../../tools/agent-tools';
 import type { ToolContext } from '../../tools/decorator';
@@ -115,10 +116,10 @@ export async function runToolCalls(
     call.announced = true;
   };
   // `ok` is said, never guessed: a tool that failed with a message reads like one that succeeded with it.
-  const answer = ({ at, id, name, args }: Call, ok: boolean, content: string): undefined => {
+  const answer = ({ at, id, name, args }: Call, ok: boolean, content: string, failure?: unknown): undefined => {
     answers[at] = { role: 'tool', tool_call_id: id, name, content };
     if (record) record[at] = { callId: id, name, args, ok, output: content };
-    onEvent?.({ type: 'tool_result', callId: id, name, ok, output: content });
+    onEvent?.({ type: 'tool_result', callId: id, name, ok, output: content, ...(failure !== undefined && { [MODEL_FAILURE]: failure }) });
     return undefined;
   };
   const failed = async (call: Call, error: any): Promise<void> => {
@@ -127,7 +128,7 @@ export async function runToolCalls(
     // Every result has its call before it, also when the arguments could not be read.
     if (!call.announced) announce(call);
     // A tool can throw anything, also a text or nothing at all.
-    answer(call, false, `Error: ${String(error?.message || (typeof error !== 'object' && error) || 'Unknown error')}`);
+    answer(call, false, `Error: ${String(error?.message || (typeof error !== 'object' && error) || 'Unknown error')}`, modelErrorIn(error));
   };
 
   const begin = async (at: number): Promise<(() => Promise<void>) | undefined> => {
@@ -300,7 +301,7 @@ export function invokeTool(
     const fn = toolFunction(host, name, turn)!;
     const tool = toolObjects.get(fn);
     const handoff = handoffTools.get(fn);
-    const input = place ? await askBeforePlacing(tool, args, { agentName: host.agent.name, signal }) : args;
+    const input = place ? await askBeforePlacing(name, tool, args, { agentName: host.agent.name, signal, toolCallId: callId }) : args;
     const here = handoff
       ? () => host.handOff(handoff, input, turn, signal)
       : async () => (tool ? fn(input, contextOf(host, input, signal, callId)) : fn(input));

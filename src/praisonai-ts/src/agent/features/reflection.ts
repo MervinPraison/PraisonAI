@@ -85,11 +85,13 @@ export interface RunReflectionLoopOptions {
   messages: ReflectionMessage[];
   config: ReflectionConfig;
   /**
-   * Ask the model for a completion of `messages`. When `schema` is given the
-   * call is for the structured critique; the Agent may honour it with
-   * response_format or ignore it and rely on the prompt.
+   * Ask the model for a completion of `messages`. A critique comes with a `schema`,
+   * and so does a new answer when there is an `answerSchema`; the Agent may honour
+   * it with response_format or ignore it and rely on the prompt.
    */
   complete: (messages: ReflectionMessage[], schema?: Record<string, unknown>) => Promise<string>;
+  /** What a new answer has to fit, as JSON Schema. */
+  answerSchema?: Record<string, unknown>;
   /** Ends the loop when it aborts. */
   signal?: AbortSignal;
   /** Observer for each critique (Python's `display_self_reflection`). */
@@ -118,7 +120,8 @@ export async function runReflectionLoop(opts: RunReflectionLoopOptions): Promise
       // Python: a failed critique is recorded, counted, and the loop moves on.
       messages.push({ role: 'assistant', content: 'Self Reflection failed.' });
       count++;
-      if (count >= config.maxIterations) return { response, rounds };
+      // Asked this way round, a limit that is no number ends the loop too.
+      if (!(count < config.maxIterations)) return { response, rounds };
       continue;
     }
     rounds.push({ ...output, response });
@@ -127,10 +130,14 @@ export async function runReflectionLoop(opts: RunReflectionLoopOptions): Promise
 
     // Only consider satisfactory after the minimum number of reflections.
     if (output.satisfactory === 'yes' && count >= config.minIterations - 1) return { response, rounds };
-    if (count >= config.maxIterations - 1) return { response, rounds };
+    if (!(count < config.maxIterations - 1)) return { response, rounds };
 
     messages.push({ role: 'user', content: REGENERATE_PROMPT });
-    response = await complete(messages);
+    response = await complete(messages, opts.answerSchema).catch((error) => {
+      // Cut or refused: text that does not fit, which costs the run no more than its improvement.
+      if (opts.answerSchema && !opts.signal?.aborted && /^(TOKEN_LIMIT|REFUSED)$/.test(error?.code)) return String(error.partialText ?? '');
+      throw error;
+    });
     messages.push({ role: 'assistant', content: response });
     count++;
   }

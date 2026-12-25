@@ -4,6 +4,7 @@ import { createOpenAI } from '@ai-sdk/openai';
 import { Agent, createProvider, tool } from '../../../src';
 import { EnhancedAgent } from '../../../src/agent/enhanced';
 import { OpenAIService } from '../../../src/llm/openai-service';
+import { Logger } from '../../../src/utils/logger';
 
 let server: ModelServer;
 beforeAll(async () => { server = await startModelServer(); });
@@ -63,6 +64,44 @@ it('sends none to a reasoning model that takes one only without reasoning, and 0
   expect(plain).not.toHaveProperty('temperature');
   expect(plain).not.toHaveProperty('reasoning_effort');
   expect(chosen).toMatchObject({ temperature: 0.7, reasoning_effort: 'none' });
+});
+
+describe('a temperature that turns reasoning off', () => {
+  let warn: jest.SpyInstance;
+  beforeEach(() => { warn = jest.spyOn(Logger, 'warnAlways').mockResolvedValue(undefined); });
+  afterEach(() => warn.mockRestore());
+  const said = () => warn.mock.calls.map(([text]) => String(text)).filter((text) => text.includes('reasoning is off'));
+  const luna = { model: 'gpt-6-luna', tools: undefined };
+
+  it('is said once for each agent, also for the temperature of one call', async () => {
+    server.setScript(() => ({ text: 'ok' }));
+    const agent = make({ name: 'Ada', llm: { model: 'gpt-6-luna', temperature: 0.7 }, tools: undefined });
+    await agent.chat('q');
+    await agent.chat('q');
+    expect(said()).toEqual([expect.stringContaining('Agent Ada: gpt-6-luna')]);
+    const other = make(luna);
+    await other.chat('q');
+    expect(said()).toHaveLength(1);
+    await other.chat('q', { temperature: 0.2 });
+    expect(said()).toHaveLength(2);
+  });
+
+  it('is not said when something else decides, or nothing changes', async () => {
+    server.setScript(() => ({ text: 'ok' }));
+    await make(luna).chat('q');
+    await make({ ...luna, reasoningEffort: 'off' }).chat('q', { temperature: 0.7 });
+    await make({ ...luna, tools: [weather] }).chat('q', { temperature: 0.7 }); // the tools turn it off
+    await make({ ...luna, model: 'gpt-4o-mini' }).chat('q', { temperature: 0.7 });
+    await make({ ...luna, model: 'o3-mini' }).chat('q', { temperature: 0.7 });
+    expect(said()).toEqual([]);
+  });
+
+  it('is said with tools on the Responses API, where they do not turn it off', async () => {
+    server.setScript(() => ({ text: 'ok' }));
+    await make({ llm: { model: 'gpt-6-luna', api: 'responses', temperature: 0.7 } }).chat('q');
+    expect(server.requests[0].body.reasoning).toMatchObject({ effort: 'none' });
+    expect(said()).toHaveLength(1);
+  });
 });
 
 it('does the same for an AI SDK model', async () => {

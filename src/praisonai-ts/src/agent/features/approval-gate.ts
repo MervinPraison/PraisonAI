@@ -3,6 +3,7 @@
  */
 import {
   ApprovalManager,
+  approvedArguments,
   createCLIApprovalPrompt,
   getApprovalManager,
   type ToolApprovalDetails,
@@ -52,14 +53,25 @@ const approvedCalls = new WeakSet<object>();
 export const wasApproved = (args: object): boolean => approvedCalls.has(args);
 
 /**
+ * Ask about a call of a tool that has `needsApproval` as the AI SDK has it: a
+ * value, or a function of the arguments. Tools of this SDK ask themselves.
+ * Gives the arguments to run the call with; throws on a refusal.
+ */
+export async function askWhenNeeded<T>(name: string, tool: Record<string, any>, args: T, context?: Record<string, any>): Promise<T> {
+  if (!tool.needsApproval || typeof tool.toOpenAITool === 'function' || context?.approved === true) return args;
+  const needed = typeof tool.needsApproval !== 'function' || await tool.needsApproval(args, { messages: [], ...context });
+  return needed ? approvedArguments({ toolName: name, input: args, reason: `Tool '${name}' requires approval` }, context) : args;
+}
+
+/**
  * A tool with `approval` asks in its own `execute()`, which a command of
  * `toolsRunOn` takes the place of: ask before the place is chosen. Gives the
  * arguments to run it with.
  */
-export async function askBeforePlacing(tool: object | undefined, args: Record<string, unknown>, context: object): Promise<Record<string, unknown>> {
+export async function askBeforePlacing(name: string, tool: object | undefined, args: Record<string, unknown>, context: object): Promise<Record<string, unknown>> {
   const { needsApproval, askFirst } = (tool ?? {}) as { needsApproval?: unknown; askFirst?(args: object, context: object): Promise<Record<string, unknown>> };
-  if (!needsApproval || !askFirst || wasApproved(args)) return args;
-  const allowed = await askFirst.call(tool, args, context);
+  if (!needsApproval || wasApproved(args)) return args;
+  const allowed = askFirst ? await askFirst.call(tool, args, context) : await askWhenNeeded(name, tool!, args, context);
   approvedCalls.add(allowed);
   return allowed;
 }

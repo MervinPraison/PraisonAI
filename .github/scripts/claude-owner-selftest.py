@@ -500,8 +500,8 @@ class OwnerClaudeTest(unittest.TestCase):
         self.assertEqual(len(self.calls()), 1)
 
     def test_review_quota_default_and_lookup_failure(self):
-        self.assertIn("vars.CLAUDE_MAX_DAILY_PR_REVIEWS || '75'", WORKFLOW.read_text())
-        ids = [str(3000 + i) for i in range(75)]
+        self.assertIn("vars.CLAUDE_MAX_DAILY_PR_REVIEWS || '500'", WORKFLOW.read_text())
+        ids = [str(3000 + i) for i in range(500)]
         env = dict(GITHUB_EVENT_NAME="pull_request", GH_DAILY_RUN_IDS="\n".join(ids[:-1]))
         self.run_handler("review-pr", "prepare", **env)
         self.assertNotIn("skip=true", (self.root / "output").read_text())
@@ -510,7 +510,17 @@ class OwnerClaudeTest(unittest.TestCase):
         result = self.run_handler("review-pr", "prepare", GH_JOBS_FAILURE="1", **env)
         self.assertIn("Could not verify", result.stdout)
         result = self.run_handler("review-pr", "prepare", **env)
-        self.assertIn("75/75 pull_request runs", result.stdout)
+        self.assertIn("500/500 pull_request runs", result.stdout)
+
+    def test_review_quota_checks_at_most_25_runs(self):
+        ids = [str(3000 + i) for i in range(500)]
+        env = dict(GITHUB_EVENT_NAME="pull_request", GH_DAILY_RUN_IDS="\n".join(ids))
+        self.run_handler("review-pr", "prepare", GH_STEPS=json.dumps({ids[0]: []}), **env)
+        self.assertNotIn("skip=true", (self.root / "output").read_text())
+        (self.root / "gh.jsonl").write_text("")
+        result = self.run_handler("review-pr", "prepare", GH_STEPS=json.dumps({ids[150]: []}), **env)
+        self.assertIn("500/500 pull_request runs", result.stdout)
+        self.assertEqual(sum("/jobs?" in " ".join(call) for call in self.calls()), 25)
 
     def test_pull_request_daily_limit_and_review_dedupe(self):
         out_path = self.root / "output"
@@ -609,6 +619,57 @@ class OwnerClaudeTest(unittest.TestCase):
         res_moved = self.run_handler("fix-pr", "publish-fix", cwd=self.publisher, expected=1, PR_HEAD=self.base)
         self.assertIn("PR head changed", res_moved.stderr)
         self.assertEqual(self.git("rev-parse", "contributor", cwd=self.origin).strip(), self.pr_head)
+
+
+class PickOAuthTokenTest(unittest.TestCase):
+    REPLIES = {
+        "good": (0, "OK"),
+        "limited": (1, "You've hit your limit \u00b7 resets 1:21pm (UTC)"),
+        "quiet": (0, "You've hit your limit \u00b7 resets 1:21pm (UTC)"),
+        "revoked": (1, "Failed to authenticate. API Error: 401 OAuth token has been revoked."),
+        "busy": (1, "API Error: 529 Overloaded."),
+    }
+
+    def pick(self, *tokens, active="", expected=0):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            program = root / "claude"
+            program.write_text(
+                f"#!{sys.executable}\nimport os, sys\n"
+                f"code, text = {self.REPLIES!r}[os.environ['CLAUDE_CODE_OAUTH_TOKEN'].split('-')[0]]\n"
+                "assert sys.argv[sys.argv.index('--model') + 1] == 'claude-opus-5-6'\n"
+                "print(text)\nraise SystemExit(code)\n"
+            )
+            program.chmod(0o755)
+            names = ("CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_B", "CLAUDE_CODE_OAUTH_TOKEN_C")
+            result = subprocess.run(
+                ["bash", str(SCRIPT.with_name("oauth-pick-token.sh"))],
+                env={"PATH": f"{root}{os.pathsep}{os.environ['PATH']}", "GITHUB_OUTPUT": str(root / "output"),
+                     "CLAUDE_OAUTH_ACTIVE": active, **dict(zip(names, tokens))},
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, expected, result.stderr + result.stdout)
+            for token in filter(None, tokens):
+                self.assertNotIn(token, result.stdout + result.stderr)
+            if expected:
+                return None
+            lines = (root / "output").read_text().splitlines()
+            return lines[1], lines[3].removeprefix("slot=")
+
+    def test_backup_takes_over_when_the_preferred_token_cannot_run(self):
+        self.assertEqual(self.pick("good-a", "good-b"), ("good-a", "primary"))
+        for state in ("limited", "quiet", "revoked", "busy"):
+            self.assertEqual(self.pick(f"{state}-a", "good-b"), ("good-b", "secondary"))
+        self.assertEqual(self.pick("limited-a", "revoked-b", "good-c"), ("good-c", "tertiary"))
+        self.assertEqual(self.pick("good-a", "good-b", active="secondary"), ("good-b", "secondary"))
+        self.assertEqual(self.pick("good-a", "limited-b", active="secondary"), ("good-a", "primary"))
+
+    def test_a_limited_token_is_preferred_to_a_revoked_one(self):
+        self.assertEqual(self.pick("limited-a", "limited-b"), ("limited-a", "primary-unprobed"))
+        self.assertEqual(self.pick("revoked-a", "limited-b"), ("limited-b", "secondary-unprobed"))
+        self.assertEqual(self.pick("limited-a", "busy-b"), ("busy-b", "secondary-unprobed"))
+        self.assertEqual(self.pick("revoked-a", "revoked-b"), ("revoked-a", "primary-unprobed"))
+        self.pick("", "", expected=1)
 
 
 class ClaudeWorkflowRoutingTest(unittest.TestCase):

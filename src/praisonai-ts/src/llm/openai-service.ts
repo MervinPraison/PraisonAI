@@ -6,7 +6,9 @@ import { checkModelRequest } from '../model-harness/guard';
 import { cancelledOr, readUntilFinished, refusedError, spokenText, tokenLimitError } from './answer-outcome';
 import { askedOf, OpenAIFetchClient, type ChatClient, type OpenAIApi } from './openai-fetch';
 import { nameModel } from './model-error';
+import { LLMError } from '../errors-base';
 import { createChat } from './chat-request';
+import { unwrappedText, withObjectRoot } from '../schema/object-root';
 import { activeTracer } from '../trace/active';
 import { ToolCallCollector } from './tool-call-collector';
 import { openAIToolCalls } from './tool-arguments';
@@ -318,7 +320,6 @@ export class OpenAIService {
 
     // Lazy initialization of client
     private async getClient(): Promise<ChatClient> {
-        checkModelRequest(this.model);
         if (!this.client) {
             const { baseURL, api, fetch, dangerouslyAllowBrowser } = this.options;
             const apiKey = resolveOpenAIApiKey(this.options.apiKey, baseURL || undefined);
@@ -370,10 +371,12 @@ export class OpenAIService {
      */
     private async request<T>(call: ChatCall, failed: string, read: (answer: LLMResponse) => T): Promise<T> {
         const streaming = Boolean(call.onToken);
-        await (streaming
-            ? Logger.debug('Starting chat stream...', { model: this.model, messageCount: call.messages.length })
-            : Logger.startSpinner(call.onePrompt ? 'Generating text with OpenAI...' : 'Generating chat response...'));
         try {
+            // Before the first await: after it, the stack no longer leads to the code that asked, which a blocked request names.
+            checkModelRequest(this.model);
+            await (streaming
+                ? Logger.debug('Starting chat stream...', { model: this.model, messageCount: call.messages.length })
+                : Logger.startSpinner(call.onePrompt ? 'Generating text with OpenAI...' : 'Generating chat response...'));
             const answer = await this.ask(call);
             const result = read(answer);
             if (!streaming) await Logger.stopSpinner(true);
@@ -393,13 +396,21 @@ export class OpenAIService {
         const messages = call.messages.map(convertToOpenAIMessage);
         const tools = call.tools?.map(convertToOpenAITool);
         const client = await this.getClient();
+        let format = call.responseFormat;
+        let wrapped = false;
+        // Text that is shown as it comes cannot be unwrapped. An agent does not stream a structured answer.
+        if (format?.type === 'json_schema' && !onToken) {
+            const root = withObjectRoot(format.json_schema.schema);
+            ({ wrapped } = root);
+            if (wrapped) format = { ...format, json_schema: { ...format.json_schema, schema: root.schema } };
+        }
         const params = {
             model: this.model,
             ...this.samplingParams(call.temperature, Boolean(tools?.length)),
             messages,
             tools,
             tool_choice: call.tool_choice,
-            ...(call.responseFormat ? { response_format: call.responseFormat } : {})
+            ...(format ? { response_format: format } : {})
         };
 
         if (onToken) {
@@ -420,8 +431,8 @@ export class OpenAIService {
         // Words of refusal are an answer, but not one that a schema can check.
         const finishReason = message?.refusal && call.responseFormat ? 'content_filter' : finish_reason;
         this.reportFinish(finishReason, onFinish);
-        if (!message && !onToken) throw new Error('No response from OpenAI');
-        const content = spokenText(message);
+        if (!message && !onToken) throw new LLMError('No response from OpenAI');
+        const content = wrapped ? unwrappedText(spokenText(message)) : spokenText(message);
         if (content) onToken?.(content);
         if (onToolCall) for (const toolCall of message?.tool_calls ?? []) onToolCall(toolCall);
         return {
@@ -488,7 +499,7 @@ export class OpenAIService {
                 if (content || tool_calls) return content;
                 if (finishReason === 'length') throw tokenLimitError();
                 if (finishReason === 'content_filter') throw refusedError();
-                throw new Error('No content in response from OpenAI');
+                return '';
             });
     }
 

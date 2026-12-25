@@ -149,6 +149,12 @@ export async function settleAll<T>(work: ReadonlyArray<Promise<T>>): Promise<T[]
 
 // --------------------------------------------------------------------- members
 
+/** Whether the turns of this agent print their answer. A backend or a runtime gives it back without printing. */
+export function showsItsAnswer(agent: Agent): boolean {
+  const { print, report } = agent['_output'] ?? {};
+  return Boolean(report || (print && !agent['_managedBackend'] && !agent['_runtime']));
+}
+
 /** One turn of a member: it stops with the run or on its own signal, and what it reports is tagged with `source`. */
 export async function startMember(
   agent: Agent,

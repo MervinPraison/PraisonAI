@@ -281,3 +281,30 @@ it.each(['Hi.', ''])('a tool call that nobody offered is no answer (text: %j)', 
     expect(await agent({ tools: undefined, stream }).start('go')).toBe(text);
   }
 });
+
+it.each([true, false])('a team prints an answer once (stream: %s)', async (stream) => {
+  onTerminal(true);
+  const loud = agent({ stream, tools: undefined });
+  const quiet = agent({ stream, tools: undefined, verbose: false });
+  const run = (tasks: any[], output?: 'verbose') => {
+    out = '';
+    server.setScript([{ text: 'One.' }, { text: '{"n":2}' }, { text: 'Three.' }, { text: 'Four.' }]);
+    return new AgentTeam({ agents: [loud], tasks }).start(undefined, { output });
+  };
+  const count = (text: string) => out.split(text).length - 1;
+
+  await run([
+    { description: 'a', agent: loud },
+    { description: 'b', agent: loud, output: { type: 'object', properties: { n: { type: 'number' } } } },
+    { description: 'c', agent: quiet },
+    { description: 'd', agent: loud, guardrail: () => [true, 'Changed.'] },
+    { description: 'e', handler: () => 'Five.' },
+  ]);
+  expect(['One.', '{"n":2}', 'Three.', 'Changed.', 'Five.'].map(count)).toEqual([1, 1, 1, 1, 1]);
+
+  // Where the agents print nothing, the team does.
+  onTerminal(false);
+  const silent = agent({ stream, tools: undefined });
+  await run([{ description: 'a', agent: silent }], 'verbose');
+  expect(count('One.')).toBe(1);
+});

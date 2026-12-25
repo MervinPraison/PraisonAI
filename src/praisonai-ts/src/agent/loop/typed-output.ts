@@ -19,6 +19,7 @@ export interface AgentAnswerOptions<TSchema> extends Omit<AgentStreamOptions, 'o
   /**
    * What the answer has to be, or what this call prints:
    * - a schema (zod, another Standard Schema or a JSON Schema): the call gives the checked value, e.g. `{ output: z.object({ age: z.number() }) }`.
+   *   An answer that does not fit throws, unless `maxGuardrailRetries` of the Agent lets the model try again.
    * - a preset name or a file name: the call prints or saves the text and gives it back, e.g. `{ output: 'silent' }`.
    */
   output: TSchema;

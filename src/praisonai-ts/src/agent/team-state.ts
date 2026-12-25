@@ -306,15 +306,18 @@ export abstract class TeamState {
   private usage(): UsageTotals {
     const totals = new UsageTotals(this._coordinatorUsage);
     const agents = [...this.team.agents, ...this.team.tasks.flatMap(({ agent, assignedAgent, task }) => [agent, assignedAgent, task?.agent])];
-    for (const agent of new Set<Partial<Agent> | undefined>(agents)) {
+    const counted = new Set<Partial<Agent> | undefined>(agents);
+    for (const agent of counted) {
       if (agent?.usageDetails) totals.add(agent.name ?? 'Agent', agent.usageDetails);
+      // The loop goes on to what is added here.
+      agent?.handoffs?.forEach(({ targetAgent }) => counted.add(targetAgent as Partial<Agent>));
     }
     return totals;
   }
 
   /**
-   * Tokens, model calls and cost of the agents of this team so far, in total, by
-   * model and by agent. An agent's work outside this team is included.
+   * Tokens, model calls and cost of the agents of this team, and of those they can hand
+   * off to, so far: in total, by model and by agent. An agent's work outside this team is included.
    */
   getTokenUsageSummary(): TeamUsageSummary {
     return summariseTeamUsage(this.usage());

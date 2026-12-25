@@ -1325,7 +1325,7 @@ class PermissionManager:
         contents: bool = True,
         call_targets: tuple = (),
         consume: bool = True,
-        root: Optional[str] = None,
+        root: "str | Sequence[str] | None" = None,
         ask_secrets: bool = True,
     ) -> Optional[PermissionAction]:
         """Return the action that approvals, rules and the secret default give a read.
@@ -1345,7 +1345,8 @@ class PermissionManager:
                 answers an ask, and rules matching one are left to the caller.
             consume: Whether a matching one-time approval is used up.
             root: Directory the tool resolves relative paths against, when it is
-                not the current directory.
+                not the current directory. May be several, when rules can be
+                relative to more than one.
             ask_secrets: Whether secret files that no rule covers ask.
         """
         agent = agent_name or self.agent_name
@@ -1383,7 +1384,7 @@ class PermissionManager:
         agent_name: Optional[str] = None,
         *,
         call_targets: tuple = (),
-        root: Optional[str] = None,
+        root: "str | Sequence[str] | None" = None,
     ) -> Callable[[str], bool]:
         """Return a check for the files that a permitted search finds by itself.
 
@@ -1396,7 +1397,7 @@ class PermissionManager:
         from ..tools.path_safety import resolve_path
 
         agent = agent_name or self.agent_name
-        named = {resolve_path(p, base) for p in paths for base in self._read_bases(root)}
+        named = {resolve_path(p, base) for p in paths for base in self._all_read_bases(root)}
         named = {p for p in named if not os.path.isdir(p)}
         secret_globs = self._secret_globs(paths, root)
         with self._lock:
@@ -1462,7 +1463,7 @@ class PermissionManager:
         """
         globs = []
         for path in filter(is_secret_path, paths):
-            for base in self._read_bases(root):
+            for base in self._all_read_bases(root):
                 for parent in ["", *(p for p in paths if path.startswith(os.path.join(p, "")))]:
                     name = path[len(os.path.join(parent, "")):]
                     folder = os.path.join(base, os.path.expanduser(parent))
@@ -1483,7 +1484,7 @@ class PermissionManager:
 
         files = []
         for path in paths:
-            for base in self._read_bases(root):
+            for base in self._all_read_bases(root):
                 try:
                     files += [(path, f) for f in path_spellings(path, base)]
                 except (OSError, ValueError):  # not a usable path on this system
@@ -1562,6 +1563,35 @@ class PermissionManager:
         if ext is None:
             return None
         return self.check(ext, agent_name)
+
+    def _all_read_bases(self, root: "str | Sequence[str] | None") -> List[str]:
+        """:meth:`_read_bases` of every folder in *root*, which may be one or several."""
+        roots = root if isinstance(root, (list, tuple)) else (root,)
+        return list(dict.fromkeys(base for r in roots for base in self._read_bases(r)))
+
+    def is_file_denied(self, target: str, root: str, agent_name: Optional[str] = None) -> bool:
+        """Return ``True`` if the file that a tool working in *root* writes is denied.
+
+        *target* is ``<prefix>:<path>``. :meth:`check` compares the path as it is
+        written, this compares each spelling of it as seen from *root*. A rule that
+        matches *target* itself was weighed there. Uses up no one-time decision.
+        """
+        from ..tools.path_safety import path_spellings
+
+        agent = agent_name or self.agent_name
+        prefix, _, path = target.partition(":")
+        with self.preview():
+            spelled = [f"{prefix}:{form}" for forms in path_spellings(path, root) for form in forms]
+            for result in (self.check(t, agent) for t in spelled):
+                if result.action == PermissionAction.DENY and not (result.rule and result.rule.matches(target)):
+                    return True
+            for rule in self._rules:
+                if rule.action == PermissionAction.DENY and not rule.matches(target) and not (
+                        rule.agent_name and agent and rule.agent_name != agent):
+                    resolved = self._resolve_rule_directory(rule)
+                    if resolved is not rule and any(resolved.matches(t) for t in spelled):
+                        return True
+        return False
 
     def suggest_scope_pattern(self, target: str) -> str:
         """Suggest a reusable command-prefix pattern for a shell ``target``.

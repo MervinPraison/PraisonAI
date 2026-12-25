@@ -224,8 +224,7 @@ async function* toChunks(events: AsyncIterable<any>, kept: KeptOutput, asked: As
       yield chunk({}, finishReason(answer, calls.size > 0), { id: response.id, model: response.model, usage: toUsage(response.usage) });
     } else {
       const error = errorIn(event);
-      // No status: what has begun to arrive is not asked for again.
-      if (error) throw toModelError(new APIError(undefined, error, undefined, undefined), asked);
+      if (error) throw failure(error, asked);
     }
   }
 }

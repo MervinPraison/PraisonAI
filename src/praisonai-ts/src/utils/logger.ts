@@ -123,12 +123,14 @@ function strftime(date: Date, format: string): string {
     });
 }
 
-const LOGGER_FILE_RE = /[\\/]utils[\\/]logger\.(?:ts|js|mjs|cjs)$/;
+/** The functions between {@link captureCallSite} and the code that logs. */
+const LOGGER_FUNCTION_RE = /^(?:.+\.)?(?:captureCallSite|getLogger|log|debug|info|warn|warnAlways|warning|error)(?: \[as .+\])?$/;
 const STACK_FRAME_RE = /^at (?:(.+?) \()?(.+?):(\d+):(\d+)\)?$/;
 
 /**
- * Locate the first stack frame outside this file, the way Python fills
- * `record.module` / `funcName` / `lineno` from the caller's frame. Only used
+ * Locate the first stack frame outside the logger, the way Python fills
+ * `record.module` / `funcName` / `lineno` from the caller's frame. The logger is
+ * known by its functions: the ESM build puts this code in one file with others. Only used
  * when a formatter is installed, so plain logging pays nothing for it.
  */
 function captureCallSite(): Pick<LogRecord, 'module' | 'function' | 'line'> | undefined {
@@ -136,6 +138,7 @@ function captureCallSite(): Pick<LogRecord, 'module' | 'function' | 'line'> | un
     if (!stack) {
         return undefined;
     }
+    let loggerFile: string | undefined;
     for (const raw of stack.split('\n').slice(1)) {
         const frame = raw.trim();
         const match = STACK_FRAME_RE.exec(frame);
@@ -143,7 +146,8 @@ function captureCallSite(): Pick<LogRecord, 'module' | 'function' | 'line'> | un
             continue;
         }
         const [, fn, file, lineNo] = match;
-        if (LOGGER_FILE_RE.test(file) || file.startsWith('node:') || file === '<anonymous>') {
+        loggerFile ??= file;
+        if ((file === loggerFile && LOGGER_FUNCTION_RE.test(fn ?? '')) || file.startsWith('node:') || file === '<anonymous>') {
             continue;
         }
         const base = file.split(/[\\/]/).pop() ?? file;
@@ -359,6 +363,14 @@ export class Logger {
     /** Whether lines that are no warning, which go to stdout, are left out. */
     private static get silent(): boolean {
         return this.allowed !== 'all';
+    }
+
+    /** `--verbose` of the command line. @internal */
+    static showDetails = false;
+
+    /** Whether a line comes with all details: at debug level, or for a formatter, which has a field for them. @internal */
+    static get detailed(): boolean {
+        return this.showDetails || this.level === LogLevel.DEBUG || this.formatter !== null;
     }
 
     static setPretty(pretty: boolean): void {

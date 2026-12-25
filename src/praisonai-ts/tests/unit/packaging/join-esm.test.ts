@@ -33,6 +33,8 @@ describe('joining the ES modules', () => {
     fs.mkdirSync(esm);
     fs.writeFileSync(path.join(esm, 'package.json'), '{"type":"module","sideEffects":false}');
     for (const [file, code] of Object.entries(ESM)) fs.writeFileSync(path.join(esm, file), code);
+    // tsc wrote these two, and the script puts its own in their place.
+    for (const file of ['index.js', 'core.js']) fs.writeFileSync(path.join(dist, file), '');
     execFileSync(process.execPath, [SCRIPT, esm]);
   });
   afterAll(() => fs.rmSync(dist, { recursive: true }));
@@ -79,4 +81,24 @@ describe('joining the ES modules', () => {
     expect(index).toContain("from(() => require('./memory.js'), 'Memory');");
     expect(fs.readFileSync(path.join(dist, 'core.js'), 'utf8')).toContain("from(() => require('./team.js'), 'Team');");
   });
+});
+
+describe('npm run build:esm alone', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'praison-esm-only-'));
+  const own = path.resolve(__dirname, '..', '..', '..');
+  afterAll(() => fs.rmSync(root, { recursive: true }));
+
+  it('works without a CommonJS build, and has whole types', () => {
+    for (const name of ['package.json', 'tsconfig.json', 'tsconfig.esm.json', 'scripts']) fs.cpSync(path.join(own, name), path.join(root, name), { recursive: true });
+    fs.symlinkSync(path.join(own, 'node_modules'), path.join(root, 'node_modules'));
+    fs.mkdirSync(path.join(root, 'src'));
+    fs.writeFileSync(path.join(root, 'src', 'agent.ts'), 'export class Agent { name = "a"; }\n');
+    for (const entry of ['index', 'core', 'mobile']) fs.writeFileSync(path.join(root, 'src', `${entry}.ts`), "export { Agent } from './agent';\n");
+    execFileSync('npm', ['run', 'build:esm'], { cwd: root, stdio: 'pipe' });
+
+    expect(fs.readdirSync(path.join(root, 'dist')).sort()).toEqual(['esm', 'mobile.native.js']);
+    expect(fs.readFileSync(path.join(root, 'dist', 'esm', 'agent.d.ts'), 'utf8')).toContain('class Agent');
+    expect(execFileSync(process.execPath, ['--input-type=module', '-e', "console.log(new (await import('./dist/esm/index.js')).Agent().name)"],
+      { cwd: root, encoding: 'utf8' })).toBe('a\n');
+  }, 60000);
 });

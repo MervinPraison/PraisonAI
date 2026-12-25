@@ -2,6 +2,7 @@
 import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
 import { EnhancedAgent, type EnhancedAgentConfig } from '../../../src/agent/enhanced';
 import { tool } from '../../../src/tools/decorator';
+import { z } from 'zod';
 
 let server: ModelServer;
 beforeAll(async () => { server = await startModelServer([]); });
@@ -126,6 +127,32 @@ describe('outputSchema', () => {
     const result = await agent.chat('2 + 1?', place === 'call' ? { outputSchema } : {});
     expect(result).toMatchObject({ text: '{"sum":3}', structured: { sum: 3 } });
     expect(sent()[0].body.response_format?.type).toBe('json_schema');
+  });
+
+  // The built-in client, and the AI SDK.
+  describe.each(['openai/gpt-4o-mini', 'openai-compatible/gpt-4o-mini'])('with %s', (llm) => {
+    beforeAll(() => { (globalThis as any).AI_SDK_LOG_WARNINGS = false; });
+    afterAll(() => { delete (globalThis as any).AI_SDK_LOG_WARNINGS; });
+
+    it.each(['Ada', '123', 'true', '{"a":1}'])('gives the string %s as a string, and as JSON text', async (word) => {
+      start([{ text: JSON.stringify(word) }]);
+      expect(await agentWith({ llm, outputSchema: { type: 'string' } }).chat('who?')).toMatchObject({ text: JSON.stringify(word), structured: word });
+    });
+
+    it('throws when the answer does not fit, and keeps it out of the session', async () => {
+      for (const schema of [outputSchema, z.object({ sum: z.number() })]) {
+        start([{ text: '{"total":3}' }]);
+        const agent = agentWith({ llm, outputSchema: schema });
+        await expect(agent.chat('2 + 1?')).rejects.toMatchObject({ code: 'INVALID_OUTPUT', partialText: '{"total":3}' });
+        expect(agent.getSession().messages.map(({ role }) => role)).toEqual(['user']);
+      }
+    });
+
+    it('gives what a zod schema makes of the answer', async () => {
+      start([{ text: '{"sum":3}' }]);
+      const schema = z.object({ sum: z.number().transform(String), unit: z.string().default('m') });
+      expect((await agentWith({ llm, outputSchema: schema }).chat('2 + 1?')).structured).toEqual({ sum: '3', unit: 'm' });
+    });
   });
 });
 

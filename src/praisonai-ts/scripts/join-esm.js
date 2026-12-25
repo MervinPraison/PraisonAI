@@ -254,7 +254,9 @@ async function joinModules(root, modules) {
 
 async function main(root) {
   const modules = await readModules(root);
-  for (const entry of ['index.js', 'core.js']) writeLazyIndex(path.dirname(root), entry, modules);
+  // After `build:esm` alone there is no CommonJS build to write an index for.
+  const dist = path.dirname(root);
+  for (const entry of ['index.js', 'core.js']) if (fs.existsSync(path.join(dist, entry))) writeLazyIndex(dist, entry, modules);
   await joinModules(root, modules);
 }
 

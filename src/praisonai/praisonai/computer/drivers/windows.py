@@ -18,7 +18,6 @@ from __future__ import annotations
 import ctypes
 import logging
 import sys
-import threading
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -31,7 +30,7 @@ from praisonaiagents.computer.protocols import (
     NormPoint,
 )
 from praisonai.computer.actionability import ActionabilityGate
-from praisonai.computer.drivers.base import BaseComputerDriver
+from praisonai.computer.drivers.base import LayoutFencedDriver
 from praisonai.computer.preemption import DEFAULT_SYNTHETIC_EVENT_TAG
 from praisonai.computer.privacy import redact_a11y_tree
 
@@ -279,7 +278,7 @@ class PerMonitorDpiContext:
         self.active = False
 
 
-class WindowsComputerDriver(BaseComputerDriver):
+class WindowsComputerDriver(LayoutFencedDriver):
     """Windows ComputerDriverProtocol backed by Win32/GDI/UIA with lazy imports."""
 
     def __init__(
@@ -292,37 +291,6 @@ class WindowsComputerDriver(BaseComputerDriver):
         super().__init__(**kwargs)
         self.event_tag = int(event_tag)
         self.actionability = actionability or ActionabilityGate()
-        self._generation_layouts: Dict[int, Any] = {}
-        self._last_layout_signature: Optional[Tuple[DisplayGeometry, ...]] = None
-        self._layout_lock = threading.Lock()
-
-    @staticmethod
-    def _extract_display_id(action: ComputerAction) -> Optional[str]:
-        did = getattr(action, "display_id", None)
-        if did is None and isinstance(action.metadata, dict):
-            did = action.metadata.get("display_id")
-        return str(did) if did is not None and str(did).strip() else None
-
-    def _record_displays_for_fence(self, displays: Sequence[DisplayGeometry]) -> None:
-        sig = tuple(displays)
-        with self._layout_lock:
-            if self._last_layout_signature is not None and sig != self._last_layout_signature:
-                self.fence.advance()
-            self._last_layout_signature = sig
-
-    def _sync_layout_fence(self, layout: Optional[Any] = None) -> Any:
-        current_layout = layout if layout is not None else self.layout()
-        sig = current_layout.displays
-        with self._layout_lock:
-            if self._last_layout_signature is not None and sig != self._last_layout_signature:
-                self.fence.advance()
-            self._last_layout_signature = sig
-            gen = self.fence.current_generation
-            self._generation_layouts[gen] = current_layout
-            if len(self._generation_layouts) > 16:
-                for old_gen in sorted(self._generation_layouts)[:-16]:
-                    self._generation_layouts.pop(old_gen, None)
-        return current_layout
 
     def list_displays(self) -> List[DisplayGeometry]:
         ct = _require_windows()
@@ -860,78 +828,22 @@ class WindowsComputerDriver(BaseComputerDriver):
 
         return ActionResult(success=False, message=f"unsupported_verb:{action.verb}")
 
-    def execute_action(self, action: ComputerAction) -> ActionResult:
-        if not self.fence.validate(action.generation_id):
-            return ActionResult(
-                success=False,
-                stale_fence=True,
-                blocked_reason="stale_fence",
-                message="stale_generation_id",
-            )
-        display_id = self._extract_display_id(action)
-        validated_layout: Optional[Any] = None
-        needs_layout = (
-            action.generation_id is not None
-            or action.point is not None
-            or action.end_point is not None
-            or display_id is not None
-        )
-        if needs_layout:
-            current_layout = self.layout()
-            with self._layout_lock:
-                captured = (
-                    self._generation_layouts.get(int(action.generation_id))
-                    if action.generation_id is not None
-                    else None
-                )
-                layout_changed = (
-                    (captured is not None and current_layout.displays != captured.displays)
-                    or (
-                        self._last_layout_signature is not None
-                        and current_layout.displays != self._last_layout_signature
-                    )
-                )
-                if layout_changed:
-                    self.fence.advance()
-                self._last_layout_signature = current_layout.displays
-                self._generation_layouts[self.fence.current_generation] = current_layout
-                if len(self._generation_layouts) > 16:
-                    for old_gen in sorted(self._generation_layouts)[:-16]:
-                        self._generation_layouts.pop(old_gen, None)
-            if not self.fence.validate(action.generation_id):
-                return ActionResult(
-                    success=False,
-                    stale_fence=True,
-                    blocked_reason="stale_fence",
-                    message="display_layout_changed",
-                )
-            if display_id is not None:
-                try:
-                    current_layout.get_display(display_id)
-                except KeyError:
-                    return ActionResult(
-                        success=False,
-                        stale_fence=True,
-                        blocked_reason="stale_fence",
-                        message=f"unknown_display:{display_id}",
-                    )
-            validated_layout = current_layout
-
-        return self.actionability.execute_monotonic_chain(
+    def _action_rungs(
+        self, action: ComputerAction, layout: Optional[Any], display_id: Optional[str]
+    ) -> Tuple[Any, ...]:
+        return (
             (
-                (
-                    "win32_post_message",
-                    lambda: self._rung_post_message(
-                        action, layout=validated_layout, display_id=display_id
-                    ),
+                "win32_post_message",
+                lambda: self._rung_post_message(
+                    action, layout=layout, display_id=display_id
                 ),
-                (
-                    "win32_send_input",
-                    lambda: self._rung_send_input(
-                        action, layout=validated_layout, display_id=display_id
-                    ),
+            ),
+            (
+                "win32_send_input",
+                lambda: self._rung_send_input(
+                    action, layout=layout, display_id=display_id
                 ),
-            )
+            ),
         )
 
     def release_all_modifiers(self) -> None:

@@ -157,7 +157,7 @@ function reasonOf(error: unknown, stopped: StopReason | undefined): [TerminalRea
   if (stopped === 'cancelled' || reason === 'cancelled') return ['cancelled', 'cancelled'];
   const { code } = (error ?? {}) as { code?: unknown };
   // The provider ended the answer: before there was any text, or so that what there was did not pass a check.
-  const cut = code === 'REFUSED' ? 'content_filtered' : code === 'TOKEN_LIMIT' ? 'length_truncated' : cutBy(stopped) ?? 'failed';
+  const cut = code === 'REFUSED' ? 'refused' : code === 'TOKEN_LIMIT' ? 'length_truncated' : cutBy(stopped) ?? 'failed';
   return [cut, stopped === undefined || stopped === 'completed' ? 'error' : stopped];
 }
 

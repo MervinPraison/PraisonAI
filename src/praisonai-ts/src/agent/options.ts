@@ -45,7 +45,8 @@ export interface AgentOptions {
   name?: string;
   /**
    * The model: `'gpt-6-luna'`, `'anthropic/claude-sonnet-5-5'`, or with settings `{ model, temperature, maxTokens, apiKey, baseURL, ... }`.
-   * Also a model object: one of the AI SDK such as `openai('gpt-6-luna')`, or an `LLMProvider` such as `ScriptedModel`.
+   * Also a model object: one of the AI SDK such as `openai('gpt-6-luna')`, or an `LLMProvider` such as `ScriptedModel`,
+   * alone or as the `model` of the settings.
    * Default: chosen by the API key in the environment, `gpt-6-luna` for OpenAI. Without a `temperature` none is sent.
    */
   model?: AgentModelInput;
@@ -215,7 +216,10 @@ export interface AgentOptions {
    * `{ validator | llmValidator, maxRetries, onFail }`, or a list of those. Default: none.
    */
   guardrails?: AgentGuardrailInput;
-  /** How often an answer that `guardrails` rejected goes back to the model with the reason; then the run throws. Default: 3. */
+  /**
+   * How often an answer that `guardrails` rejected, or that does not fit its schema, goes back to the model with the
+   * reason; then the run throws. Default: 3 with `guardrails`, else 0.
+   */
   maxGuardrailRetries?: number;
   /**
    * Project instructions and output rules. On Node, `AGENTS.md`, `CLAUDE.md`, `.praisonai/rules/*.md` and the like
@@ -244,9 +248,12 @@ export interface AgentOptions {
 
   /** How each tool call runs: `{ timeout, retryPolicy, outputLimit, parallel, allowGlobalTools, ... }`, times in seconds. Default: no time limit, no second try. */
   toolConfig?: boolean | Record<string, unknown>;
-  /** For long tool lists: give the model a search tool instead of every definition. `true`, `'auto'` or settings. Default: off. */
+  /**
+   * For long tool lists: give the model a search tool instead of the definitions of MCP tools and of tools whose
+   * name begins with `mcp_`. Other tools are always sent. `true`, `'auto'` (only when they are long) or settings. Default: off.
+   */
   toolSearch?: boolean | string | Record<string, unknown>;
-  /** Functions by tool name, for `tools` that are bare OpenAI definitions. Default: none. */
+  /** Functions by tool name, for `tools` that are bare OpenAI definitions: each gets one object with the arguments. Default: none. */
   toolFunctions?: Record<string, Function>;
 
   // ---- Watching and steering a run ----
@@ -301,6 +308,7 @@ export interface RunOptions {
   /**
    * What the answer has to be, or what this call prints. Default: text, printed as the agent's `output` says.
    * - a schema (zod, another Standard Schema or a JSON Schema): the call gives the checked value, e.g. `{ output: z.object({ age: z.number() }) }`.
+   *   An answer that does not fit throws, unless `maxGuardrailRetries` of the Agent lets the model try again.
    * - a name such as `'silent'` or `'status'`, or a file name: the call prints or saves the text and gives it back.
    */
   output?: boolean | OutputName | (string & {});

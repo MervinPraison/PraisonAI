@@ -670,6 +670,50 @@ def langfuse_version():
             pass
 
 
+def _client(console):
+    """Return the API client for the saved config, or print what is missing and abort."""
+    try:
+        from praisonai.cli.langfuse_client import LangfuseClient
+    except ImportError:
+        console.print("[red]❌ Langfuse client not available[/red]")
+        raise typer.Abort()
+    
+    try:
+        return LangfuseClient.from_config_file()
+    except FileNotFoundError as e:
+        console.print(f"[red]❌ {e}[/red]")
+        console.print("[yellow]Run 'praisonai langfuse config --public-key ... --secret-key ...' first[/yellow]")
+        raise typer.Abort()
+    except ValueError as e:
+        console.print(f"[red]❌ {e}[/red]")
+        raise typer.Abort()
+
+
+def _abort(console, error):
+    """Print the error of a list command with a hint, and abort."""
+    from praisonai.cli.langfuse_client import LangfuseAPIError
+    
+    if isinstance(error, LangfuseAPIError):
+        console.print(f"[red]❌ API Error: {error}[/red]")
+        if "401" in str(error):
+            console.print("[yellow]Check your LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY[/yellow]")
+        elif "connection" in str(error).lower():
+            console.print("[yellow]Ensure Langfuse is running: praisonai langfuse status[/yellow]")
+    else:
+        console.print(f"[red]❌ Error: {error}[/red]")
+    raise typer.Abort()
+
+
+def _format_time(value, time_format, raw, missing="unknown"):
+    """Format an ISO timestamp; ``raw`` is the part shown of one that does not parse."""
+    if not value:
+        return missing
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).strftime(time_format)
+    except Exception:
+        return str(value)[raw]
+
+
 @app.command("traces")
 def langfuse_traces(
     limit: int = typer.Option(20, "--limit", "-n", help="Maximum number of traces to show"),
@@ -690,23 +734,7 @@ def langfuse_traces(
     """
     console = Console()
     
-    # Import the client
-    try:
-        from praisonai.cli.langfuse_client import LangfuseClient, LangfuseAPIError
-    except ImportError:
-        console.print("[red]❌ Langfuse client not available[/red]")
-        raise typer.Abort()
-    
-    # Load client from config
-    try:
-        client = LangfuseClient.from_config_file()
-    except FileNotFoundError as e:
-        console.print(f"[red]❌ {e}[/red]")
-        console.print("[yellow]Run 'praisonai langfuse config --public-key ... --secret-key ...' first[/yellow]")
-        raise typer.Abort()
-    except ValueError as e:
-        console.print(f"[red]❌ {e}[/red]")
-        raise typer.Abort()
+    client = _client(console)
     
     # Fetch traces
     try:
@@ -733,16 +761,7 @@ def langfuse_traces(
             trace_id = trace.get("id", "unknown")[:12] + "..."
             name = trace.get("name", "unnamed")
             
-            # Parse timestamp
-            ts = trace.get("timestamp", "")
-            if ts:
-                try:
-                    dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-                    timestamp = dt.strftime("%Y-%m-%d %H:%M")
-                except Exception:
-                    timestamp = str(ts)[:16]
-            else:
-                timestamp = "unknown"
+            timestamp = _format_time(trace.get("timestamp"), "%Y-%m-%d %H:%M", slice(16))
             
             session = trace.get("sessionId", "")[:8] + "..." if trace.get("sessionId") else "-"
             obs_count = len(trace.get("observations", []))
@@ -755,16 +774,8 @@ def langfuse_traces(
         if traces:
             console.print(f"[dim]View details: praisonai langfuse show {traces[0].get('id')}[/dim]")
         
-    except LangfuseAPIError as e:
-        console.print(f"[red]❌ API Error: {e}[/red]")
-        if "401" in str(e):
-            console.print("[yellow]Check your LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY[/yellow]")
-        elif "connection" in str(e).lower():
-            console.print("[yellow]Ensure Langfuse is running: praisonai langfuse status[/yellow]")
-        raise typer.Abort()
     except Exception as e:
-        console.print(f"[red]❌ Error: {e}[/red]")
-        raise typer.Abort()
+        _abort(console, e)
 
 
 @app.command("sessions")
@@ -783,23 +794,7 @@ def langfuse_sessions(
     """
     console = Console()
     
-    # Import the client
-    try:
-        from praisonai.cli.langfuse_client import LangfuseClient, LangfuseAPIError
-    except ImportError:
-        console.print("[red]❌ Langfuse client not available[/red]")
-        raise typer.Abort()
-    
-    # Load client from config
-    try:
-        client = LangfuseClient.from_config_file()
-    except FileNotFoundError as e:
-        console.print(f"[red]❌ {e}[/red]")
-        console.print("[yellow]Run 'praisonai langfuse config --public-key ... --secret-key ...' first[/yellow]")
-        raise typer.Abort()
-    except ValueError as e:
-        console.print(f"[red]❌ {e}[/red]")
-        raise typer.Abort()
+    client = _client(console)
     
     # Fetch sessions
     try:
@@ -819,16 +814,7 @@ def langfuse_sessions(
         for session in sessions:
             session_id = session.get("id", "unknown")[:16] + "..."
             
-            # Parse timestamp
-            ts = session.get("createdAt", "")
-            if ts:
-                try:
-                    dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-                    created = dt.strftime("%Y-%m-%d %H:%M")
-                except Exception:
-                    created = str(ts)[:16]
-            else:
-                created = "unknown"
+            created = _format_time(session.get("createdAt"), "%Y-%m-%d %H:%M", slice(16))
             
             trace_count = session.get("traceCount", len(session.get("traces", [])))
             
@@ -840,16 +826,8 @@ def langfuse_sessions(
         if sessions:
             console.print(f"[dim]View traces in session: praisonai langfuse traces --session {sessions[0].get('id')}[/dim]")
         
-    except LangfuseAPIError as e:
-        console.print(f"[red]❌ API Error: {e}[/red]")
-        if "401" in str(e):
-            console.print("[yellow]Check your LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY[/yellow]")
-        elif "connection" in str(e).lower():
-            console.print("[yellow]Ensure Langfuse is running: praisonai langfuse status[/yellow]")
-        raise typer.Abort()
     except Exception as e:
-        console.print(f"[red]❌ Error: {e}[/red]")
-        raise typer.Abort()
+        _abort(console, e)
 
 
 @app.command("show")
@@ -868,23 +846,8 @@ def langfuse_show(
     """
     console = Console()
     
-    # Import the client
-    try:
-        from praisonai.cli.langfuse_client import LangfuseClient, LangfuseAPIError
-    except ImportError:
-        console.print("[red]❌ Langfuse client not available[/red]")
-        raise typer.Abort()
-    
-    # Load client from config
-    try:
-        client = LangfuseClient.from_config_file()
-    except FileNotFoundError as e:
-        console.print(f"[red]❌ {e}[/red]")
-        console.print("[yellow]Run 'praisonai langfuse config --public-key ... --secret-key ...' first[/yellow]")
-        raise typer.Abort()
-    except ValueError as e:
-        console.print(f"[red]❌ {e}[/red]")
-        raise typer.Abort()
+    client = _client(console)
+    from praisonai.cli.langfuse_client import LangfuseAPIError
     
     # Fetch trace details
     try:
@@ -901,16 +864,7 @@ def langfuse_show(
         meta_table.add_column("Key", style="yellow")
         meta_table.add_column("Value", style="white")
         
-        # Parse timestamp
-        ts = trace.get("timestamp", "")
-        if ts:
-            try:
-                dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-                timestamp = dt.strftime("%Y-%m-%d %H:%M:%S")
-            except Exception:
-                timestamp = str(ts)
-        else:
-            timestamp = "unknown"
+        timestamp = _format_time(trace.get("timestamp"), "%Y-%m-%d %H:%M:%S", slice(None))
         
         meta_table.add_row("Timestamp:", timestamp)
         meta_table.add_row("Session:", trace.get("sessionId", "-"))
@@ -938,16 +892,7 @@ def langfuse_show(
                 obs_type = obs.get("type", "unknown")
                 name = obs.get("name", "unnamed")
                 
-                # Parse start time
-                start_ts = obs.get("startTime", "")
-                if start_ts:
-                    try:
-                        dt = datetime.fromisoformat(start_ts.replace("Z", "+00:00"))
-                        start_time = dt.strftime("%H:%M:%S")
-                    except Exception:
-                        start_time = str(start_ts)[11:19]
-                else:
-                    start_time = "-"
+                start_time = _format_time(obs.get("startTime"), "%H:%M:%S", slice(11, 19), missing="-")
                 
                 status = obs.get("level", "DEFAULT")
                 if obs.get("statusMessage"):

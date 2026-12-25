@@ -52,6 +52,10 @@ async function uses(): Promise<void> {
   // @ts-expect-error age is a number
   from4.value.age.toUpperCase();
 
+  // A plain JSON Schema has no type of its own: say it.
+  const said: TeamTask<Person> = new Task({ description: 'd', agent, output: json });
+  is<Equal<typeof said.value, Person>>();
+
   // So do the callbacks and guardrails.
   new Task({
     description: 'd', output: zod4,

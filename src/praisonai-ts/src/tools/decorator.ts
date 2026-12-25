@@ -4,6 +4,7 @@
  * Python parity with praisonaiagents/tools/decorator.py `tool()`.
  */
 
+import { askWhenNeeded } from '../agent/features/approval-gate';
 import { approvedArguments } from '../ai/tool-approval';
 import { timerDelay } from '../utils/timers';
 import {
@@ -687,7 +688,7 @@ export function coerceToFunctionTool(tool: RegisterableTool, name?: string): Fun
         parameters: typeof candidate.toOpenAITool === 'function'
           ? candidate.toOpenAITool().function?.parameters
           : candidate.parameters ?? candidate.inputSchema,
-        execute: (params: any, context?: ToolContext) => impl.call(candidate, params, context),
+        execute: async (params: any, context?: ToolContext) => impl.call(candidate, await askWhenNeeded(resolved, candidate, params, context), context),
       });
     }
   }

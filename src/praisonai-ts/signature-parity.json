@@ -1188,7 +1188,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/agent.py:672",
+        "location": "src/praisonai-agents/praisonaiagents/agent/agent.py:674",
         "resolved_class": "Agent"
       },
       "ts_only": [
@@ -1385,7 +1385,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "ctor_location": "src/praisonai-ts/src/agent/simple.ts:665",
+        "ctor_location": "src/praisonai-ts/src/agent/simple.ts:683",
         "location": "src/praisonai-ts/src/agent/options.ts:39",
         "options_parameters": [
           "config"
@@ -1401,8 +1401,8 @@
         "mismatches": 0,
         "missing": 0,
         "params": 17,
-        "ts_only": 5,
-        "ts_total": 23,
+        "ts_only": 4,
+        "ts_total": 21,
         "waived": 0
       },
       "params": [
@@ -1837,7 +1837,7 @@
             "canonical": "signal",
             "default": null,
             "default_kind": null,
-            "kind": "property",
+            "kind": "positional",
             "name": "signal",
             "required": false,
             "type_class": "object",
@@ -1852,7 +1852,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5313",
+        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5500",
         "resolved_class": "ChatMixin"
       },
       "ts_only": [
@@ -1887,16 +1887,6 @@
           "type_text": "boolean | OutputName | (string & {})"
         },
         {
-          "canonical": "previousResult",
-          "default": null,
-          "default_kind": null,
-          "kind": "property",
-          "name": "previousResult",
-          "required": false,
-          "type_class": "string",
-          "type_text": "string"
-        },
-        {
           "canonical": "returnOutcome",
           "default": null,
           "default_kind": null,
@@ -1909,7 +1899,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/agent/simple.ts:2635",
+        "location": "src/praisonai-ts/src/agent/simple.ts:2680",
         "options_interfaces": [
           "options: AgentChatOptions"
         ],
@@ -1928,8 +1918,8 @@
         "mismatches": 0,
         "missing": 0,
         "params": 1,
-        "ts_only": 24,
-        "ts_total": 25,
+        "ts_only": 22,
+        "ts_total": 23,
         "waived": 0
       },
       "params": [
@@ -1961,7 +1951,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1143",
+        "location": "src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1164",
         "resolved_class": "ExecutionMixin"
       },
       "ts_only": [
@@ -2036,16 +2026,6 @@
           "type_text": "AgentTools"
         },
         {
-          "canonical": "signal",
-          "default": null,
-          "default_kind": null,
-          "kind": "property",
-          "name": "signal",
-          "required": false,
-          "type_class": "object",
-          "type_text": "AbortSignal"
-        },
-        {
           "canonical": "output",
           "default": null,
           "default_kind": null,
@@ -2114,16 +2094,6 @@
           "required": false,
           "type_class": "object",
           "type_text": "Record<string, any>"
-        },
-        {
-          "canonical": "previousResult",
-          "default": null,
-          "default_kind": null,
-          "kind": "property",
-          "name": "previousResult",
-          "required": false,
-          "type_class": "string",
-          "type_text": "string"
         },
         {
           "canonical": "skipRetrieval",
@@ -2208,7 +2178,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/agent/simple.ts:1765",
+        "location": "src/praisonai-ts/src/agent/simple.ts:1780",
         "options_interfaces": [
           "options: AgentChatOptions"
         ],
@@ -2867,7 +2837,7 @@
           "PraisonAIAgents",
           "Agents"
         ],
-        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:955",
+        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:961",
         "resolved_class": "AgentTeam"
       },
       "ts_only": [
@@ -2904,7 +2874,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "ctor_location": "src/praisonai-ts/src/agent/team.ts:475",
+        "ctor_location": "src/praisonai-ts/src/agent/team.ts:477",
         "location": "src/praisonai-ts/src/agent/team.ts:121",
         "options_parameters": [
           "configOrAgents"
@@ -3005,7 +2975,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:3060",
+        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:3117",
         "resolved_class": "AgentTeam"
       },
       "ts_only": [
@@ -3052,7 +3022,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/agent/team.ts:1523",
+        "location": "src/praisonai-ts/src/agent/team.ts:1537",
         "options_interfaces": [
           "options: AgentTeamStartOptions"
         ],
@@ -3959,7 +3929,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/handoff.py:598",
+        "location": "src/praisonai-agents/praisonaiagents/agent/handoff.py:606",
         "resolved_class": "Handoff"
       },
       "ts_only": [
@@ -4181,7 +4151,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/knowledge/knowledge.py:81",
+        "location": "src/praisonai-agents/praisonaiagents/knowledge/knowledge.py:97",
         "resolved_class": "Knowledge"
       },
       "ts_only": [],
@@ -4884,7 +4854,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/llm/llm.py:935",
+        "location": "src/praisonai-agents/praisonaiagents/llm/llm.py:948",
         "resolved_class": "LLM"
       },
       "ts_only": [
@@ -7089,7 +7059,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "ctor_location": "src/praisonai-ts/src/agent/types.ts:433",
+        "ctor_location": "src/praisonai-ts/src/agent/types.ts:434",
         "location": "src/praisonai-ts/src/agent/types.ts:131",
         "options_parameters": [
           "config"
@@ -7661,8 +7631,8 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "ctor_location": "src/praisonai-ts/src/tools/decorator.ts:256",
-        "location": "src/praisonai-ts/src/tools/decorator.ts:62",
+        "ctor_location": "src/praisonai-ts/src/tools/decorator.ts:257",
+        "location": "src/praisonai-ts/src/tools/decorator.ts:63",
         "options_parameters": [
           "config"
         ]
@@ -7678,8 +7648,8 @@
     "missing": 1,
     "params": 228,
     "surfaces": 17,
-    "ts_only": 106,
-    "ts_total": 340,
+    "ts_only": 103,
+    "ts_total": 336,
     "waived": 30
   },
   "waivers": [

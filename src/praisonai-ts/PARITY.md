@@ -24,7 +24,7 @@
 |--------|-------|
 | Python Core Features | 433 |
 | Python Wrapper Features | 21 |
-| TypeScript Features | 2269 |
+| TypeScript Features | 2270 |
 | **Gap Count** | **3** |
 | Stub Exported (parity shim only) | 0 |
 | P0 (Critical) | 0 |
@@ -757,7 +757,7 @@ from praisonaiagents import AgentFlow, If, Include, Loop, MAX_NESTING_DEPTH, Par
 **Path:** `src/praisonai-ts/src`
 
 <details>
-<summary><strong>agent</strong> (239 exports)</summary>
+<summary><strong>agent</strong> (240 exports)</summary>
 
 ```typescript
 import { AGENT_RUN_STATUSES, Agent, AgentAnswerEvent, AgentAnswerOptions, AgentAsTool, AgentChatCallOptions, AgentChatOptions, AgentCostSummary, AgentEvent, AgentExecuteTask... } from 'praisonai';

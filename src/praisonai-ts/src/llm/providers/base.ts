@@ -17,9 +17,10 @@ import type {
 import type { LLMError } from '../../errors-base';
 import { checkModelRequest } from '../../model-harness/guard';
 import { readObject, readStreamChunk, refusedError, untilFinished } from '../answer-outcome';
-import { checkHeaders, nameModel, readJson, statusIn, toModelError, type AskedModel } from '../model-error';
+import { checkHeaders, jsonOrText, nameModel, noAnswer, readJson, statusIn, toModelError, type AskedModel } from '../model-error';
 import { DEFAULT_MAX_RETRIES, withRetries } from '../retry';
 import { readEventData } from '../sse';
+import { allJsonIn } from '../../schema/json-in-text';
 import { jsonSchemaOf } from '../../schema/to-json-schema';
 import { linkAbortSignal } from '../../utils/abort-link';
 import { timerDelay } from '../../utils/timers';
@@ -117,8 +118,12 @@ export abstract class BaseProvider implements LLMProvider {
 
   /** The events of a streamed answer. A line that is not JSON is skipped. */
   protected async *events(response: Response): AsyncGenerator<any, void, undefined> {
+    const noEvents = (text: string): Error => {
+      const error = jsonOrText(text)?.error;
+      return error ? this.refusal(error, statusIn(error), response) : new Error(noAnswer(text, response.url));
+    };
     try {
-      for await (const data of readEventData(response)) {
+      for await (const data of readEventData(response, noEvents)) {
         let event: any;
         try {
           event = JSON.parse(data);
@@ -141,10 +146,15 @@ export abstract class BaseProvider implements LLMProvider {
     }
   }
 
-  /** The value of a structured answer, or the error that says why there is none. */
-  protected objectIn<T>(text: string, reason: GenerateTextResult['finishReason']): T {
+  /** The value of a structured answer, or the error that says why there is none. Of several, the last one that fits `schema`. */
+  protected async objectIn<T>(text: string, reason: GenerateTextResult['finishReason'], schema?: unknown): Promise<T> {
     try {
       if (reason === 'content_filter') throw refusedError(text);
+      if (schema && allJsonIn(text).length > 1) {
+        const { checkAnswer } = await import('../../schema/check-answer');
+        const checked = await checkAnswer(schema, text);
+        if ('text' in checked) return readObject<T>(checked.text, false);
+      }
       return readObject<T>(text, reason === 'length');
     } catch (error) {
       throw nameModel(error, this.asked);

@@ -3,7 +3,7 @@ import * as path from 'path';
 import { DEFAULT_OPENAI_SERVICE_MODEL, OpenAIService } from '../llm/openai-service';
 import { Logger } from '../utils/logger';
 import { randomUUID } from '../utils/uuid';
-import { notYetHonoured, unhonouredFor } from '../utils/parity-notice';
+import { hasNoEffect, notYetHonoured, unhonouredFor } from '../utils/parity-notice';
 import {
     continuesOnDependencyFailure,
     needsRun,
@@ -239,7 +239,8 @@ export interface TaskConfig<TValue = any> {
     /**
      * Python parity: output (Optional[Any], default None). A schema (zod, any Standard Schema, or
      * JSON Schema) that the answer has to fit: `task.value` is then the checked answer, with its
-     * type. Also a file path, or `{ file, json, pydantic, variable }`.
+     * type. A plain JSON Schema has none, so write `const task: TeamTask<Person> = new Task({ ... })`.
+     * Also a file path, or `{ file, json, pydantic, variable }`.
      */
     output?: unknown;
     /** Python parity: when (Optional[str], default None). */
@@ -537,6 +538,12 @@ export class Task<TValue = any> {
         for (const option of ENGINE_LEVEL_OPTIONS) {
             if (config[option] !== undefined) notYetHonoured('Task', option);
         }
+        // Python's names, which TypeScript refuses but plain JavaScript lets through. Other names may be the caller's own.
+        for (const [key, value] of Object.entries(config)) {
+            const option = key.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase());
+            if (option === key || value == null || key === 'expected_output') continue;
+            if (option === 'dependsOn' || Object.prototype.hasOwnProperty.call(this, option)) hasNoEffect('Task', key, `Write ${option}.`);
+        }
         // The runner reads 'decision' and 'loop' to drive the routing table (see
         // team-runner.ts), and a loop needs something to go over. Anything else has no meaning here.
         const { taskType } = config;
@@ -805,11 +812,14 @@ export class Task<TValue = any> {
      * The checked answer, once the task is done: of a task with a schema what the schema made of
      * it, otherwise the text. Throws when there is none, so what you read has the type it says.
      * When runs overlap this is the answer of the first one: see {@link Task.valueIn}.
+     * A team or a flow fills it in; `agent.execute(task)` only asks what `description` says.
      */
     get value(): TValue {
         const { result, status, nonFatalErrors: warnings } = this;
         const output = typeof result === 'object' ? result : { raw: result, value: undefined };
-        return readValue(this, [{ status, result: output?.raw, value: output?.value, warnings }]);
+        const error = status === TASK_STATUS.NOT_STARTED && !this.loopOver && !this.inputFile
+            ? 'it is not started. Run it with an AgentTeam or an AgentFlow: agent.execute(task) only gives the text back' : undefined;
+        return readValue(this, [{ status, result: output?.raw, value: output?.value, error, warnings }]);
     }
 
     /** {@link Task.value} in what one run returned: a team with `returnResult: true`, or an `AgentFlow`. */

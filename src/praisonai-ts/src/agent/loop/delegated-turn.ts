@@ -77,7 +77,7 @@ export async function turnOnRuntime(agent: Agent, resolved: ResolvedAgentRuntime
     await agent['loadConfiguredTools']();
     const { outputSchema, answerSchema } = agent['schemasOf'](opts);
     const maxTokens = agent['defaultMaxTokens'];
-    const found = opts.skipRetrieval ? [] : await retrieveFor({ agent, knowledge: agent['_knowledge'], memory: agent['_memory'] }, asked);
+    const found = opts.skipRetrieval ? [] : await retrieveFor({ agent, knowledge: agent['_knowledgeInput'], memory: agent['_memorySource'] }, asked);
     const response = await runTurnOnRuntime(resolved, promptInTemplate(agent['_templates'], asked), {
       temperature: agent['defaultTemperature'],
       ...(maxTokens !== undefined && { maxTokens }),
@@ -122,7 +122,7 @@ function toolsFor(agent: Agent, prompt: string, { signal, onEvent, options }: De
   const own = agent['toolFunctions'];
   const functions: Record<string, Function> = options?.tools ? Object.create(own) : own;
   const definitions: any[] | undefined = options?.tools ? agent['processToolInputs'](options.tools, [], functions) : agent['tools'];
-  const host = agent['toolHost']();
+  const host = agent['hostOfToolCalls']();
   const turn: ToolTurn = { functions, scope: runScopeOf(options), prompt };
   return definitions?.map((definition) => {
     const name = definition.function?.name;

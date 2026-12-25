@@ -13,6 +13,7 @@ import {
   warnUnverifiedStreamFallback,
 } from '../openai-service';
 import { isSchemaObject, jsonSchemaOf } from '../../schema/to-json-schema';
+import { unwrappedText, withObjectRoot } from '../../schema/object-root';
 import { BaseProvider } from './base';
 import { toOpenAIContent } from './image-parts';
 import { checkModelRequest } from '../../model-harness/guard';
@@ -143,20 +144,22 @@ export class OpenAIProvider extends BaseProvider {
   }
 
   async generateObject<T = any>(options: GenerateObjectOptions<T>): Promise<GenerateObjectResult<T>> {
-    const schema = jsonSchemaOf(options.schema);
+    const asked = jsonSchemaOf(options.schema);
+    const { schema, wrapped } = withObjectRoot(asked);
     return this.withRetry(async () => {
       const response = await createChat(this.client, {
         ...this.requestBody(options),
         response_format: {
           type: 'json_schema',
-          json_schema: { name: 'response', schema, strict: !isSchemaObject(options.schema) && fitsStrictMode(schema) },
+          json_schema: { name: 'response', schema, strict: !isSchemaObject(options.schema) && fitsStrictMode(asked) },
         },
       }, { signal: options.signal, maxRetries: 0 });
 
       const { message, finish_reason: reason } = response.choices[0];
       const refused = message.refusal ? 'content_filter' : this.mapFinishReason(reason);
+      const answer = spokenText(message) || (refused === 'length' ? '' : '{}');
       return {
-        object: this.objectIn<T>(spokenText(message) || (refused === 'length' ? '' : '{}'), refused),
+        object: await this.objectIn<T>(wrapped ? unwrappedText(answer) : answer, refused, options.schema),
         usage: openaiUsage(response.usage),
         raw: response,
       };

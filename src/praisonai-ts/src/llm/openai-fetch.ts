@@ -13,8 +13,8 @@ import { timerDelay } from '../utils/timers';
 import { setHidden } from '../utils/hidden';
 import { getEnv, isBrowserLikeRuntime, isOpenAIHost } from './openaiClientOptions';
 import type { LLMError } from '../errors-base';
-import { checkHeaders, noAnswer, readJson, statusIn, toModelError, type AskedModel } from './model-error';
-import { readLines } from './sse';
+import { checkHeaders, jsonOrText, noAnswer, readJson, statusIn, toModelError, type AskedModel } from './model-error';
+import { addOtherText, readLines } from './sse';
 
 /**
  * How to ask for an answer: `/chat/completions`, which every compatible server
@@ -168,23 +168,28 @@ export class ChatStream implements AsyncIterable<any> {
     let complete = false;
     // The `data:` lines of the event being read; an empty line ends it.
     let data = '';
+    let started = false;
+    /** What came before the first event and is none. */
+    let other = '';
     try {
       for await (const lines of readLines(this.response)) {
         for (const line of lines) {
           if (line.startsWith('data:')) {
             const value = line.slice(line[5] === ' ' ? 6 : 5);
             data = data ? `${data}\n${value}` : value;
+            started = true;
           } else if (!line && data) {
             // After [DONE], read on to the end: the connection can then be used again.
             if (data.startsWith('[DONE]')) this.endedWithDone = true;
             if (!this.endedWithDone) yield this.parse(data);
             data = '';
-          }
+          } else if (!started) other = addOtherText(other, line);
         }
       }
       // [DONE] may come without its empty line. Any other event was cut off.
       if (data.startsWith('[DONE]')) this.endedWithDone = true;
       complete = true;
+      if (!started && other) throw unexpected(jsonOrText(other), this.asked, this.response.headers);
     } catch (error) {
       // The reader of the chunks knows its own signal.
       if (!this.link.signal.aborted) throw toModelError(error, this.asked);
@@ -196,7 +201,7 @@ export class ChatStream implements AsyncIterable<any> {
 
   private parse(data: string): any {
     const chunk = JSON.parse(data);
-    if (chunk?.error) throw toModelError(new APIError(undefined, chunk.error, undefined, this.response.headers), this.asked);
+    if (chunk?.error) throw unexpected(chunk, this.asked, this.response.headers);
     return chunk;
   }
 }
@@ -248,10 +253,16 @@ async function readAnswer(response: Response, baseURL: string): Promise<any> {
 }
 
 /** The error for what came with status 200 and is no answer: a page of another server, or a failure that a gateway passes on. */
-export function notAnAnswer(answer: any, { baseURL }: ChatClient, model: string): LLMError {
-  const asked = askedFor.get(answer) ?? askedOf(baseURL, model);
+export const notAnAnswer = (answer: any, { baseURL }: ChatClient, model: string): LLMError =>
+  unexpected(answer, askedFor.get(answer) ?? askedOf(baseURL, model));
+
+/** The same for what came whole or in a stream. `headers` may say how long to wait. */
+function unexpected(answer: any, asked: AskedModel, headers = new Headers()): LLMError {
   const error = answer?.error;
   const status = error && statusIn(error);
-  return toModelError(status ? APIError.generate(status, { error }, undefined, new Headers())
-    : new APIError(undefined, error, error ? undefined : noAnswer(typeof answer === 'string' ? answer : JSON.stringify(answer), baseURL), undefined), asked);
+  if (status) return toModelError(APIError.generate(status, { error }, undefined, headers), asked);
+  const message = error ? undefined
+    : answer?.choices || answer?.output ? 'The server sent its answer in one piece instead of as a stream. Set stream: false.'
+    : noAnswer(typeof answer === 'string' ? answer : JSON.stringify(answer), asked.url);
+  return toModelError(new APIError(undefined, error, message, headers), asked);
 }

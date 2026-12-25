@@ -29,7 +29,7 @@ import { setHidden } from '../utils/hidden';
 import { Logger } from '../utils/logger';
 import { optionalImport } from '../utils/optional-import';
 import { randomUUID } from '../utils/uuid';
-import { publicText, requestUrl } from '../utils/web-server';
+import { requestUrl, toolErrorText } from '../utils/web-server';
 import { GatewayAccess, scopeFor, type Operator, type OperatorGrant } from './access';
 import { GatewayApprovals } from './approvals';
 import { GatewayHooks, type GatewayHook } from './hooks';
@@ -716,7 +716,7 @@ export class WebSocketGateway {
         this.stream(session, T.TOOL_CALL_STREAM, { tool_call: { id: event.callId, name: event.name, arguments: event.args } });
       }
       if (event.type === 'tool_result') {
-        this.stream(session, T.TOOL_RESULT_STREAM, { tool_call: { id: event.callId, name: event.name, result: event.ok ? event.output : publicText(String(event.output)) }, metadata: { ok: event.ok } });
+        this.stream(session, T.TOOL_RESULT_STREAM, { tool_call: { id: event.callId, name: event.name, result: event.ok ? event.output : toolErrorText(event) }, metadata: { ok: event.ok } });
       }
       if (event.type === 'error') throw event.error;
       if (event.type === 'finish') answer = event.text;

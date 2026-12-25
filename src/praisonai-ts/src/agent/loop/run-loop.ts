@@ -41,7 +41,15 @@ export async function runLoop(run: LoopInput): Promise<LoopEnd> {
     if (signal?.aborted) throw cancelledOr(undefined, signal);
     request.temperature = temperature;
     request.signal = signal;
-    const reply = await port.ask(request);
+    let reply: ModelReply;
+    try {
+      reply = await port.ask(request);
+    } catch (error) {
+      // The model did answer, and the run ends with it: over the budget, cut, refused or cancelled.
+      const { code, partialText } = (error ?? {}) as { code?: unknown; partialText?: string };
+      if (partialText || code === 'TOKEN_LIMIT' || code === 'REFUSED') run.replies?.push({ text: partialText ?? '' });
+      throw error;
+    }
     if (reply.toolCalls) reply.toolCalls = withOwnIds(reply.toolCalls);
     run.replies?.push(reply);
     // A model that does not look at the signal answers too late.

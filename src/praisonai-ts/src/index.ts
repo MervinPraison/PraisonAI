@@ -1301,7 +1301,7 @@ export { reviewTaskOutput, type ReviewOutcome, type ReviewableTask, type ReviewA
 
 export * from './jobs';
 
-export type { AgentModelInput } from './agent/features/model-input';
+export type { AgentModelInput, AgentModelSettings } from './agent/features/model-input';
 export type { AgentKnowledgeInput, AgentKnowledgeStore } from './agent/features/knowledge-input';
 export type { HandoffAgent } from './agent/handoff';
 export type { MCPConnectionOptions } from './tools/mcpHttpStreaming';

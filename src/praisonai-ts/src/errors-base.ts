@@ -263,3 +263,13 @@ export class LLMError extends PraisonAIError {
     if (cause !== undefined) this.cause = cause;
   }
 }
+
+/** The failed model call that `error` is, or was made from. The AI SDK has names of its own for one. */
+export function modelErrorIn(error: any): any {
+  for (let depth = 0; error && depth < 10; depth++, error = error.cause) {
+    if (error instanceof LLMError || /^AI_(APICall|Retry)Error$/.test(error.name)) return error;
+  }
+}
+
+/** On the event of a tool that failed because a model call did: that error. Not a text, so it is not sent along as JSON. */
+export const MODEL_FAILURE = Symbol('praisonai.modelFailure');

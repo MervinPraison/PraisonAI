@@ -6,7 +6,7 @@
   "summary": {
     "pythonCoreFeatures": 433,
     "pythonWrapperFeatures": 21,
-    "typescriptFeatures": 2269,
+    "typescriptFeatures": 2270,
     "gapCount": 3,
     "stubCount": 0,
     "priorityP0": 0,
@@ -2225,6 +2225,7 @@
         "AgentMemoryStore",
         "AgentMessage",
         "AgentModelInput",
+        "AgentModelSettings",
         "AgentOptions",
         "AgentPromptParts",
         "AgentRetryConfig",

@@ -21,6 +21,17 @@ const settings: AgentOptions = {
 const sameSettings: SimpleAgentConfig = settings;
 const coreSettings: CoreOptions = settings;
 
+/** A model object of the AI SDK, as its packages type it. */
+declare const claude: {
+  readonly specificationVersion: 'v3'; readonly provider: string; readonly modelId: string;
+  doGenerate(options: { prompt: unknown[] }): PromiseLike<object>; doStream(options: { prompt: unknown[] }): PromiseLike<object>;
+};
+export const cached: AgentOptions[] = [
+  { llm: { model: claude, promptCaching: true, temperature: 0, fallbackModels: ['gpt-6-luna'] } },
+  { model: { model: claude, promptCaching: true } },
+  { model: claude, llm: { promptCaching: true } },
+];
+
 const call: RunOptions = { temperature: 0, signal: new AbortController().signal, toolChoice: 'none', seed: 7 };
 const coreCall: CoreRunOptions = call;
 
@@ -44,6 +55,10 @@ export async function twoAgents(): Promise<unknown> {
 export function mistakes(agent: Agent): void {
   // @ts-expect-error instructions
   new Agent({ instructons: 'x' });
+  // @ts-expect-error promptCaching
+  new Agent({ llm: { model: claude, promptCashing: true } });
+  // @ts-expect-error a number is no model
+  new Agent({ llm: { model: 42 } });
   // @ts-expect-error a number is no tool
   new Agent({ tools: [42] });
   // @ts-expect-error temperature

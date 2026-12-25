@@ -12,6 +12,7 @@
  */
 import { completeToolRounds } from './features/conversation-window';
 import type { RunLog } from './loop/record';
+import type { SavedTurn } from './loop/saved-turn';
 
 /** How one run differs from an ordinary turn. An empty scope means "do not keep this turn". */
 export interface RunScope {
@@ -64,6 +65,8 @@ export interface RunStep {
   toolRounds: any[];
   /** Receives what the model wrote, of which an output schema keeps only the JSON. */
   said?: string;
+  /** Gives, once, the saved run that this turn goes on with. */
+  saved?(): SavedTurn | undefined;
 }
 
 const steps = new WeakMap<object, RunStep>();

@@ -52,7 +52,7 @@ function forkMemory(source: Memory): Memory {
 
 /** Whether every copy reads and writes the same memory: a file, a database or a custom store. */
 export function sharesMemory(agent: Agent): boolean {
-    const memory = agent['_memory'];
+    const memory = agent['_memorySource'];
     return Boolean(memory?.source || (memory?.store && !(memory.store instanceof Memory)));
 }
 
@@ -63,7 +63,7 @@ export function forkAgent(template: any, sessionId?: string): any {
     for (const key of PER_SESSION_HELPERS) {
         if (fork[key]) fields[key] = copyInstance(fields[key]);
     }
-    const memory = fork['_memory'];
+    const memory = fork['_memorySource'];
     if (memory?.store instanceof Memory) memory.store = forkMemory(memory.store);
     for (const key of LAST_TURN_FIELDS) if (key in fork) fields[key] = null;
     // A managed backend holds the conversation itself.

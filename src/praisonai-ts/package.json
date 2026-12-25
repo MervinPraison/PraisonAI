@@ -75,6 +75,17 @@
       },
       "default": "./dist/*.js"
     },
+    "./index": {
+      "import": {
+        "types": "./dist/esm/index.d.ts",
+        "default": "./dist/esm/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "default": "./dist/index.js"
+    },
     "./*/index": {
       "import": {
         "types": "./dist/esm/*/index.d.ts",

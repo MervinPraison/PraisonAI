@@ -68,47 +68,48 @@ export class FileMemory {
   }
 
   private async doInitialize(): Promise<void> {
-    let shouldCompact = false;
     // A retry must rebuild from the current log, not a failed attempt's snapshot.
-    this.entries.clear();
-
-    try {
-      const fs = await import('fs/promises');
-      const content = await fs.readFile(this.filePath, 'utf-8').catch(() => '');
-      // A previous instance may have left a record without its final newline.
-      this.appendNeedsSeparator = content.length > 0 && !content.endsWith('\n');
-
-      if (content) {
-        const lines = content.trim().split('\n').filter(Boolean);
-        let deletedCount = 0;
-
-        for (const line of lines) {
-          try {
-            const entry: FileMemoryEntry = JSON.parse(line);
-            if (entry.deleted) {
-              this.entries.delete(entry.id);
-              deletedCount++;
-            } else {
-              this.entries.set(entry.id, entry);
-            }
-          } catch {
-            // Skip malformed lines
-          }
-        }
-
-        shouldCompact = this.autoCompact && deletedCount > this.compactionThreshold;
-      }
-    } catch (error: any) {
-      if (error.code !== 'ENOENT') {
-        throw error;
-      }
-    }
+    const log = await this.readLog();
+    this.entries = log?.entries ?? new Map();
+    // A previous instance may have left a record without its final newline.
+    this.appendNeedsSeparator = log?.unfinished ?? false;
 
     // Keep concurrent callers waiting until the automatic rewrite finishes.
-    if (shouldCompact) {
-      await this.writeCompactedFile();
+    if (log && this.autoCompact && log.deletedCount > this.compactionThreshold) {
+      await this.writeCompactedFile(log.entries, log.unreadable);
     }
     this.initialized = true;
+  }
+
+  /** What the file holds, or `undefined` when there is none. Any other error is thrown: it does not mean that nothing was saved. */
+  private async readLog(): Promise<{
+    entries: Map<string, FileMemoryEntry>; deletedCount: number; unreadable: string[]; unfinished: boolean;
+  } | undefined> {
+    const fs = await import('fs/promises');
+    let content: string;
+    try {
+      content = await fs.readFile(this.filePath, 'utf-8');
+    } catch (error: any) {
+      if (error.code === 'ENOENT') return undefined;
+      throw error;
+    }
+    const entries = new Map<string, FileMemoryEntry>();
+    const unreadable: string[] = [];
+    let deletedCount = 0;
+    for (const line of content.trim().split('\n').filter(Boolean)) {
+      try {
+        const entry: FileMemoryEntry = JSON.parse(line);
+        if (entry.deleted) {
+          entries.delete(entry.id);
+          deletedCount++;
+        } else {
+          entries.set(entry.id, entry);
+        }
+      } catch {
+        unreadable.push(line);
+      }
+    }
+    return { entries, deletedCount, unreadable, unfinished: content.length > 0 && !content.endsWith('\n') };
   }
 
   /**
@@ -215,24 +216,26 @@ export class FileMemory {
   }
 
   /**
-   * Compact the file by removing deleted entries
+   * Compact the file by removing deleted entries. What other instances added to
+   * it, and lines that cannot be read, stay.
    */
   async compact(): Promise<void> {
     await this.initialize();
-    await this.writeCompactedFile();
+    await this.inTurn(async () => {
+      const log = await this.readLog();
+      await this.writeCompactedFile(log?.entries ?? this.entries, log?.unreadable);
+      this.appendNeedsSeparator = false;
+    });
   }
 
   /**
    * Rewrite the log with only active entries. Does not call initialize(), so it
    * is safe to invoke from within the initialization flow without recursing.
    */
-  private async writeCompactedFile(): Promise<void> {
+  private async writeCompactedFile(entries: Map<string, FileMemoryEntry>, unreadable: string[] = []): Promise<void> {
     const fs = await import('fs/promises');
-    const activeEntries = Array.from(this.entries.values()).filter(e => !e.deleted);
-
-    const content = activeEntries
-      .map(e => JSON.stringify(e))
-      .join('\n') + (activeEntries.length ? '\n' : '');
+    const lines = [...unreadable, ...Array.from(entries.values()).filter(e => !e.deleted).map(e => JSON.stringify(e))];
+    const content = lines.map(line => line + '\n').join('');
 
     // Write to temp file first, then rename (atomic)
     const tempPath = `${this.filePath}.tmp`;
@@ -262,7 +265,7 @@ export class FileMemory {
     for (const entry of entries) {
       this.entries.set(entry.id, entry as FileMemoryEntry);
     }
-    await this.writeCompactedFile();
+    await this.writeCompactedFile(this.entries);
   }
 
   /**
@@ -278,8 +281,7 @@ export class FileMemory {
   private async appendEntries(entries: FileMemoryEntry[]): Promise<void> {
     // Entries can be hidden while they wait in the queue; that is not to be saved
     const lines = entries.map(e => JSON.stringify(e) + '\n').join('');
-    // Queue writes to ensure order
-    const write = this.writeQueue.then(async () => {
+    await this.inTurn(async () => {
       const fs = await import('fs/promises');
       // A failed append may have left an unfinished JSONL line.
       const separator = this.appendNeedsSeparator ? '\n' : '';
@@ -288,7 +290,11 @@ export class FileMemory {
       await fs.appendFile(this.filePath, separator + lines);
       this.appendNeedsSeparator = false;
     });
-    // Report this write's error to its caller without blocking later writes.
+  }
+
+  /** Queue writes to ensure order. An error goes to its caller and does not block later writes. */
+  private async inTurn(work: () => Promise<void>): Promise<void> {
+    const write = this.writeQueue.then(work);
     this.writeQueue = write.catch(() => {});
     await write;
   }

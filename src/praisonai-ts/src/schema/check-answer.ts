@@ -4,26 +4,33 @@
  * JSON cannot hold, such as a date, counts in its JSON form.
  */
 import { check, describeIssues, readJsonForm, type Limits } from './check-arguments';
-import { jsonIn } from './json-in-text';
+import { allJsonIn } from './json-in-text';
 
 /** `value` is what the schema made of the answer: defaults filled in, transforms applied. */
 export type CheckedAnswer = { text: string; value: unknown } | { problem: string };
 
 /**
  * The answer as JSON text that fits `schema`, or what is wrong with it. JSON
- * inside a code fence or a sentence counts, as in Python, and is taken out.
+ * inside a code fence or a sentence counts, as in Python, and is taken out. Of
+ * several, the last one that fits is the answer: an example or a draft comes first.
  * `decoded` says that the provider read the JSON already and found a string.
  */
 export async function checkAnswer(schema: any, answer: string, decoded = false): Promise<CheckedAnswer> {
   // A string without its quotes can look like other JSON: `123`, `true`, `see [1]`.
   const asString = decoded ? await checkValue(schema, answer, answer) : undefined;
   if (asString && 'text' in asString) return asString;
-  const found = jsonIn(answer);
-  if (found) return checkValue(schema, found.value, found.text);
+  const found = allJsonIn(answer);
+  let misfit: CheckedAnswer | undefined;
+  for (const { value, text } of found) {
+    const checked = await checkValue(schema, value, text);
+    if ('text' in checked) return checked;
+    misfit ??= checked;
+  }
+  if (misfit && found.length === 1) return misfit;
   if (!answer.trim()) return { problem: 'it is empty' };
   // The AI SDK gives a schema for a single string back without its quotes.
   const checked = asString ?? await checkValue(schema, answer, answer);
-  return 'text' in checked ? checked : { problem: 'it is not valid JSON' };
+  return 'text' in checked ? checked : misfit ?? { problem: 'it is not valid JSON' };
 }
 
 async function checkValue(schema: any, value: unknown, text: string): Promise<CheckedAnswer> {

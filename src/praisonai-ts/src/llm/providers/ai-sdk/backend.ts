@@ -301,6 +301,7 @@ export class AISDKBackend implements LLMProvider {
             args: tc.args ?? tc.input
           })),
           usage: result.usage,
+          providerMetadata: result.providerMetadata,
           finishReason: result.finishReason
         });
         this.reasoning?.keep({ content: answer.text, tool_calls: answer.toolCalls }, result.reasoningText);
@@ -412,7 +413,7 @@ export class AISDKBackend implements LLMProvider {
           // Yield final chunk with usage
           // In AI SDK v5+ these are promises on the stream result.
           yield {
-            usage: toPraisonUsage(await finalResult.usage),
+            usage: toPraisonUsage(await finalResult.usage, await finalResult.providerMetadata),
             finishReason: mapFinishReasonToProvider(await finalResult.finishReason)
           };
           
@@ -454,7 +455,7 @@ export class AISDKBackend implements LLMProvider {
       
       return {
         object: result.object as T,
-        usage: toPraisonUsage(result.usage) ?? {
+        usage: toPraisonUsage(result.usage, result.providerMetadata) ?? {
           promptTokens: 0,
           completionTokens: 0,
           totalTokens: 0

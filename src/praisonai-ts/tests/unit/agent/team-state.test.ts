@@ -6,6 +6,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { startTeamModelServer, type SeenRequest, type TeamModelServer } from './team-model-server';
 import { Agent } from '../../../src/agent/simple';
+import { handoff } from '../../../src/agent/handoff';
 import { AgentTeam, type AgentTeamConfig } from '../../../src/agent/team';
 import { Task } from '../../../src/agent/types';
 import { Logger } from '../../../src/utils/logger';
@@ -31,7 +32,7 @@ afterEach(async () => {
   await server.close();
 });
 
-const agent = (name?: string) => new Agent({ name, instructions: `You are ${name}.`, llm: 'gpt-4o-mini', stream: false });
+const agent = (name?: string, over: object = {}) => new Agent({ name, instructions: `You are ${name}.`, llm: 'gpt-4o-mini', stream: false, ...over });
 const strings = (config: Partial<AgentTeamConfig> = {}) =>
   new AgentTeam({ agents: [agent('A'), agent('B'), agent('C')], tasks: ['one', 'two', 'three'], ...config });
 const asked = () => server.seen.map(({ prompt }) => prompt);
@@ -215,6 +216,19 @@ describe('token reports', () => {
     expect(totalInteractions).toBe(2);
     expect(Object.keys(byAgent)).toEqual(['PlanningAgent', 'A']);
     expect(byModel['gpt-4o'].totalTokens).toBeGreaterThan(0);
+  });
+
+  it('counts the agents that members hand off to, each once', async () => {
+    answer = () => 'ok';
+    const expert = agent('Expert');
+    const helper = agent('Helper', { handoffs: [expert] });
+    const member = agent('A', { handoffs: [helper, handoff({ agent: expert })] });
+    expert.handoffs.push(handoff({ agent: member }));
+    const team = new AgentTeam({ agents: [member, helper], tasks: [{ description: 'one', agent: member }] });
+    await team.start();
+    await expert.start('hi');
+    const { totalInteractions, byAgent } = team.getTokenUsageSummary();
+    expect([totalInteractions, Object.keys(byAgent)]).toEqual([2, ['A', 'Expert']]);
   });
 
   it('adds up the members, also those only a task names, and the manager', async () => {

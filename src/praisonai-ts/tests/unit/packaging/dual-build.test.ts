@@ -14,7 +14,7 @@
  *      construct an Agent — proving the entry works, not merely that it exists.
  */
 
-import { execFileSync } from 'child_process';
+import { execFileSync, spawnSync } from 'child_process';
 import * as esbuild from 'esbuild';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -265,6 +265,23 @@ describe('praisonai dual ESM+CJS packaging', () => {
       }
     }, 120000);
   });
+
+  it('passes the cases of tests/runtimes in both module formats', () => {
+    // Here too, and not only from scripts/check-package.mjs: what they check, the source does not show.
+    const app = fs.mkdtempSync(path.join(os.tmpdir(), 'praison-cases-'));
+    try {
+      fs.cpSync(path.join(PKG_ROOT, 'tests', 'runtimes'), app, { recursive: true });
+      fs.mkdirSync(path.join(app, 'node_modules'));
+      fs.symlinkSync(PKG_ROOT, path.join(app, 'node_modules', 'praisonai'));
+      const { NODE_TEST_CONTEXT: _, ...env } = process.env;
+      const { status, stdout } = spawnSync(process.execPath, ['--test', '--test-reporter=tap', 'esm.mjs', 'commonjs.cjs'],
+        { cwd: app, encoding: 'utf8', env: { ...env, HOME: app } });
+      expect(stdout.match(/^not ok .*/gm) ?? []).toEqual([]);
+      expect(status).toBe(0);
+    } finally {
+      fs.rmSync(app, { recursive: true });
+    }
+  }, 120000);
 
   it('an Agent does not take the installed AI SDK into a bundle', async () => {
     // It could not use it there: the provider packages are looked up at run time.

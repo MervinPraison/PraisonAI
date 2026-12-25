@@ -104,6 +104,7 @@ class AgentMailBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         self._poll_task: Optional[asyncio.Task] = None
         self._ws_task: Optional[asyncio.Task] = None
         self._stop_event = asyncio.Event()
+        self._background_tasks: set = set()  # Webhook messages being processed
         
         # AgentMail clients (lazy loaded)
         self._client: Any = None
@@ -297,6 +298,12 @@ class AgentMailBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         if self._webhook_runner:
             await self._webhook_runner.cleanup()
             self._webhook_runner = None
+        
+        # Cancel messages the webhook accepted and is still processing
+        tasks = list(self._background_tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         
         logger.info("AgentMailBot stopped")
     
@@ -534,7 +541,9 @@ class AgentMailBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             return web.Response(status=200, text="OK")
         
         # Process asynchronously — return 200 immediately
-        asyncio.create_task(self._process_webhook_payload(body))
+        task = asyncio.create_task(self._process_webhook_payload(body))
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
         return web.Response(status=200, text="OK")
     
     async def _process_webhook_payload(self, body: Dict[str, Any]) -> None:

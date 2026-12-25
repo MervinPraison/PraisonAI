@@ -4,7 +4,8 @@ import { checkArguments } from '../schema/check-arguments';
 import { toToolParameters } from '../schema/to-json-schema';
 import { normalizeTools, type AgentTool, type AgentTools } from '../tools/agent-tools';
 import type { Agent } from '../agent/simple';
-import { withoutPlace } from '../llm/model-error';
+import { visitorText } from '../llm/model-error';
+import { redactError } from '../observability/redact';
 import { randomUUID } from '../utils/uuid';
 import { isToolCallResult } from './result';
 import type { MCPServerTool, MCPToolContext } from './server';
@@ -50,7 +51,7 @@ function describe(definition: any): Pick<MCPServerTool, 'description' | 'inputSc
  */
 export function publishedAgentTools(agent: any): MCPServerTool[] {
   const own = agent as Agent | undefined;
-  if (typeof own?.['toolHost'] !== 'function') return publishedTools(agent?.tools ?? agent?.config?.tools ?? []);
+  if (typeof own?.['hostOfToolCalls'] !== 'function') return publishedTools(agent?.tools ?? agent?.config?.tools ?? []);
   return (own['tools'] ?? []).flatMap(definition => {
     const name: string | undefined = definition.function?.name ?? definition.name;
     // A definition alone, such as a tool that the model provider runs itself.
@@ -68,7 +69,7 @@ async function runAsAgent(agent: Agent, name: string, args: Record<string, unkno
   const [{ beforeTool, runToolWithHooks }, { approveCall, hookedCall, invokeTool }] = await Promise.all([
     import('../agent/features/agent-hooks'), import('../agent/loop/tool-calls'),
   ]);
-  const host = agent['toolHost']();
+  const host = agent['hostOfToolCalls']();
   const id = randomUUID();
   const call = hookedCall(host, name, args, id);
   let { args: input, blockedBy } = await beforeTool(agent, call);
@@ -154,6 +155,10 @@ export async function callTool(tool: MCPServerTool, args: Record<string, unknown
     };
   } catch (error: any) {
     if (error?.name === 'McpError') throw error; // meant for the client itself
-    return { content: [{ type: 'text', text: withoutPlace(String(error?.message || error)) }], isError: true };
+    const said = String(error?.message || error);
+    const text = visitorText(error, said);
+    // stderr, so also with stdio. An error that is shown whole needs no second place.
+    if (text !== said) console.error(`[MCPServer] ${tool.name} failed:`, redactError(error));
+    return { content: [{ type: 'text', text }], isError: true };
   }
 }
