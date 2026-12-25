@@ -2589,6 +2589,9 @@ Your Role: {self.role}
         """
         import copy
         fork = copy.copy(self)
+        # Its own turn locks too: with the source's, the branches would run one by one.
+        for lock in ("_turn_lock", "_turn_loop_locks"):
+            fork.__dict__.pop(lock, None)
         fork.__chat_history_state = AsyncSafeState(list(self.chat_history))
         return fork
 

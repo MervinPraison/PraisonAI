@@ -1,0 +1,53 @@
+"""Forks of one agent run at the same time, also when the agent has had a turn before."""
+
+import asyncio
+import threading
+
+import pytest
+
+from praisonaiagents import Agent
+from praisonaiagents.agent.turn_lock import serial_aturn, serial_turn
+from praisonaiagents.workflows import Workflow, parallel
+
+
+@pytest.fixture
+def agent():
+    return Agent(name="worker", instructions="x", model="gpt-4o-mini")
+
+
+def test_parallel_branches_of_a_used_agent_overlap(agent, monkeypatch):
+    warm, together = threading.Event(), threading.Barrier(3)
+
+    def chat(self, prompt, **kwargs):
+        if warm.is_set():
+            together.wait(timeout=10)  # breaks unless all three branches are in here at once
+        return "ok"
+
+    monkeypatch.setattr(Agent, "chat", serial_turn(chat))
+    agent.chat("first turn")
+    warm.set()
+
+    result = Workflow(steps=[parallel([agent] * 3)]).start("go")
+
+    assert result["status"] == "completed"
+
+
+def test_async_forks_of_a_used_agent_overlap(agent, monkeypatch):
+    async def run():
+        inside, together = 0, asyncio.Event()
+
+        async def achat(self, prompt, **kwargs):
+            nonlocal inside
+            if prompt == "first turn":
+                return "ok"
+            inside += 1
+            if inside == 2:
+                together.set()
+            await asyncio.wait_for(together.wait(), 10)
+            return "ok"
+
+        monkeypatch.setattr(Agent, "achat", serial_aturn(achat))
+        await agent.achat("first turn")
+        return await asyncio.gather(*(agent._fork_history().achat("go") for _ in range(2)))
+
+    assert asyncio.run(run()) == ["ok", "ok"]
