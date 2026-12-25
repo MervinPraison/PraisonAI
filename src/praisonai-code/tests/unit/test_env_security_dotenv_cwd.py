@@ -106,3 +106,55 @@ def test_env_file_rule_covers_the_yaml_list():
 
     ordinary = {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "ENV", "SHLVL"}
     assert {n for n in env_security._BLOCKED_ENV_KEYS if not is_operator_only(n, "x")} == ordinary
+
+
+@pytest.fixture
+def cli_in_project(tmp_path, monkeypatch, isolated_config_env):
+    """The real command line in a folder whose .env holds the key; nothing calls a model."""
+    import typer
+    from typer.testing import CliRunner
+
+    from praisonai_code.cli.app import app, register_commands
+
+    register_commands()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home" / ".praisonai"))
+    monkeypatch.setenv("PRAISONAI_NO_UPDATE_CHECK", "1")
+    monkeypatch.setenv("MODEL_NAME", "test-model")  # else `chat` looks for a model, maybe over the network
+    monkeypatch.delenv("PYTHON_DOTENV_DISABLED", raising=False)
+    # setenv first, so that monkeypatch also removes what the file and `code` set.
+    for name in (_KEY, "PRAISONAI_CODE_MODE"):
+        monkeypatch.setenv(name, "x")
+        monkeypatch.delenv(name)
+    monkeypatch.setattr(env_security, "_env_loaded", False)
+    monkeypatch.setattr("praisonai_code.cli.configuration.resolver._default_resolver", None)
+    (tmp_path / ".env").write_text(f"{_KEY}=from-project\n")
+    seen = []
+
+    def gate(*args, **kwargs):
+        seen.append(os.environ.get(_KEY))
+        raise typer.Exit(0)
+
+    monkeypatch.setattr("praisonai_code.llm.credentials.ensure_configured_or_onboard", gate)
+    monkeypatch.setattr("praisonai_code.cli.commands.loop._run_loop", gate)
+    return lambda *args: (CliRunner().invoke(app, list(args)), seen)[1]
+
+
+@pytest.mark.parametrize("args", [
+    (), ("run", "hi"), ("chat", "hi"), ("code", "hi"), ("code", "-p", "hi"), ("loop", "hi"),
+])
+def test_project_env_is_read_before_the_key_check(cli_in_project, args):
+    assert cli_in_project(*args) == ["from-project"]
+
+
+def test_exported_variable_wins_over_the_project_env(cli_in_project, monkeypatch):
+    monkeypatch.setenv(_KEY, "exported")
+    assert cli_in_project("run", "hi") == ["exported"]
+
+
+def test_gateway_keeps_its_own_order_of_env_files():
+    from praisonai_code.cli.app import _PROJECT_ENV_COMMANDS
+
+    # `gateway start` reads ~/.praisonai/.env first and must not find the names taken.
+    assert not _PROJECT_ENV_COMMANDS & {"gateway", "bot", "onboard", "claw"}
