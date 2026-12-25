@@ -14,7 +14,7 @@ UUID_1, UUID_2 = "9b2f0c1e-0000-4000-8000-00000000000a", "9b2f0c1e-0000-4000-800
 
 
 @pytest.fixture(autouse=True)
-def _isolated_home(monkeypatch, tmp_path):
+def _isolated_home(monkeypatch, tmp_path, model_catalogue_cache):
     from praisonai_bot.gateway import pairing
 
     monkeypatch.setenv("HOME", str(tmp_path))

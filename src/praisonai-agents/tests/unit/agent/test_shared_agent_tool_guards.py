@@ -114,7 +114,8 @@ def test_bad_input_does_not_open_circuit_breaker(agent_factory, run):
 
 
 @pytest.mark.parametrize("run", [_sync_run, _async_run], ids=["sync", "async"])
-def test_real_failures_still_open_circuit_breaker(agent_factory, run):
+def test_real_failures_still_open_circuit_breaker(agent_factory, run, monkeypatch):
+    monkeypatch.setattr("praisonaiagents.tools.retry.RetryPolicy.get_delay_ms", lambda self, attempt: 1)
     agent = agent_factory([_down])
     agent._ensure_loop_guard().config.enabled = False
     for _ in range(6):

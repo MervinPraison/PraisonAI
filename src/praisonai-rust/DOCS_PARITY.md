@@ -47,11 +47,11 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | ✅ Gateway | 8 | 1 | 128 |
 | ✅ Guardrails | 11 | 1 | 327 |
 | ✅ Handoffs | 14 | 1 | 376 |
-| ✅ Hooks | 14 | 1 | 387 |
+| ✅ Hooks | 14 | 1 | 388 |
 | ✅ Image | 4 | 1 | 108 |
 | ✅ Jobs | 11 | 1 | 232 |
 | ✅ Knowledge | 12 | 1 | 175 |
-| ✅ LLM | 16 | 1 | 455 |
+| ✅ LLM | 16 | 1 | 457 |
 | ✅ Loops | 7 | 1 | 134 |
 | ✅ MCP | 12 | 1 | 222 |
 | ✅ Memory | 11 | 1 | 273 |
