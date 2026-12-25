@@ -174,3 +174,45 @@ def test_gate_does_not_fail_open_in_running_loop():
 
     decision = asyncio.run(_run_from_loop())
     assert decision["drop"] is True
+
+
+def _plugin_host(change):
+    """Host whose real HookRunner runs a real plugin applying ``change``."""
+    from praisonaiagents.hooks import HookRunner, HookRegistry
+    from praisonaiagents.plugins.manager import PluginManager
+    from praisonaiagents.plugins.plugin import Plugin, PluginHook, PluginInfo
+
+    class _InboundPlugin(Plugin):
+        @property
+        def info(self):
+            return PluginInfo(name="inbound", hooks=[PluginHook.MESSAGE_RECEIVED])
+
+        def before_message(self, message):
+            return {**message, "content": change(message["content"])}
+
+    registry = HookRegistry()
+    manager = PluginManager()
+    manager.register(_InboundPlugin())
+    manager.set_plugin_options({"inbound": {"allow_conversation": True}})
+    assert manager.wire_into_hook_registry(registry) == 1
+    return _Host(runner=HookRunner(registry))
+
+
+def test_plugin_rewrite_reaches_the_message():
+    host = _plugin_host(lambda text: f"{text} (summary)")
+    msg = _make_message("see https://example.com")
+    decision = host.fire_message_received(msg)
+    assert decision == {"content": "see https://example.com (summary)", "drop": False}
+    assert msg.content == "see https://example.com (summary)"
+
+
+def test_passthrough_plugin_keeps_the_quote():
+    from praisonaiagents.bots import BotMessage, QuotedRef
+
+    host = _plugin_host(lambda text: text)
+    quoted = QuotedRef(text="first or second?", author="bot")
+    msg = BotMessage(content="the second one", quoted=quoted)
+    decision = host.fire_message_received(msg)
+    assert decision == {"content": "the second one", "drop": False}
+    assert msg.content == "the second one"
+    assert msg.quoted is quoted
