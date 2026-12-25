@@ -19,6 +19,7 @@ Usage:
 
 from praisonaiagents._logging import get_logger
 import time
+from copy import copy as _copy
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Optional, Set, Dict, Any, TYPE_CHECKING
@@ -297,8 +298,40 @@ class AutoRagAgent:
             context_pack = self.rag.retrieve(query=message, **kwargs)
         return self._fit_context_budget(context_pack)
 
+    @staticmethod
+    def _context_labels(context: str) -> set:
+        """Return chunk labels emitted by build_context (``[label]\n...``)."""
+        labels = set()
+        for part in context.split("\n\n---\n\n"):
+            head, sep, _ = part.partition("\n")
+            if sep and len(head) >= 2 and head.startswith("[") and head.endswith("]"):
+                labels.add(head[1:-1])
+        return labels
+
+    @classmethod
+    def _citations_for_context(cls, context_pack: "ContextPack", trimmed: str, original: str) -> list:
+        """Keep only citations whose chunk is still present in the trimmed context."""
+        citations = getattr(context_pack, "citations", None)
+        if not isinstance(citations, list):
+            return citations
+        # Custom RAG packs may not emit [label] headers; don't discard citations blindly.
+        if not cls._context_labels(original):
+            return citations
+        labels = cls._context_labels(trimmed)
+        if not labels:
+            return []
+        kept = []
+        for index, citation in enumerate(citations):
+            candidates = {getattr(citation, "source", None), f"Source {index + 1}"}
+            metadata = getattr(citation, "metadata", None)
+            if isinstance(metadata, dict):
+                candidates.update(metadata.get(key) for key in ("filename", "source"))
+            if any(isinstance(c, str) and c in labels for c in candidates):
+                kept.append(citation)
+        return kept
+
     def _fit_context_budget(self, context_pack: "ContextPack") -> "ContextPack":
-        """Trim retrieved context to ``max_context_tokens`` for this call."""
+        """Trim retrieved context to ``max_context_tokens`` and keep citations aligned."""
         context = getattr(context_pack, "context", None)
         budget = self.config.max_context_tokens
         if not isinstance(context, str) or not budget:
@@ -307,11 +340,17 @@ class AutoRagAgent:
         trimmed = truncate_context(context, budget)
         if trimmed == context:
             return context_pack
+        updates = {
+            "context": trimmed,
+            "citations": self._citations_for_context(context_pack, trimmed, context),
+        }
         try:
-            return replace(context_pack, context=trimmed)
+            return replace(context_pack, **updates)
         except TypeError:
-            context_pack.context = trimmed
-            return context_pack
+            copied = _copy(context_pack)
+            for key, value in updates.items():
+                setattr(copied, key, value)
+            return copied
 
     def _format_response_with_citations(
         self,

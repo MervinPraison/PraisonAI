@@ -174,3 +174,192 @@ def test_auto_rag_fits_retrieved_context_to_its_token_budget():
     assert len(sent.context) < len(large.context)
     assert len(sent.context) > 0
     assert large.context == "token " * 400  # original pack is not mutated
+
+
+# --- review regression coverage: delegated backends, guardrails, context ownership ---
+
+
+def _managed_agent():
+    from praisonaiagents import Agent
+
+    class _Backend:
+        def __init__(self):
+            self.calls = []
+
+        async def execute(self, prompt, **kwargs):
+            self.calls.append(prompt)
+            return "backend-ok"
+
+    backend = _Backend()
+    agent = Agent(name="managed", instructions="x", backend=backend)
+    return agent, backend
+
+
+def test_managed_backend_gets_context_and_keeps_history_prompt(stub):
+    agent, backend = _managed_agent()
+    result = agent.chat_with_context("question", _pack("MANAGED-CTX"))
+
+    assert result == "backend-ok"
+    assert len(backend.calls) == 1 and "MANAGED-CTX" in backend.calls[0]
+    assert "question" in backend.calls[0]
+    assert [m["content"] for m in agent.chat_history if m["role"] == "user"] == [
+        "question"
+    ]
+
+
+def test_managed_backend_async_gets_pending_context(stub):
+    import asyncio
+    from praisonaiagents.agent.chat_mixin import _turn_context_pack
+
+    agent, backend = _managed_agent()
+    token = _turn_context_pack.set((agent, "MANAGED-ASYNC-CTX"))
+    try:
+        result = asyncio.run(agent.achat("question"))
+    finally:
+        _turn_context_pack.reset(token)
+
+    assert result == "backend-ok"
+    assert "MANAGED-ASYNC-CTX" in backend.calls[0]
+    assert [m["content"] for m in agent.chat_history if m["role"] == "user"] == [
+        "question"
+    ]
+
+
+@pytest.mark.parametrize("mode", ["chat", "achat"])
+def test_cli_backend_gets_context_and_keeps_history_prompt(stub, mode):
+    import asyncio
+    import warnings
+    from praisonaiagents import Agent
+    from praisonaiagents.agent.chat_mixin import _turn_context_pack
+    from praisonaiagents.cli_backend.protocols import CliBackendResult
+
+    class _Cli:
+        def __init__(self):
+            self.calls = []
+
+        async def execute(self, prompt, **kwargs):
+            self.calls.append(prompt)
+            return CliBackendResult(content="cli-ok")
+
+        async def stream(self, prompt, **kwargs):
+            yield "cli-ok"
+
+    cli = _Cli()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        agent = Agent(instructions="one word", cli_backend=cli)
+    token = _turn_context_pack.set((agent, "CLI-CTX"))
+    try:
+        if mode == "chat":
+            result = agent.chat("question")
+        else:
+            result = asyncio.run(agent.achat("question"))
+    finally:
+        _turn_context_pack.reset(token)
+
+    assert result == "cli-ok"
+    assert "CLI-CTX" in cli.calls[0] and "question" in cli.calls[0]
+    assert [m["content"] for m in agent.chat_history if m["role"] == "user"] == [
+        "question"
+    ]
+
+
+def test_input_guardrail_sees_and_blocks_retrieved_context(stub):
+    from tests.unit.contract.test_chat_path_contract import REQUESTS, _agent
+
+    seen = []
+
+    class Guardrail:
+        def validate_input(self, content, **kwargs):
+            seen.append(content)
+            return (
+                (False, "blocked by policy")
+                if "SECRET-CONTEXT" in content
+                else (True, content)
+            )
+
+    agent = _agent("openai_client", stub, guardrails=Guardrail())
+    result = agent.chat_with_context("question", _pack("SECRET-CONTEXT"))
+
+    assert "safety guardrail" in result
+    assert agent._last_guardrail_error == "blocked by policy"
+    assert seen and "question" in seen[0] and "SECRET-CONTEXT" in seen[0]
+    assert REQUESTS == []
+
+
+def test_input_guardrail_rewrite_reaches_request(stub):
+    from tests.unit.contract.test_chat_path_contract import REQUESTS, _agent
+
+    class Guardrail:
+        def validate_input(self, content, **kwargs):
+            return True, content.replace("SECRET-CONTEXT", "[REDACTED]")
+
+    agent = _agent("openai_client", stub, guardrails=Guardrail())
+    agent.chat_with_context("question", _pack("SECRET-CONTEXT"))
+
+    sent = str(REQUESTS[0][1])
+    assert "SECRET-CONTEXT" not in sent and "[REDACTED]" in sent
+
+
+def test_nested_guardrail_agent_cannot_consume_outer_context(stub):
+    from tests.unit.contract.test_chat_path_contract import REQUESTS, _agent
+
+    inner = _agent("openai_client", stub)
+
+    class Guardrail:
+        def validate_input(self, content, **kwargs):
+            inner.chat("inner question")
+            return True, content
+
+    outer = _agent("openai_client", stub, guardrails=Guardrail())
+    outer.chat_with_context("outer question", _pack("OUTER-OWNED-CONTEXT"))
+
+    inner_reqs = [req for _, req in REQUESTS if "inner question" in str(req)]
+    outer_reqs = [req for _, req in REQUESTS if "outer question" in str(req)]
+    assert inner_reqs and all(
+        "OUTER-OWNED-CONTEXT" not in str(req) for req in inner_reqs
+    )
+    assert outer_reqs and any("OUTER-OWNED-CONTEXT" in str(req) for req in outer_reqs)
+
+
+def test_truncate_context_marker_never_exceeds_budget():
+    from praisonaiagents.rag.budget import estimate_tokens
+    from praisonaiagents.rag.context import truncate_context
+
+    text = "[doc.pdf]\nsecret content"
+    for budget in (1, 2, 5):
+        out = truncate_context(text, max_tokens=budget)
+        assert estimate_tokens(out) <= budget
+    assert "[Context truncated...]" not in truncate_context(text, max_tokens=1)
+    long_marker = truncate_context("A" * 10000, max_tokens=100)
+    assert "[Context truncated...]" in long_marker
+    assert estimate_tokens(long_marker) <= 100
+
+
+def test_auto_rag_trims_citations_to_retained_chunks():
+    from praisonaiagents import AutoRagAgent
+    from praisonaiagents.agents.auto_rag_agent import AutoRagConfig
+    from praisonaiagents.rag.budget import estimate_tokens
+    from praisonaiagents.rag.models import Citation, ContextPack
+
+    first = "[a.pdf]\n" + "A" * 120
+    second = "[b.pdf]\n" + "B" * 120
+    context = first + "\n\n---\n\n" + second
+    pack = ContextPack(
+        context=context,
+        citations=[
+            Citation(id="1", source="a.pdf", text="a"),
+            Citation(id="2", source="b.pdf", text="b"),
+        ],
+        query="q",
+    )
+    budget = estimate_tokens(first) + 1
+    auto_rag = AutoRagAgent(
+        Mock(rag=None), config=AutoRagConfig(max_context_tokens=budget)
+    )
+
+    trimmed = auto_rag._fit_context_budget(pack)
+
+    assert "[a.pdf]" in trimmed.context and "[b.pdf]" not in trimmed.context
+    assert [c.source for c in trimmed.citations] == ["a.pdf"]
+    assert len(pack.citations) == 2 and "[b.pdf]" in pack.context

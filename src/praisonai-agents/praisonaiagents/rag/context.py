@@ -149,22 +149,28 @@ def truncate_context(
         Truncated text
     """
     estimated_tokens = _estimate_tokens(text)
-    
+
     if estimated_tokens <= max_tokens:
         return text
-    
-    # Calculate target character count
-    suffix_tokens = _estimate_tokens(suffix)
-    target_tokens = max_tokens - suffix_tokens
+    if max_tokens <= 0:
+        return ""
+
+    # Only include the marker when the budget can hold it alongside some text.
+    suffix_tokens = _estimate_tokens(suffix) if suffix else 0
+    marker = suffix if suffix and suffix_tokens < max_tokens else ""
+    target_tokens = max_tokens - (_estimate_tokens(marker) if marker else 0)
     truncated = _truncate_to_tokens(text, target_tokens, _estimate_tokens)
-    target_chars = len(truncated)
-    
+
     # Truncate at word boundary
     last_space = truncated.rfind(" ")
-    if last_space > target_chars * 0.8:
+    if last_space > len(truncated) * 0.8:
         truncated = truncated[:last_space]
-    
-    return truncated + suffix
+
+    result = truncated + marker
+    while result and _estimate_tokens(result) > max_tokens:
+        truncated = truncated[:-1]
+        result = truncated + marker
+    return result
 
 
 def search_knowledge(

@@ -5966,7 +5966,7 @@ Summary:"""
         """
         # Keep the user's message verbatim in history; the retrieved context is
         # injected into this turn's model prompt only (once, then cleared).
-        token = _turn_context_pack.set(context.context)
+        token = _turn_context_pack.set((self, context.context))
         try:
             response = self.chat(message, **kwargs)
         finally:
@@ -6310,10 +6310,14 @@ Summary:"""
         if getattr(fn, "_praison_output_only", False):
             return True, prompt, None
         try:
+            pending = self._pending_turn_context()
+            candidate = self._inject_knowledge_context(prompt, pending) if pending else prompt
             with self._bind_model_middleware():
-                is_valid, result = fn.validate_input(prompt, agent_name=self.name)
+                is_valid, result = fn.validate_input(candidate, agent_name=self.name)
             if is_valid:
-                return True, (result if isinstance(result, str) else prompt), None
+                if isinstance(result, str) and result != candidate:
+                    return True, result, None
+                return True, prompt, None
             return False, None, (result if isinstance(result, str) else "Input blocked by guardrail")
         except Exception as e:
             logger.error(f"Agent {self.name}: Error in input guardrail validation: {e}")
@@ -6962,7 +6966,9 @@ Summary:"""
             self._cli_backend_session_locks = session_locks
         return session_id or f"agent-{self.agent_id}", started_sessions, session_locks
 
-    async def _chat_via_cli_backend(self, prompt: str, cli_backend: Any = None, **kwargs) -> Optional[str]:
+    async def _chat_via_cli_backend(
+        self, prompt: str, cli_backend: Any = None, history_prompt: Optional[str] = None, **kwargs
+    ) -> Optional[str]:
         """Chat implementation using CLI backend delegation.
         
         Args:
@@ -6977,6 +6983,7 @@ Summary:"""
         backend = cli_backend or self._cli_backend
         if not backend:
             raise RuntimeError("CLI backend not configured")
+        history_prompt = prompt if history_prompt is None else history_prompt
 
         # Bound before the try so the failure hook can carry the backend's
         # result (and its audit metadata) when execution returned an error.
@@ -7106,7 +7113,7 @@ Summary:"""
                 if hasattr(self, '_append_to_chat_history'):
                     self._append_to_chat_history({
                         "role": "user",
-                        "content": prompt
+                        "content": history_prompt
                     })
                     if content:
                         self._append_to_chat_history({

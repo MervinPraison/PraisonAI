@@ -53,9 +53,10 @@ _turn_loop_guard = contextvars.ContextVar("praisonai_turn_loop_guard", default=N
 # One list per enclosing ``_record_turns`` block. Copied contexts share the lists.
 _turn_counters = contextvars.ContextVar("praisonai_turn_counters", default=())
 
-# Retrieved context handed to one chat_with_context() turn. It is injected into
-# that turn's model prompt only and is never stored in chat history; the reader
-# clears it so a nested agent invoked from a tool does not inherit it.
+# Retrieved context handed to one chat_with_context() turn, bound to its owning
+# agent: ``(owner, context_text)``. It is injected into that turn's model prompt
+# only and never stored in chat history; the owner takes it once, so a nested
+# agent invoked from a guardrail or tool cannot inherit or consume it.
 _turn_context_pack = contextvars.ContextVar("praisonai_turn_context", default=None)
 
 
@@ -1009,6 +1010,28 @@ class ChatMixin:
             logger.debug("Memory prefetch failed; continuing without recalled context: %s", exc)
             return ""
 
+    def _pending_turn_context(self) -> Optional[str]:
+        """Return this agent's pending chat_with_context pack, without consuming it."""
+        entry = _turn_context_pack.get()
+        if entry is not None and entry[0] is self:
+            return entry[1]
+        return None
+
+    def _consume_turn_context(self) -> Optional[str]:
+        """Take this agent's pending chat_with_context pack once; nested agents see none."""
+        entry = _turn_context_pack.get()
+        if entry is not None and entry[0] is self:
+            _turn_context_pack.set(None)
+            return entry[1]
+        return None
+
+    def _delegated_prompt(self, prompt: Any) -> tuple:
+        """Return ``(prompt_for_delegate, history_prompt)`` with pending context injected."""
+        context = self._consume_turn_context()
+        if context:
+            return self._inject_knowledge_context(prompt, context), prompt
+        return prompt, prompt
+
     def _inject_knowledge_context(self, llm_prompt: Any, context: str) -> Any:
         """Append a retrieved context block to a string or multimodal prompt."""
         config = getattr(self, "_retrieval_config", None)
@@ -1035,11 +1058,8 @@ class ChatMixin:
         search a vector store, so async callers run it in a thread. The input is
         not modified: retrieved text is for this request, not the transcript.
         """
-        turn_context = _turn_context_pack.get()
+        turn_context = self._consume_turn_context()
         if turn_context is not None:
-            # Consume once: a nested agent called from a tool must not inherit
-            # the outer turn's retrieved context.
-            _turn_context_pack.set(None)
             if not turn_context:
                 return llm_prompt
             return self._inject_knowledge_context(llm_prompt, turn_context)
@@ -5359,6 +5379,8 @@ class ChatMixin:
                 logger.warning(f"Agent {self.name}: input blocked by guardrail: {_in_err}")
                 self._last_guardrail_error = _in_err
                 return self._guardrail_blocked_message(_in_err)
+            if _in_prompt != prompt:
+                self._consume_turn_context()
             prompt = _in_prompt
 
         # Check if external managed backend is configured
@@ -5384,9 +5406,12 @@ class ChatMixin:
                 'attachments': attachments,
                 'tool_choice': tool_choice
             }
+            backend_prompt, history_prompt = self._delegated_prompt(prompt)
             with self._backend_turn(cancel_token) as _cancel:
                 _acquire_slot(self._rate_limiter, _cancel)
-                return self._delegate_to_backend(prompt, **delegation_kwargs)
+                return self._delegate_to_backend(
+                    backend_prompt, history_prompt=history_prompt, **delegation_kwargs
+                )
 
         # Emit context trace event (zero overhead when not set)
         from ..trace.context_events import get_context_emitter
@@ -5503,11 +5528,12 @@ class ChatMixin:
 
         if cli_backend is not None:
             from ..utils.async_bridge import run_coroutine_from_any_context
+            cli_prompt, history_prompt = self._delegated_prompt(prompt)
             # The CLI backend enforces its configured execution timeout.
             return run_coroutine_from_any_context(
                 self._chat_via_cli_backend(
-                    prompt, attachments=attachments, cancel_token=cancel_token,
-                    output_pydantic=output_pydantic,
+                    cli_prompt, attachments=attachments, cancel_token=cancel_token,
+                    output_pydantic=output_pydantic, history_prompt=history_prompt,
                 ), timeout=None,
             )
 
@@ -6138,9 +6164,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 'attachments': attachments,
                 'tool_choice': tool_choice,
             }
+            backend_prompt, history_prompt = self._delegated_prompt(prompt)
             with self._backend_turn(cancel_token) as _cancel:
                 await _aacquire_slot(self._rate_limiter, _cancel)
-                return await self._adelegate_to_backend(prompt, **delegation_kwargs)
+                return await self._adelegate_to_backend(
+                    backend_prompt, history_prompt=history_prompt, **delegation_kwargs
+                )
 
         # Emit context trace event (zero overhead when not set)
         from ..trace.context_events import get_context_emitter
@@ -6237,6 +6266,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         if not hasattr(self, "_validate_input_with_guardrail"):
             return True, prompt
         guard = self._guardrail_fn
+        pending_context = self._pending_turn_context()
         if (
             guard is None
             or not hasattr(guard, "validate_input")
@@ -6248,6 +6278,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 self._validate_input_with_guardrail, prompt
             )
         if allowed:
+            if pending_context is not None and guarded_prompt != prompt:
+                self._consume_turn_context()
             return True, guarded_prompt
         logger.warning("Agent %s: input blocked by guardrail: %s", self.name, error)
         self._last_guardrail_error = error
@@ -6338,9 +6370,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             return None
 
         if cli_backend is not None:
+            cli_prompt, history_prompt = self._delegated_prompt(prompt)
             return await self._chat_via_cli_backend(
-                prompt, attachments=attachments, cancel_token=_cancel,
-                output_pydantic=output_pydantic,
+                cli_prompt, attachments=attachments, cancel_token=_cancel,
+                output_pydantic=output_pydantic, history_prompt=history_prompt,
             )
 
         # Resolve attachments off-loop once. Keep them out of persisted history.
