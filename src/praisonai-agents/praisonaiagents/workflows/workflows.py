@@ -3233,6 +3233,8 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
         """Apply the ``permissions`` of the workflow's YAML file to ``agent``."""
         from ..permissions.manager import attach_file_permissions
         attach_file_permissions(agent, {}, {"permissions": getattr(self, "_file_permissions", None)})
+        if getattr(self, "_prepare_step_agent", None):  # set by the host, for its approval backend
+            self._prepare_step_agent(agent)
 
     def _step_output_kwargs(self, step: 'Task') -> Dict[str, Any]:
         output_json, output_pydantic = _step_output_schema(step)

@@ -6,7 +6,6 @@ Provides FastAPI application setup and server startup.
 
 from inspect import isawaitable
 import logging
-import multiprocessing
 import os
 import threading
 from typing import Optional
@@ -109,9 +108,12 @@ async def lifespan(app: FastAPI):
         logger.info("Jobs API server stopped")
 
 
+_WORKERS_ENV = "PRAISONAI_JOBS_IN_WORKERS"  # set while uvicorn builds the app in processes of its own
+
+
 def _create_server_app() -> FastAPI:
     """App factory of :func:`start_server`; a worker process reads the user's rules itself."""
-    if multiprocessing.parent_process() is not None:
+    if os.environ.get(_WORKERS_ENV):
         _apply_user_permissions()
     return create_app()
 
@@ -290,6 +292,9 @@ def start_server(
     )
     logger.info(f"Starting PraisonAI Jobs API on {host}:{port}")
     os.environ["PRAISONAI_JOBS_BIND_HOST"] = host
+    os.environ.pop(_WORKERS_ENV, None)
+    if reload or workers > 1:
+        os.environ[_WORKERS_ENV] = "1"
     
     uvicorn.run(
         "praisonai.jobs.server:_create_server_app",

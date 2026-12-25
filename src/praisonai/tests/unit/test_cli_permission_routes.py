@@ -869,7 +869,9 @@ def test_a_server_process_that_reloads_applies_the_rules(built, files, monkeypat
         monkeypatch.setattr(jobs, "create_app", lambda: "app")
         assert jobs._create_server_app() == "app"
         assert get_user_permissions() == {}  # a host that starts it in its own process
-        monkeypatch.setattr("multiprocessing.parent_process", lambda: "the reloader")
+        monkeypatch.setattr("uvicorn.run", lambda *args, **kwargs: None)
+        monkeypatch.setenv("PRAISONAI_JOBS_IN_WORKERS", "")
+        jobs.start_server(reload=True)
         assert jobs._create_server_app() == "app"
     elif server == "recipe":
         from praisonai.recipe import serve as recipes
@@ -883,3 +885,26 @@ def test_a_server_process_that_reloads_applies_the_rules(built, files, monkeypat
         monkeypatch.setattr(serve.ServeHandler, "_app", lambda self, config: lambda *a: None, raising=False)
         assert serve._serve_app_factory()
     assert get_user_permissions() == {"read:*.txt": "deny"}
+
+
+@pytest.mark.parametrize("flags, answered", [([], False), (["--approval", "auto"], True)])
+def test_the_chosen_backend_answers_for_steps_without_an_agent(built, tmp_path, monkeypatch, flags, answered):
+    (tmp_path / "work/w.yaml").write_text(
+        "name: w\nprocess: workflow\nagents:\n  a: {name: A, role: A, goal: g, instructions: i}\n"
+        "steps:\n  - {name: s, action: go}\npermissions: {'write:*': ask}\n")
+    result = _invoke(monkeypatch, ["run", *flags, "w.yaml"])
+    assert built, result.output
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+    call = ("write_file", {"filepath": "o.txt", "content": "x"})
+    assert built[-1]._resolve_approval_decision(*call, is_async=False).approved is answered
+
+
+def test_a_disabled_approval_block_of_a_file_changes_no_rule():
+    from praisonai._approval_spec import apply_file_approval
+    from praisonaiagents import Agent
+    from praisonaiagents.permissions.manager import attach_file_permissions
+
+    agent = Agent(name="a", instructions="i")
+    attach_file_permissions(agent, {}, {"permissions": {"write:*": "ask"}})
+    apply_file_approval(agent, {"backend": "auto", "enabled": False})
+    assert agent._file_permissions == {"write:*": "ask"}

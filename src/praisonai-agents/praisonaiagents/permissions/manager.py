@@ -298,7 +298,7 @@ def combine_file_permissions(*blocks: Any) -> Dict[str, Any]:
     """
     rules: Dict[str, Any] = {}
     for block in blocks:
-        if not block:
+        if block is None:
             continue
         if not isinstance(block, dict):
             raise ValueError("'permissions' must map patterns to allow, deny or ask, "
@@ -313,11 +313,12 @@ def combine_file_permissions(*blocks: Any) -> Dict[str, Any]:
             if pattern in rules:
                 continue
             if nearer and str(action).strip().lower() == "deny":
-                first.update({k: v for k, v in rules.items() if fnmatch.fnmatch(k, pattern)})  # narrower
+                first.update({k: next((v for p, v in rules.items() if fnmatch.fnmatch(k, p)), rules[k])
+                              for k in rules if fnmatch.fnmatch(k, pattern)})  # narrower, as decided so far
                 first[pattern] = rule
             else:
                 rules[pattern] = rule
-        rules = {**first, **rules}
+        rules = {**first, **rules, **first}
     return rules
 
 
@@ -432,6 +433,7 @@ class PermissionManager:
         
         self._rules: List[PermissionRule] = []
         self._declared_ids: set = set()  # rules from config, not saved by the user
+        self._loaded_order: Dict[str, int] = {}  # places in the file the rules came from
         self._replaced_rules: List[PermissionRule] = []  # saved rules that a config rule stands in for
         self._user_rules: List[PermissionRule] = []
         self._host_ids: set = set()  # rules of the user or a YAML file, not Python code
@@ -479,6 +481,7 @@ class PermissionManager:
                 data = json.load(f)
             self._validate_rule_payload(data)
             self._rules = [PermissionRule.from_dict(r) for r in data]
+            self._loaded_order = {r.id: i for i, r in enumerate(self._rules)}
             self._rules_unavailable = False
         except FileNotFoundError:
             if os.path.islink(path) and not os.path.exists(path):
@@ -554,7 +557,7 @@ class PermissionManager:
             # Rules of a config or YAML file stay there.
             payload = [r for r in self._rules + self._replaced_rules if r.id not in self._declared_ids]
             if self._replaced_rules:  # back to their place: the first match decides
-                payload.sort(key=lambda r: (-r.priority, r.created_at))
+                payload.sort(key=lambda r: (-r.priority, self._loaded_order.get(r.id, len(payload))))
             payload = [r.to_dict() for r in payload]
             self._validate_rule_payload(payload)
             atomic_write_json(path, payload, indent=2)
@@ -872,8 +875,10 @@ class PermissionManager:
                              if r.action == PermissionAction.ALLOW and r.matches(tool_name)}
             by_user = self._user_rule(agent, lambda r: r.matches(tool_name) or r.matches(f"tool:{tool_name}"))
             if by_user and by_user.action == PermissionAction.ASK:  # not for a file to allow
+                theirs = {r.pattern for r in self._user_rules}
                 aside |= {r.id for r in self._rules
-                          if r.action == PermissionAction.ALLOW and r.id in self._declared_ids}
+                          if r.action == PermissionAction.ALLOW and r.id in self._declared_ids
+                          and r.pattern not in theirs}
         else:
             aside = ()
         with view._set_aside(aside):

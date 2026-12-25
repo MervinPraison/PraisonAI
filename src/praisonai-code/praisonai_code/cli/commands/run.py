@@ -966,23 +966,29 @@ def _layer_flag_rules(config, flag_rules: Optional[dict]) -> Optional[dict]:
 
 
 def _policy_asks(policy: dict, pattern: str, action: Any) -> bool:
-    """Whether *pattern* allows arguments (``bash:git *``) of a tool that *policy* asks about by name."""
+    """Whether *pattern* allows calls (``bash:git *``) of a tool that *policy* asks about by name."""
     import fnmatch
+    import re
 
     from praisonaiagents.approval.registry import DEFAULT_DANGEROUS_TOOLS
     from praisonaiagents.approval.utils import READ_CONTENT_TOOLS
 
-    if ":" not in pattern or str(getattr(action, "get", lambda *_: action)("action", action)).lower() != "allow":
+    if pattern == "*" or str(getattr(action, "get", lambda *_: action)("action", action)).lower() != "allow":
         return False
     try:
         from praisonaiagents.approval.utils import target_prefixes
     except ImportError:  # older core
         return False
-    kind = pattern.split(":")[0]
-    return any(
-        act == "ask" and ":" not in name and name != "*" and fnmatch.fnmatch(tool, name)
-        and any(fnmatch.fnmatch(prefix[:-1], kind) for prefix in target_prefixes(tool))
-        for name, act in policy.items() for tool in (*DEFAULT_DANGEROUS_TOOLS, *READ_CONTENT_TOOLS))
+    start = re.split(r"[*?\[]", pattern, maxsplit=1)[0]  # the text before the first wildcard
+
+    def reaches(tool: str) -> bool:
+        names, prefixes = (tool, f"tool:{tool}"), (f"{tool}:", f"tool:{tool}:", *target_prefixes(tool))
+        return any(start.startswith(p) for p in prefixes) or pattern in names or start != pattern and any(
+            n.startswith(start) for n in names + prefixes)
+
+    asked = [n.removeprefix("tool:") for n, act in policy.items() if act == "ask" and n != "*"]
+    tools = {*DEFAULT_DANGEROUS_TOOLS, *READ_CONTENT_TOOLS, *asked, pattern.removeprefix("tool:").split(":")[0]}
+    return any(":" not in name and fnmatch.fnmatch(tool, name) and reaches(tool) for name in asked for tool in tools)
 
 
 def _apply_config_defaults(

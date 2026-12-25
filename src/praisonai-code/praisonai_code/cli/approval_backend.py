@@ -411,6 +411,14 @@ class InteractiveCLIApprovalBackend:
         allowed = first.action == PermissionAction.ALLOW
         if not first.needs_approval if first.rule is None else not (
                 first.rule.matches(target) or allowed and first.rule.matches(name)):
+            if allowed and first.rule and first.rule.id in self.permission_manager._declared_ids:
+                own = self.permission_manager.user_rules_only()  # a file does not lift the user's ``ask``
+                rule = own.check(first.target, agent).rule is None and (
+                    own.check_call(name, target, agent).rule
+                    or own._user_rule(agent, lambda r: r.matches(name) or r.matches(f"tool:{name}")))
+                if rule and rule.action == PermissionAction.ASK:
+                    return PermissionResult(
+                        action=rule.action, rule=rule, target=target, reason=rule.description)
             return first  # a saved answer, or a rule on ``<tool>:<first argument>``
 
         manager, cwd = self.permission_manager, None
@@ -430,6 +438,9 @@ class InteractiveCLIApprovalBackend:
         result = (manager.check_call(name, target, agent) if read_tool_paths(name) is None
                   else manager.check(target, agent_name=agent))
         if allowed:
+            if result.rule is None and not first.rule.matches(target) and self.permission_manager.resolve_tool_action(
+                    name, agent, consume=False) == PermissionAction.ASK:  # another rule on the name is stricter
+                return PermissionResult(action=PermissionAction.ASK, target=target, reason=f"A rule asks about {name}")
             result = result if result.rule or first.rule.matches(target) else first
             paths = read_tool_paths(name, args) if result.rule and result.rule.pattern == "*" else None
             if paths and self.permission_manager.resolve_read_action(
@@ -446,9 +457,10 @@ class InteractiveCLIApprovalBackend:
 
     def _stays_denied(self, request: ApprovalRequest, result: PermissionResult) -> bool:
         """Whether a run without these rules refuses the call, and no rule is about it."""
-        if not getattr(self, "implied_by_rules", False) or result.rule is not None or (
-                sys.stdin and sys.stdin.isatty()):
+        if not (getattr(self, "implied_by_rules", False) or self.default_prompt) or result.rule is not None:
             return False
+        if sys.stdin and sys.stdin.isatty() and any(s and s.isatty() for s in (sys.__stdout__, sys.__stderr__)):
+            return False  # the question can be seen and answered
         from praisonaiagents import Agent
 
         return request.tool_name in Agent._resolve_default_deny_set()
@@ -488,11 +500,12 @@ class InteractiveCLIApprovalBackend:
                 metadata={"rule_id": result.rule.id if result.rule else None}
             )
         
-        if self.default_prompt and not self.non_interactive:
+        stays_denied = self._stays_denied(request, result)
+        if self.default_prompt and not self.non_interactive and not stays_denied:
             from praisonaiagents.approval import ConsoleBackend
             return await ConsoleBackend().request_approval(request)
 
-        answer = _NO_ANSWER if self._stays_denied(request, result) else await self._ask(request)
+        answer = _NO_ANSWER if stays_denied else await self._ask(request)
         approved, persist, scope, deny_reason = answer
         
         # If user wants to persist the decision

@@ -1856,6 +1856,9 @@ class BotSessionManager:
         and ``message_id`` is provided, the message is journaled with deduplication
         and claim/complete semantics for crash-safe, exactly-once processing.
         """
+        from ._defaults import mark_served_to_others
+
+        mark_served_to_others(agent)
         # Consume any per-route toolset scope staged by a routing handler that
         # could not thread it through this call directly (Issue #2298). The
         # staged policy is always popped (so it applies exactly once and never

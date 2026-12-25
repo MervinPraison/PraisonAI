@@ -952,3 +952,55 @@ def test_an_agent_for_others_does_not_run_what_the_user_allows(no_answer):
     agent._user_rules_approve = False
     for one in (agent, agent.clone_for_channel()):
         assert not _decide(one, WRITE, False) and _denied(one)
+
+
+@pytest.mark.parametrize("nearer, outer, call, expected", [
+    ({"bash:*": "deny"}, {"bash:git status": "allow", "bash:git *": "deny"}, "bash:git status", "deny"),
+    ({"bash:*": "ask"}, {"bash:git status": "allow", "bash:git *": "deny"}, "bash:git status", "ask"),
+    ({"write:*": "deny", "write:docs/a.md": "allow"}, {"write:docs/*": "deny"}, "write:docs/a.md", "deny"),
+    ({"write:*": "ask", "write:docs/a.md": "allow"}, {"write:docs/*": "deny"}, "write:docs/a.md", "ask"),
+])
+def test_an_outer_deny_does_not_loosen_the_agents_own_rules(tmp_path, nearer, outer, call, expected):
+    from praisonaiagents.permissions.manager import combine_file_permissions
+
+    assert _manager(tmp_path, combine_file_permissions(nearer, outer)).check(call).action.value == expected
+
+
+@pytest.mark.parametrize("block", [False, 0, [], "deny"])
+def test_a_permissions_block_must_be_a_mapping(block):
+    from praisonaiagents.permissions.manager import combine_file_permissions
+
+    with pytest.raises(ValueError, match="must map patterns"):
+        combine_file_permissions(block)
+    assert combine_file_permissions(None, {}) == {}
+
+
+def test_rules_written_by_hand_keep_their_place_when_the_file_is_saved(tmp_path):
+    import json
+
+    saved = _manager(tmp_path, {})
+    for pattern in ("bash:*", "write:a"):
+        saved.add_rule(PermissionRule(pattern=pattern, action=PermissionAction.ALLOW, priority=100))
+    path = saved._get_rules_path()
+    with open(path) as f:
+        rules = json.load(f)
+    with open(path, "w") as f:
+        json.dump([{"pattern": "bash:rm *", "action": "deny", "priority": 100}, *rules], f)
+    _manager(tmp_path, {"write:a": "ask"}).add_rule(PermissionRule(pattern="read:x", action=PermissionAction.ALLOW))
+    assert _manager(tmp_path, {}).check("bash:rm x").action == PermissionAction.DENY
+
+
+@pytest.mark.parametrize("terminal, runs", [(True, True), (False, False)])
+def test_auto_approve_answers_on_a_terminal_next_to_rules_about_other_calls(terminal, runs, monkeypatch):
+    class Backend:
+        implied_by_rules = True
+
+        def request_approval_sync(self, request):
+            from praisonaiagents.approval import ApprovalDecision
+            return ApprovalDecision(approved=False, reason="asked")
+
+    monkeypatch.setenv("PRAISONAI_AUTO_APPROVE", "true")
+    monkeypatch.delenv("PRAISONAI_TOOL_SAFETY", raising=False)
+    monkeypatch.setattr(Agent, "_is_interactive_session", staticmethod(lambda: terminal))
+    agent = Agent(name="a", instructions="i", approval=ApprovalConfig(backend=Backend(), permissions={"bash:git *": "allow"}))
+    assert _decide(agent, ("execute_command", {"command": "echo hi"}), False) is runs

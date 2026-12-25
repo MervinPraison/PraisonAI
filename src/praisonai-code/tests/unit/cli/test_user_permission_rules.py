@@ -245,7 +245,7 @@ def test_core_without_process_rules_keeps_working(monkeypatch, caplog):
     assert "Upgrade praisonaiagents" in caplog.text
 
 
-@pytest.mark.parametrize("text", ["agent:\n", "output: json\n", "- a\n"])
+@pytest.mark.parametrize("text", ["agent: x\n", "output: json\n", "- a\n"])
 def test_a_malformed_config_is_reported_and_flags_still_apply(tmp_path, caplog, text):
     (tmp_path / "home/.praisonai/config.yaml").write_text(text)
     apply_user_permissions({"read:*.txt": "deny"})
@@ -841,7 +841,7 @@ def test_resuming_a_session_applies_the_config(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("project", [
-    "agent:\n", "permissions: [\n", 'permissions: {1: deny, rules: [{pattern: 2, action: deny}]}\nagent:\n'])
+    "agent: x\n", "permissions: [\n", 'permissions: {1: deny, rules: [{pattern: 2, action: deny}]}\nagent: x\n'])
 def test_a_project_config_that_cannot_be_loaded_leaves_the_users_rules(tmp_path, project):
     _config(tmp_path, "home", '  "read:*.txt": deny\n')
     (tmp_path / "work/.praisonai/config.yaml").write_text(project)
@@ -854,21 +854,25 @@ def test_a_managed_policy_holds_next_to_configs_that_cannot_be_loaded(tmp_path, 
     (tmp_path / "managed/config.yaml").write_text('enforce: true\npermissions: {"bash:*": deny}\n')
     monkeypatch.setenv("PRAISONAI_MANAGED_CONFIG_DIR", str(tmp_path / "managed"))
     for where in ("home", "work"):
-        (tmp_path / where / ".praisonai/config.yaml").write_bytes(b"agent:\n\xff\n")
+        (tmp_path / where / ".praisonai/config.yaml").write_bytes(b"agent: x\n\xff\n")
     apply_user_permissions({"bash:*": "allow", "read:*": "deny"})
     assert get_user_permissions() == {"bash:*": "deny", "read:*": "deny"}
 
 
 @pytest.mark.parametrize("flag, kept", [
-    ("bash:git *", False), ("bash:*", False), ("read:*", True), ("write:*", True), ("*", True)])
-def test_a_flag_does_not_allow_what_a_managed_policy_asks_about_by_name(tmp_path, monkeypatch, flag, kept):
+    ("bash:git *", False), ("bash:*", False), ("read:*", True), ("write:*", True), ("*", True),
+    ("execute_command:git *", False), ("exec*", False), ("tool:execute_command", False), ("*git*", False),
+    ("mcp_tool", True), ("write_file:a", True)])
+@pytest.mark.parametrize("policy", ["execute_command", "tool:execute_command", "execute_*"])
+def test_a_flag_does_not_allow_what_a_managed_policy_asks_about_by_name(tmp_path, monkeypatch, policy, flag, kept):
     (tmp_path / "managed").mkdir()
-    (tmp_path / "managed/config.yaml").write_text("enforce: true\npermissions: {execute_command: ask}\n")
+    (tmp_path / "managed/config.yaml").write_text(f"enforce: true\npermissions: {{'{policy}': ask}}\n")
     monkeypatch.setenv("PRAISONAI_MANAGED_CONFIG_DIR", str(tmp_path / "managed"))
     apply_user_permissions({flag: "allow"})
-    assert (flag in get_user_permissions()) is kept
-    apply_user_permissions({flag: "deny"})
-    assert get_user_permissions() == {"execute_command": "ask", flag: "deny"}
+    assert (get_user_permissions().get(flag) == "allow") is kept
+    if flag != policy:
+        apply_user_permissions({flag: "deny"})
+        assert get_user_permissions() == {policy: "ask", flag: "deny"}
 
 
 @pytest.mark.parametrize("config, flags, order", [
@@ -905,3 +909,57 @@ def test_a_tool_that_is_denied_without_rules_is_not_asked_about(tmp_path, monkey
     backend.non_interactive, backend.implied_by_rules = False, implied
     arguments = {"command": "echo hi"} if tool == "execute_command" else {"filepath": "a.txt", "content": "x"}
     assert _decide(backend, tool, **arguments).approved is answered
+
+
+def test_a_section_without_values_is_an_empty_section(tmp_path):
+    (tmp_path / "work/.praisonai/config.yaml").write_text("agent:\nrag:\noutput:\npermissions: {'read:*.txt': deny}\n")
+    apply_user_permissions()
+    assert get_user_permissions() == {"read:*.txt": "deny"}
+
+
+def test_a_user_config_that_cannot_be_loaded_leaves_the_rules_of_the_project(tmp_path):
+    (tmp_path / "home/.praisonai/config.yaml").write_text("agent: x\n")
+    _config(tmp_path, "work", '  "read:*.txt": deny\n')
+    apply_user_permissions()
+    assert get_user_permissions() == {"read:*.txt": "deny"}
+
+
+ECHO = ("execute_command", {"command": "echo hi"})
+
+
+@pytest.mark.parametrize("user, file, approved", [
+    ({"bash:echo *": "allow", "*": "ask"}, {}, True),
+    ({"*": "ask", "bash:echo *": "allow"}, {}, False),
+    ({"execute_command": "ask", "execute_*": "allow"}, {}, False),
+    ({"execute_*": "allow"}, {}, True),
+    ({"execute_command": "ask"}, {"execute_command:echo *": "allow"}, False),
+    ({"bash:*": "ask"}, {"execute_command:echo *": "allow"}, False),
+    ({"execute_command": "ask"}, {"bash:echo *": "allow"}, False),
+    ({"read:x": "deny"}, {"execute_command:echo *": "allow"}, True),
+])
+def test_a_narrower_allow_of_the_user_counts_and_one_of_a_file_does_not_lift_an_ask(tmp_path, user, file, approved):
+    set_user_permissions(user)
+    assert _decide(_backend(tmp_path, {**user, **file}), ECHO[0], **ECHO[1]).approved is approved
+
+
+@pytest.mark.parametrize("shown, asked", [(True, True), (False, False)])
+def test_a_question_that_cannot_be_seen_is_not_asked(tmp_path, monkeypatch, shown, asked):
+    """stdin is the terminal and the output goes to a file."""
+    import io
+    from types import SimpleNamespace
+
+    from praisonaiagents.approval import ApprovalDecision, ConsoleBackend
+
+    async def _ask(self, request):
+        return ApprovalDecision(approved=True, reason="asked")
+
+    monkeypatch.setattr(ConsoleBackend, "request_approval", _ask)
+    monkeypatch.delenv("PRAISONAI_TOOL_SAFETY", raising=False)
+    stdin = io.StringIO()
+    stdin.isatty = lambda: True
+    monkeypatch.setattr("sys.stdin", stdin)
+    for name in ("__stdout__", "__stderr__"):
+        monkeypatch.setattr(sys, name, SimpleNamespace(isatty=lambda: shown))
+    backend = _backend(tmp_path, {"web:*": "deny"})
+    backend.non_interactive, backend.default_prompt = False, True
+    assert _decide(backend, ECHO[0], **ECHO[1]).approved is asked

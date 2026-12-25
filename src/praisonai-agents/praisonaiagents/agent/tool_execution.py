@@ -2950,6 +2950,7 @@ class ToolExecutionMixin:
                          # Rules about other tools do not lift a default denial.
                          and not (getattr(backend, "implied_by_rules", False) is True
                                   and not manager_forces_approval
+                                  and not self._is_interactive_session()
                                   and tool_name in self._resolve_default_deny_set()))
                         or approval_registry.is_yaml_approved(tool_name)
                         or approval_registry._skill_grant_covers(tool_name, scope_id)

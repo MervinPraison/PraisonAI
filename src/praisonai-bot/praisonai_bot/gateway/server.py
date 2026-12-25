@@ -5609,6 +5609,9 @@ class WebSocketGateway:
         P1). The callback must be non-blocking and must not raise; its return
         value is ignored.
         """
+        from ..bots._defaults import mark_served_to_others
+
+        mark_served_to_others(agent)
         _kw = {"cancel_token": interrupt} if interrupt is not None else {}
 
         def _snapshot() -> None:

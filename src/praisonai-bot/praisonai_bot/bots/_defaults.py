@@ -13,6 +13,33 @@ from typing import Any, Optional, List, Dict
 logger = logging.getLogger(__name__)
 
 
+def mark_served_to_others(agent: Any) -> None:
+    """Keep the default approval for *agent* and the agents it works with.
+
+    Others write to a bot, so what the operator allows in their own permission
+    rules does not answer it here. ``allow_shell`` and ``auto_approve_tools`` do.
+    """
+    try:
+        from praisonaiagents import Agent
+    except ImportError:
+        return
+    waiting, seen = [agent], set()
+    while waiting:
+        one = waiting.pop()
+        if one is None or id(one) in seen:
+            continue
+        seen.add(id(one))
+        if isinstance(one, Agent):
+            one._user_rules_approve = False
+        for name in ("agents", "handoffs"):
+            members = getattr(one, name, None)
+            if isinstance(members, dict):
+                members = members.values()
+            elif not isinstance(members, (list, tuple)):
+                continue
+            waiting += [m if isinstance(m, Agent) else getattr(m, "agent", None) or m for m in members]
+
+
 def apply_bot_smart_defaults(agent: Any, config: Optional[Any] = None, session_key: str = "default") -> Any:
     """Enhance agent with sensible bot defaults if not already configured.
     
@@ -43,12 +70,7 @@ def apply_bot_smart_defaults(agent: Any, config: Optional[Any] = None, session_k
         from praisonaiagents import Agent as _Agent
     except ImportError:
         return agent
-    # Others write to a bot: what the operator allows in their own config does not
-    # answer the default approval here. ``allow_shell`` and ``auto_approve_tools`` do.
-    members = getattr(agent, "agents", None)
-    for member in [agent, *(members if isinstance(members, (list, tuple)) else ())]:
-        if isinstance(member, _Agent):
-            member._user_rules_approve = False
+    mark_served_to_others(agent)
     if not isinstance(agent, _Agent):
         return agent
     

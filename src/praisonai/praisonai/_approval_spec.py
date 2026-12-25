@@ -205,7 +205,7 @@ def apply_file_approval(agent: Any, approval: Any, chosen_by_user: bool = False)
     """
     name = approval.get("backend") if isinstance(approval, dict) else None
     rules = getattr(agent, "_file_permissions", None)
-    if not name or not (rules or chosen_by_user):
+    if not name or approval.get("enabled") is False or not (rules or chosen_by_user):
         return
     try:
         from praisonaiagents.permissions.user_rules import get_user_permissions
@@ -258,4 +258,6 @@ def apply_workflow_approvals(workflow: Any, user_approval: Optional[Dict[str, An
     chosen = bool(user_approval and user_approval.get("backend"))
     for agent, approval in getattr(workflow, "_file_approvals", ()):
         apply_file_approval(agent, user_approval if chosen else approval, chosen_by_user=chosen)
+    if chosen:  # also for the agents that action-only steps build while running
+        workflow._prepare_step_agent = partial(apply_file_approval, approval=user_approval, chosen_by_user=True)
     workflow._host_setup = partial(apply_workflow_approvals, user_approval=user_approval)

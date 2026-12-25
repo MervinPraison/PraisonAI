@@ -402,9 +402,9 @@ class ResolvedConfig:
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "ResolvedConfig":
         """Create from dictionary."""
-        agent_data = data.get("agent", {})
-        rag_data = data.get("rag", {})
-        output_data = data.get("output", {})
+        agent_data = data.get("agent") or {}
+        rag_data = data.get("rag") or {}
+        output_data = data.get("output") or {}
         
         # Extract known top-level fields
         known_keys = {"agent", "rag", "output", "telemetry", "mcp", "permissions",

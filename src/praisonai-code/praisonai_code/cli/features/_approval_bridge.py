@@ -237,7 +237,7 @@ def _user_rules(flag_rules: Optional[dict] = None) -> Callable[[], dict]:
         from praisonai_code.cli.configuration.resolver import ConfigResolver
 
         # A file that cannot be loaded does not switch off the rules of the others.
-        for skip in ((), ("project",), ("project", "global")):
+        for skip in ((), ("project",), ("global",), ("project", "global")):
             try:  # own resolver: the shared one keeps the folder it was first used in
                 with warnings.catch_warnings():  # commands that use the config show its warnings
                     warnings.simplefilter("ignore")
