@@ -13,6 +13,7 @@ from typing import Iterable, List, Optional
 
 # Split a shell word into the paths it may name: `>/etc/x`, `--out=/etc/x`.
 _PATH_SPLIT = re.compile(r"[\s<>|&;()=`'\"]+")
+_PLAIN_NAME = re.compile(r"[A-Za-z][\w.+-]*\w|[A-Za-z]")
 _SHELLS = {"sh", "bash", "dash", "zsh", "csh", "ksh", "cmd", "powershell"}
 
 
@@ -47,6 +48,25 @@ def path_violation(token: str, policy, cwd: Optional[str] = None,
     return None
 
 
+def blocked_command(command: str, policy) -> Optional[str]:
+    """Return an error when *command* contains one of ``policy.blocked_commands``.
+
+    A plain name such as ``dd`` counts as a word, so ``git add`` is not ``dd``;
+    ``/bin/dd``, ``mkfs.ext4`` (for ``mkfs``) and ``pip3`` (for ``pip``) still
+    match. Any other entry, such as ``rm -rf``, is found anywhere in the text.
+    """
+    for blocked in policy.blocked_commands:
+        if not blocked:
+            continue
+        if _PLAIN_NAME.fullmatch(blocked):
+            found = re.search(rf"(?<!\w){re.escape(blocked)}(?!\d*[^\W\d])", command)
+        else:
+            found = blocked in command
+        if found:
+            return f"Blocked command pattern: {blocked}"
+    return None
+
+
 def screen_command(cmd: List[str], policy, cwd: Optional[str] = None,
                    roots: Iterable[str] = ()) -> Optional[str]:
     """Return an error message when argv *cmd* violates *policy*.
@@ -61,10 +81,9 @@ def screen_command(cmd: List[str], policy, cwd: Optional[str] = None,
 
     # A quoted heredoc body is file content, not a command.
     stripped = [strip_heredoc_bodies(c) for c in cmd]
-    cmd_str = " ".join(stripped)
-    for blocked in policy.blocked_commands:
-        if blocked and blocked in cmd_str:
-            return f"Blocked command pattern: {blocked}"
+    error = blocked_command(" ".join(stripped), policy)
+    if error:
+        return error
 
     if policy.allowed_commands:
         base_cmd = os.path.basename(cmd[0])

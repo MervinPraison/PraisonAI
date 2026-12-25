@@ -108,12 +108,12 @@ class DockerSandbox:
         if not cmd:
             return "Empty command"
 
+        from ._policy import blocked_command
         from ._shell import policy_scan_parts, strip_heredoc_bodies
 
-        cmd_str = strip_heredoc_bodies(" ".join(cmd))
-        for blocked in policy.blocked_commands:
-            if blocked and blocked in cmd_str:
-                return f"Blocked command pattern: {blocked}"
+        error = blocked_command(strip_heredoc_bodies(" ".join(cmd)), policy)
+        if error:
+            return error
 
         if policy.allowed_commands:
             base_cmd = os.path.basename(cmd[0])
