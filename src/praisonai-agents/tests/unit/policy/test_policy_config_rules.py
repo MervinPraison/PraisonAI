@@ -119,16 +119,14 @@ def test_unknown_rule_action_is_rejected():
 
 
 def test_documented_agent_usage_is_enforced():
-    """The example in the PolicyConfig docstring runs as written and denies the tool."""
+    """The example in the PolicyConfig docstring runs as written and its rules apply."""
     import textwrap
 
-    def delete_note(path: str) -> str:
-        """Delete a note."""
-        return "deleted"
+    from praisonaiagents import Agent
 
-    scope = {}
-    exec(textwrap.dedent(PolicyConfig.__doc__.split("Usage::")[1]), scope)
-    agent = scope["agent"]
-    agent.tools = [delete_note]
+    agent = Agent(name="Assistant")
+    example = textwrap.dedent(PolicyConfig.__doc__.split("Usage::")[1])
+    exec(example, {"agent": agent, "PolicyConfig": PolicyConfig, "PolicyEngine": PolicyEngine})
 
-    assert agent.execute_tool("delete_note", {"path": "a"}).get("policy_denied") is True
+    assert agent.policy.check_tool("rm notes").allowed is False
+    assert agent.policy.check_tool("pip list").allowed is True

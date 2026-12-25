@@ -2,6 +2,8 @@
 
 import os
 
+import pytest
+
 from praisonaiagents.tools.file_tools import FileTools
 from praisonaiagents.workspace import Workspace
 
@@ -34,3 +36,20 @@ def test_a_link_to_a_folder_outside_is_left_out(tmp_path):
     os.symlink(outside, root / "link")
 
     assert FileTools(Workspace(root=root)).list_files(".") == []
+
+
+@pytest.mark.parametrize("rule", ["read:private/*", "read:private", "read:{root}/private/*"])
+def test_a_folder_that_a_read_rule_refuses_is_left_out(tmp_path, monkeypatch, rule):
+    from praisonaiagents import Agent
+    from praisonaiagents.approval import ApprovalConfig
+    from praisonaiagents.tools import list_files
+
+    for name in ("private", "src"):
+        (tmp_path / name).mkdir()
+    monkeypatch.chdir(tmp_path)
+    agent = Agent(name="Reader", tools=[list_files],
+                  approval=ApprovalConfig(permissions={rule.format(root=tmp_path.resolve()): "deny"}))
+
+    entries = agent.execute_tool("list_files", {"directory": "."})
+
+    assert [entry["name"] for entry in entries] == ["src"]

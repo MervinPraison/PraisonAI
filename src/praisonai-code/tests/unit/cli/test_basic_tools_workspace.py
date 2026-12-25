@@ -79,11 +79,14 @@ def test_read_rules_judge_paths_from_the_workspace(dirs, name, arguments):
     assert "in the project" in agent.execute_tool("read_file", {"filepath": "a.txt"})
 
 
-def test_a_relative_read_rule_holds_for_an_absolute_path(dirs):
+@pytest.mark.parametrize("other", [None, "elsewhere", "another"])
+def test_a_relative_read_rule_holds_for_an_absolute_path(dirs, monkeypatch, other):
     from praisonaiagents import Agent
     from praisonaiagents.approval import ApprovalConfig
 
     workspace, _ = dirs
+    if other:  # a workspace set for the process that is not the one of the tools
+        monkeypatch.setenv("PRAISONAI_WORKSPACE", str(workspace.parent / other))
     (workspace / "private").mkdir()
     (workspace / "private" / "k.txt").write_text("hidden")
     agent = Agent(name="Reader", tools=get_interactive_tools(groups=["basic"], workspace=str(workspace)),
@@ -94,11 +97,17 @@ def test_a_relative_read_rule_holds_for_an_absolute_path(dirs):
     assert result["permission_denied"] is True
 
 
-@pytest.mark.parametrize("arguments", [{"command": "pwd"}, {"command": "pwd", "cwd": "src"}])
-def test_an_approved_command_is_asked_about_once(dirs, monkeypatch, arguments):
+@pytest.mark.parametrize("shell, arguments", [
+    ("off", {"command": "pwd"}),
+    ("off", {"command": "pwd", "cwd": "src"}),
+    ("unsafe", {"command": "true && pwd"}),
+    ("unsafe", {"command": "true && pwd", "cwd": "src"}),
+])
+def test_an_approved_command_is_asked_about_once(dirs, monkeypatch, shell, arguments):
     from praisonaiagents import Agent
     from praisonaiagents.approval import ApprovalDecision, get_approval_registry
 
+    monkeypatch.setenv("PRAISON_SHELL", shell)
     workspace, _ = dirs
     monkeypatch.delenv("PRAISONAI_AUTO_APPROVE")
     asked = []
@@ -129,3 +138,61 @@ def test_a_variable_in_the_command_folder_is_filled_in(dirs, monkeypatch):
     result = _tools(workspace)["execute_command"]("pwd", cwd="$HOME")
 
     assert result["stdout"].strip() == str(elsewhere.resolve())
+
+
+def _agent_with_rules(workspace, rules, root=None):
+    from praisonaiagents import Agent
+    from praisonaiagents.permissions import PermissionAction, PermissionManager, PermissionRule
+
+    manager = PermissionManager(storage_dir=str(workspace.parent / "rules"), workspace_root=root and str(root))
+    for pattern, action in rules.items():
+        manager.add_rule(PermissionRule(pattern=pattern, action=PermissionAction(action)))
+    agent = Agent(name="Worker", approval=True,
+                  tools=get_interactive_tools(groups=["basic"], workspace=str(workspace)))
+    agent._permission_manager = manager
+    return agent
+
+
+@pytest.mark.parametrize("cwd", [None, "", "src", "./$FOLDER", "$FOLDER"])
+def test_a_command_is_judged_in_the_folder_it_runs_in(dirs, cwd):
+    """The start folder has a ``src`` too, so the two are easily mixed up."""
+    workspace, elsewhere = dirs
+    (elsewhere / "src").mkdir()
+    call = {"command": "pwd", "env": {"FOLDER": "src"}, **({} if cwd is None else {"cwd": cwd})}
+    deny = {"external_dir:*": "deny"}
+
+    ran = _agent_with_rules(workspace, deny, root=workspace).execute_tool("execute_command", dict(call))
+    refused = _agent_with_rules(workspace, deny, root=elsewhere).execute_tool("execute_command", dict(call))
+
+    assert ran["stdout"].strip() == str(workspace.resolve() / ("src" if cwd else ""))
+    assert refused["permission_denied"] is True
+
+
+@pytest.mark.parametrize("rule", ["write:private/*", "write:{workspace}/private/*", "write:{link}/private/*"])
+@pytest.mark.parametrize("path", ["private/n.txt", "./private/n.txt", "{workspace}/private/n.txt"])
+def test_a_write_rule_holds_for_every_spelling_of_the_file(dirs, rule, path):
+    workspace, _ = dirs
+    link = workspace.parent / "link"
+    link.symlink_to(workspace)
+    (workspace / "private").mkdir()
+    names = {"workspace": workspace.resolve(), "link": link}
+    agent = _agent_with_rules(workspace, {rule.format(**names): "deny"})
+
+    result = agent.execute_tool("write_file", {"filepath": path.format(**names), "content": "x"})
+
+    assert result["permission_denied"] is True
+    assert agent.execute_tool("write_file", {"filepath": "n.txt", "content": "x"}) is True
+
+
+def test_an_allowed_folder_stays_writable_next_to_a_general_denial(dirs):
+    agent = _agent_with_rules(dirs[0], {"write:src/*": "allow", "write:*": "deny"})
+
+    assert agent.execute_tool("write_file", {"filepath": "src/n.txt", "content": "x"}) is True
+    assert agent.execute_tool("write_file", {"filepath": "n.txt", "content": "x"})["permission_denied"] is True
+
+
+def test_a_write_outside_the_folder_of_the_rules_is_refused(dirs):
+    workspace, elsewhere = dirs
+    agent = _agent_with_rules(workspace, {"external_dir:*": "deny"}, root=elsewhere)
+
+    assert agent.execute_tool("write_file", {"filepath": "n.txt", "content": "x"})["permission_denied"] is True

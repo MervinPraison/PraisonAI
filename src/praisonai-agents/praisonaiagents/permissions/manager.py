@@ -17,7 +17,7 @@ from praisonaiagents._logging import get_logger
 import os
 import threading
 from functools import lru_cache
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Union
 
 from .rules import PermissionRule, PermissionAction, PermissionResult, PersistentApproval
 from .doom_loop import DoomLoopDetector
@@ -1325,7 +1325,7 @@ class PermissionManager:
         contents: bool = True,
         call_targets: tuple = (),
         consume: bool = True,
-        root: Optional[str] = None,
+        root: Union[str, Sequence[str], None] = None,
         ask_secrets: bool = True,
     ) -> Optional[PermissionAction]:
         """Return the action that approvals, rules and the secret default give a read.
@@ -1345,7 +1345,8 @@ class PermissionManager:
                 answers an ask, and rules matching one are left to the caller.
             consume: Whether a matching one-time approval is used up.
             root: Directory the tool resolves relative paths against, when it is
-                not the current directory.
+                not the current directory. May be several, when rules can be
+                relative to more than one.
             ask_secrets: Whether secret files that no rule covers ask.
         """
         agent = agent_name or self.agent_name
@@ -1383,7 +1384,7 @@ class PermissionManager:
         agent_name: Optional[str] = None,
         *,
         call_targets: tuple = (),
-        root: Optional[str] = None,
+        root: Union[str, Sequence[str], None] = None,
     ) -> Callable[[str], bool]:
         """Return a check for the files that a permitted search finds by itself.
 
@@ -1473,9 +1474,10 @@ class PermissionManager:
                             globs.append(os.path.join(os.path.dirname(glob), "*", name.lower()))
         return list(dict.fromkeys(globs))
 
-    def _read_bases(self, root: Optional[str]) -> List[str]:
+    def _read_bases(self, root: Union[str, Sequence[str], None]) -> List[str]:
         """Return the directories that a relative path of a read may start from."""
-        return list(dict.fromkeys(str(b) for b in (root, self.workspace_root, os.getcwd()) if b))
+        roots = root if isinstance(root, (list, tuple)) else (root,)
+        return list(dict.fromkeys(str(b) for b in (*roots, self.workspace_root, os.getcwd()) if b))
 
     def _spell_paths(self, paths, root) -> list:
         """Return ``(path, spellings)`` for each file that *paths* lead to."""
@@ -1562,6 +1564,30 @@ class PermissionManager:
         if ext is None:
             return None
         return self.check(ext, agent_name)
+
+    def is_file_denied(self, target: str, root: str, agent_name: Optional[str] = None) -> bool:
+        """Return ``True`` if the file that a tool working in *root* writes is denied.
+
+        *target* is ``<prefix>:<path>``. :meth:`check` compares the path as it is
+        written, this compares each spelling of it as seen from *root*. A rule that
+        matches *target* itself was weighed there. Uses up no one-time decision.
+        """
+        from ..tools.path_safety import path_spellings
+
+        agent = agent_name or self.agent_name
+        prefix, _, path = target.partition(":")
+        with self.preview():
+            spelled = [f"{prefix}:{form}" for forms in path_spellings(path, root) for form in forms]
+            for result in (self.check(t, agent) for t in spelled):
+                if result.action == PermissionAction.DENY and not (result.rule and result.rule.matches(target)):
+                    return True
+            for rule in self._rules:
+                if rule.action == PermissionAction.DENY and not rule.matches(target) and not (
+                        rule.agent_name and agent and rule.agent_name != agent):
+                    resolved = self._resolve_rule_directory(rule)
+                    if resolved is not rule and any(resolved.matches(t) for t in spelled):
+                        return True
+        return False
 
     def suggest_scope_pattern(self, target: str) -> str:
         """Suggest a reusable command-prefix pattern for a shell ``target``.

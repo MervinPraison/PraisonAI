@@ -286,6 +286,7 @@ def _bind_basic_tools(tools: Dict[str, Callable], workspace: str) -> None:
     root = os.path.realpath(workspace)
     if root == os.path.realpath(os.getcwd()):
         return
+    named = os.path.abspath(workspace)  # as the user, and so a rule, may write it
 
     names = [name for name in ("read_file", "write_file", "list_files") if name in tools]
     try:
@@ -294,7 +295,7 @@ def _bind_basic_tools(tools: Dict[str, Callable], workspace: str) -> None:
 
         bound = create_file_tools(Workspace(root=Path(root)))
         for name in names:
-            tools[name] = _reporting_root(getattr(bound, name), root)
+            tools[name] = _reporting_root(getattr(bound, name), named)
     except Exception as e:
         logger.warning(f"File tools disabled: workspace containment unavailable: {e}")
         for name in names:
@@ -305,7 +306,7 @@ def _bind_basic_tools(tools: Dict[str, Callable], workspace: str) -> None:
 
 
 def _reporting_root(tool: Callable, root: str) -> Callable:
-    """Wrap *tool* so that read rules judge its relative paths from *root*."""
+    """Wrap *tool* so that rules judge its relative paths from *root*."""
     @functools.wraps(tool)
     def bound(*args, **kwargs):
         return tool(*args, **kwargs)
@@ -316,6 +317,11 @@ def _reporting_root(tool: Callable, root: str) -> Callable:
 
 def _command_in(run: Callable, root: str) -> Callable:
     """Wrap the shell tool *run* so that it starts in *root*, not in the process directory."""
+    from praisonaiagents.tools.shell_tools import start_folder
+
+    # The folder a call starts in. The agent's permission check asks for it too.
+    command_folder = functools.partial(start_folder, root)
+
     @functools.wraps(run)
     def execute_command(*args, **kwargs):
         from praisonaiagents.approval import get_approval_registry
@@ -329,10 +335,7 @@ def _command_in(run: Callable, root: str) -> Callable:
         asked = flat(bound)
         bound.apply_defaults()
         call = flat(bound)
-        folder = os.path.expanduser(call["cwd"] or "")
-        if not folder.startswith("$"):  # the shell itself fills in variables
-            folder = os.path.join(root, folder)
-        call["cwd"] = folder
+        call["cwd"] = command_folder(call["cwd"], call.get("env"))
         # The shell checks the approval again with the folder filled in. It is
         # the same call, so a user who approved it is not asked a second time.
         registry = get_approval_registry()
@@ -340,6 +343,7 @@ def _command_in(run: Callable, root: str) -> Callable:
             registry.mark_approved("execute_command", call, scope_id=registry._active_scope.get(None))
         return run(**call)
 
+    execute_command.command_folder = command_folder
     return execute_command
 
 

@@ -530,6 +530,34 @@ def registry(monkeypatch):
     return fresh
 
 
+@pytest.mark.parametrize("shell, command", [("off", "pwd"), ("unsafe", "true && pwd")])
+def test_a_command_in_a_folder_of_the_project_is_asked_once(registry, tmp_path, monkeypatch, shell, command):
+    """The process runs elsewhere, so the tool fills in the folder before it checks again."""
+    from praisonaiagents import Agent
+    from praisonai_code.cli.features.interactive_tools import get_interactive_tools
+
+    project, elsewhere = tmp_path / "project", tmp_path / "elsewhere"
+    (project / "src").mkdir(parents=True)
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    monkeypatch.setenv("PRAISON_SHELL", shell)
+    monkeypatch.delenv("PRAISONAI_WORKSPACE", raising=False)
+    client, ran = _Client(ALLOW), []
+
+    class Runner:
+        async def achat(self, message):
+            agent = Agent(name="A", approval=False,
+                          tools=get_interactive_tools(groups=["basic"], workspace=str(project)))
+            agent._perm_deny = frozenset()  # the shell is allowed, after a question
+            ran.append(await agent.execute_tool_async("execute_command", {"command": command, "cwd": "src"}))
+            return "done"
+
+    _prompt(client, Runner(), registry)
+
+    assert ran[0]["stdout"].strip() == str((project / "src").resolve())
+    assert len(client.asked) == 1
+
+
 @pytest.mark.parametrize("in_thread", [False, True])
 def test_every_agent_call_is_asked(registry, in_thread):
     """An identical later call asks again; the check inside a tool does not."""

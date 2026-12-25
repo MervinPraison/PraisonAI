@@ -373,6 +373,7 @@ class FileTools:
         List files in a directory with optional pattern matching.
         
         Without a pattern the folders in it are listed too, with type "directory".
+        A folder that the read rules refuse is left out.
         
         Args:
             directory: Directory path
@@ -396,12 +397,12 @@ class FileTools:
             else:
                 files = path.iterdir()
 
-            from .path_safety import is_within_root
+            from .path_safety import is_within_root, may_read
 
             result = []
             for file in files:
                 # A glob through an in-root symlink must not list outside files
-                is_folder = not pattern and file.is_dir()
+                is_folder = not pattern and file.is_dir() and may_read(str(file))
                 if (is_folder or file.is_file()) and is_within_root(str(file), safe_dir):
                     stat = file.stat()
                     result.append({
