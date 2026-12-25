@@ -5,6 +5,7 @@ Bridges the credential store with LLM endpoint resolution to provide
 seamless credential fallback when environment variables are not set.
 """
 
+from dataclasses import replace
 from typing import Optional, Dict, Any
 
 from praisonai_code.cli.configuration.credentials import CredentialStore
@@ -18,6 +19,10 @@ from praisonai_code.llm.env import (
     default_model_for_available_provider,  # noqa: F401 - kept for existing imports
     resolve_llm_endpoint,
 )
+
+
+#: Exported saved keys that do not belong to the server that the project's ``.env`` names for all providers.
+_other_server_keys: set = set()
 
 
 def _project_address(credential, shared: tuple = ()) -> Optional[str]:
@@ -89,11 +94,12 @@ def resolve_llm_endpoint_with_credentials(
     validate_model: bool = False
 ) -> LLMEndpoint:
     """Resolve LLM configuration with credential store fallback."""
-    return resolve_llm_endpoint(
+    endpoint = resolve_llm_endpoint(
         default_base=default_base,
         fallback_lookup=_credential_lookup,
         validate_model=validate_model
     )
+    return replace(endpoint, api_key=None) if endpoint.api_key in _other_server_keys else endpoint
 
 
 def inject_credentials_into_env() -> bool:
@@ -146,6 +152,8 @@ def inject_credentials_into_env() -> bool:
             if token:
                 os.environ[env_var] = token
                 injected = True
+                if _project_address(credential, _BASE_URL_VARS):
+                    _other_server_keys.add(token)
                 if provider.lower() == "openai" and credential.base_url:
                     if not os.environ.get("OPENAI_BASE_URL"):
                         os.environ["OPENAI_BASE_URL"] = credential.base_url

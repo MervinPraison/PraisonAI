@@ -62,12 +62,12 @@ def _load_env_once():
         path, before = find_dotenv(usecwd=True), set(os.environ)
         load_dotenv(path)
         _env_loaded = True
-        _note_project_addresses(path, before)
         try:
             from praisonaiagents.config.project_env import drop_project_env
+            drop_project_env(path, before)
         except ImportError:  # an older praisonaiagents: the file loads as it did
-            return
-        drop_project_env(path, before)
+            pass
+        _note_project_addresses(path, before)
 
 
 def load_env_after_rules() -> None:
