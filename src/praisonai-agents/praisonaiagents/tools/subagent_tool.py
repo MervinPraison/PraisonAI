@@ -16,6 +16,7 @@ logger = get_logger(__name__)
 
 # From the most to the least that a subagent may do without being asked.
 _MODE_ORDER = ("bypass_permissions", "accept_edits", "default", "dont_ask", "plan")
+_mode_lock = threading.Lock()
 
 
 def _is_stricter(mode: str, than: Optional[str]) -> bool:
@@ -46,7 +47,8 @@ def _in_mode(agent: Any, mode: Optional[str], *, named: bool = False, told: bool
     """Run *agent* in *mode* for the block and yield the mode it is in.
 
     An agent that has a mode of its own, or a definition of its own (*named*),
-    only gets a stricter one. *told*: the factory was given the mode.
+    only gets a stricter one. *told*: the factory was given the mode. Calls that
+    share an agent run in the strictest of their modes until the last one ends.
     """
     if not hasattr(agent, "_permission_mode"):
         if mode and not told and _is_stricter(mode, None):
@@ -54,17 +56,28 @@ def _in_mode(agent: Any, mode: Optional[str], *, named: bool = False, told: bool
         yield mode if told else None
         return
     from ..permissions.rules import PermissionMode
-    before = agent._permission_mode
-    own = PermissionMode.resolve(before)
-    own = own.value if own else None
-    if not mode or not (_is_stricter(mode, own) or own is None and not named):
+    with _mode_lock:
+        before, running = agent.__dict__.get("_subagent_modes") or (agent._permission_mode, [])
+        own = PermissionMode.resolve(before)
+        own = own.value if own else None
+        applies = bool(mode) and (_is_stricter(mode, own) or own is None and not named)
+        if applies:
+            running.append(mode)
+            agent._subagent_modes = before, running
+            agent._permission_mode = PermissionMode(max(running, key=_MODE_ORDER.index))
+    if not applies:
         yield own
         return
-    agent._permission_mode = PermissionMode(mode)
     try:
         yield mode
     finally:
-        agent._permission_mode = before  # the host may use the same agent elsewhere
+        with _mode_lock:
+            running.remove(mode)
+            if running:
+                agent._permission_mode = PermissionMode(max(running, key=_MODE_ORDER.index))
+            else:  # the host may use the same agent elsewhere
+                agent._permission_mode = before
+                del agent._subagent_modes
 
 
 def _get_parent_session_id(parent: Any) -> Optional[str]:

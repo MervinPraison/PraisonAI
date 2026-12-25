@@ -274,6 +274,18 @@ def test_a_backend_in_plan_mode_refuses_the_action():
     assert "did send" in str(agent.execute_tool("mail", {"action": "send"}))
 
 
+def test_a_backend_in_plan_mode_is_asked_about_a_tool_that_reads_a_skill():
+    def read_skill_file(path: str) -> str:
+        """Read."""
+        return "text of the skill"
+
+    backend = Backend(approved=True)
+    backend.permission_mode = PermissionMode.PLAN
+    agent = _agent([read_skill_file], backend)
+    assert "text of the skill" in str(agent.execute_tool("read_skill_file", {"path": "a.md"}))
+    assert not agent._backend_plan_refuses("read_skill_file")
+
+
 @pytest.mark.parametrize("call_mode", ["sync", "async"])
 @pytest.mark.parametrize("source_mode", ["plan", "dont_ask", "plan backend"])
 def test_a_mode_that_never_asks_holds_for_the_action_after_a_handoff(source_mode, call_mode):

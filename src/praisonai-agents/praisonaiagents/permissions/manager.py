@@ -792,6 +792,9 @@ class PermissionManager:
                 self._rules.sort(key=lambda r: r.priority, reverse=True)
                 return rule.id
             self._drop_replaced({(rule.pattern, rule.agent_name, rule.is_regex)})
+            if rule.id in self._declared_ids:  # added for this manager alone before
+                self._declared_ids.remove(rule.id)
+                self._rules = [r for r in self._rules if r.id != rule.id]
             self._rules.append(rule)
             # Sort by priority (higher first)
             self._rules.sort(key=lambda r: r.priority, reverse=True)

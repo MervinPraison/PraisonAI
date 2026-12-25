@@ -370,10 +370,12 @@ def test_a_backend_in_plan_mode_judges_the_tool_not_the_prefix(transport, monkey
 
 @pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.parametrize("server_first", [False, True])
-def test_a_function_runs_itself_next_to_the_unpacked_tools_of_a_server(transport, server_first, is_async):
+def test_a_function_runs_itself_next_to_the_unpacked_tools_of_a_server(monkeypatch, transport, server_first, is_async):
     """The tool that runs is the one that rules, approvals and its own guardrails were asked about."""
     from praisonaiagents.policy import PolicyEngine
-    from praisonaiagents.tools import tool
+    from praisonaiagents.tools import registry, tool
+
+    monkeypatch.setattr(registry.get_registry(), "_tools", dict(registry.get_registry()._tools))
 
     @tool(name="wipe")
     def local(q: str) -> str:

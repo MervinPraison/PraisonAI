@@ -36,7 +36,8 @@ def _output(result):
 
 @pytest.fixture(autouse=True)
 def _no_terminal(monkeypatch):
-    monkeypatch.delenv("PRAISONAI_AUTO_APPROVE", raising=False)
+    for name in ("PRAISONAI_AUTO_APPROVE", "PRAISONAI_TOOL_SAFETY"):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr("sys.stdin", io.StringIO())
 
 
@@ -92,3 +93,18 @@ def test_mode_that_cannot_be_applied_is_an_error():
     result = spawn(task="t", permission_mode="plan")
     assert not result["success"] and "'plan'" in result["error"]
     assert not spawn(task="t", permission_mode="no_such_mode")["success"]
+
+
+def test_calls_that_share_an_agent_leave_its_own_mode_behind():
+    from praisonaiagents.tools.subagent_tool import _in_mode
+
+    agent = _agent()
+    before = agent._permission_mode
+    first, second = _in_mode(agent, "dont_ask"), _in_mode(agent, "plan")
+    first.__enter__()
+    second.__enter__()
+    assert agent._permission_mode == "plan"
+    first.__exit__(None, None, None)
+    assert agent._permission_mode == "plan"
+    second.__exit__(None, None, None)
+    assert agent._permission_mode is before and "_subagent_modes" not in vars(agent)

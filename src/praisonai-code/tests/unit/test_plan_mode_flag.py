@@ -165,9 +165,9 @@ def test_plan_mode_denies_writes():
 @pytest.mark.parametrize("tool, risk, asked", [
     ("edit_file", "high", False), ("apply_patch", "high", False), ("create_ticket", "medium", False),
     ("schedule_add", "medium", False), ("delete_file", "high", False),
-    ("read_file", "medium", True), ("crawl", "medium", True),
+    ("read_file", "medium", True), ("crawl", "medium", True), ("read_skill_file", "medium", True),
 ])
-def test_plan_mode_asks_about_reading_tools_only(monkeypatch, tool, risk, asked):
+def test_plan_mode_asks_about_reading_tools_only(project, monkeypatch, tool, risk, asked):
     """A changing tool is refused without a question; a reading one is still asked about."""
     import asyncio
 

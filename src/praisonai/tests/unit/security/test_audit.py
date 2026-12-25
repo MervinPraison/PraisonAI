@@ -267,7 +267,7 @@ def _logged(tmp_path, **fields):
     from praisonai.security.audit import AuditLogHook
     from praisonaiagents.hooks import AfterToolInput
 
-    options = {"redactor": fields.pop("redactor")} if "redactor" in fields else {}
+    options = {name: fields.pop(name) for name in ("redactor", "sensitive_keys") if name in fields}
     hook = AuditLogHook(str(tmp_path / "audit.jsonl"), **options)
     hook.create_after_tool_hook()(AfterToolInput(**{
         "session_id": "s", "cwd": "/tmp", "event_name": "after_tool", "timestamp": "0", "agent_name": "a",
@@ -301,3 +301,5 @@ def test_a_number_of_tokens_is_kept(tmp_path):
     held = {"tokens": 5, "usage": {"tokens": 1.5}, "password": 5}
     assert _logged(tmp_path, tool_input=held)["tool_input"] == {
         "tokens": 5, "usage": {"tokens": 1.5}, "password": "***REDACTED***"}
+    own = _logged(tmp_path / "own", tool_input={"tokens": 5}, sensitive_keys=frozenset({"tokens"}))
+    assert own["tool_input"] == {"tokens": "***REDACTED***"}

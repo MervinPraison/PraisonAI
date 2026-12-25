@@ -3908,8 +3908,9 @@ class ToolExecutionMixin:
             return False
         from ..approval.utils import READ_APPROVAL_TOOLS
         kind = next(iter(_server_names(self, function_name)), function_name)
-        return not self._is_read_only_tool(kind) or kind not in READ_APPROVAL_TOOLS and bool(
-            registry.is_required(function_name, name) or self._mcp_tool_approval_risk(function_name)
+        return kind not in READ_APPROVAL_TOOLS and bool(  # those are asked about, whatever their name contains
+            not self._is_read_only_tool(kind)
+            or registry.is_required(function_name, name) or self._mcp_tool_approval_risk(function_name)
             or self._action_approval_risk(function_name, arguments) or _server_name_risk(self, function_name))
 
     def _mode_refuses_action(self, function_name, arguments) -> bool:

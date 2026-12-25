@@ -1360,3 +1360,13 @@ class TestSubclassedManager:
         manager.approve("send_mail", True, scope="once")
         assert self._run(manager, "send_mail", is_async) == "RAN"
         assert self._run(manager, "send_mail", is_async).get("permission_denied") is True
+
+
+def test_a_rule_of_one_manager_can_be_saved_later(tmp_path):
+    rule = PermissionRule(pattern="bash:ls *", action=PermissionAction.ALLOW)
+    manager = PermissionManager(storage_dir=str(tmp_path))
+    manager.add_rule(rule, persist=False)
+    assert PermissionManager(storage_dir=str(tmp_path)).get_rules() == []
+    manager.add_rule(rule)
+    assert len(manager.get_rules()) == 1
+    assert [r.id for r in PermissionManager(storage_dir=str(tmp_path)).get_rules()] == [rule.id]
