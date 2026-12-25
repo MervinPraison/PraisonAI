@@ -30,7 +30,8 @@ from ..utils.turn_limit import (
     yield_bound as _yield_bound,
 )
 from .tool_execution import (
-    MEDIA_ATTACHED_NOTE, MEDIA_DROPPED_NOTE, _active_turn_cancel, _permission_rules, _server_name_check,
+    MEDIA_ATTACHED_NOTE, MEDIA_DROPPED_NOTE, _active_turn_cancel, _checking_tools, _loaded_mcp_class,
+    _permission_rules, _server_name_check,
 )
 from .interrupt import protect_turn
 from .turn_lock import _turn, awaited, serial_aturn, serial_stream_turn, serial_turn
@@ -1511,7 +1512,8 @@ class ChatMixin:
             
             # Prune permission-denied tool names so the advertised surface in the
             # system prompt matches the function schema (and execution-time rules).
-            tool_names = [n for n in tool_names if self._tool_name_allowed(n)]
+            allowed = self._allowed_tool_names(tool_names)
+            tool_names = [n for n in tool_names if n in allowed]
 
             if tool_names:
                 system_prompt += f"\n\nYou have access to the following tools: {', '.join(tool_names)}. Use these tools when appropriate to help complete your tasks. Always use tools when they can help provide accurate information or perform actions."
@@ -2363,6 +2365,7 @@ class ChatMixin:
                 return str(tool.get("function", {}).get("name") or "")
             return ""
 
+        allowed = self._allowed_tool_names(filter(None, map(_tool_id, formatted_tools)))
         pruned = []
         for tool in formatted_tools:
             name = _tool_id(tool)
@@ -2370,7 +2373,7 @@ class ChatMixin:
                 # Keep unrecognized schemas as-is; cannot evaluate permission.
                 pruned.append(tool)
                 continue
-            if not self._tool_name_allowed(name):
+            if name not in allowed:
                 logger.debug("Pruning permission-denied tool from payload: %s", name)
                 continue
             pruned.append(tool)
@@ -2398,6 +2401,22 @@ class ChatMixin:
             elif self._tool_name_allowed(tool if isinstance(tool, str) else self._get_tool_display_name(tool)):
                 permitted.append(tool)
         return permitted
+
+    def _allowed_tool_names(self, names):
+        """The set of ``names`` that :meth:`_tool_name_allowed` accepts.
+
+        The agent's tools are listed once: a server can bring hundreds of names.
+        """
+        if _loaded_mcp_class() is None:
+            return {name for name in names if self._tool_name_allowed(name)}
+        by_name, allowed = {}, set()
+        for _, tool in self._iter_active_named_tools():
+            by_name.setdefault(getattr(tool, "__name__", None), []).append(tool)
+        for name in names:
+            with _checking_tools(self, by_name.get(name, ())):
+                if self._tool_name_allowed(name):
+                    allowed.add(name)
+        return allowed
 
     def _definitions_for_hook(self, tools):
         """``tools`` as definitions when a BEFORE_TOOL_DEFINITIONS hook reads them, else None."""

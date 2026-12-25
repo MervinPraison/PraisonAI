@@ -234,6 +234,15 @@ def test_every_way_to_pass_a_server_offers_the_same_names(transport, shape):
     assert _offered(agent) == ["srv_look"]
 
 
+def test_the_tools_are_listed_once_for_all_offered_names(transport, monkeypatch):
+    names = [f"tool_{i}" for i in range(20)]
+    agent = _agent(_server(transport, *names), permissions={"tool_7": "deny"})
+    listed, original = [], agent._iter_active_named_tools
+    monkeypatch.setattr(agent, "_iter_active_named_tools", lambda: listed.append(1) or original())
+    assert _offered(agent) == sorted(f"srv_{name}" for name in names if name != "tool_7")
+    assert len(listed) == 1
+
+
 @pytest.mark.parametrize("prefix", [None, "srv"])
 def test_a_destructive_hint_asks_on_every_transport(transport, prefix):
     backend = _Backend(approved=False)
