@@ -8,6 +8,7 @@ message handling, and agent integration.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import time
 from functools import partial
@@ -775,10 +776,12 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         """Streamer senders: the answer points at *message*, its later chunks do not."""
         # The answer is still sent if the question was deleted meanwhile.
         reference = message.to_reference(fail_if_not_exists=False)
-        return {
-            "send_message": partial(self.send_message, reference=reference),
-            "send_follow_on": self.send_message,
-        }
+        send = self.send_message
+        accepted = inspect.signature(send).parameters.values()
+        if any(p.name == "reference" or p.kind is p.VAR_KEYWORD for p in accepted):
+            send = partial(send, reference=reference)
+        # else: a subclass whose send_message was written before ``reference`` existed
+        return {"send_message": send, "send_follow_on": self.send_message}
 
     async def _resolve_channel(self, channel_id: str) -> Any:
         """The channel from the cache, or from the API: DM channels are not cached."""

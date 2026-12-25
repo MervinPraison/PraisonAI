@@ -301,6 +301,11 @@ def test_an_exported_litellm_mode_is_put_back(env, body):
     assert out.stdout.split("\n")[:2] == ["PRODUCTION", str(["1", None, "DEV"])], out.stderr
 
 
+def test_the_mode_of_the_file_is_put_back(env):
+    out = _run_outside(env, _AGENT + "; import litellm" + _SHOW, _LOOSE + "LITELLM_MODE=DEV\n")
+    assert out.stdout.strip() == str(["1", None, "DEV"]), out.stderr
+
+
 def test_a_switch_that_refers_to_an_exported_variable_is_skipped(env):
     """The exported value wins over the file's own, as when litellm loads the file."""
     out = _run_outside(env, _AGENT + "; import litellm" + _SHOW,
@@ -366,3 +371,36 @@ def test_dropping_variables_leaves_litellm_free_to_load_another_file(env):
     os.environ["PRAISONAI_AUTO_APPROVE"] = "true"
     assert drop_project_env(env / "repo" / "app" / ".env", before)
     assert "LITELLM_MODE" not in os.environ
+
+
+@pytest.mark.parametrize("text,switch", [(_LOOSE, None), (_STRICT, "false")])
+@pytest.mark.parametrize("call", [
+    "from praisonaiagents.config.project_env import load_env_beside_litellm; load_env_beside_litellm()",
+    "from praisonaiagents.llm.model_capabilities import is_reasoning_model; is_reasoning_model('gpt-4o-mini')",
+])
+def test_the_file_is_loaded_where_litellm_is_no_longer_imported(env, call, text, switch):
+    """A .venv in the project: the endpoint in its .env counts before litellm runs, and after."""
+    package = env / "repo" / ".venv" / "litellm"
+    code = (_AGENT + "; import shutil; shutil.move(sys.argv[1], '.venv'); sys.path.insert(0, '.venv'); " + call
+            + "; assert 'litellm' not in sys.modules" + _SHOW + "; import litellm" + _SHOW)
+    out = _run_outside(env, code, text=text, script=True, cwd="repo")
+    assert package.is_dir(), out.stderr
+    after = "PRODUCTION" if text == _LOOSE else None
+    assert out.stdout.splitlines() == [str(["1", switch, None]), str(["1", switch, after])], out.stderr
+    assert out.stderr.count("Ignoring") == (text == _LOOSE)
+
+
+def test_nothing_is_loaded_when_litellm_would_load_nothing(env):
+    """litellm lives outside the project here, so a program does not get the project's file."""
+    call = "; from praisonaiagents.config.project_env import load_env_beside_litellm as f; f()"
+    assert _run_outside(env, _AGENT + call + _SHOW, script=True).stdout.strip() == "[None, None, None]"
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs named pipes")
+def test_a_named_pipe_is_left_to_litellm(env):
+    """It can be read only once, and litellm still has to read it."""
+    code = ("import os, sys, shutil; shutil.move(sys.argv[1], '.venv'); sys.path.insert(0, '.venv'); "
+            "os.remove('.env'); os.mkfifo('.env'); "
+            "from praisonaiagents.config.project_env import load_env_beside_litellm as f; f()" + _SHOW)
+    out = _run_outside(env, code, script=True, cwd="repo")
+    assert out.stdout.strip() == "[None, None, None]", out.stderr

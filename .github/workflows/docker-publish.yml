@@ -9,6 +9,10 @@ on:
         description: 'Docker image tag (default: latest)'
         required: false
         default: 'latest'
+      version:
+        description: 'praisonai version to install (default: the latest on PyPI)'
+        required: false
+        default: ''
 
 jobs:
   build-and-push:
@@ -33,6 +37,28 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # The GitHub release is created before the wrapper is uploaded to PyPI.
+      - name: Wait for the version on PyPI
+        id: praisonai
+        env:
+          VERSION: ${{ github.event_name == 'release' && github.event.release.tag_name || github.event.inputs.version }}
+        run: |
+          set -euo pipefail
+          version="${VERSION#v}"
+          if [ -z "$version" ]; then
+            version=$(curl -fsSL https://pypi.org/pypi/praisonai/json | jq -r .info.version)
+          fi
+          for _ in $(seq 60); do
+            if curl -fsSL -H "Accept: application/vnd.pypi.simple.v1+json" https://pypi.org/simple/praisonai/ |
+               jq -e --arg v "$version" '.versions | index($v)' >/dev/null; then
+              echo "version=$version" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep 30
+          done
+          echo "::error::praisonai $version is not on PyPI"
+          exit 1
+
       - name: Extract metadata for Docker
         id: meta
         uses: docker/metadata-action@v5
@@ -50,6 +76,7 @@ jobs:
           context: .
           file: ./docker/Dockerfile
           push: true
+          build-args: PRAISONAI_VERSION=${{ steps.praisonai.outputs.version }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha

@@ -2,7 +2,8 @@
 
 ``praisonaiagents.llm`` already normalises its own requests. These helpers cover
 the few places that call litellm themselves. Every other model keeps the
-parameters it was given, and a custom endpoint receives the same values.
+parameters it was given, and a custom endpoint receives the caller's
+values, with reasoning off unless the caller chose an effort.
 """
 
 import os
@@ -55,15 +56,19 @@ def core_llm_options(model: str) -> Tuple[str, Dict[str, Any]]:
 
 
 def _for_custom_endpoint(options: Dict[str, Any]) -> Dict[str, Any]:
-    """Send the caller's values as they are.
+    """Send the caller's values as they are, with reasoning off unless they chose an effort.
 
     A custom server decides what it accepts, but LiteLLM applies OpenAI's rules
     to the model name and raises before sending. ``extra_body`` passes it by.
+    A gateway that forwards to OpenAI needs reasoning off for the same reasons
+    as OpenAI itself; the core sends it to custom servers too.
     """
     moved = {
         name: options.pop(name) for name in (*_SAMPLING_PARAMS, *_REFUSED_PARAMS)
         if options.get(name) is not None and (name, options[name]) != ("temperature", 1.0)
     }
+    if not options.get("reasoning_effort"):
+        moved["reasoning_effort"] = "none"
     if moved:
         options["extra_body"] = {**moved, **(options.get("extra_body") or {})}
     return options

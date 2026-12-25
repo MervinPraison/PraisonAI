@@ -96,6 +96,7 @@ def test_a_custom_endpoint_receives_the_callers_sampling_options(sent, monkeypat
 
     assert _params(sent[0]) == {
         "model": "gpt-6-luna", "temperature": 0.2, "top_p": 0.5, "stop": ["END"],
+        "reasoning_effort": "none",  # the server may be a gateway to OpenAI
     }
 
 
@@ -109,12 +110,21 @@ def test_another_model_keeps_its_request(sent):
     {"model": "gpt-4o-mini", "max_tokens": 5, "temperature": 0.1},
     {"model": "azure/gpt-6-luna", "max_tokens": 5},
     {"model": "gpt-6-luna", "custom_llm_provider": "azure", "max_tokens": 5},
-    {"model": "openai/gpt-6-luna", "api_base": "http://localhost:8000/v1", "max_tokens": 5},
-    {"model": "openai/gpt-6-luna", "api_base": "https://api.openai.com/v1",
-     "base_url": "http://localhost:8000/v1", "max_tokens": 5},
+    {"model": "openai/gpt-6-luna", "api_base": "http://localhost:8000/v1", "reasoning_effort": "low"},
 ])
-def test_other_models_and_custom_endpoints_are_untouched(options):
+def test_other_models_and_a_chosen_effort_are_untouched(options):
     assert prepare_chat_options(options) == options
+
+
+@pytest.mark.parametrize("bases", [
+    {"api_base": "http://localhost:8000/v1"},
+    {"api_base": "https://api.openai.com/v1", "base_url": "http://localhost:8000/v1"},
+])
+def test_a_custom_endpoint_gets_reasoning_off_and_nothing_else(bases):
+    options = {"model": "openai/gpt-6-luna", "max_tokens": 5, **bases}
+    assert prepare_chat_options(dict(options)) == {**options, "extra_body": {"reasoning_effort": "none"}}
+    chosen = {**options, "extra_body": {"reasoning_effort": "low"}}
+    assert prepare_chat_options(dict(chosen)) == chosen
 
 
 @pytest.mark.parametrize("variable", ["OPENAI_BASE_URL", "OPENAI_API_BASE"])
@@ -125,6 +135,7 @@ def test_an_endpoint_from_the_environment_counts_as_custom(monkeypatch, variable
 
     assert prepare_chat_options({"model": "gpt-6-luna", "max_tokens": 5, "temperature": 1.0}) == {
         "model": "openai/gpt-6-luna", "max_tokens": 5, "temperature": 1.0,
+        "extra_body": {"reasoning_effort": "none"},
     }
 
 
