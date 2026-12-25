@@ -1051,10 +1051,11 @@ class GatewayHandler:
                 from ...scheduler.config_loader import schedule_job_from_config
 
                 if session_id:
-                    if not channel:
-                        print("Error: --session-id requires --channel")
+                    if channel:
+                        deliver["session_id"] = session_id
+                    elif session_target != "main":
+                        print("Error: --session-id requires --channel or --session-target main")
                         return 1
-                    deliver["session_id"] = session_id
                     if session_target == "main":
                         entry["session_id"] = session_id
                 if session_target:
