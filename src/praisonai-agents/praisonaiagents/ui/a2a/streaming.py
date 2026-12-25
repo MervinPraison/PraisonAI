@@ -26,6 +26,8 @@ logger = get_logger(__name__)
 class A2AEventEncoder:
     """Encode A2A events for SSE streaming."""
     
+    opens_with_task = False
+    
     @staticmethod
     def encode_event(event_type: str, data: dict) -> str:
         """
@@ -140,6 +142,7 @@ async def stream_agent_response(
     *,
     task_store=None,
     running: Optional[dict] = None,
+    encoder=None,
 ) -> AsyncIterator[str]:
     """
     Stream agent response as A2A events.
@@ -156,13 +159,14 @@ async def stream_agent_response(
         context_id: Optional context ID
         task_store: Optional TaskStore to keep in sync
         running: Optional dict of task_id -> future, used for cancellation
+        encoder: Optional encoder of the events (default: A2AEventEncoder)
         
     Yields:
         SSE-formatted event strings
     """
     from praisonaiagents.ui.a2a.conversion import praisonai_to_a2a_message
     
-    encoder = A2AEventEncoder()
+    encoder = encoder or A2AEventEncoder()
     
     if task_store is not None:
         task_store.update_status(task_id, TaskState.WORKING)
@@ -172,6 +176,9 @@ async def stream_agent_response(
     
     fut = None
     try:
+        if encoder.opens_with_task and task_store is not None:
+            yield encoder.encode_task(task_store.get_task(task_id))
+        
         # Emit working status
         yield encoder.encode_task_status(create_status_event(
             task_id=task_id,
@@ -256,4 +263,6 @@ async def stream_agent_response(
             task_store._pinned.discard(task_id)
     
     # Emit done
-    yield encoder.encode_done()
+    done = encoder.encode_done()
+    if done:
+        yield done
