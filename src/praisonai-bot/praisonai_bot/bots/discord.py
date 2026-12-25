@@ -25,6 +25,7 @@ from praisonaiagents.bots import (
     BotUser,
     BotChannel,
     MessageType,
+    QuotedRef,
     PlatformCapabilities,
 )
 
@@ -525,6 +526,9 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                     
                     async def _send_agent_response():
                         channel_id = str(message.channel.id)
+                        # Quoted before a burst is merged, so each message
+                        # keeps its referent.
+                        text_to_send = bot_message.prompt_text
                         if should_debounce_inbound(
                             bot_message.text,
                             # Native attachments: ``_convert_message()`` does
@@ -534,7 +538,7 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                             has_media=bool(getattr(message, "attachments", None)),
                         ):
                             batch = await self._debouncer.debounce(
-                                (user_id, channel_id), bot_message.text
+                                (user_id, channel_id), text_to_send
                             )
                             if batch is None:
                                 # Superseded by a later message in the same
@@ -548,10 +552,8 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                                     )
                                 return
                             text_to_send = batch.final
-                        else:
-                            # Control/empty/media-bearing message: never held
-                            # in the debounce window, dispatch as its own turn.
-                            text_to_send = bot_message.text
+                        # Control/empty/media-bearing message: never held in
+                        # the debounce window, dispatch as its own turn.
 
                         # Streaming path: progressively edit a placeholder in
                         # place using the shared DraftStreamer, mirroring Telegram
@@ -872,6 +874,18 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             return author is not None and author.id == self._client.user.id
         except Exception:  # pragma: no cover — defensive
             return False
+
+    def _quoted_ref(self, message) -> Optional[QuotedRef]:
+        """The message a Discord reply points at, so the agent sees the referent."""
+        ref = getattr(message, "reference", None)
+        replied = getattr(ref, "resolved", None) or getattr(ref, "cached_message", None)
+        text = getattr(replied, "content", None)
+        if not isinstance(text, str) or not text.strip():
+            return None  # not a reply, or the original was deleted
+        return QuotedRef(
+            message_id=str(getattr(replied, "id", "") or ""), text=text,
+            author="bot" if self._is_reply_to_bot(message) else "user",
+        )
 
     async def _send_long_message(self, channel, text: str, reference=None) -> None:
         """Send a long message, splitting with markdown-aware chunking."""
@@ -1214,6 +1228,7 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             channel=channel,
             timestamp=message.created_at.timestamp() if message.created_at else 0,
             thread_id=str(message.thread.id) if hasattr(message, "thread") and message.thread else None,
+            quoted=self._quoted_ref(message),
         )
     
     # Adapter methods for pairing system

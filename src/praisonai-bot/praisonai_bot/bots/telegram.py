@@ -81,7 +81,6 @@ from ..gateway.unicode_utils import safe_log_message
 from ..gateway.pairing import PairingStore
 
 logger = logging.getLogger(__name__)
-_MAX_SENT_MESSAGES = 1_024
 
 
 class TelegramBot(ChatCommandMixin, MessageHookMixin):
@@ -1863,16 +1862,6 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
             self._delivery_sources.put, f"{int(channel_id)}:{message_id}", source,
             expires_at=time.time() + 30 * 24 * 60 * 60,
         )
-
-    def _record_sent(self, chat_id: int, message_id: Optional[int], text: str) -> None:
-        messages = getattr(self, "_sent_messages", None)
-        if messages is None or not message_id or not text:
-            return
-        key = (str(chat_id), str(message_id))
-        messages.pop(key, None)
-        messages[key] = text
-        if len(messages) > _MAX_SENT_MESSAGES:
-            del messages[next(iter(messages))]
 
     @staticmethod
     def _remove_inbound_media(paths: List[str]) -> None:

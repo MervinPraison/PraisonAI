@@ -42,6 +42,7 @@ from praisonaiagents.bots import (
     BotUser,
     BotChannel,
     MessageType,
+    QuotedRef,
 )
 from praisonaiagents.bots.protocols import ChannelField, PlatformCapabilities
 
@@ -433,6 +434,13 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             channel=channel,
             timestamp=timestamp,
         )
+        quote_msg = data_msg.get("quote") or {}
+        if quote_msg.get("text"):
+            by_bot = self._account in (quote_msg.get("author"), quote_msg.get("authorNumber"))
+            bot_message.quoted = QuotedRef(
+                message_id=str(quote_msg.get("id") or ""), text=str(quote_msg["text"]),
+                author="bot" if by_bot else "user",
+            )
 
         decision = self.fire_message_received(bot_message)
         if decision.get("drop"):
@@ -464,7 +472,7 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         if self._agent and content:
             try:
                 response = await self._session.chat(
-                    self._agent, source, content,
+                    self._agent, source, self._with_quote(bot_message, content),
                     chat_id=chat_id,
                     user_name=source_name or "",
                     message_id=bot_message.message_id,

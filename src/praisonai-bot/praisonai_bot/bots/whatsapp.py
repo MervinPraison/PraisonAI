@@ -45,6 +45,7 @@ from praisonaiagents.bots import (
     BotUser,
     BotChannel,
     MessageType,
+    QuotedRef,
 )
 
 from ._commands import format_status, format_help, handle_stop_command
@@ -77,6 +78,20 @@ _PHONE_DOMAIN = "s.whatsapp.net"
 def _jid_domain(jid_str: str) -> str:
     """Return the server domain of a JID (the part after the last ``@``)."""
     return jid_str.rsplit("@", 1)[-1] if jid_str and "@" in jid_str else ""
+
+
+def _web_quote(ext_text: Any) -> Optional[QuotedRef]:
+    """The message a WhatsApp Web reply quotes; the event carries its text."""
+    context = getattr(ext_text, "contextInfo", None)
+    original = getattr(context, "quotedMessage", None)
+    text = (
+        getattr(original, "conversation", "")
+        or getattr(getattr(original, "extendedTextMessage", None), "text", "")
+        or getattr(getattr(original, "imageMessage", None), "caption", "")
+    )
+    if not isinstance(text, str) or not text.strip():
+        return None
+    return QuotedRef(message_id=str(getattr(context, "stanzaID", "") or ""), text=text)
 
 
 class WhatsAppIdentityCanonicalizer:
@@ -558,6 +573,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                     sender=sender,
                     channel=channel,
                     timestamp=float(timestamp) if timestamp else time.time(),
+                    quoted=_web_quote(ext_text),
                 )
 
                 decision = self.fire_message_received(bot_message)
@@ -592,7 +608,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 if self._agent and content:
                     try:
                         response = await self._session_mgr.chat(
-                            self._agent, sender_jid, content,
+                            self._agent, sender_jid, self._with_quote(bot_message, content),
                             chat_id=chat_jid,
                             user_name=sender_name or "",
                             message_id=msg_id,
@@ -889,12 +905,21 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             channel=channel,
             timestamp=float(timestamp) if timestamp else time.time(),
         )
+        # A Cloud API reply names the message it answers, never its text.
+        context = msg.get("context") or {}
+        quoted_text = getattr(self, "_sent_messages", {}).get((sender_id, str(context.get("id"))))
+        if quoted_text:
+            bot_message.quoted = QuotedRef(
+                message_id=str(context["id"]), text=quoted_text,
+                author="user" if context.get("from") == sender_id else "bot",
+            )
 
         decision = self.fire_message_received(bot_message)
         if decision.get("drop"):
             logger.debug("Message dropped by MESSAGE_RECEIVED hook")
             return
         content = decision.get("content", content)
+        self._record_sent(sender_id, msg_id, content)
 
         # Fire registered message handlers (e.g., gateway routing)
         for handler in self._message_handlers:
@@ -939,7 +964,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             
             try:
                 response = await self._session_mgr.chat(
-                    self._agent, sender_id, content,
+                    self._agent, sender_id, self._with_quote(bot_message, content),
                     chat_id=sender_id,
                     user_name=sender.display_name or "",
                     message_id=msg_id,
@@ -1054,6 +1079,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 reply_to=reply_to,
             )
             msg_id = result.get("messages", [{}])[0].get("id", "")
+            self._record_sent(to.lstrip("+"), msg_id, chunk)
             sent_msg = BotMessage(
                 message_id=msg_id,
                 content=chunk,
@@ -1148,7 +1174,9 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             channel_id=target,
             reply_text=rendered.get("text") or "",
         )
-        return result.get("messages", [{}])[0].get("id", "") or None
+        msg_id = result.get("messages", [{}])[0].get("id", "") or None
+        self._record_sent(target.lstrip("+"), msg_id, rendered.get("text") or "")
+        return msg_id
 
     async def _cache_inbound_media(
         self, media_id: Optional[str], kind: str, filename: Optional[str] = None
