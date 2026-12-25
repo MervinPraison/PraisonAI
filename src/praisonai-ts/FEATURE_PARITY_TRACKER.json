@@ -5,7 +5,7 @@
   "sourceOfTruth": "Python SDK (praisonaiagents)",
   "summary": {
     "pythonCoreFeatures": 433,
-    "pythonWrapperFeatures": 0,
+    "pythonWrapperFeatures": 21,
     "typescriptFeatures": 2257,
     "gapCount": 3,
     "stubCount": 0,
@@ -947,7 +947,29 @@
   },
   "pythonWrapper": {
     "path": "src/praisonai/praisonai",
-    "cliFeatures": []
+    "cliFeatures": [
+      "acp",
+      "agent_scheduler",
+      "agent_tools",
+      "approval",
+      "autonomy_mode",
+      "background",
+      "bots_cli",
+      "deploy",
+      "endpoints",
+      "eval",
+      "gateway",
+      "onboard",
+      "persistence",
+      "recipe",
+      "recipe_optimizer",
+      "registry",
+      "sandbox_cli",
+      "serve",
+      "templates",
+      "tools",
+      "workflow"
+    ]
   },
   "typescriptSDK": {
     "path": "src/praisonai-ts/src",

@@ -23,7 +23,7 @@
 | Metric | Count |
 |--------|-------|
 | Python Core Features | 433 |
-| Python Wrapper Features | 0 |
+| Python Wrapper Features | 21 |
 | TypeScript Features | 2257 |
 | **Gap Count** | **3** |
 | Stub Exported (parity shim only) | 0 |
