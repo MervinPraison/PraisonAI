@@ -44,22 +44,16 @@ VIDEO_MODELS = [
         "env": ("REPLICATE_API_TOKEN", "REPLICATE_API_KEY"),
     },
     {
-        "id": "openai/sora-2",
-        "display_name": "OpenAI Sora 2",
-        "provider": "openai",
-        "env": ("OPENAI_API_KEY",),
+        "id": "vertex_ai/veo-3.1-fast-generate-001",
+        "display_name": "Google Veo 3.1 Fast (Vertex AI)",
+        "provider": "vertex_ai",
+        "env": ("GOOGLE_APPLICATION_CREDENTIALS", "VERTEXAI_PROJECT"),
     },
     {
-        "id": "gemini/veo-3.1-lite-generate-preview",
-        "display_name": "Google Veo 3.1 Lite",
-        "provider": "gemini",
-        "env": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
-    },
-    {
-        "id": "gemini/veo-3.1-generate-preview",
-        "display_name": "Google Veo 3.1",
-        "provider": "gemini",
-        "env": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+        "id": "vertex_ai/veo-3.1-generate-001",
+        "display_name": "Google Veo 3.1 (Vertex AI)",
+        "provider": "vertex_ai",
+        "env": ("GOOGLE_APPLICATION_CREDENTIALS", "VERTEXAI_PROJECT"),
     },
     {
         "id": "yir/bytedance/seedance-2.0-mini",
@@ -112,8 +106,8 @@ class MediaSupervisor:
             "video_models": self.list_video_models(),
             "video_hint": (
                 "Set a provider key in ~/.praisonai/.env for video generation "
-                "(REPLICATE_API_TOKEN for MiniMax, OPENAI_API_KEY for Sora, "
-                "GEMINI_API_KEY for Veo, YIR_API_KEY for Seedance)."
+                "(REPLICATE_API_TOKEN for MiniMax, GOOGLE_APPLICATION_CREDENTIALS and "
+                "VERTEXAI_PROJECT for Veo, YIR_API_KEY for Seedance)."
             ),
         }
 
@@ -413,8 +407,8 @@ class MediaSupervisor:
         return self._generate_video_sdk(prompt, model=model)
 
     def _generate_video_sdk(self, prompt: str, *, model: str) -> dict:
-        """Route SDK-capable providers (Sora, Veo) through VideoAgent so the
-        engine never reimplements provider HTTP."""
+        """Route SDK-capable providers (Veo on Vertex AI) through VideoAgent so
+        the engine never reimplements provider HTTP."""
         try:
             from praisonaiagents import VideoAgent
         except ImportError as exc:

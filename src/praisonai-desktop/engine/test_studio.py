@@ -27,6 +27,9 @@ class BuildImageKwargsTests(unittest.TestCase):
         video_ids = [m["id"] for m in studio.DEFAULT_MODELS]
         self.assertNotIn("openai/sora-2", video_ids)
         self.assertNotIn("openai/sora-2-pro", video_ids)
+        hinted = [m for h in studio.credential_hints().values() for m in h["models"]]
+        for model_id in video_ids + hinted:
+            self.assertFalse(model_id.startswith("gemini/veo-"), model_id)
         openai_hint_models = studio.credential_hints()["openai"]["models"]
         self.assertNotIn("openai/dall-e-3", openai_hint_models)
         self.assertNotIn("openai/sora-2", openai_hint_models)

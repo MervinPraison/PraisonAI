@@ -66,8 +66,8 @@ class MediaSupervisorTests(unittest.TestCase):
         models = self.sup.list_video_models()
         providers = {m["provider"] for m in models}
         self.assertIn("replicate", providers)
-        self.assertIn("openai", providers)
-        self.assertIn("gemini", providers)
+        self.assertIn("vertex_ai", providers)
+        self.assertIn("yir", providers)
         for m in models:
             self.assertIn("id", m)
             self.assertIn("display_name", m)
@@ -89,6 +89,27 @@ class MediaSupervisorTests(unittest.TestCase):
             for k, v in saved.items():
                 if v is not None:
                     os.environ[k] = v
+
+    def test_retired_video_models_are_not_offered(self):
+        ids = {m["id"] for m in self.sup.list_video_models()}
+        self.assertFalse({i for i in ids if i.startswith(("openai/sora-", "gemini/veo-"))})
+        hint = self.sup.capabilities()["video_hint"]
+        self.assertNotIn("Sora", hint)
+        self.assertNotIn("GEMINI_API_KEY", hint)
+
+    def test_vertex_models_are_unlocked_by_their_own_variables(self):
+        for key, unlocked in (
+            ("GEMINI_API_KEY", False),
+            ("VERTEXAI_PROJECT", True),
+            ("GOOGLE_APPLICATION_CREDENTIALS", True),
+        ):
+            with patch.dict(os.environ, {key: "test"}, clear=True):
+                vertex = [
+                    m["configured"]
+                    for m in self.sup.list_video_models()
+                    if m["provider"] == "vertex_ai"
+                ]
+            self.assertEqual(vertex, [unlocked, unlocked], key)
 
     def test_minimax_is_preset_not_sole_path(self):
         ids = [m["id"] for m in self.sup.list_video_models()]
@@ -125,7 +146,7 @@ class MediaSupervisorTests(unittest.TestCase):
         sys.modules["praisonaiagents"] = fake_mod
         try:
             res = self.sup.generate_video(
-                "a cat", settings={}, model="openai/sora-2"
+                "a cat", settings={}, model="vertex_ai/veo-3.1-fast-generate-001"
             )
         finally:
             if saved is not None:
@@ -158,7 +179,7 @@ class MediaSupervisorTests(unittest.TestCase):
         try:
             with self.assertRaises(RuntimeError):
                 self.sup.generate_video(
-                    "a cat", settings={}, model="openai/sora-2"
+                    "a cat", settings={}, model="vertex_ai/veo-3.1-fast-generate-001"
                 )
         finally:
             if saved is not None:

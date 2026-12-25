@@ -21,14 +21,14 @@ from typing import Any, Callable, Dict, List, Optional
 
 DEFAULT_MODELS = [
     {
-        "id": "gemini/veo-3.1-generate-preview",
-        "label": "Gemini Veo 3.1",
-        "provider": "google",
+        "id": "vertex_ai/veo-3.1-generate-001",
+        "label": "Veo 3.1 (Vertex AI)",
+        "provider": "vertex",
     },
     {
-        "id": "gemini/veo-3.1-fast-generate-preview",
-        "label": "Gemini Veo 3.1 Fast",
-        "provider": "google",
+        "id": "vertex_ai/veo-3.1-fast-generate-001",
+        "label": "Veo 3.1 Fast (Vertex AI)",
+        "provider": "vertex",
     },
     {"id": "runwayml/gen4_turbo", "label": "Runway Gen-4 Turbo", "provider": "runway"},
 ]
@@ -635,11 +635,6 @@ def credential_hints() -> Dict[str, Any]:
             "url": "https://platform.openai.com/api-keys",
             "billing_note": IMAGE_COST_NOTICE,
         },
-        "google": {
-            "env": ["GOOGLE_API_KEY", "GEMINI_API_KEY"],
-            "models": ["gemini/veo-3.1-generate-preview"],
-            "url": "https://aistudio.google.com/app/apikey",
-        },
         "runway": {
             "env": ["RUNWAYML_API_SECRET"],
             "models": ["runwayml/gen4_turbo"],
@@ -647,7 +642,10 @@ def credential_hints() -> Dict[str, Any]:
         },
         "vertex": {
             "env": ["GOOGLE_APPLICATION_CREDENTIALS", "VERTEXAI_PROJECT"],
-            "models": ["vertex_ai/veo-3.1-generate-001"],
+            "models": [
+                "vertex_ai/veo-3.1-generate-001",
+                "vertex_ai/veo-3.1-fast-generate-001",
+            ],
             "url": "https://cloud.google.com/vertex-ai",
         },
         "azure_openai": {
