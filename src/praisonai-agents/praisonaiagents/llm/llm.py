@@ -1114,7 +1114,7 @@ Respond with ONLY a valid JSON tool call in this format:
             # What a profile without its own model, address or key uses.
             self._shared_route = {"model": self._resolve_openai_compatible_model(), "api_key": self.api_key,
                                   "base_url": self.base_url, "api_base": self.base_url}
-            self._current_profile = self._failover_manager.get_next_profile()
+            self._current_profile = self._next_profile()
             if self._current_profile:
                 # Apply the initial profile's values to the instance attributes
                 # (backward compatible with the documented llm.api_key/model
@@ -1752,7 +1752,7 @@ Respond with ONLY a valid JSON tool call in this format:
         if not rotate:
             return profile, kwargs
         try:
-            rotated = manager.get_next_profile()
+            rotated = self._next_profile()
         except Exception:  # pragma: no cover - defensive
             return profile, kwargs
         if rotated and rotated != profile:
@@ -1766,6 +1766,40 @@ Respond with ONLY a valid JSON tool call in this format:
         first, second = (name.split("/", 1)[0].lower() if "/" in name else "openai"
                          for name in (str(model or ""), str(new_model or "")))
         return first != second
+
+    def _serves_shared_model(self, profile: "AuthProfile") -> bool:
+        """False when ``profile`` is for another provider than the model it would be used with.
+
+        Only a profile with no model and no address (its own, shared or from the
+        environment) is judged: there the model alone decides where its key goes.
+        """
+        if profile.model or profile.base_url or self._shared_route["base_url"] or not profile.api_key:
+            return True
+        provider = str(profile.provider or "openai").lower()
+        import litellm
+        # "openai" is also what a profile gets that names no provider.
+        if provider == "openai" or provider not in litellm.provider_list:
+            return True
+        try:
+            serving = litellm.get_llm_provider(self._shared_route["model"])[1]
+        except Exception:
+            return True  # litellm does not know the model either
+        if serving == "openai" and (os.getenv("OPENAI_BASE_URL") or os.getenv("OPENAI_API_BASE")):
+            return True
+        return serving == provider
+
+    def _next_profile(self) -> Optional["AuthProfile"]:
+        """The manager's next profile that can serve this model, or None."""
+        passed_over = []
+        while True:
+            profile = self._failover_manager.get_next_profile()
+            if profile is None or any(profile is seen for seen in passed_over):
+                return None
+            if self._serves_shared_model(profile):
+                return profile
+            passed_over.append(profile)
+            self._failover_manager.mark_failure(
+                profile, f"not used: it is for {profile.provider} and names no model; set model= or base_url= on it")
 
     def _leave_profile(self, profile: "AuthProfile", kwargs: dict) -> None:
         """Put the shared values back where ``kwargs`` holds what ``profile`` set for itself."""
@@ -1987,7 +2021,7 @@ Respond with ONLY a valid JSON tool call in this format:
                 self._failover_manager.mark_failure(
                     active_profile, error_str, is_rate_limit=is_rate_limit
                 )
-            next_profile = self._failover_manager.get_next_profile()
+            next_profile = self._next_profile()
             if next_profile and next_profile != active_profile:
                 # Thread the active profile through the per-call kwargs so the
                 # shared instance state is never mutated (issue #3613 gap 2).
@@ -2004,7 +2038,7 @@ Respond with ONLY a valid JSON tool call in this format:
             self._failover_manager.mark_failure(
                 active_profile, error_str, is_rate_limit=is_rate_limit
             )
-            next_profile = self._failover_manager.get_next_profile()
+            next_profile = self._next_profile()
             if next_profile and next_profile != active_profile:
                 # Thread the active profile through the per-call kwargs so the
                 # shared instance state is never mutated (issue #3613 gap 2).

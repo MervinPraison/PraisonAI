@@ -164,3 +164,29 @@ def test_values_given_for_one_call_are_kept():
     kwargs = llm._apply_profile_to_kwargs(
         llm._failover_manager.list_profiles()[1], {"model": "openai/mine", "base_url": "http://mine/v1"})
     assert (kwargs["model"], kwargs["base_url"]) == ("openai/mine", "http://mine/v1")
+
+
+@pytest.mark.parametrize("third", [False, True])
+@pytest.mark.parametrize("how", ["sync", "async", "stream"])
+def test_a_profile_of_another_provider_without_a_model_is_passed_over(servers, monkeypatch, how, third):
+    first, seen = servers
+    monkeypatch.setenv("GROQ_API_BASE", first)
+    llm = _llm({"api_key": "k1", "provider": "groq"}, {"api_key": "k2", "provider": "anthropic"},
+               *[{"api_key": "k3", "provider": "groq"}] * third, model="groq/llama")
+    if third:
+        assert _ask(llm, how) == "hello"
+    else:
+        with pytest.raises(Exception, match="Rate limit exceeded"):
+            _ask(llm, how)
+    assert _places(seen) == {("first", "k1")} | ({("first", "k3")} if third else set())
+    assert "names no model" in llm._failover_manager.get_profile("p1").last_error
+
+
+@pytest.mark.parametrize("options, own", [
+    ({"base_url": "http://gateway/v1"}, {}), ({}, {"base_url": "http://own/v1"}),
+    ({}, {"model": "anthropic/claude"}), ({"model": "claude-3-5-haiku-20241022"}, {}), ({}, {"provider": "my-label"})])
+def test_a_profile_that_can_serve_is_used(monkeypatch, options, own):
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    llm = _llm({"api_key": "k", "provider": "anthropic", **own}, **{"model": "gpt-4o-mini", **options})
+    assert llm._current_profile.api_key == "k"
