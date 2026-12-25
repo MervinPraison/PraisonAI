@@ -13,30 +13,6 @@ app = typer.Typer(
 )
 
 
-def _resolve_installer(global_env: bool = False):
-    """Resolve the installer command, honouring how PraisonAI was installed.
-
-    Prefers ``uv pip`` when the ``uv`` binary is available, otherwise falls
-    back to ``<python> -m pip`` for the active interpreter.
-
-    The ``uv`` branch pins ``--python <sys.executable>`` so the package lands
-    in the interpreter running the CLI rather than an unrelated environment
-    ``uv`` might auto-discover (``VIRTUAL_ENV`` / ``CONDA_PREFIX`` / nearby
-    ``.venv``). When ``global_env`` is set the target is the ambient system
-    interpreter instead (``uv``'s ``--system`` / plain ``pip``).
-    """
-    import shutil
-    import sys
-
-    if shutil.which("uv"):
-        if global_env:
-            return ["uv", "pip", "install", "--system"]
-        return ["uv", "pip", "install", "--python", sys.executable]
-    if global_env:
-        return ["pip", "install"]
-    return [sys.executable, "-m", "pip", "install"]
-
-
 def _plugin_create_command_name():
     """Name of the registered command that creates a single-file plugin.
 
@@ -434,6 +410,8 @@ def plugins_add(
     if not dry_run:
         import importlib
         import subprocess
+
+        from .tools import _resolve_installer
 
         cmd = _resolve_installer(global_env)
         if upgrade:

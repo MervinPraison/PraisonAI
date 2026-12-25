@@ -7,14 +7,17 @@ times out when ``over`` is set, and whatever hangs does so until ``release`` is.
 import asyncio
 import json
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import import_module
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from praisonaiagents import Agent, AgentTeam, Task
+from praisonaiagents import Agent, AgentTeam, OutputConfig, Task
+from pydantic import BaseModel
 
 from praisonai.scheduler.agent_scheduler import AgentScheduler, RecipeExecutorAgent
 from praisonai.scheduler.async_agent_scheduler import AsyncAgentScheduler, AsyncRecipeExecutorAgent
@@ -29,7 +32,7 @@ HELLO = {"role": "assistant", "content": "hello"}
 def world(monkeypatch):
     """The stub model, the tool ``pay`` and the events that drive them."""
     w = SimpleNamespace(over=threading.Event(), release=threading.Event(), paid=[], requests=0,
-                        tool_hangs=True, first_request_hangs=False)
+                        tool_hangs=True, first_request_hangs=False, status=200, on_second_request=None)
     lock = threading.Lock()
 
     class Handler(BaseHTTPRequestHandler):
@@ -41,7 +44,17 @@ def world(monkeypatch):
             with lock:
                 w.requests += 1
                 first = w.requests == 1
-            if w.first_request_hangs:
+            status = w.status
+            if w.on_second_request:  # the first is cut, and ends while the second waits
+                message = HELLO
+                if first:
+                    w.over.set()
+                    w.release.wait(10)
+                else:
+                    status = 200
+                    w.release.set()
+                    w.on_second_request()
+            elif w.first_request_hangs:
                 message = CALL if first else HELLO
                 if first:
                     w.over.set()
@@ -53,9 +66,16 @@ def world(monkeypatch):
                 "choices": [{"index": 0, "message": message,
                              "finish_reason": "tool_calls" if message is CALL else "stop"}],
                 "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}}).encode()
+            kind = "application/json"
+            if request.get("stream") and status == 200:
+                chunk = {"id": "x", "object": "chat.completion.chunk", "created": 1, "model": "gpt-4o-mini"}
+                kind, body = "text/event-stream", b"".join(b"data: %s\n\n" % data for data in (
+                    json.dumps({**chunk, "choices": [{"index": 0, "delta": message, "finish_reason": "stop"}]}).encode(),
+                    json.dumps({**chunk, "choices": [], "usage": json.loads(body)["usage"]}).encode(), b"[DONE]"))
             try:
-                self.send_response(200)
-                self.send_header("content-type", "application/json")
+                self.send_response(status)
+                self.send_header("content-type", kind)
+                self.send_header("retry-after-ms", "1")
                 self.send_header("content-length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -83,8 +103,8 @@ def world(monkeypatch):
     server.server_close()
 
 
-def _run_sync(w, agent, timeout):
-    scheduler = AgentScheduler(agent, "task", timeout=timeout)
+def _run_sync(w, agent, timeout, **options):
+    scheduler = AgentScheduler(agent, "task", timeout=timeout, **options)
     scheduler._stop_event = SimpleNamespace(wait=lambda seconds: False)  # no backoff
     with ThreadPoolExecutor(3) as pool:
         def submit(*call):
@@ -110,8 +130,8 @@ def _run_sync(w, agent, timeout):
     return scheduler  # the abandoned runs have ended too
 
 
-def _run_async(w, agent, timeout, monkeypatch):
-    scheduler = AsyncAgentScheduler(agent, "task", timeout=timeout)
+def _run_async(w, agent, timeout, monkeypatch, **options):
+    scheduler = AsyncAgentScheduler(agent, "task", timeout=timeout, **options)
     scheduler._sleep_or_stop = AsyncMock(return_value=False)
     real = asyncio.wait_for
 
@@ -140,10 +160,10 @@ def _run_async(w, agent, timeout, monkeypatch):
 
 @pytest.fixture(params=["sync", "async"])
 def schedule(request, world, monkeypatch):
-    def run(agent, timeout=TIMEOUT):
+    def run(agent, timeout=TIMEOUT, **options):
         if request.param == "sync":
-            return _run_sync(world, agent, timeout)
-        return _run_async(world, agent, timeout, monkeypatch)
+            return _run_sync(world, agent, timeout, **options)
+        return _run_async(world, agent, timeout, monkeypatch, **options)
     run.kind = request.param
     return run
 
@@ -233,18 +253,20 @@ def test_a_wrapper_does_not_hide_the_tools_of_a_task(schedule, world, monkeypatc
     assert scheduler._failure_count == 1
 
 
-@pytest.mark.parametrize("reason, failed", [
-    ("error", True), ("timeout", True), ("interrupted", True),
-    ("cancelled", True), ("max_iterations", False),
+@pytest.mark.parametrize("reason, output, failed", [
+    ("error", "", True), ("timeout", "Task timed out", True), ("interrupted", "Task interrupted: user", True),
+    ("cancelled", "Task cancelled", True), ("max_iterations", "Max iterations reached", True),
+    ("budget_exhausted", "a partial result", False), ("budget_paused", "a partial result", False),
+    ("budget_exhausted", "", True),
 ])
-def test_scheduled_autonomy_result_uses_its_terminal_reason(schedule, world, reason, failed):
+def test_scheduled_autonomy_result_uses_its_terminal_reason(schedule, world, reason, output, failed):
     from praisonaiagents.agent.autonomy import AutonomyResult
 
     class ReportingAgent(Agent):
         async def astart(self, *args, **kwargs):
             await super().astart(*args, **kwargs)
             return AutonomyResult(
-                success=False, output="a partial result", completion_reason=reason,
+                success=False, output=output, completion_reason=reason,
                 error="the model failed" if reason == "error" else None,
             )
 
@@ -255,3 +277,143 @@ def test_scheduled_autonomy_result_uses_its_terminal_reason(schedule, world, rea
     assert (scheduler._failure_count, scheduler._success_count) == (
         (1, 0) if failed else (0, 1)
     )
+
+
+@pytest.mark.parametrize("scheduler_class", [AgentScheduler, AsyncAgentScheduler])
+def test_a_real_run_at_its_iteration_limit_has_no_answer(world, scheduler_class):
+    agent = Agent(name="a", instructions="hi", output="silent", llm="gpt-4o-mini", tools=[world.pay],
+                  autonomy={"mode": "iterative", "max_iterations": 1, "completion_promise": "DONE"})
+    world.tool_hangs, delivered, failures = False, [], []
+    scheduler = scheduler_class(agent, "task", on_success=delivered.append, on_failure=failures.append)
+    ran = scheduler._execute_with_retry(3)
+    if scheduler_class is AsyncAgentScheduler:
+        asyncio.run(ran)
+    assert (world.paid, delivered, len(failures)) == ([1], [], 1)
+    assert "max_iterations" in str(failures[0])
+
+
+def test_overlapping_runs_keep_their_own_record_of_tools(schedule, world):
+    """As after stop() and start() during a run: the second run used no tool, the first did."""
+    world.tool_hangs, calls = False, []
+
+    class Overlapped(Agent):
+        def start(self, prompt, **kwargs):
+            calls.append(1)
+            if len(calls) % 2 == 0:
+                return "nothing to pay"
+            super().start(prompt, **kwargs)
+            other = threading.Thread(target=other_run)
+            other.start()
+            other.join()
+            raise RuntimeError("the result could not be sent")
+
+        async def astart(self, prompt, **kwargs):
+            calls.append(1)
+            if len(calls) % 2 == 0:
+                return "nothing to pay"
+            await super().astart(prompt, **kwargs)
+            await scheduler._execute_with_retry(1)
+            raise RuntimeError("the result could not be sent")
+
+    agent = world.agent(Overlapped)
+    if schedule.kind == "sync":
+        scheduler = AgentScheduler(agent, "task")
+        scheduler._executor = SimpleNamespace(execute=agent.start)
+        scheduler._stop_event = SimpleNamespace(wait=lambda seconds: False)
+        other_run = partial(scheduler._execute_with_retry, 1)
+        scheduler._execute_with_retry(3)
+    else:
+        scheduler = AsyncAgentScheduler(agent, "task")
+        scheduler._sleep_or_stop = AsyncMock(return_value=False)
+        asyncio.run(scheduler._execute_with_retry(3))
+    assert len(world.paid) == 1
+    assert (scheduler._failure_count, scheduler._success_count) == (1, 1)
+
+
+def test_a_structured_answer_with_a_success_field_is_an_answer(schedule):
+    """Its field tells about the subject of the answer, not about the run."""
+    class Report(BaseModel):
+        success: bool
+        service: str
+
+    class Checker:
+        def start(self, prompt):
+            return Report(success=False, service="mail")
+
+    delivered = []
+    scheduler = schedule(Checker(), timeout=None, on_success=delivered.append)
+    assert (scheduler._failure_count, scheduler._success_count) == (0, 1)
+    assert delivered == [Report(success=False, service="mail")]
+
+
+def test_a_failed_model_request_is_a_failed_run(schedule, world):
+    """The agent returns None then. It used no tool, so the run is tried again."""
+    world.status = 401
+    scheduler = schedule(world.agent(), timeout=None)
+    assert (scheduler._failure_count, scheduler._success_count) == (1, 0)
+    assert world.requests >= 3
+
+
+@pytest.mark.parametrize("other_status", [200, 403])
+def test_a_failed_run_reports_its_own_error_although_another_run_overlaps(schedule, world, other_status):
+    """The other run starts before this one is judged. It resets or replaces the agent's last error."""
+    class Overlapped(Agent):
+        async def astart(self, prompt, **kwargs):
+            world.status = 401
+            result = await super().astart(prompt, **kwargs)
+            world.status, world.tool_hangs = other_status, False
+            other = threading.Thread(target=lambda: asyncio.run(Agent.astart(self, "another task")))
+            other.start()
+            other.join()
+            assert "401" not in str(self._last_error)
+            return result
+
+    failures = []
+    scheduler = schedule(world.agent(Overlapped), timeout=None, on_failure=failures.append)
+    assert (scheduler._failure_count, scheduler._success_count) == (1, 0)
+    assert "401" in str(failures[0])
+
+
+CUT_CALLS = pytest.mark.parametrize("model, stream", [
+    ("gpt-4o-mini", False), ("gpt-4o-mini", True), ("openai/gpt-3.5-turbo", False), ("openai/gpt-3.5-turbo", True)])
+
+
+def _agent_on(model, stream):
+    if "/" in model:
+        pytest.importorskip("litellm")
+    return Agent(name="a", instructions="hi", llm=model, output=OutputConfig(stream=stream, verbose=False))
+
+
+@CUT_CALLS
+def test_a_model_call_cut_by_the_timeout_counts_toward_the_budget(schedule, world, model, stream):
+    """The provider bills it. The next run does not wait for it."""
+    agent = _agent_on(model, stream)
+
+    def until_the_first_is_counted():
+        end = time.monotonic() + 10
+        while not agent.total_cost and time.monotonic() < end:
+            time.sleep(0.01)
+
+    world.on_second_request = until_the_first_is_counted
+    scheduler = schedule(agent)
+    assert (world.requests, scheduler._success_count) == (2, 1)
+    assert agent.cost_summary["llm_calls"] == 2
+    assert scheduler._total_cost == pytest.approx(agent.total_cost)
+
+
+@CUT_CALLS
+def test_a_model_call_cut_by_the_timeout_is_not_sent_again(schedule, world, model, stream):
+    """The provider asks for a retry after the run was given up."""
+    third = threading.Event()
+
+    def wait_for_a_third():
+        end = time.monotonic() + 1
+        while world.requests < 3 and time.monotonic() < end:
+            time.sleep(0.01)
+        if world.requests > 2:
+            third.set()
+
+    world.status, world.on_second_request = 503, wait_for_a_third
+    scheduler = schedule(_agent_on(model, stream))
+    assert scheduler._success_count == 1
+    assert not third.is_set()

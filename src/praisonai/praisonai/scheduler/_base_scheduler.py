@@ -8,6 +8,7 @@ import json
 import logging
 import tempfile
 import threading
+from collections import deque
 from enum import Enum
 from datetime import datetime
 from typing import Any, Callable, Dict, Optional, Sequence, Tuple, Type
@@ -347,6 +348,25 @@ def build_from_blueprint(
     return scheduler
 
 
+class _BlueprintCost:
+    """What a blueprint spent. Each run has a new agent; a call cut by a timeout is counted late."""
+
+    def __init__(self):
+        self._settled, self._recent, self._cost_lock = 0.0, deque(), threading.Lock()
+
+    def _watch(self, agent: Any) -> Any:
+        with self._cost_lock:
+            self._recent.append(agent)
+            if len(self._recent) > 64:  # runs started while one call is still unanswered
+                self._settled += self._recent.popleft().total_cost
+        return agent
+
+    @property
+    def total_cost(self) -> float:
+        with self._cost_lock:
+            return self._settled + sum(agent.total_cost for agent in self._recent)
+
+
 class _BaseAgentScheduler:
     """Shared, lock-agnostic scheduler logic — used by both sync and async variants."""
 
@@ -365,7 +385,6 @@ class _BaseAgentScheduler:
     _delivered_count: int = 0
     _undelivered_count: int = 0
     _agent_cost_counted: float = 0.0
-    _attempt_turns: Sequence[Dict[str, Any]] = ()  # of the latest attempt, see _attempt()
 
     @property
     def _delivery_lock(self):
@@ -388,20 +407,23 @@ class _BaseAgentScheduler:
     def _attempt(self):
         """Watch which tools one run starts, and stop the run if it is given up on.
 
+        Gives the record of its turns, for ``_rerun_is_replay_safe``. Runs can overlap.
         A run that passed ``timeout`` cannot be killed. It must not start a tool later.
         """
         from praisonaiagents.agent.chat_mixin import record_turns, stop_scope
 
         stop = threading.Event()
         stop.ends_with_scope = True  # work it handed to the background goes on
-        with stop_scope(stop), record_turns() as self._attempt_turns:
+        stop.counts_cut_request = True  # the provider bills it, so ``max_cost`` counts it
+        with stop_scope(stop), record_turns() as turns:
             try:
-                yield
+                yield turns
             except BaseException:
                 stop.set()
                 raise
 
-    def _rerun_is_replay_safe(self, error: Optional[BaseException] = None) -> bool:
+    def _rerun_is_replay_safe(self, error: Optional[BaseException] = None,
+                              turns: Sequence[Dict[str, Any]] = ()) -> bool:
         """Whether a failed run may be re-executed from the top (Issue #6639).
 
         A scheduler retry re-runs the *whole* task, so if the agent carries a
@@ -415,13 +437,14 @@ class _BaseAgentScheduler:
 
         ``error`` is what ended the run. An agent stopped by its own time limit or
         a cancel is never run again: its tools may have run, and the limit is spent.
+        ``turns`` is the record of the attempt.
         """
         if isinstance(error, InterruptedError):
             return False
         agent = getattr(self, "agent", None)
         members = getattr(agent, "agents", None)
         agents = [agent] + (list(members) if isinstance(members, (list, tuple)) else [])
-        agents.extend(turn["agent"] for turn in self._attempt_turns)
+        agents.extend(turn["agent"] for turn in turns)
         tool_lists = [getattr(member, "tools", None) for member in agents]
         # Team tasks hand their own ``Task.tools`` to the member at call time.
         tasks = getattr(agent, "tasks", None)
@@ -430,7 +453,7 @@ class _BaseAgentScheduler:
         if isinstance(tasks, (list, tuple)):
             tool_lists += [getattr(task, "tools", None) for task in tasks]
         # A wrapper around a team hides its tasks, but not the turns that got their tools.
-        tool_lists += [turn["given"] for turn in self._attempt_turns]
+        tool_lists += [turn["given"] for turn in turns]
         # Registry-only tools are reachable under ToolConfig(allow_global_tools=True).
         if any(getattr(member, "_allow_global_tools", False) is True for member in agents):
             try:
@@ -450,7 +473,7 @@ class _BaseAgentScheduler:
                 marks.append(all(declared) if declared else None)
         if False in marks:
             return False
-        tool_ran = any(turn["tools"] for turn in self._attempt_turns)
+        tool_ran = any(turn["tools"] for turn in turns)
         return not tool_ran or (bool(marks) and all(marks))
 
     def _should_suppress_delivery(self, text: str) -> bool:
