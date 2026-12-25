@@ -243,7 +243,7 @@ _live_clients = weakref.WeakSet()
 
 def _renew_client_locks_after_fork():
     """The thread that held a lock at the fork does not exist in the child, so nothing would release it."""
-    for client in _live_clients:
+    for client in (OpenAIClient, *_live_clients):
         client._async_client_lock = threading.RLock()
 
 
@@ -1004,6 +1004,12 @@ class OpenAIClient:
             self._console = Console()
         return self._console
     
+    def __copy__(self):
+        twin = object.__new__(type(self))
+        twin.__dict__.update(self.__dict__)
+        _live_clients.add(twin)  # it has the same lock, which must be renewed in it too
+        return twin
+
     def _client_settings(self):
         """What an openai client is built with; a client built with other values is not used again."""
         settings = {k: getattr(self, k, None) for k in ("api_key", "base_url", "max_retries", "timeout")}

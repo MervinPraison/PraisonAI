@@ -370,7 +370,8 @@ def test_a_thread_never_gets_the_sync_client_of_other_settings(client):
                 stored.set()
                 resume.wait(1)
 
-    first = threading.Thread(target=lambda: held.sync_client)
+    returned = []
+    first = threading.Thread(target=lambda: returned.append(held.sync_client))
     held = Held(api_key="k", base_url=client.base_url)
     first.start()
     assert stored.wait(10)
@@ -379,6 +380,7 @@ def test_a_thread_never_gets_the_sync_client_of_other_settings(client):
     resume.set()
     first.join(10)
     assert held.sync_client.timeout == 3.5
+    assert returned and returned[0].timeout != 3.5
 
 
 @pytest.mark.parametrize("kind", ["sync_client", "async_client"])
@@ -559,10 +561,11 @@ def test_a_client_replaced_from_outside_is_not_kept_alive(any_client, kind):
 @pytest.mark.parametrize("kind", ["sync_client", "async_client"])
 def test_a_child_forked_while_another_thread_builds_a_client_can_build_its_own(kind):
     script = f"""if True:
-        import os, signal, threading
+        import copy, os, signal, threading
         from praisonaiagents.llm import openai_client as module
         module._get_openai_classes()  # the import of the SDK has a lock of its own
         client = module.OpenAIClient(api_key="k", base_url="http://127.0.0.1:9/v1")
+        twin = copy.copy(client)
         real, building, go_on = module._fast_or_sdk, threading.Event(), threading.Event()
         def held(*args, **kwargs):
             building.set()
@@ -576,7 +579,7 @@ def test_a_child_forked_while_another_thread_builds_a_client_can_build_its_own(k
         if not pid:
             signal.alarm(10)  # ends a child that waits for ever
             module._fast_or_sdk = real
-            os._exit(0 if client.{kind} is not None else 1)
+            os._exit(0 if client.{kind} is not None and twin.{kind} is not None else 1)
         status = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
         go_on.set()
         thread.join()
