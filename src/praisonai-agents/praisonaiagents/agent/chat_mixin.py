@@ -7409,12 +7409,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
             # For custom LLM path, use the new get_response_stream generator
             if self._using_custom_llm:
-                # Handle tools properly
-                tools = kwargs.get('tools', self.tools)
-                if tools is None or (isinstance(tools, list) and len(tools) == 0):
-                    tool_param = self.tools
-                else:
-                    tool_param = tools
+                tools = kwargs.get('tools')
+                if tools is None or (isinstance(tools, list) and not tools):
+                    tools = None
+                tool_param = self.tools if tools is None else tools
                 
                 # Convert MCP tools if needed
                 if tool_param is not None:
@@ -7479,7 +7477,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     def execute_stream_tool(*args, **tool_kwargs):
                         nonlocal _tools_ran
                         _tools_ran = True
-                        return _run_in_turn(self, _stream_cancel_token, tool_executor, *args, **tool_kwargs)
+                        scope_token = self._enter_turn_tool_scope(tools)
+                        try:
+                            return _run_in_turn(self, _stream_cancel_token, tool_executor, *args, **tool_kwargs)
+                        finally:
+                            self._exit_turn_tool_scope(scope_token)
 
                     from ..hooks import HookEvent as _HookEvent
                     stream_tools = tool_param

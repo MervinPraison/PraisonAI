@@ -111,3 +111,21 @@ def test_tools_the_server_adds_later_are_offered(agent):
 def test_server_without_tools_leaves_the_others(agent):
     agent.tools[0].runner.tools = []
     assert _names(agent.llm_instance._format_tools_for_litellm(agent.tools)) == ["local_tool"]
+
+
+@pytest.mark.parametrize("also_configured", [False, True])
+def test_stream_dispatches_mcp_from_the_turn_tools(monkeypatch, agent, also_configured):
+    configured_server = agent.tools[0]
+    if not also_configured:
+        agent.tools = [local_tool]
+    turn_server = _server("read_notes")
+    offered = _stub_model(monkeypatch, agent)
+
+    result = "".join(agent.iter_stream("read", tools=[turn_server, local_tool]))
+
+    assert result == "done"
+    assert offered[0] == ["read_notes", "local_tool"]
+    turn_server.runner.call_tool.assert_called_once()
+    assert turn_server.runner.call_tool.call_args.args[:2] == ("read_notes", {"topic": "tea"})
+    configured_server.runner.call_tool.assert_not_called()
+    assert agent._turn_scope_tools() == ()
