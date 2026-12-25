@@ -120,6 +120,13 @@ def _run_succeeded(result: Any) -> bool:
     return True
 
 
+def _start_agent(agent: Any, prompt: str) -> Any:
+    """``agent.start(prompt)``; a turn that a limit or a cancel cut raises on every model route."""
+    from praisonaiagents.agent.chat_mixin import chat_or_raise_if_cut
+
+    return chat_or_raise_if_cut(agent, prompt, _method="start")
+
+
 def _run_was_truncated(agent: Any) -> bool:
     """Whether the agent's last run stopped by hitting the step/iteration limit.
 
@@ -1290,7 +1297,9 @@ def _try_attach_runtime(
 
     Returns True when the request was handled by the warm runtime (so the caller
     should skip in-process execution), or False to fall back to the normal
-    in-process path. Any runtime error is treated as a transparent fall-back.
+    in-process path. Any runtime error is treated as a transparent fall-back,
+    except ``InterruptedError``: a limit or a cancel ended the turn, and its
+    tools may have run.
 
     Text modes and the ``--output json`` envelope (``json_stdout``) attach, as do
     session-continuity runs (``session_id``). The outcome contract matches the
@@ -2952,7 +2961,7 @@ def _run_prompt(
             if bridge is not None:
                 bridge.emit_agent_message(agent_config.get("name"))
             try:
-                result = agent.start(prompt)
+                result = _start_agent(agent, prompt)
             finally:
                 detach_bridge(agent, bridge)
 
@@ -3797,7 +3806,7 @@ def _run_custom_agent(
         if bridge is not None:
             bridge.emit_agent_message(agent_config.get("name"))
         try:
-            result = agent.start(prompt)
+            result = _start_agent(agent, prompt)
         finally:
             detach_bridge(agent, bridge)
 
@@ -3962,7 +3971,7 @@ def _run_prompt_profiled(
     
     # Execution phase
     profiler.mark_exec_start()
-    response = agent.start(prompt)
+    response = _start_agent(agent, prompt)
     profiler.mark_exec_end()
     
     _record_session_usage(session_id or auto_save_name, model, None)

@@ -124,3 +124,23 @@ def _keep_registered_secrets_per_test():
     before = set(registry())
     yield
     registry().intersection_update(before)
+
+
+@pytest.fixture
+def litellm_cut():
+    """``litellm_cut(agent, reason)``: a turn of a fake ``agent`` as the LiteLLM route ends a cut one.
+
+    It replies with a notice and records it, where the OpenAI-native route raises.
+    """
+    from types import SimpleNamespace
+
+    from praisonaiagents.agent import chat_mixin
+    from praisonaiagents.agent.tool_execution import _active_turn_cancel
+
+    def cut(agent, reason):
+        turn = chat_mixin._enter_turn(agent, SimpleNamespace(timed_out=reason == "timeout"))
+        notice = _active_turn_cancel.get()[2]["notice"] = f"Task interrupted: {reason}"
+        chat_mixin._exit_turn(agent, turn)
+        return notice
+
+    return cut
