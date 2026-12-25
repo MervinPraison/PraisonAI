@@ -28,6 +28,7 @@ Supports multiple schedule formats:
 - ✅ Execution statistics tracking
 - ✅ Graceful shutdown with timeout
 - ✅ `max_cost` also counts a model call cut by `timeout`, once the provider has answered it
+  (for a blueprint, whose runs each have a new agent, such late costs of the last 64 runs are counted)
 - ✅ `run_immediately` option
 - ✅ Thread-safe operation
 

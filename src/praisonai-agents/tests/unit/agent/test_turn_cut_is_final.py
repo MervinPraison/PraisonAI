@@ -1037,13 +1037,14 @@ def test_wait_for_loses_nothing_on_an_older_python(loses):
         assert asyncio.run(main()) == ("done", 1)
 
 
-@pytest.mark.parametrize("failing, counted", [(False, ["usage"]), (True, [])])
-def test_a_stream_that_outlives_its_turn_is_counted_and_closed(failing, counted):
+@pytest.mark.parametrize("fails_with_left, counted", [(None, ["usage"]), (2, []), (1, ["usage"])])
+def test_a_stream_that_outlives_its_turn_is_counted_and_closed(monkeypatch, fails_with_left, counted):
     """A caller such as the scheduler gives up on the turn, but still wants to know the cost."""
-    over, seen = [], []
+    over, seen, logged = [], [], []
+    monkeypatch.setattr(turn_limit.logger, "debug", lambda *args, **kwargs: logged.append(args[0]))
 
     class Stream:
-        chunks = [SimpleNamespace(usage=None), SimpleNamespace(usage=None), SimpleNamespace(usage="usage")]
+        chunks = [SimpleNamespace(usage=usage) for usage in (None, None, "usage", None)]
 
         def __init__(self):
             self.closed = asyncio.Event()
@@ -1053,7 +1054,7 @@ def test_a_stream_that_outlives_its_turn_is_counted_and_closed(failing, counted)
             return self
 
         async def __anext__(self):
-            if failing and len(self.left) == 1:
+            if len(self.left) == fails_with_left:
                 raise ConnectionError
             if not self.left:
                 raise StopAsyncIteration
@@ -1079,3 +1080,4 @@ def test_a_stream_that_outlives_its_turn_is_counted_and_closed(failing, counted)
 
     asyncio.run(main())
     assert seen == counted
+    assert logged == ["Reading an abandoned stream failed"] * (fails_with_left is not None)
