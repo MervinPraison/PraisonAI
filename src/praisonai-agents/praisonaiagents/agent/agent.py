@@ -33,7 +33,6 @@ from .sandbox_mixin import SandboxMixin
 from .message_steering import SteeringMixin
 from .skill_review import SkillReviewMixin
 from ..goal.loop import GoalLoopMixin
-from ..llm.error_classifier import is_hook_failure
 from ..llm.model_providers import DEFAULT_MODEL
 
 # Module-level logger for thread safety errors and debugging
@@ -235,7 +234,7 @@ if TYPE_CHECKING:
     from .protocols import MessageSteeringProtocol
 
 # Import structured error from central errors module
-from ..errors import BudgetExceededError
+from ..errors import BudgetExceededError, is_hook_failure
 
 # Import retry configuration
 from .retry_utils import RetryBackoffConfig

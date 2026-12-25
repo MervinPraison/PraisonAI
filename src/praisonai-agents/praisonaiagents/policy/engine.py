@@ -68,10 +68,11 @@ class PolicyEngine:
     
     def _add_config_rules(self):
         """Enforce ``config.rules`` and, with ``learn=True``, the rules file."""
-        self._add_rules_policy("config_rules", self.config.rules)
+        # Both rank below every policy added with ``add_policy``, so neither
+        # overrides a deny that the program configured. Saved "always allow"
+        # answers come last.
+        self._add_rules_policy("config_rules", self.config.rules, priority=1 - sys.maxsize)
         if self.config.learn:
-            # Saved "always allow" answers rank below every other policy, so
-            # one never overrides a deny that was configured or added later.
             self._add_rules_policy(
                 "learned_rules", self.config.load_learned_rules(), priority=-sys.maxsize
             )
