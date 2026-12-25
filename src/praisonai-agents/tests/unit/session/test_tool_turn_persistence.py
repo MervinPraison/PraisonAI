@@ -167,6 +167,8 @@ class TestOneWritePerReply:
         assert session.metadata["total_tokens"] == 7
         # Spill recovery and the mirror identify a message by its timestamp.
         assert len({m.timestamp for m in session.messages}) == 3
+        # The one write also updates the search index of the stores that keep one.
+        assert [len(store.search(text)) for text in ("file body", "Here it is")] == [1, 1]
 
     @pytest.mark.parametrize("method", ["add_message", "add_assistant_message"])
     def test_subclass_with_its_own_add_method_still_sees_every_message(self, tmp_path, method):

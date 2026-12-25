@@ -3260,7 +3260,8 @@ Respond with ONLY a valid JSON tool call in this format:
         return token is not None and getattr(token, "is_set", lambda: False)()
 
     def _track_tool_result(self, skipped_ids, tool_result):
-        if getattr(tool_result, "error_kind", None) in ("cancelled", "capacity", "timeout"):
+        if (getattr(tool_result, "_cut_short", False)
+                or getattr(tool_result, "error_kind", None) in ("cancelled", "capacity", "timeout")):
             skipped_ids.add(tool_result.tool_call_id)
         elif getattr(tool_result, "deferred", None) is not None:
             skipped_ids.add(tool_result.tool_call_id)

@@ -206,6 +206,9 @@ class ToolResult:
     deferred: Optional[DeferredToolResult] = None
     error_kind: str = "error"
 
+    # For the chat history alone (not a field): the turn ended before this result was in.
+    _cut_short = False
+
     @property
     def is_deferred(self) -> bool:
         """True if the tool returned a deferred handle rather than a value."""
@@ -279,10 +282,13 @@ def _cancel_requested(cancel_token: Any) -> bool:
 
 
 def _mark_cut_short(result: ToolResult, cancel_token: Any) -> ToolResult:
-    """A tool that reports an error once its turn is over was left behind or never started."""
+    """A tool that reports an error once its turn is over was left behind or never started.
+
+    It may also be the tool's own error, so ``error_kind`` stays as it was.
+    """
     value = result.result
     if isinstance(value, dict) and value.get("error") and _cancel_requested(cancel_token):
-        result.error_kind = "cancelled"
+        result._cut_short = True
     return result
 
 

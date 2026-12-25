@@ -353,6 +353,37 @@ async def test_learning_receives_the_user_message_after_a_tool_turn(tmp_path, as
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("as_async", [False, True], ids=["sync", "async"])
+async def test_stored_turn_stays_valid_when_a_deferred_result_is_released(tmp_path, as_async):
+    from praisonaiagents.tools.call_executor import DeferredToolResult, get_deferred_resolver
+
+    handle = f"stored-order-{as_async}"
+
+    def _lookup(order_id: str):
+        """Look up an order tracking number."""
+        return DeferredToolResult(handle_id=handle, note="started")
+
+    def replies():
+        yield _response(call_id="call_1")
+        get_deferred_resolver().resolve(handle, "ready")  # the job ends before the turn does
+        yield _response("Found order 42.")
+
+    client = _ScriptedClient()
+    client.responses = replies()
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    agent = _agent(client, "deferred", store)
+    agent.tools = [_lookup]
+    await _chat(agent, "Where is order 42?", as_async)
+
+    assert any("ready" in m["content"] for m in agent.chat_history)
+    stored = store.get_chat_history("deferred")
+    assert stored[0]["role"] == "user"
+    assert [call["id"] for call in stored[1]["tool_calls"]] == ["call_1"]
+    assert {m.get("tool_call_id") for m in stored[2:-1]} == {"call_1"}
+    assert stored[-1] == {"role": "assistant", "content": "Found order 42."}
+
+
+@pytest.mark.asyncio
 async def test_async_cancel_during_persistence_keeps_complete_exchange(tmp_path, monkeypatch):
     client = _ScriptedClient(_response(call_id="cancelled"), _response("Found order 42."))
     store = DefaultSessionStore(session_dir=str(tmp_path))
