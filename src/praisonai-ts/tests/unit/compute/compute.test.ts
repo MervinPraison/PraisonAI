@@ -30,32 +30,44 @@ describe('LocalCompute', () => {
     // collapsing them makes a slow command look like a failing one.
     const local = new LocalCompute();
     const instance = await local.provision();
-    const result = await local.execute(instance.id, 'sleep 5', { timeoutSeconds: 1 });
+    const result = await local.execute(instance.id, 'sleep 5', { timeoutSeconds: 0.2 });
     expect(result.timedOut).toBe(true);
     expect(result.exitCode).toBeNull();
   });
 
   it('a timeout terminates descendant processes, not just the shell', async () => {
     // exec's own `timeout` kills only the shell; a child it spawned keeps
-    // running. On POSIX we lead a process group and kill the group. Verify by
-    // having a backgrounded descendant touch a marker AFTER the timeout: if the
-    // group was killed the marker never appears.
+    // running. On POSIX we lead a process group and kill the group. Verify with
+    // a backgrounded descendant that touches a marker once it sees `go`, which
+    // is written only AFTER the timeout: if the group was killed the marker
+    // never appears.
     if (process.platform === 'win32') return; // POSIX process groups only
     const os = await import('os');
     const path = await import('path');
     const fs = await import('fs');
-    const marker = path.join(os.tmpdir(), `praison-timeout-${Date.now()}-${Math.random().toString(36).slice(2)}`);
-    const local = new LocalCompute();
-    const instance = await local.provision();
-    const result = await local.execute(
-      instance.id,
-      `(sleep 3; touch ${marker}) & sleep 5`,
-      { timeoutSeconds: 1 }
-    );
-    expect(result.timedOut).toBe(true);
-    await new Promise((r) => setTimeout(r, 3500));
-    expect(fs.existsSync(marker)).toBe(false);
-    if (fs.existsSync(marker)) fs.unlinkSync(marker);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'praison-timeout-'));
+    const file = (name: string) => path.join(dir, name);
+    try {
+      const local = new LocalCompute();
+      const instance = await local.provision({ workdir: dir });
+      // Its output is detached so that a survivor cannot hold execute() open.
+      // The loop ends by itself, so a survivor does not outlive the test run.
+      const descendant =
+        'touch started; i=0; while [ $i -lt 200 ]; do ' +
+        '[ -e go ] && touch marker && exit; i=$((i+1)); sleep 0.05; done';
+      const result = await local.execute(
+        instance.id,
+        `(${descendant}) >/dev/null 2>&1 & sleep 5`,
+        { timeoutSeconds: 0.5 }
+      );
+      expect(result.timedOut).toBe(true);
+      expect(fs.existsSync(file('started'))).toBe(true);
+      fs.writeFileSync(file('go'), '');
+      await new Promise((r) => setTimeout(r, 500)); // ten polls of a survivor
+      expect(fs.existsSync(file('marker'))).toBe(false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   }, 15000);
 
   it('control: a failing command reports a non-zero exit, not a timeout', async () => {
