@@ -94,3 +94,17 @@ def test_a_lock_that_stays_busy_delays_only_the_first_call(pair, monkeypatch):
         assert time.monotonic() - started < 0.6
     assert len(memory.get_long_term()) == 2
     assert memory._lock._store_lock._file_lock.timeout == 0.6
+
+
+def test_a_file_that_could_not_be_read_is_read_at_the_next_access(pair, monkeypatch):
+    reader, writer = pair
+    writer.add_long_term("the dog is called Biscuit")
+    with monkeypatch.context() as patch:
+        patch.setattr("builtins.open", _refuse)
+        assert reader.get_long_term() == []
+
+    assert [item.content for item in reader.get_long_term()] == ["the dog is called Biscuit"]
+
+
+def _refuse(*args, **kwargs):
+    raise PermissionError("busy")

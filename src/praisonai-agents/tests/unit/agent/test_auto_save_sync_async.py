@@ -75,3 +75,24 @@ def test_overlapping_runs_save_each_message_once(tmp_path, monkeypatch, history)
     else:
         saved = [m["content"] for m in agent._memory_instance.resume_session("s1")["conversation_history"]]
     assert sorted(saved) == sorted([f"question {n}" for n in range(8)] + ["answer"] * 8)
+
+
+@pytest.mark.parametrize("entry", ["run", "arun"])
+def test_a_session_kept_by_history_is_not_saved_twice(tmp_path, monkeypatch, entry):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:9/v1")  # chat completions, never reached
+    monkeypatch.setattr(Completions, "create", _reply)
+    monkeypatch.setattr(AsyncCompletions, "create", _areply)
+    monkeypatch.chdir(tmp_path)
+    store = DefaultSessionStore(session_dir=str(tmp_path / "sessions"))
+    agent = Agent(
+        name="a", instructions="x", model="gpt-4o-mini", output="silent",
+        memory=MemoryConfig(history=True, auto_save="s1", session_id="s1", user_id="u1"),
+    )
+    agent._session_store = store
+
+    result = getattr(agent, entry)("question")
+    if asyncio.iscoroutine(result):
+        asyncio.run(result)
+
+    assert [m.content for m in store.get_session("s1").messages] == ["question", "answer"]

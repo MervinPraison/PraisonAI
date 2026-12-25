@@ -359,7 +359,8 @@ class ExecutionMixin:
         return result
 
     async def _aexecute_run_prompt(self, prompt, **kwargs):
-        if self.auto_save:
+        # A session that history=True keeps under this name has every message already.
+        if self.auto_save and self.auto_save != getattr(self, "_session_id", None):
             return await self._aexecute_and_save(prompt, **kwargs)
         return await self._aexecute_prompt(prompt, **kwargs)
 

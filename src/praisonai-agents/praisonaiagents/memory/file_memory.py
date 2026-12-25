@@ -328,6 +328,8 @@ class FileMemory:
                 return data
         except (json.JSONDecodeError, IOError) as e:
             self._log(f"Error reading {filepath}: {e}", logging.WARNING)
+            if isinstance(e, OSError):
+                self._loaded_files.pop(filepath, None)  # not read: try again at the next access
             return default if default is not None else []
 
     
