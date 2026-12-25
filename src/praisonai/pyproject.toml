@@ -159,7 +159,8 @@ computer-macos = [
 computer-voice = ["websockets>=12.0", "sounddevice>=0.4.6", "onnxruntime>=1.18.0"]
 crewai = ["crewai>=0.157.0", "praisonai-tools>=0.1.0"]  # Task 2: alias to praisonai-frameworks[crewai]
 autogen = ["pyautogen==0.2.29", "praisonai-tools>=0.1.0", "crewai"]  # Task 2: alias to praisonai-frameworks[autogen]
-ag2 = ["ag2>=0.11.0", "praisonai-tools>=0.1.0"]
+# ag2 1.0 dropped the `autogen` module that `framework: autogen` runs on.
+ag2 = ["ag2>=0.11.0,<1", "praisonai-tools>=0.1.0"]
 autogen-v4 = [
     "autogen-agentchat>=0.4.0", 
     "autogen-ext[openai]>=0.4.0", 
