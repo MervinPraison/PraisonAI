@@ -1397,7 +1397,7 @@ class PermissionManager:
         from ..tools.path_safety import resolve_path
 
         agent = agent_name or self.agent_name
-        named = {resolve_path(p, base) for p in paths for base in self._read_bases(root)}
+        named = {resolve_path(p, base) for p in paths for base in self._all_read_bases(root)}
         named = {p for p in named if not os.path.isdir(p)}
         secret_globs = self._secret_globs(paths, root)
         with self._lock:
@@ -1463,7 +1463,7 @@ class PermissionManager:
         """
         globs = []
         for path in filter(is_secret_path, paths):
-            for base in self._read_bases(root):
+            for base in self._all_read_bases(root):
                 for parent in ["", *(p for p in paths if path.startswith(os.path.join(p, "")))]:
                     name = path[len(os.path.join(parent, "")):]
                     folder = os.path.join(base, os.path.expanduser(parent))
@@ -1474,10 +1474,9 @@ class PermissionManager:
                             globs.append(os.path.join(os.path.dirname(glob), "*", name.lower()))
         return list(dict.fromkeys(globs))
 
-    def _read_bases(self, root: "str | Sequence[str] | None") -> List[str]:
+    def _read_bases(self, root: Optional[str]) -> List[str]:
         """Return the directories that a relative path of a read may start from."""
-        roots = root if isinstance(root, (list, tuple)) else (root,)
-        return list(dict.fromkeys(str(b) for b in (*roots, self.workspace_root, os.getcwd()) if b))
+        return list(dict.fromkeys(str(b) for b in (root, self.workspace_root, os.getcwd()) if b))
 
     def _spell_paths(self, paths, root) -> list:
         """Return ``(path, spellings)`` for each file that *paths* lead to."""
@@ -1485,7 +1484,7 @@ class PermissionManager:
 
         files = []
         for path in paths:
-            for base in self._read_bases(root):
+            for base in self._all_read_bases(root):
                 try:
                     files += [(path, f) for f in path_spellings(path, base)]
                 except (OSError, ValueError):  # not a usable path on this system
@@ -1564,6 +1563,11 @@ class PermissionManager:
         if ext is None:
             return None
         return self.check(ext, agent_name)
+
+    def _all_read_bases(self, root: "str | Sequence[str] | None") -> List[str]:
+        """:meth:`_read_bases` of every folder in *root*, which may be one or several."""
+        roots = root if isinstance(root, (list, tuple)) else (root,)
+        return list(dict.fromkeys(base for r in roots for base in self._read_bases(r)))
 
     def is_file_denied(self, target: str, root: str, agent_name: Optional[str] = None) -> bool:
         """Return ``True`` if the file that a tool working in *root* writes is denied.
