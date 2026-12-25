@@ -44,12 +44,12 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Files | 2 | 7 | 2720 |
 | ✅ Flow | 1 | 3 | 815 |
 | ✅ Gateway | 7 | 112 | 42174 |
-| ✅ Guardrails | 5 | 5 | 2973 |
+| ✅ Guardrails | 5 | 5 | 3043 |
 | ✅ Handoffs | 11 | 6 | 3007 |
 | ✅ Hooks | 2 | 9 | 5577 |
 | ✅ Image | 1 | 12 | 1850 |
 | ✅ Knowledge | 4 | 17 | 5494 |
-| ✅ LLM | 3 | 19 | 7648 |
+| ✅ LLM | 3 | 19 | 7650 |
 | ✅ Loops | 4 | 5 | 1650 |
 | ✅ MCP | 1 | 70 | 18263 |
 | ✅ Memory | 6 | 17 | 6823 |
@@ -66,16 +66,16 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ RAG | 5 | 14 | 3061 |
 | ✅ Realtime | 2 | 5 | 709 |
 | ✅ Reflection | 3 | 3 | 748 |
-| ✅ Retrieval | 2 | 4 | 999 |
+| ✅ Retrieval | 2 | 4 | 1001 |
 | ✅ Routing | 1 | 2 | 430 |
 | ✅ Sandbox | 5 | 7 | 3753 |
 | ✅ Security | 1 | 3 | 3418 |
-| ✅ Sessions | 4 | 20 | 8630 |
+| ✅ Sessions | 4 | 20 | 8672 |
 | ✅ Skills | 6 | 15 | 5983 |
 | ✅ Tasks | 2 | 10 | 3627 |
 | ✅ Telemetry | 1 | 2 | 681 |
 | ✅ Templates | 1 | 8 | 1800 |
-| ✅ Tools | 12 | 135 | 44989 |
+| ✅ Tools | 12 | 135 | 45024 |
 | ✅ Tracing | 3 | 2 | 139 |
 | ✅ Vector Store | 1 | 12 | 1227 |
 | ✅ Video | 2 | 11 | 1526 |
