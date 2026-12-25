@@ -10,6 +10,7 @@ import datetime
 import enum
 import functools
 import json
+import types
 from typing import Any
 
 #: Content sent for a tool that returned ``None``.
@@ -31,11 +32,20 @@ class _Shape:
     text: list  # ``repr`` and ``str``, where the class replaces the generated one
 
 
+def _code(method: Any) -> tuple:
+    """What all generated dataclass reprs share: the wrapper's code, and the file of what it wraps.
+
+    From Python 3.13 the wrapper alone is ``reprlib.recursive_repr``, which an author may use too.
+    """
+    wrapped = getattr(getattr(method, "__wrapped__", None), "__code__", None)
+    return getattr(method, "__code__", None), getattr(wrapped, "co_filename", None)
+
+
 def _lists_every_field(cls: type, name: str) -> bool:
     """True for a text method that Python or the library made, not the class's author."""
     method = getattr(cls, name, object.__str__)
-    return (method is object.__str__
-            or getattr(method, "__code__", None) is _Shape.__repr__.__code__  # shared by all dataclasses
+    return (isinstance(method, types.WrapperDescriptorType)  # of ``object`` or an exception: no fields in it
+            or _code(method) == _code(_Shape.__repr__)
             or (getattr(method, "__module__", None) or "").split(".")[0] in ("pydantic", "openai", "sqlmodel"))
 
 
@@ -147,7 +157,10 @@ def encode_leaf(value: Any, top: bool = False) -> Any:
         return value.value
     text = str(value)
     # Python prints a value inside a result as its ``repr``, which may show less.
-    return text if top or text and text in repr(value) else repr(value)
+    # The default ``repr`` is only an address, so there the class's own text is used.
+    if top or type(value).__repr__ is object.__repr__ or text and text in repr(value):
+        return text
+    return repr(value)
 
 
 _JSON = (str, dict, list, tuple, int, float, type(None))

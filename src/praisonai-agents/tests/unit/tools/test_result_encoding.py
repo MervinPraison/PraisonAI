@@ -4,6 +4,7 @@ import asyncio
 import dataclasses
 import datetime
 import json
+import reprlib
 import threading
 from dataclasses import dataclass
 from decimal import Decimal
@@ -56,6 +57,42 @@ class Label:
 
     def __str__(self):
         return f"Label {self.name}"
+
+
+@dataclass(repr=False)
+class Quiet:
+    x: int = 1
+    token: str = dataclasses.field(default="t0k", repr=False)
+
+
+class QuietModel(BaseModel):
+    x: int = 1
+    __repr__ = object.__repr__
+
+
+@dataclass
+class NotFound(KeyError):
+    key: str = "k"
+
+
+@dataclass
+class Recursive:
+    name: str = "a"
+    token: str = "t0k"
+
+    @reprlib.recursive_repr()
+    def __repr__(self):
+        return f"Recursive({self.name})"
+
+
+@dataclass(repr=False)
+class QuietLabel(Label):
+    pass
+
+
+class Named:
+    def __str__(self):
+        return "Named a"
 
 
 class BadgeModel(BaseModel):
@@ -368,10 +405,16 @@ VALUES = {
     "hidden_field": (Account("a"), '{"name": "a"}'),
     "hidden_field_nested": ([Account("a")], '[{"name": "a"}]'),
     "hidden_field_in_model": (Login(), '{"user": "u", "account": {"name": "a"}}'),
+    # Python's default text is an address or empty: the fields are sent instead.
+    "no_repr": (Quiet(), '{"x": 1}'),
+    "no_repr_nested": ({"a": [Quiet(), QuietModel()]}, '{"a": [{"x": 1}, {"x": 1}]}'),
+    "exception_dataclass": ([NotFound(key="k")], '[{"key": "k"}]'),
     "models": ([Order(name="a", when=WHEN)], '[{"name": "a", "when": "2026-01-02"}]'),
     # A class that writes its own text is sent as that text, wherever it is.
     "own_repr": (Badge(), '"Badge(a)"'),
     "own_str": (Label(), '"Label a"'),
+    "own_recursive_repr": (Recursive(), '"Recursive(a)"'),  # 3.13+ generates reprs with the same decorator
+    "own_str_only_nested": ([QuietLabel(), Named()], '["Label a", "Named a"]'),
     "own_repr_model": (BadgeModel(), '"BadgeModel(a)"'),
     "own_str_model": (LabelModel(), '"LabelModel a"'),
     "own_text_nested": (Holder(item=[Badge(), LabelModel()]), '{"name": "h", "item": ["Badge(a)", "LabelModel a"]}'),
