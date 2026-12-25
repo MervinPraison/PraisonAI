@@ -1871,9 +1871,12 @@ class WebSocketGateway:
             return
         
         # Preflight port collision check
-        from .port_utils import check_port_available, GatewayPIDLock, format_collision_error
+        from .port_utils import (
+            GatewayPIDLock, check_port_available, format_collision_error, tls_files,
+        )
         
         pid_lock = GatewayPIDLock(host=self._host, port=self._port)
+        pid_lock.ssl_cert = tls_files(getattr(self, "config", None))[0] or ""
         
         # Check if port is available
         port_available, pid_using_port = check_port_available(self._host, self._port)
@@ -1913,9 +1916,12 @@ class WebSocketGateway:
         """
         if self._state_lock is not None:
             return
-        from .port_utils import state_lock, resolve_state_dir, format_state_collision_error
+        from .port_utils import (
+            format_state_collision_error, resolve_state_dir, state_lock, tls_files,
+        )
         state_dir = resolve_state_dir()
         st_lock = state_lock(state_dir, host=self._host, port=self._port)
+        st_lock.ssl_cert = tls_files(getattr(self, "config", None))[0] or ""
         if not st_lock.acquire_lock(self._host, self._port):
             logger.error("Gateway startup failed - another instance owns the shared state")
             raise RuntimeError(format_state_collision_error(state_dir, st_lock.get_lock_info()))
@@ -3366,6 +3372,9 @@ class WebSocketGateway:
             middleware=[Middleware(limit_request_body, max_bytes=body_cap)],
         )
         
+        from .port_utils import tls_files
+
+        ssl_cert, ssl_key = tls_files(self.config)
         config = uvicorn.Config(
             app,
             host=self._host,
@@ -3375,6 +3384,8 @@ class WebSocketGateway:
             # handled by the gateway's own ``trusted_proxies`` attribution;
             # uvicorn's rewrite would let a caller forge the peer (#6428).
             proxy_headers=False,
+            ssl_certfile=ssl_cert,
+            ssl_keyfile=ssl_key,
         )
         self._server = server = uvicorn.Server(config)
 
@@ -3443,7 +3454,7 @@ class WebSocketGateway:
         except Exception:
             logger.exception("Failed to recover orphaned runs on boot")
 
-        logger.info(f"Gateway started on ws://{self._host}:{self._port}")
+        logger.info(f"Gateway started on {'wss' if ssl_cert else 'ws'}://{self._host}:{self._port}")
 
         # Issue #3410: arm the opt-in event-loop liveness watchdog around the
         # serving loop. It runs on a dedicated OS thread, so it keeps probing
@@ -10629,8 +10640,11 @@ class WebSocketGateway:
                     from praisonaiagents.bots.admission import expand_access_groups
 
                     try:
-                        # [""]: the list was written but names nobody.
-                        cdef[key] = expand_access_groups(cdef[key], access_groups) or [""]
+                        # [""]: the list was written but names nobody. In a
+                        # blocklist, a group without members blocks nobody.
+                        empty = key == "blocklist" and "group:" in str(cdef[key])
+                        cdef[key] = expand_access_groups(cdef[key], access_groups) or (
+                            [] if empty else [""])
                     except ValueError as exc:
                         raise ValueError(
                             f"Gateway config validation failed ({config_path}):\n"
@@ -10665,7 +10679,7 @@ class WebSocketGateway:
                 if isinstance(existing, dict):
                     merged[name] = {**validated_fields, **existing}
                     for key, val in validated_fields.items():
-                        if existing.get(key) in (None, ""):
+                        if existing.get(key) in (None, "") or key == "unknown_user_policy":
                             merged[name][key] = val
                         # A resolved secret string always wins over a raw
                         # secret-reference dict so adapters get the value.
@@ -11306,7 +11320,7 @@ class WebSocketGateway:
             channels_cfg: The ``channels`` section of gateway.yaml.
         """
         from praisonaiagents.bots import BotConfig
-        from praisonai_bot.bots._channel_access import channel_access_kwargs
+        from praisonai_bot.bots._channel_access import access_note, channel_access_kwargs
 
         for channel_name, ch_cfg in channels_cfg.items():
             channel_type = ch_cfg.get("platform", channel_name).lower()
@@ -11432,7 +11446,7 @@ class WebSocketGateway:
             # reflect the effective ``unknown_user_policy`` — an empty allowlist
             # with the default ``deny`` policy SILENTLY DROPS unknown DMs, so the
             # old "accepts messages from everyone" text was misleading.
-            if not config.allowed_users:
+            if not config.allowed_users and not access_note(config, channel_type):
                 self._warn_empty_allowlist(
                     channel_name, config.unknown_user_policy, bool(config.allowed_channels),
                     channel_type)
@@ -13182,7 +13196,8 @@ class WebSocketGateway:
         from praisonaiagents.bots import BotConfig
         from praisonai_bot.bots import _unknown_user as access
         from praisonai_bot.bots._channel_access import (
-            channel_access_kwargs, is_sender_blocked, user_key,
+            channel_access_kwargs, is_sender_blocked, split_ids, user_key, whatsapp_filter,
+            with_numbers,
         )
 
         bot = self._channel_bots.get(name)
@@ -13207,12 +13222,15 @@ class WebSocketGateway:
             _pairing_store=SimpleNamespace(is_paired=is_paired),
         )
         web = platform == "whatsapp" and str(ch_cfg.get("mode")).lower().strip() == "web"
+        only = whatsapp_filter(ch_cfg)
         if web:
-            channel._respond_to_all = ch_cfg.get("respond_to_all")
-            channel._allowed_groups = {g.strip() for g in ch_cfg.get("allowed_groups") or ()}
+            channel._respond_to_all = only["respond_to_all"]
+            channel._allowed_groups = set(split_ids(only["allowed_groups"]))
             channel._allowed_numbers = [
-                *(ch_cfg.get("allowed_numbers") or ()), *channel.config.allowed_users
+                *split_ids(only["allowed_numbers"]), *channel.config.allowed_users
             ]
+        elif platform == "whatsapp":
+            channel.config = with_numbers(channel.config, only)
 
         def admits(ids: List[str], sender: str, chat_id: str) -> bool:
             if platform == "signal":
@@ -13464,7 +13482,7 @@ class WebSocketGateway:
             ch_cfg: Channel configuration
         """
         from praisonaiagents.bots import BotConfig
-        from praisonai_bot.bots._channel_access import channel_access_kwargs
+        from praisonai_bot.bots._channel_access import access_note, channel_access_kwargs
         
         channel_type = ch_cfg.get("platform", channel_name).lower()
         token = ch_cfg.get("token", "")
@@ -13562,7 +13580,7 @@ class WebSocketGateway:
                 pass
 
         # Warn if no allowlist is configured (Issue #2855: deny-aware message).
-        if not config.allowed_users:
+        if not config.allowed_users and not access_note(config, channel_type):
             self._warn_empty_allowlist(
                 channel_name, config.unknown_user_policy, bool(config.allowed_channels),
                 channel_type)
@@ -14542,6 +14560,12 @@ class WebSocketGateway:
             self._host = gw_cfg["host"]
         if gw_cfg.get("port"):
             self._port = int(gw_cfg["port"])
+        for key in ("ssl_cert", "ssl_key"):
+            if gw_cfg.get(key) is not None:
+                setattr(self.config, key, gw_cfg[key])
+        if gw_cfg.get("ssl_cert") == "" == gw_cfg.get("ssl_key"):
+            logger.warning("gateway: ssl_cert and ssl_key are set but empty (is an "
+                           "environment variable unset?), so HTTPS is off")
         # Issue #5312: resolve the operator-declared trusted-proxy set. CLI
         # ``--trusted-proxy`` (``_trusted_proxies_override``) wins over the YAML
         # ``gateway.trusted_proxies``. Stamp the resolved set onto ``self.config``

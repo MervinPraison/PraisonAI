@@ -377,6 +377,8 @@ class BotSessionManager:
         # Receiving channel/account name stamped by the gateway or BotOS so
         # per-turn ``SessionSource`` preserves account provenance (#7863).
         self._account: Optional[str] = None
+        # Tells two bots of one platform apart in the shared inbound journal.
+        self._bot_key = ""
         self._last_active: Dict[str, float] = {}
         self._last_reset: Dict[str, float] = {}  # Track last reset time per user
         # Issue #3804: per-session in-flight turn counter (storage_key -> depth).
@@ -1935,7 +1937,7 @@ class BotSessionManager:
                 payload["authority"] = _authority
             journal_key = self._ingress_journal.receive(
                 platform=self._platform or "unknown",
-                account=account or "default",
+                account=":".join(filter(None, (account or "default", self._bot_key))),
                 channel_id=chat_id or user_id,
                 message_id=message_id,
                 payload=payload
@@ -3718,7 +3720,8 @@ def _build_durable_components(config, platform: str):
 
 
 def build_session_manager(
-    config, platform: str, *, run_control=None, relayed: bool = False, opened: bool = False
+    config, platform: str, *, run_control=None, relayed: bool = False, opened: bool = False,
+    everyone: Optional[bool] = None,
 ) -> BotSessionManager:
     """Build a BotSessionManager with standard configuration from a BotConfig.
     
@@ -3735,14 +3738,18 @@ def build_session_manager(
         run_control: Optional run control for Telegram (keyword-only)
         relayed: The channel's messages come through a relay (keyword-only)
         opened: The adapter's own arguments name who may write (keyword-only)
+        everyone: Whether they admit everyone; ``None`` when *config* decides (keyword-only)
     
     Returns:
         Configured BotSessionManager instance
     """
     # Every adapter builds its session here, so each start route reports these once.
-    from ._channel_access import pairing_note, warn_if_only_listed_chats, warn_unmatched_ids
+    from ._channel_access import (
+        access_note, pairing_note, warn_if_only_listed_chats, warn_unmatched_ids,
+    )
 
-    if not opened and (note := pairing_note(config, platform, relayed)):
+    if note := (not opened and pairing_note(config, platform, relayed)) or access_note(
+            config, platform, relayed, everyone):
         logger.warning("%s: %s", platform, note)
     warn_if_only_listed_chats(config, platform)
     warn_unmatched_ids(config, platform)
@@ -3817,7 +3824,7 @@ def build_session_manager(
     # redelivery never silently loses or double-processes a message.
     ingress_journal, dlq = _build_durable_components(config, platform)
 
-    return BotSessionManager(
+    manager = BotSessionManager(
         max_history=max_history,
         store=store,
         platform=platform,
@@ -3831,6 +3838,9 @@ def build_session_manager(
         timestamps=timestamps,
         timestamp_template=timestamp_template,
     )
+    if token := str(getattr(config, "token", "") or ""):
+        manager._bot_key = hashlib.sha256(token.encode()).hexdigest()[:12]
+    return manager
 
 
 class _ChainedToolFilter:

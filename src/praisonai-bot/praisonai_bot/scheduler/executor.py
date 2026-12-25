@@ -635,6 +635,13 @@ class ScheduledAgentExecutor:
                     )
 
             chat = agent.chat
+            try:
+                # A turn that a limit or a cancel cut raises on every model route.
+                from praisonaiagents.agent.chat_mixin import chat_or_raise_if_cut
+
+                chat = partial(chat_or_raise_if_cut, agent)
+            except ImportError:  # older Core: LiteLLM's notice counts as an answer
+                pass
             if session_target == "main":
                 from praisonaiagents import Agent
 

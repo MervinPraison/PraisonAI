@@ -2171,12 +2171,14 @@ Write the complete compiled report:"""
         
         last_exception = None
 
-        def _finish(result):
+        async def _finish(result):
             # Strip the private control-plane tag before it reaches the model.
             # D-03: a tool that *raised* is reported to the model once as its
             # tool result, the same as the sync path, instead of ending the turn.
             # Only transient errors were retried before reaching here.
             result.pop("_praison_retryable", None)
+            if raised:
+                return await self._raised_error_for_model_async(function_name, result, tool_call_id, tools_override)
             return result
 
         # Retry loop with exponential backoff
@@ -2192,9 +2194,9 @@ Write the complete compiled report:"""
                     from ..tools.url_safety import egress_policy_scope
                     with egress_policy_scope(policy):
                         result = await self._execute_tool_async_impl(function_name, arguments, tool_call_id, tools_override)
-                raw_error_type = None
+                raw_error_type, raised = None, False
                 if isinstance(result, dict):
-                    result.pop("_praison_raised", None)
+                    raised = result.pop("_praison_raised", False)
                     raw_error_type = result.pop("_praison_error_type", None)
                 
                 # Check if result is an error that should be retried
@@ -2214,7 +2216,7 @@ Write the complete compiled report:"""
                         # Middleware timed this call out: the model has its answer.
                         (work_clock.get() or {}).get("abandoned") or
                         result.get("_praison_retryable") is False):
-                        return _finish(result)
+                        return await _finish(result)
 
                     # The body already ran and may have completed its side effect
                     # before failing. Honour an explicit restart_safe=False /
@@ -2225,7 +2227,7 @@ Write the complete compiled report:"""
                     # a tool the author marked "must never be silently re-executed".
                     if self._tool_declares_not_idempotent(function_name, tools_override):
                         # Must not run again: report the error to the model once.
-                        return _finish(result)
+                        return await _finish(result)
 
                     # Determine error type for retry policy
                     error_type = raw_error_type or self._classify_error_type(result, last_exception)
@@ -2243,11 +2245,11 @@ Write the complete compiled report:"""
                     # never steer our retry loop.
                     if (not retry_policy.should_retry(error_type, attempt)
                             and result.get("_praison_retryable") is not True):
-                        return _finish(result)
+                        return await _finish(result)
                     
                     # Don't retry on last attempt
                     if attempt == retry_policy.max_attempts - 1:
-                        return _finish(result)
+                        return await _finish(result)
                     
                     # Emit retry hook event  
                     delay_ms = retry_policy.get_delay_ms(attempt)
@@ -2295,6 +2297,19 @@ Write the complete compiled report:"""
         if last_exception:
             return {"error": f"Error in execute_tool_async: {str(last_exception)}"}
         return {"error": "Maximum retry attempts exceeded"}
+
+    async def _raised_error_for_model_async(self, function_name, error, tool_call_id=None, tools_override=None):
+        """The error of a tool that raised, through the same steps as a result and as on the sync path:
+        the tool-result guardrails, the external-content fence, then the output limit."""
+        from ..tools.trust import wrap_if_external
+        function_name = self._canonical_tool_name(function_name, tools_override)  # the tool that ran
+
+        def steps():  # in a thread: a guardrail and the artifact store may block on I/O
+            result = self._apply_tool_result_guardrails(function_name, error, tools_override)
+            result = wrap_if_external(function_name, result)
+            return self._truncate_tool_result(function_name, result, tool_call_id) if result else result
+
+        return await asyncio.to_thread(steps)
 
     async def _execute_tool_async_impl(self, function_name: str, arguments: Dict[str, Any], tool_call_id: Optional[str] = None, tools_override: Optional[List] = None) -> Any:
         """Internal async tool execution implementation"""
@@ -2932,12 +2947,10 @@ Write the complete compiled report:"""
                 # surface it as ToolExecutionError exactly like the sync path.
                 error = self._raised_call_error(e, function_name, func, bind_target, call_arguments)
                 error.pop("_praison_retryable")
-                # An external tool's error text is external too, as on the sync path.
-                # The retry type is read before the fence holds every field.
-                from ..tools.trust import wrap_if_external
+                # The retry loop decides on this raw error; what the model gets of
+                # it goes through _raised_error_for_model_async.
                 return {
-                    **wrap_if_external(function_name, error),
-                    "_praison_error_type": self._classify_error_type(error, None),
+                    **error,
                     "_praison_retryable": retryable,
                     "_praison_raised": True,
                 }
@@ -2991,6 +3004,7 @@ Write the complete compiled report:"""
         NOTE: This implementation will be moved to wrapper layer in future version.
         For now, it maintains backward compatibility while following lazy import patterns.
         """
+        from .chat_mixin import _chat_or_raise_if_cut
         from .launch_security import authorise_launch_request, resolve_launch_host
 
         # Try to import FastAPI dependencies - lazy loading
@@ -3092,7 +3106,7 @@ Write the complete compiled report:"""
                 else:
                     # Run sync function in a thread to avoid blocking
                     loop = asyncio.get_running_loop()
-                    response = await loop.run_in_executor(None, lambda p=query: self.chat(p))
+                    response = await loop.run_in_executor(None, lambda p=query: _chat_or_raise_if_cut(self, p))
 
                 return {"response": response}
             except Exception as e:

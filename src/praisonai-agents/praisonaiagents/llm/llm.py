@@ -3374,7 +3374,7 @@ Respond with ONLY a valid JSON tool call in this format:
                 message = {
                     "role": "tool",
                     "tool_call_id": tool_call_id,
-                    "content": f"[deferred:{function_name}] {value}",
+                    "content": deferred.late_message(function_name, value),
                 }
                 if history_append is not None:
                     history_append(message)

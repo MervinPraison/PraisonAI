@@ -530,6 +530,9 @@ def schedule_pause(
         output.print_success(f"Schedule '{job.name}' paused.")
     except typer.Exit:
         raise
+    except OSError as e:
+        output.print_error(f"Could not save the change: {e}")
+        raise typer.Exit(1)
     except ImportError as e:
         output.print_error(f"Schedule tools not available: {e}")
         raise typer.Exit(4)
@@ -554,6 +557,9 @@ def schedule_resume(
         output.print_success(f"Schedule '{job.name}' resumed.")
     except typer.Exit:
         raise
+    except OSError as e:
+        output.print_error(f"Could not save the change: {e}")
+        raise typer.Exit(1)
     except ImportError as e:
         output.print_error(f"Schedule tools not available: {e}")
         raise typer.Exit(4)
@@ -595,6 +601,9 @@ def schedule_update(
         output.print_success(f"Schedule '{job.name}' updated ({', '.join(changed)}).")
     except typer.Exit:
         raise
+    except OSError as e:
+        output.print_error(f"Could not save the change: {e}")
+        raise typer.Exit(1)
     except ImportError as e:
         output.print_error(f"Schedule tools not available: {e}")
         raise typer.Exit(4)
@@ -624,6 +633,9 @@ def schedule_remove(
             raise typer.Exit(1)
     except typer.Exit:
         raise
+    except OSError as e:
+        output.print_error(f"Could not save the change: {e}")
+        raise typer.Exit(1)
     except ImportError as e:
         output.print_error(f"Schedule tools not available: {e}")
         raise typer.Exit(4)
@@ -680,7 +692,12 @@ def schedule_delete(
     if store_job is not None:
         # Remove the exact resolved record by id so a duplicate name cannot
         # cause a different job to be deleted.
-        if store.remove(store_job.id):
+        try:
+            removed = store.remove(store_job.id)
+        except OSError as e:
+            output.print_error(f"Could not save the change: {e}")
+            raise typer.Exit(1)
+        if removed:
             output.print_success(f"Schedule '{store_job.name}' removed.")
         else:
             output.print_error(f"Schedule '{store_job.name}' not found.")

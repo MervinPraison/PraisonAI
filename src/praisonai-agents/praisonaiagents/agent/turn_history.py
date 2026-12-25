@@ -19,8 +19,11 @@ def chat_with_transcript_filter(
 
     Tools still run and usage is recorded while producing the reply. The filter
     controls whether the resulting turn becomes part of the shared conversation.
-    A failed chat's recorded error is raised to the caller before any commit.
+    A failed chat's recorded error is raised to the caller before any commit, and
+    so is a turn that a limit or a cancel cut.
     """
+    from .chat_mixin import _chat_or_raise_if_cut
+
     agent._init_db_session()
     agent._init_session_store()
     fork = agent._fork_history()
@@ -91,7 +94,7 @@ def chat_with_transcript_filter(
         # tracking scope. Collect both scopes on the staging fork.
         token = fork._begin_turn_tracking()
         try:
-            reply = fork.chat(message, **kwargs)
+            reply = _chat_or_raise_if_cut(fork, message, **kwargs)
             if reply is None:
                 if fork._last_error is not None:
                     raise fork._last_error

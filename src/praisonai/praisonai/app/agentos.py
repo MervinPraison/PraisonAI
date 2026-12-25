@@ -421,17 +421,23 @@ class AgentOS:
                     detail=_failure_text("start of the chat session", e),
                 )
 
+        async def _ask(agent: Any, message: str) -> Any:
+            """One chat turn off the event loop: the async twin, else the sync call in a worker thread.
+
+            A turn that a limit or a cancel cut raises on every model route.
+            """
+            from praisonaiagents.agent.chat_mixin import achat_or_raise_if_cut, chat_or_raise_if_cut
+
+            if callable(getattr(agent, "achat", None)):
+                return await achat_or_raise_if_cut(agent, message)
+            return await asyncio.to_thread(chat_or_raise_if_cut, agent, message)
+
         @app.post(f"{self.config.api_prefix}/chat", response_model=ChatResponse)
         async def chat(request: ChatRequest):
             agent = _resolve_chat_agent(request)
 
-            # Call the agent without blocking the event loop: prefer the async
-            # twin, otherwise offload the sync call to a worker thread.
             try:
-                if hasattr(agent, "achat") and callable(getattr(agent, "achat")):
-                    response = await agent.achat(request.message)
-                else:
-                    response = await asyncio.to_thread(agent.chat, request.message)
+                response = await _ask(agent, request.message)
                 return ChatResponse(
                     response=str(response),
                     agent_name=getattr(agent, 'name', 'unknown'),
@@ -531,11 +537,7 @@ class AgentOS:
                 finally:
                     await chunks.aclose()
             else:
-                if hasattr(agent, "achat") and callable(getattr(agent, "achat")):
-                    response = await agent.achat(message)
-                else:
-                    response = await asyncio.to_thread(agent.chat, message)
-                yield {"response": str(response)}
+                yield {"response": str(await _ask(agent, message))}
             yield {"done": True}
 
         async def _iter_chunks(iter_stream: Any, message: str):

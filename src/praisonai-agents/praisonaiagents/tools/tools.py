@@ -1,26 +1,13 @@
-"""Tools module for PraisonAI Agents - uses lazy loading for performance"""
+"""The ``Tools`` class, kept for code that passes ``Tools.internet_search``."""
 
-# Lazy loading for internet_search to avoid importing duckduckgo_tools at startup
-_internet_search = None
+from .duckduckgo_tools import internet_search
 
-def _get_internet_search():
-    """Lazy load internet_search function."""
-    global _internet_search
-    if _internet_search is None:
-        from .duckduckgo_tools import internet_search as _is
-        _internet_search = _is
-    return _internet_search
 
 class Tools:
     """Tools class for backward compatibility"""
-    @staticmethod
-    def internet_search(*args, **kwargs):
-        """Lazy-loaded internet search function."""
-        return _get_internet_search()(*args, **kwargs)
+    # The function itself, not a ``*args, **kwargs`` wrapper: the model is told
+    # the parameters it can see here.
+    internet_search = staticmethod(internet_search)
 
-def internet_search(*args, **kwargs):
-    """Lazy-loaded internet search function."""
-    return _get_internet_search()(*args, **kwargs)
 
-# Re-export the function
 __all__ = ['Tools', 'internet_search']

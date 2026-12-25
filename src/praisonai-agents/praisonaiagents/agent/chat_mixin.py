@@ -2040,6 +2040,15 @@ class ChatMixin:
 
         return messages, original_prompt
 
+    def _declared_tool(self, name):
+        """The tool of this Agent that ``name`` stands for, or None."""
+        # Only declared tools: never globals() or __main__, which execution
+        # refuses too (see ToolExecutionMixin._execute_tool_impl).
+        for tool in self.tools:
+            if callable(tool) and getattr(tool, '__name__', '') == name:
+                return tool
+        return None
+
     def _format_tools_for_completion(self, tools=None):
         """Format tools for OpenAI completion API.
         
