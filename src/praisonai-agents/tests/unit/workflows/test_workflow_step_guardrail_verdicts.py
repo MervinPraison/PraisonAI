@@ -2,8 +2,10 @@
 
 import asyncio
 import json
+from typing import Any, Tuple, Union
 
 import pytest
+from pydantic import BaseModel
 
 from praisonaiagents import Agent, GuardrailRetry
 from praisonaiagents.guardrails import GuardrailChain, GuardrailResult
@@ -150,6 +152,58 @@ def test_string_guardrail_judges_the_step_text(runner):
     assert "Output to Validate:\ndraft" in asked[0]
 
 
+@pytest.mark.parametrize("runner", RUNNERS)
+def test_falsey_output_is_checked_but_none_is_not(runner):
+    for output in ({}, [], 0, False, "", None):
+        seen = []
+        step = Task(name="s", handler=lambda ctx: StepResult(output=output), max_retries=0,
+                    guardrails=lambda r: (seen.append(r.output), (False, "fix it"))[1])
+        assert RUNNERS[runner](step)[0] is (output is None), output
+        assert seen == ([] if output is None else [output])
+
+
+@pytest.mark.parametrize("kind", ["handler", "agent"])
+@pytest.mark.parametrize("runner", RUNNERS)
+@pytest.mark.parametrize("last", ["", None])
+def test_no_output_after_a_rejection_is_no_success(runner, kind, last):
+    outputs = ["draft", last]
+    step, _ = _step(kind, lambda r: (False, "fix it"), max_retries=1)
+    if kind == "handler":
+        step.handler = lambda ctx: StepResult(output=outputs.pop(0))
+    else:
+        async def achat(*args, **kwargs):
+            return outputs.pop(0)
+
+        step.agent.chat = lambda *args, **kwargs: outputs.pop(0)
+        step.agent.achat = achat
+    assert RUNNERS[runner](step)[0] is False
+    assert outputs == []
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_manager_drops_what_a_rejected_draft_left(use_async):
+    drafts = [StepResult(output="draft", variables={"bad": 1}), StepResult(output="ok", variables={"good": 1})]
+    answers = ["draft", "ok"]
+
+    async def achat(*args, **kwargs):
+        return answers.pop(0)
+
+    def guardrail(r):
+        return r.raw == "ok", None
+
+    agent = Agent(name="W", instructions="write")
+    agent.chat, agent.achat = lambda *args, **kwargs: answers.pop(0), achat
+    manager = WorkflowManager()
+    manager._loaded = True
+    manager._workflows = {"flow": AgentFlow(name="flow", steps=[
+        Task(name="h", handler=lambda ctx: drafts.pop(0), guardrails=guardrail),
+        Task(name="a", action="write", agent=agent, guardrails=guardrail),
+    ])}
+    out = asyncio.run(manager.aexecute("flow")) if use_async else manager.execute("flow")
+    assert [(r["output"], r["error"]) for r in out["results"]] == [("ok", None), ("ok", None)]
+    assert out["variables"]["good"] == 1 and "bad" not in out["variables"]
+
+
 def test_rewrite_reaches_the_next_step_variables_and_file(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     target = tmp_path / "out.txt"
@@ -177,6 +231,44 @@ def test_structured_output_stays_structured(wrap):
         flow = AgentFlow(steps=[wrap(step), Task(name="n", handler=lambda ctx: StepResult(
             output=ctx.variables["s_output"]))])
         assert flow.run("go")["output"] == expected, name
+
+
+class _Model(BaseModel):
+    a: int
+
+
+@pytest.mark.parametrize("runner", RUNNERS)
+@pytest.mark.parametrize("output, expected", [
+    (_Model(a=1), _Model(a=2)), ({"a": 1}, {"a": 2}), ('{"a":1}', '{"a":2}'),
+], ids=["model", "dict", "text"])
+def test_edited_output_is_validated_against_output_pydantic(runner, output, expected):
+    def run(guardrail):
+        return RUNNERS[runner](Task(
+            name="s", handler=lambda ctx: StepResult(output=output), guardrails=guardrail,
+            output_pydantic=_Model, max_retries=0,
+        ))
+
+    # A loop and a parallel join their outputs as text.
+    if runner in ("loop", "parallel"):
+        expected = str(expected)
+    assert run(lambda r: (True, '```json\n{"a": 2}\n```')) == (True, expected)
+    assert run(lambda r: (True, {"a": 2})) == (True, expected)
+    assert run(lambda r: (True, '{"a": "x"}'))[0] is False
+
+
+@pytest.mark.parametrize("wrap", [lambda s: s, lambda s: parallel([s])], ids=["top", "nested"])
+def test_emptied_output_replaces_the_output_file(wrap, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    target = tmp_path / "out.txt"
+    target.write_text("old")
+    step, _ = _step("handler", None)
+    step.handler, step.output_file = (lambda ctx: ""), str(target)
+    AgentFlow(steps=[wrap(step)]).run("go")
+    assert target.read_text() == "old"  # without a guardrail an empty output is not saved
+    step, _ = _step("handler", lambda r: (True, ""))
+    step.output_file = str(target)
+    AgentFlow(steps=[wrap(step)]).run("go")
+    assert target.read_text() == ""
 
 
 def test_output_that_is_not_json_can_be_guarded():
@@ -220,3 +312,21 @@ def test_team_task_still_refuses_a_replacement_that_is_not_text():
     output = TaskOutput(description="d", raw="draft", agent="W")
     assert team._apply_task_guardrail(task, 0, output) == (output, True)
     assert "dict" in task.validation_feedback["validation_response"]
+
+
+@pytest.mark.parametrize("annotation", [
+    bool, GuardrailRetry, GuardrailResult, Tuple[bool, Any], Tuple[bool, dict],
+    Union[bool, GuardrailRetry], Tuple[bool, str] | GuardrailRetry,
+], ids=str)
+def test_agent_and_task_accept_the_annotation_of_any_verdict(annotation):
+    def guardrail(r):
+        return True
+
+    guardrail.__annotations__["return"] = annotation
+    Agent(instructions="x", guardrails=guardrail)
+    Task(description="d", guardrails=guardrail)
+    guardrail.__annotations__["return"] = Union[str, annotation]
+    for build in (lambda: Agent(instructions="x", guardrails=guardrail),
+                  lambda: Task(description="d", guardrails=guardrail)):
+        with pytest.raises(ValueError, match="return type"):
+            build()

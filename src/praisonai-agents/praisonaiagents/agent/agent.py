@@ -6081,23 +6081,12 @@ Answer:"""
                 raise ValueError("Agent guardrail function must accept exactly one parameter (TaskOutput)")
             
             # Check return annotation if present
-            from typing import get_args, get_origin
             return_annotation = sig.return_annotation
             if return_annotation != inspect.Signature.empty:
-                return_annotation_args = get_args(return_annotation)
-                if not (
-                    get_origin(return_annotation) is tuple
-                    and len(return_annotation_args) == 2
-                    and return_annotation_args[0] is bool
-                    and (
-                        return_annotation_args[1] is Any
-                        or return_annotation_args[1] is str
-                        or str(return_annotation_args[1]).endswith('TaskOutput')
-                        or str(return_annotation_args[1]).startswith('typing.Union')
-                    )
-                ):
+                from ..guardrails.guardrail_result import is_verdict_annotation
+                if not is_verdict_annotation(return_annotation):
                     raise ValueError(
-                        "If return type is annotated, it must be Tuple[bool, Any] or Tuple[bool, Union[str, TaskOutput]]"
+                        "If return type is annotated, it must be bool, GuardrailResult, GuardrailRetry or Tuple[bool, Any]"
                     )
             
             self._guardrail_fn = self.guardrail

@@ -5,7 +5,8 @@ This module provides the result types for guardrail validation,
 following the same pattern as CrewAI for consistency.
 """
 
-from typing import Any, Tuple, Union
+from types import UnionType
+from typing import Any, Tuple, Union, get_args, get_origin
 from pydantic import BaseModel, Field
 from .retry import GuardrailRetry
 
@@ -45,3 +46,13 @@ class GuardrailResult(BaseModel):
                 result=None,
                 error=str(data) if data else "Guardrail validation failed"
             )
+
+
+def is_verdict_annotation(annotation: Any) -> bool:
+    """Whether a guardrail may declare this return type: what ``from_tuple`` reads, or a union of it."""
+    if annotation in (bool, GuardrailResult, GuardrailRetry):
+        return True
+    origin, args = get_origin(annotation), get_args(annotation)
+    if origin in (Union, UnionType):
+        return all(is_verdict_annotation(arg) for arg in args)
+    return origin is tuple and len(args) == 2 and args[0] is bool

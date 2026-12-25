@@ -322,16 +322,26 @@ def _call_handler(handler: Callable, context: Any) -> Any:
     return result
 
 
-def _check_step_guardrail(step: Any, output: Any) -> Tuple[bool, Any, Optional[str]]:
+def _step_guardrail(step: Any) -> Any:
+    """The step's guardrail (``guardrails`` is canonical, ``guardrail`` is deprecated)."""
+    return getattr(step, "guardrails", None) or getattr(step, "guardrail", None)
+
+
+def _check_step_guardrail(
+    step: Any, output: Any, feedback: Optional[str] = None
+) -> Tuple[bool, Any, Optional[str]]:
     """Run a step's guardrail and return ``(is_valid, output, feedback)``.
 
     ``Task._process_guardrail`` reads the verdict, so a step guardrail follows
     the rules of a Task guardrail. ``output`` is the guardrail's replacement
-    when it passed one on.
+    when it passed one on. ``None`` is no output to check, so an earlier
+    rejection (``feedback``) stands.
     """
-    guardrail = getattr(step, "guardrails", None) or getattr(step, "guardrail", None)
-    if not guardrail or not output:
+    guardrail = _step_guardrail(step)
+    if not guardrail:
         return True, output, None
+    if output is None:
+        return feedback is None, None, feedback
     if callable(guardrail):
         step._guardrail_fn = guardrail  # may have been set after the step was built
     checked = StepResult(output=output)
@@ -342,9 +352,20 @@ def _check_step_guardrail(step: Any, output: Any) -> Tuple[bool, Any, Optional[s
     value = verdict.result
     # A guardrail may hand back the StepResult it got, or a TaskOutput.
     value = value.output if isinstance(value, StepResult) else getattr(value, "raw", value)
-    if value is None or (isinstance(value, str) and value == text):
+    if value is None or value is output or (isinstance(value, str) and value == text):
         return True, output, None
-    if isinstance(value, str) and _step_output_schema(step)[0]:
+    output_json, model = _step_output_schema(step)
+    if hasattr(model, "model_validate"):
+        try:
+            value = model.model_validate(_find_embedded_json(value) if isinstance(value, str) else value)
+        except ValueError as e:
+            return False, output, f"Guardrail-modified output failed Pydantic validation: {e}"
+        # Keep the kind of output the step gave: text, a dict or a model.
+        if isinstance(output, str):
+            value = value.model_dump_json()
+        elif isinstance(output, dict):
+            value = value.model_dump(mode="json")
+    elif output_json and isinstance(value, str):
         value = _parse_json_output(value, step.name)
     return True, value, None
 
@@ -354,6 +375,11 @@ def _step_output_schema(step: Any) -> Tuple[Any, Any]:
     output_json = getattr(step, "output_json", None) or getattr(step, "_output_json", None)
     output_pydantic = getattr(step, "output_pydantic", None) or getattr(step, "_output_pydantic", None)
     return output_json, output_pydantic
+
+
+def _saves_output(step: Any, output: Any) -> bool:
+    """Whether ``output`` goes to ``output_file``; an empty one needs a schema or a guardrail."""
+    return bool(output or (output is not None and (_step_guardrail(step) or any(_step_output_schema(step)))))
 
 
 def _step_output_text(step: Any, output: Any) -> str:
@@ -2635,8 +2661,8 @@ class AgentFlow:
                     self._notify_step_error(step, e)
                 
                 # Check guardrail if present
-                if output and not step_error:
-                    is_valid, output, feedback = _check_step_guardrail(step, output)
+                if not step_error:
+                    is_valid, output, feedback = _check_step_guardrail(step, output, validation_feedback)
                     guardrail_failed = not is_valid
                     if not is_valid:
                         validation_feedback = feedback
@@ -2709,7 +2735,7 @@ class AgentFlow:
             )
             
             # Handle output_file - save output to file
-            if getattr(step, 'output_file', None) and (output or (output is not None and any(_step_output_schema(step)))):
+            if getattr(step, 'output_file', None) and _saves_output(step, output):
                 try:
                     from ..utils.output_file import write_output_file
                     output_path = step.output_file
@@ -3959,18 +3985,17 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                     continue
                 break
 
-            if output:
-                is_valid, output, feedback = _check_step_guardrail(step, output)
-                # A guardrail that never validated after exhausting retries
-                # is a failure too, even without an exception. Surface it
-                # so on_error flow control and status match _run_impl.
-                guardrail_failed = not is_valid
-                if not is_valid:
-                    validation_feedback = feedback
-                    retry_count += 1
-                    if verbose:
-                        print(f"⚠️ {step.name} failed validation (attempt {retry_count}/{max_retries}): {feedback}")
-                    continue  # Retry
+            is_valid, output, feedback = _check_step_guardrail(step, output, validation_feedback)
+            # A guardrail that never validated after exhausting retries
+            # is a failure too, even without an exception. Surface it
+            # so on_error flow control and status match _run_impl.
+            guardrail_failed = not is_valid
+            if not is_valid:
+                validation_feedback = feedback
+                retry_count += 1
+                if verbose:
+                    print(f"⚠️ {step.name} failed validation (attempt {retry_count}/{max_retries}): {feedback}")
+                continue  # Retry
 
             break
 
@@ -3980,9 +4005,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
             )
 
         # Handle output_file - save output to file
-        if not step_error and getattr(step, 'output_file', None) and (
-            output or (output is not None and any(_step_output_schema(step)))
-        ):
+        if not step_error and getattr(step, 'output_file', None) and _saves_output(step, output):
             try:
                 from ..utils.output_file import write_output_file
                 output_path = step.output_file
@@ -6881,18 +6904,17 @@ class WorkflowManager:
 
     @staticmethod
     def _handler_outcome(step: Task, result: Any, context: "WorkflowContext",
-                         all_variables: Dict[str, Any]) -> Dict[str, Any]:
+                         all_variables: Dict[str, Any], feedback: Optional[str]) -> Dict[str, Any]:
         """Step-result dict for what a handler returned, once its guardrail has seen it."""
-        output, stop = str(result), False
-        if isinstance(result, StepResult):
-            output, stop = result.output, result.stop_workflow
-            all_variables.update(result.variables or {})
-        is_valid, output, feedback = _check_step_guardrail(step, output)
+        if not isinstance(result, StepResult):
+            result = StepResult(output=str(result))
+        is_valid, output, feedback = _check_step_guardrail(step, result.output, feedback)
         if not is_valid:
             context.variables["validation_feedback"] = feedback
             return {"success": False, "output": None, "stop": False,
                     "error": f"guardrail validation failed: {feedback}"}
-        return {"success": True, "output": output, "stop": stop, "error": None}
+        all_variables.update(result.variables or {})
+        return {"success": True, "output": output, "stop": result.stop_workflow, "error": None}
 
     def _finalize_step_result(
         self,
@@ -6924,7 +6946,7 @@ class WorkflowManager:
             "success": step_success,
             "output": output,
             "stop": False,  # Normal execution doesn't request stop
-            "error": error
+            "error": None if step_success else error  # not that of an attempt before the one that passed
         }
 
     def _execute_single_step(
@@ -6987,11 +7009,13 @@ class WorkflowManager:
         # If step has a custom handler function
         if step.handler:
             try:
+                feedback = None
                 for _ in range(step.max_retries + 1):
                     result = _call_handler(step.handler, context)
-                    outcome = self._handler_outcome(step, result, context, all_variables)
+                    outcome = self._handler_outcome(step, result, context, all_variables, feedback)
                     if outcome["success"]:
                         break
+                    feedback = context.variables["validation_feedback"]
                 return outcome
             except Exception as e:
                 return {
@@ -7044,12 +7068,13 @@ class WorkflowManager:
         step_success = False
         output = None
         error = None
+        feedback = None
         prompt = action
         
         while retries <= step.max_retries and not step_success:
             try:
                 output = step_executor(prompt)
-                step_success, output, feedback = _check_step_guardrail(step, output)
+                step_success, output, feedback = _check_step_guardrail(step, output, feedback)
                 if not step_success:
                     output = None
                     prompt = f"{action}\n\nPrevious attempt feedback: {feedback}"
@@ -7186,15 +7211,17 @@ class WorkflowManager:
         # If step has a custom handler function
         if step.handler:
             try:
+                feedback = None
                 for _ in range(step.max_retries + 1):
                     result = step.handler(context)
                     if asyncio.iscoroutine(result):
                         result = await result
                     outcome = await asyncio.to_thread(
-                        self._handler_outcome, step, result, context, all_variables
+                        self._handler_outcome, step, result, context, all_variables, feedback
                     )
                     if outcome["success"]:
                         break
+                    feedback = context.variables["validation_feedback"]
                 return outcome
             except Exception as e:
                 return {
@@ -7253,6 +7280,7 @@ class WorkflowManager:
         step_success = False
         output = None
         error = None
+        feedback = None
         prompt = action
 
         while retries <= step.max_retries and not step_success:
@@ -7264,7 +7292,7 @@ class WorkflowManager:
                     if asyncio.iscoroutine(output):
                         output = await output
                 step_success, output, feedback = await asyncio.to_thread(
-                    _check_step_guardrail, step, output
+                    _check_step_guardrail, step, output, feedback
                 )
                 if not step_success:
                     output = None

@@ -1,7 +1,7 @@
 from praisonaiagents._logging import get_logger
 import asyncio
 import inspect
-from typing import List, Optional, Dict, Any, Type, Callable, Union, Coroutine, Literal, Tuple, get_args, get_origin
+from typing import List, Optional, Dict, Any, Type, Callable, Union, Coroutine, Literal, Tuple
 from pydantic import BaseModel
 from ..output.models import TaskOutput
 from ..agent.agent import Agent
@@ -487,29 +487,10 @@ class Task:
             # Check return annotation if present
             return_annotation = sig.return_annotation
             if return_annotation != inspect.Signature.empty:
-                # Import GuardrailResult for checking
-                from ..guardrails import GuardrailResult
-                
-                # Check if it's a GuardrailResult type
-                is_guardrail_result = return_annotation is GuardrailResult
-                
-                # Check for tuple return type
-                return_annotation_args = get_args(return_annotation)
-                is_tuple = (
-                    get_origin(return_annotation) is tuple
-                    and len(return_annotation_args) == 2
-                    and return_annotation_args[0] is bool
-                    and (
-                        return_annotation_args[1] is Any
-                        or return_annotation_args[1] is str
-                        or return_annotation_args[1] is TaskOutput
-                        or return_annotation_args[1] == Union[str, TaskOutput]
-                    )
-                )
-                
-                if not (is_guardrail_result or is_tuple):
+                from ..guardrails.guardrail_result import is_verdict_annotation
+                if not is_verdict_annotation(return_annotation):
                     raise ValueError(
-                        "If return type is annotated, it must be GuardrailResult or Tuple[bool, Any]"
+                        "If return type is annotated, it must be bool, GuardrailResult, GuardrailRetry or Tuple[bool, Any]"
                     )
             
             self._guardrail_fn = self.guardrail
