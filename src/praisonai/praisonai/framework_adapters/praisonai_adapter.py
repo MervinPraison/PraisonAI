@@ -767,11 +767,14 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
                             role_filled, _tc_err,
                         )
 
-            agent = PraisonAgent(**agent_kwargs)
-            
             if agent_callback:
-                agent.step_callback = agent_callback
-                
+                # Core calls ``on_step`` after each model call. It is wired up
+                # while the Agent is built, so setting ``agent.step_callback``
+                # afterwards would never run the callback.
+                from praisonaiagents.config.feature_configs import HooksConfig
+                agent_kwargs['hooks'] = HooksConfig(on_step=agent_callback)
+
+            agent = PraisonAgent(**agent_kwargs)
             agents[role] = agent
             
             # Create tasks for the agent (already normalized by the builder)
