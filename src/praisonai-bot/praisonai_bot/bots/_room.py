@@ -230,8 +230,13 @@ class GatewayRoom:
     def tools(self, value: List[Any]) -> None:
         # The session assigns the filtered subset for one turn, then restores
         # the full list; a full list clears the restriction.
-        allowed = {id(getattr(t, "__dict__", {}).get("_limited_from", t)): t for t in value or []}
         everything = [t for a in self.agents.values() for t in _tool_list(a)]
+        members, allowed = {id(t) for t in everything}, {}
+        for tool in value or []:
+            replaced = tool  # a view of an MCP server stands for the member's tool it was made from
+            while replaced is not None and id(replaced) not in members:
+                replaced = getattr(replaced, "__dict__", {}).get("_limited_from")
+            allowed[id(tool if replaced is None else replaced)] = tool
         self._allowed_tools = None if all(allowed.get(id(t)) is t for t in everything) else allowed
 
     # ── transcript <-> chat_history ─────────────────────────────────────

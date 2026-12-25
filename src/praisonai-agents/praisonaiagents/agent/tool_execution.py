@@ -2577,6 +2577,7 @@ class ToolExecutionMixin:
                 # mutates ``after_tool_input.tool_output`` in place.
                 if getattr(after_tool_input, "tool_output", result) is not result:
                     result = after_tool_input.tool_output
+                    _model_facing_override = None  # made from the output the hook replaced
 
                 # Surface any additional_context returned by AFTER_TOOL hooks
                 # back to the model by appending it to the tool result (mirrors

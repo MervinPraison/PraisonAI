@@ -2012,6 +2012,7 @@ Write the complete compiled report:"""
                 # scrub secrets before the result reaches the model.
                 if getattr(after_tool_input, "tool_output", result) is not result:
                     result = after_tool_input.tool_output
+                    (_model_facing_holder.get() or {}).clear()  # made from the output the hook replaced
                 extra_context = hook_runner.aggregate_context(after_results)
                 if extra_context:
                     from .tool_execution import _with_additional_context

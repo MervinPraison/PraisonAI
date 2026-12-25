@@ -78,9 +78,14 @@ def _offered(agent):
 
 
 @pytest.fixture(autouse=True)
-def own_folder(tmp_path, monkeypatch):
-    """Saved decisions of one test do not reach the next."""
+def own_state(tmp_path, monkeypatch):
+    """Saved decisions and tool names of one test do not reach the next."""
+    from praisonaiagents.tools import trust
     monkeypatch.setattr("praisonaiagents.permissions.manager.DEFAULT_PERMISSIONS_DIR", str(tmp_path))
+    monkeypatch.delenv("PRAISONAI_AUTO_APPROVE", raising=False)
+    before = set(trust.EXTERNAL_TOOL_NAMES)
+    yield
+    trust.EXTERNAL_TOOL_NAMES.intersection_update(before)
 
 
 @pytest.fixture(params=TRANSPORTS)
@@ -306,12 +311,8 @@ def test_a_destructive_hint_asks_on_every_transport(transport, prefix):
 
 def test_output_of_a_prefixed_tool_is_marked_as_external(transport):
     from praisonaiagents.tools import trust
-    before = set(trust.EXTERNAL_TOOL_NAMES)
-    try:
-        _call(_agent(_server(transport, "far_away")), "srv_far_away")
-        assert trust.is_external_tool("srv_far_away")
-    finally:
-        trust.EXTERNAL_TOOL_NAMES.intersection_update(before)
+    _call(_agent(_server(transport, "far_away")), "srv_far_away")
+    assert trust.is_external_tool("srv_far_away")
 
 
 @pytest.mark.parametrize("rest", ["ask", "deny"])
@@ -402,3 +403,12 @@ def test_a_name_without_a_required_ending_is_settled_without_a_look_at_the_tools
     agent = _agent(_server("sse", "look", "write_file"))
     assert tool_execution._server_name_risk(agent, "srv_look") is None and looked == []
     assert tool_execution._server_name_risk(agent, "srv_write_file") == "high" and looked
+
+
+def test_filters_on_a_limited_view_count_for_that_view_only(transport):
+    server = _server(transport, "wipe", "look")
+    view = server.limited_to(lambda tool: True)
+    inner = view.limited_to(lambda tool: True)
+    view.apply_tool_filters(disabled_tools=["wipe"])
+    names = [[t["function"]["name"] for t in s.to_openai_tool()] for s in (view, inner, server)]
+    assert names == [["srv_look"], ["srv_look"], ["srv_wipe", "srv_look"]]

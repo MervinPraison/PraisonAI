@@ -520,7 +520,8 @@ def test_route_tool_policy_scopes_member_tools():
 
 
 @pytest.mark.parametrize("bare", [False, True])
-def test_route_tool_policy_covers_a_members_mcp_server(bare):
+@pytest.mark.parametrize("limited", [False, True])
+def test_route_tool_policy_covers_a_members_mcp_server(bare, limited):
     from praisonaiagents.gateway.protocols import ToolPolicy
     from praisonaiagents.mcp.mcp import MCP
 
@@ -534,6 +535,8 @@ def test_route_tool_policy_covers_a_members_mcp_server(bare):
 
     server = MCP.__new__(MCP)
     server._tools = [safe, shell]
+    if limited:  # a member may hold a limited view itself
+        server = server.limited_to(lambda tool: True)
     room, agents = _room(max_rounds=1)
     agents["researcher"].tools = original = server if bare else [server]
     mgr = BotSessionManager(platform="test")

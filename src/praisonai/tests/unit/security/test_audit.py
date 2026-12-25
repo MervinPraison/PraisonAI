@@ -295,3 +295,9 @@ def test_plural_names_are_redacted_in_the_tool_input(tmp_path):
     held = {"tokens": ["a"], "passwords": {"x": "b"}, "api_keys": "c", "max_tokens": 5}
     assert _logged(tmp_path, tool_input=held)["tool_input"] == {
         "tokens": "***REDACTED***", "passwords": "***REDACTED***", "api_keys": "***REDACTED***", "max_tokens": 5}
+
+
+def test_a_number_of_tokens_is_kept(tmp_path):
+    held = {"tokens": 5, "usage": {"tokens": 1.5}, "password": 5}
+    assert _logged(tmp_path, tool_input=held)["tool_input"] == {
+        "tokens": 5, "usage": {"tokens": 1.5}, "password": "***REDACTED***"}

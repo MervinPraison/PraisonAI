@@ -84,6 +84,7 @@ def _default_redactor(
                         cleaned_key = candidate
                 redacted[cleaned_key] = (
                     _REDACTED if isinstance(key, str) and key.lower() in sensitive
+                    and not (key.lower() == "tokens" and isinstance(value, (int, float)))  # a count
                     else _default_redactor(value, sensitive, active, redact_text)
                 )
             return redacted
