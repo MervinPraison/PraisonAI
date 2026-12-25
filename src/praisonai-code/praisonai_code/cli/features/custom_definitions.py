@@ -826,6 +826,7 @@ class TemplateInterpolator:
 
         deadline = time.monotonic() + SHELL_SUBSTITUTION_TIMEOUT
         collected = bytearray()
+        errors = bytearray()  # the end of stderr
         capped = ended = False
         assert process.stdout is not None
         guard = contextlib.ExitStack()
@@ -840,6 +841,12 @@ class TemplateInterpolator:
                         f"Shell substitution timed out after "
                         f"{SHELL_SUBSTITUTION_TIMEOUT}s: {command!r}"
                     )
+
+                # Read stderr as well: the command stops once its pipe is full.
+                error_chunk = process.stderr.read(65536)
+                if error_chunk:
+                    errors.extend(error_chunk)
+                    del errors[:-SHELL_SUBSTITUTION_MAX_BYTES]
 
                 chunk = process.stdout.read(8192)
                 if chunk:
@@ -861,7 +868,7 @@ class TemplateInterpolator:
                         if len(collected) >= SHELL_SUBSTITUTION_MAX_BYTES:
                             capped = True
                     break
-                else:
+                elif not error_chunk:
                     time.sleep(0.01)
         finally:
             if not ended:  # timeout, cap or Ctrl-C
@@ -875,14 +882,13 @@ class TemplateInterpolator:
         returncode = process.wait()
         if returncode != 0 and not capped:
             try:
-                stderr = (process.stderr.read() or b"").decode(
-                    "utf-8", errors="replace"
-                ).strip()
+                errors.extend(process.stderr.read(65536) or b"")
             except (OSError, AttributeError):
-                stderr = ""
+                pass
             finally:
                 if process.stderr is not None:
                     process.stderr.close()
+            stderr = errors[-SHELL_SUBSTITUTION_MAX_BYTES:].decode("utf-8", errors="replace").strip()
             raise ShellSubstitutionError(
                 f"Shell substitution {command!r} exited with "
                 f"{returncode}: {stderr}"
