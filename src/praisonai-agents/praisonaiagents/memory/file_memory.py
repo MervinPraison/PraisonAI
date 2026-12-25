@@ -262,11 +262,11 @@ class FileMemory:
         self.summaries_file = self.user_path / "summaries.json"
         
         # Load or create config
+        self._loaded_files: Dict[Path, Any] = {}
         self.config = self._load_config(config)
         
         # Every access to the stores below goes through this lock
         self._lock = _Transaction(self, _shared_store_lock(self.user_path))
-        self._loaded_files: Dict[Path, Any] = {}
         self._short_term: List[MemoryItem] = []
         self._long_term: List[MemoryItem] = []
         self._entities: Dict[str, EntityItem] = {}

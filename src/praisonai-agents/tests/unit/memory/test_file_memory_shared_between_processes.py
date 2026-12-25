@@ -106,5 +106,13 @@ def test_a_file_that_could_not_be_read_is_read_at_the_next_access(pair, monkeypa
     assert [item.content for item in reader.get_long_term()] == ["the dog is called Biscuit"]
 
 
+def test_settings_that_cannot_be_read_do_not_stop_the_memory(pair, monkeypatch, tmp_path):
+    with monkeypatch.context() as patch:
+        patch.setattr("builtins.open", _refuse)
+        memory = FileMemory(user_id="alice", base_path=str(tmp_path))
+    memory.add_long_term("a fact")
+    assert len(pair[0].get_long_term()) == 1
+
+
 def _refuse(*args, **kwargs):
     raise PermissionError("busy")
