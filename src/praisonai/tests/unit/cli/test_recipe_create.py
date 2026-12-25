@@ -102,7 +102,8 @@ agents:
                                          "agents: I cannot help with that request.", "agents: {}",
                                          "agents: [I cannot help]", "agents: {helper: null}",
                                          "{agents: [{name: Writer}], steps: [{agent: Writer}]}",
-                                         "{roles: [{role: Writer}], steps: [{agent: Writer}]}"])
+                                         "{roles: [{role: Writer}], steps: [{agent: Writer}]}",
+                                         "{agents: [{name: Writer}], tasks: {t: {description: x}}}"])
     @patch('praisonai.cli.features.recipe_creator.RecipeCreator._get_litellm')
     def test_a_refusal_gives_the_fallback_recipe(self, mock_get_litellm, refusal):
         """A plain sentence is valid YAML, but it must not become agents.yaml."""
@@ -140,7 +141,7 @@ agents:
         written = yaml.safe_load((path / "agents.yaml").read_text())
         assert {key: written.get(key) for key in recipe} == recipe
 
-    @pytest.mark.parametrize("goal", ['Say "hello": now', "Fix #12 # today", "[urgent] C:\\temp", "two\nlines", "café 日本 🎉"])
+    @pytest.mark.parametrize("goal", ['Say "hello": now', "Fix #12 # today", "[urgent] C:\\temp", "two\nlines", "café 日本 🎉", "a\x85b\uffff"])
     def test_the_fallback_recipe_keeps_the_goal(self, goal):
         import yaml
         from praisonai.cli.features.recipe_creator import RecipeCreator

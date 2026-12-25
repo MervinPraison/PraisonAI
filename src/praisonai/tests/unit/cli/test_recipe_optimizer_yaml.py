@@ -416,10 +416,16 @@ ROLE_TASKS = {"roles": {"a": {**A, **TASK}, "b": B}}
     (_recipe({"loop": LOOP, "steps": [STEP_A]}), _recipe({"loop": {"parallel": True}, "steps": [STEP_A]})),
     (_recipe({"loop": {"from_csv": "x.csv"}, **STEP_A}), _recipe({"loop": {"var_name": "row"}, **STEP_A})),
     (_recipe({"repeat": {"until": "ok"}, **STEP_A}), _recipe({"repeat": {"max_iterations": 3}, **STEP_A})),
+    ({"roles": {"a": {**A, "tasks": {"t": STEP_B}}, "b": B, "c": A}},
+     {"roles": {"a": A, "b": B, "c": {**A, "tasks": {"t": STEP_B}}}}),
+    (_recipe({"loop": {**LOOP, "step": "ghost"}, **STEP_A}), _recipe({"loop": {**LOOP, "step": "ghost"}, "agent": "b", "action": "x"})),
+    (_recipe({"loop": LOOP, "step": STEP_A}), _recipe({"loop": LOOP, "step": {**STEP_B, "parallel": [STEP_A]}})),
+    (_recipe({"route": {"default": ["a"]}}), _recipe({"route": {"default": [{"agent": "a"}]}})),
 ], ids=["role-tasks-hidden-by-empty-steps", "role-tasks-hidden-by-steps", "include-duplicated", "includes-duplicated",
         "route-renamed", "description-in-then", "description-in-a-loop", "loop-removed", "else-merged",
         "repeat-removed", "agent-beside-loop-steps", "steps-beside-an-agent", "emptied-text", "emptied-variable", "process",
-        "false-setting", "condition", "loop-list", "loop-file", "until"])
+        "false-setting", "condition", "loop-list", "loop-file", "until", "role-task-moved", "agent-beside-an-undefined-step",
+        "group-beside-an-agent", "route-to-a-mapping"])
 def test_work_that_would_no_longer_run_keeps_the_recipe(tmp_path, monkeypatch, before, after):
     original = yaml.dump(before)
     applied, written = _apply(tmp_path, monkeypatch, original, yaml.dump(after))
@@ -452,8 +458,9 @@ def test_the_same_work_in_another_form_is_applied(tmp_path, monkeypatch, before,
     {"loop": LOOP, "steps": [{**GROUP, "context": "unknown"}]},
     {"if": {"condition": "1", "then": [{"loop": LOOP}]}},
     {"if": {"condition": "1", "then": ["a"]}},
+    {"loop": {**LOOP, "context": "summarize"}, **STEP_A}, {"loop": {**LOOP, "context": "summarize"}, "steps": [STEP_A]},
 ], ids=["route", "include", "include-without-name", "if", "loop", "else", "then", "repeat",
-        "group-in-a-loop", "loop-in-then", "name-in-then"])
+        "group-in-a-loop", "loop-in-then", "name-in-then", "loop-context", "loop-context-steps"])
 def test_a_new_step_that_cannot_run_keeps_the_recipe(tmp_path, monkeypatch, caplog, step):
     original = yaml.dump(_recipe(STEP_A))
     applied, written = _apply(tmp_path, monkeypatch, original, yaml.dump(_recipe(STEP_A, step)))
@@ -477,8 +484,10 @@ def test_the_workflow_parser_builds_every_accepted_step(step):
     assert len(YAMLWorkflowParser().parse_string(recipe).steps) == 1
 
 
-@pytest.mark.parametrize("step", [{"repeat": {"steps": [STEP_A]}}, {"loop": LOOP}, {"route": None}, {"if": None}],
-                         ids=lambda step: "-".join(step))
+@pytest.mark.parametrize("step", [
+    {"repeat": {"steps": [STEP_A]}}, {"loop": LOOP}, {"route": None}, {"if": None},
+    {"route": {"default": [{"agent": "a"}]}}, {"loop": {**LOOP, "context": "summarize"}, **STEP_A},
+], ids=["repeat", "loop", "route", "if", "route-to-a-mapping", "loop-context"])
 def test_the_workflow_parser_refuses_what_the_check_refuses(step):
     from praisonaiagents.workflows.yaml_parser import YAMLWorkflowParser
 
@@ -486,6 +495,19 @@ def test_the_workflow_parser_refuses_what_the_check_refuses(step):
     assert not RecipeOptimizer()._validate_yaml_structure(recipe)[0]
     with pytest.raises((ValueError, AttributeError, TypeError)):
         YAMLWorkflowParser().parse_string(recipe)
+
+
+def test_the_agent_named_in_a_role_task_can_be_removed(tmp_path, monkeypatch):
+    """The parser gives the task to its role and ignores that name."""
+    before = {"roles": {"a": {**A, "tasks": {"t": STEP_B}}, "b": B}}
+    after = {"roles": {"a": {**A, "tasks": {"t": {"action": "y"}}}, "b": B}}
+    assert _apply(tmp_path, monkeypatch, yaml.dump(before), yaml.dump(after))[0] is True
+
+
+def test_groups_nested_with_anchors_are_checked_quickly():
+    recipe = "agents: {a: {role: r, goal: g}}\nx0: &x0 [{agent: a, action: x}]\n"
+    recipe += "".join(f"x{n}: &x{n} [{{parallel: *x{n - 1}}}, {{parallel: *x{n - 1}}}]\n" for n in range(1, 40))
+    assert RecipeOptimizer()._problems_in_answer(recipe + "steps: *x39", recipe + "steps: *x39") == []
 
 
 def test_a_recipe_that_is_a_number_takes_a_complete_answer(tmp_path, monkeypatch):

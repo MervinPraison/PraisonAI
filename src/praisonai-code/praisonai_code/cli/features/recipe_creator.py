@@ -8,7 +8,6 @@ DRY: Reuses AutoGenerator patterns and SDK knowledge prompt.
      Imports TOOL_CATEGORIES and TASK_KEYWORD_TO_TOOLS from auto.py to avoid duplication.
 """
 
-import json
 import os
 import re
 import logging
@@ -639,6 +638,8 @@ NOW GENERATE THE RECIPE FOR: "{goal}"
                 agents = list(agents.values())
             elif isinstance(data, dict) and "steps" in data:
                 agents = None  # 'recipe run' finds the agent of a step only in a mapping of names
+            if isinstance(data, dict) and "steps" not in data and isinstance(data.get("tasks"), dict):
+                agents = None  # and it reads the tasks of the recipe only as a list
             if not agents or not isinstance(agents, list) or not all(isinstance(a, dict) for a in agents):
                 raise ValueError("the answer is not a recipe")
 
@@ -835,7 +836,9 @@ NOW GENERATE THE RECIPE FOR: "{goal}"
     def _get_fallback_yaml(self, goal: str, tools: List[str]) -> str:
         """Generate fallback YAML if LLM fails."""
         tools_yaml = '\n      - '.join(tools[:5]) if tools else 'read_file'
-        goal = json.dumps(goal, ensure_ascii=False)  # a quoted YAML string, whatever the goal holds
+        import yaml
+        # a quoted YAML string, whatever the goal holds
+        goal = yaml.safe_dump(goal, default_style='"', allow_unicode=True, width=float("inf")).strip()
         return f'''framework: praisonai
 topic: {goal}
 

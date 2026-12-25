@@ -83,6 +83,10 @@ def fix_variable_format(yaml_content: str) -> str:
     return yaml_content
 
 
+# The keys that make a step a pattern, in the order in which YAMLWorkflowParser looks for them
+STEP_FORMS = ('route', 'parallel', 'loop', 'repeat', 'include', 'if')
+
+
 def _step_errors(step: Any, label: str, agents: Any, nested: bool = False) -> List[str]:
     """
     Faults of one step and of the steps inside it.
@@ -95,7 +99,7 @@ def _step_errors(step: Any, label: str, agents: Any, nested: bool = False) -> Li
     def inside(steps):
         return [e for n, s in enumerate(steps, 1) for e in _step_errors(s, f"{label} step {n}", agents, True)]
 
-    form = next((k for k in ('route', 'parallel', 'loop', 'repeat', 'include', 'if') if k in step), None)
+    form = next((k for k in STEP_FORMS if k in step), None)
     config = step.get(form)
     if form == 'parallel':
         errors = []
@@ -106,7 +110,7 @@ def _step_errors(step: Any, label: str, agents: Any, nested: bool = False) -> Li
                 agent = branch.get('agent') if isinstance(branch, dict) else None
                 if not isinstance(agent, str) or not isinstance(agents, dict) or agent not in agents:
                     errors.append(f"{label} parallel branch {number} must name a defined agent")
-                elif {'route', 'parallel', 'loop', 'repeat', 'include', 'if'} & {*branch}:
+                elif {*STEP_FORMS} & {*branch}:
                     errors.append(f"{label} parallel branch {number} must be a plain step")
         if step.get('context', 'full') not in ('full', 'truncate', 'summarize'):
             errors.append(f"{label} has an invalid parallel 'context'")
@@ -118,7 +122,8 @@ def _step_errors(step: Any, label: str, agents: Any, nested: bool = False) -> Li
     if form and (not isinstance(config, dict) or not config):
         return [f"{label} '{form}' must be a nonempty dictionary"]
     if form == 'route':
-        return []
+        targets = [t for names in config.values() for t in (names if isinstance(names, list) else [names])]
+        return [] if all(isinstance(t, str) for t in targets) else [f"{label} 'route' must lead to agent names"]
     if form == 'include':
         return [] if config.get('recipe') else [f"{label} 'include' must name a recipe"]
     if form == 'if':
@@ -130,6 +135,8 @@ def _step_errors(step: Any, label: str, agents: Any, nested: bool = False) -> Li
                 errors += inside(config.get(key, []))
         return errors
     if form == 'loop':
+        if config.get('context', 'full') not in ('full', 'truncate'):
+            return [f"{label} has an invalid loop 'context'"]
         steps = step.get('steps') or config.get('steps')
         if isinstance(steps, list) and steps:
             return inside(steps)

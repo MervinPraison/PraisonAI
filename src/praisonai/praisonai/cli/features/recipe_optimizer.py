@@ -32,7 +32,7 @@ from praisonai_code.cli.features.recipe_prompts import (
     SPECIALIZED_AGENTS_DOC,
     TOOL_DOCUMENTATION,
 )
-from praisonai_code.cli.features.yaml_utils import validate_yaml_structure
+from praisonai_code.cli.features.yaml_utils import STEP_FORMS, validate_yaml_structure
 
 logger = logging.getLogger(__name__)
 
@@ -58,7 +58,7 @@ def _work_in(steps: Any, owner: Any = None, described: bool = False) -> Iterator
     for step in steps if isinstance(steps, list) else ():
         if not isinstance(step, dict):  # only the agent's name
             step = {"agent": step}
-        form = next((key for key in ("route", "parallel", "loop", "repeat", "include", "if") if key in step), None)
+        form = next((key for key in STEP_FORMS if key in step), None)
         config = step.get(form)
         inside = config if isinstance(config, dict) else {}
         control = {"if": ("condition",), "loop": ("over", "from_csv", "from_file"), "repeat": ("until",)}.get(form, ())
@@ -69,7 +69,9 @@ def _work_in(steps: Any, owner: Any = None, described: bool = False) -> Iterator
                 yield f"route '{name}'", None
                 yield from _work_in(agents if isinstance(agents, list) else [agents])
         elif form == "parallel":  # only a frame: its branches may also become plain steps
-            yield from _work_in(config, owner, described)
+            for branch in config if isinstance(config, list) else ():
+                if isinstance(branch, dict) and branch.get("agent"):  # the others do not run
+                    yield from _one_step(branch, owner, described)
         elif form == "include":
             yield f"include '{inside.get('recipe') if inside else config}'", None
         elif form == "if":
@@ -85,7 +87,9 @@ def _work_in(steps: Any, owner: Any = None, described: bool = False) -> Iterator
             if steps_inside and not (form == "repeat" and step.get("agent")):
                 yield from _work_in(steps_inside)
             elif form == "loop" and chosen:
-                yield from _work_in([chosen])
+                yield from _one_step(chosen if isinstance(chosen, dict) else {"agent": chosen}, None, False)
+                if step.get("agent"):  # runs if the chosen agent is not defined
+                    yield from _one_step(step, owner, described)
             elif form == "loop" and "include" in step and not step.get("agent"):
                 yield from _work_in([{"include": step["include"]}])
             else:
@@ -101,8 +105,9 @@ def _runs_role_tasks(recipe: Dict[str, Any]) -> bool:
 
 def _work_of(recipe: Dict[str, Any], role_tasks: bool = True) -> Counter:
     """Count the work of a recipe: its steps, includes and tasks, and the tasks inside its roles."""
-    def listed(tasks):
-        return list(tasks.values()) if isinstance(tasks, dict) else tasks
+    def listed(tasks, ignored=None):
+        tasks = list(tasks.values()) if isinstance(tasks, dict) else tasks if isinstance(tasks, list) else []
+        return [{k: v for k, v in t.items() if k != ignored} if isinstance(t, dict) else t for t in tasks]
 
     includes = recipe.get("includes")
     work = Counter([*_work_in(recipe.get("steps"), None, True), *_work_in(listed(recipe.get("tasks")), None, True),
@@ -110,7 +115,7 @@ def _work_of(recipe: Dict[str, Any], role_tasks: bool = True) -> Counter:
     for key in ("agents", "roles") if role_tasks else ("agents",):
         for name, config in recipe[key].items() if isinstance(recipe.get(key), dict) else ():
             if isinstance(config, dict):
-                work.update(_work_in(listed(config.get("tasks")), name, True))
+                work.update(_work_in(listed(config.get("tasks"), "agent"), name, True))
     return work
 
 
@@ -883,13 +888,13 @@ Output the complete, updated agents.yaml file now:
                 logger.warning(f"{agents_yaml_path} was not changed: {'; '.join(problems)}")
                 return False
 
+            # Ensure hierarchical process is preserved
+            new_yaml = self._ensure_hierarchical_preserved(current_yaml, new_yaml)
+
             if read_text(agents_yaml_path) != current_yaml:
                 logger.warning(f"{agents_yaml_path} was not changed: it was edited during the optimization")
                 return False
 
-            # Ensure hierarchical process is preserved
-            new_yaml = self._ensure_hierarchical_preserved(current_yaml, new_yaml)
-            
             # Back up once per run, so later rounds keep the user's original
             backup_path = agents_yaml_path.with_suffix('.yaml.bak')
             if agents_yaml_path not in self._backed_up:
