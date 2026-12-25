@@ -300,6 +300,7 @@ def test_a_fault_of_one_agent_does_not_excuse_another(tmp_path, monkeypatch):
 
 
 TASK = {"tasks": {"t": {"description": "x"}}}
+LISTED = {"agents": [{"name": "a", **A}, {"name": "b", **B}], "tasks": [STEP_A, STEP_B]}
 
 
 @pytest.mark.parametrize("before, after", [
@@ -307,6 +308,8 @@ TASK = {"tasks": {"t": {"description": "x"}}}
     ({"roles": {"a": A, "b": B}, "steps": [STEP_A]}, {"roles": {"a": A}, "steps": [STEP_A]}),
     ({"roles": {"a": A}, "steps": [STEP_A]}, {"steps": [STEP_A]}),
     ({"agents": [A, B], "steps": [STEP_A]}, {"agents": [A], "steps": [STEP_A]}),
+    (LISTED, {**LISTED, "agents": [{"name": "a", **A}, {"name": "c", **B}]}),
+    ({"agents": [{"name": "a", **A, **TASK}]}, {"agents": [{"name": "a", **A}]}),
     ({"agents": {"a": {**A, **TASK}}, "steps": [STEP_A]}, {"agents": {"a": A}, "steps": [STEP_A]}),
     ({"roles": {"a": {**A, **TASK}, "b": B}}, {"roles": {"a": A, "b": {**B, **TASK}}}),
     ({**TWO, "tasks": [STEP_A]}, {**TWO, "tasks": [{"agent": "a"}]}),
@@ -320,7 +323,8 @@ TASK = {"tasks": {"t": {"description": "x"}}}
     ({**TWO, "steps": [{**STEP_A, "expected_output": "x"}]}, {**TWO, "steps": [STEP_A]}),
     ({**TWO, "steps": [{"loop": {"over": "items"}, **STEP_A}]},
      {**TWO, "steps": [{"parallel": [{"loop": {"over": "items"}, **STEP_A}, STEP_B]}]}),
-], ids=["unused-agent", "unused-role", "all-roles", "listed-agent", "agent-task", "moved-task",
+], ids=["unused-agent", "unused-role", "all-roles", "listed-agent", "listed-agent-renamed",
+        "listed-agent-task", "agent-task", "moved-task",
         "task-action", "task-shape", "same-fault-twice", "variables", "variable", "topic", "includes",
         "include", "expected-output", "loop-in-a-branch"])
 def test_a_loss_that_leaves_the_steps_alone_keeps_the_recipe(tmp_path, monkeypatch, before, after):
@@ -337,9 +341,11 @@ def test_a_loss_that_leaves_the_steps_alone_keeps_the_recipe(tmp_path, monkeypat
     {**TWO, "steps": [{"agent": "ghost", "action": "x"}]},
     {"agents": [{"name": "a", **A}], "steps": [STEP_A]},
     {"agents": [{"name": "a", **A}], "steps": [{"parallel": [STEP_A]}]},
+    LISTED,
+    {"agents": [A, B], "tasks": [STEP_A]},
     {"roles": {"a": A, "b": None}, "steps": [STEP_A]},
 ], ids=["named-branch", "inline-branch", "parallel-number", "loop-text", "undefined-agent",
-        "listed-agents", "listed-agents-parallel", "empty-role"])
+        "listed-agents", "listed-agents-parallel", "listed-agents-tasks", "unnamed-agents", "empty-role"])
 def test_an_odd_recipe_can_still_be_improved(tmp_path, monkeypatch, recipe):
     applied, _ = _apply(tmp_path, monkeypatch, yaml.dump(recipe), yaml.dump({**recipe, "topic": "better"}))
     assert applied is True
@@ -419,13 +425,15 @@ ROLE_TASKS = {"roles": {"a": {**A, **TASK}, "b": B}}
     ({"roles": {"a": {**A, "tasks": {"t": STEP_B}}, "b": B, "c": A}},
      {"roles": {"a": A, "b": B, "c": {**A, "tasks": {"t": STEP_B}}}}),
     (_recipe({"loop": {**LOOP, "step": "ghost"}, **STEP_A}), _recipe({"loop": {**LOOP, "step": "ghost"}, "agent": "b", "action": "x"})),
+    (_recipe({"loop": {**LOOP, "step": "ghost"}, **STEP_A}), _recipe({"loop": {**LOOP, "step": "ghost"}, "agent": "a"})),
     (_recipe({"loop": LOOP, **STEP_A}), _recipe({"loop": LOOP, **STEP_A, "step": "b"})),
     (_recipe({"loop": LOOP, "step": STEP_A}), _recipe({"loop": LOOP, "step": {**STEP_B, "parallel": [STEP_A]}})),
     (_recipe({"route": {"default": ["a"]}}), _recipe({"route": {"default": [{"agent": "a"}]}})),
 ], ids=["role-tasks-hidden-by-empty-steps", "role-tasks-hidden-by-steps", "include-duplicated", "includes-duplicated",
         "route-renamed", "description-in-then", "description-in-a-loop", "loop-removed", "else-merged",
         "repeat-removed", "agent-beside-loop-steps", "steps-beside-an-agent", "emptied-text", "emptied-variable", "process",
-        "false-setting", "condition", "loop-list", "loop-file", "until", "role-task-moved", "agent-beside-an-undefined-step", "step-put-before-the-agent",
+        "false-setting", "condition", "loop-list", "loop-file", "until", "role-task-moved", "agent-beside-an-undefined-step",
+        "action-beside-an-undefined-step", "step-put-before-the-agent",
         "group-beside-an-agent", "route-to-a-mapping"])
 def test_work_that_would_no_longer_run_keeps_the_recipe(tmp_path, monkeypatch, before, after):
     original = yaml.dump(before)

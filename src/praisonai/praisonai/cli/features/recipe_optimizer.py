@@ -95,12 +95,21 @@ def _work_in(steps: Any, owner: Any = None, described: bool = False) -> Iterator
                 yield from _one_step(chosen, None, False)
                 if step.get("agent"):  # it runs only if the chosen agent is not defined
                     yield f"agent '{step['agent']}' beside step '{chosen.get('agent')}'", None
+                    if step.get("action"):
+                        yield f"action beside step '{chosen.get('agent')}'", None
             elif form == "loop" and "include" in step and not step.get("agent"):
                 yield from _work_in([{"include": step["include"]}])
             else:
                 yield from _one_step(step, owner, described)
         else:
             yield from _one_step(step, owner, described)
+
+
+def _named(group: Any) -> List[Tuple[Any, Any]]:
+    """The agents of a recipe with their names, from a mapping or from a list."""
+    if isinstance(group, list):
+        return [(agent.get("name"), agent) for agent in group if isinstance(agent, dict)]
+    return list(group.items()) if isinstance(group, dict) else []
 
 
 def _runs_role_tasks(recipe: Dict[str, Any]) -> bool:
@@ -118,7 +127,7 @@ def _work_of(recipe: Dict[str, Any], role_tasks: bool = True) -> Counter:
     work = Counter([*_work_in(recipe.get("steps"), None, True), *_work_in(listed(recipe.get("tasks")), None, True),
                     *_work_in([{"include": i} for i in includes] if isinstance(includes, list) else None)])
     for key in ("agents", "roles") if role_tasks else ("agents",):
-        for name, config in recipe[key].items() if isinstance(recipe.get(key), dict) else ():
+        for name, config in _named(recipe.get(key)):
             if isinstance(config, dict):
                 work.update(_work_in(listed(config.get("tasks"), "agent"), name, True))
     return work
@@ -792,6 +801,10 @@ IMPORTANT: The AFTER value must be the EXACT text to use in the YAML file.
                     problems.append(f"'{key}' lost {', '.join(lost)}")
             elif isinstance(before, list) and key not in ("steps", "tasks") and len(after) < len(before):
                 problems.append(f"'{key}' has {len(after)} entries, it had {len(before)}")
+            elif isinstance(before, list) and key in ("agents", "roles"):
+                lost = Counter(str(n) for n, _ in _named(before) if n) - Counter(str(n) for n, _ in _named(after))
+                if lost:
+                    problems.append(f"'{key}' lost {', '.join(lost)}")
         # Steps may be grouped or moved, so they are counted at any depth, with what they hold.
         had, has = _work_of(old), _work_of(new, _runs_role_tasks(new) or not _runs_role_tasks(old))
         ghosts = _undefined(old, had)  # their steps cannot run: giving them to a defined agent is a repair
@@ -905,11 +918,11 @@ Output the complete, updated agents.yaml file now:
             if agents_yaml_path not in self._backed_up:
                 shutil.copy2(agents_yaml_path, backup_path)
                 self._backed_up.add(agents_yaml_path)
+                logger.info(f"Backup saved to {backup_path}")
 
             # Write updated YAML
             atomic_write(str(agents_yaml_path), new_yaml)
             logger.info(f"Applied improvements to {agents_yaml_path}")
-            logger.info(f"Backup saved to {backup_path}")
             
             return True
             
