@@ -339,7 +339,8 @@ def _own_copy(value, seen=None):
     if id(value) in seen:
         return seen[id(value)]
     if type(value) is tuple:
-        return tuple(_own_copy(item, seen) for item in value)
+        own = seen[id(value)] = tuple([_own_copy(item, seen) for item in value])
+        return own
     if not isinstance(value, (dict, list, set)):
         return value
     own = seen[id(value)] = copy.copy(value)  # keeps a subclass, such as defaultdict
@@ -350,14 +351,15 @@ def _own_copy(value, seen=None):
     return own
 
 
-def _is_same(one, other, seen=()):
+def _is_same(one, other, seen=None):
     """Whether two values have the same types and contents, so ``1`` is not ``True``."""
-    if one is other or id(one) in seen:  # a value may contain itself
+    seen = set() if seen is None else seen  # compared pairs, as a value may contain itself
+    if one is other or (id(one), id(other)) in seen:
         return True
     if type(one) is not type(other):
         return False
     if isinstance(one, (dict, list, tuple)):
-        seen = (*seen, id(one))
+        seen.add((id(one), id(other)))
         if len(one) != len(other):
             return False
         if isinstance(one, dict):

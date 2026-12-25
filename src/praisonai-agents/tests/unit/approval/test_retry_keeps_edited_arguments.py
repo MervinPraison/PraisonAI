@@ -259,6 +259,19 @@ def test_what_counts_as_an_edit(before, after, same):
     assert _is_same(before, after) is same
 
 
+def test_values_that_share_parts_are_copied_and_compared_once():
+    from praisonaiagents.agent.tool_execution import _is_same, _own_copy
+
+    shared = [0]
+    for _ in range(60):  # without a memory this takes 2 ** 60 steps
+        shared = [shared, (shared, shared)]
+    assert _is_same(_own_copy(shared), shared)
+    state = [0]
+    asked = {"state": _own_copy(state)}
+    state[0] = state
+    assert not _is_same({"state": state}, asked)
+
+
 def test_the_copy_for_a_later_attempt_keeps_types_and_loops():
     from praisonaiagents.agent.tool_execution import _is_same, _own_copy
 
