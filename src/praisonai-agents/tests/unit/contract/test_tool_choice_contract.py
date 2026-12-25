@@ -65,7 +65,6 @@ def test_a_streamed_achat_without_tools_sends_no_tool_choice(stub, route):
 
 @pytest.mark.parametrize("choice,forces", [
     ("required", True), (NAMED, True), (FLAT, True), ({"type": "any"}, True),
-    ({"type": "allowed_tools", "allowed_tools": {"mode": "required", "tools": []}}, True),
     ({"type": "allowed_tools", "mode": "auto", "tools": []}, False),
     ({"type": "allowed_tools", "allowed_tools": {"mode": "auto", "tools": []}}, False),
     ({"type": "none"}, False), ("none", False), ("auto", False), (None, False),
@@ -75,3 +74,27 @@ def test_only_a_forcing_tool_choice_is_released(choice, forces):
     params = {"tool_choice": choice}
     release_tool_choice(params)
     assert params == {"tool_choice": "auto" if forces else choice}
+
+
+@pytest.mark.parametrize("nested", [True, False], ids=["chat", "responses"])
+def test_a_required_choice_among_some_tools_keeps_the_limit(nested):
+    """Only the force ends with the first tool call; the other tools stay out of reach."""
+    def choice(mode):
+        limit = {"mode": mode, "tools": [NAMED]}
+        return {"type": "allowed_tools", **({"allowed_tools": limit} if nested else limit)}
+
+    given = choice("required")
+    params = {"tool_choice": given}
+    release_tool_choice(params)
+    assert params == {"tool_choice": choice("auto")}
+    assert given == choice("required")  # the caller's own object is not changed
+
+
+@pytest.mark.parametrize("route", ["openai_client", "litellm_chat"])
+@pytest.mark.parametrize("mode", MODES)
+def test_the_limit_to_some_tools_is_sent_with_every_request(stub, mode, route):
+    limit = {"mode": "required", "tools": [NAMED]}
+    choice = {"type": "allowed_tools", "allowed_tools": limit}
+    assert _ask(_agent(route, stub, tools=[lookup]), mode, tool_choice=choice) == "hello"
+    assert [req["tool_choice"] for _, req in REQUESTS] == [
+        choice, {**choice, "allowed_tools": {**limit, "mode": "auto"}}]

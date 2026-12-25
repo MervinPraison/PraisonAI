@@ -153,11 +153,16 @@ def inject_steering(msgs: List[Dict[str, Any]], steering_drain: Optional[Callabl
 
 def release_tool_choice(params: Dict[str, Any]) -> None:
     """After a tool round, let the model answer: a forcing ``tool_choice`` ("required"
-    or a named function) is for the first request only, or the turn never ends. One that
-    only limits the choice, such as ``allowed_tools`` with the mode "auto", stays."""
+    or a named function) is for the first request only, or the turn never ends. A limit to
+    some tools (``allowed_tools``) stays for the whole turn, then with the mode "auto"."""
     choice = params.get("tool_choice")
     if isinstance(choice, dict):
-        choice = (choice.get("allowed_tools") or choice).get("mode") or choice.get("type")
+        nested = choice.get("allowed_tools")
+        if (nested or choice).get("mode"):
+            params["tool_choice"] = ({**choice, "allowed_tools": {**nested, "mode": "auto"}} if nested
+                                     else {**choice, "mode": "auto"})
+            return
+        choice = choice.get("type")
     if choice not in (None, "auto", "none"):
         params["tool_choice"] = "auto"
 
