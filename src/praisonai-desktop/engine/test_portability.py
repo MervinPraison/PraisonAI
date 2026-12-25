@@ -270,7 +270,7 @@ class EngineVersionStatus(unittest.TestCase):
             "praisonai": "4.10.0", "praisonaiagents": "1.10.0",
         }):
             self.assertEqual(server._venv_status("4.10.0", "1.10.0"), "aligned")
-            self.assertEqual(server._venv_status("4.10.0", "1.10.0"), "aligned")
+            self.assertEqual(server._venv_status("4.10.1", "1.10.1"), "aligned")
             self.assertEqual(server._venv_status("4.9.10", "1.10.0"), "skew")
             self.assertEqual(server._venv_status("4.10.0", "1.9.10"), "skew")
             self.assertEqual(server._venv_status("4.10.0", "1.10.0rc1"), "unknown")

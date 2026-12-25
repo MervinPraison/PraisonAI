@@ -1530,7 +1530,8 @@ mod tests {
     #[test]
     fn leftover_4_9_7_engine_is_below_the_current_floors() {
         assert!(installed_below_engine_floors(Some("4.9.7"), Some("1.9.8")));
-        assert!(installed_below_engine_floors(Some("4.10.0"), Some("1.9.10")));
+        assert!(installed_below_engine_floors(Some("4.9.11"), Some("1.9.11")));
+        assert!(installed_below_engine_floors(Some("4.10.0"), Some("1.9.11")));
         assert!(!installed_below_engine_floors(Some("4.10.0"), Some("1.10.0")));
         assert!(installed_below_engine_floors(None, Some("1.10.0")));
     }
