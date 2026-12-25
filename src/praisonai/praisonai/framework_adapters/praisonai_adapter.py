@@ -397,11 +397,21 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
                 initial_ms = int(float(get('delay', 1.0) or 0) * 1000)
                 max_delay = get('max_delay', None)
                 max_ms = int(float(60.0 if max_delay is None else max_delay) * 1000)
+                attempts = int(get('max_attempts', None) or 0)
+                execution = agent_kwargs.get('execution')
+                if not attempts and execution is not None:
+                    # A policy that does not name the attempts keeps the agent's
+                    # own limit, which counts retries and not runs.
+                    from praisonaiagents.config.feature_configs import ExecutionConfig
+                    from praisonaiagents.config.param_resolver import resolve_execution
+                    execution = resolve_execution(execution, ExecutionConfig)
+                    attempts = getattr(execution, 'max_retry_limit', 2) + 1
+                attempts = attempts or 3
                 extra = {}
                 if get('retry_on', None):
                     extra['retry_on'] = set(get('retry_on'))
                 retry = RetryPolicy(
-                    max_attempts=int(get('max_attempts', 3) or 3),
+                    max_attempts=attempts,
                     initial_delay_ms=initial_ms,
                     backoff_factor=float(get('backoff_factor', 2.0) or 2.0),
                     # RetryPolicy requires max >= initial; an omitted or
@@ -718,10 +728,11 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
 
             # tool_retry_policy / planning_tools / web_fetch are schema-valid
             # and CLI-stamped, but core only accepts them via config objects.
+            # The retry policy reads the agent's execution limits: translate those first.
+            self._translate_execution(details, agent_kwargs)
             self._translate_tool_planning_web(
                 details, agent_kwargs, tools_dict, role_filled
             )
-            self._translate_execution(details, agent_kwargs)
 
             # Add approval config if present
             if agent_approval:

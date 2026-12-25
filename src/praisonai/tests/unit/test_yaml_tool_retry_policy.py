@@ -33,6 +33,8 @@ ALL = {"timeout", "rate_limit", "connection_error"}
 @pytest.mark.parametrize("section", ["roles", "agents"])
 @pytest.mark.parametrize("argv,own,limited,plain", [
     ([], (7, 500, 2.0, 20000, {"timeout"}), 6, (3, 1000, 2.0, 60000, ALL)),
+    # A flag for the delay leaves the attempts of each agent alone.
+    (["--tool-retry-delay", "250"], (7, 250, 2.0, 20000, {"timeout"}), 6, (3, 250, 2.0, 60000, ALL)),
     # A flag at its default value is still a choice of the user.
     (["--tool-retry-attempts", "3"], (3, 500, 2.0, 20000, {"timeout"}), 3, (3, 1000, 2.0, 60000, ALL)),
     (["--tool-retry-attempts", "1"], (1, 500, 2.0, 20000, {"timeout"}), 1, (1, 1000, 2.0, 60000, ALL)),
@@ -85,6 +87,22 @@ def test_args_from_another_parser(args, expected):
     cli = object.__new__(PraisonAI)
     cli.args = SimpleNamespace(**args)
     assert cli._extract_cli_config_for_yaml().get("tool_retry_policy") == expected
+
+
+@pytest.mark.parametrize("details,attempts", [
+    ({"max_retry_limit": 5}, 6),
+    ({"execution": {"max_retry_limit": 0}}, 1),
+    ({"execution": "fast"}, 2),
+    ({"max_iter": 4}, 3),
+    ({}, 3),
+])
+def test_a_policy_without_attempts_keeps_the_agents_own_limit(details, attempts):
+    from praisonai.framework_adapters.praisonai_adapter import PraisonAIAdapter
+
+    kwargs = {}
+    PraisonAIAdapter._translate_execution(details, kwargs)
+    PraisonAIAdapter._translate_tool_planning_web({"tool_retry_policy": {"delay": 0.5}}, kwargs, {}, "r")
+    assert kwargs["tool_config"].retry_policy.max_attempts == attempts
 
 
 def test_a_policy_object_of_a_caller_still_replaces_the_yaml_policy():
