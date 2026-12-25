@@ -5,24 +5,25 @@
  * is replaced, `createDirectory` makes its folder, and it has to be inside the
  * project folder (`PRAISONAI_PROJECT_ROOT`, else the working directory).
  *
- * Reads and writes files, so the team loads it only when a task names a file.
+ * Loaded only when a task or an agent names a file. `fs` is asked for in the
+ * function, so that an agent still loads in a web page.
  */
 
-import * as fs from 'fs';
-import * as path from 'path';
 import type { Task, TaskOutput } from '../types';
 
 /** The real path of `target`, following links in the part of it that exists. */
-function realPathOf(target: string): string {
+function realPathOf(target: string, fs: typeof import('fs'), path: typeof import('path')): string {
     try {
         return fs.realpathSync(target);
     } catch {
         const parent = path.dirname(target);
-        return parent === target ? target : path.join(realPathOf(parent), path.basename(target));
+        return parent === target ? target : path.join(realPathOf(parent, fs, path), path.basename(target));
     }
 }
 
-function textOf(output: TaskOutput): string {
+type SavedOutput = Pick<TaskOutput, 'raw' | 'outputPydantic' | 'outputJson'>;
+
+function textOf(output: SavedOutput): string {
     const structured = output.outputPydantic ?? output.outputJson;
     return structured === undefined ? output.raw : JSON.stringify(structured, null, 2);
 }
@@ -31,10 +32,12 @@ function textOf(output: TaskOutput): string {
  * Write `output` to the file at `file`, and return the path written.
  * @throws when the file is outside the project folder or cannot be written.
  */
-export function writeTaskOutputFile(task: Task, file: string, output: TaskOutput): string {
-    const root = realPathOf(path.resolve(process.env.PRAISONAI_PROJECT_ROOT || process.cwd()));
+export async function writeTaskOutputFile(task: Pick<Task, 'createDirectory'>, file: string, output: SavedOutput): Promise<string> {
+    const fs = await import('fs');
+    const path = await import('path');
+    const root = realPathOf(path.resolve(process.env.PRAISONAI_PROJECT_ROOT || process.cwd()), fs, path);
     const asked = path.resolve(root, file);
-    const target = realPathOf(asked);
+    const target = realPathOf(asked, fs, path);
     const inside = path.relative(root, target);
     // A link that points at a missing file resolves to itself; writing would follow it.
     const isLink = fs.lstatSync(target, { throwIfNoEntry: false })?.isSymbolicLink() ?? false;

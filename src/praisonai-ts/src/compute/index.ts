@@ -1,17 +1,17 @@
 /**
  * Compute providers: where an agent's tools run.
  *
- * praisonai-ts had none, so `toolsRunOn` had nothing to select. Two real
- * providers ship here -- local and Docker -- and the registry is open, so a
- * remote provider (E2B, Modal, Daytona) can be added without touching callers.
+ * Local, Docker, Daytona, E2B and Modal ship here, and the registry is open, so
+ * another one can be added without touching callers. To configure a cloud
+ * provider, import its class: `import { E2BCompute } from 'praisonai/compute/e2b'`.
  *
  * Python parity: `praisonai_sandbox.compute`.
  */
 import { ComputeError, type ComputeProvider } from './types';
-import { LocalCompute } from './local';
-import { DockerCompute } from './docker';
+import { BUILTIN_COMPUTE } from './builtin';
 import { ComputeToolPlace, registerComputeToolPlaces } from './tool-place';
 import { registerToolPlace } from '../agent/features/placement';
+import { computeRunner, registerSandboxRunner, sandboxRunnerNames } from '../agent/features/sandbox';
 
 export * from './types';
 export { LocalCompute } from './local';
@@ -20,10 +20,7 @@ export { ComputeToolPlace, registerComputeToolPlaces } from './tool-place';
 
 type Factory = () => ComputeProvider;
 
-const registry = new Map<string, Factory>([
-  ['local', () => new LocalCompute()],
-  ['docker', () => new DockerCompute()],
-]);
+const registry = new Map<string, Factory>(Object.entries(BUILTIN_COMPUTE));
 
 /**
  * Add a provider. Lets a remote one be supplied without changing this file.
@@ -32,7 +29,8 @@ const registry = new Map<string, Factory>([
  * registers 'e2b' can immediately write `new Agent({ toolsRunOn: 'e2b' })`.
  * Without this bridge the two registries drift: the provider exists here but
  * `resolvePlacement` validates against a separate place registry and still
- * rejects the name as "not a known place".
+ * rejects the name as "not a known place". `sandbox: '<name>'` works too, unless
+ * a sandbox runner of that name is registered already.
  */
 export function registerComputeProvider(name: string, factory: Factory): void {
   const key = name.toLowerCase();
@@ -43,6 +41,7 @@ export function registerComputeProvider(name: string, factory: Factory): void {
   // threw "not a known place" -- so mirror the registration into the placement
   // registry, on the same lazy factory.
   registerToolPlace(key, () => new ComputeToolPlace(factory()));
+  if (!sandboxRunnerNames().includes(key)) registerSandboxRunner(key, () => computeRunner(key));
 }
 
 /** Provider names available in this build. */

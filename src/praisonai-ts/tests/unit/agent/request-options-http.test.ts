@@ -99,13 +99,35 @@ it('leaves parallel_tool_calls out of a request without tools, which OpenAI woul
   expect(seen[0].body).not.toHaveProperty('parallel_tool_calls');
 });
 
-it('sends Anthropic only the option its API knows', async () => {
+it('sends Anthropic only the options its API knows', async () => {
   const agent = new Agent({
     instructions: 'x', verbose: false, stream: false, apiKey: 'test', baseURL,
     llm: { model: 'anthropic/claude-sonnet-5-5', maxTokens: 50 }, reasoningEffort: 'low', toolConfig: { parallel: true },
   });
 
   await expect(agent.chat('hi', undefined, undefined, { seed: 7 })).resolves.toBe('Hi');
-  expect(Object.keys(seen[0].body).sort()).toEqual(['max_tokens', 'messages', 'model', 'system']);
-  expect(seen[0].body.max_tokens).toBe(50);
+  expect(Object.keys(seen[0].body).sort()).toEqual(['max_tokens', 'messages', 'model', 'output_config', 'system']);
+  expect(seen[0].body).toMatchObject({ max_tokens: 50, output_config: { effort: 'low' } });
+});
+
+it.each(['chat', 'start'] as const)('%s(prompt, options) sends the options and stops with their signal', async (method) => {
+  const agent = new Agent({ instructions: 'x', verbose: false, stream: false, apiKey: 'test', baseURL, model: 'gpt-4o-mini' });
+  const run = (prompt: string, options: object) => (method === 'chat' ? agent.chat(prompt, options) : agent.start(prompt, options));
+
+  await expect(run('Go on from {{previous}}', { seed: 7, previousResult: 'step one' })).resolves.toBe('Hi');
+  expect(seen[0].body).toMatchObject({ seed: 7 });
+  expect(JSON.stringify(seen[0].body.messages)).toContain('Go on from step one');
+
+  await expect(run('hi', { signal: AbortSignal.abort() })).rejects.toThrow('cancelled');
+  expect(seen).toHaveLength(1);
+});
+
+it('takes a list with one user message, as the vision page shows it', async () => {
+  const agent = new Agent({ instructions: 'x', verbose: false, stream: false, apiKey: 'test', baseURL, model: 'gpt-4o-mini' });
+
+  await agent.chat([{ role: 'user', content: [{ type: 'text', text: 'What is this?' }, { type: 'image', url: 'https://example.com/a.jpg' }] }]);
+  expect(seen[0].body.messages.at(-1)).toEqual({
+    role: 'user',
+    content: [{ type: 'text', text: 'What is this?' }, { type: 'image_url', image_url: { url: 'https://example.com/a.jpg' } }],
+  });
 });

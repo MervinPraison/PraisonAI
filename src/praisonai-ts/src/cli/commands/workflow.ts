@@ -4,6 +4,7 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
+import { parseYamlDocument } from '../../workflows/yaml-parser';
 import { resolveConfig } from '../config/resolve';
 import { printSuccess, printError, outputJson, formatSuccess, formatError } from '../output/json';
 import * as pretty from '../output/pretty';
@@ -13,6 +14,7 @@ import { ERROR_CODES, normalizeError } from '../output/errors';
 export interface WorkflowOptions {
   parallel?: boolean;
   model?: string;
+  trace?: boolean;
   verbose?: boolean;
   profile?: string;
   config?: string;
@@ -34,96 +36,73 @@ interface WorkflowDefinition {
   steps?: Task[] | string;
 }
 
-/**
- * Simple YAML parser for workflow files
- */
-function parseWorkflowYaml(content: string): WorkflowDefinition {
-  const result: WorkflowDefinition = {};
-  const lines = content.split('\n');
-  let currentSection: string | null = null;
-  let currentItem: any = null;
-  let currentAgentKey: string | null = null;
-
-  for (const line of lines) {
-    if (!line.trim() || line.trim().startsWith('#')) continue;
-
-    const indent = line.search(/\S/);
-    const trimmed = line.trim();
-
-    // Top-level keys
-    if (indent === 0 && trimmed.includes(':')) {
-      const colonIdx = trimmed.indexOf(':');
-      const key = trimmed.slice(0, colonIdx).trim();
-      const value = trimmed.slice(colonIdx + 1).trim();
-
-      // A scalar value on a section key (e.g. `steps: foo`) must not silently
-      // become the section: it would pass the array guards downstream and then
-      // blow up with `steps.map is not a function`. Only a bare `steps:` opens
-      // the list section; anything else stays a scalar the caller can reject.
-      currentAgentKey = null;
-      if (value) {
-        (result as any)[key] = value;
-        currentSection = null;
-      } else {
-        currentSection = key;
-        if (key === 'agents') result.agents = {};
-        if (key === 'steps') result.steps = [];
-      }
-    } else if (indent > 0 && currentSection === 'steps' && Array.isArray(result.steps)) {
-      // Handle list items (steps)
-      if (trimmed.startsWith('- ')) {
-        currentItem = {};
-        result.steps.push(currentItem);
-
-        // Parse inline values after -
-        const afterDash = trimmed.slice(2).trim();
-        if (afterDash.includes(':')) {
-          const colonIdx = afterDash.indexOf(':');
-          const key = afterDash.slice(0, colonIdx).trim();
-          const value = afterDash.slice(colonIdx + 1).trim();
-          currentItem[key] = parseScalarOrList(value);
-        }
-      } else if (trimmed.includes(':') && currentItem) {
-        const colonIdx = trimmed.indexOf(':');
-        const key = trimmed.slice(0, colonIdx).trim();
-        const value = trimmed.slice(colonIdx + 1).trim();
-        currentItem[key] = parseScalarOrList(value);
-      }
-    } else if (indent > 0 && currentSection === 'agents' && result.agents) {
-      // An agents block is a map of agent name -> { instructions, llm, ... }.
-      // Without reading it, every step ran with the generic fallback and a
-      // typo'd or missing agent reference was never caught.
-      const colonIdx = trimmed.indexOf(':');
-      if (colonIdx === -1) continue;
-      const key = trimmed.slice(0, colonIdx).trim();
-      const value = trimmed.slice(colonIdx + 1).trim();
-      if (indent <= 2 || currentAgentKey === null) {
-        // Top of an agent definition: `writer:` (or `writer: gpt-6-luna` shorthand).
-        currentAgentKey = key;
-        result.agents[key] = value ? { llm: value } : {};
-      } else if (currentAgentKey) {
-        result.agents[currentAgentKey][key] = value;
-      }
-    }
+/** The file's settings. `writer: gpt-6-luna` under `agents:` is short for `writer: { llm: gpt-6-luna }`. */
+export function readWorkflow(content: string): WorkflowDefinition {
+  const data = parseYamlDocument(content);
+  const workflow: WorkflowDefinition = data && typeof data === 'object' && !Array.isArray(data) ? data : {};
+  const { agents, steps } = workflow;
+  for (const [name, agent] of Object.entries(agents ?? {})) {
+    if (agent === null || typeof agent !== 'object') agents![name] = agent ? { llm: String(agent) } : {};
   }
-
-  return result;
+  if (Array.isArray(steps)) {
+    workflow.steps = steps.map((step) => ({ ...step, ...(step.task == null ? {} : { task: String(step.task).trimEnd() }) }));
+  }
+  return workflow;
 }
 
-/**
- * Inline `[a, b]` lists (e.g. `depends_on: [one, two]`) become arrays; a bare
- * `depends_on:` becomes an empty array; everything else stays a string.
- */
-function parseScalarOrList(value: string): string | string[] {
-  if (!value) return [];
-  const list = value.match(/^\[(.*)\]$/);
-  if (list) {
-    return list[1]
-      .split(',')
-      .map(v => v.trim())
-      .filter(Boolean);
+/** What only an AgentFlow file has: steps with an `action`, a pattern such as `route:`, or agents under `roles:`. */
+export function isFlowFile(content: string, workflow: WorkflowDefinition): boolean {
+  if (/^roles:/m.test(content)) return true;
+  const steps = Array.isArray(workflow.steps) ? workflow.steps : [];
+  return steps.some((step) => !('task' in step) && ['action', 'description', 'route', 'parallel', 'loop', 'repeat', 'include', 'if'].some((key) => key in step));
+}
+
+/** The flow in a file in the format of AgentFlow, which is also Python's. `input` takes the place of the file's `topic`. */
+export async function readFlowFile(content: string, model?: string, input?: string) {
+  const { YAMLWorkflowParser, parseYamlDocument } = await import('../../workflows/yaml-parser');
+  const parser = new YAMLWorkflowParser();
+  const file = parseYamlDocument(content);
+  const data = parser.normalizeYamlConfig(input && file && 'topic' in file ? { ...file, topic: input } : file);
+  return parser.parseWorkflowData({ ...data, workflow: { default_llm: model, ...data.workflow } });
+}
+
+type StepResults = Record<string, { status: string; output?: unknown; error?: string }>;
+
+/** Run a flow file and add how each step ended to `results`. Throws when a step stops it. */
+async function runFlowFile(content: string, results: StepResults, model: string | undefined, input: string | undefined, show: boolean): Promise<void> {
+  const flow = await readFlowFile(content, model, input);
+  for await (const event of flow.streamEvents(input)) {
+    if (event.type === 'step_start' && show) await pretty.info(`Running step: ${event.step}`);
+    else if (event.type === 'step_finish') {
+      let name = event.step;
+      for (let turn = 2; name in results; turn++) name = `${event.step} (${turn})`;
+      results[name] = { status: event.status, ...(event.error ? { error: event.error } : { output: event.output ?? event.text }) };
+      if (show && event.text) console.log(event.text);
+    } else if (event.type === 'error') throw event.error;
   }
-  return value;
+}
+
+const INPUT = /\{\{\s*input\s*\}\}/g;
+
+/** Record what runs from here on. The returned function prints it to stderr, so that `--json` stays JSON. */
+async function startTrace(): Promise<() => void> {
+  const { MemoryObservabilityAdapter, setObservabilityAdapter, resetObservabilityAdapter } = await import('../../observability');
+  const recorded = new MemoryObservabilityAdapter();
+  setObservabilityAdapter(recorded);
+  return () => {
+    resetObservabilityAdapter();
+    const spans = recorded.getAllSpans();
+    if (spans.length === 0) return;
+    const print = (parentId: string | undefined, indent: string) => {
+      for (const span of spans.filter((one) => one.parentId === parentId)) {
+        const took = span.endTime === undefined ? 'not finished' : `${span.endTime - span.startTime}ms`;
+        console.error(`${indent}${span.kind} ${span.name}: ${span.status}, ${took}`);
+        print(span.id, `${indent}  `);
+      }
+    };
+    console.error('Trace:');
+    print(undefined, '  ');
+  };
 }
 
 export async function execute(args: string[], options: WorkflowOptions): Promise<void> {
@@ -148,8 +127,12 @@ export async function execute(args: string[], options: WorkflowOptions): Promise
 
   const startTime = Date.now();
   const outputFormat = options.json ? 'json' : (options.output || 'pretty');
+  const input = args.slice(1).join(' ') || undefined;
+  const results: Record<string, any> = {};
+  let printTrace: (() => void) | undefined;
 
   try {
+    if (options.trace) printTrace = await startTrace();
     // Read and parse workflow file
     const filePath = path.resolve(workflowFile);
     if (!fs.existsSync(filePath)) {
@@ -157,7 +140,7 @@ export async function execute(args: string[], options: WorkflowOptions): Promise
     }
 
     const content = fs.readFileSync(filePath, 'utf-8');
-    const workflow = parseWorkflowYaml(content);
+    const workflow = readWorkflow(content);
 
     if (outputFormat !== 'json') {
       await pretty.heading(`Executing workflow: ${workflow.name || 'Unnamed'}`);
@@ -167,8 +150,17 @@ export async function execute(args: string[], options: WorkflowOptions): Promise
     }
 
     // Execute workflow steps
-    const results: Record<string, any> = {};
-    const steps = workflow.steps || [];
+    let steps = workflow.steps || [];
+    const isFlow = isFlowFile(content, workflow);
+    if (isFlow) {
+      if (options.parallel) throw new Error("--parallel does not work with this file. Put the steps under a 'parallel:' step instead.");
+      const first = (Array.isArray(steps) ? steps[0] : undefined) as object | undefined;
+      if (input !== undefined && !/\{\s*(input|topic)\s*\}/.test(content) && (!first || 'action' in first || 'description' in first)) {
+        await pretty.warn(`No step of this file says {{input}}, so "${input}" may not reach an agent.`);
+      }
+      await runFlowFile(content, results, config.model, input, outputFormat !== 'json');
+      steps = Object.keys(results).map((name) => ({ name }));
+    }
 
     // A scalar `steps: foo` parses to a string, whose `.length` passes the
     // empty check below and then throws `steps.map is not a function`. Reject
@@ -178,6 +170,13 @@ export async function execute(args: string[], options: WorkflowOptions): Promise
         `No steps found in ${filePath}. A workflow needs a 'steps:' list, ` +
         `each entry naming an 'agent' and a 'task'.`
       );
+    }
+
+    for (const step of steps) {
+      if (!step || typeof step !== 'object') throw new Error(`An entry of 'steps:' needs a 'name', an 'agent' and a 'task', not '${step}'.`);
+      step.depends_on = [step.depends_on ?? []].flat();
+      const unknown = step.depends_on.find((name) => !steps.some((other) => other?.name === name));
+      if (unknown !== undefined) throw new Error(`Step '${step.name}' depends on '${unknown}', which is not a step of the workflow.`);
     }
 
     // A declared `agents:` block that names an agent a step never references,
@@ -195,6 +194,13 @@ export async function execute(args: string[], options: WorkflowOptions): Promise
       }
     }
 
+    // The text after the file goes where the tasks say `{{input}}`, else to the steps that nothing comes before.
+    const placed = steps.some((step) => step.task?.match(INPUT));
+    const taskOf = (step: Task, first: boolean): string => {
+      if (input === undefined) return String(step.task);
+      return placed ? step.task!.replace(INPUT, () => input) : `${step.task}${first ? `\n\nInput: ${input}` : ''}`;
+    };
+
     const { Agent } = await import('../../agent');
 
     // Every step used to be marked 'completed' without an agent being built or
@@ -209,7 +215,7 @@ export async function execute(args: string[], options: WorkflowOptions): Promise
     // longer receives unrelated steps' text.
     const contextFor = (step: Task): string[] => {
       if (options.parallel) return [];
-      const deps = Array.isArray(step.depends_on) ? step.depends_on : [];
+      const deps = step.depends_on ?? [];
       if (deps.length) {
         return deps.map(d => outputs[d]).filter((o): o is string => o != null);
       }
@@ -232,10 +238,9 @@ export async function execute(args: string[], options: WorkflowOptions): Promise
         // The steps' answers are shown as they stream; a quiet agent prints nothing.
         verbose: config.verbose || outputFormat !== 'json',
       });
-      const prompt = context.length
-        ? `${context.join('\n\n')}\n\n${step.task}`
-        : step.task;
+      const prompt = [...context, taskOf(step, context.length === 0)].join('\n\n');
       const output = await agent.start(prompt);
+      if (outputFormat !== 'json') await pretty.newline();
       return String(output ?? '');
     };
 
@@ -255,7 +260,7 @@ export async function execute(args: string[], options: WorkflowOptions): Promise
       const settled = await Promise.allSettled(steps.map(step => runStep(step, [])));
       steps.forEach((step, i) => record(step, settled[i]));
     } else {
-      for (const step of steps) {
+      for (const step of isFlow ? [] : steps) {
         const settled = await Promise.allSettled([runStep(step, contextFor(step))]);
         record(step, settled[0]);
         // A failed step stops a sequential run; carrying on would feed the next
@@ -272,6 +277,7 @@ export async function execute(args: string[], options: WorkflowOptions): Promise
     }
 
     const duration = Date.now() - startTime;
+    printTrace?.();
 
     if (outputFormat === 'json') {
       outputJson(formatSuccess(
@@ -296,9 +302,12 @@ export async function execute(args: string[], options: WorkflowOptions): Promise
 
   } catch (error) {
     const cliError = normalizeError(error);
+    printTrace?.();
     
     if (outputFormat === 'json') {
-      outputJson(formatError(cliError.code, cliError.message, cliError.details));
+      // The answers so far, in the form they have under `data` when all went well.
+      const details = Object.keys(results).length > 0 ? { ...cliError.details, results } : cliError.details;
+      outputJson(formatError(cliError.code, cliError.message, details));
     } else {
       await pretty.error(cliError.message);
       if (config.verbose && error instanceof Error && error.stack) {

@@ -205,7 +205,7 @@ async function showInfo(outputFormat: string): Promise<void> {
 
 async function listProviders(outputFormat: string): Promise<void> {
   const providers = [
-    { name: 'openai', description: 'OpenAI TTS and Whisper', available: true }
+    { name: 'openai', description: 'OpenAI speech and transcription', available: true }
   ];
 
   if (outputFormat === 'json') {

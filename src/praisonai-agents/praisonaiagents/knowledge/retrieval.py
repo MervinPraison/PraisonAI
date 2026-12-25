@@ -168,12 +168,34 @@ def reciprocal_rank_fusion(
         Fused and re-ranked list of results
     """
     # Track scores by document ID
-    fused_scores: Dict[str, float] = {}
-    doc_map: Dict[str, RetrievalResult] = {}
+    fused_scores: Dict[Any, float] = {}
+    doc_map: Dict[Any, RetrievalResult] = {}
+    
+    # Some retrievers leave chunk_index unset. Take it from another hit with the
+    # same document and text, unless that text occurs in several chunks.
+    known_index: Dict[Any, Any] = {}
+    for results in result_lists:
+        for r in results:
+            if r.doc_id and r.chunk_index is not None:
+                index = known_index.setdefault((r.doc_id, r.text), r.chunk_index)
+                if index != r.chunk_index:
+                    known_index[(r.doc_id, r.text)] = None
+    
+    def chunk_index_of(result):
+        if result.chunk_index is not None:
+            return result.chunk_index
+        return known_index.get((result.doc_id, result.text))
     
     for results in result_lists:
         for rank, result in enumerate(results):
-            doc_key = result.doc_id or result.text[:100]  # Use text prefix as fallback key
+            # doc_id names the source document; chunks of one document only
+            # differ by chunk_index, so both are needed to identify a hit.
+            if result.doc_id:
+                chunk_index = chunk_index_of(result)
+                # Without an index, the text tells the chunks apart.
+                doc_key = (result.doc_id, result.text if chunk_index is None else chunk_index)
+            else:
+                doc_key = result.text[:100]  # Use text prefix as fallback key
             
             # RRF score: 1 / (k + rank)
             rrf_score = 1.0 / (k + rank + 1)
@@ -196,7 +218,7 @@ def reciprocal_rank_fusion(
             score=fused_scores[key],
             metadata=result.metadata,
             doc_id=result.doc_id,
-            chunk_index=result.chunk_index
+            chunk_index=chunk_index_of(result)
         ))
     
     return fused_results

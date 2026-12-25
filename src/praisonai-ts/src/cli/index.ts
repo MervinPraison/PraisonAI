@@ -9,11 +9,7 @@
 
 import * as os from 'os';
 import * as path from 'path';
-import { validateCommand, COMMANDS, getAllFlags, EXIT_CODES, CLI_SPEC_VERSION } from './spec/cli-spec';
-import { exitInvalidArgs, exitError } from './runtime/exit';
-import { outputJson, formatError } from './output/json';
-import { ERROR_CODES, normalizeError } from './output/errors';
-import { loadCommand } from './runtime/lazy';
+import { COMMANDS, getAllFlags, EXIT_CODES, CLI_SPEC_VERSION } from './spec/cli-spec';
 
 export interface ParsedArgs {
   command: string;
@@ -81,7 +77,7 @@ function parseArgs(argv: string[]): ParsedArgs {
       // First non-flag argument is the command
       result.command = arg;
       foundCommand = true;
-    } else if (!result.subcommand && COMMANDS[result.command]?.subcommands) {
+    } else if (!result.subcommand && result.args.length === 0 && COMMANDS[result.command]?.subcommands) {
       // Check if this is a subcommand
       const cmdSpec = COMMANDS[result.command];
       if (cmdSpec.subcommands && Object.prototype.hasOwnProperty.call(cmdSpec.subcommands, arg)) {
@@ -104,62 +100,13 @@ function parseArgs(argv: string[]): ParsedArgs {
   return result;
 }
 
-/** Commands read `userId` as well as `user-id`. */
-function withCamelCase(options: Record<string, unknown>): Record<string, unknown> {
-  const all = { ...options };
-  for (const [name, value] of Object.entries(options)) {
-    all[name.replace(/-([a-z0-9])/g, (_, letter: string) => letter.toUpperCase())] ??= value;
-  }
-  return all;
-}
-
 /**
- * Load and execute a command (lazy loading)
+ * Execute a command. What runs it is loaded here: `praisonai` exports this
+ * function, and a program that imports the package rarely calls it.
  */
 async function executeCommand(parsed: ParsedArgs): Promise<void> {
-  const { command, subcommand, args, options } = parsed;
-
-  // `jobs remote --help` prints its own help.
-  if ((options.help || options.h) && validateCommand(command) && !(command === 'jobs' && subcommand === 'remote')) {
-    await (await loadCommand('help')).execute([command], withCamelCase(options));
-    return;
-  }
-
-  // Validate command exists
-  if (!validateCommand(command)) {
-    const isJson = options.output === 'json' || options.json;
-    if (isJson) {
-      outputJson(formatError(ERROR_CODES.INVALID_ARGS, `Unknown command: ${command}`));
-    } else {
-      console.error(`Error: Unknown command '${command}'`);
-      console.error('Run "praisonai-ts help" for available commands');
-    }
-    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
-  }
-
-  // Lazy load the command module
-  try {
-    const commandModule = await loadCommand(command);
-    
-    // Pass subcommand as first arg if present
-    const commandArgs = subcommand ? [subcommand, ...args] : args;
-    
-    await commandModule.execute(commandArgs, withCamelCase(options));
-  } catch (error: unknown) {
-    const cliError = normalizeError(error);
-    const isJson = options.output === 'json' || options.json;
-    
-    if (isJson) {
-      outputJson(formatError(cliError.code, cliError.message, cliError.details));
-    } else {
-      console.error(`Error: ${cliError.message}`);
-      if (options.verbose && error instanceof Error && error.stack) {
-        console.error(error.stack);
-      }
-    }
-    
-    process.exit(cliError.exitCode);
-  }
+  const { runCommand } = await import('./runtime/run-command');
+  return runCommand(parsed);
 }
 
 /**
@@ -178,11 +125,22 @@ function keepCompiledCode(): void {
 }
 
 /**
+ * Log lines without their context: a stack, and what the server sent. A command
+ * says itself what went wrong; `--verbose` and LOGLEVEL=debug show the rest.
+ */
+async function shortLogLines(): Promise<void> {
+  const { Logger } = await import('../utils/logger');
+  Logger.setFormatter({ format: ({ level, message }) => `[${level === 'WARNING' ? 'WARN' : level}] ${message}` });
+}
+
+/**
  * Main CLI entry point
  */
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
-  
+  // A person who works in a project folder wants its AGENTS.md used, as other coding tools do.
+  process.env.PRAISONAI_INSTRUCTION_FILES ??= 'true';
+
   // Fast path for version
   if (argv.length === 0 || argv[0] === '--help' || argv[0] === '-h') {
     const helpModule = await import('./commands/help');
@@ -198,11 +156,12 @@ async function main(): Promise<void> {
 
   keepCompiledCode();
   const parsed = parseArgs(argv);
+  if (!parsed.options.verbose && process.env.LOGLEVEL !== 'debug') await shortLogLines();
   await executeCommand(parsed);
 }
 
 // Export for programmatic use
-export { parseArgs, executeCommand, CLI_SPEC_VERSION };
+export { main, parseArgs, executeCommand, CLI_SPEC_VERSION };
 
 // Run CLI if executed directly
 if (require.main === module) {

@@ -5,6 +5,7 @@
 
 import { AutonomyManager, createAutonomyManager, MODE_POLICIES, type AutonomyMode } from '../features/autonomy-mode';
 import { cliPath, readJson, writeJson } from '../runtime/local-store';
+import { fail } from '../output/errors';
 import { printPlainHelp } from '../output/help';
 
 const file = () => cliPath('autonomy.json');
@@ -60,8 +61,7 @@ async function handleSet(args: string[], isJson: boolean): Promise<void> {
   const mode = args[0] as AutonomyMode;
   
   if (!mode || !['suggest', 'auto_edit', 'full_auto'].includes(mode)) {
-    console.error('Error: Valid mode required (suggest, auto_edit, full_auto)');
-    process.exit(1);
+    fail('Valid mode required (suggest, auto_edit, full_auto)', isJson);
   }
 
   writeJson(file(), { mode });
@@ -82,8 +82,7 @@ async function handlePolicies(args: string[], isJson: boolean): Promise<void> {
   const mode = (args[0] as AutonomyMode) || 'suggest';
   
   if (!['suggest', 'auto_edit', 'full_auto'].includes(mode)) {
-    console.error('Error: Valid mode required (suggest, auto_edit, full_auto)');
-    process.exit(1);
+    fail('Valid mode required (suggest, auto_edit, full_auto)', isJson);
   }
 
   const policies = MODE_POLICIES[mode];

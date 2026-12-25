@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execute, type EmbedOptions } from '../../../src/cli/commands/embed';
 import * as llm from '../../../src/llm/backend-resolver';
+import { getDimensions } from '../../../src/embeddings';
 import { embed } from '../../../src/llm/embeddings';
 
 const OPENAI = 'api.openai.com';
@@ -25,7 +26,7 @@ describe('embed --provider', () => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'embed-cli-'));
     fs.writeFileSync(path.join(dir, 'doc.txt'), 'hello');
     fs.writeFileSync(path.join(dir, 'data.json'), JSON.stringify({ texts: ['a'], embeddings: [[1, 2]] }));
-    Object.assign(process.env, { OPENAI_API_KEY: 'sk-dummy', GOOGLE_GENERATIVE_AI_API_KEY: 'g-dummy' });
+    Object.assign(process.env, { OPENAI_API_KEY: 'sk-dummy', GOOGLE_GENERATIVE_AI_API_KEY: 'g-dummy', MISTRAL_API_KEY: 'm-dummy' });
     delete process.env.OPENAI_BASE_URL;
     delete process.env.PRAISONAI_BACKEND;
     sent = [];
@@ -68,7 +69,8 @@ describe('embed --provider', () => {
     it.each<[EmbedOptions, string]>([
       [{}, `${OPENAI} text-embedding-3-small`],
       [{ provider: 'openai' }, `${OPENAI} text-embedding-3-small`],
-      [{ provider: 'mistral' }, `${OPENAI} text-embedding-3-small`],
+      [{ provider: 'mistral' }, 'api.mistral.ai mistral-embed'],
+      [{ provider: 'mistral', model: 'mistral-embed' }, 'api.mistral.ai mistral-embed'],
       [{ provider: 'google' }, `${GOOGLE} gemini-embedding-2`],
       [{ provider: 'gemini' }, `${GOOGLE} gemini-embedding-2`],
       [{ provider: 'google', model: 'gemini-embedding-001' }, `${GOOGLE} gemini-embedding-001`],
@@ -89,6 +91,25 @@ describe('embed --provider', () => {
     });
   });
 
+  it('without the key of Mistral is an error, not a request to OpenAI', async () => {
+    delete process.env.MISTRAL_API_KEY;
+    await expect(run(['text', 'hello'], { provider: 'mistral' })).rejects.toThrow('exit 1');
+    expect(printed).toContain('MISTRAL_API_KEY');
+    expect(sent).toEqual([]);
+  });
+
+  it('says what sent the request', async () => {
+    expect((await run(['text', 'hello'], {})).meta.backend).toBe('native');
+    expect((await run(['text', 'hello', 'you'], { provider: 'mistral' })).meta).toMatchObject({ backend: 'native', model: 'mistral/mistral-embed' });
+    expect((await run(['file', file('doc.txt')], { provider: 'google' })).meta.backend).toBe('ai-sdk');
+  });
+
+  it('lists the models of every provider it can use, and their real size', async () => {
+    const { models } = (await run(['models'], {})).data;
+    expect([...new Set(models.map((m: any) => m.provider))]).toEqual(['openai', 'google', 'cohere', 'mistral', 'voyage']);
+    for (const { model, dimensions } of models) expect([model, getDimensions(model)]).toEqual([model, dimensions]);
+  });
+
   it('prints the same model name for OpenAI as before', async () => {
     expect((await run(['text', 'hello'], { provider: 'openai' })).meta.model).toBe('text-embedding-3-small');
   });
@@ -96,10 +117,12 @@ describe('embed --provider', () => {
   it('a query goes where the vectors of its file came from', async () => {
     await run(['text', 'hello'], { provider: 'google', save: file('google.json') });
     await run(['text', 'hello'], { save: file('openai.json') });
+    await run(['text', 'hello'], { provider: 'mistral', save: file('mistral.json') });
     sent = [];
+    await run(['query', 'hello'], { file: file('mistral.json') });
     await run(['query', 'hello'], { file: file('google.json') });
     await run(['query', 'hello'], { file: file('openai.json'), provider: 'gemini' });
-    expect(sent).toEqual([`${GOOGLE} gemini-embedding-2`, `${OPENAI} text-embedding-3-small`]);
+    expect(sent).toEqual(['api.mistral.ai mistral-embed', `${GOOGLE} gemini-embedding-2`, `${OPENAI} text-embedding-3-small`]);
   });
 
   it('a gateway in OPENAI_BASE_URL still gets other vendors\' models without the ai package', async () => {

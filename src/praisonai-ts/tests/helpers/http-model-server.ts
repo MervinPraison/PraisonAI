@@ -1,7 +1,7 @@
 /**
  * A scripted model provider on a real local socket (127.0.0.1, free port).
  *
- * It speaks OpenAI chat completions, Anthropic messages and Gemini
+ * It speaks OpenAI chat completions and responses, Anthropic messages and Gemini
  * generateContent, each as JSON or as SSE, so a test runs the SDK's real HTTP
  * client. It works in plain scripts as well as in jest.
  *
@@ -27,7 +27,7 @@ import type { AddressInfo } from 'node:net';
 
 if (typeof jest !== 'undefined') jest.unmock('openai');
 
-export type ModelProtocol = 'openai' | 'anthropic' | 'gemini' | 'unknown';
+export type ModelProtocol = 'openai' | 'responses' | 'anthropic' | 'gemini' | 'unknown';
 
 export interface ScriptedToolCall {
   name: string;
@@ -52,6 +52,9 @@ export interface ScriptedReply {
   /** Replaces the whole JSON response body. */
   body?: unknown;
   headers?: Record<string, string>;
+
+  /** Responses API: open the answer with status 200, then report this error in it. */
+  failed?: { code: string; message: string };
 
   /** Wait this long, or for this promise, before answering. */
   delayMs?: number;
@@ -84,9 +87,9 @@ export interface RecordedRequest {
   body: any;
   /** True when the request asked for a stream. */
   stream: boolean;
-  /** Request messages (`contents` for Gemini). */
+  /** Request messages (`contents` for Gemini, `input` for the Responses API). */
   messages: any[];
-  /** OpenAI `role: 'tool'` messages. */
+  /** OpenAI `role: 'tool'` messages; `function_call_output` items for the Responses API. */
   toolMessages: any[];
   /** Names of the tools offered to the model, in any protocol. */
   toolNames: string[];
@@ -238,7 +241,9 @@ function record(req: http.IncomingMessage, rawBody: string, index: number): Reco
   }
   const path = req.url ?? '';
   const protocol = protocolOf(path);
-  const messages: any[] = (protocol === 'gemini' ? body.contents : body.messages) ?? [];
+  const sent = (protocol === 'gemini' ? body.contents : protocol === 'responses' ? body.input : body.messages) ?? [];
+  // OpenAI's `input` may be plain text.
+  const messages: any[] = typeof sent === 'string' ? [{ role: 'user', content: sent }] : sent;
   const toolNames: string[] =
     protocol === 'gemini'
       ? (body.tools ?? []).flatMap((t: any) => (t.functionDeclarations ?? []).map((f: any) => f.name))
@@ -254,7 +259,7 @@ function record(req: http.IncomingMessage, rawBody: string, index: number): Reco
     body,
     stream: protocol === 'gemini' ? path.includes(':streamGenerateContent') : body.stream === true,
     messages,
-    toolMessages: messages.filter((m) => m?.role === 'tool'),
+    toolMessages: messages.filter((m) => m?.role === 'tool' || m?.type === 'function_call_output'),
     toolNames,
     aborted: false,
   };
@@ -263,6 +268,7 @@ function record(req: http.IncomingMessage, rawBody: string, index: number): Reco
 function protocolOf(path: string): ModelProtocol {
   const route = path.split('?')[0];
   if (route.endsWith('/chat/completions')) return 'openai';
+  if (route.endsWith('/responses')) return 'responses';
   if (route.endsWith('/messages')) return 'anthropic';
   if (/:(stream)?generateContent$/i.test(route)) return 'gemini';
   return 'unknown';
@@ -317,6 +323,8 @@ async function answer(request: RecordedRequest, reply: ScriptedReply, res: http.
     finish: reply.finish ?? (tools.length ? 'tool_calls' : 'stop'),
     usage: reply.usage ?? { prompt: 100, completion: 20 },
     wantsUsage: request.body.stream_options?.include_usage === true,
+    round: request.index,
+    failed: reply.failed,
   };
 
   if (!request.stream) {
@@ -339,6 +347,10 @@ async function answer(request: RecordedRequest, reply: ScriptedReply, res: http.
   };
 
   send(wire.start(context));
+  if (reply.failed) {
+    send(wire.end(context, 0));
+    return void res.end();
+  }
   let sent = 0;
   if (reply.cutAfter === 0) return cut();
   for await (const piece of reply.chunks ?? reply.text?.match(/\s*\S+\s*|\s+/g) ?? []) {
@@ -369,6 +381,11 @@ interface WireContext {
   wantsUsage: boolean;
   /** Set by the Anthropic writer when it has opened a text block. */
   textOpen?: boolean;
+  /** Number of the request, for ids that differ between answers. */
+  round: number;
+  failed?: { code: string; message: string };
+  /** What the Responses writer has sent so far. */
+  output?: any[];
 }
 interface WireTool {
   id: string;
@@ -443,6 +460,83 @@ const openai: Wire = {
       : []),
     'data: [DONE]\n\n',
   ],
+};
+
+/** The Responses API as documented: a reasoning item first, encrypted because nothing is stored, then text and calls. */
+const reasoningItem = (c: WireContext) => ({
+  id: `rs_${c.round}`, type: 'reasoning', summary: [], encrypted_content: `thought-${c.round}`,
+});
+const messageItem = (c: WireContext, text: string) => ({
+  id: `msg_${c.round}`, type: 'message', role: 'assistant', status: 'completed',
+  content: [{ type: 'output_text', text, annotations: [], logprobs: [] }],
+});
+const callItem = (t: WireTool) => ({
+  id: `fc_${t.id}`, type: 'function_call', status: 'completed', call_id: t.id, name: t.name, arguments: t.args,
+});
+const responseObject = (c: WireContext, status: string, output: unknown[]) => ({
+  id: `resp_${c.round}`,
+  object: 'response',
+  created_at: 1,
+  status,
+  error: status === 'failed' ? c.failed : null,
+  incomplete_details: status === 'incomplete' ? { reason: c.finish === 'length' ? 'max_output_tokens' : c.finish } : null,
+  model: c.model,
+  output,
+  usage: status === 'in_progress' || status === 'failed' ? null : {
+    input_tokens: c.usage.prompt,
+    input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 },
+    output_tokens: c.usage.completion,
+    output_tokens_details: { reasoning_tokens: 7 },
+    total_tokens: c.usage.prompt + c.usage.completion,
+  },
+});
+const responseStatus = (c: WireContext) =>
+  (c.failed ? 'failed' : c.finish === 'length' || c.finish === 'content_filter' ? 'incomplete' : 'completed');
+
+const responses: Wire = {
+  json: (c, text, tools) => responseObject(c, responseStatus(c), c.failed ? [] : [
+    reasoningItem(c), ...(text === undefined ? [] : [messageItem(c, text)]), ...tools.map(callItem),
+  ]),
+  start: (c) => {
+    const opening = [
+      event({ type: 'response.created', response: responseObject(c, 'in_progress', []) }),
+      event({ type: 'response.in_progress', response: responseObject(c, 'in_progress', []) }),
+    ];
+    if (c.failed) return opening;
+    c.output = [reasoningItem(c)];
+    return [
+      ...opening,
+      event({ type: 'response.output_item.added', output_index: 0, item: { ...c.output[0], encrypted_content: '' } }),
+      event({ type: 'response.output_item.done', output_index: 0, item: c.output[0] }),
+    ];
+  },
+  text: (c, piece) => {
+    const opened = c.output!.length === 1
+      ? [event({ type: 'response.output_item.added', output_index: 1, item: { ...messageItem(c, ''), status: 'in_progress', content: [] } })]
+      : [];
+    c.output![1] = messageItem(c, (c.output![1]?.content[0].text ?? '') + piece);
+    return [...opened, event({ type: 'response.output_text.delta', output_index: 1, item_id: `msg_${c.round}`, content_index: 0, delta: piece })];
+  },
+  tool: (c, t) => {
+    const place = c.output!.push(callItem(t)) - 1;
+    const delta = (part: string) =>
+      event({ type: 'response.function_call_arguments.delta', output_index: place, item_id: `fc_${t.id}`, delta: part });
+    return [
+      event({ type: 'response.output_item.added', output_index: place, item: { ...callItem(t), arguments: '', status: 'in_progress' } }),
+      delta(t.args.slice(0, half(t.args))),
+      delta(t.args.slice(half(t.args))),
+      event({ type: 'response.function_call_arguments.done', output_index: place, item_id: `fc_${t.id}`, arguments: t.args }),
+      event({ type: 'response.output_item.done', output_index: place, item: callItem(t) }),
+    ];
+  },
+  end: (c) => {
+    const message = c.output?.[1]?.type === 'message' ? c.output[1] : undefined;
+    const status = responseStatus(c);
+    return [
+      ...(message ? [event({ type: 'response.output_item.done', output_index: 1, item: message })] : []),
+      event({ type: `response.${status}`, response: responseObject(c, status, c.output ?? []) }),
+    ];
+  },
 };
 
 const ANTHROPIC_FINISH: Record<string, string> = {
@@ -540,4 +634,4 @@ const gemini: Wire = {
   end: (c) => [data(geminiBody(c, [], true))],
 };
 
-const WIRES: Record<Exclude<ModelProtocol, 'unknown'>, Wire> = { openai, anthropic, gemini };
+const WIRES: Record<Exclude<ModelProtocol, 'unknown'>, Wire> = { openai, responses, anthropic, gemini };

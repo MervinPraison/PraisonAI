@@ -1,6 +1,7 @@
 /**
  * LLM Provider Types - Core type definitions for the provider abstraction layer
  */
+import type { OpenAIApi } from '../openai-fetch';
 
 export interface Message {
   role: 'system' | 'user' | 'assistant' | 'tool';
@@ -33,16 +34,24 @@ export interface TokenUsage {
   totalTokens: number;
 }
 
-export interface GenerateTextOptions {
+/** What an Agent sets for every request. A model takes what it knows. */
+export interface ModelSettings {
+  stop?: string[];
+  topP?: number;
+  frequencyPenalty?: number;
+  presencePenalty?: number;
+  /** For answers that repeat, where the model has a seed. Claude has none. */
+  seed?: number;
+  /** How much to think before answering: `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. */
+  reasoningEffort?: string;
+}
+
+export interface GenerateTextOptions extends ModelSettings {
   messages: Message[];
   temperature?: number;
   maxTokens?: number;
   tools?: ToolDefinition[];
   toolChoice?: 'auto' | 'none' | 'required' | { type: 'function'; function: { name: string } };
-  stop?: string[];
-  topP?: number;
-  frequencyPenalty?: number;
-  presencePenalty?: number;
   /** Abort signal for cancellation — aborts the underlying HTTP request */
   signal?: AbortSignal;
 }
@@ -67,7 +76,7 @@ export interface StreamChunk {
   finishReason?: string;
 }
 
-export interface GenerateObjectOptions<T = any> {
+export interface GenerateObjectOptions<T = any> extends ModelSettings {
   messages: Message[];
   schema: Record<string, any> | any; // JSON Schema or Zod schema
   temperature?: number;
@@ -86,6 +95,8 @@ export interface GenerateObjectResult<T = any> {
 export interface ProviderConfig {
   apiKey?: string;
   baseUrl?: string;
+  /** The API that OpenAI's client uses: see `LLMConfig.api`. */
+  api?: OpenAIApi;
   maxRetries?: number;
   /** Milliseconds to wait for an answer to start. */
   timeout?: number;

@@ -268,6 +268,14 @@ describe('what a trace may contain', () => {
     expect(redactText('a task-list for gsk_ and AIza')).toBe('a task-list for gsk_ and AIza');
   });
 
+  it.each([
+    ['Headers.append: "Bearer first1\nsecond2" is an invalid header value.', 'Headers.append: "[REDACTED]" is an invalid header value.'],
+    ['No access to https://host/v1?key=first1second2&alt=sse', 'No access to https://host/v1?key=[REDACTED]&alt=sse'],
+    ['Incorrect API key provided: first1second2. See the docs', 'Incorrect API key provided: [REDACTED] See the docs'],
+    ['refused Bearer first1second2', 'refused Bearer [REDACTED]'],
+    ['Basic understanding of a bearer instrument, an API key. Next', 'Basic understanding of a bearer instrument, an API key. Next'],
+  ])('takes out the key of a refused request: %j', (text, shown) => expect(redactText(text)).toBe(shown));
+
   it('records inputs alone when only they are asked for', async () => {
     const obs = memory({ recordInputs: true });
     await agent().chat('hello');

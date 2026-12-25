@@ -4,7 +4,7 @@
  * Python parity with praisonaiagents/tools/decorator.py `tool()`.
  */
 
-import { createCLIApprovalPrompt, getApprovalManager, ToolApprovalDeniedError } from '../ai/tool-approval';
+import { approvedArguments } from '../ai/tool-approval';
 import { timerDelay } from '../utils/timers';
 import {
   INPUT,
@@ -121,6 +121,8 @@ export interface ToolContext {
    * to run in that case (Python `DurableRunState.wrap_sync` gate).
    */
   resumed?: boolean;
+  /** Set by an Agent whose own `approval` already let this call through, so the tool does not ask again. */
+  approved?: boolean;
 }
 
 /**
@@ -344,20 +346,28 @@ export class FunctionTool<TParams = any, TResult = any> {
     return typeof this.approval === 'string' ? (this.approval as RiskLevel) : 'high';
   }
 
-  private async gateApproval(params: TParams, context?: ToolContext): Promise<void> {
-    if (!this.needsApproval) return;
-    const approved = await getApprovalManager().requestApproval({
+  /**
+   * Ask now, for a caller that may run the call in another place than `execute()`.
+   * Gives the arguments to run it with; `execute()` need not ask about them again.
+   * @internal
+   */
+  async askFirst(params: TParams, context?: ToolContext): Promise<TParams> {
+    const schema = this.schemaOverride ? this.getParameters() : this.schema;
+    await checkArguments(schema, params, this.name);
+    const approved = await this.gateApproval(params, context);
+    if (approved !== params) await checkArguments(schema, approved, this.name);
+    return approved;
+  }
+
+  /** The arguments to run with: those asked about, or those the approver put in place. */
+  private async gateApproval(params: TParams, context?: ToolContext): Promise<TParams> {
+    if (!this.needsApproval || context?.approved === true) return params;
+    return approvedArguments({
       toolName: this.name,
       input: params,
-      toolInvocationId: context?.runId,
       reason: `Tool '${this.name}' requires approval (risk level: ${this.riskLevel})`,
-      signal: context?.signal,
-      // Nobody to ask in code: the terminal is asked, and without one the call is refused.
-      fallback: createCLIApprovalPrompt(),
-    });
-    if (!approved) {
-      throw new ToolApprovalDeniedError(this.name, params);
-    }
+      riskLevel: this.riskLevel,
+    }, context);
   }
 
   // ------------------------------------------------------------------ execution
@@ -410,8 +420,10 @@ export class FunctionTool<TParams = any, TResult = any> {
       throw new ToolNotRestartSafeError(this.name);
     }
     // The model saw the overridden schema, if there is one.
-    params = await checkArguments(this.schemaOverride ? this.getParameters() : this.schema, params, this.name);
-    await this.gateApproval(params, context);
+    const schema = this.schemaOverride ? this.getParameters() : this.schema;
+    params = await checkArguments(schema, params, this.name);
+    const approved = await this.gateApproval(params, context);
+    if (approved !== params) params = await checkArguments(schema, approved, this.name);
 
     // Per-tool input guardrail: closest layer to the tool, so it sees the
     // arguments exactly as dispatched and can rewrite them.

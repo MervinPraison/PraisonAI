@@ -3,7 +3,7 @@
  */
 
 import { describe, it, expect } from '@jest/globals';
-import { Writable } from 'stream';
+import { PassThrough, Writable } from 'stream';
 import {
   AutoApproveBackend,
   ConsoleBackend,
@@ -190,6 +190,29 @@ describe('ConsoleBackend', () => {
     expect(ConsoleBackend.renderDiffMarkup('+a', 40, true)).toContain('\x1b[32m+a\x1b[0m');
   });
 
+  it('asks one question after the other on the same input', async () => {
+    const input = new PassThrough();
+    const backend = new ConsoleBackend({ input, output: new Writable({ write: (_c, _e, cb) => cb() }), colors: false });
+    const both = [1, 2].map(() => backend.requestApproval(request()));
+    await new Promise((r) => setTimeout(r, 20));
+    input.write('y\n');
+    await both[0];
+    await new Promise((r) => setTimeout(r, 20));
+    input.write('n\n');
+    expect((await Promise.all(both)).map((d) => d.approved)).toEqual([true, false]);
+  });
+
+  it('shows every argument as it is: one line each, and nothing that moves the cursor', async () => {
+    const { backend, out, questions } = scriptedConsole(['n']);
+    const command = `first\n  cwd: here\r\x1b[2K\u202e${'x'.repeat(200)} and the end`;
+    await backend.requestApproval(request({ agentName: 'a\x1b[1A', arguments: { command } }));
+    const rendered = out.join('') + questions.join('');
+    // eslint-disable-next-line no-control-regex
+    expect(rendered).not.toMatch(/[\x00-\x09\x0b-\x1f\u202e]/);
+    expect(rendered).toContain('command: first\\n  cwd: here\\u000d\\u001b[2K\\u202e');
+    expect(rendered).toMatch(/more characters, the last ones: x+ and the end\]/);
+  });
+
   it('truncates long argument values to 97 chars + "..." like Python', async () => {
     const { backend, out } = scriptedConsole(['n']);
     await backend.requestApproval(request({ arguments: { command: 'x'.repeat(150) } }));
@@ -265,6 +288,10 @@ describe('AgentApproval', () => {
 
     const mixed = new AgentApproval({ chat: () => 'I would APPROVE but must DENY' });
     expect((await mixed.requestApproval(request())).approved).toBe(false);
+
+    const says = async (text: string) => (await new AgentApproval({ chat: () => text }).requestApproval(request())).approved;
+    for (const text of ['Approved.', '**APPROVE**', 'Decision: approve', 'APPROVE. It does not change a file.']) expect([text, await says(text)]).toEqual([text, true]);
+    for (const text of ['I do NOT approve this.', 'DISAPPROVE', 'Not approved', 'Approve? No.', 'Approval denied', '']) expect([text, await says(text)]).toEqual([text, false]);
 
     const noChat = new AgentApproval({} as never);
     expect((await noChat.requestApproval(request())).reason).toBe('Approver agent has no chat method');

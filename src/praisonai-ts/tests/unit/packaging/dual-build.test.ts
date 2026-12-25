@@ -79,7 +79,7 @@ describe('praisonai dual ESM+CJS packaging', () => {
   it('rewrites relative specifiers to explicit .js paths for native ESM resolution', () => {
     // Statements only: a line of a comment starts with ' *' or '//'.
     const offenders = walk(ESM_DIR).flatMap((file) =>
-      [...fs.readFileSync(file, 'utf8').matchAll(/^(?:import|export|\})[^'"\n]*['"](\.[^'"]+)['"]/gm)]
+      [...fs.readFileSync(file, 'utf8').matchAll(/^(?:import|export|\})(?:[^'"\n]*\bfrom)?\s*['"](\.[^'"]+)['"]/gm)]
         .filter(([, spec]) => !/\.[a-zA-Z0-9]+$/.test(spec))
         .map(([, spec]) => `${path.relative(ESM_DIR, file)}: ${spec}`)
     );
@@ -171,6 +171,17 @@ describe('praisonai dual ESM+CJS packaging', () => {
     expect(JSON.parse(out)).toEqual(['function', 1, 'mine']);
   }, 120000);
 
+  it('finds a package for ES modules only from CommonJS', () => {
+    const script = [
+      `const { validateToolInstall } = require(${JSON.stringify(path.join(PKG_ROOT, 'dist', 'tools', 'registry', 'index.js'))});`,
+      `require(${JSON.stringify(path.join(PKG_ROOT, 'dist', 'tools', 'tools.js'))}).registerBuiltinTools();`,
+      `validateToolInstall('bedrock-code-interpreter').then(({ installed }) => console.log(installed));`,
+    ].join('\n');
+    expect(execFileSync(process.execPath, ['-e', script], { encoding: 'utf8' }).trim()).toBe('true');
+    const built = fs.readFileSync(path.join(PKG_ROOT, 'dist', 'tools', 'builtins', 'bedrock-agentcore.js'), 'utf8');
+    expect(built).toContain("import('bedrock-agentcore/code-interpreter')");
+  }, 60000);
+
   describe('bundled by esbuild in an app without any optional package', () => {
     let app: string;
 
@@ -194,7 +205,7 @@ describe('praisonai dual ESM+CJS packaging', () => {
     afterAll(() => fs.rmSync(app, { recursive: true, force: true }));
 
     const use = [
-      `const audio = new AudioAgent({ verbose: false, model: 'tts-1' }).speak('hi').catch((e) => e.message);`,
+      `const audio = new AudioAgent({ verbose: false, provider: 'deepgram' }).speak('hi').catch((e) => e.message);`,
       `const pg = createPostgresTool({ connectionUrl: 'x' }).catch((e) => e.message);`,
       `Promise.all([audio, pg]).then((seen) => console.log(JSON.stringify([VERSION, ...seen])));`,
     ].join('\n');
@@ -212,7 +223,7 @@ describe('praisonai dual ESM+CJS packaging', () => {
         const out = execFileSync(process.execPath, [outfile], { cwd: app, encoding: 'utf8', env: { ...process.env, HOME: app } });
         const [version, audio, pg] = JSON.parse(out.trim().split('\n').pop()!);
         expect(version).toMatch(/^\d+\.\d+\.\d+/);
-        expect(audio).toContain('npm install ai @ai-sdk/openai');
+        expect(audio).toContain('npm install ai @ai-sdk/deepgram');
         expect(pg).toContain('BUNDLED_PG');
       } finally {
         fs.renameSync(path.join(app, 'gone'), path.join(app, 'node_modules'));

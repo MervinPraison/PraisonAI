@@ -72,6 +72,19 @@ def test_cancel_token_event_short_circuits():
     assert result.structured_error["kind"] == "cancelled"
 
 
+def test_own_error_of_a_tool_is_not_relabelled_when_the_turn_stops():
+    for timeout_ms in (None, 5000):
+        token = threading.Event()
+
+        def execute(name, args, tool_call_id):
+            token.set()
+            return {"error": "disk full"}
+
+        result = run_single_tool_call(_make_call(), execute, timeout_ms=timeout_ms, cancel_token=token)
+        assert result.result == {"error": "disk full"}
+        assert (result.error, result.error_kind) == (None, "error")
+
+
 def test_error_is_structured_not_opaque():
     def execute(name, args, tool_call_id):
         raise PermissionError("nope")

@@ -2,7 +2,7 @@
  * MCP command - Model Context Protocol management
  */
 
-import { cliPath, readJson, updateJson } from '../runtime/local-store';
+import { connectMcp, findMcpServer, isRemote, listMcpServers, openMcpTools, removeMcpServer, saveMcpServer, type SavedMcpServer } from '../runtime/mcp-servers';
 import { isRunning, runInForeground, stopRunning } from '../runtime/foreground';
 import { outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
@@ -12,21 +12,15 @@ export interface MCPOptions {
   verbose?: boolean;
   output?: 'json' | 'text' | 'pretty';
   json?: boolean;
-}
-
-interface MCPServer {
-  name: string;
-  command: string;
-  args?: string[];
-}
-
-type Registry = Record<string, Omit<MCPServer, 'name'>>;
-const registryFile = () => cliPath('mcp.json');
-const emptyRegistry = (): Registry => Object.create(null);
-
-function findServer(name: string): MCPServer | undefined {
-  const registry = readJson(registryFile(), emptyRegistry());
-  return Object.prototype.hasOwnProperty.call(registry, name) ? { name, ...registry[name] } : undefined;
+  /** A server that is not saved: the program with its arguments, or an address. */
+  command?: string;
+  url?: string;
+  /** Name of a saved server. */
+  server?: string;
+  tool?: string;
+  /** JSON object for the tool. */
+  args?: string;
+  transport?: string;
 }
 
 export async function execute(args: string[], options: MCPOptions): Promise<void> {
@@ -37,13 +31,28 @@ export async function execute(args: string[], options: MCPOptions): Promise<void
   try {
     switch (action) {
       case 'list':
-        await listServers(outputFormat);
+        if (options.command || options.url) await listServerTools(await chooseServer(options, undefined, outputFormat), options, outputFormat);
+        else await listServers(outputFormat);
         break;
       case 'add':
         await addServer(actionArgs, outputFormat);
         break;
       case 'remove':
         await removeServer(actionArgs, outputFormat);
+        break;
+      case 'tools':
+        await listServerTools(await chooseServer(options, actionArgs[0], outputFormat), options, outputFormat);
+        break;
+      case 'run':
+        await runTool(actionArgs, options, outputFormat);
+        break;
+      case 'resources':
+      case 'prompts':
+        await listOffered(action, await chooseServer(options, actionArgs[0], outputFormat), options, outputFormat);
+        break;
+      case 'test':
+      case 'info':
+        await showServer(await chooseServer(options, actionArgs[0], outputFormat), options, outputFormat);
         break;
       case 'start':
         await startServer(actionArgs, outputFormat);
@@ -62,8 +71,8 @@ export async function execute(args: string[], options: MCPOptions): Promise<void
 }
 
 async function listServers(outputFormat: string): Promise<void> {
-  const servers = Object.entries(readJson(registryFile(), emptyRegistry())).map(([name, server]) =>
-    ({ name, ...server, status: isRunning(name) ? 'running' : 'stopped' }));
+  const servers = listMcpServers().map((server) =>
+    ({ ...server, status: isRemote(server) ? 'remote' : isRunning(server.name) ? 'running' : 'stopped' }));
 
   if (outputFormat === 'json') {
     outputJson(formatSuccess({
@@ -77,7 +86,7 @@ async function listServers(outputFormat: string): Promise<void> {
       await pretty.dim('Run "praisonai-ts mcp add <name> <command>" to add a server');
     } else {
       for (const server of servers) {
-        const statusIcon = server.status === 'running' ? '🟢' : '⚪';
+        const statusIcon = server.status === 'running' ? '🟢' : server.status === 'remote' ? '🌐' : '⚪';
         await pretty.plain(`  ${statusIcon} ${server.name}`);
         await pretty.dim(`    Command: ${server.command} ${(server.args || []).join(' ')}`);
       }
@@ -96,18 +105,12 @@ async function addServer(args: string[], outputFormat: string): Promise<void> {
     await exitMissingArg(outputFormat, 'Please provide server name and command: praisonai-ts mcp add <name> <command> [args...]');
   }
 
-  const server: MCPServer = {
+  const server = {
     name,
     command,
     args: serverArgs.length > 0 ? serverArgs : undefined
   };
-
-  await updateJson(registryFile(), emptyRegistry(), (registry) => {
-    // Not an assignment: a server may be called __proto__.
-    Object.defineProperty(registry, name, {
-      value: { command, args: server.args }, enumerable: true, configurable: true, writable: true,
-    });
-  });
+  await saveMcpServer(server);
 
   if (outputFormat === 'json') {
     outputJson(formatSuccess({ added: true, server }));
@@ -123,11 +126,7 @@ async function removeServer(args: string[], outputFormat: string): Promise<void>
     return exitMissingArg(outputFormat, 'Please provide server name');
   }
 
-  const removed = findServer(name) !== undefined && await updateJson(registryFile(), emptyRegistry(), (registry) => {
-    const known = Object.prototype.hasOwnProperty.call(registry, name);
-    delete registry[name];
-    return known;
-  });
+  const removed = await removeMcpServer(name);
   if (!removed) return exitWithError(outputFormat, `Server not found: ${name}`);
 
   if (outputFormat === 'json') {
@@ -137,14 +136,116 @@ async function removeServer(args: string[], outputFormat: string): Promise<void>
   }
 }
 
+/** The server that `--command`, `--url`, `--server` or the name says. */
+async function chooseServer(options: MCPOptions, name: string | undefined, outputFormat: string): Promise<SavedMcpServer> {
+  for (const flag of ['command', 'url', 'server'] as const) {
+    if (options[flag] !== undefined && typeof options[flag] !== 'string') await exitMissingArg(outputFormat, `--${flag} needs a value`);
+  }
+  if (options.url) {
+    if (!isRemote({ command: options.url })) await exitWithError(outputFormat, `--url needs an http or https address: ${options.url}`);
+    return { name: options.url, command: options.url };
+  }
+  if (options.command) {
+    const { parseCommandParts } = await import('../features/sandbox-executor');
+    const { cmd: command, args } = parseCommandParts(options.command);
+    return { name: command, command, args };
+  }
+  const wanted = options.server ?? name;
+  if (!wanted) return exitMissingArg(outputFormat, 'Please provide a server: a name from "mcp add", --command "<program>" or --url <address>');
+  return findMcpServer(wanted) ?? exitWithError(outputFormat, `Server not found: ${wanted}`);
+}
+
+/** Connect as an agent would, and show what the server offers. */
+async function listServerTools(server: SavedMcpServer, options: MCPOptions, outputFormat: string): Promise<void> {
+  const { tools, close } = await openMcpTools(server, options.transport);
+  await close();
+  if (outputFormat === 'json') {
+    outputJson(formatSuccess({ server: server.name, tools: tools.map((tool) => ({ name: tool.name, description: tool.description })), count: tools.length }));
+  } else {
+    await pretty.heading(`Tools of ${server.name}`);
+    for (const tool of tools) await pretty.plain(`  • ${tool.name}: ${tool.description}`);
+    await pretty.newline();
+    await pretty.info(`Total: ${tools.length} tools`);
+  }
+}
+
+async function runTool(args: string[], options: MCPOptions, outputFormat: string): Promise<void> {
+  const name = options.tool ?? args[0];
+  if (!name || typeof name !== 'string') return exitMissingArg(outputFormat, 'Please provide a tool: praisonai-ts mcp run <tool> --server <name> --args \'{"path": "."}\'');
+  let input: Record<string, unknown> = {};
+  if (options.args !== undefined) {
+    try {
+      input = JSON.parse(options.args);
+    } catch {
+      return exitMissingArg(outputFormat, `--args is not valid JSON: ${options.args}`);
+    }
+  }
+  const server = await chooseServer(options, undefined, outputFormat);
+  const { client, close } = await connectMcp(server, options.transport);
+  const result = await client.callTool({ name, arguments: input }).finally(close);
+  const content = (result.content ?? []) as Array<{ type: string; text?: string }>;
+  const said = content.map((part) => (part.type === 'text' ? part.text : `[${part.type}]`)).join('\n');
+  if (result.isError) return exitWithError(outputFormat, said || `${name} failed`);
+  if (outputFormat === 'json') {
+    outputJson(formatSuccess({ server: server.name, tool: name, content, ...(result.structuredContent ? { structuredContent: result.structuredContent } : {}) }));
+  } else {
+    console.log(said);
+  }
+}
+
+/** `resources` or `prompts` of a server. */
+async function listOffered(what: 'resources' | 'prompts', server: SavedMcpServer, options: MCPOptions, outputFormat: string): Promise<void> {
+  const { client, close } = await connectMcp(server, options.transport);
+  const items: Array<{ name: string; uri?: string; description?: string }> = [];
+  try {
+    if (client.getServerCapabilities()?.[what]) {
+      const seen = new Set<string>();
+      for (let cursor: string | undefined; ;) {
+        const page = what === 'resources' ? await client.listResources({ cursor }) : await client.listPrompts({ cursor });
+        items.push(...((page as Record<string, unknown>)[what] as typeof items));
+        cursor = page.nextCursor;
+        if (!cursor || seen.has(cursor)) break;
+        seen.add(cursor);
+      }
+    }
+  } finally {
+    await close();
+  }
+  if (outputFormat === 'json') {
+    outputJson(formatSuccess({ server: server.name, [what]: items, count: items.length }));
+  } else {
+    await pretty.heading(`${what === 'resources' ? 'Resources' : 'Prompts'} of ${server.name}`);
+    for (const { name, uri, description } of items) await pretty.plain(`  • ${uri ? `${uri} (${name})` : name}${description ? `: ${description}` : ''}`);
+    await pretty.newline();
+    await pretty.info(`Total: ${items.length} ${what}`);
+  }
+}
+
+/** Connect, and say what answered. */
+async function showServer(server: SavedMcpServer, options: MCPOptions, outputFormat: string): Promise<void> {
+  const { client, close } = await connectMcp(server, options.transport);
+  const about = client.getServerVersion();
+  const offers = Object.keys(client.getServerCapabilities() ?? {});
+  await close();
+  if (outputFormat === 'json') {
+    outputJson(formatSuccess({ server: server.name, connected: true, name: about?.name, version: about?.version, offers }));
+  } else {
+    await pretty.success(`Connected to ${server.name}`);
+    await pretty.plain(`  Name: ${about?.name} ${about?.version}`);
+    await pretty.plain(`  Offers: ${offers.join(', ') || 'nothing'}`);
+  }
+}
+
 async function startServer(args: string[], outputFormat: string): Promise<void> {
   const name = args[0];
   if (!name) {
     return exitMissingArg(outputFormat, 'Please provide server name');
   }
 
-  const server = findServer(name);
+  const server = findMcpServer(name);
   if (!server) return exitWithError(outputFormat, `Server not found: ${name}`);
+
+  if (isRemote(server)) return exitWithError(outputFormat, `${name} is a remote server: there is nothing to start here`);
 
   // The server speaks MCP on stdin and stdout, so what is said here goes to stderr.
   process.exitCode = await runInForeground(name, server.command, server.args ?? [], () => {
@@ -159,7 +260,7 @@ async function stopServer(args: string[], outputFormat: string): Promise<void> {
     return exitMissingArg(outputFormat, 'Please provide server name');
   }
 
-  const server = findServer(name);
+  const server = findMcpServer(name);
   if (!server) return exitWithError(outputFormat, `Server not found: ${name}`);
 
   if (!(await stopRunning(name))) return exitWithError(outputFormat, `Server is not running: ${name}`);
@@ -177,8 +278,13 @@ async function showHelp(outputFormat: string): Promise<void> {
     description: 'Model Context Protocol server management',
     subcommands: [
       { name: 'list', description: 'List registered MCP servers' },
-      { name: 'add <name> <cmd> [args]', description: 'Add an MCP server' },
+      { name: 'add <name> <cmd> [args]', description: 'Add an MCP server: a program, or the address of a remote server' },
       { name: 'remove <name>', description: 'Remove an MCP server' },
+      { name: 'tools <name>', description: 'Connect to an MCP server and list its tools' },
+      { name: 'run <tool>', description: 'Run one tool: --server <name>, --args <json>' },
+      { name: 'resources <name>', description: 'List the resources of a server' },
+      { name: 'prompts <name>', description: 'List the prompts of a server' },
+      { name: 'test <name>', description: 'Connect to a server and show what it offers (also: info)' },
       { name: 'start <name>', description: 'Run an MCP server here until it is stopped' },
       { name: 'stop <name>', description: 'Stop an MCP server' },
       { name: 'help', description: 'Show this help' }
@@ -194,5 +300,8 @@ async function showHelp(outputFormat: string): Promise<void> {
     for (const cmd of help.subcommands) {
       await pretty.plain(`  ${cmd.name.padEnd(25)} ${cmd.description}`);
     }
+    await pretty.newline();
+    await pretty.plain('list, run, resources, prompts and test also take a server that is not saved:');
+    await pretty.plain('  --command "npx -y @modelcontextprotocol/server-filesystem ."   or   --url https://example.com/mcp');
   }
 }

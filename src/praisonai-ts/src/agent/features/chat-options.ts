@@ -22,6 +22,7 @@
  */
 
 import { pictureOf } from '../../llm/providers/image-parts';
+import { nodeBuiltin } from '../../utils/node-builtin';
 
 /** A text part of a multimodal prompt (OpenAI `content` array). */
 export interface PromptTextPart {
@@ -54,7 +55,10 @@ export function readPromptParts<T extends object>(
   options: T | undefined
 ): [prompt: string, options: T | undefined] {
   if (typeof prompt !== 'object' || prompt === null) return [prompt, options];
-  const content = 'content' in prompt ? prompt.content : prompt;
+  // `[{ role: 'user', content: [...] }]` is one message, given as a list.
+  const [only, second] = Array.isArray(prompt) ? prompt : [prompt];
+  const message = second === undefined && typeof only === 'object' && only !== null && 'content' in only ? only : prompt;
+  const content = 'content' in message ? message.content as string | readonly object[] : message;
   if (typeof content === 'string') return [content, options];
   if (!Array.isArray(content)) return [prompt as unknown as string, options];
   const texts: string[] = [];
@@ -72,6 +76,22 @@ export function readPromptParts<T extends object>(
   }
   const attachments = [...((options as { attachments?: unknown[] } | undefined)?.attachments ?? []), ...pictures];
   return [texts.join('\n'), { ...options, attachments } as unknown as T];
+}
+
+/**
+ * Options right after the prompt, `agent.chat('Hi', { seed: 7, signal })`, or in
+ * their own places. `signal` and `previousResult` are taken out of them, so that
+ * the cache does not see them as options.
+ */
+export function readRunOptions<T extends object>(
+  given: string | (T & { previousResult?: string; signal?: AbortSignal }) | undefined,
+  signal: AbortSignal | undefined,
+  options: T | undefined
+): [previousResult: string | undefined, signal: AbortSignal | undefined, options: T | undefined] {
+  if (typeof given !== 'object' || given === null) return [given, signal, options];
+  if (given.signal === undefined && given.previousResult === undefined) return [undefined, signal, given];
+  const { previousResult, signal: own, ...rest } = given;
+  return [previousResult, own ?? signal, rest as unknown as T];
 }
 
 /**
@@ -191,11 +211,7 @@ function extensionOf(file: string): string {
 
 async function defaultReadFile(file: string): Promise<Buffer | null> {
   try {
-    // A computed specifier, not require(): the esm-shim gives any file using
-    // require() a createRequire banner, which is a top-level await, and esbuild
-    // refuses that at the chrome58 floor the mobile app ships against. This
-    // keeps `fs` off the graph AND the file bannerless.
-    const fs: typeof import('fs') = await import(/* @vite-ignore */ ['n', 'ode:fs'].join(''));
+    const fs = await nodeBuiltin('fs');
     if (!fs.existsSync(file) || !fs.statSync(file).isFile()) return null;
     return fs.readFileSync(file);
   } catch {

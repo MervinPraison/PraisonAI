@@ -10,13 +10,15 @@ import type { Agent, AgentChatOptions } from './simple';
 import { supportsRunScope, withRunScope } from './run-scope';
 import { traced } from '../trace/active';
 import {
-  abortableTimer, holdTasks, messageOf, settleAll, startMember, tasksInUse, teamResultOf, throwIfCancelled, untilAborted, withTeamResult,
+  abortableTimer, holdTasks, messageOf, settleAll, startMember, tasksInUse, teamResultOf, withTeamResult,
   type TeamEvent, type TeamEventSource, type TeamResult, type TeamRun,
 } from './team-run';
+import { throwIfCancelled, untilAborted } from './cancelled';
 import { linkAbortSignal } from '../utils/abort-link';
 import { streamRun } from '../utils/event-stream';
 import { Task, type TaskOutput } from './types';
 import { resolveAutonomy } from './features/autonomy';
+import { onTerminal } from './features/output';
 import { resolvePlacement } from './features/placement';
 import type { ContextManager } from '../context/manager';
 import type { Plan, TodoList } from '../planning';
@@ -25,6 +27,7 @@ import {
   resolveTeamContext,
   resolveTeamExecution,
   resolveTeamHooks,
+  assertTeamProcess,
   taskAttemptLimit,
   type TeamCompletionChecker,
   type TeamContextInput,
@@ -36,10 +39,16 @@ import {
   type TeamTaskStatus,
 } from './team-options';
 import { createTeamMemory, type TeamMemory, type TeamMemoryInput, type TeamMemoryStore } from './team-memory';
-import { runHierarchical, type ManagerTaskView } from './team-manager';
+import type { ManagerTaskView } from './team-manager';
+import { coordinatorModel } from './team-model';
+import type { AgentModelInput } from './features/model-input';
+import { setHidden } from '../utils/hidden';
+import { TeamState } from './team-state';
 import {
   approveTeamPlan,
   createTeamPlan,
+  planTasks,
+  recordPlanProgress,
   resolveTeamPlanning,
   todoListFromPlan,
   type TeamPlanningInput,
@@ -51,6 +60,7 @@ import {
   dependenciesFailed,
   indexByName,
   linkEntries,
+  nextIndexOf,
   planRunSteps,
   runOrder,
   startIndexOf,
@@ -60,10 +70,11 @@ import { TeamTaskList, agentsOfTasks, chosenInput, type AgentTeamTaskInput, type
 import { cacheKey } from './engine/task-features';
 import { renderValidationFeedback, type PreviousOutput } from './engine/task-context';
 import { checkTaskOutput, judgeOf, needsCheck } from './engine/task-guardrail';
-import type { RoutingContext } from './engine/task-routing';
+import { sendsBack } from './engine/task-routing';
 
 /**
- * How an AgentTeam runs its tasks. `workflow` runs like `sequential`;
+ * How an AgentTeam runs its tasks. `workflow` follows the routes the tasks name
+ * (`nextTasks`, `condition`, `when`), and runs like `sequential` when they name none;
  * `hierarchical` puts a manager agent on `managerLlm` in charge of choosing
  * which task runs next and on which member (see {@link AgentTeamConfig.managerLlm}).
  */
@@ -113,6 +124,7 @@ export interface AgentTeamConfig {
    * runs it. A plain object with the same fields works too. Python parity: tasks.
    */
   tasks?: AgentTeamTaskInput[];
+  /** Print the results of the tasks. Default: on a terminal only. `false` hides warnings too. */
   verbose?: boolean;
   pretty?: boolean;
   /** Python parity: process (default "sequential"). */
@@ -121,9 +133,13 @@ export interface AgentTeamConfig {
    * Python parity: manager_llm. Model for the hierarchical manager: with
    * `process: 'hierarchical'` a Manager agent on this model decides which task
    * runs next and which member runs it. Defaults to `OPENAI_MODEL_NAME`, then
-   * `gpt-6-luna`.
+   * `gpt-6-luna`, or to the first member's model when no member can use that one.
+   * The manager signs in as the members of the same provider do; give it its own
+   * access with `{ model, apiKey, baseURL }` or a model object.
    */
-  managerLlm?: string;
+  managerLlm?: AgentModelInput;
+  /** Python parity: manager_model. Another name for `managerLlm`; give only one. */
+  managerModel?: AgentModelInput;
   /** Python parity: name (Optional[str]). */
   name?: string;
   /**
@@ -145,8 +161,9 @@ export interface AgentTeamConfig {
   /**
    * Python parity: planning (Optional[Any], default false). Plan first: the
    * task descriptions become one request, a planner turns it into steps, and
-   * the steps are what run. `true` uses gpt-6-luna; a string names the
-   * planner's model.
+   * the steps are what run, in order. `true` uses gpt-6-luna; a string names the
+   * planner's model. The planner signs in as the members do (see `managerLlm`).
+   * On a terminal it asks before it runs the plan, unless `autoApprove` is set.
    */
   planning?: TeamPlanningInput;
   /**
@@ -287,6 +304,8 @@ interface TeamTask extends RunnerEntry {
   ranOn?: string;
   /** The agent a hierarchical manager delegated this task to, overriding the default. */
   assignedAgent?: Agent;
+  /** Why a workflow sent this task back; told to the model once. */
+  sentBack?: string;
 }
 
 const NOT_ACCEPTED = 'The answer did not pass the completion check.';
@@ -334,12 +353,14 @@ function resolveOutputPreset(output: unknown, surface: string): boolean | undefi
  * });
  * ```
  */
-export class AgentTeam {
+export class AgentTeam extends TeamState {
   private agents: Agent[];
   private tasks: TeamTask[];
   /** Turns the given tasks into Tasks and knows which Tasks they refer to. */
   private readonly taskList: TeamTaskList;
   private verbose: boolean;
+  /** Whether results are printed; `verbose` is also true for a team that only shows warnings. */
+  private prints: boolean;
   private pretty: boolean;
   private process: AgentTeamProcess;
   /** Python parity: name (Optional[str]). */
@@ -347,7 +368,7 @@ export class AgentTeam {
   /** Python parity: variables (Optional[Dict[str, Any]]). */
   readonly variables?: Record<string, unknown>;
   /** Python parity: manager_llm, as supplied. */
-  readonly managerLlm?: string;
+  readonly managerLlm?: AgentModelInput;
   /** Python parity: llm / model. The default model applied to member agents. */
   readonly llm?: string;
   /** Python parity: memory (default false). */
@@ -383,9 +404,9 @@ export class AgentTeam {
   /** Python parity: run_on. Always undefined: a team refuses the option (see the config docs). */
   readonly runOn?: unknown;
 
-  /** Python parity: max_iter. The hierarchical manager's iteration ceiling. */
+  /** Python parity: max_iter. Bounds the rounds of a hierarchical manager and the cycles of a workflow. */
   readonly maxIter: number;
-  /** Python parity: max_retries. Attempts per task before it is left failed (never below 3). */
+  /** Python parity: max_retries. Attempts per task before it is left failed (0 still means one). */
   readonly maxRetries: number;
   /** Python parity: on_task_start. Fired before each task runs. */
   onTaskStart?: TeamTaskStartHook;
@@ -400,7 +421,7 @@ export class AgentTeam {
   /** Python parity: context_manager. The shared context, when `context` is on. */
   readonly contextManager?: ContextManager;
   /** Python parity: planning_llm. */
-  readonly planningLlm: string;
+  readonly planningLlm: AgentModelInput;
   /** Python parity: auto_approve_plan. */
   readonly autoApprovePlan: boolean;
 
@@ -447,6 +468,7 @@ export class AgentTeam {
    * @param configOrAgents - Either an array of agents or a config object
    */
   constructor(configOrAgents: AgentTeamConfig | TaskOnlyTeamConfig | Agent[]) {
+    super();
     // Support array syntax: new AgentTeam([a1, a2])
     const config: AgentTeamConfig | TaskOnlyTeamConfig = Array.isArray(configOrAgents)
       ? { agents: configOrAgents }
@@ -464,10 +486,14 @@ export class AgentTeam {
     this.taskList = new TeamTaskList(this.agents, () => Task as TaskClass);
     this.name = config.name;
     this.variables = config.variables;
-    this.managerLlm = config.managerLlm;
+    if (config.managerLlm !== undefined && config.managerModel !== undefined) {
+      throw new TypeError('managerModel and managerLlm are the same option. Give only one.');
+    }
+    this.managerLlm = config.managerLlm ?? config.managerModel;
     this.verbose = config.verbose ?? getEnv('PRAISON_VERBOSE') !== 'false';
     this.pretty = config.pretty ?? getEnv('PRAISON_PRETTY') === 'true';
     this.process = config.process || 'sequential';
+    assertTeamProcess(this.process);
     this.memory = config.memory ?? false;
     this.planning = config.planning ?? false;
     this.context = config.context ?? false;
@@ -509,6 +535,12 @@ export class AgentTeam {
     this.planningSettings = resolveTeamPlanning(config.planning);
     this.planningLlm = this.planningSettings.llm;
     this.autoApprovePlan = this.planningSettings.autoApprove;
+    // Model settings may hold an API key.
+    if (typeof this.managerLlm === 'object') setHidden(this, { managerLlm: this.managerLlm });
+    if (typeof this.planningLlm === 'object') {
+      const { planning, planningLlm, planningSettings } = this;
+      setHidden(this, { planning, planningLlm, planningSettings });
+    }
 
     // Default model for member agents constructed without one (Python parity:
     // AgentTeam(llm=...) / AgentTeam(model=...); `model` wins).
@@ -520,6 +552,8 @@ export class AgentTeam {
     // Output preset: "silent" / "verbose" override the verbose default.
     const printResults = resolveOutputPreset(config.output, 'AgentTeam');
     if (printResults !== undefined) this.verbose = printResults;
+    const asked = printResults ?? config.verbose ?? (getEnv('PRAISON_VERBOSE') ? true : undefined);
+    this.prints = this.verbose && (asked ?? onTerminal());
 
     // Python's AgentTeam propagates autonomy to members that have none of
     // their own. TypeScript Agents DO have autonomy (agent/features/autonomy.ts
@@ -686,6 +720,9 @@ export class AgentTeam {
     const source = this.sourceOf(entry);
     // Only a task with a `handler` can get here without an agent.
     const agentName = agent?.name ?? 'Agent';
+
+    // A string task that a restored session had finished.
+    if (!task && entry.status === 'completed') return entry.result ?? '';
 
     // `rerun`: a task that already completed is not executed again unless it
     // asked to be (engine `needsRun`; Python TaskExecutionConfig.rerun).
@@ -917,6 +954,9 @@ export class AgentTeam {
       ? task.buildOutput(result, agentName)
       : this.rawOutput(entry, result, agentName);
 
+    // `outputVariable`: later prompts and conditions read it (Python `_publish_task_variable`).
+    if (completed && task?.outputVariable) this.runVariables[task.outputVariable] = output.raw;
+
     if (task) {
       if (completed) {
         task.markCompleted(output);
@@ -929,6 +969,12 @@ export class AgentTeam {
 
     if (this.sharedMemory && completed) await this.sharedMemory.remember(prompt, result, entry.name);
     if (this.contextManager) {
+      // After the last task nobody reads it.
+      if (agent && this.contextManager.requestLimits().summarize && this.tasks.some(({ status }) => status === 'not started')) {
+        const { summarizeAnswers } = await import('./features/conversation-summary');
+        await summarizeAnswers(this.contextManager, this.contextRunOffset, [prompt, result], agent, run.signal);
+        throwIfCancelled(run.signal);
+      }
       this.contextManager.add(prompt, 'user', { metadata: { task: entry.name } });
       if (result) this.contextManager.add(result, 'assistant', { metadata: { task: entry.name, agent: agentName } });
     }
@@ -973,7 +1019,7 @@ export class AgentTeam {
     const file = this.substituteWith(task.outputFile, { ...this.variables, ...task.variables });
     try {
       const { writeTaskOutputFile } = await import('./engine/task-output-file');
-      await Logger.debug(`Task output saved to ${writeTaskOutputFile(task, file, output)}`);
+      await Logger.debug(`Task output saved to ${await writeTaskOutputFile(task, file, output)}`);
     } catch (error) {
       const message = `could not save outputFile ${file}: ${(error as Error)?.message ?? String(error)}`;
       task.nonFatalErrors.push(message);
@@ -1018,10 +1064,8 @@ export class AgentTeam {
 
   private generateTasks(): TeamTask[] {
     return this.agents.map((agent, i) => {
-      const instructions = agent.getInstructions();
-      // Extract task from instructions - get first sentence or whole instruction if no period
-      const task = instructions.split('.')[0].trim();
-      return { name: `task_${i + 1}`, prompt: task, status: 'not started' as TeamTaskStatus };
+      // Python parity: `Agent.generate_task` -- all of what the agent is for is its task.
+      return { name: `task_${i + 1}`, prompt: agent.getInstructions().trim(), status: 'not started' as TeamTaskStatus };
     });
   }
 
@@ -1157,11 +1201,12 @@ export class AgentTeam {
     previousOutputs: readonly PreviousOutput[] = [],
     chosen?: string,
   ): string {
-    const base = this.withContent(this.substituteVariables(entry.prompt), content);
+    let base = this.withContent(this.substituteVariables(entry.prompt), content);
     if (entry.task?.retainFullContext) {
       const block = entry.task.buildContext(previousOutputs);
       return block ? `${base}\n${block}` : base;
     }
+    if (entry.sentBack) base += `\n${entry.sentBack}`;
     if (chosen !== undefined) return chosen ? `${base}\n\nHere is the input: ${chosen}` : base;
     const input = this.inputSoFar(previousResult);
     return isFirst || !input ? base : `${base}\n\nHere is the input: ${input}`;
@@ -1260,39 +1305,52 @@ export class AgentTeam {
    * Python parity: `process.workflow()` -- `isStart` (or the task nothing points
    * at) is the entry point, and each finished task's `condition`/`routing`
    * table, `when`/`thenTask`/`elseTask` pair or `nextTasks` picks the next one.
-   * `exit`, an unroutable name, or no route at all ends the run, and `maxIter`
-   * bounds it so a cycle cannot spin forever.
+   * `exit`, an unroutable name, or no route at all ends the run. A task that is
+   * reached again runs again, and is told why when a decision sent it back.
+   * `maxIter` plus one step for every task bounds a cycle.
    */
   private async executeWorkflow(content?: string): Promise<string[]> {
     const byName = indexByName(this.tasks);
     const previousOutputs: PreviousOutput[] = [];
+    /** What each task was handed when it was first reached. */
+    const handed = new Map<number, string | undefined>();
+    const limit = this.maxIter + this.tasks.length;
     let previousResult: string | undefined;
-    let isFirst = true;
+    let sentBack: Record<string, unknown> | undefined;
     let current: number | undefined = startIndexOf(this.tasks);
 
-    for (let iteration = 0; current !== undefined && iteration < this.maxIter; iteration++) {
+    for (let steps = 0; current !== undefined; steps++) {
+      if (steps === limit) {
+        this._run.problem = `The workflow reached its limit of ${limit} steps. Raise execution.maxIter if it needs more.`;
+        await Logger.warn(this._run.problem);
+        break;
+      }
       const entry = this.tasks[current];
-      const raw = await this.runOne(current, isFirst, content, previousResult, previousOutputs);
-      isFirst = false;
+      if (handed.has(current)) this.clearTask(entry);
+      if (sentBack && entry.task) entry.task.validationFeedback = sentBack;
+      entry.sentBack = renderValidationFeedback(sentBack);
+      // An answer that was sent back is written again from what it was first written from.
+      if (sentBack) previousResult = handed.get(current);
+      if (!handed.has(current)) handed.set(current, previousResult);
+
+      const raw = await this.runOne(current, steps === 0, content, previousResult, previousOutputs);
+      const checked = previousOutputs[previousOutputs.length - 1];
       previousOutputs.push({ name: entry.name, raw });
       previousResult = raw;
       if (this.stopRequested || this.failedStop) break;
 
-      const task = entry.task;
-      if (!task) break;
-      const context: RoutingContext = {
-        ...this.variables,
-        ...this.runVariables,
-        previous_output: raw,
-        decision: decisionFrom(raw),
-      };
-      const route = task.routeAfter(context);
-      if (route.kind !== 'task') break;
-      const next = byName.get(route.name);
-      if (next === undefined) {
-        await Logger.warn(`Task ${entry.name} routed to "${route.name}", which is not a task on this team.`);
+      const decision = decisionFrom(raw);
+      const next = nextIndexOf(this.tasks, current, byName, {
+        ...this.variables, ...this.runVariables, previous_output: raw, decision,
+      });
+      if (typeof next === 'string') {
+        this._run.problem = `Task ${entry.name} routed to "${next}", which is not a task on this team.`;
+        await Logger.warn(this._run.problem);
         break;
       }
+      sentBack = next !== undefined && entry.task?.taskType === 'decision' && sendsBack(decision)
+        ? { validation_response: decision, validated_task: checked?.name, validation_details: raw, rejected_output: checked?.raw }
+        : undefined;
       current = next;
     }
 
@@ -1305,15 +1363,16 @@ export class AgentTeam {
    * a task it never reaches keeps an empty result.
    */
   private async executeHierarchical(content?: string): Promise<string[]> {
-    const managerLlm = this.managerLlm ?? getEnv('OPENAI_MODEL_NAME') ?? 'gpt-6-luna';
     const agentNames = this.agents.map((agent) => agent.name);
 
+    const { runHierarchical } = await import('./team-manager');
     const outcome = await runHierarchical({
-      managerLlm,
+      manager: coordinatorModel(this.agents, this.managerLlm),
       maxIter: this.maxIter,
-      verbose: this.verbose,
+      verbose: this.prints,
       signal: this._run.signal,
       agentNames,
+      onManagerUsage: (name, usage) => this.countCoordinator(name, usage),
       snapshot: (): ManagerTaskView[] => this.tasks.map((task, index) => ({
         task_id: index,
         name: task.name,
@@ -1351,35 +1410,29 @@ export class AgentTeam {
    * was rejected, which abandons the run; null-ish planning falls through to
    * normal execution.
    */
-  private async applyPlanning(): Promise<'aborted' | 'skipped' | 'planned'> {
+  private async applyPlanning(content?: string): Promise<'aborted' | 'skipped' | 'planned'> {
     const request = this.tasks.map((task) => task.task?.description ?? task.prompt).join(' AND ');
-    const plan = await createTeamPlan(this.planningSettings, request, this.verbose, this._run.signal);
+    const { llm, llmNamed } = this.planningSettings;
+    const model = coordinatorModel(this.agents, llmNamed ? llm : undefined);
+    const plan = await createTeamPlan(this.planningSettings, model, { request, content, members: this.agents }, this.prints, this._run.signal,
+      (name, usage) => this.countCoordinator(name, usage));
     if (!plan) {
       await Logger.warn('Planning produced no steps; falling back to normal execution.');
       return 'skipped';
     }
     this.currentPlan = plan;
 
-    if (!(await approveTeamPlan(this.planningSettings, plan))) {
+    if (!(await approveTeamPlan(this.planningSettings, plan, this._run.signal))) {
       await Logger.warn('Plan rejected. Aborting execution.');
       return 'aborted';
     }
     plan.start();
     this.todoList = todoListFromPlan(plan);
 
-    const byName = new Map(this.agents.map((agent) => [agent.name, agent]));
-    const original = this.tasks;
-    this.tasks = plan.steps.map((step, index) => {
-      const named = typeof step.metadata?.agent === 'string' ? byName.get(step.metadata.agent) : undefined;
-      const inherited = original[Math.min(index, original.length - 1)];
-      return {
-        name: `Plan Step ${index + 1}`,
-        prompt: step.description,
-        agent: named ?? this.agents[0],
-        options: inherited?.options,
-        status: 'not started' as TeamTaskStatus,
-      };
-    });
+    const originals = this.tasks.map((entry, index) => ({ task: entry.task, agent: this.agentFor(entry, index) }));
+    this.tasks = planTasks(plan, this.agents, originals, (config) => new Task(config))
+      .map((task, index) => this.normaliseTask({ task }, index));
+    this.taskList.link(this.tasks);
     return 'planned';
   }
 
@@ -1394,18 +1447,25 @@ export class AgentTeam {
       // The first run keeps what the caller set, such as a task already completed,
       // unless it asked for a `rerun`. Work that another run did not finish is not kept.
       if (task.task && (this._hasRun || rerun || status === 'cancelled' || status === 'in progress')) {
-        task.task.status = 'not started';
-        task.task.result = null;
-        task.task.retryCount = 0;
-        task.task.validationFeedback = undefined;
-        task.task.nonFatalErrors = [];
+        this.clearTask(task);
       }
       task.status = 'not started';
       task.result = undefined;
       task.error = undefined;
       task.ranOn = undefined;
       task.assignedAgent = undefined;
+      task.sentBack = undefined;
     }
+  }
+
+  /** Forget what a Task object did, so that it runs again. */
+  private clearTask({ task }: TeamTask): void {
+    if (!task) return;
+    task.status = 'not started';
+    task.result = null;
+    task.retryCount = 0;
+    task.validationFeedback = undefined;
+    task.nonFatalErrors = [];
   }
 
   /**
@@ -1496,6 +1556,8 @@ export class AgentTeam {
     options: AgentTeamRunOptions,
     emit?: (event: TeamEvent) => void,
   ): Promise<{ result: TeamResult } | { result: TeamResult; error: unknown }> {
+    // From JavaScript this may be an object or a list; its text would be "[object Object]".
+    if (content && typeof content !== 'string') content = JSON.stringify(content);
     if (this._active > 0 || tasksInUse(this.givenTasks)) return this.forOverlappingRun().runOnce(content, options, emit);
     const link = options.signal && linkAbortSignal(options.signal);
     const run: TeamRun<TeamTask> = { tasks: this.tasks, signal: link?.signal, emit };
@@ -1516,9 +1578,10 @@ export class AgentTeam {
   }
 
   private async runTasks(content: string | undefined, options: AgentTeamRunOptions): Promise<void> {
-    const printResults = resolveOutputPreset(options.output, 'AgentTeam.start') ?? (this.verbose && !this._run.emit);
+    const printResults = resolveOutputPreset(options.output, 'AgentTeam.start') ?? (this.prints && !this._run.emit);
     const release = holdTasks(this.givenTasks);
     this._active++;
+    let planned = false;
 
     try {
       // Fresh run: clear stale status/results so a reused team does not skip
@@ -1531,8 +1594,8 @@ export class AgentTeam {
       // tasks linked.
       this.resetTaskState(options.rerun ?? false);
       this.contextRunOffset = this.contextManager?.getByRole('assistant').length ?? 0;
-      this.runContent = content;
       this.runVariables = {};
+      this.runContent = content = this.resumeRun(content, options.rerun);
       this.stopRequested = false;
       this.failedStop = undefined;
       linkEntries(this.tasks);
@@ -1544,7 +1607,8 @@ export class AgentTeam {
       await Logger.debug('Tasks:', this.tasks.map((t) => t.prompt));
 
       if (this.planningSettings.enabled) {
-        const outcome = await this.applyPlanning();
+        const outcome = await this.applyPlanning(content);
+        planned = outcome === 'planned';
         if (outcome === 'aborted') {
           this._run.tasks = [];
           this._run.problem = 'The plan was rejected.';
@@ -1555,7 +1619,10 @@ export class AgentTeam {
 
       let results: string[];
 
-      if (this.process === 'parallel') {
+      if (planned) {
+        // The steps of a plan build on each other, whatever the process (as in Python).
+        results = await this.executeSequential(content);
+      } else if (this.process === 'parallel') {
         results = await this.executeParallel(content);
       } else if (this.process === 'hierarchical') {
         results = await this.executeHierarchical(content);
@@ -1568,15 +1635,6 @@ export class AgentTeam {
         results = await this.executeSequential(content);
       }
 
-      // Only tasks that actually completed mark their plan todo done: a
-      // completion checker can leave one failed, and a hierarchical run can
-      // stop or exhaust its bound before every step ran.
-      if (this.todoList) {
-        this.tasks.forEach((task, i) => {
-          if (task.status === 'completed') this.todoList!.items[i]?.complete();
-        });
-      }
-
       if (printResults) {
         await Logger.info('AgentTeam execution completed.');
         for (let i = 0; i < results.length; i++) {
@@ -1584,6 +1642,7 @@ export class AgentTeam {
         }
       }
     } finally {
+      if (planned) recordPlanProgress(this.currentPlan!, this.todoList, this.tasks);
       // Planning replaces the tasks for one run only; restore the configured
       // tasks so the next run re-plans from the originals (Python parity:
       // `_run_with_planning` -> `self.tasks = original_tasks`).

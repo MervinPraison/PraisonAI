@@ -49,6 +49,8 @@ export class EventEmitterPubSub extends PubSub {
       createdAt: new Date(),
       metadata
     };
+    // An emitter throws an 'error' event that nobody listens to. Here it is a topic like any other.
+    if (topic === 'error' && this.emitter.listenerCount(topic) === 0) return;
     this.emitter.emit(topic, event);
   }
 
@@ -141,7 +143,11 @@ export class EventEmitterPubSub extends PubSub {
 }
 
 /**
- * Agent Event Bus - Specialized event system for agent communication
+ * Agent Event Bus - named messages between parts of your own program.
+ *
+ * An Agent neither emits nor hears anything here, the names in `AgentEvents` included:
+ * call `emit()` yourself, from the `hooks` of an Agent for example. Every bus has a
+ * PubSub of its own unless you pass one; share it to let buses reach each other.
  */
 export class AgentEventBus {
   private pubsub: PubSub;
@@ -206,7 +212,7 @@ export class AgentEventBus {
   }
 }
 
-// Standard event types
+/** Suggested event names. Nothing emits them for you. */
 export const AgentEvents = {
   STARTED: 'started',
   COMPLETED: 'completed',

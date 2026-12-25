@@ -2,6 +2,7 @@
  * How memory and knowledge look something up: by meaning when there is an
  * embedder, by keywords when there is none.
  */
+import { embedOnce } from '../memory/memory';
 import { createKeywordSearch, type KeywordHit, type KeywordSearch, type SearchEntry } from './keyword';
 
 export interface EmbeddedEntry extends SearchEntry {
@@ -42,7 +43,8 @@ export class EntrySearch<T extends EmbeddedEntry> {
   async search(items: () => Iterable<T>, query: string, limit: number): Promise<Array<KeywordHit<T>>> {
     if (!this.embedder) return this.keywords.search(items(), query, limit);
 
-    const vector = await this.embedder.embed(query);
+    const { embedder } = this;
+    const vector = await embedOnce(embedder, (text) => embedder.embed(text), query);
     const hits: Array<KeywordHit<T>> = [];
     // An entry saved before there was an embedder has no vector. It is still found by its words.
     const plain: T[] = [];

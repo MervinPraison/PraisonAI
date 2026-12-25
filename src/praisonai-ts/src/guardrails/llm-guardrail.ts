@@ -2,8 +2,7 @@
  * LLMGuardrail - LLM-based content validation
  */
 
-import { type LLMProvider } from '../llm/providers';
-import { resolveBackend } from '../llm/backend-resolver';
+import type { LLMProvider } from '../llm/providers';
 import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
 import { Logger } from '../utils/logger';
 
@@ -83,9 +82,9 @@ export class LLMGuardrail {
         const { apiKey, baseURL } = this.config;
         // As for an Agent: a plain model name on a custom endpoint is served by that endpoint.
         const model = baseURL && !this.llmModel.includes('/') ? `openai/${this.llmModel}` : this.llmModel;
+        const { resolveBackend } = await import('../llm/backend-resolver');
         const result = await resolveBackend(model, {
           ...(apiKey || baseURL ? { config: { apiKey, baseUrl: baseURL } } : {}),
-          attribution: { agentId: `LLMGuardrail:${this.name}` },
         });
         this.provider = result.provider;
         return result.provider;
