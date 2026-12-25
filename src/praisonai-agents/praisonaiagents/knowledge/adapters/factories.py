@@ -436,10 +436,12 @@ class ChromaKnowledgeAdapter:
             metadata = kwargs.get("metadata")
             if metadata is not None:
                 # Chroma merges metadata and drops keys set to None. The scope
-                # ids are stored there too and stay as they are.
-                old = stored["metadatas"][0] or {}
-                scope = {k: old[k] for k in ("user_id", "agent_id", "run_id") if k in old}
-                fields["metadatas"] = [{**dict.fromkeys(old), **metadata, **scope}]
+                # ids are stored there too: leave them out, so they stay.
+                scope = ("user_id", "agent_id", "run_id")
+                removed = {k: None for k in stored["metadatas"][0] or {} if k not in metadata}
+                changes = {k: v for k, v in {**removed, **metadata}.items() if k not in scope}
+                if changes:  # Chroma refuses an empty dict
+                    fields["metadatas"] = [changes]
             self.collection.update(ids=[item_id], **fields)
             return AddResult(success=True, id=item_id)
         except Exception as e:
@@ -714,11 +716,13 @@ class SQLiteKnowledgeAdapter:
         
         try:
             conn = self._get_conn()
-            conn.execute(
+            cursor = conn.execute(
                 "UPDATE knowledge SET content = ?, metadata = COALESCE(?, metadata) WHERE id = ?",
                 (content_str, metadata_json, item_id)
             )
             conn.commit()
+            if cursor.rowcount == 0:
+                return AddResult(success=False, message=f"No item matched id {item_id}")
             
             return AddResult(success=True, id=item_id)
             

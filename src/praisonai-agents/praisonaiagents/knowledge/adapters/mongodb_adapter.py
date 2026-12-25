@@ -438,8 +438,6 @@ class MongoDBKnowledgeAdapter:
         try:
             from bson import ObjectId
             text = str(content)
-            # As in add(). None on failure, so vector search doesn't go on
-            # matching the old text.
             embedding = None
             if self.embedding_model and text:
                 try:
@@ -449,6 +447,9 @@ class MongoDBKnowledgeAdapter:
                     )
                     embedding = response.data[0].embedding
                 except Exception as e:
+                    if self.use_vector_search and self._is_atlas_connection():
+                        # Vector search couldn't find the item without one: keep it as it was.
+                        return AddResult(success=False, message=f"Failed to generate embedding: {e}")
                     logger.warning(f"Failed to generate embedding: {e}")
             update_fields: Dict[str, Any] = {"content": text, "embedding": embedding}
             if "metadata" in kwargs and kwargs["metadata"] is not None:

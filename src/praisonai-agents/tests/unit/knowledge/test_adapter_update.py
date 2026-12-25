@@ -78,10 +78,34 @@ def test_chroma_update_keeps_the_item_when_embedding_fails(chroma, monkeypatch):
     assert chroma.get(item_id).text == "Paris"
 
 
-def test_chroma_update_reports_an_unknown_id(chroma):
-    result = chroma.update("missing", "Berlin")
+def test_update_reports_an_unknown_id(adapter):
+    result = adapter.update("missing", "Berlin")
 
     assert not result.success and "missing" in result.message
+
+
+@pytest.mark.parametrize("metadata", [{}, {"user_id": "u2"}, {"agent_id": "a2", "page": 2}])
+def test_update_metadata_never_changes_the_scope(adapter, metadata):
+    item_id = adapter.add("Paris", agent_id="a1").id
+
+    assert adapter.update(item_id, "Berlin", metadata=metadata).success
+
+    [item] = adapter.search("Berlin", agent_id="a1").results
+    assert (item.id, item.text) == (item_id, "Berlin")
+    assert item.metadata.get("page") == metadata.get("page")
+    assert adapter.get_all(user_id="u2").results == []
+    assert adapter.get_all(agent_id="a2").results == []
+
+
+def test_chroma_update_only_sends_none_for_removed_keys(chroma, monkeypatch):
+    """Chroma 1.0.0 refuses None, so replacing the values of the same keys must not send it."""
+    item_id = chroma.add("Paris", user_id="u1", metadata={"source": "a.txt"}).id
+    collection = MagicMock(wraps=chroma.collection)
+    monkeypatch.setattr(chroma, "collection", collection)
+
+    assert chroma.update(item_id, "Berlin", metadata={"source": "b.txt"}).success
+
+    assert collection.update.call_args.kwargs["metadatas"] == [{"source": "b.txt"}]
 
 
 @pytest.mark.parametrize("scope", [{"user_id": "u1"}, {"user_id": "u1", "agent_id": "a1"}])
@@ -110,6 +134,8 @@ def mongodb(monkeypatch):
     adapter = MongoDBKnowledgeAdapter.__new__(MongoDBKnowledgeAdapter)
     adapter.collection = MagicMock()
     adapter.collection.update_one.return_value.matched_count = 1
+    adapter.use_vector_search = True
+    adapter.connection_string = "mongodb://localhost:27017/"
     adapter.embedding_model_name = "stub"
     adapter.embedding_model = MagicMock()
     adapter.embedding_model.embedding.side_effect = lambda model, input: SimpleNamespace(
@@ -125,7 +151,18 @@ def test_mongodb_update_stores_the_embedding_of_the_new_text(mongodb):
     assert fields == {"content": "Berlin", "embedding": [6.0]}
 
 
-def test_mongodb_update_drops_the_old_embedding_when_embedding_fails(mongodb):
+def test_atlas_update_keeps_the_item_when_embedding_fails(mongodb):
+    """Without an embedding, vector search on Atlas would no longer find the item."""
+    mongodb.connection_string = "mongodb+srv://cluster.example"
+    mongodb.embedding_model.embedding.side_effect = RuntimeError("down")
+
+    result = mongodb.update("1", "Berlin")
+
+    assert not result.success and "down" in result.message
+    mongodb.collection.update_one.assert_not_called()
+
+
+def test_mongodb_text_search_update_works_when_embedding_fails(mongodb):
     mongodb.embedding_model.embedding.side_effect = RuntimeError("down")
 
     assert mongodb.update("1", "Berlin").success
