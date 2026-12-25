@@ -174,9 +174,11 @@ Expected Output: {task.expected_output}."""
     task_prompt += "\nPlease provide only the final result of your work. Do not add any conversation or extra explanation."
     return task_prompt
 
-def _execute_with_agent_sync(executor_agent, task_prompt, task, tools, stream=None):
+def _execute_with_agent_sync(executor_agent, task_prompt, task, tools, stream=None, task_description=None):
     """
     Execute task with agent synchronously (DRY helper).
+
+    ``task_description`` is the description with its variables filled in.
     """
     if task.images:
         return executor_agent.chat(
@@ -186,7 +188,7 @@ def _execute_with_agent_sync(executor_agent, task_prompt, task, tools, stream=No
             output_pydantic=task.output_pydantic,
             stream=stream,
             task_name=task.name,
-            task_description=task.description,
+            task_description=task_description or task.description,
             task_id=task.id
         )
     else:
@@ -197,11 +199,11 @@ def _execute_with_agent_sync(executor_agent, task_prompt, task, tools, stream=No
             output_pydantic=task.output_pydantic,
             stream=stream,
             task_name=task.name,
-            task_description=task.description,
+            task_description=task_description or task.description,
             task_id=task.id
         )
 
-async def _execute_with_agent_async(executor_agent, task_prompt, task, tools, stream=None):
+async def _execute_with_agent_async(executor_agent, task_prompt, task, tools, stream=None, task_description=None):
     """
     Execute task with agent asynchronously (DRY helper).
     """
@@ -213,7 +215,7 @@ async def _execute_with_agent_async(executor_agent, task_prompt, task, tools, st
             output_pydantic=task.output_pydantic,
             stream=stream,
             task_name=task.name,
-            task_description=task.description,
+            task_description=task_description or task.description,
             task_id=task.id
         )
     else:
@@ -224,7 +226,7 @@ async def _execute_with_agent_async(executor_agent, task_prompt, task, tools, st
             output_pydantic=task.output_pydantic,
             stream=stream,
             task_name=task.name,
-            task_description=task.description,
+            task_description=task_description or task.description,
             task_id=task.id
         )
 
@@ -1742,7 +1744,8 @@ class AgentTeam(SpawnAnnounceProtocol):
             async with get_concurrency_registry().throttle(context.executor_agent.name):
                 agent_output = await _execute_with_agent_async(
                     context.executor_agent, context.task_prompt, context.task,
-                    context.tools, stream=self.stream
+                    context.tools, stream=self.stream,
+                    task_description=context.task_description
                 )
 
             # Process result using DRY helper
@@ -2816,7 +2819,8 @@ class AgentTeam(SpawnAnnounceProtocol):
         with _record_turns():
             agent_output = _execute_with_agent_sync(
                 context.executor_agent, context.task_prompt, context.task,
-                context.tools, stream=self.stream
+                context.tools, stream=self.stream,
+                task_description=context.task_description
             )
 
             # Process result using DRY helper
