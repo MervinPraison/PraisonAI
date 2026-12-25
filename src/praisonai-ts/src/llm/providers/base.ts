@@ -19,7 +19,7 @@ import { DEFAULT_MAX_RETRIES, withRetries } from '../retry';
 import { jsonSchemaOf } from '../../schema/to-json-schema';
 import { linkAbortSignal } from '../../utils/abort-link';
 import { timerDelay } from '../../utils/timers';
-import { setHidden } from '../../utils/hidden';
+import { setHidden, withoutKeys } from '../../utils/hidden';
 
 /** Stands for the user in a chat that begins with the model, where the provider refuses that. */
 export const CHAT_SO_FAR = '(The conversation so far:)';
@@ -35,7 +35,7 @@ export abstract class BaseProvider implements LLMProvider {
     this.modelId = modelId;
     this.timeLimit = config.timeout;
     setHidden(this, {
-      config: { maxRetries: DEFAULT_MAX_RETRIES, timeout: 60000, ...config },
+      config: { maxRetries: DEFAULT_MAX_RETRIES, timeout: 600_000, ...config },
     });
   }
 
@@ -70,7 +70,11 @@ export abstract class BaseProvider implements LLMProvider {
         body: JSON.stringify(body),
         signal: link?.signal ?? signal,
       });
-      if (!response.ok) throw await this.httpError(response, provider);
+      if (!response.ok) {
+        const refused = await this.httpError(response, provider);
+        refused.message = withoutKeys(refused.message, headers);
+        throw refused;
+      }
       return response;
     } catch (error) {
       link?.unlink();

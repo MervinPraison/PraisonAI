@@ -100,8 +100,8 @@ describe('LocalCompute', () => {
 });
 
 describe('the registry', () => {
-  it('ships local and docker', () => {
-    expect(listComputeProviders()).toEqual(['docker', 'local']);
+  it('ships local, docker and the cloud providers', () => {
+    expect(listComputeProviders()).toEqual(['daytona', 'docker', 'e2b', 'local', 'modal']);
   });
 
   it('resolves a name to a provider', () => {
@@ -112,8 +112,8 @@ describe('the registry', () => {
   it('an unknown provider raises and lists what exists', () => {
     // Falling back to local would run on the HOST something the caller asked to
     // sandbox -- a security property, not an inconvenience.
-    expect(() => resolveComputeProvider('e2b')).toThrow(/Unknown compute provider/);
-    expect(() => resolveComputeProvider('e2b')).toThrow(/docker, local/);
+    expect(() => resolveComputeProvider('elsewhere')).toThrow(/Unknown compute provider/);
+    expect(() => resolveComputeProvider('elsewhere')).toThrow(/docker, e2b, local/);
   });
 
   it('control: an empty target means "no provider", not an error', () => {
@@ -129,9 +129,9 @@ describe('the registry', () => {
   });
 
   it('a registered custom provider is also selectable through toolsRunOn', () => {
-    const custom: any = { name: 'e2b', execute: async () => ({}) };
-    registerComputeProvider('e2b', () => custom);
-    expect(toolPlaceNames()).toContain('e2b');
+    const custom: any = { name: 'mine', execute: async () => ({}) };
+    registerComputeProvider('mine', () => custom);
+    expect(toolPlaceNames()).toContain('mine');
   });
 
   it('an object implementing execute() is accepted directly', () => {
@@ -195,12 +195,14 @@ describe('DockerCompute', () => {
     const docker = fakeDocker((cmd) =>
       cmd.startsWith('docker run')
         ? ok('container123')
-        : { stdout: '', stderr: '', exitCode: 124, timedOut: false, durationMs: 1 }
+        : { stdout: '', stderr: '', exitCode: 124, timedOut: false, durationMs: 1005 }
     );
     const instance = await docker.provision();
     const result = await docker.execute(instance.id, 'sleep 100', { timeoutSeconds: 1 });
     expect(result.timedOut).toBe(true);
     expect(result.exitCode).toBeNull();
+    // A command that exits with 124 by itself, well within its time, did not time out.
+    expect(await docker.execute(instance.id, 'exit 124', { timeoutSeconds: 60 })).toMatchObject({ timedOut: false, exitCode: 124 });
   });
 
   it('wraps the in-container command in `timeout` so the process is killed, not just the host client', async () => {

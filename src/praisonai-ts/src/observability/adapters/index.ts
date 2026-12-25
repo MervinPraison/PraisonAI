@@ -53,15 +53,14 @@ export async function createObservabilityAdapter(
   // Check cache first
   const cacheKey = `${name}:${JSON.stringify(config || {})}`;
   const cached = adapterCache.get(cacheKey);
-  if (cached) return cached;
+  // One that has nothing to send with, or was shut down, may be connected by now.
+  if (cached && (cached.isEnabled || !cached.delivers)) return cached;
   
   let adapter: ObservabilityAdapter;
   
-  // Vendors with no delivery implementation. These construct an adapter that
-  // records to memory, reports isEnabled === false and warns on construction.
-  const undelivered = UNDELIVERED_ADAPTER_LOADERS[name as string];
-  if (undelivered) {
-    adapter = new (await undelivered())(config);
+  const vendor = VENDOR_ADAPTER_LOADERS[name as string];
+  if (vendor) {
+    adapter = new (await vendor())(config);
     await adapter.initialize?.();
     adapterCache.set(cacheKey, adapter);
     return adapter;
@@ -116,19 +115,13 @@ export function clearAdapterCache(): void {
 // ============================================================================
 
 /**
- * Vendors whose adapters do NOT deliver traces anywhere.
- *
- * Each entry constructs an adapter that records spans in memory, reports
- * `isEnabled === false` and warns on construction. They are listed here rather
- * than given individual factory functions because there is nothing
- * vendor-specific left to do: none of them contacts its vendor.
- *
- * When you implement real delivery for one of these, remove it from this table
- * and give it its own factory alongside `createLangfuseAdapter`.
+ * Vendors that take OpenTelemetry traces by OTLP over HTTP (`./otlp.ts`), and
+ * Patronus, which takes none any more: its adapter records in memory, reports
+ * `isEnabled === false` and warns on construction (`./external/undelivered.ts`).
  */
 type ExternalAdapterCtor = new (config?: ObservabilityToolConfig) => ObservabilityAdapter;
 
-const UNDELIVERED_ADAPTER_LOADERS: Record<string, () => Promise<ExternalAdapterCtor>> = {
+const VENDOR_ADAPTER_LOADERS: Record<string, () => Promise<ExternalAdapterCtor>> = {
   langwatch: async () => (await import('./external/langwatch')).LangWatchObservabilityAdapter,
   arize: async () => (await import('./external/arize')).ArizeObservabilityAdapter,
   axiom: async () => (await import('./external/axiom')).AxiomObservabilityAdapter,

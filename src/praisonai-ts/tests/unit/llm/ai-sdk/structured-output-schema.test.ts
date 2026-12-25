@@ -43,7 +43,7 @@ describe('structured output schemas', () => {
 
   it('sends JSON Schema to OpenAI when outputSchema is a zod schema', () => {
     const agent = new Agent({ instructions: 'x', apiKey: 'k', outputSchema: z.object({ city: z.string() }) as any });
-    expect((agent as any).getResponseFormat().json_schema.schema).toMatchObject(plain);
+    expect((agent as any).getResponseFormat((agent as any).outputSchema).json_schema.schema).toMatchObject(plain);
   });
 
   it('asks for the object after the tool results, not after an answer of its own', async () => {

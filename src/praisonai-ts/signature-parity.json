@@ -5,14 +5,14 @@
       "counts": {
         "alias": 2,
         "camelCase": 8,
-        "exact": 29,
-        "flattened": 3,
-        "mismatches": 8,
+        "exact": 30,
+        "flattened": 2,
+        "mismatches": 7,
         "missing": 0,
         "params": 42,
-        "ts_only": 14,
-        "ts_total": 62,
-        "waived": 8
+        "ts_only": 19,
+        "ts_total": 65,
+        "waived": 7
       },
       "params": [
         {
@@ -49,7 +49,7 @@
           "default": null,
           "default_kind": "literal",
           "gap": {
-            "detail": "default differs: python=null typescript=`config.goal || config.backstory` (TS `role`)",
+            "detail": "default differs: python=null typescript=\"Assistant\" (TS `role`)",
             "kind": "default"
           },
           "kind": "positional",
@@ -58,8 +58,8 @@
           "required": false,
           "ts": {
             "canonical": "role",
-            "default": "config.goal || config.backstory",
-            "default_kind": "expr",
+            "default": "Assistant",
+            "default_kind": "literal",
             "kind": "property",
             "name": "role",
             "required": false,
@@ -394,7 +394,7 @@
             "name": "memory",
             "required": false,
             "type_class": "union",
-            "type_text": "boolean | string | MemoryConfig | AgentMemoryStore"
+            "type_text": "boolean | string | AgentMemoryConfig | AgentMemoryStore | MemoryProtocol"
           },
           "ts_members": null,
           "ts_name": "memory",
@@ -500,7 +500,7 @@
             "name": "rules",
             "required": false,
             "type_class": "union",
-            "type_text": "boolean | Rule[] | RulesManagerConfig | RulesManager"
+            "type_text": "boolean | Rule[] | (RulesManagerConfig & ProjectInstructionsConfig) | RulesManager"
           },
           "ts_members": null,
           "ts_name": "rules",
@@ -619,51 +619,26 @@
           "canonical": "output",
           "default": null,
           "default_kind": "literal",
-          "gap": {
-            "detail": "is flattened to TS [verbose, markdown, stream] and `verbose` default differs: python verbose=false typescript=`getEnv('PRAISON_VERBOSE') !== 'false'`; `markdown` default differs: python markdown=false typescript=true; `stream` default differs: python stream=false typescript=true",
-            "kind": "default"
-          },
+          "gap": null,
           "kind": "keyword",
-          "match": "flattened",
+          "match": "exact",
           "name": "output",
           "required": false,
-          "ts": null,
-          "ts_members": [
-            {
-              "canonical": "verbose",
-              "default": "getEnv('PRAISON_VERBOSE') !== 'false'",
-              "default_kind": "expr",
-              "kind": "property",
-              "name": "verbose",
-              "required": false,
-              "type_class": "boolean",
-              "type_text": "boolean"
-            },
-            {
-              "canonical": "markdown",
-              "default": true,
-              "default_kind": "literal",
-              "kind": "property",
-              "name": "markdown",
-              "required": false,
-              "type_class": "boolean",
-              "type_text": "boolean"
-            },
-            {
-              "canonical": "stream",
-              "default": true,
-              "default_kind": "literal",
-              "kind": "property",
-              "name": "stream",
-              "required": false,
-              "type_class": "boolean",
-              "type_text": "boolean"
-            }
-          ],
-          "ts_name": "verbose, markdown, stream",
+          "ts": {
+            "canonical": "output",
+            "default": null,
+            "default_kind": null,
+            "kind": "property",
+            "name": "output",
+            "required": false,
+            "type_class": "union",
+            "type_text": "boolean | string | OutputConfig"
+          },
+          "ts_members": null,
+          "ts_name": "output",
           "type_class": "union",
           "type_text": "Optional[Union[bool, str, Dict[str, Any], 'OutputConfig']]",
-          "waived": "Agent.__init__.output",
+          "waived": null,
           "warnings": []
         },
         {
@@ -835,15 +810,17 @@
             "kind": "property",
             "name": "skills",
             "required": false,
-            "type_class": "union",
-            "type_text": "string | string[] | SkillDiscoveryOptions | SkillManager"
+            "type_class": "object",
+            "type_text": "SkillsInput"
           },
           "ts_members": null,
           "ts_name": "skills",
           "type_class": "union",
           "type_text": "Optional[Union[List[str], str, Dict[str, Any], 'SkillsConfig']]",
           "waived": null,
-          "warnings": []
+          "warnings": [
+            "type differs: python union (Optional[Union[List[str], str, Dict[str, Any], 'SkillsConfig']]) vs typescript object (SkillsInput)"
+          ]
         },
         {
           "canonical": "selfImprove",
@@ -992,7 +969,7 @@
             "name": "runOn",
             "required": false,
             "type_class": "union",
-            "type_text": "string | Record<string, unknown>"
+            "type_text": "string | ManagedBackendLike | Record<string, unknown>"
           },
           "ts_members": null,
           "ts_name": "runOn",
@@ -1018,7 +995,7 @@
             "name": "toolsRunOn",
             "required": false,
             "type_class": "union",
-            "type_text": "string | Record<string, unknown>"
+            "type_text": "string | ToolPlaceLike | Record<string, unknown>"
           },
           "ts_members": null,
           "ts_name": "toolsRunOn",
@@ -1044,7 +1021,7 @@
             "name": "runtime",
             "required": false,
             "type_class": "union",
-            "type_text": "boolean | string | Record<string, unknown>"
+            "type_text": "boolean | string | Record<string, unknown> | AgentRuntimeProtocol | RuntimeConfig"
           },
           "ts_members": null,
           "ts_name": "runtime",
@@ -1148,7 +1125,7 @@
             "name": "sandbox",
             "required": false,
             "type_class": "union",
-            "type_text": "boolean | Record<string, unknown>"
+            "type_text": "boolean | string | Record<string, unknown>"
           },
           "ts_members": null,
           "ts_name": "sandbox",
@@ -1211,7 +1188,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/agent.py:643",
+        "location": "src/praisonai-agents/praisonaiagents/agent/agent.py:672",
         "resolved_class": "Agent"
       },
       "ts_only": [
@@ -1224,6 +1201,16 @@
           "required": true,
           "type_class": "object",
           "type_text": "SimpleAgentConfig"
+        },
+        {
+          "canonical": "verbose",
+          "default": null,
+          "default_kind": null,
+          "kind": "property",
+          "name": "verbose",
+          "required": false,
+          "type_class": "boolean",
+          "type_text": "boolean"
         },
         {
           "canonical": "pretty",
@@ -1244,6 +1231,26 @@
           "required": false,
           "type_class": "unknown",
           "type_text": "typeof fetch"
+        },
+        {
+          "canonical": "markdown",
+          "default": true,
+          "default_kind": "literal",
+          "kind": "property",
+          "name": "markdown",
+          "required": false,
+          "type_class": "boolean",
+          "type_text": "boolean"
+        },
+        {
+          "canonical": "stream",
+          "default": true,
+          "default_kind": "literal",
+          "kind": "property",
+          "name": "stream",
+          "required": false,
+          "type_class": "boolean",
+          "type_text": "boolean"
         },
         {
           "canonical": "outputSchema",
@@ -1276,6 +1283,16 @@
           "type_text": "Record<string, Function>"
         },
         {
+          "canonical": "maxExecutionTime",
+          "default": null,
+          "default_kind": null,
+          "kind": "property",
+          "name": "maxExecutionTime",
+          "required": false,
+          "type_class": "number",
+          "type_text": "number"
+        },
+        {
           "canonical": "db",
           "default": null,
           "default_kind": null,
@@ -1306,6 +1323,16 @@
           "type_text": "string"
         },
         {
+          "canonical": "attribution",
+          "default": false,
+          "default_kind": "literal",
+          "kind": "property",
+          "name": "attribution",
+          "required": false,
+          "type_class": "boolean",
+          "type_text": "boolean"
+        },
+        {
           "canonical": "historyLimit",
           "default": 100,
           "default_kind": "literal",
@@ -1327,7 +1354,7 @@
         },
         {
           "canonical": "autoPersist",
-          "default": true,
+          "default": "say",
           "default_kind": "literal",
           "kind": "property",
           "name": "autoPersist",
@@ -1337,8 +1364,8 @@
         },
         {
           "canonical": "telemetry",
-          "default": false,
-          "default_kind": "literal",
+          "default": null,
+          "default_kind": null,
           "kind": "property",
           "name": "telemetry",
           "required": false,
@@ -1358,8 +1385,8 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "ctor_location": "src/praisonai-ts/src/agent/simple.ts:1158",
-        "location": "src/praisonai-ts/src/agent/simple.ts:199",
+        "ctor_location": "src/praisonai-ts/src/agent/simple.ts:1276",
+        "location": "src/praisonai-ts/src/agent/simple.ts:228",
         "options_parameters": [
           "config"
         ]
@@ -1374,8 +1401,8 @@
         "mismatches": 0,
         "missing": 0,
         "params": 17,
-        "ts_only": 2,
-        "ts_total": 19,
+        "ts_only": 3,
+        "ts_total": 20,
         "waived": 0
       },
       "params": [
@@ -1848,11 +1875,21 @@
           "required": false,
           "type_class": "object",
           "type_text": "AgentChatOptions"
+        },
+        {
+          "canonical": "output",
+          "default": null,
+          "default_kind": null,
+          "kind": "property",
+          "name": "output",
+          "required": false,
+          "type_class": "union",
+          "type_text": "boolean | string"
         }
       ],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/agent/simple.ts:3892",
+        "location": "src/praisonai-ts/src/agent/simple.ts:4367",
         "options_interfaces": [
           "options: AgentChatOptions"
         ],
@@ -1871,8 +1908,8 @@
         "mismatches": 0,
         "missing": 0,
         "params": 1,
-        "ts_only": 20,
-        "ts_total": 21,
+        "ts_only": 21,
+        "ts_total": 22,
         "waived": 0
       },
       "params": [
@@ -1904,7 +1941,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1119",
+        "location": "src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1118",
         "resolved_class": "ExecutionMixin"
       },
       "ts_only": [
@@ -1915,8 +1952,8 @@
           "kind": "positional",
           "name": "previousResult",
           "required": false,
-          "type_class": "string",
-          "type_text": "string"
+          "type_class": "union",
+          "type_text": "string | AgentStreamOptions"
         },
         {
           "canonical": "onToken",
@@ -2007,6 +2044,16 @@
           "required": false,
           "type_class": "boolean",
           "type_text": "boolean"
+        },
+        {
+          "canonical": "output",
+          "default": null,
+          "default_kind": null,
+          "kind": "property",
+          "name": "output",
+          "required": false,
+          "type_class": "union",
+          "type_text": "boolean | string"
         },
         {
           "canonical": "stream",
@@ -2111,7 +2158,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/agent/simple.ts:2663",
+        "location": "src/praisonai-ts/src/agent/simple.ts:2866",
         "options_interfaces": [
           "options: AgentChatOptions"
         ],
@@ -2124,15 +2171,15 @@
     "AgentTeam.__init__": {
       "counts": {
         "alias": 0,
-        "camelCase": 3,
+        "camelCase": 4,
         "exact": 20,
         "flattened": 0,
         "mismatches": 1,
-        "missing": 1,
+        "missing": 0,
         "params": 24,
         "ts_only": 3,
-        "ts_total": 26,
-        "waived": 2
+        "ts_total": 27,
+        "waived": 1
       },
       "params": [
         {
@@ -2232,8 +2279,8 @@
             "kind": "property",
             "name": "managerLlm",
             "required": false,
-            "type_class": "string",
-            "type_text": "string"
+            "type_class": "object",
+            "type_text": "AgentModelInput"
           },
           "ts_members": null,
           "ts_name": "managerLlm",
@@ -2740,21 +2787,29 @@
           "canonical": "managerModel",
           "default": null,
           "default_kind": "literal",
-          "gap": {
-            "detail": "is missing from TypeScript (looked for `managerModel`)",
-            "kind": "missing"
-          },
+          "gap": null,
           "kind": "positional",
-          "match": "missing",
+          "match": "camelCase",
           "name": "manager_model",
           "required": false,
-          "ts": null,
+          "ts": {
+            "canonical": "managerModel",
+            "default": null,
+            "default_kind": null,
+            "kind": "property",
+            "name": "managerModel",
+            "required": false,
+            "type_class": "object",
+            "type_text": "AgentModelInput"
+          },
           "ts_members": null,
-          "ts_name": null,
+          "ts_name": "managerModel",
           "type_class": "string",
           "type_text": "Optional[str]",
-          "waived": "AgentTeam.__init__.manager_model",
-          "warnings": []
+          "waived": null,
+          "warnings": [
+            "type differs: python string (Optional[str]) vs typescript object (AgentModelInput)"
+          ]
         }
       ],
       "python": {
@@ -2799,8 +2854,8 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "ctor_location": "src/praisonai-ts/src/agent/team.ts:449",
-        "location": "src/praisonai-ts/src/agent/team.ts:108",
+        "ctor_location": "src/praisonai-ts/src/agent/team.ts:470",
+        "location": "src/praisonai-ts/src/agent/team.ts:119",
         "options_parameters": [
           "configOrAgents"
         ]
@@ -2947,7 +3002,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/agent/team.ts:1454",
+        "location": "src/praisonai-ts/src/agent/team.ts:1514",
         "options_interfaces": [
           "options: AgentTeamStartOptions"
         ],
@@ -3172,8 +3227,8 @@
         "mismatches": 0,
         "missing": 0,
         "params": 5,
-        "ts_only": 4,
-        "ts_total": 9,
+        "ts_only": 5,
+        "ts_total": 10,
         "waived": 0
       },
       "params": [
@@ -3220,7 +3275,7 @@
             "name": "agent",
             "required": false,
             "type_class": "object",
-            "type_text": "EscalationAgent | null"
+            "type_text": "EscalationAgent | Agent | null"
           },
           "ts_members": null,
           "ts_name": "agent",
@@ -3354,12 +3409,22 @@
           "required": false,
           "type_class": "object",
           "type_text": "DoomLoopConfig | DoomLoopConfigOptions | null"
+        },
+        {
+          "canonical": "signal",
+          "default": "undefined",
+          "default_kind": "expr",
+          "kind": "property",
+          "name": "signal",
+          "required": false,
+          "type_class": "object",
+          "type_text": "AbortSignal | null"
         }
       ],
       "ts_only_required": [],
       "typescript": {
-        "ctor_location": "src/praisonai-ts/src/escalation/pipeline.ts:103",
-        "location": "src/praisonai-ts/src/escalation/pipeline.ts:51",
+        "ctor_location": "src/praisonai-ts/src/escalation/pipeline.ts:127",
+        "location": "src/praisonai-ts/src/escalation/pipeline.ts:66",
         "options_parameters": [
           "options"
         ]
@@ -3407,7 +3472,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/knowledge/indexing.py:400",
+        "location": "src/praisonai-agents/praisonaiagents/knowledge/indexing.py:401",
         "resolved_class": "FileTracker"
       },
       "ts_only": [],
@@ -3981,8 +4046,8 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "ctor_location": "src/praisonai-ts/src/agent/handoff.ts:744",
-        "location": "src/praisonai-ts/src/agent/handoff.ts:524",
+        "ctor_location": "src/praisonai-ts/src/agent/handoff.ts:745",
+        "location": "src/praisonai-ts/src/agent/handoff.ts:523",
         "options_parameters": [
           "config"
         ]
@@ -4056,13 +4121,13 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/knowledge/knowledge.py:58",
+        "location": "src/praisonai-agents/praisonaiagents/knowledge/knowledge.py:81",
         "resolved_class": "Knowledge"
       },
       "ts_only": [],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/knowledge/knowledge.ts:166",
+        "location": "src/praisonai-ts/src/knowledge/knowledge.ts:205",
         "resolved_class": "Knowledge"
       }
     },
@@ -4075,8 +4140,8 @@
         "mismatches": 1,
         "missing": 1,
         "params": 26,
-        "ts_only": 1,
-        "ts_total": 26,
+        "ts_only": 3,
+        "ts_total": 28,
         "waived": 2
       },
       "params": [
@@ -4772,12 +4837,32 @@
           "required": true,
           "type_class": "object",
           "type_text": "LLMConfig"
+        },
+        {
+          "canonical": "api",
+          "default": null,
+          "default_kind": null,
+          "kind": "property",
+          "name": "api",
+          "required": false,
+          "type_class": "object",
+          "type_text": "OpenAIApi"
+        },
+        {
+          "canonical": "fallbackModels",
+          "default": null,
+          "default_kind": null,
+          "kind": "property",
+          "name": "fallbackModels",
+          "required": false,
+          "type_class": "array",
+          "type_text": "string[]"
         }
       ],
       "ts_only_required": [],
       "typescript": {
-        "ctor_location": "src/praisonai-ts/src/llm/index.ts:423",
-        "location": "src/praisonai-ts/src/llm/index.ts:243",
+        "ctor_location": "src/praisonai-ts/src/llm/index.ts:439",
+        "location": "src/praisonai-ts/src/llm/index.ts:245",
         "options_parameters": [
           "config"
         ]
@@ -7516,7 +7601,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "ctor_location": "src/praisonai-ts/src/tools/decorator.ts:254",
+        "ctor_location": "src/praisonai-ts/src/tools/decorator.ts:256",
         "location": "src/praisonai-ts/src/tools/decorator.ts:62",
         "options_parameters": [
           "config"
@@ -7526,16 +7611,16 @@
   },
   "totals": {
     "alias": 8,
-    "camelCase": 92,
-    "exact": 123,
-    "flattened": 3,
-    "mismatches": 30,
-    "missing": 2,
+    "camelCase": 93,
+    "exact": 124,
+    "flattened": 2,
+    "mismatches": 29,
+    "missing": 1,
     "params": 228,
     "surfaces": 17,
-    "ts_only": 90,
-    "ts_total": 324,
-    "waived": 32
+    "ts_only": 100,
+    "ts_total": 333,
+    "waived": 30
   },
   "waivers": [
     {
@@ -7583,23 +7668,9 @@
     {
       "expires": null,
       "issue": null,
-      "key": "Agent.__init__.output",
-      "owner": "praisonai-ts",
-      "reason": "Genuine divergence, newly visible: Python's output=None resolves the silent preset (verbose, markdown and stream all false) while TypeScript defaults markdown and stream to true and verbose to PRAISON_VERBOSE. Aligning them changes default behaviour for every existing caller, so it needs a product decision, not a quiet edit. Flattened rows were never compared until the comparator was fixed, which is why this sat unseen."
-    },
-    {
-      "expires": null,
-      "issue": null,
       "key": "Agent.__init__.role",
       "owner": "praisonai-ts",
       "reason": "Same value, resolved at a different moment. TS now stores `config.role || 'Assistant'` in the constructor, matching Python's `self.role = role or \"Assistant\"`, so `agent.role` reads back the same string on both sides. The system-prompt TEXT built from role/goal/ backstory still differs between the two SDKs -- that is a separate, untracked gap, not covered by this waiver."
-    },
-    {
-      "expires": null,
-      "issue": null,
-      "key": "AgentTeam.__init__.manager_model",
-      "owner": "praisonai-ts",
-      "reason": "Python-only spelling of manager_llm (D-10), added so the manager model is named like model=. TS already has `managerLlm`, the parity of manager_llm; a `managerModel` alias can follow if TS adopts the same naming."
     },
     {
       "expires": null,

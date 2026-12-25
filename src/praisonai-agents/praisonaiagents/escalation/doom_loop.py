@@ -340,7 +340,7 @@ class DoomLoopDetector:
     def _hash_result(self, result: Any) -> str:
         """Create hash for result."""
         content = str(result)[:1000]  # Limit size
-        return hashlib.sha256(content.encode()).hexdigest()[:16]
+        return hashlib.sha256(content.encode("utf-8", "backslashreplace")).hexdigest()[:16]
     
     def _check_repeated_identical(self) -> bool:
         """Check for repeated identical actions."""

@@ -7,6 +7,8 @@
  * | The token limit cut the answer      | The partial answer, finish reason `length`             |
  * | The stream ended before the answer  | `ModelAnswerError` with code `INCOMPLETE`              |
  * | The caller aborted the request      | An error with code `CANCELLED`                         |
+ * | The agent's time limit was reached  | `ModelAnswerError` with code `TIME_LIMIT`              |
+ * | The model or a filter refused       | The model's words; without any, code `REFUSED`         |
  * | The provider reported an error      | That error, with the provider's own message            |
  *
  * A stream that an OpenAI-compatible server closes with `[DONE]` is finished, also
@@ -17,7 +19,7 @@
 
 import { jsonIn } from '../schema/json-in-text';
 
-export type ModelAnswerErrorCode = 'CANCELLED' | 'INCOMPLETE' | 'TOKEN_LIMIT' | 'INVALID_OUTPUT';
+export type ModelAnswerErrorCode = 'CANCELLED' | 'TIME_LIMIT' | 'INCOMPLETE' | 'TOKEN_LIMIT' | 'INVALID_OUTPUT' | 'REFUSED';
 
 /** A model answer that did not finish, or that does not fit the schema it was asked for (`INVALID_OUTPUT`). */
 export class ModelAnswerError extends Error {
@@ -29,7 +31,8 @@ export class ModelAnswerError extends Error {
   constructor(code: ModelAnswerErrorCode, message: string, partialText = '', cause?: unknown) {
     super(message);
     // Callers recognise a cancelled request by this name, as with fetch.
-    this.name = code === 'CANCELLED' ? 'AbortError' : 'ModelAnswerError';
+    // A time limit has Python's name: called a timeout, it would be tried again as a passing one.
+    this.name = code === 'CANCELLED' ? 'AbortError' : code === 'TIME_LIMIT' ? 'InterruptedError' : 'ModelAnswerError';
     this.code = code;
     this.partialText = partialText;
     if (cause !== undefined) this.cause = cause;
@@ -52,6 +55,18 @@ export function tokenLimitError(): ModelAnswerError {
     'The model reached its token limit before writing an answer. Raise maxTokens, or lower the reasoning effort.'
   );
 }
+
+/** For an answer that a safety filter withheld, or that the model refused without a word. */
+export function refusedError(): ModelAnswerError {
+  return new ModelAnswerError(
+    'REFUSED',
+    'The model, or the safety filter of its provider, refused to answer. Word the request differently, or use another model.'
+  );
+}
+
+/** What the model said. OpenAI puts a refusal in a field of its own, and leaves `content` empty. */
+export const spokenText = (message?: { content?: unknown; refusal?: string | null }): string =>
+  (message?.content || message?.refusal || '') as string;
 
 /** For structured output, which is unusable once it is cut. */
 export function cutObjectError(partialText: string): ModelAnswerError {

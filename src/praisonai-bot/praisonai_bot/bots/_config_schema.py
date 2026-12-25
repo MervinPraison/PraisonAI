@@ -578,9 +578,10 @@ class ChannelConfigSchema(BaseModel):
     blocklist: List[str] = Field(default_factory=list)
     allowed_users: List[str] = Field(default_factory=list)  # Changed to List for consistency
     # Inbound admission policy for users not on the allowlist (Issue #2855 /
-    # #5093): "deny" (default, silently drop), "pair" (route through pairing),
-    # or "allow" (open DMs). Declared here so both the gateway and the
-    # ``praisonai bot start`` CLI wire it into BotConfig from the same field.
+    # #5093): "deny" (default, silently drop), "pair" (route through pairing;
+    # Telegram, Discord and Slack only), or "allow" (open DMs). Declared here so
+    # both the gateway and the ``praisonai bot start`` CLI wire it into BotConfig
+    # from the same field.
     unknown_user_policy: Optional[str] = None
     owner_user_id: Optional[str] = None  # Owner user ID for pairing approvals
     # Admin user IDs and allowed commands, stored as a comma-separated string.
@@ -861,7 +862,8 @@ class ChannelConfigSchema(BaseModel):
             elif policy == "pair":
                 logger.info(
                     "Channel has no allowed_users and unknown_user_policy=pair. "
-                    "Unknown users must complete pairing before the bot replies."
+                    "Where the channel has pairing, unknown users must be paired before "
+                    "the agent answers them."
                 )
             else:  # deny (the validated default)
                 logger.warning(

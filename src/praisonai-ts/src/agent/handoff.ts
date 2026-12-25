@@ -21,7 +21,6 @@ import { isSchemaObject, toToolParameters } from '../schema/to-json-schema';
 import type { EnhancedAgent } from './enhanced';
 import type { Agent } from './simple';
 import { timerDelay } from '../utils/timers';
-import { ToolRegistry, FunctionTool } from '../tools/decorator';
 import { traced } from '../trace/active';
 import {
   currentHandoffChain,
@@ -126,10 +125,10 @@ export interface HandoffErrorOptions {
  * as Python so distinct targets can still be reached.
  *
  * @param agentName - The target agent's name.
+ * @param prefix - What the name starts with; `agent.asTool()` uses `invoke_`.
  * @returns A provider-legal tool name (<=64 chars), e.g. `transfer_to_support_bot`.
  */
-export function defaultHandoffToolName(agentName: string): string {
-  const prefix = 'transfer_to_';
+export function defaultHandoffToolName(agentName: string, prefix = 'transfer_to_'): string {
   const normalized = String(agentName ?? '').toLowerCase().replace(/ /g, '_');
   const room = 64 - prefix.length;
   if (normalized.length <= room && !/[^a-z0-9_-]/.test(normalized)) {
@@ -484,7 +483,7 @@ export function listAgentTools(source: HandoffAgent | null | undefined): unknown
 
 /** Load what an `Agent` attaches on its first turn (`web`, `toolsets`). */
 async function loadConfiguredTools(agent: unknown): Promise<void> {
-  await (agent as { loadConfiguredTools?(): Promise<void> } | null | undefined)?.loadConfiguredTools?.();
+  await (agent as Agent | null | undefined)?.['loadConfiguredTools']?.();
 }
 
 // ============================================================================
@@ -700,8 +699,10 @@ async function withScopedTools<T>(
     }
   }
 
-  const registry = agent.toolRegistry;
-  if (registry && typeof registry.list === 'function' && typeof registry.register === 'function') {
+  if (typeof agent.toolRegistry?.list === 'function' && typeof agent.toolRegistry.register === 'function') {
+    // Only an EnhancedAgent has one, and it has loaded this file already.
+    const { ToolRegistry, FunctionTool } = await import('../tools/decorator');
+    const registry = agent.toolRegistry;
     const scoped = new ToolRegistry();
     for (const tool of tools) {
       if (tool instanceof FunctionTool) scoped.register(tool, { overwrite: true });

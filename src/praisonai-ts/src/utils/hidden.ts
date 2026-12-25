@@ -8,3 +8,13 @@ export function setHidden<T extends object>(target: T, fields: Record<string, un
   }
   return target;
 }
+
+/** `text` without the keys that were sent in `headers`: some servers quote them when they refuse a request. */
+export function withoutKeys(text: string, headers: Record<string, unknown>): string {
+  for (const [name, value] of Object.entries(headers)) {
+    if (typeof value !== 'string' || !/auth|key|token|secret/i.test(name)) continue;
+    const key = value.replace(/^\w+\s+/, '');
+    if (key.length >= 8) text = text.split(key).join('[REDACTED]');
+  }
+  return text;
+}

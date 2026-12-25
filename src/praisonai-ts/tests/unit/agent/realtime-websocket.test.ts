@@ -392,6 +392,20 @@ describe('RealtimeAgent - real WebSocket connection', () => {
       await waitFor(() => !agent.isConnected(), 3000, 'client to notice the close');
     });
 
+    it.each([[1011, 1], [1001, 0]])('a close with code %i reaches onError() %i times', async (code, times) => {
+      server = await startMinimalWsServer();
+      const agent = new RealtimeAgent({ ...QUIET, apiKey: 'sk-test', url: server.url });
+      const errors: string[] = [];
+      agent.onError((error) => errors.push(error.message));
+
+      await agent.connect();
+      (await server.nextConnection()).close(code);
+      await waitFor(() => !agent.isConnected(), 3000, 'client to notice the close');
+
+      expect(errors).toHaveLength(times);
+      if (times) expect(errors[0]).toContain(`close code ${code}`);
+    });
+
     it('disconnect() on a never-connected agent is a no-op', async () => {
       const agent = new RealtimeAgent({ ...QUIET, apiKey: 'sk-test', url: 'ws://127.0.0.1:9/x' });
       await expect(agent.disconnect()).resolves.toBeUndefined();

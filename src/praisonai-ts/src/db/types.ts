@@ -125,7 +125,7 @@ export interface AsyncDbAdapter extends DbAdapter {
  * Database configuration
  */
 export interface DbConfig {
-  type: 'sqlite' | 'postgres' | 'redis' | 'memory';
+  type: 'sqlite' | 'postgres' | 'mysql' | 'turso' | 'redis' | 'memory';
   connectionString?: string;
   path?: string;
   host?: string;

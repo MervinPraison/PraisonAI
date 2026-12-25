@@ -84,7 +84,7 @@ export interface JudgeResult {
   suggestions: string[];
   /** When judging occurred */
   timestamp: number;
-  /** Additional metadata */
+  /** Additional metadata. `error` is why the judge gave no verdict. */
   metadata?: Record<string, any>;
 }
 
@@ -259,9 +259,25 @@ SUGGESTIONS:
 // Response Parsing
 // ============================================================================
 
+/** A field of the verdict, also as models like to write it: `**SCORE:** 8`, `- Score: 8`. */
+const FIELD = /^[\s*_`#>-]*(score|reasoning|suggestions)[\s*_`]*:(.*)$/i;
+
+/** The number from 1 to 10 in `8`, `9/10`, `[9]` or `**9**`; not a range (`8-9`), which says no score. */
+function readScore(value: string): number | undefined {
+  const text = value.replace(/[*_`'"“”‘’]/g, ' ');
+  const found = /^[\s[(]*([+-]?\d+(?:\.\d+)?)/.exec(text);
+  if (!found || /^[\s\])]*[-–—][\s[(]*\d/.test(text.slice(found[0].length))) return undefined;
+  // `4/5` and `85 out of 100` are scores too, on another scale than the one asked for.
+  const [, scale = '10'] = /^[\s\])]*(?:\/|out of)[\s[(]*(\d+)/i.exec(text.slice(found[0].length)) ?? [];
+  if (Number(scale) === 0) return undefined;
+  return Math.max(1, Math.min(10, (Number(found[1]) * 10) / Number(scale)));
+}
+
 /**
  * Parse LLM response into JudgeResult.
- * 
+ *
+ * An answer without a score is never a pass: it gets the lowest score, 1.
+ *
  * @param responseText - Raw LLM response
  * @param output - Original output
  * @param expected - Original expected output
@@ -276,45 +292,32 @@ export function parseJudgeResponse(
   criteria: string | null,
   threshold: number
 ): JudgeResult {
-  let score = 5.0;
-  let reasoning = 'Unable to parse response';
+  let score: number | undefined;
+  const reasoning: string[] = [];
   const suggestions: string[] = [];
+  let field = '';
 
-  const lines = responseText.trim().split('\n');
-  let inSuggestions = false;
-
-  for (const rawLine of lines) {
+  for (const rawLine of responseText.split('\n')) {
     const line = rawLine.trim();
+    const match = FIELD.exec(line);
+    if (match) field = match[1].toLowerCase();
+    // What closes the bold of a label stands before its value.
+    const text = match ? match[2].replace(/^[\s*_`]+/, '').trim() : line;
 
-    if (line.startsWith('SCORE:')) {
-      try {
-        const scoreStr = line.replace('SCORE:', '').trim();
-        score = parseFloat(scoreStr);
-        // Clamp to valid range
-        score = Math.max(1.0, Math.min(10.0, score));
-      } catch {
-        // Keep default
-      }
-    } else if (line.startsWith('REASONING:')) {
-      reasoning = line.replace('REASONING:', '').trim();
-    } else if (line.startsWith('SUGGESTIONS:')) {
-      inSuggestions = true;
-      const rest = line.replace('SUGGESTIONS:', '').trim();
-      if (rest.toLowerCase() !== 'none' && rest) {
-        suggestions.push(rest);
-      }
-    } else if (inSuggestions && line.startsWith('-')) {
-      const suggestion = line.replace(/^-\s*/, '').trim();
-      if (suggestion && suggestion.toLowerCase() !== 'none') {
-        suggestions.push(suggestion);
-      }
+    if (field === 'score') {
+      if (match) score = readScore(match[2]) ?? score;
+    } else if (field === 'reasoning') {
+      if (text) reasoning.push(text);
+    } else if (field === 'suggestions' && (match || /^[-*]/.test(text))) {
+      const suggestion = text.replace(/^(-\s*|\*\s+)/, '');
+      if (suggestion && suggestion.toLowerCase() !== 'none') suggestions.push(suggestion);
     }
   }
 
   return {
-    score,
-    passed: score >= threshold,
-    reasoning,
+    score: score ?? 1,
+    passed: score !== undefined && score >= threshold,
+    reasoning: reasoning.join(' ') || 'Unable to parse response',
     output,
     expected: expected ?? undefined,
     criteria: criteria ?? undefined,
@@ -511,6 +514,7 @@ export class Judge implements JudgeProtocol {
         criteria: options.criteria ?? this.criteria ?? undefined,
         suggestions: [],
         timestamp: Date.now(),
+        metadata: { error: errorMessage },
       };
     }
   }

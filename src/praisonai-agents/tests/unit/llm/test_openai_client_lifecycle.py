@@ -56,6 +56,7 @@ def client():
 
 def test_sync_calls_across_loops_leave_no_orphan_aclose_task(client):
     errors = []
+    gc.collect()  # clients that earlier tests left would close on this test's loop
 
     async def call():
         asyncio.get_running_loop().set_exception_handler(

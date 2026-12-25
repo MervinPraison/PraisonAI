@@ -6,6 +6,8 @@ import { watchForDone } from './sse';
 import { withRetries } from './retry';
 import { activeTracer } from '../trace/active';
 import { isOpenAIHost } from './openaiClientOptions';
+import { toolsNeedResponses } from './openai-settings';
+import { KeptReasoning } from './kept-reasoning';
 
 interface ChatRequestOptions {
   signal?: AbortSignal;
@@ -27,6 +29,8 @@ type ChatAnswer = Omit<ChatCompletion, 'choices'> & {
   }>;
 };
 
+const reasoningOf = new WeakMap<ChatClient, KeptReasoning>();
+
 /** `<base URL> <model>` pairs that take tools only without reasoning. */
 const toolsNeedNoReasoning = new Set<string>();
 
@@ -35,6 +39,8 @@ const toolsNeedNoReasoning = new Set<string>();
  *
  * - a failed request is sent again as {@link withRetries} describes, not by the client;
  * - a stream always says how it finished (see {@link withFinishReason});
+ * - a model that takes tools only through the Responses API is asked there;
+ * - `reasoning_content` that came with an answer goes back with it in later requests;
  * - when the server refuses tools together with the model's default reasoning,
  *   the request is sent again with `reasoning_effort: "none"`, and later ones
  *   start with it. The refusal is a 400 with "Function tools with
@@ -73,17 +79,37 @@ function send(client: ChatClient, params: any, options?: ChatRequestOptions): Pr
   return withRetries(() => sendOnce(client, params, options), options);
 }
 
+/** Whether to use `/responses`: as the client says, else for OpenAI's own server when the model takes tools only there. */
+function usesResponses({ api, baseURL, responses }: ChatClient, { model, tools, messages }: any): boolean {
+  if (!responses || api) return Boolean(responses) && api === 'responses';
+  return toolsNeedResponses(model) && isOpenAIHost(baseURL)
+    && (tools?.length > 0 || messages.some((message: any) => message.tool_calls?.length > 0));
+}
+
 async function sendOnce(client: ChatClient, params: any, options?: ChatRequestOptions): Promise<any> {
+  if (usesResponses(client, params)) {
+    const { createResponse } = await import('./openai-responses');
+    return createResponse(client, params, { ...options, maxRetries: 0 });
+  }
+  let kept = reasoningOf.get(client);
+  if (!kept) reasoningOf.set(client, kept = new KeptReasoning());
+  // DeepSeek checks every earlier message, those of a restored chat too.
+  if (params.tools?.length) params = { ...params, messages: kept.addTo(params.messages, /^https?:\/\/[^/]*\bdeepseek\.com\b/i.test(client.baseURL)) };
   const request: any = client.chat.completions.create(params, { ...options, maxRetries: 0 });
-  if (!params.stream) return request;
+  if (!params.stream) {
+    const answer = await request;
+    const message = answer?.choices?.[0]?.message;
+    if (message?.reasoning_content) kept.keep(message, message.reasoning_content);
+    return answer;
+  }
   if (typeof request?.withResponse !== 'function') {
     const stream = await request;
     // A stand-in client has no response to watch; trust that its stream is whole.
     const endedWithDone = () => !(stream instanceof ChatStream) || stream.endedWithDone;
-    return withFinishReason(stream, endedWithDone, options?.signal);
+    return withFinishReason(stream, endedWithDone, kept, options?.signal);
   }
   const { data, response } = await request.withResponse();
-  return withFinishReason(data, watchForDone(response), options?.signal);
+  return withFinishReason(data, watchForDone(response), kept, options?.signal);
 }
 
 /**
@@ -94,13 +120,24 @@ async function sendOnce(client: ChatClient, params: any, options?: ChatRequestOp
 async function* withFinishReason(
   stream: AsyncIterable<any>,
   endedWithDone: () => boolean,
+  kept: KeptReasoning,
   signal?: AbortSignal
 ): AsyncGenerator<any, void, undefined> {
   let finished = false;
   let calledTools = false;
   let endedWithUsage = false;
+  let reasoning = '';
+  let content = '';
+  let firstCall: { id?: string } | undefined;
   for await (const chunk of stream) {
     const choice = chunk?.choices?.[0];
+    const delta = choice?.delta;
+    if (delta?.reasoning_content) reasoning += delta.reasoning_content;
+    if (reasoning) {
+      if (delta?.content) content += delta.content;
+      firstCall ??= delta?.tool_calls?.[0];
+      if (choice?.finish_reason) kept.keep({ content, tool_calls: firstCall && [firstCall] }, reasoning);
+    }
     if (choice?.finish_reason) finished = true;
     if (choice?.delta?.tool_calls?.length) calledTools = true;
     // The usage-only chunk is sent after the answer, so it marks the end too.

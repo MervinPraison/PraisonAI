@@ -23,37 +23,37 @@ This complements `PARITY.md`, which only tracks whether an export exists.
 
 | Surface | Params | Exact | camelCase | Alias | Flattened | Missing | Mismatches | Waived | TS-only / TS total |
 |---|---|---|---|---|---|---|---|---|---|
-| `Agent.__init__` | 42 | 29 | 8 | 2 | 3 | 0 | 8 | 8 | 14 / 62 |
-| `AgentTeam.__init__` | 24 | 20 | 3 | 0 | 0 | 1 | 1 | 2 | 3 / 26 |
+| `Agent.__init__` | 42 | 30 | 8 | 2 | 2 | 0 | 7 | 7 | 19 / 65 |
+| `AgentTeam.__init__` | 24 | 20 | 4 | 0 | 0 | 0 | 1 | 1 | 3 / 27 |
 | `Task.__init__` | 62 | 31 | 31 | 0 | 0 | 0 | 8 | 8 | 2 / 65 |
-| `Agent.start` | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 20 / 21 |
-| `Agent.chat` | 17 | 7 | 9 | 1 | 0 | 0 | 0 | 0 | 2 / 19 |
+| `Agent.start` | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 21 / 22 |
+| `Agent.chat` | 17 | 7 | 9 | 1 | 0 | 0 | 0 | 0 | 3 / 20 |
 | `AgentTeam.start` | 3 | 2 | 1 | 0 | 0 | 0 | 0 | 0 | 4 / 7 |
 | `Handoff.__init__` | 7 | 2 | 2 | 3 | 0 | 0 | 2 | 2 | 13 / 21 |
-| `LLM.__init__` | 26 | 8 | 16 | 1 | 0 | 1 | 1 | 2 | 1 / 26 |
+| `LLM.__init__` | 26 | 8 | 16 | 1 | 0 | 1 | 1 | 2 | 3 / 28 |
 | `Session.__init__` | 7 | 1 | 6 | 0 | 0 | 0 | 1 | 1 | 5 / 12 |
 | `tool()` | 13 | 5 | 7 | 1 | 0 | 0 | 3 | 3 | 4 / 17 |
 | `GoalEngineer.__init__` | 6 | 4 | 2 | 0 | 0 | 0 | 5 | 5 | 2 / 8 |
 | `DoomLoopDetector.__init__` | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 15 / 16 |
-| `EscalationPipeline.__init__` | 5 | 3 | 2 | 0 | 0 | 0 | 0 | 0 | 4 / 9 |
+| `EscalationPipeline.__init__` | 5 | 3 | 2 | 0 | 0 | 0 | 0 | 0 | 5 / 10 |
 | `ToolsetRegistry.register_toolset` | 5 | 5 | 0 | 0 | 0 | 0 | 0 | 0 | 0 / 5 |
 | `PraisonAIError.__init__` | 6 | 2 | 4 | 0 | 0 | 0 | 1 | 1 | 1 / 7 |
 | `FileTracker.__init__` | 1 | 0 | 1 | 0 | 0 | 0 | 0 | 0 | 0 / 1 |
 | `Knowledge.__init__` | 2 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 / 2 |
-| **Total (17 surfaces)** | 228 | 123 | 92 | 8 | 3 | 2 | 30 | 32 | 90 / 324 |
+| **Total (17 surfaces)** | 228 | 124 | 93 | 8 | 2 | 1 | 29 | 30 | 100 / 333 |
 
 ## Surfaces
 
 ### `Agent.__init__`
 
-- Python: `src/praisonai-agents/praisonaiagents/agent/agent.py:643`
-- TypeScript: `src/praisonai-ts/src/agent/simple.ts:199` (ctor `src/praisonai-ts/src/agent/simple.ts:1158`)
-- Counts: 42 python params: 29 exact, 8 camelCase, 2 alias, 3 flattened, 0 missing; 8 mismatches; 8 waived; 14 TS-only of 62
+- Python: `src/praisonai-agents/praisonaiagents/agent/agent.py:672`
+- TypeScript: `src/praisonai-ts/src/agent/simple.ts:228` (ctor `src/praisonai-ts/src/agent/simple.ts:1276`)
+- Counts: 42 python params: 30 exact, 8 camelCase, 2 alias, 2 flattened, 0 missing; 7 mismatches; 7 waived; 19 TS-only of 65
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
 |---|---|---|---|---|---|---|---|---|
 | `name` | positional | null | `Optional[str]` | exact | `name` | `this._generatedName = `Agent_${Math.random().toString(36).substr(2, 9)}`` | `string` | default mismatch (waived) |
-| `role` | positional | null | `Optional[str]` | exact | `role` | `config.goal \|\| config.backstory` | `string` | default mismatch (waived) |
+| `role` | positional | null | `Optional[str]` | exact | `role` | "Assistant" | `string` | default mismatch (waived) |
 | `goal` | positional | null | `Optional[str]` | exact | `goal` | `config.instructions` | `string` | default mismatch (waived) |
 | `backstory` | positional | null | `Optional[str]` | exact | `backstory` | `config.instructions` | `string` | default mismatch (waived) |
 | `instructions` | positional | null | `Optional[str]` | exact | `instructions` | unknown | `string` | default mismatch (waived) |
@@ -65,51 +65,51 @@ This complements `PARITY.md`, which only tracks whether an export exists.
 | `tools` | positional | null | `Optional[List[Any]]` | exact | `tools` | undefined | `AgentTools` | ok (type differs) |
 | `toolsets` | positional | null | `Optional[List[str]]` | exact | `toolsets` | undefined | `string[]` | ok |
 | `handoffs` | keyword | null | `Optional[List[Union['Agent', 'Handoff']]]` | exact | `handoffs` | undefined | `(Agent \| Handoff)[]` | ok |
-| `memory` | keyword | null | `Optional[Union[bool, str, 'MemoryConfig', Any]]` | exact | `memory` | undefined | `boolean \| string \| MemoryConfig \| AgentMemoryStore` | ok |
+| `memory` | keyword | null | `Optional[Union[bool, str, 'MemoryConfig', Any]]` | exact | `memory` | undefined | `boolean \| string \| AgentMemoryConfig \| AgentMemoryStore \| MemoryProtocol` | ok |
 | `knowledge` | keyword | null | `Optional[Union[bool, str, List[str], 'KnowledgeConfig', 'Knowledge']]` | exact | `knowledge` | undefined | `AgentKnowledgeInput` | ok (type differs) |
 | `planning` | keyword | false | `Optional[Union[bool, str, 'PlanningConfig']]` | exact | `planning` | false | `boolean \| string \| PlanningAgentConfig` | ok |
 | `reflection` | keyword | null | `Optional[Union[bool, str, 'ReflectionConfig']]` | exact | `reflection` | undefined | `boolean \| string \| Record<string, unknown>` | ok |
-| `rules` | keyword | null | `Optional[Union[bool, 'RulesConfig']]` | exact | `rules` | undefined | `boolean \| Rule[] \| RulesManagerConfig \| RulesManager` | ok |
+| `rules` | keyword | null | `Optional[Union[bool, 'RulesConfig']]` | exact | `rules` | undefined | `boolean \| Rule[] \| (RulesManagerConfig & ProjectInstructionsConfig) \| RulesManager` | ok |
 | `guardrails` | keyword | null | `Optional[Union[bool, str, Callable, 'GuardrailConfig']]` | exact | `guardrails` | undefined | `AgentGuardrailInput` | ok (type differs) |
 | `web` | keyword | null | `Optional[Union[bool, str, 'WebConfig']]` | exact | `web` | undefined | `boolean \| string \| AgentWebConfig` | ok |
 | `context` | keyword | null | `Optional[Union[bool, str, Dict[str, Any], 'ContextConfig', 'ContextManager']]` | exact | `context` | undefined | `boolean \| string \| ContextManagerConfig \| ContextManager` | ok |
 | `autonomy` | keyword | null | `Optional[Union[bool, str, Dict[str, Any], 'AutonomyConfig']]` | exact | `autonomy` | undefined | `boolean \| string \| Record<string, unknown>` | ok |
-| `output` | keyword | null | `Optional[Union[bool, str, Dict[str, Any], 'OutputConfig']]` | flattened | `verbose, markdown, stream` | verbose=`getEnv('PRAISON_VERBOSE') !== 'false'`, markdown=true, stream=true |  | default mismatch (waived) |
+| `output` | keyword | null | `Optional[Union[bool, str, Dict[str, Any], 'OutputConfig']]` | exact | `output` | undefined | `boolean \| string \| OutputConfig` | ok |
 | `execution` | keyword | null | `Optional[Union[bool, str, Dict[str, Any], 'ExecutionConfig']]` | flattened | `maxIterations, maxToolCallsPerTurn, maxBudget, onBudgetExceeded` | maxIterations=20, maxToolCallsPerTurn=10, maxBudget=undefined, onBudgetExceeded="stop" |  | ok |
 | `templates` | keyword | null | `Optional[Union[Dict[str, Any], 'TemplateConfig']]` | exact | `templates` | undefined | `Record<string, unknown>` | ok |
 | `caching` | keyword | null | `Optional[Union[bool, str, Dict[str, Any], 'CachingConfig']]` | flattened | `cache, cacheTTL` | cache=false, cacheTTL=3600 |  | default mismatch (waived) |
 | `hooks` | keyword | null | `Optional[Union[List[Any], Dict[str, Any], 'HooksConfig']]` | exact | `hooks` | undefined | `AgentHooksInput` | ok (type differs) |
-| `skills` | keyword | null | `Optional[Union[List[str], str, Dict[str, Any], 'SkillsConfig']]` | exact | `skills` | undefined | `string \| string[] \| SkillDiscoveryOptions \| SkillManager` | ok |
+| `skills` | keyword | null | `Optional[Union[List[str], str, Dict[str, Any], 'SkillsConfig']]` | exact | `skills` | undefined | `SkillsInput` | ok (type differs) |
 | `self_improve` | keyword | false | `Optional[Union[bool, str, 'SkillReviewProtocol']]` | camelCase | `selfImprove` | false | `boolean \| string \| Record<string, unknown>` | ok |
 | `approval` | keyword | null | `Optional[Union[bool, str, Dict[str, Any], 'ApprovalConfig', 'ApprovalProtocol']]` | exact | `approval` | undefined | `boolean \| ApprovalManager` | ok |
 | `tool_config` | keyword | null | `Optional[Union[bool, 'ToolConfig']]` | camelCase | `toolConfig` | undefined | `boolean \| Record<string, unknown>` | ok |
 | `learn` | keyword | null | `Optional[Union[bool, str, Dict[str, Any], 'LearnConfig']]` | exact | `learn` | undefined | `boolean \| string \| Record<string, unknown>` | ok |
 | `backend` | keyword | null | `Optional[Any]` | exact | `backend` | undefined | `unknown` | ok |
-| `run_on` | keyword | null | `Optional[Union['ManagedRuntime', str]]` | camelCase | `runOn` | undefined | `string \| Record<string, unknown>` | ok |
-| `tools_run_on` | keyword | null | `Optional[Union['ToolPlace', str, Any]]` | camelCase | `toolsRunOn` | undefined | `string \| Record<string, unknown>` | ok |
-| `runtime` | keyword | null | `Optional[Union[bool, str, Dict[str, Any], 'AgentRuntimeConfig', 'RuntimeConfig']]` | exact | `runtime` | undefined | `boolean \| string \| Record<string, unknown>` | ok |
+| `run_on` | keyword | null | `Optional[Union['ManagedRuntime', str]]` | camelCase | `runOn` | undefined | `string \| ManagedBackendLike \| Record<string, unknown>` | ok |
+| `tools_run_on` | keyword | null | `Optional[Union['ToolPlace', str, Any]]` | camelCase | `toolsRunOn` | undefined | `string \| ToolPlaceLike \| Record<string, unknown>` | ok |
+| `runtime` | keyword | null | `Optional[Union[bool, str, Dict[str, Any], 'AgentRuntimeConfig', 'RuntimeConfig']]` | exact | `runtime` | undefined | `boolean \| string \| Record<string, unknown> \| AgentRuntimeProtocol \| RuntimeConfig` | ok |
 | `interrupt_controller` | keyword | null | `Optional['InterruptController']` | alias | `signal` | undefined | `AbortSignal` | ok |
 | `tool_search` | keyword | false | `Optional[Union[bool, str, Dict[str, Any], 'ToolSearchConfig']]` | camelCase | `toolSearch` | false | `boolean \| string \| Record<string, unknown>` | ok |
 | `message_steering` | keyword | false | `Optional[Union[bool, 'MessageSteeringProtocol']]` | camelCase | `messageSteering` | false | `boolean \| Record<string, unknown>` | ok |
-| `sandbox` | keyword | null | `Optional[Union[bool, 'SandboxConfig']]` | exact | `sandbox` | undefined | `boolean \| Record<string, unknown>` | ok |
+| `sandbox` | keyword | null | `Optional[Union[bool, 'SandboxConfig']]` | exact | `sandbox` | undefined | `boolean \| string \| Record<string, unknown>` | ok |
 | `retry` | keyword | null | `Optional[Union[bool, Dict[str, Any], 'RetryBackoffConfig']]` | exact | `retry` | undefined | `boolean \| AgentRetryConfig` | ok |
 | `reasoning_effort` | keyword | null | `Optional[str]` | camelCase | `reasoningEffort` | undefined | `'off' \| 'minimal' \| 'low' \| 'medium' \| 'high' \| string` | ok |
 
-TS-only members: `config`, `pretty`?, `fetch`?, `outputSchema`?, `outputSchemaName`?, `toolFunctions`?, `db`?, `sessionId`?, `runId`?, `historyLimit`?, `autoRestore`?, `autoPersist`?, `telemetry`?, `maxGuardrailRetries`?
+TS-only members: `config`, `verbose`?, `pretty`?, `fetch`?, `markdown`?, `stream`?, `outputSchema`?, `outputSchemaName`?, `toolFunctions`?, `maxExecutionTime`?, `db`?, `sessionId`?, `runId`?, `attribution`?, `historyLimit`?, `autoRestore`?, `autoPersist`?, `telemetry`?, `maxGuardrailRetries`?
 
 ### `AgentTeam.__init__`
 
 - Python: `src/praisonai-agents/praisonaiagents/agents/agents.py:955`
-- TypeScript: `src/praisonai-ts/src/agent/team.ts:108` (ctor `src/praisonai-ts/src/agent/team.ts:449`)
+- TypeScript: `src/praisonai-ts/src/agent/team.ts:119` (ctor `src/praisonai-ts/src/agent/team.ts:470`)
 - Python aliases: PraisonAIAgents, Agents
-- Counts: 24 python params: 20 exact, 3 camelCase, 0 alias, 0 flattened, 1 missing; 1 mismatches; 2 waived; 3 TS-only of 26
+- Counts: 24 python params: 20 exact, 4 camelCase, 0 alias, 0 flattened, 0 missing; 1 mismatches; 1 waived; 3 TS-only of 27
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
 |---|---|---|---|---|---|---|---|---|
 | `agents` | positional | *required* |  | exact | `agents` | *required* | `Agent[]` | ok |
 | `tasks` | positional | null |  | exact | `tasks` | undefined | `AgentTeamTaskInput[]` | ok |
 | `process` | positional | "sequential" |  | exact | `process` | undefined | `AgentTeamProcess` | default mismatch (waived) |
-| `manager_llm` | positional | null |  | camelCase | `managerLlm` | undefined | `string` | ok |
+| `manager_llm` | positional | null |  | camelCase | `managerLlm` | undefined | `AgentModelInput` | ok |
 | `name` | positional | null | `Optional[str]` | exact | `name` | undefined | `string` | ok |
 | `variables` | positional | null | `Optional[Dict[str, Any]]` | exact | `variables` | undefined | `Record<string, unknown>` | ok |
 | `llm` | positional | null | `Optional[str]` | exact | `llm` | undefined | `string` | ok |
@@ -129,7 +129,7 @@ TS-only members: `config`, `pretty`?, `fetch`?, `outputSchema`?, `outputSchemaNa
 | `learn` | positional | null | `Optional[Any]` | exact | `learn` | undefined | `unknown` | ok |
 | `tools_run_on` | positional | null | `Optional[Any]` | camelCase | `toolsRunOn` | undefined | `unknown` | ok |
 | `run_on` | positional | null | `Optional[Any]` | camelCase | `runOn` | undefined | `unknown` | ok |
-| `manager_model` | positional | null | `Optional[str]` | missing |  |  |  | MISSING (waived) |
+| `manager_model` | positional | null | `Optional[str]` | camelCase | `managerModel` | undefined | `AgentModelInput` | ok (type differs) |
 
 TS-only members: `configOrAgents`, `verbose`?, `pretty`?
 
@@ -208,21 +208,21 @@ TS-only members: `expectedOutput`?, `dependencies`?
 
 ### `Agent.start`
 
-- Python: `src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1119`
-- TypeScript: `src/praisonai-ts/src/agent/simple.ts:2663`
-- Counts: 1 python params: 1 exact, 0 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 20 TS-only of 21
+- Python: `src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1118`
+- TypeScript: `src/praisonai-ts/src/agent/simple.ts:2866`
+- Counts: 1 python params: 1 exact, 0 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 21 TS-only of 22
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
 |---|---|---|---|---|---|---|---|---|
 | `prompt` | positional | null | `Optional[str]` | exact | `prompt` | undefined | `string` | ok |
 
-TS-only members: `previousResult`?, `onToken`?, `signal`?, `onEvent`?, `options`?, `temperature`?, `tools`?, `outputJson`?, `outputPydantic`?, `reasoningSteps`?, `stream`?, `taskName`?, `taskDescription`?, `taskId`?, `config`?, `forceRetrieval`?, `skipRetrieval`?, `attachments`?, `toolChoice`?, `seed`?
+TS-only members: `previousResult`?, `onToken`?, `signal`?, `onEvent`?, `options`?, `temperature`?, `tools`?, `outputJson`?, `outputPydantic`?, `reasoningSteps`?, `output`?, `stream`?, `taskName`?, `taskDescription`?, `taskId`?, `config`?, `forceRetrieval`?, `skipRetrieval`?, `attachments`?, `toolChoice`?, `seed`?
 
 ### `Agent.chat`
 
 - Python: `src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5267`
-- TypeScript: `src/praisonai-ts/src/agent/simple.ts:3892`
-- Counts: 17 python params: 7 exact, 9 camelCase, 1 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 2 TS-only of 19
+- TypeScript: `src/praisonai-ts/src/agent/simple.ts:4367`
+- Counts: 17 python params: 7 exact, 9 camelCase, 1 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 3 TS-only of 20
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
 |---|---|---|---|---|---|---|---|---|
@@ -244,12 +244,12 @@ TS-only members: `previousResult`?, `onToken`?, `signal`?, `onEvent`?, `options`
 | `seed` | positional | null | `Optional[int]` | exact | `seed` | undefined | `number` | ok |
 | `cancel_token` | positional | null | `Optional[Any]` | alias | `signal` | undefined | `AbortSignal` | ok |
 
-TS-only members: `previousResult`?, `options`?
+TS-only members: `previousResult`?, `options`?, `output`?
 
 ### `AgentTeam.start`
 
 - Python: `src/praisonai-agents/praisonaiagents/agents/agents.py:3055`
-- TypeScript: `src/praisonai-ts/src/agent/team.ts:1454`
+- TypeScript: `src/praisonai-ts/src/agent/team.ts:1514`
 - Counts: 3 python params: 2 exact, 1 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 4 TS-only of 7
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
@@ -263,7 +263,7 @@ TS-only members: `options`?, `returnResult`?, `signal`?, `rerun`?
 ### `Handoff.__init__`
 
 - Python: `src/praisonai-agents/praisonaiagents/agent/handoff.py:540`
-- TypeScript: `src/praisonai-ts/src/agent/handoff.ts:524` (ctor `src/praisonai-ts/src/agent/handoff.ts:744`)
+- TypeScript: `src/praisonai-ts/src/agent/handoff.ts:523` (ctor `src/praisonai-ts/src/agent/handoff.ts:745`)
 - Counts: 7 python params: 2 exact, 2 camelCase, 3 alias, 0 flattened, 0 missing; 2 mismatches; 2 waived; 13 TS-only of 21
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
@@ -281,8 +281,8 @@ TS-only members: `condition`?, `contextPolicy`?, `maxContextTokens`?, `maxContex
 ### `LLM.__init__`
 
 - Python: `src/praisonai-agents/praisonaiagents/llm/llm.py:935`
-- TypeScript: `src/praisonai-ts/src/llm/index.ts:243` (ctor `src/praisonai-ts/src/llm/index.ts:423`)
-- Counts: 26 python params: 8 exact, 16 camelCase, 1 alias, 0 flattened, 1 missing; 1 mismatches; 2 waived; 1 TS-only of 26
+- TypeScript: `src/praisonai-ts/src/llm/index.ts:245` (ctor `src/praisonai-ts/src/llm/index.ts:439`)
+- Counts: 26 python params: 8 exact, 16 camelCase, 1 alias, 0 flattened, 1 missing; 1 mismatches; 2 waived; 3 TS-only of 28
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
 |---|---|---|---|---|---|---|---|---|
@@ -313,7 +313,7 @@ TS-only members: `condition`?, `contextPolicy`?, `maxContextTokens`?, `maxContex
 | `max_iter` | positional | null | `Optional[int]` | camelCase | `maxIter` | undefined | `number` | ok |
 | `server_side_conversation` | positional | false | `bool` | missing |  |  |  | MISSING (waived) |
 
-TS-only members: `config`
+TS-only members: `config`, `api`?, `fallbackModels`?
 
 ### `Session.__init__`
 
@@ -336,7 +336,7 @@ TS-only members: `config`?, `id`?, `parent`?, `db`?, `ttl`?
 ### `tool()`
 
 - Python: `src/praisonai-agents/praisonaiagents/tools/decorator.py:264`
-- TypeScript: `src/praisonai-ts/src/tools/decorator.ts:62` (ctor `src/praisonai-ts/src/tools/decorator.ts:254`)
+- TypeScript: `src/praisonai-ts/src/tools/decorator.ts:62` (ctor `src/praisonai-ts/src/tools/decorator.ts:256`)
 - Counts: 13 python params: 5 exact, 7 camelCase, 1 alias, 0 flattened, 0 missing; 3 mismatches; 3 waived; 4 TS-only of 17
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
@@ -389,18 +389,18 @@ TS-only members: `maxIdenticalActions`?, `maxSimilarActions`?, `maxConsecutiveFa
 ### `EscalationPipeline.__init__`
 
 - Python: `src/praisonai-agents/praisonaiagents/escalation/pipeline.py:45`
-- TypeScript: `src/praisonai-ts/src/escalation/pipeline.ts:51` (ctor `src/praisonai-ts/src/escalation/pipeline.ts:103`)
-- Counts: 5 python params: 3 exact, 2 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 4 TS-only of 9
+- TypeScript: `src/praisonai-ts/src/escalation/pipeline.ts:66` (ctor `src/praisonai-ts/src/escalation/pipeline.ts:127`)
+- Counts: 5 python params: 3 exact, 2 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 5 TS-only of 10
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
 |---|---|---|---|---|---|---|---|---|
 | `config` | positional | null | `Optional[EscalationConfig]` | exact | `config` | undefined | `EscalationConfig \| EscalationConfigOptions \| null` | ok |
-| `agent` | positional | null | `Optional[Any]` | exact | `agent` | null | `EscalationAgent \| null` | ok |
+| `agent` | positional | null | `Optional[Any]` | exact | `agent` | null | `EscalationAgent \| Agent \| null` | ok |
 | `tools` | positional | null | `Optional[List[Any]]` | exact | `tools` | [] | `unknown[] \| null` | ok |
 | `checkpoint_service` | positional | null | `Optional[Any]` | camelCase | `checkpointService` | null | `CheckpointServiceLike \| null` | ok |
 | `on_stage_change` | positional | null | `Optional[Callable[[EscalationStage, EscalationStage], None]]` | camelCase | `onStageChange` | null | `StageChangeCallback \| null` | ok (type differs) |
 
-TS-only members: `options`?, `autonomousRunner`?, `observability`?, `doomLoopConfig`?
+TS-only members: `options`?, `autonomousRunner`?, `observability`?, `doomLoopConfig`?, `signal`?
 
 ### `ToolsetRegistry.register_toolset`
 
@@ -437,7 +437,7 @@ TS-only members: `options`?
 
 ### `FileTracker.__init__`
 
-- Python: `src/praisonai-agents/praisonaiagents/knowledge/indexing.py:400`
+- Python: `src/praisonai-agents/praisonaiagents/knowledge/indexing.py:401`
 - TypeScript: `src/praisonai-ts/src/knowledge/indexing.ts:627`
 - Counts: 1 python params: 0 exact, 1 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 0 TS-only of 1
 
@@ -449,8 +449,8 @@ TS-only members: none
 
 ### `Knowledge.__init__`
 
-- Python: `src/praisonai-agents/praisonaiagents/knowledge/knowledge.py:58`
-- TypeScript: `src/praisonai-ts/src/knowledge/knowledge.ts:166`
+- Python: `src/praisonai-agents/praisonaiagents/knowledge/knowledge.py:81`
+- TypeScript: `src/praisonai-ts/src/knowledge/knowledge.ts:205`
 - Counts: 2 python params: 2 exact, 0 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 0 TS-only of 2
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
@@ -470,9 +470,7 @@ TS-only members: none
 | `Agent.__init__.instructions` | TypeScript computes it across three branches -- the given value, else role/goal/backstory joined, else a fallback sentence -- so the extractor reports no single default rather than guessing. Python's None resolves the same way in its body. | praisonai-ts |  |  |
 | `Agent.__init__.model` | Both SDKs resolve the same default model when the caller omits it. OPENAI_MODEL_NAME precedes PRAISONAI_MODEL, followed by the same provider credential scan and fallback. | praisonai-ts |  |  |
 | `Agent.__init__.name` | TS generates `Agent_<random>`; Python leaves `name` None for an instruction-only agent and uses "Agent" otherwise. Neither is a stable contract (every unnamed Python agent collides on "Agent", and `Handoff` on a None-named Python agent raises AttributeError), and TS exposes no name-keyed lookup like Python's `AgentTeam.get_agent_details`. The one place the random name used to reach the model -- the handoff tool name -- is now sanitised by `defaultHandoffToolName`. | praisonai-ts |  |  |
-| `Agent.__init__.output` | Genuine divergence, newly visible: Python's output=None resolves the silent preset (verbose, markdown and stream all false) while TypeScript defaults markdown and stream to true and verbose to PRAISON_VERBOSE. Aligning them changes default behaviour for every existing caller, so it needs a product decision, not a quiet edit. Flattened rows were never compared until the comparator was fixed, which is why this sat unseen. | praisonai-ts |  |  |
 | `Agent.__init__.role` | Same value, resolved at a different moment. TS now stores `config.role \|\| 'Assistant'` in the constructor, matching Python's `self.role = role or "Assistant"`, so `agent.role` reads back the same string on both sides. The system-prompt TEXT built from role/goal/ backstory still differs between the two SDKs -- that is a separate, untracked gap, not covered by this waiver. | praisonai-ts |  |  |
-| `AgentTeam.__init__.manager_model` | Python-only spelling of manager_llm (D-10), added so the manager model is named like model=. TS already has `managerLlm`, the parity of manager_llm; a `managerModel` alias can follow if TS adopts the same naming. | praisonai-ts |  |  |
 | `AgentTeam.__init__.process` | TS treats an undefined process as sequential, the Python default. NOTE (verified, out of scope for this key): the accepted DOMAIN differs -- TS implements `process: "parallel"` with Promise.all, which Python rejects with a ValueError, and TS validates nothing, so a typo runs sequentially instead of raising. | praisonai-ts |  |  |
 | `GoalEngineer.__init__.auto_decompose` | The constructor only overrides `autoDecompose` when it is supplied; the default lives on GoalConfig, exactly as Python's None does. The extractor reports no default rather than inventing one, which is the correct reading. | praisonai-ts |  |  |
 | `GoalEngineer.__init__.max_criteria` | The constructor only overrides `maxCriteria` when it is supplied; the default lives on GoalConfig, exactly as Python's None does. The extractor reports no default rather than inventing one, which is the correct reading. | praisonai-ts |  |  |

@@ -4,11 +4,10 @@
  * Chat models take pictures, not video files, so VideoAgent sends frames.
  * Node only, and loaded only when a video is analysed.
  */
-import { execFile } from 'child_process';
 import { promises as fs } from 'fs';
-import * as os from 'os';
 import * as path from 'path';
 import { buildChildEnv } from '../../utils/child-env';
+import { nodeBuiltin } from '../../utils/node-builtin';
 
 export interface VideoFrame {
   /** Seconds from the start of the video. */
@@ -25,10 +24,13 @@ export interface VideoFrameOptions {
   maxDuration: number;
   /** Time limit in seconds. */
   timeout: number;
+  /** Return the sound as well. */
+  transcribeAudio?: boolean;
 }
 
 /** Runs ffmpeg and resolves with its log. `allowFailure` is for the probe, which always exits 1. */
-function ffmpeg(args: string[], timeoutMs: number, allowFailure = false): Promise<string> {
+async function ffmpeg(args: string[], timeoutMs: number, allowFailure = false): Promise<string> {
+  const { execFile } = await nodeBuiltin('child_process');
   return new Promise((resolve, reject) => {
     execFile(
       'ffmpeg',
@@ -51,11 +53,11 @@ function ffmpeg(args: string[], timeoutMs: number, allowFailure = false): Promis
   });
 }
 
-/** Frames spread evenly over the video (up to `maxDuration`), plus its length when known. */
+/** Frames spread evenly over the video (up to `maxDuration`), plus its length when known, and its sound (MP3) when asked for. */
 export async function extractVideoFrames(
   video: string,
   options: VideoFrameOptions
-): Promise<{ frames: VideoFrame[]; duration?: number }> {
+): Promise<{ frames: VideoFrame[]; duration?: number; sound?: Uint8Array }> {
   const deadline = Date.now() + options.timeout * 1000;
   const remaining = () => Math.max(1, deadline - Date.now());
 
@@ -71,7 +73,7 @@ export async function extractVideoFrames(
   // At least one frame, however short the video.
   const rate = Math.max(Math.min(options.frameRate, options.maxFrames / span), 1 / span);
 
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'praisonai-video-'));
+  const dir = await fs.mkdtemp(path.join((await nodeBuiltin('os')).tmpdir(), 'praisonai-video-'));
   try {
     await ffmpeg(
       [
@@ -90,7 +92,11 @@ export async function extractVideoFrames(
       timestamp: Math.round((index / rate) * 10) / 10,
       url: `data:image/jpeg;base64,${(await fs.readFile(path.join(dir, file))).toString('base64')}`,
     })));
-    return { frames, duration };
+    if (!options.transcribeAudio || !/Stream #.*Audio:/.test(log)) return { frames, duration };
+    // Speech needs no more than this, and services limit the size.
+    const soundFile = path.join(dir, 'sound.mp3');
+    await ffmpeg([...input, '-t', String(span), '-vn', '-ac', '1', '-ar', '16000', '-b:a', '48k', soundFile], remaining());
+    return { frames, duration, sound: await fs.readFile(soundFile) };
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
   }

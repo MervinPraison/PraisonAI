@@ -6,7 +6,7 @@
 
 import { randomUUID } from '../utils/uuid';
 import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
-import { CompactionStrategy } from './compaction-types';
+import { CompactionStrategy, type CompactionStrategyType } from './compaction-types';
 import type { ContextBudgetResult, ContextCompactionPolicyProtocol } from './policy';
 
 /**
@@ -54,6 +54,13 @@ export interface ContextManagerConfig {
      */
     policy?: ContextCompactionPolicyProtocol | null;
     /**
+     * How an agent shortens a long conversation, when no `policy` says it or to
+     * overrule it: "sliding_window" and "truncate" leave the oldest turns out,
+     * "summarize" also has the model write a summary that is sent in their
+     * place, and "drop_oldest_tools" begins with old tool results.
+     */
+    strategy?: CompactionStrategyType | 'summarize';
+    /**
      * Fraction (0-1) of the usable budget (maxTokens - reservedTokens) at
      * which `add()` compacts. Defaults to `policy.triggerAt` when a policy
      * is given; with neither, policy-driven compaction is off and only the
@@ -80,6 +87,8 @@ export interface RequestLimits {
     keepRecent: number;
     /** Leave out old tool calls and their results before anything else. */
     toolsFirst: boolean;
+    /** Send a summary in the place of the turns that are left out. */
+    summarize: boolean;
     charsPerToken: number;
 }
 
@@ -125,7 +134,7 @@ export class ContextManager {
     /** @internal The bounds of one request (Python: `ContextConfig` defaults). */
     requestLimits(): RequestLimits {
         const usable = this.maxTokens - this.reservedTokens;
-        const strategy = String(this.policy?.strategy ?? '').toLowerCase();
+        const { strategy } = this;
         return {
             // A small limit without its own reserve still has room for a conversation.
             usable: usable > 0 ? usable : Math.floor(this.maxTokens / 2),
@@ -133,8 +142,13 @@ export class ContextManager {
             target: this.config.historyRatio ?? this.policy?.targetUtilization ?? 0.6,
             keepRecent: this.config.keepRecentTurns ?? this.policy?.preserveLastNTurns ?? 0,
             toolsFirst: strategy === CompactionStrategy.DROP_OLDEST_TOOLS,
+            summarize: strategy === CompactionStrategy.SUMMARISE || strategy === 'summarize',
             charsPerToken: this.tokenRatio,
         };
+    }
+
+    private get strategy(): string {
+        return String(this.config.strategy ?? this.policy?.strategy ?? '').toLowerCase();
     }
 
     /**
@@ -207,10 +221,9 @@ export class ContextManager {
         const preserve = Math.max(0, this.policy?.preserveLastNTurns ?? 0);
         const nonSystem = this.items.filter(i => i.role !== 'system');
         const protectedIds = new Set(nonSystem.slice(nonSystem.length - preserve).map(i => i.id));
-        const strategy = this.policy ? String(this.policy.strategy).toLowerCase() : CompactionStrategy.TRUNCATE;
 
         const passes: Array<(item: ContextItem) => boolean> =
-            strategy === CompactionStrategy.DROP_OLDEST_TOOLS
+            this.strategy === CompactionStrategy.DROP_OLDEST_TOOLS
                 ? [(i) => i.role === 'tool', () => true]
                 : [() => true];
 

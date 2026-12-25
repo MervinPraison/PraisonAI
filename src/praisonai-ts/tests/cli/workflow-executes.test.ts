@@ -153,4 +153,49 @@ describe('workflow command actually executes', () => {
     expect(cPrompt).toContain('A-out');
     expect(cPrompt).not.toContain('B-out');
   });
+
+  it('reads quotes, blocks, comments and lists as YAML does', async () => {
+    startMock.mockResolvedValueOnce('A-out').mockResolvedValueOnce('B-out').mockResolvedValueOnce('C-out');
+    const code = await run(writeWorkflow(
+      `name: "Demo" # a comment\nagents:\n    writer:\n        instructions: |\n            You write.\n            Two lines.\n    editor: gpt-4o\n` +
+      `steps:\n- name: "a"\n  agent: "writer"\n  task: |\n    Compare: cats\n    and dogs\n- name: b\n  agent: editor\n  task: 'second: one'\n` +
+      `- name: c\n  agent: writer\n  task: third\n  depends_on:\n    - b\n`));
+    expect(code).toBe(0);
+    const agents = (Agent as unknown as jest.Mock).mock.calls.map(([config]) => config);
+    expect(agents[0].instructions.trim()).toBe('You write.\nTwo lines.');
+    expect(agents[1].llm).toBe('gpt-4o');
+    expect(startMock.mock.calls.map(([prompt]) => prompt)).toEqual([
+      'Compare: cats\nand dogs', 'A-out\n\nsecond: one', 'B-out\n\nthird',
+    ]);
+  });
+
+  it('reads quotes, comments, blocks of text and lists as YAML does', async () => {
+    startMock.mockResolvedValue('ok');
+    const code = await run(writeWorkflow(`name: Text
+agents:
+  w:
+    instructions: "Write well"  # style
+  short: gpt-4o
+steps:
+  - name: a
+    agent: w
+    task: "first"
+  - name: b
+    agent: short
+    task: |
+      one
+      two
+    depends_on:
+      - a
+`));
+    expect(code).toBe(0);
+    expect((Agent as unknown as jest.Mock).mock.calls.map(([config]) => config)).toMatchObject([{ instructions: 'Write well' }, { llm: 'gpt-4o' }]);
+    expect(startMock.mock.calls.map(([prompt]) => prompt)).toEqual(['first', 'ok\n\none\ntwo']);
+  });
+
+  it('rejects a dependency on a step that is not there', async () => {
+    const code = await run(writeWorkflow('steps:\n  - name: a\n    task: first\n    depends_on: [b]\n'));
+    expect(code).not.toBe(0);
+    expect(Agent).not.toHaveBeenCalled();
+  });
 });

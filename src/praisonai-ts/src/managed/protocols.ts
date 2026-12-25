@@ -61,22 +61,22 @@ export interface ManagedBackendProtocol {
    * model, name, ...) without recreating it.
    * @param kwargs Fields to update.
    */
-  updateAgent?(kwargs?: ManagedBackendKwargs): void;
+  updateAgent?(kwargs?: ManagedBackendKwargs): void | Promise<void>;
 
   /**
    * Send a user interrupt to the active session (equivalent to the
    * `user.interrupt` event in the Anthropic API).
    */
-  interrupt?(): void;
+  interrupt?(): void | Promise<void>;
 
   /** Retrieve the current managed session's metadata and usage. */
-  retrieveSession?(): Record<string, any>;
+  retrieveSession?(): Record<string, any> | Promise<Record<string, any>>;
 
   /**
    * List sessions for the current agent.
    * @param kwargs Provider-specific filters (limit, status, ...).
    */
-  listSessions?(kwargs?: ManagedBackendKwargs): Array<Record<string, any>>;
+  listSessions?(kwargs?: ManagedBackendKwargs): Array<Record<string, any>> | Promise<Array<Record<string, any>>>;
 }
 
 /**

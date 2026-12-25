@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import copy
 import hashlib
 import inspect
 import logging
@@ -359,8 +360,8 @@ def _routing_bot_account(bot: Any) -> Optional[str]:
 def _delivery_text_digest(text: str) -> str:
     """Short, stable digest of a delivery body for idempotency keys.
 
-    Issue #2624: the scheduler/hook delivery callbacks receive only the target
-    and text (not the job id), so a crash-and-resume that re-fires the *same*
+    Issue #2624: hook replies and scheduler notices carry only the target and
+    text (no run key), so a crash-and-resume that re-fires the *same*
     result to the *same* target produces the same key and is deduplicated by
     the router's bounded LRU, preventing a double-post. A genuinely different
     result (different text) yields a different key and is delivered.
@@ -1699,6 +1700,10 @@ class WebSocketGateway:
         # "already sent". Lazily built (see ``scheduled_outbox``) so the SQLite
         # cost is only paid when a scheduled/proactive delivery occurs.
         self._scheduled_outbox: Optional[Any] = None
+        # A row has one sender at a time: the delivery that added it, or the
+        # background drain of its channel.
+        self._outbox_own_keys: Set[str] = set()
+        self._outbox_busy_channels: Set[str] = set()
         self._routing_rules: Dict[str, Dict[str, str]] = {}  # channel_name -> {context -> agent_id}
         self._routing_bindings: Dict[str, List[Any]] = {}  # channel_name -> [RouteBinding] (Issue #2225)
         # channel_name -> (config, ch_cfg) for channels that opt into shell
@@ -8145,11 +8150,14 @@ class WebSocketGateway:
         if self._scheduled_outbox is not None:
             return self._scheduled_outbox
         try:
-            from pathlib import Path
             from praisonai_bot.bots import OutboundQueue
+            from praisonai_bot.bots._resilience import BackoffPolicy
+            from praisonai_bot.scheduler._handoff import outbox_path
 
+            # Every tick drains this queue for hours. A send that times out may
+            # still have arrived, so a failing row is tried ever less often.
             self._scheduled_outbox = OutboundQueue(
-                Path.home() / ".praisonai" / "state" / "gateway_outbox.sqlite"
+                outbox_path(), backoff=BackoffPolicy(max_ms=15 * 60_000),
             )
         except Exception as e:  # pragma: no cover - defensive import/build guard
             logger.debug(
@@ -9160,6 +9168,8 @@ class WebSocketGateway:
             "clients": len(self._clients),
             "channels": channel_status,
             "last_inbound_at": self._last_inbound_ts,
+            # Other processes may add to ``scheduled_outbox``: the tick drains it.
+            "accepts_scheduled_results": self._scheduler_ticks() and not self._draining,
         }
 
         # Issue #3518: expose a single, unified degraded-owner surface so an
@@ -9472,6 +9482,7 @@ class WebSocketGateway:
 
     async def _deliver_scheduled_result(
         self, delivery: Any, text: str, authored_by: str = "agent",
+        run_key: Optional[str] = None,
     ) -> bool:
         """Route a scheduled job result to the correct channel bot.
 
@@ -9485,8 +9496,11 @@ class WebSocketGateway:
             text: The agent response to deliver.
             authored_by: ``"agent"`` or ``"external"`` (non-agent text such as
                 command stdout); decides the seeded mirror role (#5928).
+            run_key: Names the job run that produced ``text``. Each run is sent
+                once, whatever its text. Without it, equal text counts as a repeat.
         """
         from praisonai_bot.bots._provenance import delivery_sender
+        from praisonai_bot.bots.delivery import _read_channel_id
 
         channel = self._delivery_channel(delivery)
         channel_id = getattr(delivery, "channel_id", "") or ""
@@ -9497,14 +9511,20 @@ class WebSocketGateway:
             logger.warning("Delivery target missing channel or channel_id, skipping")
             return False
 
+        # The reply session below is looked up under today's form of the id.
+        read_id = _read_channel_id(self._resolve_channel_bot(channel), channel_id)
+        if read_id != channel_id:
+            delivery = copy.copy(delivery)
+            delivery.channel_id = channel_id = read_id
+
         router = self.delivery_router
         if router is not None:
             # Route through the resilient router (issue #2624): token-bucket
             # throttle + LRU idempotency dedup + dead-target skip/self-heal.
             # ``session_id`` (``cron_<job.id>`` for scheduled runs) is folded
             # into the idempotency key so a crash-and-resume that re-fires the
-            # same job result to the same target is deduplicated in-process.
-            idem = (
+            # same job run to the same target is deduplicated in-process.
+            idem = f"sched:{run_key}" if run_key else (
                 f"sched:{channel}:{channel_id}:{session_id or ''}:"
                 f"{_delivery_text_digest(text)}"
             )
@@ -9655,7 +9675,22 @@ class WebSocketGateway:
         crash time it is reconciled/re-sent per the outbox's at-least-once
         contract. The router stays the sender so the token-bucket throttle,
         dead-target suppression, and LRU still apply on top of durability.
+
+        Only this row is sent here. The scheduler tick sends the others, so a
+        backlog for a slow channel does not hold up this delivery.
         """
+        self._outbox_own_keys.add(idem)
+        try:
+            return await self._send_own_row(
+                outbox, router, route, text, idem, category, identity, source,
+            )
+        finally:
+            self._outbox_own_keys.discard(idem)
+
+    async def _send_own_row(
+        self, outbox: Any, router: Any, route: str, text: str, idem: str,
+        category: Optional[str], identity: Optional[str], source: Optional[str],
+    ) -> bool:
         try:
             await outbox.enqueue(
                 idempotency_key=idem,
@@ -9675,26 +9710,10 @@ class WebSocketGateway:
                 category=category, identity=identity, _delivery_source=source,
             )
 
-        # The ``scheduled_outbox`` is a single shared queue, so ``drain`` may
-        # process rows other than the one we just enqueued. The sender must use
-        # each *row's own* idempotency key (carried in its payload) rather than
-        # this call's ``idem`` — otherwise an older row would be sent under our
-        # key, poisoning the router's LRU so our real row is later suppressed as
-        # a duplicate and lost. Fall back to the row's ``target`` for any legacy
-        # payload written before this field existed.
-        async def _send(target: str, payload: Dict[str, Any], checkpoint) -> bool:
-            return await router.deliver(
-                target,
-                payload.get("text", ""),
-                idempotency_key=payload.get("idempotency_key") or target,
-                category=payload.get("category"),
-                identity=payload.get("identity"),
-                _outbox_progress=(payload, checkpoint),
-                _delivery_source=payload.get("source"),
-            )
-
         try:
-            await outbox.drain(_send, _checkpoint=True)
+            if not self._scheduler_ticks():  # nobody else sends the backlog
+                await self._drain_scheduled_outbox()
+            await self._drain_outbox(outbox, router, lambda row: row.idempotency_key == idem)
         except Exception as e:  # pragma: no cover - defensive
             logger.debug(
                 "Outbox drain failed for %s, falling back to router: %s",
@@ -9712,6 +9731,69 @@ class WebSocketGateway:
         # and a re-fired job whose original already landed (suppressed duplicate,
         # issue #3231); any other status is a genuine miss for this key.
         return outbox.status_for(idem) == "sent"
+
+    def _scheduler_ticks(self) -> bool:
+        return self._scheduler_task is not None and not self._scheduler_task.done()
+
+    async def _drain_outbox(
+        self, outbox: Any, router: Any, accept: Callable[[Any], bool],
+    ) -> None:
+        """Send every accepted row that is due, each under its own key."""
+        # The sender must use each *row's own* idempotency key (carried in its
+        # payload): a row sent under another key would poison the router's LRU,
+        # so the row that owns the key is later suppressed as a duplicate and
+        # lost. Fall back to the row's ``target`` for any legacy payload written
+        # before this field existed.
+        async def _send(target: str, payload: Dict[str, Any], checkpoint) -> bool:
+            return await router.deliver(
+                target,
+                payload.get("text", ""),
+                idempotency_key=payload.get("idempotency_key") or target,
+                category=payload.get("category"),
+                identity=payload.get("identity"),
+                _outbox_progress=(payload, checkpoint),
+                _delivery_source=payload.get("source"),
+            )
+
+        await outbox.drain(_send, _checkpoint=True, _accept=accept)
+
+    async def _drain_scheduled_outbox(self) -> None:
+        """Send results left by other processes and retry earlier failures.
+
+        Channels are drained side by side, so a slow one holds up only itself.
+        One that an earlier call still drains is skipped. The router logs failed
+        sends.
+        """
+        from praisonai_bot.scheduler._handoff import outbox_path
+
+        def channel_of(row: Any) -> str:
+            return row.target.split(":", 1)[0].lower()
+
+        async def drain(channel: str) -> None:
+            if channel in self._outbox_busy_channels:
+                return
+            self._outbox_busy_channels.add(channel)
+            try:
+                await self._drain_outbox(
+                    outbox, router,
+                    lambda row: channel_of(row) == channel
+                    and row.idempotency_key not in self._outbox_own_keys,
+                )
+            except Exception:
+                logger.exception("Could not send queued scheduled results to %s", channel)
+            finally:
+                self._outbox_busy_channels.discard(channel)
+
+        try:
+            if self._scheduled_outbox is None and not outbox_path().exists():
+                return
+            router, outbox = self.delivery_router, self.scheduled_outbox
+            if router is None or outbox is None:
+                return
+            channels = {channel_of(row) for row in outbox._get_pending_entries()}
+            await asyncio.gather(*map(drain, channels))
+        except Exception:
+            logger.exception("Could not send queued scheduled results")
 
     def _build_run_policy(self) -> Optional[Any]:
         """Construct the unattended-run safety policy for scheduled jobs.
@@ -9892,6 +9974,18 @@ class WebSocketGateway:
             # ending the task — otherwise scheduling would silently stop for
             # good while chat channels keep the gateway looking healthy.
             failures = 0
+            # The outbox is drained beside the jobs, never before them: a send
+            # that waits for a timeout must not delay a job, nor a long job a send.
+            drains: Set[asyncio.Task] = set()
+
+            async def _keep_draining() -> None:
+                while True:
+                    task = asyncio.create_task(self._drain_scheduled_outbox())
+                    drains.add(task)
+                    task.add_done_callback(drains.discard)
+                    await asyncio.sleep(interval)
+
+            drainer = asyncio.create_task(_keep_draining())
             try:
                 while True:
                     try:
@@ -9911,6 +10005,9 @@ class WebSocketGateway:
                     )
             except asyncio.CancelledError:
                 pass
+            finally:
+                for task in (drainer, *drains):
+                    task.cancel()
 
         self._scheduler_task = asyncio.create_task(_run())
         logger.info("Scheduler tick started (interval=%ss)", interval)
@@ -11277,7 +11374,8 @@ class WebSocketGateway:
             # old "accepts messages from everyone" text was misleading.
             if not config.allowed_users:
                 self._warn_empty_allowlist(
-                    channel_name, config.unknown_user_policy, bool(config.allowed_channels))
+                    channel_name, config.unknown_user_policy, bool(config.allowed_channels),
+                    channel_type)
 
             try:
                 bot = self._create_bot(channel_type, token, default_agent, config, ch_cfg)
@@ -11406,7 +11504,8 @@ class WebSocketGateway:
 
     @staticmethod
     def _warn_empty_allowlist(
-        channel_name: str, unknown_user_policy: str, listed_chats_only: bool = False
+        channel_name: str, unknown_user_policy: str, listed_chats_only: bool = False,
+        channel_type: str = "",
     ) -> None:
         """Emit an accurate startup warning for an empty ``allowed_users``.
 
@@ -11415,7 +11514,11 @@ class WebSocketGateway:
         DROPS inbound DMs from unpaired/unknown users. The warning now reflects
         the effective policy so operators aren't left debugging a "broken" bot.
         """
+        from praisonai_bot.bots._channel_access import lacks_pairing
+
         policy = (unknown_user_policy or "deny").lower()
+        if policy == "pair" and lacks_pairing(channel_type):
+            return  # the adapter reports who is answered (``pairing_note``)
         if policy == "allow":
             logger.warning(
                 "Channel %r has no allowed_users and unknown_user_policy=allow "
@@ -11433,10 +11536,11 @@ class WebSocketGateway:
             logger.warning(
                 "Channel %r has no allowed_users and unknown_user_policy=deny "
                 "— inbound messages from unpaired users will be SILENTLY DROPPED. "
-                "Set allowed_users, configure pairing (unknown_user_policy: pair), "
-                "or open DMs (unknown_user_policy: allow). "
+                "Set allowed_users, %sor open DMs (unknown_user_policy: allow). "
                 "Re-run `praisonai onboard` to configure.",
                 channel_name,
+                "" if lacks_pairing(channel_type)
+                else "configure pairing (unknown_user_policy: pair), ",
             )
 
     def _enable_stt(self, bot: Any, config: Any) -> None:
@@ -13383,7 +13487,8 @@ class WebSocketGateway:
         # Warn if no allowlist is configured (Issue #2855: deny-aware message).
         if not config.allowed_users:
             self._warn_empty_allowlist(
-                channel_name, config.unknown_user_policy, bool(config.allowed_channels))
+                channel_name, config.unknown_user_policy, bool(config.allowed_channels),
+                channel_type)
         
         # Create the bot using the same pattern as start_channels
         try:

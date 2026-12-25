@@ -9,6 +9,8 @@
  * - Condition evaluation
  */
 
+import { matchesRegex } from '../utils/matches-regex';
+
 // ============================================================================
 // Condition Protocol
 // ============================================================================
@@ -56,7 +58,7 @@ export class DictCondition implements ConditionProtocol {
       if (typeof expectedValue === 'function') {
         results.push(expectedValue(actualValue));
       } else if (expectedValue instanceof RegExp) {
-        results.push(expectedValue.test(String(actualValue)));
+        results.push(matchesRegex(expectedValue, actualValue));
       } else {
         results.push(actualValue === expectedValue);
       }

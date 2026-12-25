@@ -611,7 +611,7 @@ class TestCli:
         assert len({s.key for s in catalogue.surfaces}) == len(catalogue.surfaces), 'duplicate surface keys'
         rules = C.load_rules()
         assert rules.aliases['Agent.__init__']['base_url'] == 'baseURL'
-        assert rules.flattened['Agent.__init__']['output'].fields == ['verbose', 'markdown', 'stream']
+        assert rules.flattened['Agent.__init__']['caching'].fields == ['cache', 'cacheTTL']
         assert (None, 'undefined') in rules.default_equivalences
         # NOTE: this test asserts only that the YAML says what the YAML says,
         # which is why eight dead entries survived in it. The check with teeth

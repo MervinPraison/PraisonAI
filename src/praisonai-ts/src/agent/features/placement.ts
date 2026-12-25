@@ -16,12 +16,11 @@
  * mean anything, and gets an error naming the parameter the caller wanted.
  * That validation is ported verbatim from `resolve_placement`.
  *
- * Neither a hosted runtime nor a remote sandbox ships in this package (they
- * are provider integrations), so both are resolved through registries a host
- * fills in — {@link registerManagedRuntime} and {@link registerToolPlace}.
- * An unregistered name fails loudly at construction with the same
- * "install the integration" shape Python uses, instead of running the agent
- * on the wrong machine.
+ * The built-in ones (`anthropic` for a whole agent; `docker`, `daytona`, `e2b`
+ * and `modal` for tools) are loaded when first used. A host adds others with
+ * {@link registerManagedRuntime} and {@link registerToolPlace}. An unregistered
+ * name fails loudly at construction, instead of running the agent on the wrong
+ * machine.
  */
 
 /** A managed runtime that can host an entire agent loop (Python `ManagedBackendProtocol`). */
@@ -32,6 +31,20 @@ export interface ManagedBackendLike {
   stream?(prompt: unknown, options?: Record<string, unknown>): AsyncIterable<string>;
   /** Optional id of the managed session, linked into the agent's session store. */
   managedSessionId?: string;
+  /** The same backend with a conversation of its own, for servers that answer many callers. */
+  fork?(): ManagedBackendLike;
+  /** Told what the agent that was given this backend is, to fill in what its own config leaves out. */
+  startFrom?(agent: ManagedRuntimeDefaults): void;
+}
+
+/** What `runOn: '<name>'` knows of the agent, for the runtime to start from. */
+export interface ManagedRuntimeDefaults {
+  name?: string;
+  instructions?: string;
+  /** Only when the caller chose one. */
+  model?: string;
+  /** Whether the agent has tools of its own, which a hosted loop cannot call. */
+  hasTools?: boolean;
 }
 
 /**
@@ -60,10 +73,12 @@ export const LOCAL_TOOL_PLACE: ToolPlaceLike = Object.freeze({
   },
 });
 
-const managedRuntimes = new Map<string, () => ManagedBackendLike>();
+const managedRuntimes = new Map<string, (defaults?: ManagedRuntimeDefaults) => ManagedBackendLike>([
+  ['anthropic', (defaults) => hostedOnAnthropic(defaults)],
+]);
 const toolPlaces = new Map<string, () => ToolPlaceLike>([
   ['local', () => builtinToolPlace('local')],
-  ['docker', () => builtinToolPlace('docker')],
+  ...(['docker', 'daytona', 'e2b', 'modal'] as const).map((name): [string, () => ToolPlaceLike] => [name, () => builtinToolPlace(name)]),
 ]);
 
 /**
@@ -71,7 +86,7 @@ const toolPlaces = new Map<string, () => ToolPlaceLike>([
  * loads the real one when a tool first needs it, through a dynamic import, so
  * nothing of compute/ is on the static graph that a phone or browser loads.
  */
-function builtinToolPlace(placeName: 'local' | 'docker') {
+function builtinToolPlace(placeName: 'local' | 'docker' | 'daytona' | 'e2b' | 'modal') {
   const commands: Record<string, string> = {};
   let real: Promise<import('../../compute/tool-place').ComputeToolPlace> | undefined;
   return {
@@ -91,11 +106,51 @@ function builtinToolPlace(placeName: 'local' | 'docker') {
   };
 }
 
+/** `runOn: 'anthropic'`: the managed agent, loaded by the first turn so that it stays off the agent's own graph. */
+function hostedOnAnthropic({ name, instructions, model, hasTools }: ManagedRuntimeDefaults = {}) {
+  if (hasTools) {
+    console.warn(
+      "[praisonai] runOn: 'anthropic' runs the whole agent there, so the agent's own tools are not used. " +
+      "Pass backend: new HostedAgent({ config: { tools }, onCustomTool }) from 'praisonai/managed/anthropic' to offer them."
+    );
+  }
+  type Hosted = import('../../managed/anthropic').AnthropicManagedAgent;
+  const lazy = (load: () => Promise<Hosted>) => {
+    let real: Promise<Hosted> | undefined;
+    const backend = {
+      managedSessionId: undefined as string | undefined,
+      /** The `AnthropicManagedAgent` itself, for its sessions and ids. */
+      load: () => (real ??= load()),
+      async execute(prompt: unknown, options?: Record<string, unknown>): Promise<string> {
+        const hosted = await backend.load();
+        try {
+          return await hosted.execute(String(prompt), options);
+        } finally {
+          backend.managedSessionId = hosted.sessionId;
+        }
+      },
+      async *stream(prompt: unknown, options?: Record<string, unknown>): AsyncGenerator<string, void, undefined> {
+        const hosted = await backend.load();
+        try {
+          yield* hosted.stream(String(prompt), options);
+        } finally {
+          backend.managedSessionId = hosted.sessionId;
+        }
+      },
+      fork: (): ManagedBackendLike => lazy(async () => (await backend.load()).fork()),
+    };
+    return backend;
+  };
+  return lazy(async () => new (await import('../../managed/anthropic')).AnthropicManagedAgent({
+    instructions, config: { name, model: model?.replace(/^anthropic\//, '') },
+  }));
+}
+
 /**
  * Register a runtime that `runOn: "<name>"` may name (Python's backend
  * entry-point registry, which the wrapper package fills in).
  */
-export function registerManagedRuntime(name: string, factory: () => ManagedBackendLike): void {
+export function registerManagedRuntime(name: string, factory: (defaults?: ManagedRuntimeDefaults) => ManagedBackendLike): void {
   managedRuntimes.set(name.toLowerCase(), factory);
 }
 
@@ -160,6 +215,8 @@ export interface ResolvePlacementInput {
   runOn?: unknown;
   toolsRunOn?: unknown;
   backend?: unknown;
+  /** What a runtime named by `runOn` starts from. */
+  defaults?: ManagedRuntimeDefaults;
 }
 
 /**
@@ -251,11 +308,13 @@ export function resolvePlacement(input: ResolvePlacementInput): Placement {
       );
     }
     placement.backend = backend;
+    if (input.defaults) backend.startFrom?.(input.defaults);
   } else if (runOn !== undefined && runOn !== null) {
     if (isManagedBackendLike(runOn)) {
       placement.backend = runOn;
+      if (input.defaults) runOn.startFrom?.(input.defaults);
     } else {
-      placement.backend = managedRuntimes.get(runOnName as string)!();
+      placement.backend = managedRuntimes.get(runOnName as string)!(input.defaults);
     }
   }
 
@@ -291,6 +350,8 @@ export interface BackendDelegationOptions {
   skipRetrieval?: boolean;
   attachments?: readonly string[];
   toolChoice?: string;
+  /** Aborts when the turn is cancelled or out of time. The turn ends then, whether the backend stops or not. */
+  signal?: AbortSignal;
 }
 
 /**

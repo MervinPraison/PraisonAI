@@ -4,6 +4,7 @@
  */
 
 import { SandboxExecutor, createSandboxExecutor, CommandValidator, type SandboxMode } from '../features/sandbox-executor';
+import { fail } from '../output/errors';
 import { printPlainHelp } from '../output/help';
 
 export async function execute(args: string[], options: Record<string, unknown>): Promise<void> {
@@ -29,8 +30,7 @@ export async function execute(args: string[], options: Record<string, unknown>):
 async function handleExec(args: string[], options: Record<string, unknown>, isJson: boolean): Promise<void> {
   const command = args.join(' ');
   if (!command) {
-    console.error('Error: Command is required');
-    process.exit(1);
+    fail('Command is required', isJson);
   }
 
   const mode = (options.mode as SandboxMode) || 'basic';
@@ -61,8 +61,7 @@ async function handleExec(args: string[], options: Record<string, unknown>, isJs
 async function handleCheck(args: string[], isJson: boolean): Promise<void> {
   const command = args.join(' ');
   if (!command) {
-    console.error('Error: Command is required');
-    process.exit(1);
+    fail('Command is required', isJson);
   }
 
   const validator = new CommandValidator();
@@ -78,6 +77,7 @@ async function handleCheck(args: string[], isJson: boolean): Promise<void> {
       console.log(`  Reason: ${result.reason}`);
     }
   }
+  if (!result.valid) process.exitCode = 1;
 }
 
 async function handleMode(args: string[], isJson: boolean): Promise<void> {
