@@ -158,6 +158,11 @@ def leave_turn():
         _active_turn_cancel.set((turn[0], None))
 
 
+def _stopped_inside(exc):
+    """Whether ``exc`` ended an agent's turn midway, so that its tools may have run already."""
+    return isinstance(exc, InterruptedError) or getattr(exc, "target_started", False) is True
+
+
 def _raised_retry_verdict(exc):
     """``_praison_retryable`` value for a tool body that raised (D-03).
 
@@ -167,6 +172,8 @@ def _raised_retry_verdict(exc):
     None: any other failure; counts toward the breaker, runs once and is
     reported to the model.
     """
+    if _stopped_inside(exc):
+        return None
     if isinstance(exc, (TimeoutError, ConnectionError)) or any(
             "Timeout" in c.__name__ or "Connection" in c.__name__
             for c in type(exc).__mro__):
@@ -177,7 +184,7 @@ def _raised_retry_verdict(exc):
 def _raised_error(exc, message):
     """The error dict for a tool body that raised ``exc``."""
     error = {"error": message, "_praison_retryable": _raised_retry_verdict(exc)}
-    if isinstance(exc, InterruptedError):
+    if _stopped_inside(exc):
         error["interrupted"] = True
     return error
 
@@ -5419,7 +5426,7 @@ class ToolExecutionMixin:
         """
         # A turn that was stopped inside the tool may have run tools of its own, and
         # its limit is spent, although its message says "timeout".
-        if isinstance(exception, InterruptedError) or (
+        if _stopped_inside(exception) or (
                 isinstance(error_dict, dict) and error_dict.get("interrupted") is True):
             return "interrupted"
 

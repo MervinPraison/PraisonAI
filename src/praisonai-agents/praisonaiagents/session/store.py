@@ -1646,11 +1646,18 @@ class DefaultSessionStore:
             for index, message in enumerate(messages)
         ]
 
+        return self._append_rows(session_id, rows, metadata, error_label="add messages to session")
+
+    def _append_rows(
+        self, session_id: str, rows: List["SessionMessage"],
+        metadata: Optional[Dict[str, Any]] = None, *, error_label: str,
+    ) -> bool:
+        """Append ``rows`` and merge ``metadata`` in one locked write, then mirror the rows."""
         def _apply(session: SessionData) -> None:
             session.messages.extend(rows)
-            self._merge_metadata(session, metadata)
+            self._merge_metadata(session, metadata or {})
 
-        if not self._modify_session_locked(session_id, _apply, error_label="add messages to session"):
+        if not self._modify_session_locked(session_id, _apply, error_label=error_label):
             return False
         self._mirror_append(session_id, rows)
         return True
