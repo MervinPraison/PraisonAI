@@ -334,3 +334,23 @@ def test_a_failed_model_request_is_a_failed_run(schedule, world):
     scheduler = schedule(world.agent(), timeout=None)
     assert (scheduler._failure_count, scheduler._success_count) == (1, 0)
     assert world.requests >= 3
+
+
+@pytest.mark.parametrize("other_status", [200, 403])
+def test_a_failed_run_reports_its_own_error_although_another_run_overlaps(schedule, world, other_status):
+    """The other run starts before this one is judged. It resets or replaces the agent's last error."""
+    class Overlapped(Agent):
+        async def astart(self, prompt, **kwargs):
+            world.status = 401
+            result = await super().astart(prompt, **kwargs)
+            world.status, world.tool_hangs = other_status, False
+            other = threading.Thread(target=lambda: asyncio.run(Agent.astart(self, "another task")))
+            other.start()
+            other.join()
+            assert "401" not in str(self._last_error)
+            return result
+
+    failures = []
+    scheduler = schedule(world.agent(Overlapped), timeout=None, on_failure=failures.append)
+    assert (scheduler._failure_count, scheduler._success_count) == (1, 0)
+    assert "401" in str(failures[0])

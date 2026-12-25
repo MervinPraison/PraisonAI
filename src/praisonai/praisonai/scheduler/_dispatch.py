@@ -4,16 +4,21 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from typing import Any
+from typing import Any, Dict, Sequence
 
 
-def _finished(agent: Any, result: Any) -> Any:
+def _finished(agent: Any, result: Any, turns: Sequence[Dict[str, Any]]) -> Any:
     """Return ``result``, or raise if it reports a run that has neither success nor an answer.
 
     ``InterruptedError`` is never retried: such a run may have used its tools or spent its limit.
+    ``turns`` is the record of this run; ``_last_error`` may be that of an overlapping one.
     """
-    if result is None and isinstance(failed := getattr(agent, "_last_error", None), Exception):
-        raise failed  # an agent returns None when its model request failed
+    if result is None:  # what an agent returns when its model request failed
+        from praisonaiagents.agent.chat_mixin import turn_error
+
+        failed = turn_error(turns, agent) if turns else getattr(agent, "_last_error", None)
+        if isinstance(failed, Exception):
+            raise failed
     reason = getattr(result, "completion_reason", None)
     if reason is None or getattr(result, "success", None) is not False:
         return result  # an answer; a structured one can have a field "success" of its own
@@ -50,7 +55,7 @@ async def adispatch_agent(agent: Any, task: str) -> Any:
     A turn that a limit or a cancel cut raises ``InterruptedError`` on every
     model route; LiteLLM alone would return a notice.
     """
-    from praisonaiagents.agent.chat_mixin import achat_or_raise_if_cut, chat_or_raise_if_cut
+    from praisonaiagents.agent.chat_mixin import achat_or_raise_if_cut, chat_or_raise_if_cut, record_turns
 
     # ---------------------------------------------------------------
     # Prefer a genuine async entry point.
@@ -63,7 +68,9 @@ async def adispatch_agent(agent: Any, task: str) -> Any:
     astart = getattr(agent, "astart", None)
 
     if inspect.iscoroutinefunction(astart):
-        return _finished(agent, await achat_or_raise_if_cut(agent, task, _method="astart"))
+        with record_turns() as turns:
+            result = await achat_or_raise_if_cut(agent, task, _method="astart")
+        return _finished(agent, result, turns)
 
     # ---------------------------------------------------------------
     # Fall back to synchronous execution.
@@ -71,7 +78,9 @@ async def adispatch_agent(agent: Any, task: str) -> Any:
     start = getattr(agent, "start", None)
 
     if callable(start):
-        return _finished(agent, await asyncio.to_thread(chat_or_raise_if_cut, agent, task, _method="start"))
+        with record_turns() as turns:
+            result = await asyncio.to_thread(chat_or_raise_if_cut, agent, task, _method="start")
+        return _finished(agent, result, turns)
 
     raise AttributeError(
         f"{type(agent).__name__} must expose either an async 'astart(task)' "

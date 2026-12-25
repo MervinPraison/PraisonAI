@@ -78,6 +78,9 @@ def _turn_error(turns, agent):
     return turn and turn["error"]
 
 
+turn_error = _turn_error  # public name for other PraisonAI packages (G-22); the private name stays
+
+
 def _last_turn(turns, agent=None):
     """The last of ``agent``'s own ``turns`` (see ``_turn_error``), or None. No agent means any."""
     own = [t for t in turns if agent in (None, t["agent"]) and not any(t["outer"] is o for o in turns)]
