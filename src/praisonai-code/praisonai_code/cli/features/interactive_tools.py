@@ -283,9 +283,9 @@ def _bind_basic_tools(tools: Dict[str, Callable], workspace: str) -> None:
     """
     from pathlib import Path
 
+    # Also when both are the same folder now: a search tool of another session
+    # can change the process directory while these tools run.
     root = os.path.realpath(workspace)
-    if root == os.path.realpath(os.getcwd()):
-        return
     named = os.path.abspath(workspace)  # as the user, and so a rule, may write it
 
     names = [name for name in ("read_file", "write_file", "list_files") if name in tools]

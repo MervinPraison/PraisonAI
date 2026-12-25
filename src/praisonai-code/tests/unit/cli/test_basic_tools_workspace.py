@@ -52,10 +52,20 @@ def test_commands_run_in_the_workspace(dirs, cwd, expected):
     assert result["stdout"].strip() == os.path.realpath(workspace / expected)
 
 
-def test_tools_are_unchanged_when_the_process_is_in_the_workspace(dirs, monkeypatch):
-    monkeypatch.chdir(dirs[0])
+def test_tools_stay_in_the_workspace_when_the_process_leaves_it(dirs, monkeypatch):
+    workspace, elsewhere = dirs
+    monkeypatch.chdir(workspace)
+    tools = _tools(workspace)
+    monkeypatch.chdir(elsewhere)
 
-    assert _tools(dirs[0])["read_file"].__self__._workspace is None
+    assert "in the project" in tools["read_file"]("a.txt")
+
+
+def test_a_home_path_inside_the_workspace_is_found(dirs, monkeypatch):
+    monkeypatch.setenv("HOME", str(dirs[0].parent))
+    monkeypatch.setenv("USERPROFILE", str(dirs[0].parent))
+
+    assert "in the project" in _tools(dirs[0])["read_file"]("~/project/a.txt")
 
 
 @pytest.mark.parametrize("name, arguments", [

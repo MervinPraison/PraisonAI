@@ -99,14 +99,15 @@ class FileTools:
         Raises:
             ValueError: If path contains suspicious patterns
         """
+        # Expand ~ to user home directory FIRST (before any validation)
+        if filepath.startswith('~'):
+            filepath = os.path.expanduser(filepath)
+        
         # If workspace is configured, use workspace validation
         if self._workspace is not None:
             return str(self._workspace.resolve(filepath))
         
         # Fallback to basic validation (when workspace=None)
-        # Expand ~ to user home directory FIRST (before any validation)
-        if filepath.startswith('~'):
-            filepath = os.path.expanduser(filepath)
         
         # Check for path traversal attempts BEFORE normalization
         # We check the original input for '..' to catch traversal attempts
