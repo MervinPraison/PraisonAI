@@ -198,6 +198,17 @@ async def test_a_claude_stream_reads_a_long_line_in_the_given_folder(child, tmp_
 
 
 @pytest.mark.asyncio
+async def test_a_claude_that_ends_without_reading_its_prompt_says_why(child):
+    child.cli = ["sh", "-c", "exec <&-; echo 'Invalid API key' >&2; exit 1"]
+    backend = _backend(ClaudeCodeBackend, child)
+    backend.config.timeout_ms = 30_000
+    # Longer than a pipe holds, so that sending it always fails.
+    deltas = [delta async for delta in backend.stream("hi" * 1_000_000)]
+    assert [delta.type for delta in deltas] == ["error"]
+    assert "Invalid API key" in deltas[0].content
+
+
+@pytest.mark.asyncio
 async def test_a_failed_claude_stream_does_not_wait_for_a_child(child, limit_when_up):
     """The CLI has ended, but its child holds stderr."""
     child.cli = child.failed_cli

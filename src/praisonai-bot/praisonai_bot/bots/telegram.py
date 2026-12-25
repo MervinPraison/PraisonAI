@@ -57,7 +57,7 @@ from ._commands import (
     build_custom_command_resolver,
 )
 from . import _automations
-from ._session import BotSessionManager
+from ._session import RESTART_NOTICE, BotSessionManager
 from ._debounce import ArrivalOrder, InboundDebouncer, should_debounce_inbound
 from ._album import (
     AlbumCoalescer,
@@ -152,6 +152,8 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
         self._is_running = False
         self._bot_user: Optional[BotUser] = None
         self._application = None
+        # id(update) -> message: accepted, and its turn has not ended.
+        self._unanswered: Dict[int, Any] = {}
         
         self._message_handlers: List[Callable] = []
         self._command_handlers: Dict[str, Callable] = {}
@@ -768,7 +770,10 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                 bursts += 1
                 with order.join() as place:
                     await place.reached()
-                    await handler(update, context)
+                    try:
+                        await handler(update, context)
+                    finally:
+                        self._unanswered.pop(id(update), None)
             return _run
 
         async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -777,7 +782,10 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
             if not should_debounce_inbound(getattr(inbound, "text", None) or ""):
                 bursts += 1
             with order.join() as place:
-                await _handle_message(update, place, bursts)
+                try:
+                    await _handle_message(update, place, bursts)
+                finally:
+                    self._unanswered.pop(id(update), None)
 
         async def _handle_message(update: Update, place, burst: int):
             # Use shared security pipeline for consistent enforcement
@@ -825,6 +833,7 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                         logger.error(f"Message handler error: {e}")
             
             if self._agent and not message.is_command:
+                self._unanswered[id(update)] = update.message
                 # Ack reaction (scope-gated: quiet on ambient group chatter)
                 ack_ctx = None
                 if self._ack.enabled and self._ack.should_ack_message(message):
@@ -1116,6 +1125,7 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                         self.fire_message_sent(
                             str(update.message.chat_id), send_result["content"],
                         )
+                    self._unanswered.pop(id(update), None)
                     # Done reaction
                     if ack_ctx:
                         await self._ack.done(ack_ctx, react_fn=_tg_react, unreact_fn=_tg_unreact)
@@ -1177,6 +1187,7 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                         or update.message.from_user.first_name
                         or ""
                     ) if update.message.from_user else ""
+                    self._unanswered[id(update)] = update.message
                     try:
                         # Mark turn start so the opt-in footer can report latency,
                         # matching the normal message path. Cheap, unused unless
@@ -1758,7 +1769,27 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
         cut = 0 if done else max(1, self._session.running_turns())
         if cut:
             stopping.cancel()
+        # The turns that are cut get no answer, so their senders are told.
+        unanswered = {
+            (message.chat_id, message.is_topic_message and message.message_thread_id): message
+            for message in self._unanswered.values()
+        }
         await asyncio.gather(stopping, return_exceptions=True)
+        if cut and unanswered:
+            sent, late = await asyncio.wait(
+                [asyncio.ensure_future(message.reply_text(
+                    RESTART_NOTICE,
+                    # PTB before 21.1 does not keep the topic by itself.
+                    **({"message_thread_id": topic} if topic else {}),
+                )) for (_, topic), message in unanswered.items()],
+                timeout=2,
+            )
+            for notice in late:
+                notice.cancel()
+            failed = ["timed out" for _ in late]
+            failed += [safe_log_message(notice.exception()) for notice in sent if notice.exception()]
+            if failed:
+                logger.warning("[telegram] Restart notices not sent: %s", "; ".join(failed))
         return cut
 
     async def stop(self) -> None:

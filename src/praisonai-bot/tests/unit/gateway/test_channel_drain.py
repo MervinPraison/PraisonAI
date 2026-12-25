@@ -178,7 +178,7 @@ def telegram_channel(monkeypatch, tmp_path):
 
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     monkeypatch.setenv("HOME", str(tmp_path))
-    api = SimpleNamespace(updates=[], sent=[])
+    api = SimpleNamespace(updates=[], sent=[], threads=[])
 
     class _Request(BaseRequest):
         read_timeout = 5
@@ -198,6 +198,7 @@ def telegram_channel(monkeypatch, tmp_path):
                 result, api.updates = api.updates, []
             elif name == "sendMessage":
                 api.sent.append(request_data.parameters["text"])
+                api.threads.append(request_data.parameters.get("message_thread_id"))
                 result = {"message_id": 9, "date": 1, "chat": {"id": 5, "type": "private"}}
             return 200, json.dumps({"ok": True, "result": result}).encode()
 
@@ -258,4 +259,28 @@ def test_telegram_turn_is_cut_when_the_drain_time_is_over(telegram_channel, how)
         return took, api.sent
 
     took, sent = asyncio.run(run())
-    assert took < 3 and sent == []
+    assert took < 3 and sent == [RESTART_NOTICE]
+
+
+def test_every_waiting_telegram_chat_and_topic_is_told_once(telegram_channel):
+    """Two messages of one chat wait behind the running turn: a reply and one in a topic."""
+    async def run():
+        gateway, agent, api = await telegram_channel()
+        for number, topic in ((2, {"message_thread_id": 1}), (3, {"message_thread_id": 7, "is_topic_message": True})):
+            api.updates.append({"update_id": number, "message": {
+                "message_id": number, "date": int(time.time()), "text": f"stop {number}",
+                "chat": {"id": 5, "type": "private"}, **topic,
+                "from": {"id": 5, "is_bot": False, "first_name": "A"},
+            }})
+        bot = gateway._channel_bots["tg"]
+        while len(bot._unanswered) < 3:
+            await asyncio.sleep(0.01)
+        await gateway.stop_channels(drain_timeout=0.3)
+        agent.finish.set()
+        await asyncio.sleep(0.2)
+        return api, bot._unanswered
+
+    api, unanswered = asyncio.run(run())
+    assert api.sent == [RESTART_NOTICE] * 2
+    assert sorted(api.threads, key=str) == [7, None]
+    assert unanswered == {}

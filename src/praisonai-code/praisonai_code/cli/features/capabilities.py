@@ -1442,11 +1442,13 @@ def run_capability(command: str, argv: List[str]) -> int:
     switches = {"--verbose", "--quiet"}
     if command != "images":
         switches.add("-q")
-    if command not in ("audio", "rag"):  # -v is their --voice and --vector-store
+    verb = next((token for token in argv if not token.startswith("-")), None)
+    if command != "rag" and (command, verb) != ("audio", "speech"):  # -v is --vector-store, --voice
         switches.add("-v")
     # Everything after "--" is text for the verb, also when it looks like an option.
     end = argv.index("--") if "--" in argv else len(argv)
-    options = [token for token in argv[:end] if token not in switches]
+    options = [token for token in argv[:end]
+               if token not in switches and not re.fullmatch(r"-[vq]{2,}", token)]
     argv = options + argv[end:]
     wants_help = "--help" in options or "-h" in options
     if command in _SUBCOMMAND_VERBS and argv[:1] in (["--help"], ["-h"]):

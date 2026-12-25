@@ -235,8 +235,10 @@ class ClaudeCodeBackend:
             
             # Send prompt to stdin if needed
             if self.config.input == "stdin" and process.stdin is not None:
-                process.stdin.write(prompt.encode())
-                await asyncio.wait_for(process.stdin.drain(), deadline - loop.time())
+                # A CLI that ended without reading it says why in its output.
+                with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                    process.stdin.write(prompt.encode())
+                    await asyncio.wait_for(process.stdin.drain(), deadline - loop.time())
                 process.stdin.close()
             
             async for line in self._read_lines(process.stdout, deadline):
