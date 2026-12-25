@@ -579,9 +579,8 @@ pub fn embed(text: &str, model: Option<&str>) -> Result<Vec<f32>> {
 }
 
 /// Alias for [`embed`]
-pub fn embedding(text: &str, model: Option<&str>) -> Result<Vec<f32>> {
-    embed(text, model)
-}
+#[doc(inline)]
+pub use self::embed as embedding;
 
 /// Like [`embed`], for several texts at once: one vector per text, in order.
 pub fn embeddings(texts: &[&str], model: Option<&str>) -> Result<Vec<Vec<f32>>> {
@@ -594,9 +593,8 @@ pub async fn aembed(text: &str, model: Option<&str>) -> Result<Vec<f32>> {
 }
 
 /// Alias for [`aembed`]
-pub async fn aembedding(text: &str, model: Option<&str>) -> Result<Vec<f32>> {
-    aembed(text, model).await
-}
+#[doc(inline)]
+pub use self::aembed as aembedding;
 
 /// Like [`aembed`], for several texts at once: one vector per text, in order.
 pub async fn aembeddings(texts: &[&str], model: Option<&str>) -> Result<Vec<Vec<f32>>> {

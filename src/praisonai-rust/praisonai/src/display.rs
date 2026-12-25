@@ -566,20 +566,12 @@ where
 }
 
 /// Alias for register_display_callback (consistent naming)
-pub fn add_display_callback<F>(display_type: DisplayType, callback: F)
-where
-    F: Fn(&DisplayEvent) + Send + Sync + 'static,
-{
-    register_display_callback(display_type, callback);
-}
+#[doc(inline)]
+pub use self::register_display_callback as add_display_callback;
 
 /// Alias for register_approval_callback (consistent naming)
-pub fn add_approval_callback<F>(callback: F)
-where
-    F: Fn(&str, &serde_json::Value, RiskLevel) -> ApprovalDecision + Send + Sync + 'static,
-{
-    register_approval_callback(callback);
-}
+#[doc(inline)]
+pub use self::register_approval_callback as add_approval_callback;
 
 /// Remove the approval callback. Every request that would reach it is denied
 /// until one is set again.
