@@ -75,13 +75,13 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Tasks | 2 | 10 | 3627 |
 | ✅ Telemetry | 1 | 2 | 681 |
 | ✅ Templates | 1 | 8 | 1800 |
-| ✅ Tools | 12 | 136 | 45182 |
+| ✅ Tools | 12 | 136 | 45185 |
 | ✅ Tracing | 3 | 2 | 139 |
 | ✅ Vector Store | 1 | 12 | 1227 |
 | ✅ Video | 2 | 11 | 1526 |
 | ✅ Vision | 2 | 1 | 335 |
 | ✅ Web | 3 | 10 | 2909 |
-| ✅ Workflows | 5 | 22 | 10099 |
+| ✅ Workflows | 5 | 22 | 10101 |
 
 ## Documentation Without Features
 

@@ -340,6 +340,20 @@ def test_declared_turn_tool_is_offered_and_runs(stub, mode, declared, descriptio
     _assert_offered_and_run(declared, description, result)
 
 
+@pytest.mark.parametrize("mode,route", _cells())
+def test_the_tools_of_the_turn_win_over_the_tools_of_the_agent(stub, mode, route):
+    def named_lookup(answer):
+        def lookup(query: str) -> str:
+            """Look something up."""
+            return answer
+        return lookup
+
+    agent = _agent(route, stub, tools=[named_lookup("from the agent")])
+    assert _turn(agent, mode, tools=[named_lookup("from the turn")]) == "hello"
+    assert [output.strip('"') for output in _tool_outputs()] == ["from the turn"]
+    assert agent._turn_scope_tools() == ()
+
+
 def test_stream_tool_rounds_stop_at_max_steps(stub):
     """A server that keeps calling tools after they are removed cannot run past max_steps."""
     from praisonaiagents.config.feature_configs import ExecutionConfig
