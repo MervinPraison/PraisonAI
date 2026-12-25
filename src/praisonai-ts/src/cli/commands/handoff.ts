@@ -2,9 +2,9 @@
  * Handoff command - Agent handoff management
  */
 
-import { outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
 import { handleCommandError } from '../output/errors';
+import { printCommandHelp, printInfo } from '../output/help';
 
 export interface HandoffOptions {
   verbose?: boolean;
@@ -58,16 +58,8 @@ const agent = new Agent({
 `
   };
 
-  if (outputFormat === 'json') {
-    outputJson(formatSuccess(info));
-  } else {
-    await pretty.heading('Handoff Feature');
-    await pretty.plain(info.description);
-    await pretty.newline();
-    await pretty.plain('Capabilities:');
-    for (const cap of info.capabilities) {
-      await pretty.plain(`  • ${cap}`);
-    }
+  await printInfo(outputFormat, info, 'Handoff Feature');
+  if (outputFormat !== 'json') {
     await pretty.newline();
     await pretty.dim('Use the SDK for programmatic handoff configuration');
   }
@@ -84,17 +76,5 @@ async function showHelp(outputFormat: string): Promise<void> {
     note: 'Handoff is primarily a programmatic SDK feature. Use the SDK for full functionality.'
   };
 
-  if (outputFormat === 'json') {
-    outputJson(formatSuccess(help));
-  } else {
-    await pretty.heading('Handoff Command');
-    await pretty.plain(help.description);
-    await pretty.newline();
-    await pretty.plain('Subcommands:');
-    for (const cmd of help.subcommands) {
-      await pretty.plain(`  ${cmd.name.padEnd(20)} ${cmd.description}`);
-    }
-    await pretty.newline();
-    await pretty.dim(help.note);
-  }
+  await printCommandHelp(outputFormat, help, { heading: 'Handoff Command', width: 20, note: [help.note] });
 }
