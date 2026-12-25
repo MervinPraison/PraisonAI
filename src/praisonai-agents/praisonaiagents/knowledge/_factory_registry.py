@@ -13,10 +13,8 @@ class FactoryRegistry(Generic[T]):
     _logger: Any
     _lock = threading.Lock()
 
-    def __new__(cls):
-        registry = super().__new__(cls)
-        registry._factories: Dict[str, Callable[..., T]] = {}
-        return registry
+    def __init__(self):
+        self._factories: Dict[str, Callable[..., T]] = {}
 
     def register(self, name: str, factory: Callable[..., T]) -> None:
         """Register a factory."""
@@ -55,5 +53,10 @@ class SingletonFactoryRegistry(FactoryRegistry[T]):
             with cls._lock:
                 # Double-checked locking for multi-agent safety
                 if cls._instance is None:
-                    cls._instance = super().__new__(cls)
+                    instance = super().__new__(cls)
+                    FactoryRegistry.__init__(instance)
+                    cls._instance = instance
         return cls._instance
+
+    def __init__(self):
+        """Keep the entries: Python calls this each time the one instance is asked for."""

@@ -178,3 +178,14 @@ def test_only_the_index_registry_can_be_created_twice():
     assert get_index_registry() is IndexRegistry.default()
     assert "keyword" in get_index_registry().list_indices()
     assert all(cls() is cls() for cls, _, _ in REGISTRIES[:3])
+
+
+def test_an_index_registry_subclass_may_take_arguments():
+    class Named(IndexRegistry):
+        def __init__(self, name):
+            super().__init__()
+            self.name = name
+
+    registry = Named("mine")
+    registry.register("made", dict)
+    assert (registry.name, registry.list_indices()) == ("mine", ["made"])
