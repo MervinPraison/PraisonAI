@@ -3212,7 +3212,8 @@ class ToolExecutionMixin:
             return True
         if not every_call:
             return not self._user_rules_allow(tool_name, tool_args)
-        manager = self._manager_with_user_rules() if getattr(self, "_user_rules_approve", True) else None
+        from ..permissions.user_rules import user_rules_approve
+        manager = self._manager_with_user_rules() if user_rules_approve() else None
         return manager is None or not manager.user_may_allow(tool_name, getattr(self, "name", None))
 
     def _manager_with_user_rules(self):

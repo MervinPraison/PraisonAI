@@ -173,6 +173,14 @@ KNOWN_PLUGINS_KEYS = {"enabled", "auto_discover", "directories"}
 KNOWN_OUTPUT_KEYS = {"format", "color", "verbose", "quiet"}
 
 
+def _parse_problem(error: Exception) -> str:
+    """What stopped a file from being read, without quoting its text."""
+    mark = getattr(error, "problem_mark", None)
+    if mark is not None:
+        return f"line {mark.line + 1}: {getattr(error, 'problem', None) or 'invalid YAML'}"
+    return getattr(error, "strerror", None) or str(error)
+
+
 def _strict_mode_enabled() -> bool:
     """Whether strict config validation is enabled via environment."""
     return os.environ.get("PRAISONAI_STRICT_CONFIG", "").lower() in ("1", "true", "yes")
@@ -480,6 +488,7 @@ class ConfigResolver:
         self.strict = strict
         self._cache: Optional[ResolvedConfig] = None
         self._managed_fetch_failed = False  # the last fetch served no data or the last good copy
+        self.unread: Dict[str, str] = {}  # config files left out because they could not be read: why
 
     def _validate(self, data: Dict[str, Any], source: Optional[str] = None) -> None:
         """Validate a loaded config dict; warn (or raise in strict mode)."""
@@ -586,7 +595,8 @@ class ConfigResolver:
         """
         try:
             data = yaml.safe_load(raw)
-        except yaml.YAMLError:
+        except yaml.YAMLError as e:
+            self.unread[CONFIG_CONTENT_ENV] = _parse_problem(e)
             warnings.warn(
                 f"Ignoring {CONFIG_CONTENT_ENV}: value is not valid JSON/YAML.",
                 UserWarning,
@@ -595,6 +605,7 @@ class ConfigResolver:
             return None
         if not isinstance(data, dict):
             if data is not None:
+                self.unread[CONFIG_CONTENT_ENV] = "not a mapping"
                 warnings.warn(
                     f"Ignoring {CONFIG_CONTENT_ENV}: value must be a mapping.",
                     UserWarning,
@@ -635,6 +646,7 @@ class ConfigResolver:
                 data["_source"] = str(config_path)
                 self._validate(data, str(config_path))
                 return data
+            self.unread.setdefault(str(config_path), "not a mapping")
             warnings.warn(
                 f"{CONFIG_PATH_ENV} points at '{config_path}', which could not "
                 "be read as a config mapping; falling back to file discovery.",
@@ -1138,6 +1150,7 @@ class ConfigResolver:
                     try:
                         data = toml.loads(content)
                     except toml.TomlDecodeError:
+                        self.unread[str(path)] = "neither YAML nor TOML"
                         return None
 
             if isinstance(data, dict):
@@ -1146,7 +1159,8 @@ class ConfigResolver:
                     data = drop_project_trust_keys(data, path)
                 data = interpolate(data, base_dir=path.parent)
             return data
-        except (OSError, json.JSONDecodeError, toml.TomlDecodeError, yaml.YAMLError):
+        except (OSError, json.JSONDecodeError, toml.TomlDecodeError, yaml.YAMLError) as e:
+            self.unread[str(path)] = _parse_problem(e)
             return None
     
     def _read_env_file(self, path: Path) -> Dict[str, Any]:

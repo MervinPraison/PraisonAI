@@ -52,3 +52,22 @@ def let_user_rules_approve(approve: bool) -> bool:
 def user_rules_approve() -> bool:
     """Return the value set with :func:`let_user_rules_approve`."""
     return _approve
+
+
+def unread_user_permissions() -> Dict[str, Any]:
+    """Rules of a host that cannot read those of the user's config: none, and a warning if it has any."""
+    import os
+    from pathlib import Path
+
+    from .._logging import get_logger
+    from ..config.loader import _load_config, _parse_config_file
+
+    content, path = os.environ.get("PRAISONAI_CONFIG_CONTENT"), os.environ.get("PRAISONAI_CONFIG")
+    if content:
+        declared = "permissions" in content
+    else:
+        declared = (_parse_config_file(Path(path).expanduser()) if path else _load_config()).get("permissions")
+    if declared:
+        get_logger(__name__).warning(
+            "The permission rules in your config are not applied: install or upgrade praisonai-code to use them.")
+    return {}
