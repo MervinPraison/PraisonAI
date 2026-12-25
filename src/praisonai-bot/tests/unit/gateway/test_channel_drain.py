@@ -1,7 +1,10 @@
 """A planned stop lets a channel's running turns answer (Refs #7956)."""
 
 import asyncio
+import json
 import threading
+import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -162,3 +165,97 @@ def test_telegram_stops_fetching_before_it_waits_for_its_turns(drain_timeout):
     asyncio.run(gateway.stop_channels(drain_timeout=drain_timeout))
     assert calls == ["fetching", "turns", "shutdown"]
     assert not bot._session._draining
+
+
+@pytest.fixture
+def telegram_channel(monkeypatch, tmp_path):
+    """A gateway with a running Telegram channel, real dispatch over a fake request."""
+    pytest.importorskip("telegram")
+    from praisonaiagents.bots import BotConfig
+    from praisonai_bot.bots.telegram import TelegramBot
+    from telegram.ext import Application
+    from telegram.request import BaseRequest
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    api = SimpleNamespace(updates=[], sent=[])
+
+    class _Request(BaseRequest):
+        read_timeout = 5
+
+        async def initialize(self):
+            pass
+
+        async def shutdown(self):
+            pass
+
+        async def do_request(self, url, method, request_data=None, **kwargs):
+            name, result = url.rsplit("/", 1)[1], True
+            if name == "getMe":
+                result = {"id": 1, "is_bot": True, "first_name": "B", "username": "b_bot"}
+            elif name == "getUpdates":
+                await asyncio.sleep(0.01)
+                result, api.updates = api.updates, []
+            elif name == "sendMessage":
+                api.sent.append(request_data.parameters["text"])
+                result = {"message_id": 9, "date": 1, "chat": {"id": 5, "type": "private"}}
+            return 200, json.dumps({"ok": True, "result": result}).encode()
+
+    builder = Application.builder
+    monkeypatch.setattr(Application, "builder", staticmethod(
+        lambda: builder().request(_Request()).get_updates_request(_Request())))
+
+    async def start():
+        agent = _Agent()
+        bot = TelegramBot(token="1:x", agent=agent, config=BotConfig(
+            token="1:x", allowed_users=["5"], polling_interval=0.01, typing_indicator=False))
+        gateway = WebSocketGateway()
+        gateway._agents = {"default": agent}
+        gateway._routing_rules = {"tg": {"default": "default"}}
+        gateway._channel_bots = {"tg": bot}
+        gateway._channel_tasks = {
+            "tg": asyncio.create_task(gateway._start_telegram_bot_polling("tg", bot))}
+        api.updates.append({"update_id": 1, "message": {
+            "message_id": 1, "date": int(time.time()), "text": "question",
+            "chat": {"id": 5, "type": "private"},
+            "from": {"id": 5, "is_bot": False, "first_name": "A"},
+        }})
+        assert await asyncio.to_thread(agent.started.wait, 5)
+        return gateway, agent, api
+
+    return start
+
+
+def test_telegram_reload_gives_a_running_turn_its_drain_time(telegram_channel, monkeypatch):
+    # A channel that is torn down gets five seconds. Make that short here.
+    wait_for = asyncio.wait_for
+    monkeypatch.setattr(asyncio, "wait_for", lambda task, timeout: wait_for(
+        task, 0.2 if timeout == 5.0 else timeout))
+
+    async def run():
+        gateway, agent, api = await telegram_channel()
+        restart = asyncio.create_task(gateway._restart_channel("tg", {}, drain_timeout=8))
+        await asyncio.sleep(1)
+        agent.finish.set()
+        await restart
+        return api.sent
+
+    assert asyncio.run(run()) == ["the answer"]
+
+
+@pytest.mark.parametrize("how", ["stop", "reload"])
+def test_telegram_turn_is_cut_when_the_drain_time_is_over(telegram_channel, how):
+    async def run():
+        gateway, agent, api = await telegram_channel()
+        start = time.monotonic()
+        if how == "stop":
+            await gateway.stop_channels(drain_timeout=0.5)
+        else:
+            await gateway._restart_channel("tg", {}, drain_timeout=0.5)
+        took = time.monotonic() - start
+        agent.finish.set()
+        await asyncio.sleep(0.2)
+        return took, api.sent
+
+    took, sent = asyncio.run(run())
+    assert took < 3 and sent == []

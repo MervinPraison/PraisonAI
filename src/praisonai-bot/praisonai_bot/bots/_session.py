@@ -25,7 +25,7 @@ import re
 import threading
 import time
 import weakref
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 from functools import partial
 from typing import Any, Callable, Dict, List, Optional, Tuple, TYPE_CHECKING
@@ -452,6 +452,8 @@ class BotSessionManager:
         self._active_runs: Dict[str, Any] = {}  # user_id -> InterruptController
         self._draining = False  # set once by ``drain()``: new messages get RESTART_NOTICE
         self._queued_turns = 0  # accepted turns that wait for a free run slot
+        self._sends = 0  # messages that are on their way to the platform
+        self._last_work = float("-inf")  # when a turn or a send last ended
         # id(controller) -> (controller, raw platform sender id, chat id). One entry
         # per run: two runs of one sender can share a key in ``_active_runs``.
         self._run_origins: Dict[int, Tuple[Any, str, str]] = {}
@@ -2985,24 +2987,32 @@ class BotSessionManager:
         """
         self._draining = True
         deadline = time.monotonic() + timeout
-        quiet_since = None if self.running_turns() else float("-inf")
         while (now := time.monotonic()) < deadline:
             if self.running_turns():
-                quiet_since = None
-            elif quiet_since is None:
-                quiet_since = now
-            elif now - quiet_since >= _REPLY_GRACE_SECONDS:
+                self._last_work = now
+            elif now - self._last_work >= _REPLY_GRACE_SECONDS:
                 break
             await asyncio.sleep(0.1)
         return self.running_turns()
 
     def running_turns(self) -> int:
-        """How many accepted turns have not ended, with those that wait for a run slot."""
-        return sum(self._in_flight.values()) + self._queued_turns
+        """How many accepted turns have not ended: they wait for a run slot, run or reply."""
+        return sum(self._in_flight.values()) + self._queued_turns or self._sends
+
+    @contextmanager
+    def sending(self):
+        """Marks a send to the platform, so that a drain waits for it."""
+        self._sends += 1
+        try:
+            yield
+        finally:
+            self._sends -= 1
+            self._last_work = time.monotonic()
 
     def _finish_in_flight(self, storage_key: Optional[str]) -> None:
         if storage_key is None:
             return
+        self._last_work = time.monotonic()
         remaining = self._in_flight.get(storage_key, 0) - 1
         if remaining > 0:
             self._in_flight[storage_key] = remaining

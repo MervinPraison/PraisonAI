@@ -514,3 +514,65 @@ async def test_stop_cancels_webhook_messages_in_progress(monkeypatch):
     await bot.stop()
 
     assert ended == ["cancelled"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sending", [True, False])
+async def test_drain_waits_for_a_reply_being_sent(monkeypatch, tmp_path, sending):
+    """stop() cancels webhook messages, so a drain must see the reply leave first."""
+    import asyncio
+    import json
+    import time
+    from types import SimpleNamespace
+
+    from praisonai_bot.bots.agentmail import AgentMailBot
+    from praisonai_bot.gateway.server import WebSocketGateway
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setenv("AGENTMAIL_WEBHOOK_SECRET", "")
+    monkeypatch.setattr(
+        "praisonai_bot.bots.webhook_security.webhooks_require_verification", lambda: False
+    )
+    events = []
+
+    class Agent:
+        name = "a"
+        chat_history = []
+
+        def chat(self, prompt, **kwargs):
+            events.append("turn")
+            time.sleep(0.3)
+            return "the answer"
+
+    def reply(inbox_id, message_id, text, request_options):
+        events.append("sending")
+        time.sleep(1.6)  # longer than the grace after a turn
+        return SimpleNamespace(message_id="m2")
+
+    from praisonaiagents.bots import BotConfig
+
+    bot = AgentMailBot(
+        token="t", agent=Agent(), inbox_id="a@agentmail.to", mode="webhook",
+        config=BotConfig(token="t", allowed_users=["u@example.com"]),
+    )
+    bot._client = SimpleNamespace(
+        inboxes=SimpleNamespace(messages=SimpleNamespace(reply=reply))
+    )
+    monkeypatch.setattr(bot, "fire_message_sent", lambda *a, **k: events.append("sent"))
+    bot._is_running = True
+
+    async def read():
+        return json.dumps({"type": "message.received", "data": {
+            "message_id": "m1", "from": "u@example.com", "text": "question",
+        }}).encode()
+
+    await bot._handle_email_webhook(SimpleNamespace(read=read, headers={}))
+    for _ in range(500):
+        if ("sending" if sending else "turn") in events:
+            break
+        await asyncio.sleep(0.01)
+    gateway = WebSocketGateway()
+    gateway._channel_bots = {"mail": bot}
+    await gateway.stop_channels(drain_timeout=8)
+
+    assert events == ["turn", "sending", "sent"]

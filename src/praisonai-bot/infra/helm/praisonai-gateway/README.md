@@ -6,9 +6,13 @@ REST) service. It reuses the official GHCR image — no new build pipeline is re
 ## Quick start
 
 ```bash
-# 1. Create the auth secret (recommended over inline tokens)
+# 1. Create the secrets: gateway auth, bot token from @BotFather, model key
 kubectl create secret generic praisonai-gateway-auth \
   --from-literal=GATEWAY_AUTH_TOKEN="$(openssl rand -hex 16)"
+kubectl create secret generic praisonai-telegram \
+  --from-literal=TELEGRAM_BOT_TOKEN="<your bot token>"
+kubectl create secret generic praisonai-llm \
+  --from-literal=OPENAI_API_KEY="<your key>"
 
 # 2. Write values.yaml: the gateway does not start without a config
 cat > values.yaml <<'EOF'
@@ -37,6 +41,10 @@ helm install praisonai ./src/praisonai-bot/infra/helm/praisonai-gateway \
   --set auth.existingSecret=praisonai-gateway-auth \
   --set image.tag=latest
 ```
+
+The image can run the Telegram channel as it is. For Slack or Discord, build an
+image on top of it with `RUN pip install "praisonai-bot[bot]"` and set
+`image.repository`.
 
 Port-forward to test:
 

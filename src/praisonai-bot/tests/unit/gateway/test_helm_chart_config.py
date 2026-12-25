@@ -25,6 +25,16 @@ def test_readme_example_is_a_valid_gateway_config(monkeypatch):
     assert loaded["channels"]["telegram"]["token"] == "t"
 
 
+def test_readme_creates_every_secret_it_refers_to():
+    readme = (CHART / "README.md").read_text(encoding="utf-8")
+    created = set(re.findall(
+        r"create secret generic (\S+) \\\n\s+--from-literal=(\w+)=", readme
+    ))
+    refs = [e["valueFrom"]["secretKeyRef"] for e in yaml.safe_load(_readme_values())["env"]]
+    assert {(r["name"], r["key"]) for r in refs} <= created
+    assert ("praisonai-gateway-auth", "GATEWAY_AUTH_TOKEN") in created
+
+
 @pytest.mark.skipif(shutil.which("helm") is None, reason="helm is not installed")
 def test_config_is_mounted_and_passed_to_the_gateway(tmp_path):
     values = tmp_path / "values.yaml"

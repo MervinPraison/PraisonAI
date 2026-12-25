@@ -12930,11 +12930,6 @@ class WebSocketGateway:
     async def _drain_channel_bot(self, name: str, bot: Any, timeout: float) -> None:
         """Let a channel's running turns finish. Bounded, and never raises."""
         try:
-            if self._is_telegram_bot(bot):
-                # Newer messages wait at Telegram for the next start, and the
-                # bot's own stop waits for its running turns.
-                await bot.stop_fetching()
-                return
             drain = getattr(bot, "drain", None)
             if not callable(drain):
                 drain = getattr(self._channel_session(bot), "drain", None)
