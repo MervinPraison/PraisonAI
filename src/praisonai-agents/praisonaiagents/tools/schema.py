@@ -665,6 +665,20 @@ def _has_dynamic_tool_schema(tools: _cabc.Iterable[Any]) -> bool:
     return any(callable(getattr(tool, "_schema_override", None)) for tool in tools)
 
 
+def _is_tool_available(tool: Any) -> bool:
+    """Whether to offer ``tool`` to the model now (``ToolAvailabilityProtocol``)."""
+    check = getattr(tool, "check_availability", None)
+    if not callable(check) or isinstance(tool, type):
+        return True
+    try:
+        available, reason = check()
+    except Exception as e:
+        available, reason = False, f"availability check failed: {e}"
+    if not available:
+        logger.info("Tool %r is not offered to the model: %s", getattr(tool, "name", tool), reason)
+    return bool(available)
+
+
 def tools_cache_key(tools: Any) -> str:
     """Cache key for a tools list, keyed on tool *content*, not just name.
 

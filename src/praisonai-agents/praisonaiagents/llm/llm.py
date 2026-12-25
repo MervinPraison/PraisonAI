@@ -3754,8 +3754,12 @@ Respond with ONLY a valid JSON tool call in this format:
             for tool in tools
         ]
         
-        from ..tools.schema import _has_dynamic_tool_schema
+        from ..tools.schema import _has_dynamic_tool_schema, _is_tool_available
 
+        # Asked on every request, before the cache: a tool may become available later.
+        tools = [tool for tool in tools if _is_tool_available(tool)]
+        if not tools:
+            return None
         tools_key = None if _has_dynamic_tool_schema(tools) else self._get_tools_cache_key(tools)
         if tools_key is not None and tools_key in self._formatted_tools_cache:
             # LRU: re-insert so the entry becomes most-recently-used.
