@@ -18,8 +18,10 @@ POLICY = RetryBackoffConfig(max_retries=2)
 
 def _run(route, url, monkeypatch, mode, fault, hook=None, **kwargs):
     """One turn with one tool. Returns (agent, turn, tool runs, ON_RETRY inputs)."""
-    if route == "litellm_chat":
+    if route.startswith("litellm"):
         pytest.importorskip("litellm")
+    if route == "litellm_responses":  # the same setup with a model that LiteLLM serves on /responses
+        monkeypatch.setitem(faults.MODELS, route := "litellm_chat", ["openai/gpt-4o-mini"])
     ran, retries, hooks = [], [], HookRegistry()
 
     def lookup(query: str) -> str:
@@ -66,9 +68,11 @@ def test_litellm_reports_the_retries_of_a_policy(server, monkeypatch, mode):
 
 @pytest.mark.parametrize("fault", [_always(_status(503)), _after_tool(_status(503))], ids=["first", "after_tool"])
 @pytest.mark.parametrize("mode", ["chat", "chat_stream", "achat", "achat_stream"])
-def test_litellm_sends_what_the_policy_allows(server, monkeypatch, mode, fault):
+@pytest.mark.parametrize("route", ["litellm_chat", "litellm_responses"])
+def test_litellm_sends_what_the_policy_allows(server, monkeypatch, route, mode, fault):
     """The SDK inside LiteLLM must not repeat each of the configured attempts."""
-    *_, retries = _run("litellm_chat", server, monkeypatch, mode, fault, retry=POLICY)
+    *_, retries = _run(route, server, monkeypatch, mode, fault, retry=POLICY)
+    assert REQUESTS[0][0] == {"litellm_chat": "/chat/completions", "litellm_responses": "/responses"}[route]
     failed = len(_followups()) or len(REQUESTS)
     assert (failed, len(retries)) == (3, 2)
 
