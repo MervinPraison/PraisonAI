@@ -3,53 +3,21 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
-import sys
 import time
 import urllib.error
-import urllib.request
+from functools import partial
 
-ENGINE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "server.py")
-PORT_MARKER = "PRAISONAI_PORT="
+import e2e_common
+
 DATA = os.environ.get(
     "PRAISONAI_DESKTOP_HOME",
     os.path.join(os.environ.get("APPDATA", ""), "PraisonAI"),
 )
-
-
-def req(port: int, path: str, payload=None, method=None):
-    data = json.dumps(payload).encode() if payload is not None else None
-    m = method or ("POST" if data else "GET")
-    r = urllib.request.Request(
-        f"http://127.0.0.1:{port}{path}",
-        data=data,
-        method=m,
-        headers={"Content-Type": "application/json"},
-    )
-    with urllib.request.urlopen(r, timeout=30) as resp:
-        return resp.status, json.loads(resp.read().decode())
+req = partial(e2e_common.req, timeout=30)
 
 
 def main() -> int:
-    env = dict(os.environ, PRAISONAI_DESKTOP_HOME=DATA)
-    proc = subprocess.Popen(
-        [sys.executable, "-u", ENGINE],
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
-    port = None
-    deadline = time.time() + 90
-    while time.time() < deadline:
-        line = proc.stdout.readline()
-        if not line:
-            print("engine exited early")
-            proc.wait()
-            return 1
-        if PORT_MARKER in line:
-            port = int(line.split(PORT_MARKER, 1)[1].strip())
-            break
+    proc, port = e2e_common.start_engine(DATA, exited="engine exited early")
     if port is None:
         print("no port announced")
         proc.terminate()

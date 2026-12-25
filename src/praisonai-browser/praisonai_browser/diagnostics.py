@@ -8,7 +8,7 @@ Provides utilities to test each component of the browser automation system:
 - Environment configuration
 
 Usage:
-    from praisonai.browser.diagnostics import run_all_diagnostics
+    from praisonai_browser.diagnostics import run_all_diagnostics
     results = run_all_diagnostics()
 """
 
@@ -181,14 +181,17 @@ async def check_bridge_server(host: str = "localhost", port: int = 8765) -> Diag
                     data = await resp.json()
                     connections = data.get("connections", 0)
                     sessions = data.get("sessions", 0)
+                    from .launcher import count_extensions
+                    extensions = count_extensions(data)
                     
                     return DiagnosticResult(
                         name="bridge_server",
                         status=DiagnosticStatus.PASS,
-                        message=f"Bridge server running ({connections} connections, {sessions} sessions)",
+                        message=f"Bridge server running ({connections} connections, {extensions} from an extension, {sessions} sessions)",
                         details={
                             "health_url": health_url,
                             "connections": connections,
+                            "extension_connections": extensions,
                             "sessions": sessions,
                         },
                     )

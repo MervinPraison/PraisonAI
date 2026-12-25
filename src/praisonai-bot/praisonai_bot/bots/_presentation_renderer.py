@@ -332,14 +332,11 @@ def _guard_clipped_approval(
     if len(_BODY_SEPARATOR.join(text_parts)) <= limit:
         return presentation, text_parts, None
 
-    try:
-        from praisonaiagents.bots.presentation import (
-            APPROVAL_TRUNCATED_NOTE,
-            BlockType,
-            _is_approval_grant_button,
-        )
-    except ImportError:  # older core without the deny-only downgrade
-        return presentation, text_parts, None
+    from praisonaiagents.bots.presentation import (
+        APPROVAL_TRUNCATED_NOTE,
+        BlockType,
+        _is_approval_grant_button,
+    )
 
     def _type(block: PresentationBlock) -> str:
         return block.type.value if hasattr(block.type, "value") else block.type
@@ -753,26 +750,15 @@ _BUILTIN_RENDERERS: Dict[str, type] = {
 def _register_builtin_renderers() -> None:
     """Register the built-in renderers through the core seam.
 
-    Two safeguards keep this non-destructive and backward compatible:
-
-    - **Older cores**: if the installed ``praisonaiagents`` predates the
-      registration seam, the import below fails; we swallow it and return so
-      module import still succeeds. ``get_renderer`` then falls back to the
-      local ``_BUILTIN_RENDERERS`` map, so Telegram/Slack/Discord/WhatsApp
-      presentations keep rendering natively.
-    - **Plugin overrides win**: a channel plugin may register a custom renderer
-      for a built-in platform before this module is first imported. We only fill
-      an *empty* registry slot, so a prior plugin registration is never
-      clobbered by the built-in — honouring the "plugins can supersede
-      built-ins" contract.
+    Plugin overrides win: a channel plugin may register a custom renderer for a
+    built-in platform before this module is first imported. We only fill an
+    *empty* registry slot, so a prior plugin registration is never clobbered by
+    the built-in — honouring the "plugins can supersede built-ins" contract.
     """
-    try:
-        from praisonaiagents.bots.presentation import (
-            get_presentation_renderer,
-            register_presentation_renderer,
-        )
-    except ImportError:
-        return
+    from praisonaiagents.bots.presentation import (
+        get_presentation_renderer,
+        register_presentation_renderer,
+    )
 
     for platform, renderer in _BUILTIN_RENDERERS.items():
         if get_presentation_renderer(platform) is None:
@@ -786,21 +772,11 @@ def get_renderer(platform: str) -> Optional[type]:
     """Return the registered renderer class for *platform*, or ``None``.
 
     Resolves through the core registry so plugin-registered renderers are
-    visible here too, then falls back to the built-in map for resilience if the
-    installed core predates the registration seam.
+    visible here too.
     """
-    try:
-        from praisonaiagents.bots.presentation import get_presentation_renderer
+    from praisonaiagents.bots.presentation import get_presentation_renderer
 
-        renderer = get_presentation_renderer(platform)
-        if renderer is not None:
-            return renderer
-    except ImportError:
-        pass
-    # Older-core fallback: match the registry's case-insensitive lookup so a
-    # mixed-case built-in id ("Telegram") still resolves natively.
-    key = platform.strip().lower() if isinstance(platform, str) else ""
-    return _BUILTIN_RENDERERS.get(key)
+    return get_presentation_renderer(platform)
 
 
 def fallback_text(presentation: "MessagePresentation") -> Dict[str, Any]:
@@ -811,44 +787,11 @@ def fallback_text(presentation: "MessagePresentation") -> Dict[str, Any]:
     listed as readable text (with any URLs inlined) so the content is never
     silently dropped.
     """
-    from praisonaiagents.bots.presentation import BlockType
-
-    # table_to_markdown / chart_to_text were added to the core in a later
-    # release than this package's minimum praisonaiagents pin. Import them
-    # defensively so text-only presentations still render on older cores; if
-    # they are missing, fall back to a compact inline renderer for those blocks.
-    try:
-        from praisonaiagents.bots.presentation import (
-            chart_to_text,
-            table_to_markdown,
-        )
-    except ImportError:
-        def table_to_markdown(columns: List[str], rows: List[List[str]]) -> str:
-            def _cell(value: Any) -> str:
-                return str(value).replace("|", "\\|").replace("\n", " ")
-
-            header = [_cell(c) for c in columns]
-            ncols = len(header)
-            out = ["| " + " | ".join(header) + " |",
-                   "| " + " | ".join(["---"] * ncols) + " |"]
-            for row in rows:
-                cells = [_cell(c) for c in row][:ncols]
-                cells += [""] * (ncols - len(cells))
-                out.append("| " + " | ".join(cells) + " |")
-            return "\n".join(out)
-
-        def chart_to_text(
-            chart_kind: Optional[str],
-            series: List[Dict[str, Any]],
-            caption: Optional[str] = None,
-        ) -> str:
-            kind = chart_kind or "chart"
-            out = [caption or f"{kind.capitalize()} chart"]
-            for entry in series or []:
-                label = str(entry.get("label", "series"))
-                points = entry.get("points", []) or []
-                out.append(f"{label}: " + ", ".join(str(p) for p in points))
-            return "\n".join(out)
+    from praisonaiagents.bots.presentation import (
+        BlockType,
+        chart_to_text,
+        table_to_markdown,
+    )
 
     lines: List[str] = []
     for block in presentation.blocks:
