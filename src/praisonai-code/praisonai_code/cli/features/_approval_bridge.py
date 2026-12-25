@@ -236,12 +236,15 @@ def _user_rules(flag_rules: Optional[dict] = None) -> Callable[[], dict]:
         from praisonai_code.cli.commands.run import _layer_flag_rules
         from praisonai_code.cli.configuration.resolver import ConfigResolver
 
-        try:  # own resolver: the shared one keeps the folder it was first used in
-            with warnings.catch_warnings():  # commands that use the config show its warnings
-                warnings.simplefilter("ignore")
-                return _layer_flag_rules(ConfigResolver(folder).resolve(), flag_rules) or {}
-        except Exception as e:  # noqa: BLE001 -- commands that need no config still run
-            logger.warning("No permission rules read from the config, which could not be loaded: %s", e)
+        # A file that cannot be loaded does not switch off the rules of the others.
+        for skip in ((), ("project",), ("project", "global")):
+            try:  # own resolver: the shared one keeps the folder it was first used in
+                with warnings.catch_warnings():  # commands that use the config show its warnings
+                    warnings.simplefilter("ignore")
+                    return _layer_flag_rules(ConfigResolver(folder, skip=skip).resolve(), flag_rules) or {}
+            except Exception as e:  # noqa: BLE001 -- commands that need no config still run
+                if not skip:
+                    logger.warning("No permission rules read from the config file that could not be loaded: %s", e)
         return dict(flag_rules or {})
 
     return load

@@ -312,8 +312,8 @@ def combine_file_permissions(*blocks: Any) -> Dict[str, Any]:
             action = rule.get("action") if isinstance(rule, dict) else rule
             if pattern in rules:
                 continue
-            if nearer and str(action).strip().lower() == "deny" and not any(
-                    fnmatch.fnmatch(known, pattern) for known in rules):
+            if nearer and str(action).strip().lower() == "deny":
+                first.update({k: v for k, v in rules.items() if fnmatch.fnmatch(k, pattern)})  # narrower
                 first[pattern] = rule
             else:
                 rules[pattern] = rule
@@ -552,8 +552,10 @@ class PermissionManager:
         path = self._get_rules_path()
         try:
             # Rules of a config or YAML file stay there.
-            payload = [r.to_dict() for r in self._rules + self._replaced_rules
-                       if r.id not in self._declared_ids]
+            payload = [r for r in self._rules + self._replaced_rules if r.id not in self._declared_ids]
+            if self._replaced_rules:  # back to their place: the first match decides
+                payload.sort(key=lambda r: (-r.priority, r.created_at))
+            payload = [r.to_dict() for r in payload]
             self._validate_rule_payload(payload)
             atomic_write_json(path, payload, indent=2)
             return True
@@ -605,6 +607,7 @@ class PermissionManager:
             The rule ID
         """
         with self._lock:
+            self._drop_replaced({(rule.pattern, rule.agent_name, rule.is_regex)})
             self._rules.append(rule)
             # Sort by priority (higher first)
             self._rules.sort(key=lambda r: r.priority, reverse=True)
@@ -612,6 +615,11 @@ class PermissionManager:
                 self._save_rules()
         return rule.id
     
+    def _drop_replaced(self, keys) -> None:
+        """Forget saved rules that a newly saved rule with one of *keys* takes over from."""
+        self._replaced_rules = [
+            r for r in self._replaced_rules if (r.pattern, r.agent_name, r.is_regex) not in keys]
+
     def remove_rule(self, rule_id: str) -> bool:
         """
         Remove a permission rule.
@@ -860,8 +868,12 @@ class PermissionManager:
                 PermissionRule(pattern=f"{kind}*", action=named, description=f"Rule for {tool_name}")
                 for kind in (*target_prefixes(tool_name), "write:", f"tool:{tool_name}")]
         elif named:  # stricter than an allow that is not about the arguments
-            aside = {r.id for r in self._user_rules + self._rules
-                     if r.action == PermissionAction.ALLOW and r.matches(tool_name)}
+            aside = aside | {r.id for r in self._user_rules + self._rules
+                             if r.action == PermissionAction.ALLOW and r.matches(tool_name)}
+            by_user = self._user_rule(agent, lambda r: r.matches(tool_name) or r.matches(f"tool:{tool_name}"))
+            if by_user and by_user.action == PermissionAction.ASK:  # not for a file to allow
+                aside |= {r.id for r in self._rules
+                          if r.action == PermissionAction.ALLOW and r.id in self._declared_ids}
         else:
             aside = ()
         with view._set_aside(aside):
@@ -1483,7 +1495,7 @@ class PermissionManager:
             approvals = list(self._approvals)
             result = (decide or self.check)(target, agent_name)
             if getattr(result, "action", result) != PermissionAction.DENY:
-                self._approvals = approvals
+                self._approvals[:] = approvals  # in place: a copy of this manager shares the list
             return result
 
     @contextmanager
@@ -2141,7 +2153,9 @@ class PermissionManager:
             # Remove existing rules with same pattern to avoid duplicates
             # (pattern, agent_name, is_regex) uniquely identifies a rule for matching
             incoming_keys = {(r.pattern, r.agent_name, r.is_regex) for r in incoming_rules}
-            if not persist:
+            if persist:
+                self._drop_replaced(incoming_keys)
+            else:
                 self._replaced_rules += [
                     r for r in self._rules if r.id not in self._declared_ids
                     and (r.pattern, r.agent_name, r.is_regex) in incoming_keys]

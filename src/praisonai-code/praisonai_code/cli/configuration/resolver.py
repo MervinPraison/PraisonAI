@@ -463,7 +463,7 @@ class ConfigResolver:
         "praison.yml",
     ]
     
-    def __init__(self, cwd: Optional[Path] = None, strict: Optional[bool] = None):
+    def __init__(self, cwd: Optional[Path] = None, strict: Optional[bool] = None, skip: tuple = ()):
         """
         Initialize the resolver.
         
@@ -471,7 +471,9 @@ class ConfigResolver:
             cwd: Current working directory to start discovery from
             strict: Force strict validation (unknown keys raise). Defaults to
                 the ``PRAISONAI_STRICT_CONFIG`` environment setting.
+            skip: Config files to leave out: ``"project"``, ``"global"``.
         """
+        self._skip = skip
         self.cwd = Path(cwd) if cwd else Path.cwd()
         self.strict = strict
         self._cache: Optional[ResolvedConfig] = None
@@ -537,7 +539,7 @@ class ConfigResolver:
                 config.sources.append(f"global:{global_config['_source']}")
 
             # Layer 4: Project config (with walk-up discovery)
-            project_config = self._load_project_config()
+            project_config = None if "project" in self._skip else self._load_project_config()
             if project_config:
                 user_permissions = config.permissions
                 config = self._merge_configs(config, project_config)
@@ -642,6 +644,8 @@ class ConfigResolver:
 
     def _load_global_config(self) -> Optional[Dict[str, Any]]:
         """Load global user configuration."""
+        if "global" in self._skip:
+            return None
         configs = []
         
         # Check ~/.praisonai/config.yaml (preferred)

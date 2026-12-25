@@ -430,13 +430,28 @@ class InteractiveCLIApprovalBackend:
         result = (manager.check_call(name, target, agent) if read_tool_paths(name) is None
                   else manager.check(target, agent_name=agent))
         if allowed:
-            return result if result.rule or first.rule.matches(target) else first
+            result = result if result.rule or first.rule.matches(target) else first
+            paths = read_tool_paths(name, args) if result.rule and result.rule.pattern == "*" else None
+            if paths and self.permission_manager.resolve_read_action(
+                    paths, agent, call_targets=(name, f"tool:{name}"), consume=False) == PermissionAction.ASK:
+                return PermissionResult(action=PermissionAction.ASK, target=target,
+                                        reason="Reading a secret file requires approval")
+            return result
         if result.action != PermissionAction.ALLOW:
             return result
         if self.permission_mode == PermissionMode.PLAN or cwd and args.get("env"):
             return first  # plan mode asks, and the rule does not show the variables
         outside = manager.check_path_boundary(os.path.join(cwd, "_"), agent) if cwd else None
         return outside if outside and outside.action != PermissionAction.ALLOW else result
+
+    def _stays_denied(self, request: ApprovalRequest, result: PermissionResult) -> bool:
+        """Whether a run without these rules refuses the call, and no rule is about it."""
+        if not getattr(self, "implied_by_rules", False) or result.rule is not None or (
+                sys.stdin and sys.stdin.isatty()):
+            return False
+        from praisonaiagents import Agent
+
+        return request.tool_name in Agent._resolve_default_deny_set()
 
     async def request_approval(self, request: ApprovalRequest) -> ApprovalDecision:
         """
@@ -477,7 +492,7 @@ class InteractiveCLIApprovalBackend:
             from praisonaiagents.approval import ConsoleBackend
             return await ConsoleBackend().request_approval(request)
 
-        answer = await self._ask(request)
+        answer = _NO_ANSWER if self._stays_denied(request, result) else await self._ask(request)
         approved, persist, scope, deny_reason = answer
         
         # If user wants to persist the decision

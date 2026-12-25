@@ -898,3 +898,57 @@ def test_a_manager_without_user_rules_of_its_own_type_decides_as_before():
     agent = Agent(name="a", instructions="i")
     agent._permission_manager = Own()
     assert agent._manager_with_user_rules() is None
+
+
+def test_saved_rules_go_back_to_their_place(tmp_path):
+    """The first match decides, so a config rule for one of them must not reorder the rest."""
+    first = _manager(tmp_path, {})
+    first.add_rule(PermissionRule(pattern="bash:rm *", action=PermissionAction.DENY, priority=100))
+    first.add_rule(PermissionRule(pattern="bash:*", action=PermissionAction.ALLOW, priority=100))
+    _manager(tmp_path, {"bash:rm *": "ask"}).add_rule(
+        PermissionRule(pattern="bash:git *", action=PermissionAction.ALLOW, priority=100))
+    assert _manager(tmp_path, {}).check("bash:rm x").action == PermissionAction.DENY
+
+
+@pytest.mark.parametrize("save", [
+    lambda m: m.add_rule(PermissionRule(pattern="bash:rm *", action=PermissionAction.ALLOW)),
+    lambda m: m.load_rules_from_config({"bash:rm *": "allow"}, persist=True),
+])
+def test_a_newly_saved_rule_replaces_the_one_a_config_stands_in_for(tmp_path, save):
+    _manager(tmp_path, {}).add_rule(PermissionRule(pattern="bash:rm *", action=PermissionAction.DENY))
+    save(_manager(tmp_path, {"bash:rm *": "ask"}))
+    assert [(r.pattern, r.action.value) for r in _manager(tmp_path, {}).get_rules()] == [("bash:rm *", "allow")]
+
+
+def test_a_deny_of_an_outer_block_stays_behind_only_what_is_narrower(tmp_path):
+    from praisonaiagents.permissions.manager import combine_file_permissions
+
+    rules = combine_file_permissions({"write:*": "allow", "write:s/ok.txt": "allow"}, {"write:s/*": "deny"})
+    manager = _manager(tmp_path, rules)
+    assert [manager.check(f"write:{p}").action.value for p in ("s/x", "s/ok.txt", "x")] == ["deny", "allow", "allow"]
+
+
+@pytest.mark.parametrize("name", ["write_file", "tool:write_file", "*_file"])
+@pytest.mark.parametrize("own, runs", [({"write:*": "allow"}, False), ({"write:*": "deny"}, False), ({}, False)])
+def test_a_file_does_not_allow_what_the_user_asks_about_by_name(name, own, runs, no_answer):
+    set_user_permissions({name: "ask"})
+    agent = Agent(name="a", instructions="i")
+    attach_file_permissions(agent, {}, {"permissions": own})
+    assert _decide(agent, WRITE, False) is runs
+
+
+@pytest.mark.parametrize("call", [COPY, MOVE])
+@pytest.mark.parametrize("is_async", [False, True])
+def test_a_copy_or_move_does_not_wait_on_a_silent_pipe(call, is_async, pipe):
+    agent = Agent(name="a", instructions="i", approval=ApprovalConfig(permissions={"copy:*": "ask", "move:*": "ask"}))
+    assert not _decide(agent, call, is_async)
+
+
+def test_an_agent_for_others_does_not_run_what_the_user_allows(no_answer):
+    """A bot sets the mark; a deny or ask rule of the user still holds for it."""
+    set_user_permissions({"write:*": "allow", "read:*.txt": "deny"})
+    agent = Agent(name="a", instructions="i")
+    assert _decide(agent, WRITE, False)
+    agent._user_rules_approve = False
+    for one in (agent, agent.clone_for_channel()):
+        assert not _decide(one, WRITE, False) and _denied(one)

@@ -1,5 +1,6 @@
 """Every CLI route that builds an agent applies the user's permission rules."""
 
+import importlib
 import io
 import sys
 
@@ -54,6 +55,11 @@ def built(tmp_path, monkeypatch):
     async def _aturn(self, *args, **kwargs):
         return _turn(self)
 
+    def _no_embedding(*args, **kwargs):
+        raise RuntimeError("no network in unit tests")
+
+    # not by its dotted name: the package has a function called ``embedding`` too
+    monkeypatch.setattr(importlib.import_module("praisonaiagents.embedding.embed"), "embedding", _no_embedding)
     monkeypatch.setattr("praisonaiagents.task.task.Task.store_in_memory", lambda *a, **k: None)
     monkeypatch.setattr(Agent, "achat", _aturn)
     monkeypatch.setattr(Agent, "astart", _aturn)
@@ -839,7 +845,20 @@ def test_the_rules_of_a_template_apply(built, tmp_path):
     assert _all_deny(built)
 
 
-@pytest.mark.parametrize("server", ["serve", "jobs"])
+def test_the_approval_of_a_template_agent_applies(built, tmp_path):
+    from praisonai.cli.features.templates import TemplatesHandler
+
+    folder = tmp_path / "work/tpl"
+    folder.mkdir()
+    (folder / "TEMPLATE.yaml").write_text("name: tpl\nversion: 1.0.0\nworkflow: workflow.yaml\n")
+    (folder / "workflow.yaml").write_text(
+        "agents:\n  - {name: A, role: R, goal: g, backstory: b, approval: {permissions: {'read:*.txt': deny}}}\n"
+        "tasks:\n  - {name: t, description: go, expected_output: x, agent: A}\n")
+    TemplatesHandler().cmd_run(["./tpl"])
+    assert _all_deny(built)
+
+
+@pytest.mark.parametrize("server", ["serve", "jobs", "recipe"])
 def test_a_server_process_that_reloads_applies_the_rules(built, files, monkeypatch, server):
     from praisonaiagents.permissions.manager import get_user_permissions
 
@@ -849,6 +868,14 @@ def test_a_server_process_that_reloads_applies_the_rules(built, files, monkeypat
 
         monkeypatch.setattr(jobs, "create_app", lambda: "app")
         assert jobs._create_server_app() == "app"
+        assert get_user_permissions() == {}  # a host that starts it in its own process
+        monkeypatch.setattr("multiprocessing.parent_process", lambda: "the reloader")
+        assert jobs._create_server_app() == "app"
+    elif server == "recipe":
+        from praisonai.recipe import serve as recipes
+
+        monkeypatch.setattr(recipes, "create_app", lambda config: "app")
+        assert recipes._app_factory() == "app"
     else:
         from praisonai.cli.features import serve
 

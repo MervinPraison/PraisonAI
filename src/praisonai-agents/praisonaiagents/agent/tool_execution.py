@@ -3120,7 +3120,8 @@ class ToolExecutionMixin:
             # Nor does a prompt wait on a silent stdin where the user gave rules, unless
             # a rule set in Python code asks.
             if (interactive and get_approval_registry()._configured_backend(getattr(self, "name", None)) is None
-                    and (getattr(self._permission_manager, "host_rule_asks", lambda *_: False)(
+                    and (tool_name in ("copy_file", "move_file")
+                         or getattr(self._permission_manager, "host_rule_asks", lambda *_: False)(
                         tool_name, getattr(self, "name", None),
                         build_permission_target(tool_name, tool_args)) is True if manager_forces_approval
                         else self._manager_with_user_rules() is not None)):
@@ -3185,7 +3186,7 @@ class ToolExecutionMixin:
         path outside the workspace. One-time approvals are not used up.
         """
         manager = self._manager_with_user_rules()
-        if manager is None:
+        if manager is None or not getattr(self, "_user_rules_approve", True):
             return False
         from ..approval.utils import build_permission_target
         from ..permissions import PermissionAction

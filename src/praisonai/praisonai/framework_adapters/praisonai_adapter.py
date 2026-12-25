@@ -354,6 +354,7 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
                 permissions_config=permissions
             )
             backend.ready_answers_only = True
+            backend.implied_by_rules = not config.get('permissions')
             return ApprovalConfig(
                 backend=backend,
                 permissions=permissions,

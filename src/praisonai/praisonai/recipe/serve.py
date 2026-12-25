@@ -941,6 +941,9 @@ def _app_factory():
     Each worker is a fresh process, so the config is read back from the
     environment variable set by :func:`serve` rather than shared in memory.
     """
+    from praisonai_code.cli.features._approval_bridge import apply_user_permissions
+
+    apply_user_permissions()  # this process did not start from the command line
     raw = os.environ.get(_SERVE_CONFIG_ENV)
     config = json.loads(raw) if raw else {}
     return create_app(config)

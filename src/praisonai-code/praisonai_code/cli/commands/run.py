@@ -937,12 +937,13 @@ def _permissions_from_config(config) -> Optional[dict]:
             if isinstance(rule, dict) and rule.get("pattern"):
                 add(rule["pattern"], rule.get("action"))
 
-    add("*", permissions.get("default"))
-
     # Allow a flat pattern->action mapping alongside the structured form.
     for key, value in permissions.items():
         if key not in ("rules", "default"):
             add(key, value)
+
+    if "*" not in result:  # last: the first matching rule decides
+        add("*", permissions.get("default"))
 
     return result or None
 
@@ -950,14 +951,38 @@ def _permissions_from_config(config) -> Optional[dict]:
 def _layer_flag_rules(config, flag_rules: Optional[dict]) -> Optional[dict]:
     """The config's permission rules under those of the command line.
 
-    A flag replaces the config's rule for the same pattern, unless a managed
-    policy sets it.
+    A flag comes before the config's rules and replaces the one for the same
+    pattern. The rules of a managed policy come first, and a flag does not allow
+    what the policy asks about.
     """
-    config_rules = _permissions_from_config(config) or {}
-    rules = {**config_rules, **(flag_rules or {})}
+    config_rules, flags = _permissions_from_config(config) or {}, dict(flag_rules or {})
     if getattr(config, "permissions_enforced", False):
-        rules.update(config_rules)
+        return {**config_rules, **{p: a for p, a in flags.items()
+                                   if p not in config_rules and not _policy_asks(config_rules, p, a)}} or None
+    rules = {**flags, **{p: a for p, a in config_rules.items() if p not in flags}}
+    if "*" in flags:
+        rules["*"] = rules.pop("*")  # covers what no other rule does
     return rules or None
+
+
+def _policy_asks(policy: dict, pattern: str, action: Any) -> bool:
+    """Whether *pattern* allows arguments (``bash:git *``) of a tool that *policy* asks about by name."""
+    import fnmatch
+
+    from praisonaiagents.approval.registry import DEFAULT_DANGEROUS_TOOLS
+    from praisonaiagents.approval.utils import READ_CONTENT_TOOLS
+
+    if ":" not in pattern or str(getattr(action, "get", lambda *_: action)("action", action)).lower() != "allow":
+        return False
+    try:
+        from praisonaiagents.approval.utils import target_prefixes
+    except ImportError:  # older core
+        return False
+    kind = pattern.split(":")[0]
+    return any(
+        act == "ask" and ":" not in name and name != "*" and fnmatch.fnmatch(tool, name)
+        and any(fnmatch.fnmatch(prefix[:-1], kind) for prefix in target_prefixes(tool))
+        for name, act in policy.items() for tool in (*DEFAULT_DANGEROUS_TOOLS, *READ_CONTENT_TOOLS))
 
 
 def _apply_config_defaults(
@@ -3730,8 +3755,8 @@ def _run_custom_agent(
         # Resolve per-agent permissions (from definition) under ``config_permissions``, the
         # config's rules with the flags. For the same pattern: flags > config > definition.
         agent_permissions = agent_config.pop("permissions", None) or {}
-        merged_permissions = {
-            **agent_permissions, **(config_permissions or invocation_permissions or {})}
+        merged_permissions = dict(config_permissions or invocation_permissions or {})
+        merged_permissions.update({p: a for p, a in agent_permissions.items() if p not in merged_permissions})
         # Calls that the config's rules leave open are asked about as in a run without rules.
         config_only = approval is None and not (agent_permissions or invocation_permissions)
         

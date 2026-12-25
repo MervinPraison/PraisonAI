@@ -6,6 +6,7 @@ Provides FastAPI application setup and server startup.
 
 from inspect import isawaitable
 import logging
+import multiprocessing
 import os
 import threading
 from typing import Optional
@@ -109,11 +110,16 @@ async def lifespan(app: FastAPI):
 
 
 def _create_server_app() -> FastAPI:
-    """App factory of :func:`start_server`, for worker processes too."""
+    """App factory of :func:`start_server`; a worker process reads the user's rules itself."""
+    if multiprocessing.parent_process() is not None:
+        _apply_user_permissions()
+    return create_app()
+
+
+def _apply_user_permissions() -> None:
     from praisonai_code.cli.features._approval_bridge import apply_user_permissions
 
     apply_user_permissions()
-    return create_app()
 
 
 def create_app(
@@ -309,6 +315,7 @@ if __name__ == "__main__":
     
     args = parser.parse_args()
     
+    _apply_user_permissions()
     start_server(
         host=args.host,
         port=args.port,

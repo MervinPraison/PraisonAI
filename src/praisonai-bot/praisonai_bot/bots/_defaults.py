@@ -43,6 +43,12 @@ def apply_bot_smart_defaults(agent: Any, config: Optional[Any] = None, session_k
         from praisonaiagents import Agent as _Agent
     except ImportError:
         return agent
+    # Others write to a bot: what the operator allows in their own config does not
+    # answer the default approval here. ``allow_shell`` and ``auto_approve_tools`` do.
+    members = getattr(agent, "agents", None)
+    for member in [agent, *(members if isinstance(members, (list, tuple)) else ())]:
+        if isinstance(member, _Agent):
+            member._user_rules_approve = False
     if not isinstance(agent, _Agent):
         return agent
     
