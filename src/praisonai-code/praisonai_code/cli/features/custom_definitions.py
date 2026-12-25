@@ -796,14 +796,16 @@ class TemplateInterpolator:
         return f"\x00PRAISONAI_SHELL_{TemplateInterpolator._SHELL_PLACEHOLDER_TOKEN}_{index}\x00"
 
     @staticmethod
-    def _run_shell_command(command: str, cwd: Optional[str]) -> str:
+    def _run_shell_command(command: str, cwd: Optional[str], *, keep_terminal: bool = False) -> str:
         """Run a single ``!`cmd``` and return its bounded stdout.
 
         stdout is read incrementally and capped at
         ``SHELL_SUBSTITUTION_MAX_BYTES`` *while* reading, so a noisy command
         cannot buffer unbounded output in memory before the cap is applied.
         The process is killed once the cap is reached and a wall-clock timeout
-        still bounds total runtime.
+        still bounds total runtime. Its children are killed with it.
+        ``keep_terminal`` is for a command that may ask the user for a password:
+        it stays in this program's session, so only the shell itself is killed.
         """
         try:
             process = subprocess.Popen(
@@ -812,6 +814,7 @@ class TemplateInterpolator:
                 cwd=cwd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                start_new_session=not keep_terminal,
             )
         except OSError as exc:
             raise ShellSubstitutionError(
@@ -820,13 +823,13 @@ class TemplateInterpolator:
 
         deadline = time.monotonic() + SHELL_SUBSTITUTION_TIMEOUT
         collected = bytearray()
-        capped = False
+        capped = ended = False
         assert process.stdout is not None
         try:
             os.set_blocking(process.stdout.fileno(), False)
+            os.set_blocking(process.stderr.fileno(), False)  # a child may keep it open
             while True:
                 if time.monotonic() > deadline:
-                    TemplateInterpolator._kill_process(process)
                     raise ShellSubstitutionError(
                         f"Shell substitution timed out after "
                         f"{SHELL_SUBSTITUTION_TIMEOUT}s: {command!r}"
@@ -841,9 +844,9 @@ class TemplateInterpolator:
                         # Treat this as success-with-truncation rather than a
                         # failure, since the kill is our own doing.
                         capped = True
-                        TemplateInterpolator._kill_process(process)
                         break
                 elif process.poll() is not None:
+                    ended = True
                     # No data and process exited: drain any final bytes.
                     tail = process.stdout.read()
                     if tail:
@@ -855,6 +858,8 @@ class TemplateInterpolator:
                 else:
                     time.sleep(0.01)
         finally:
+            if not ended:  # timeout, cap or Ctrl-C
+                TemplateInterpolator._kill_process(process, tree=not keep_terminal)
             try:
                 process.stdout.close()
             except OSError:
@@ -883,10 +888,15 @@ class TemplateInterpolator:
         return output.rstrip("\n")
 
     @staticmethod
-    def _kill_process(process: "subprocess.Popen") -> None:
+    def _kill_process(process: "subprocess.Popen", *, tree: bool) -> None:
         """Terminate a runaway shell-substitution process, best-effort."""
+        from praisonaiagents.utils.process import kill_tree
+
         try:
-            process.kill()
+            if tree:
+                kill_tree(process)
+            else:
+                process.kill()
             process.wait(timeout=5)
         except Exception:
             pass
@@ -1312,7 +1322,7 @@ def run_shell_escape(
 
     cwd = str(working_dir) if working_dir else str(Path.cwd())
     try:
-        output = TemplateInterpolator._run_shell_command(command, cwd)
+        output = TemplateInterpolator._run_shell_command(command, cwd, keep_terminal=True)
         return ShellEscapeResult(enabled=True, command=command, output=output)
     except ShellSubstitutionError as exc:
         return ShellEscapeResult(
