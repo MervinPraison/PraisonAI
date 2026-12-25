@@ -554,6 +554,8 @@ _agent_request_limiter = contextvars.ContextVar("praisonai_llm_agent_request_lim
 _deferred_history_sink = contextvars.ContextVar("praisonai_llm_deferred_history_sink", default=None)
 # ``(llm, notify, anotify, backoff)``: the owning Agent's ``ON_RETRY`` hooks and the waits of its ``retry=``.
 _retry_hook_sink = contextvars.ContextVar("praisonai_llm_retry_hook_sink", default=None)
+# The LLM whose next request is sent only once: its retries are already used up.
+_single_try = contextvars.ContextVar("praisonai_llm_single_try", default=None)
 
 
 @contextmanager
@@ -2100,6 +2102,10 @@ Respond with ONLY a valid JSON tool call in this format:
                 retry_delay = 0.0
                 logger.info(f"Failover: switched to profile '{next_profile.name}'")
 
+        if "messages" in kwargs:
+            # The SDK inside LiteLLM made its quick retries on the first try. Each later
+            # try is one request, so the two budgets add up instead of multiplying.
+            kwargs = {**kwargs, "max_retries": 0}
         should_raise = decision.action == "surface_error" or not can_retry
         return should_raise, category, retry_delay, error_str, kwargs, active_profile
 
@@ -2126,6 +2132,15 @@ Respond with ONLY a valid JSON tool call in this format:
     def _retries_for_sdk(self, params):
         """Whether the retry loop makes the configured retries, and the SDK inside LiteLLM none on top."""
         return self._max_retries_explicit and "max_retries" in params
+
+    def _note_spent_retries(self, error, attempt):
+        """Mark an error that outlasted the retries, so that the fallbacks of a stream do not start new ones."""
+        from .error_classifier import ErrorCategory, classify_error
+        category = classify_error(error)
+        if category is ErrorCategory.CONTEXT_LIMIT:
+            return  # chat() can still shorten the prompt
+        if attempt or (self._max_retries == 0 and category in (ErrorCategory.RATE_LIMIT, ErrorCategory.TRANSIENT)):
+            error._praisonai_retries_spent = True
 
     def _retry_hooks(self):
         """``(notify, anotify, backoff)`` of the owning Agent, when a retry policy was set explicitly."""
@@ -2261,11 +2276,12 @@ Respond with ONLY a valid JSON tool call in this format:
         # actually rotates instead of pinning its construction-time profile.
         _state = {} if _state is None else _state
         active_profile, kwargs = self._select_active_profile(kwargs, _state.get("profile"))
-        if self._retries_for_sdk(kwargs):
+        single = _single_try.get() is self
+        if single or self._retries_for_sdk(kwargs):
             kwargs["max_retries"] = 0
 
         network_state: Dict[str, float] = {}
-        attempt = 0
+        attempt = self._max_retries if single else 0
         agent_limiter = self._additional_request_limiter()
         while attempt <= self._max_retries:
             if agent_limiter is not None:
@@ -2328,6 +2344,7 @@ Respond with ONLY a valid JSON tool call in this format:
                 )
 
                 if should_raise:
+                    self._note_spent_retries(e, attempt)
                     raise
 
                 if attempt < self._max_retries:
@@ -5986,6 +6003,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 
             inject_steering(messages, steering_drain)
             self._notify_llm_start(agent_name)
+            single = False
             if use_streaming:
                 # Real-time streaming approach with tool call support
                 stream_committed = False
@@ -6553,6 +6571,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         )
                         raise
                     
+                    # After the retries, ask only once more, or not at all with retries off.
+                    single = getattr(e, "_praisonai_retries_spent", False)
+                    if single and self._max_retries == 0:
+                        raise
+
                     # Fall back to non-streaming if streaming fails
                     use_streaming = False
             
@@ -6590,17 +6613,22 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         # Chaining references are scoped to one assistant turn;
                         # do not let a later turn reuse an earlier result.
                         ollama_tool_result_mapping = {}
-                        response = self._completion_with_retry(
-                            **self._build_completion_params(
-                                messages=messages,
-                                tools=formatted_tools,
-                                temperature=temperature,
-                                stream=False,
-                                output_json=output_json,
-                                output_pydantic=output_pydantic,
-                                **kwargs
+                        once = _single_try.set(self if single else None)
+                        single = False
+                        try:
+                            response = self._completion_with_retry(
+                                **self._build_completion_params(
+                                    messages=messages,
+                                    tools=formatted_tools,
+                                    temperature=temperature,
+                                    stream=False,
+                                    output_json=output_json,
+                                    output_pydantic=output_pydantic,
+                                    **kwargs
+                                )
                             )
-                        )
+                        finally:
+                            _single_try.reset(once)
 
                         if not (response and response.choices):
                             raise LLMResponseError("The model server returned no choices.")

@@ -16,12 +16,18 @@ MODES = ["chat", "achat", "achat_stream", "stream"]
 POLICY = RetryBackoffConfig(max_retries=2)
 
 
+def _responses_model(monkeypatch):
+    """The LiteLLM setup with a model that LiteLLM serves on /responses."""
+    monkeypatch.setitem(faults.MODELS, "litellm_chat", ["openai/gpt-4o-mini"])
+    return "litellm_chat"
+
+
 def _run(route, url, monkeypatch, mode, fault, hook=None, **kwargs):
     """One turn with one tool. Returns (agent, turn, tool runs, ON_RETRY inputs)."""
     if route.startswith("litellm"):
         pytest.importorskip("litellm")
-    if route == "litellm_responses":  # the same setup with a model that LiteLLM serves on /responses
-        monkeypatch.setitem(faults.MODELS, route := "litellm_chat", ["openai/gpt-4o-mini"])
+    if route == "litellm_responses":
+        route = _responses_model(monkeypatch)
     ran, retries, hooks = [], [], HookRegistry()
 
     def lookup(query: str) -> str:
@@ -35,7 +41,7 @@ def _run(route, url, monkeypatch, mode, fault, hook=None, **kwargs):
         if hook is not None:
             hook()
 
-    agent = faults._agent(route, url, monkeypatch, fallbacks=False, tools=[lookup], hooks=hooks, **kwargs)
+    agent = faults._agent(route, url, monkeypatch, fallbacks=False, hooks=hooks, **{"tools": [lookup], **kwargs})
     entry = mode.split("_")[0]
     if mode.endswith("_stream"):
         monkeypatch.setattr(agent, entry, partial(getattr(agent, entry), stream=True))
@@ -124,3 +130,90 @@ def test_a_channel_clone_keeps_what_was_set(server, monkeypatch, retry):
     clone = agent.clone_for_channel()
     assert clone._explicit_retries() == agent._explicit_retries()
     assert clone._retry_config == agent._retry_config
+
+
+# Requests for a model call that keeps failing: (nothing set, POLICY, retry=False).
+# The SDK's 2 quick retries (OpenAI client, LiteLLM Chat Completions) are made once and added to
+# those of the agent: 3 by default, 2 with POLICY. A policy leaves out those inside LiteLLM.
+OPENAI, LITELLM, NO_SDK = (6, 5, 1), (6, 3, 1), (4, 3, 1)
+BOTH_ENDPOINTS = (12, 10, 2)  # a failed Responses request is tried on Chat Completions each time
+TOOL_LOOP = (9, 8, 2)  # the same, but only Chat Completions is waited for
+MODES_OF_CHAT = ["chat", "chat_stream", "achat", "achat_stream"]
+COUNTS = {
+    ("native_chat", "first"): dict.fromkeys(MODES_OF_CHAT, OPENAI) | {"stream": (9, 8, 1)},
+    ("native_chat", "after_tool"): dict.fromkeys(MODES_OF_CHAT, OPENAI) | {"stream": (3, 3, 1)},
+    ("native_responses", "first"): dict.fromkeys(MODES_OF_CHAT, BOTH_ENDPOINTS) | {
+        "achat_stream": TOOL_LOOP, "stream": (15, 13, 1)},
+    ("native_responses", "after_tool"): dict.fromkeys(MODES_OF_CHAT, TOOL_LOOP) | {"stream": (3, 3, 1)},
+    ("litellm_chat", "first"): dict.fromkeys(MODES_OF_CHAT, LITELLM) | {"stream": (7, 4, 1)},
+    ("litellm_chat", "after_tool"): dict.fromkeys([*MODES_OF_CHAT, "stream"], LITELLM),
+    # iter_stream() runs a turn with tools on Chat Completions
+    ("litellm_responses", "first"): dict.fromkeys(MODES_OF_CHAT, NO_SDK) | {"stream": (7, 4, 1)},
+    ("litellm_responses", "after_tool"): dict.fromkeys(MODES_OF_CHAT, NO_SDK) | {"stream": LITELLM},
+}
+
+
+@pytest.mark.parametrize("retry", [None, POLICY, False], ids=["default", "policy", "off"])
+@pytest.mark.parametrize("route,when,mode", [(*key, mode) for key, modes in COUNTS.items() for mode in modes])
+def test_retries_add_up_instead_of_multiplying(server, monkeypatch, route, when, mode, retry):
+    fault = (_always if when == "first" else _after_tool)(_status(503))
+    _, turn, _, _ = _run(route, server, monkeypatch, mode, fault, retry=retry)
+    assert turn.error is not None
+    sent = REQUESTS if when == "first" else _followups()
+    assert len(sent) == COUNTS[route, when][mode][[None, POLICY, False].index(retry)]
+
+
+@pytest.mark.parametrize("route", ["litellm_chat", "litellm_responses", "native_chat"])
+def test_a_stream_still_answers_when_only_streaming_fails(server, monkeypatch, route):
+    def fault(n, req):
+        return _status(503) if req.get("stream") else None
+
+    _, turn, *_ = _run(route, server, monkeypatch, "stream", fault, retry=POLICY, tools=None)
+    assert (turn.text, turn.error) == ("hello", None)
+    assert [bool(req.get("stream")) for _, req in REQUESTS] == [True] * 3 + [False]
+
+
+def test_a_stream_without_retries_still_answers_when_the_server_rejects_streaming(server, monkeypatch):
+    def fault(n, req):
+        return _status(400) if req.get("stream") else None
+
+    _, turn, *_ = _run("litellm_chat", server, monkeypatch, "stream", fault, retry=False)
+    assert (turn.text, turn.error) == ("hello", None)
+
+
+@pytest.mark.parametrize("retry", [None, False], ids=["default", "off"])
+@pytest.mark.parametrize("route", ["litellm_chat", "litellm_responses"])
+def test_a_failed_stream_ends_as_a_failed_chat_does(server, monkeypatch, route, retry):
+    """It no longer runs chat() for that."""
+    route, ends = route if route == "litellm_chat" else _responses_model(monkeypatch), []
+    for mode in ("chat", "stream"):
+        hooks, errors, called = HookRegistry(), [], []
+        hooks.on(HookEvent.ON_ERROR)(errors.append)
+        agent = faults._agent(route, server, monkeypatch, fallbacks=False, hooks=hooks, retry=retry)
+        agent.on_error = called.append
+        turn = faults._turn(agent, mode, _always(_status(503)), "go")
+        ends.append((turn.text or None, "mock 503" in str(turn.error), agent.last_stop_reason, len(agent.chat_history),
+                     len(errors), len(called)))
+        after = faults._turn(agent, mode, _always(None), "again")
+        assert (after.text, after.error) == ("hello", None)
+        assert faults._history(REQUESTS[0][1])[2][-1:] == ["user"] and str(REQUESTS[0][1]).count("go") == 0
+    assert ends[0] == ends[1] and ends[0][1]
+
+
+@pytest.mark.parametrize("cycles", [0, 1])
+def test_a_stream_keeps_the_recovery_cycles_of_its_policy(server, monkeypatch, cycles):
+    """Only chat() makes them, so the stream still hands the turn over when they are set."""
+    monkeypatch.setattr("praisonaiagents.agent.chat_mixin._sleep_unless_cancelled", lambda *a, **k: None)
+    policy = RetryBackoffConfig(max_retries=1, recovery_cycles=cycles, base_delay=0.001, max_delay=0.002)
+    _, turn, *_ = _run("litellm_chat", server, monkeypatch, "stream",
+                       lambda n, req: _status(503) if n < 5 else None, retry=policy)
+    assert (turn.text, turn.error is None) == (("hello", True) if cycles else ("", False))
+
+
+@pytest.mark.parametrize("route,failures", [("native_chat", 5), ("native_responses", 7)])
+@pytest.mark.parametrize("mode", ["achat", "achat_stream"])
+def test_a_failure_longer_than_the_sdk_retries_does_not_end_the_turn(server, monkeypatch, mode, route, failures):
+    fault = lambda n, req: _status(503) if n < failures else None  # noqa: E731
+    _, turn, ran, retries = _run(route, server, monkeypatch, mode, fault)
+    assert (turn.text, turn.error, ran) == ("hello", None, ["x"])
+    assert retries

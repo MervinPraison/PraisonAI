@@ -790,8 +790,8 @@ def _end_retries_with_turn(client: Any) -> None:
     client._prepare_options = prepare_in_turn
 
 
-def _create_once(client: Any, responses: bool) -> Callable:
-    """The ``create`` of ``client`` without the client's own quick retries.
+def _create_once(client: Any, responses: bool, once: bool = True) -> Callable:
+    """The ``create`` of ``client`` without the client's own quick retries, unless ``once`` is false.
 
     A client of another class, or one whose ``create`` was replaced (by a
     tracer), is used as it is: a copy would lose the replacement.
@@ -800,7 +800,7 @@ def _create_once(client: Any, responses: bool) -> Callable:
         return (owner.responses if responses else owner.chat.completions).create
 
     create = create_of(client)
-    if getattr(client, "max_retries", 0) == 0:
+    if not once or getattr(client, "max_retries", 0) == 0:
         return create
     if hasattr(type(client), "without_retries"):  # the fast client
         single = client.without_retries()
@@ -2272,6 +2272,7 @@ class OpenAIClient:
         before_request = kwargs.pop("_before_request", None)
         in_turn = kwargs.pop("_in_turn", lambda create: create)
         wrap_create = kwargs.pop("_wrap_create", lambda create, responses=None: in_turn(create))
+        create_of = partial(_create_once, self.async_client, once=kwargs.pop("_single_try", False))
         raw = resp_params = responses_failure = None
         # Lazy import StreamEvent types only when needed
         _emit = emit_events and stream_callback is not None
@@ -2305,7 +2306,7 @@ class OpenAIClient:
                         messages, model, temperature, tools, **kwargs
                     )
                     raw = await self._astream_or_fallback(
-                        in_turn(self.async_client.responses.create),
+                        in_turn(create_of(True)),
                         resp_params,
                         model,
                         wrap=False,
@@ -2361,7 +2362,7 @@ class OpenAIClient:
             stream_options = kwargs.pop("stream_options", {"include_usage": True})
             # Create the response stream
             response_stream = await self._astream_or_fallback(
-                wrap_create(self.async_client.chat.completions.create, responses_failure),
+                wrap_create(create_of(False), responses_failure),
                 _normalize_chat_params(dict(
                     model=model,
                     messages=messages,
@@ -2697,6 +2698,7 @@ class OpenAIClient:
         before_request = kwargs.pop("_before_request", None)
         in_turn = kwargs.pop("_in_turn", lambda create: create)
         wrap_create = kwargs.pop("_wrap_create", lambda create, responses=None: in_turn(create))
+        create_of = partial(_create_once, self.async_client, once=kwargs.pop("_single_try", False))
         raw = resp_params = responses_failure = None
         # ── Responses API path (non-streaming only) ────────────────────
         if not stream and self._use_responses_api(model):
@@ -2707,7 +2709,7 @@ class OpenAIClient:
                 )
                 if before_request is not None:
                     await before_request()
-                raw = await in_turn(self.async_client.responses.create)(**resp_params)
+                raw = await in_turn(create_of(True))(**resp_params)
                 return self._responses_to_chat_completion(raw)
             except (FileNotFoundError, InterruptedError, ValueError):
                 raise
@@ -2745,7 +2747,7 @@ class OpenAIClient:
         try:
             if before_request is not None:
                 await before_request()
-            return await wrap_create(self.async_client.chat.completions.create, responses_failure)(**_normalize_chat_params(params))
+            return await wrap_create(create_of(False), responses_failure)(**_normalize_chat_params(params))
         except InterruptedError:
             raise
         except Exception as e:
@@ -2906,6 +2908,10 @@ class OpenAIClient:
                 result = self._responses_to_chat_completion(result)
                 return _async_single_chunk(result) if stream else result
             return send
+
+        if followup_backoff and stream:
+            # A stream that cannot be opened ends the turn here, so the agent's retries belong here too.
+            kwargs["_wrap_create"] = _wrap_followup
 
         # The verbose display streams even when the caller requested a regular
         # response. Keep its options out of the non-streaming fallback.
@@ -3411,6 +3417,7 @@ class OpenAIClient:
                     kwargs["tool_choice"] = "none"
 
                 # The SDK gives up after about 1.5 s, so the agent waits on after it.
+                kwargs.pop("_single_try", None)
                 if followup_backoff:
                     kwargs["_wrap_create"] = _wrap_followup
                 _set_stop_reason(stop_reason)  # not that of a turn a tool ran meanwhile

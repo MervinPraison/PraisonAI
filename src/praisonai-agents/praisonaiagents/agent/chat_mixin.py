@@ -439,6 +439,19 @@ async def _aacquire_slot(limiter, cancel_token, *, on_thread=False):
     await arun_limited(partial(_check_chat_cancelled, cancel_token), wait)
 
 
+# The agent that sends its request again after a failure, on the OpenAI client.
+_retrying_agent = contextvars.ContextVar("praisonai_retrying_agent", default=None)
+
+
+@contextlib.contextmanager
+def _retrying(agent):
+    token = _retrying_agent.set(agent)
+    try:
+        yield
+    finally:
+        _retrying_agent.reset(token)
+
+
 def _note_stopped_turn(agent, cancel_token):
     """Keep why the turn stopped, if one of its checks saw it cancelled or out of time."""
     if getattr(cancel_token, "timed_out", False):
@@ -3958,6 +3971,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         kwargs = {"usage_callback": self._reply_counter(model), "_followup_backoff": self._wait_for_followup,
                   "_usage_agent": usage_agent,
                   "_on_stop_reason": partial(setattr, self, "_last_stop_reason")}
+        if _retrying_agent.get() is self:
+            kwargs["_single_try"] = True
         if getattr(self, "_message_steering", None) is not None:
             kwargs["steering_drain"] = self._drain_steering_messages
 
@@ -4533,7 +4548,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                     return self._chat_completion_with_retry(**kwargs)
 
         # Smart fallback for streaming: try streaming first, fall back to non-streaming if unsupported
-        streaming_response = None
+        streaming_response = request_error = None
         if stream is None or stream is True:
             # Auto-detect (stream=None) and explicit stream=True both attempt streaming
             # first; sync adapters raise "Streaming is not supported", which must not
@@ -4583,9 +4598,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                 # Never replay a tool turn after a post-dispatch failure (#3860)
                 self._prevent_endpoint_tool_replay(_tool_runs_at_start, e)
                 self._raise_if_stream_replay_unsafe(e, formatted_tools, _tool_runs_at_start)
-                # For any other exception, fall back to non-streaming
-                logger.debug(f"{self.name}: Streaming attempt failed, falling back to non-streaming")
-                stream = False  # Set for the main execution below
+                # The attempt already ended in a request without streaming: the retry layer below decides.
+                request_error, stream = e, False
         
         # If stream was explicitly set or fallback occurred, use the specified/fallback value
         try:
@@ -4593,6 +4607,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             # UNIFIED: Single protocol-driven dispatch path (fixes DRY violation)
             # All LLM providers now go through unified dispatcher for consistency and maintainability
             stream_callback = self.stream_emitter.emit if hasattr(self, 'stream_emitter') else None
+            if request_error is not None:
+                raise request_error
             if streaming_response is not None:
                 final_response = streaming_response
             else:
@@ -4830,15 +4846,16 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                     _delay,
                     cancel_token if cancel_token is not None else getattr(self, "interrupt_controller", None),
                 )
-                return self._chat_completion(
-                    messages, temperature, tools, stream, 
-                    reasoning_steps, task_name, task_description, task_id, response_format, 
-                    _retry_depth=_retry_depth + 1,
-                    _fallback_index=_fallback_index,
-                    cancel_token=cancel_token,
-                    _recovery_state=_recovery_state,
-                    _skip_accounting=_skip_accounting,
-                )
+                with _retrying(self):
+                    return self._chat_completion(
+                        messages, temperature, tools, stream,
+                        reasoning_steps, task_name, task_description, task_id, response_format,
+                        _retry_depth=_retry_depth + 1,
+                        _fallback_index=_fallback_index,
+                        cancel_token=cancel_token,
+                        _recovery_state=_recovery_state,
+                        _skip_accounting=_skip_accounting,
+                    )
 
             # Final bounded tier: retries, fallbacks and ordinary backoff are all
             # spent. Park the live turn through a transient provider outage and
@@ -9128,6 +9145,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 raise
             if getattr(e, '_praisonai_stream_fallback_exhausted', False):
                 raise
+            # The LLM has asked without streaming too, so chat() helps only with what it adds.
+            if getattr(e, '_praisonai_retries_spent', False) and not (
+                    self._get_next_fallback_model(0) or getattr(self._retry_config, 'recovery_cycles', 0)):
+                _no_replay = True
             if _no_replay or is_hook_failure(e):
                 # Match chat's failed-turn contract without another request.
                 self._last_stop_reason = "error"
@@ -9947,12 +9968,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         for attempt in range(max_attempts):
             try:
                 # Call the underlying unified chat completion directly to avoid infinite recursion
-                return await self._execute_unified_achat_completion(
-                    messages, temperature, tools, stream, reasoning_steps,
-                    task_name, task_description, task_id, response_format,
-                    stream_callback=stream_callback, emit_events=emit_events,
-                    cancel_token=cancel_token, _resume=resume, **resume,
-                )
+                with _retrying(self if attempt else None):
+                    return await self._execute_unified_achat_completion(
+                        messages, temperature, tools, stream, reasoning_steps,
+                        task_name, task_description, task_id, response_format,
+                        stream_callback=stream_callback, emit_events=emit_events,
+                        cancel_token=cancel_token, _resume=resume, **resume,
+                    )
             
             except Exception as e:
                 from ..errors import LLMError
