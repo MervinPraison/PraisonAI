@@ -1359,23 +1359,9 @@ def handle_compress_command(
             return "ℹ️ Conversation too short to compress (need at least 10 messages)."
         
         # Import optimizer
-        try:
-            from praisonaiagents.context.optimizer import SummarizeOptimizer
-            from praisonaiagents.context.tokens import estimate_messages_tokens
-        except ImportError:
-            # Fallback to simple truncation
-            original_len = len(history)
-            # Keep system messages and last 5 exchanges
-            system_msgs = [m for m in history if m.get("role") == "system"]
-            other_msgs = [m for m in history if m.get("role") != "system"]
-            compressed = system_msgs + other_msgs[-10:]  # Keep last 5 exchanges (10 messages)
-            
-            session_manager._histories[storage_key] = compressed
-            removed = original_len - len(compressed)
-            
-            return f"✅ Compressed conversation: removed {removed} older messages."
-        
-        # Use SummarizeOptimizer if available
+        from praisonaiagents.context.optimizer import SummarizeOptimizer
+        from praisonaiagents.context.tokens import estimate_messages_tokens
+
         original_tokens = estimate_messages_tokens(history)
         optimizer = SummarizeOptimizer(preserve_recent=10)
         
