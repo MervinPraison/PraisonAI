@@ -3172,16 +3172,21 @@ class ToolExecutionMixin:
                     **({} if sticky else {"sticky": False}),
                 )
 
-    def _denied_by_tier(self, tool_name, tool_args) -> bool:
+    def _denied_by_tier(self, tool_name, tool_args, *, every_call=False) -> bool:
         """Whether the tier set at construction refuses this call.
 
         A user rule that allows the call lifts a default denial, but not a preset
-        that was chosen in code (``approval="read_only"``).
+        that was chosen in code (``approval="read_only"``). With *every_call*:
+        whether no call at all is allowed, so that the tool need not be offered.
         """
-        return bool(self._perm_deny) and tool_name in self._perm_deny and (
-            isinstance(self._approval_config, str)
-            or tool_name not in self._resolve_default_deny_set()
-            or not self._user_rules_allow(tool_name, tool_args))
+        if not self._perm_deny or tool_name not in self._perm_deny:
+            return False
+        if isinstance(self._approval_config, str) or tool_name not in self._resolve_default_deny_set():
+            return True
+        if not every_call:
+            return not self._user_rules_allow(tool_name, tool_args)
+        manager = self._manager_with_user_rules() if getattr(self, "_user_rules_approve", True) else None
+        return manager is None or not manager.user_may_allow(tool_name, getattr(self, "name", None))
 
     def _manager_with_user_rules(self):
         """The ``PermissionManager``, if the user gave this process rules, else ``None``."""

@@ -21,7 +21,7 @@ from functools import lru_cache
 from operator import methodcaller
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
-from .rules import PermissionRule, PermissionAction, PermissionResult, PersistentApproval
+from .rules import PermissionRule, PermissionAction, PermissionResult, PersistentApproval, _literal_start
 from .doom_loop import DoomLoopDetector
 from .user_rules import get_user_permissions, set_user_permissions  # noqa: F401 -- also public here
 
@@ -979,6 +979,27 @@ class PermissionManager:
         view = copy.copy(self)
         view._rules, view._approvals, view._rules_unavailable = [], [], False
         return view
+
+    def user_may_allow(self, tool_name: str, agent_name: Optional[str] = None) -> bool:
+        """Whether an ``allow`` rule of the user can match some call of *tool_name*.
+
+        For offering the tool: each call is still judged with its arguments.
+        """
+        from ..approval.utils import build_call_target, target_prefixes
+
+        agent, by_args = agent_name or self.agent_name, target_prefixes(tool_name)
+        names = (tool_name, f"tool:{tool_name}", build_call_target(tool_name, {"": ""}))
+
+        def can_match(rule: PermissionRule) -> bool:
+            if rule.is_regex or any(map(rule.matches, names)):
+                return True
+            start = _literal_start(rule.pattern)
+            return start.startswith((f"tool:{tool_name}:", *by_args)) or (
+                len(start) < len(rule.pattern) and any(p.startswith(start) for p in by_args))
+
+        return any(r.enabled and r.action == PermissionAction.ALLOW
+                   and not (r.agent_name and agent and r.agent_name != agent) and can_match(r)
+                   for r in self._user_rules)
 
     def _first_rule(
         self, agent: Optional[str], applies: Callable[[PermissionRule], bool], settled=()
