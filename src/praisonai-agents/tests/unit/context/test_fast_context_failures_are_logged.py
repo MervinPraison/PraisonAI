@@ -1,34 +1,16 @@
 """Swallowed failures under ``praisonaiagents/context/fast/`` leave a debug trace (T-08)."""
 
-import ast
 import builtins
 import logging
 from pathlib import Path
 
-import praisonaiagents
 from praisonaiagents.context.fast import search_tools
 from praisonaiagents.context.fast.indexer import file_indexer
-
-
-def _silent_broad_handlers():
-    root = Path(praisonaiagents.__file__).parent
-    found = []
-    for path in sorted((root / "context" / "fast").rglob("*.py")):
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if not (isinstance(node, ast.ExceptHandler) and len(node.body) == 1
-                    and isinstance(node.body[0], ast.Pass)):
-                continue
-            t = node.type
-            names = ([t.id] if isinstance(t, ast.Name)
-                     else [e.id for e in t.elts if isinstance(e, ast.Name)]
-                     if isinstance(t, ast.Tuple) else [])
-            if t is None or {"Exception", "BaseException"} & set(names):
-                found.append(f"{path.relative_to(root).as_posix()}:{node.lineno}")
-    return found
+from tests.source_scan import silent_handlers
 
 
 def test_no_silent_broad_handlers_in_fast_context():
-    assert _silent_broad_handlers() == []
+    assert silent_handlers("context/fast") == []
 
 
 def _fail_opening(monkeypatch, filename):

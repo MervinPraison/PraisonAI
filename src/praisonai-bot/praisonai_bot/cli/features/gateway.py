@@ -13,50 +13,15 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
+from praisonaiagents.gateway import (
+    GATEWAY_FATAL_CONFIG_EXIT_CODE,
+    GATEWAY_OK_EXIT_CODE,
+    GATEWAY_RESTART_EXIT_CODE,  # noqa: F401
+    FatalConfigError,
+    classify_exit_reason,
+)
+
 logger = logging.getLogger(__name__)
-
-# Restart-intent exit-code protocol (Issue #2437). Source of truth lives in
-# core; fall back to the sysexits.h values only when running against an older
-# core that predates the protocol. We import the gateway package first and read
-# the symbols off it, so a genuinely broken core install (an ImportError raised
-# *while importing* praisonaiagents.gateway) still surfaces instead of being
-# silently masked by the fallback — only the absence of the new symbols
-# (AttributeError) triggers the compatibility shims.
-
-
-def _gateway_exit_protocol_fallbacks():
-    """Build the (constants, FatalConfigError, classifier) fallback tuple."""
-    ok, restart, fatal = 0, 75, 78
-
-    class FatalConfigError(Exception):
-        """Fallback fatal-config error when core lacks the protocol."""
-
-    def classify_exit_reason(exc):
-        if exc is None or isinstance(exc, KeyboardInterrupt):
-            return ok
-        if isinstance(exc, FatalConfigError):
-            return fatal
-        return restart
-
-    return ok, restart, fatal, FatalConfigError, classify_exit_reason
-
-
-try:
-    import praisonaiagents.gateway as _gw
-
-    GATEWAY_OK_EXIT_CODE = _gw.GATEWAY_OK_EXIT_CODE
-    GATEWAY_RESTART_EXIT_CODE = _gw.GATEWAY_RESTART_EXIT_CODE
-    GATEWAY_FATAL_CONFIG_EXIT_CODE = _gw.GATEWAY_FATAL_CONFIG_EXIT_CODE
-    FatalConfigError = _gw.FatalConfigError
-    classify_exit_reason = _gw.classify_exit_reason
-except (ModuleNotFoundError, AttributeError):  # pragma: no cover - old/absent core
-    (
-        GATEWAY_OK_EXIT_CODE,
-        GATEWAY_RESTART_EXIT_CODE,
-        GATEWAY_FATAL_CONFIG_EXIT_CODE,
-        FatalConfigError,
-        classify_exit_reason,
-    ) = _gateway_exit_protocol_fallbacks()
 
 
 def _load_praisonai_env_file() -> Dict[str, str]:

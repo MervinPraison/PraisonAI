@@ -19,10 +19,10 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 use crate::error::Result;
+use crate::values::{current_timestamp, to_map};
 
 /// Status of a sandbox execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,15 +44,7 @@ impl Default for SandboxStatus {
 
 impl std::fmt::Display for SandboxStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let s = match self {
-            Self::Pending => "pending",
-            Self::Running => "running",
-            Self::Completed => "completed",
-            Self::Failed => "failed",
-            Self::Timeout => "timeout",
-            Self::Killed => "killed",
-        };
-        write!(f, "{}", s)
+        self.serialize(f)
     }
 }
 
@@ -170,24 +162,8 @@ impl ResourceLimits {
 
     /// Convert to dictionary.
     pub fn to_dict(&self) -> HashMap<String, serde_json::Value> {
-        let mut map = HashMap::new();
-        map.insert("memory_mb".to_string(), serde_json::json!(self.memory_mb));
-        map.insert("cpu_percent".to_string(), serde_json::json!(self.cpu_percent));
-        map.insert("timeout_seconds".to_string(), serde_json::json!(self.timeout_seconds));
-        map.insert("max_processes".to_string(), serde_json::json!(self.max_processes));
-        map.insert("max_open_files".to_string(), serde_json::json!(self.max_open_files));
-        map.insert("network_enabled".to_string(), serde_json::json!(self.network_enabled));
-        map.insert("disk_write_mb".to_string(), serde_json::json!(self.disk_write_mb));
-        map
+        to_map(self)
     }
-}
-
-/// Get current timestamp in seconds since UNIX epoch.
-fn current_timestamp() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
 }
 
 /// Result of a sandbox execution.
@@ -295,18 +271,7 @@ impl SandboxResult {
 
     /// Convert to dictionary.
     pub fn to_dict(&self) -> HashMap<String, serde_json::Value> {
-        let mut map = HashMap::new();
-        map.insert("execution_id".to_string(), serde_json::json!(self.execution_id));
-        map.insert("status".to_string(), serde_json::json!(self.status.to_string()));
-        map.insert("exit_code".to_string(), serde_json::json!(self.exit_code));
-        map.insert("stdout".to_string(), serde_json::json!(self.stdout));
-        map.insert("stderr".to_string(), serde_json::json!(self.stderr));
-        map.insert("duration_seconds".to_string(), serde_json::json!(self.duration_seconds));
-        map.insert("started_at".to_string(), serde_json::json!(self.started_at));
-        map.insert("completed_at".to_string(), serde_json::json!(self.completed_at));
-        map.insert("error".to_string(), serde_json::json!(self.error));
-        map.insert("metadata".to_string(), serde_json::json!(self.metadata));
-        map
+        to_map(self)
     }
 }
 

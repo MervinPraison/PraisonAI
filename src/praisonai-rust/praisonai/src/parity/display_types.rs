@@ -6,9 +6,10 @@
 //! - Display functions and callback registration
 
 use std::collections::HashMap;
-use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, RwLock};
 
 use crate::display;
+use crate::sync::{read, write};
 
 // =============================================================================
 // Global State
@@ -29,15 +30,6 @@ lazy_static::lazy_static! {
 
 /// Error logs kept; the oldest are dropped first.
 const MAX_ERROR_LOGS: usize = 1000;
-
-// A panic elsewhere must not make these logs and callbacks unusable.
-fn read<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
-    lock.read().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
-    lock.write().unwrap_or_else(PoisonError::into_inner)
-}
 
 // =============================================================================
 // Error Log Types
@@ -207,12 +199,8 @@ pub fn register_async_display_callback(
 }
 
 /// Alias for register_display_callback
-pub fn add_display_callback(
-    display_type: impl Into<String>,
-    callback: Arc<dyn DisplayCallback>,
-) {
-    register_display_callback(display_type, callback);
-}
+#[doc(inline)]
+pub use self::register_display_callback as add_display_callback;
 
 /// Remove a display callback
 pub fn remove_display_callback(display_type: &str) {
@@ -290,9 +278,8 @@ pub fn register_approval_callback(callback: Arc<dyn ApprovalCallback>) {
 }
 
 /// Alias for register_approval_callback
-pub fn add_approval_callback(callback: Arc<dyn ApprovalCallback>) {
-    register_approval_callback(callback);
-}
+#[doc(inline)]
+pub use self::register_approval_callback as add_approval_callback;
 
 /// Remove the approval callback
 pub fn remove_approval_callback() {

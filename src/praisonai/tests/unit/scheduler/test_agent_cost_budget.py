@@ -65,3 +65,13 @@ def test_a_blueprint_reports_what_its_agents_spent(schedule, monkeypatch, wrappe
     monkeypatch.setattr("praisonaiagents.Agent", Spender)
     assert schedule(wrapper("Say hi", "greeter"), times=4)._total_cost == pytest.approx(0.3)
     assert Spender.runs == 2
+
+
+@pytest.mark.parametrize("wrapper", [BlueprintAgent, AsyncBlueprintAgent])
+def test_a_blueprint_counts_a_call_that_ends_after_its_run(wrapper):
+    blueprint = wrapper("Say hi", "greeter")
+    for run in range(20):
+        agent = blueprint._watch(Agent(instructions="x"))
+        assert blueprint.total_cost == pytest.approx(0.15 * run)
+        agent._record_llm_usage(1_000_000, 0, 0.15)
+    assert blueprint.total_cost == pytest.approx(3.0)

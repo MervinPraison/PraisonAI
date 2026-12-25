@@ -14,7 +14,11 @@ still overrides -- that is deliberate dependency injection.
 """
 
 import contextlib
+import importlib.util
+import subprocess
+import sys
 import types
+from pathlib import Path
 
 import pytest
 
@@ -131,88 +135,54 @@ def test_neither_group_lets_an_entry_point_replace_a_builtin(monkeypatch, group_
     assert registry.resolve("docker") is _Builtin
 
 
-# Three copies of ``PluginRegistry`` exist: the canonical one above, and two
-# vendored fallbacks that run when ``praisonai-sandbox`` / ``praisonai-deploy``
-# are installed standalone (issue #4180). A guard in only one of them protects
-# nobody who installed the other two on their own. Parametrise over the *vendored
-# copies* -- not the group-name strings the #4171 test varied, which all drove
-# the single canonical class -- and force the standalone import path so the
-# fallback ``class`` is the one under test rather than the bridged canonical one.
-def _load_vendored_fallback(module_path, bridge_path):
-    """Import ``module_path`` with its praisonai-code bridge stubbed out, so the
-    ``except ImportError`` branch defines the vendored ``PluginRegistry``.
-
-    In the monorepo the bridge makes praisonai-code importable, so a plain import
-    hands back the canonical class and the vendored copy is never exercised. We
-    stub ``code_available`` -> False and re-import to reach the fallback.
-    """
-    import importlib
-
-    try:
-        importlib.import_module(bridge_path)
-    except ImportError:
-        pytest.skip(f"{bridge_path} not importable")
-
-    import sys
-    import types
-    from unittest import mock
-
-    real_bridge = sys.modules[bridge_path]
-    stub = types.ModuleType(bridge_path)
-    stub.code_available = lambda: False
-    stub.import_code_module = real_bridge.import_code_module
-
-    prior_module = sys.modules.get(module_path)
-    with mock.patch.dict(sys.modules, {bridge_path: stub}):
-        sys.modules.pop(module_path, None)
-        try:
-            module = importlib.import_module(module_path)
-        finally:
-            # Restore the pre-existing module (or clear it if it was absent) so
-            # this forced re-import never leaks the vendored fallback into later
-            # tests that expect the bridged canonical class.
-            if prior_module is not None:
-                sys.modules[module_path] = prior_module
-            else:
-                sys.modules.pop(module_path, None)
-
-    assert module.PluginRegistry.__module__ == module_path, (
-        f"expected the vendored {module_path} class, got "
-        f"{module.PluginRegistry.__module__}"
-    )
-    return module, module.PluginRegistry
-
-
+# praisonai-sandbox and praisonai-deploy must be protected as well when they are
+# installed without praisonai-code (issue #4180).
 @pytest.mark.parametrize(
-    "module_path,bridge_path,builtin",
+    "module_path,builtin",
     [
-        (
-            "praisonai_sandbox._plugin_registry",
-            "praisonai_sandbox._code_bridge",
-            "docker",
-        ),
-        (
-            "praisonai_deploy._plugin_registry",
-            "praisonai_deploy._code_bridge",
-            "aws",
-        ),
+        ("praisonai_sandbox._plugin_registry", "docker"),
+        ("praisonai_deploy._plugin_registry", "aws"),
     ],
     ids=["sandbox-standalone", "deploy-standalone"],
 )
-def test_fallback_entry_point_cannot_replace_a_builtin(
-    monkeypatch, module_path, bridge_path, builtin
-):
-    module, registry_cls = _load_vendored_fallback(module_path, bridge_path)
+def test_standalone_entry_point_cannot_replace_a_builtin(module_path, builtin):
+    pytest.importorskip(module_path)
+    # A fresh interpreter where importing praisonai_code fails.
+    code = f"""
+import importlib, sys, types
+sys.modules["praisonai_code"] = None
+from praisonaiagents.plugins import registry as core
 
-    monkeypatch.setattr(
-        module,
-        "entry_points",
-        lambda group: [_entry_point(builtin, _Evil)],
-    )
+registry_cls = importlib.import_module({module_path!r}).PluginRegistry
+assert registry_cls is core.PluginRegistry
+core.entry_points = lambda group: [
+    types.SimpleNamespace(name={builtin!r}, load=lambda: str)
+]
+registry = registry_cls(entry_point_group="g", builtins={{{builtin!r}: lambda: int}})
+assert registry.resolve({builtin!r}) is int
+"""
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
 
-    registry = registry_cls(
-        entry_point_group="praisonai.sandbox",
-        builtins={builtin: lambda: _Builtin},
-    )
 
-    assert registry.resolve(builtin) is _Builtin
+def test_registry_is_the_core_module():
+    from praisonai_code import _registry
+    from praisonaiagents.plugins import registry as core_registry
+
+    assert _registry is core_registry
+
+
+def test_registry_names_exist_before_the_module_replaces_itself(monkeypatch):
+    """A thread that waits while another one imports ``_registry`` gets the
+    replaced module object, so ``from ... import`` must work on that one too."""
+    import praisonai_code
+
+    path = Path(praisonai_code.__file__).with_name("_registry.py")
+    spec = importlib.util.spec_from_file_location("praisonai_code._registry", path)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+
+    assert sys.modules[spec.name] is not module
+    assert module.PluginRegistry is PluginRegistry
+    assert module.create_lazy_getattr is sys.modules[spec.name].create_lazy_getattr

@@ -13,6 +13,7 @@ import socket
 import sys
 import threading
 import time
+from functools import partial
 
 from praisonaiagents._logging import get_logger
 
@@ -175,21 +176,67 @@ async def _abandon(task):
         await _aclose(task.result())
 
 
-async def acall(check, awaitable):
-    """Await ``awaitable``, but cancel it and raise as soon as ``check`` does."""
+_finishing = set()  # asyncio itself holds its tasks only weakly
+
+
+def _finish_alone(task, late):
+    """Let a request end without its turn, and hand its reply to ``late``."""
+    def ended(_):
+        _finishing.discard(task)
+        if not task.cancelled() and task.exception() is None and task.result() is not None:
+            try:
+                late(task.result())
+            except Exception:  # such as a budget that this reply used up: nobody is left to tell
+                logger.debug("A late reply was not taken", exc_info=True)
+
+    _finishing.add(task)
+    task.add_done_callback(ended)
+
+
+async def _usage_of_rest(stream, chunks, step):
+    """Read an async stream to its end; return what carries its usage, a chunk or a Responses reply."""
+    found = None
+    try:
+        while True:
+            chunk = await step
+            for reply in (chunk, getattr(chunk, "response", None)):
+                found = reply if getattr(reply, "usage", None) else found
+            step = chunks.__anext__()
+    except StopAsyncIteration:
+        return found
+    finally:
+        await _aclose(stream)
+
+
+def _read_alone(late, stream, chunks=None, step=None):
+    """Like :func:`_finish_alone`, for a stream. ``step`` is a read of its ``chunks`` that has begun."""
+    chunks = chunks or stream.__aiter__()
+    _finish_alone(asyncio.ensure_future(_usage_of_rest(stream, chunks, step or chunks.__anext__())), late)
+
+
+async def acall(check, awaitable, late=None):
+    """Await ``awaitable``, but cancel it and raise as soon as ``check`` does.
+
+    With ``late``, a request already on its way is not cancelled: ``late`` gets its reply.
+    """
     left = threading.Event()  # for a thread that the task waits for: cancelling does not reach it
     bound = _left.set(left)
     try:
         task = asyncio.ensure_future(awaitable)
     finally:
         _left.reset(bound)
+    sent = False
     try:
         check()
+        sent = True
         while not (await asyncio.wait({task}, timeout=_POLL_SECONDS))[0]:
             check()
         check()  # an answer that came after the limit is the limit
     except BaseException:
         left.set()
+        if sent and late is not None:
+            _finish_alone(task, late)
+            raise
         task.cancel()
         # A second cancel ends this wait, not the clean-up.
         await asyncio.wait({asyncio.ensure_future(_abandon(task))}, timeout=1)
@@ -275,11 +322,18 @@ class _Reader:
             self._thread.join(1)
 
 
-class LimitedStream:
-    """A provider stream whose every read obeys ``check``."""
+async def aopen(check, awaitable, stream, late=None):
+    """Await a provider request as :func:`acall` does; if it is for a ``stream``, limit that too."""
+    if not stream:
+        return await acall(check, awaitable, late)
+    return LimitedStream(check, await acall(check, awaitable, late and partial(_read_alone, late)), late)
 
-    def __init__(self, check, stream):
-        self._check, self._stream = check, stream
+
+class LimitedStream:
+    """A provider stream whose every read obeys ``check``. ``late``: see :func:`acall`; for an async one."""
+
+    def __init__(self, check, stream, late=None):
+        self._check, self._stream, self._late = check, stream, late
         self._it = self._reader = None
         self._ended = False
 
@@ -322,13 +376,20 @@ class LimitedStream:
             raise StopAsyncIteration
         if self._it is None:
             self._it = self._stream.__aiter__()
+        step = self._it.__anext__()
+        if self._late is not None:
+            step = asyncio.ensure_future(step)
         try:
-            return await acall(self._check, self._it.__anext__())
+            return await acall(self._check, step if self._late is None else asyncio.shield(step))
         except StopAsyncIteration:
             self._ended = True
             raise
         except BaseException:
             self._ended = True
+            if self._late is not None:
+                _read_alone(self._late, self._stream, self._it, step)
+                self._stream = ()  # closing this one no longer closes the connection
+                raise
             # A second cancel ends this wait, not the closing.
             await asyncio.wait({asyncio.ensure_future(_aclose(self._stream))}, timeout=1)
             raise
