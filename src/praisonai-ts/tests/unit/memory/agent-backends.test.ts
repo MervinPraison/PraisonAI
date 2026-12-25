@@ -192,7 +192,8 @@ describe('Agent memory backends', () => {
       expect(await told(memory('ana'))).toContain(FACT);
       expect(await told(memory('bob'))).not.toContain(FACT);
       await agent('redis://other:1').agent.chat(FACT);
-      expect([urls[0], urls[3]]).toEqual(['redis://localhost:1/0', 'redis://other:1']);
+      // One connection for each address, however many agents use it.
+      expect(urls).toEqual(['redis://localhost:1/0', 'redis://other:1']);
     } finally {
       jest.dontMock('redis');
     }
@@ -259,12 +260,31 @@ describe('Agent memory backends', () => {
       await new AgentTeam({ agents: [member], tasks: [task], memory }).start();
       return JSON.stringify((llm.requests[0] as any).messages);
     };
-    await run('sqlite', FACT);
+    await run({ backend: 'sqlite', userId: 'praison' }, FACT);
     expect(fs.existsSync('.praisonai/long_term_praison.db')).toBe(true);
-    expect(await run('sqlite', QUESTION)).toContain(FACT);
+    expect(await run({ backend: 'sqlite', userId: 'praison' }, QUESTION)).toContain(FACT);
     await run({ user_id: 'ana', config: { provider: 'sqlite', db_path: 'team.db' } }, 'We ship on Friday');
     expect(await run({ user_id: 'ana', config: { provider: 'sqlite', db_path: 'team.db' } }, 'When do we ship it?')).toContain('We ship on Friday');
     expect(await run({ user_id: 'bob', config: { provider: 'sqlite', db_path: 'team.db' } }, 'When do we ship it?')).not.toContain('Friday');
+  });
+
+  it.each([
+    ['a name', 'sqlite'],
+    ['a backend', { backend: 'file' }],
+    ['a config', { config: { provider: 'sqlite' } }],
+  ])('a team without a userId, given %s, has a memory of its own and says so once', async (_name, memory) => {
+    const make = (...tasks: string[]) => {
+      const llm = mockModel(['ok', 'ok', 'ok', 'ok']);
+      const member = new Agent({ name: 'T', instructions: 'Help.', llm, stream: false });
+      return { llm, team: new AgentTeam({ agents: [member], tasks, memory: memory as any }) };
+    };
+    const first = make(FACT, QUESTION);
+    await first.team.start();
+    expect(JSON.stringify((first.llm.requests[1] as any).messages)).toContain(FACT);
+    expect(warn.mock.calls.flat().filter((text) => /has no userId/.test(String(text)))).toHaveLength(1);
+    const second = make(QUESTION);
+    await second.team.start();
+    expect(JSON.stringify((second.llm.requests[0] as any).messages)).not.toContain(FACT);
   });
 });
 
