@@ -11,9 +11,10 @@
 # executes is worse than no test, because it is counted as cover.
 #
 # Deliberately narrow: it runs only when praisonai-ts changes, installs only
-# what it needs, and asserts four things -- the package typechecks, its tests
-# pass, what a user installs from npm works on every supported Node version
-# without having grown, and that build can still be loaded in a webview.
+# what it needs, and asserts four things -- the package and its tests
+# typecheck, the tests pass, what a user installs from npm works on every
+# supported Node version without having grown, and that build can still be
+# loaded in a webview.
 name: praisonai-ts tests
 
 on:
@@ -96,8 +97,9 @@ jobs:
       # Without the build: packing runs it.
       - name: Install
         run: npm ci --no-audit --no-fund --legacy-peer-deps --ignore-scripts
+      # The package and its tests: jest compiles without checking types.
       - name: Typecheck
-        run: npx tsc --noEmit -p .
+        run: npx tsc -p tsconfig.test.json
       - name: Pack, install, run and measure on Node 22
         run: node scripts/check-package.mjs --app "$RUNNER_TEMP/app"
       # Issue #4437: `crypto` and `events` were static imports on the Agent
