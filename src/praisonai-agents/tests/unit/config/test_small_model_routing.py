@@ -86,34 +86,31 @@ class TestSummarizeFnRouting:
         assert captured["model"] == "primary-model"
 
 
+def _models_judging(agent, guardrail_fn):
+    """The models a text guardrail asks for on the agent's own client."""
+    client = MagicMock()
+    client.sync_client.chat.completions.create.return_value.choices[0].message.content = "PASS"
+    agent._Agent__openai_client = client
+    assert guardrail_fn("hello") == (True, "hello")
+    return [call.kwargs["model"] for call in client.sync_client.chat.completions.create.call_args_list]
+
+
 class TestGuardrailRouting:
-    def test_agent_guardrail_uses_small_model(self, monkeypatch):
-        _patch_small_model(monkeypatch, "cheap-model")
+    @pytest.mark.parametrize("small,asked", [
+        ("cheap-model", "cheap-model"), ("openai/gpt-4o-mini", "gpt-4o-mini"), (None, "primary-model")])
+    def test_agent_guardrail_model(self, monkeypatch, small, asked):
+        _patch_small_model(monkeypatch, small)
+        agent = Agent(instructions="test", llm="primary-model", guardrails="be nice")
+        assert _models_judging(agent, agent._guardrail_fn) == [asked]
 
-        captured = {}
-
-        class _StubGuardrail:
-            def __init__(self, description, llm=None):
-                captured["llm"] = llm
-
-        with patch("praisonaiagents.guardrails.LLMGuardrail", _StubGuardrail):
-            Agent(instructions="test", llm="primary-model", guardrails="be nice")
-
-        assert captured["llm"] == "cheap-model"
-
-    def test_agent_guardrail_falls_back_to_primary(self, monkeypatch):
-        _patch_small_model(monkeypatch, None)
-
-        captured = {}
-
-        class _StubGuardrail:
-            def __init__(self, description, llm=None):
-                captured["llm"] = llm
-
-        with patch("praisonaiagents.guardrails.LLMGuardrail", _StubGuardrail):
-            Agent(instructions="test", llm="primary-model", guardrails="be nice")
-
-        assert captured["llm"] == "primary-model"
+    @pytest.mark.parametrize("small", ["claude-haiku-4-5", "anthropic/claude-haiku-4-5"])
+    def test_small_model_of_another_provider_keeps_its_route(self, monkeypatch, small):
+        _patch_small_model(monkeypatch, small)
+        agent = Agent(instructions="test", llm="gpt-4o", guardrails="be nice")
+        with patch("praisonaiagents.llm.LLM") as llm_class:
+            llm_class.return_value.get_response.return_value = "PASS"
+            assert _models_judging(agent, agent._guardrail_fn) == []
+        llm_class.assert_called_once_with(model=small)
 
 
 class TestTaskGuardrailRouting:
@@ -122,18 +119,9 @@ class TestTaskGuardrailRouting:
 
         from praisonaiagents.task.task import Task
 
-        captured = {}
-
-        class _StubGuardrail:
-            def __init__(self, description, llm=None):
-                captured["llm"] = llm
-
         agent = Agent(instructions="test", llm="primary-model")
-
-        with patch("praisonaiagents.guardrails.LLMGuardrail", _StubGuardrail):
-            Task(description="d", expected_output="o", agent=agent, guardrail="be nice")
-
-        assert captured["llm"] == "cheap-model"
+        task = Task(description="d", expected_output="o", agent=agent, guardrail="be nice")
+        assert _models_judging(agent, task._guardrail_fn) == ["cheap-model"]
 
     def test_task_guardrail_prefers_llm_instance(self, monkeypatch):
         """A configured LLM instance (with endpoint/api-key) must win over the
