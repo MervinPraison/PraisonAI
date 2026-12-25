@@ -64,6 +64,26 @@ def test_a_failed_forced_run_keeps_the_old_chunks(knowledge, docs, monkeypatch):
     assert knowledge.index(str(docs), user_id="u1").files_skipped == 1
 
 
+def test_a_chunk_stored_without_its_embedding_does_not_replace_the_old_ones(knowledge, docs, monkeypatch):
+    """MongoDB stores such a chunk and counts it, but a vector search does not find it."""
+    knowledge.index(str(docs), user_id="u1")
+    add = knowledge.memory.add
+
+    def without_embedding(*args, **kwargs):
+        knowledge.memory.unembedded = getattr(knowledge.memory, "unembedded", 0) + 1
+        return add(*args, **kwargs)
+
+    (docs / "a.txt").write_text("beta\n")
+    with monkeypatch.context() as patch:
+        patch.setattr(knowledge.memory, "add", without_embedding)
+        run = knowledge.index(str(docs), user_id="u1")
+    assert not run.success and "failed to index" in run.errors[0]
+    assert set(BOTH) < set(texts(knowledge, user_id="u1"))
+    run = knowledge.index(str(docs), user_id="u1")
+    assert run.success and run.files_indexed == 1
+    assert texts(knowledge, user_id="u1") == ["beta"]
+
+
 def test_a_failed_run_is_repeated_when_the_old_chunks_had_to_go_first(knowledge, docs, monkeypatch):
     """mem0 can merge new text into an old entry, so old entries are deleted first."""
     knowledge.memory.merges_entries = True

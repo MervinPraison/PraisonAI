@@ -946,6 +946,8 @@ class Knowledge:
             incremental: If True, only index changed files (default: True)
             force: If True, re-index all files regardless of changes. Either way
                 the new chunks of a file replace those of its last indexing.
+                mem0 needs the old ones removed first: if storing then fails,
+                the file has none until the next run, which indexes it again.
             include_glob: List of glob patterns to include (e.g., ["*.py", "*.md"])
             exclude_glob: List of glob patterns to exclude (e.g., ["*.log", "test_*"])
             user_id: Optional user ID for scoping
@@ -1042,6 +1044,7 @@ class Knowledge:
                     tracker.mark_indexed(filepath, {"hash": None, "mtime": None}, memory_ids=old_ids)
 
                 # Index the file
+                unembedded = getattr(self.memory, "unembedded", 0)
                 add_result = self.add(
                     filepath,
                     user_id=user_id,
@@ -1068,6 +1071,8 @@ class Knowledge:
                     # A file that stored only some of its chunks is indexed but
                     # incomplete; record it so ``success`` reflects the loss.
                     failed_chunks = add_result.get('failed_chunks', 0)
+                    # MongoDB stores a chunk whose embedding failed, but a search won't find it.
+                    failed_chunks += getattr(self.memory, "unembedded", 0) - unembedded
                     if failed_chunks:
                         attempted_chunks = add_result.get('attempted_chunks', 0)
                         result.errors.append(
