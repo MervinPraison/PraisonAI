@@ -145,6 +145,7 @@ Relevance score (0-10):"""
                 response = client.chat(prompt)
             else:
                 # Use litellm for unified multi-provider support
+                import praisonaiagents.agent  # noqa: F401  (applies the project .env rule before litellm loads a .env)
                 import litellm
                 from praisonai.capabilities._openai_params import prepare_chat_options
                 

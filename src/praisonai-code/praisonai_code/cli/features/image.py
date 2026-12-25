@@ -69,6 +69,7 @@ class ImageHandler(FlagHandler):
     def check_dependencies(self) -> Tuple[bool, str]:
         """Check if litellm is available for vision."""
         try:
+            import praisonaiagents.agent  # noqa: F401  (applies the project .env rule before litellm loads a .env)
             import litellm
             return True, ""
         except ImportError:

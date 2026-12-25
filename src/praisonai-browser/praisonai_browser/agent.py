@@ -490,6 +490,7 @@ class BrowserAgent:
             if use_vision:
                 # Use LiteLLM directly for vision with structured output
                 # Agent.chat(attachments+output_pydantic) combo doesn't work reliably
+                import praisonaiagents.agent  # noqa: F401  (applies the project .env rule before litellm loads a .env)
                 from litellm import completion
                 
                 logger.info(f"[AGENT][CALL] litellm.completion:agent.py model={self.model}, mode=vision+structured")

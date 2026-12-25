@@ -1242,6 +1242,7 @@ def _model_context_window(model):
         return 128000
     name = str(model).lower().split('/')[-1]
     try:
+        import praisonaiagents.agent  # noqa: F401  (applies the project .env rule before litellm loads a .env)
         import litellm  # type: ignore
         info = litellm.get_model_info(name)
         window = info.get('max_input_tokens') or info.get('max_tokens')
