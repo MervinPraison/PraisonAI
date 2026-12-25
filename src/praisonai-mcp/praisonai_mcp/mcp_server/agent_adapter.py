@@ -205,13 +205,17 @@ def _isolated_agent(agent: Any) -> Any:
 
 
 async def _run_turn(agent: Any, message: str) -> str:
-    """Run one turn, preferring the async path, and coerce the result to text."""
-    achat = getattr(agent, "achat", None)
-    if achat is not None:
-        result = await achat(message)
+    """Run one turn, preferring the async path, and coerce the result to text.
+
+    A turn that a limit or a cancel cut raises on every model route.
+    """
+    from praisonaiagents.agent.chat_mixin import achat_or_raise_if_cut, chat_or_raise_if_cut
+
+    if getattr(agent, "achat", None) is not None:
+        result = await achat_or_raise_if_cut(agent, message)
     else:
-        chat = getattr(agent, "chat", None) or getattr(agent, "start", None)
-        if chat is None:
+        method = "chat" if getattr(agent, "chat", None) else "start"
+        if getattr(agent, method, None) is None:
             raise ValueError("Agent does not expose chat/achat/start")
-        result = chat(message)
+        result = chat_or_raise_if_cut(agent, message, _method=method)
     return result if isinstance(result, str) else str(result)

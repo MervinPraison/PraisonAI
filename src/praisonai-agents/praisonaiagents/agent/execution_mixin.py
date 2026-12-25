@@ -14,7 +14,7 @@ import os
 import asyncio
 import contextvars
 import threading
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from uuid import uuid4
 
@@ -307,6 +307,16 @@ class ExecutionMixin:
             return await self._astart_with_output(prompt, **kwargs)
         return await self._aexecute_run_prompt(prompt, **kwargs)
 
+    def _save_answer(self, result, turns):
+        """Write ``result`` to the output file, unless a limit or a cancel cut the last of ``turns``."""
+        from .chat_mixin import _raise_if_cut
+        try:
+            _raise_if_cut(turns, self, result)
+        except InterruptedError as cut:
+            logger.warning("Output file %s is left as it was. %s", self._output_file, cut)
+        else:
+            self._save_output_to_file(str(result))
+
     @serial_aturn
     async def _astart_with_output(self, prompt, **kwargs):
         async def finish_cancelled(work):
@@ -321,7 +331,9 @@ class ExecutionMixin:
                 logger.warning("Async output turn failed after cancellation", exc_info=error)
 
         # Keep observing caller cancellation even if the provider suppresses it.
-        model = asyncio.create_task(self._aexecute_run_prompt(prompt, **kwargs))
+        from .chat_mixin import _record_turns
+        with _record_turns() as turns:  # the task copies this context
+            model = asyncio.create_task(self._aexecute_run_prompt(prompt, **kwargs))
         try:
             result = await asyncio.shield(model)
         except asyncio.CancelledError:
@@ -343,7 +355,7 @@ class ExecutionMixin:
                     if cancelled:
                         return
                     started = True
-                self._save_output_to_file(str(result))
+                self._save_answer(result, turns)
 
             loop = asyncio.get_running_loop()
             write = loop.run_in_executor(None, contextvars.copy_context().run, write_output)
@@ -1337,6 +1349,9 @@ Write the complete compiled report:"""
         # If so, respect it and don't auto-enable verbose for TTY
         has_explicit_output = getattr(self, '_has_explicit_output_config', False)
         
+        from .chat_mixin import _record_turns
+        recording = ExitStack()
+        turns = recording.enter_context(_record_turns())
         try:
             # Apply output override from start() call if provided
             if output_override:
@@ -1533,10 +1548,11 @@ Write the complete compiled report:"""
             
             # Auto-save output to file if configured
             if result and self._output_file:
-                self._save_output_to_file(str(result))
+                self._save_answer(result, turns)
             
             return result
         finally:
+            recording.close()
             # Restore original output settings
             self.verbose = original_verbose
             self.markdown = original_markdown

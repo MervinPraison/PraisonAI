@@ -1987,11 +1987,13 @@ class PraisonAI:
 
         When the budget is hit this prints a single-line actionable error
         message and exits with code 1 instead of leaking a raw traceback.
-        Any other exception is re-raised unchanged.
+        Any other exception is re-raised unchanged. A turn that a limit or a
+        cancel cut raises ``InterruptedError`` on every model route.
         """
+        from praisonaiagents.agent.chat_mixin import chat_or_raise_if_cut
         from praisonaiagents.errors import BudgetExceededError
         try:
-            return getattr(agent, method_name)(*args, **kwargs)
+            return chat_or_raise_if_cut(agent, *args, _method=method_name, **kwargs)
         except BudgetExceededError as e:
             from rich import print as rich_print
             rich_print(

@@ -234,3 +234,67 @@ def test_stop_reason_crosses_runtime_http_boundary(isolated_project, monkeypatch
         finally:
             server.shutdown()
             thread.join()
+
+
+@pytest.mark.parametrize("session_id", [None, "s1"])
+def test_attached_clients_see_a_cut_turn_as_an_error(monkeypatch, session_id, litellm_cut):
+    class _Agent:
+        def start(self, prompt):
+            return litellm_cut(self, "attach") if prompt == "cut" else "answer"
+
+    runtime, agent = server_mod.WarmRuntime(), _Agent()
+    monkeypatch.setattr(runtime, "_get_agent", lambda key: agent)
+    monkeypatch.setattr(runtime, "_get_session_agent", lambda sid, model: agent)
+    events = []
+    monkeypatch.setattr(runtime.hub, "publish", lambda stream_id, event: events.append(event))
+    with pytest.raises(InterruptedError):
+        runtime.run("cut", session_id=session_id, event_id="e")
+    assert runtime.run("go", session_id=session_id, event_id="e") == "answer"
+    assert [e["type"] for e in events] == ["run.start", "run.error", "run.start", "run.result"]
+    assert events[1]["error"] == "Task interrupted: attach"
+
+
+@pytest.mark.parametrize("route", ["native", "litellm"])
+@pytest.mark.parametrize("session_id", [None, "s1"])
+def test_a_turn_that_was_cut_is_not_run_again_in_process(
+        isolated_project, monkeypatch, capsys, session_id, route, litellm_cut):
+    """The native route raises for a cut turn, LiteLLM replies with a notice. Its tools may have run."""
+    import praisonai_code.runtime as runtime_mod
+    import praisonaiagents
+
+    started, cold = [], []
+    monkeypatch.setattr(praisonaiagents, "Agent", lambda **config: cold.append(config))
+
+    class _Agent:
+        def start(self, prompt):
+            started.append(prompt)
+            if prompt != "hi":
+                raise RuntimeError("no model")
+            if route == "native":
+                raise InterruptedError("Task interrupted: timeout")
+            return litellm_cut(self, "timeout")
+
+    runtime, agent = server_mod.WarmRuntime(), _Agent()
+    monkeypatch.setattr(runtime, "_get_agent", lambda key: agent)
+    monkeypatch.setattr(runtime, "_get_session_agent", lambda sid, model: agent)
+    with ThreadingHTTPServer(("127.0.0.1", 0), server_mod._make_handler("test", runtime)) as server:
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        try:
+            descriptor = RuntimeDescriptor(host="127.0.0.1", port=server.server_port, token="test", pid=1)
+            monkeypatch.setattr(runtime_mod, "get_runtime_descriptor", lambda **kwargs: descriptor)
+            monkeypatch.setattr(run_cmd, "get_output_controller", OutputController)
+            with pytest.raises(InterruptedError, match="timeout$"):
+                _attach(mode=None, json_stdout=False, session_id=session_id)
+            if session_id is None:
+                with pytest.raises(typer.Exit) as exc:
+                    run_cmd._run_prompt("hi", output_mode="json", no_save=True)
+                assert exc.value.exit_code == 1
+                assert json.loads(capsys.readouterr().out) == {"result": None, "status": "failed"}
+                assert (started, cold) == (["hi", "hi"], [])
+            # Any other failure of the runtime still falls back to a run in this process.
+            with pytest.raises(runtime_mod.RuntimeUnavailable, match="no model"):
+                RuntimeClient(descriptor).run("other", session_id=session_id)
+        finally:
+            server.shutdown()
+            thread.join()
