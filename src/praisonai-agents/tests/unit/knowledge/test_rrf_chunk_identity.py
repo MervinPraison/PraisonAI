@@ -47,7 +47,7 @@ def test_chunk_without_index_merges_with_the_same_indexed_chunk(indexed_first):
 
     fused = reciprocal_rank_fusion(lists, k=60)
 
-    assert sorted(r.text for r in fused) == ["A", "B"]
+    assert sorted((r.text, r.chunk_index) for r in fused) == [("A", 0), ("B", 1)]
     assert all(abs(r.score - (1 / 61 + 1 / 62)) < 1e-9 for r in fused)
 
 
@@ -58,3 +58,15 @@ def test_chunks_that_no_retriever_indexed_stay_apart():
 
     assert [r.text for r in fused] == ["B", "A"]
     assert abs(fused[0].score - (1 / 62 + 1 / 61)) < 1e-9
+
+
+@pytest.mark.parametrize("swapped", [False, True])
+def test_a_text_that_occurs_in_two_chunks_gives_no_index(swapped):
+    indexed = [RetrievalResult(text="A", score=1.0, doc_id="doc", chunk_index=i) for i in (0, 4)]
+    if swapped:
+        indexed.reverse()
+    plain = [RetrievalResult(text="A", score=1.0, doc_id="doc")]
+
+    fused = reciprocal_rank_fusion([indexed, plain], k=60)
+
+    assert {r.chunk_index for r in fused} == {0, 4, None}

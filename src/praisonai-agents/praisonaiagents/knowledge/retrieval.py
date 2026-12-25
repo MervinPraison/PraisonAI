@@ -172,23 +172,28 @@ def reciprocal_rank_fusion(
     doc_map: Dict[Any, RetrievalResult] = {}
     
     # Some retrievers leave chunk_index unset. Take it from another hit with the
-    # same document and text, so one chunk still merges across retrievers.
-    known_index = {
-        (r.doc_id, r.text): r.chunk_index
-        for results in result_lists for r in results
-        if r.doc_id and r.chunk_index is not None
-    }
+    # same document and text, unless that text occurs in several chunks.
+    known_index: Dict[Any, Any] = {}
+    for results in result_lists:
+        for r in results:
+            if r.doc_id and r.chunk_index is not None:
+                index = known_index.setdefault((r.doc_id, r.text), r.chunk_index)
+                if index != r.chunk_index:
+                    known_index[(r.doc_id, r.text)] = None
+    
+    def chunk_index_of(result):
+        if result.chunk_index is not None:
+            return result.chunk_index
+        return known_index.get((result.doc_id, result.text))
     
     for results in result_lists:
         for rank, result in enumerate(results):
             # doc_id names the source document; chunks of one document only
             # differ by chunk_index, so both are needed to identify a hit.
             if result.doc_id:
-                chunk_index = result.chunk_index
-                if chunk_index is None:
-                    # No retriever knows the index: the text tells the chunks apart.
-                    chunk_index = known_index.get((result.doc_id, result.text), result.text)
-                doc_key = (result.doc_id, chunk_index)
+                chunk_index = chunk_index_of(result)
+                # Without an index, the text tells the chunks apart.
+                doc_key = (result.doc_id, result.text if chunk_index is None else chunk_index)
             else:
                 doc_key = result.text[:100]  # Use text prefix as fallback key
             
@@ -213,7 +218,7 @@ def reciprocal_rank_fusion(
             score=fused_scores[key],
             metadata=result.metadata,
             doc_id=result.doc_id,
-            chunk_index=result.chunk_index
+            chunk_index=chunk_index_of(result)
         ))
     
     return fused_results
