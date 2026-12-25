@@ -1407,6 +1407,7 @@ class ToolExecutionMixin:
         injection context — including the cooperative ``cancel_event`` — avoiding
         drift where one path silently omits injected state.
         """
+        from ..session.context import get_session_context
         from ..tools.injected import AgentState
         from .turn_lock import _current_turn_id
 
@@ -1424,7 +1425,10 @@ class ToolExecutionMixin:
         return AgentState(
             agent_id=self.name,
             run_id=run_id or getattr(self, '_current_run_id', 'unknown'),
-            session_id=getattr(self, '_session_id', None) or 'default',
+            # An agent without its own session still runs in one: its Session()
+            # object's, or the chat a bot is answering.
+            session_id=(getattr(self, '_session_id', None) or getattr(self, '_owner_session_id', None)
+                        or get_session_context().session_id or 'default'),
             last_user_message=self.chat_history[-1].get('content') if self.chat_history else None,
             memory=getattr(self, '_memory_instance', None),
             learn_manager=getattr(getattr(self, '_memory_instance', None), 'learn', None),

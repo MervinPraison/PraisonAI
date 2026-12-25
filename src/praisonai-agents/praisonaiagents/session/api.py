@@ -235,6 +235,8 @@ class Session:
             agent_kwargs["knowledge"] = knowledge
 
         agent = AgentClass(**agent_kwargs)
+        # Only names the session to tools: the session saves the history itself.
+        agent._owner_session_id = self.session_id
         if self._user_named:
             agent.user_id, agent._user_named = self.user_id, True
         

@@ -2030,10 +2030,14 @@ class BotSessionManager:
                 origin=origin,
                 reachable_targets=reachable_targets,
             )
-            try:
-                ctx_token = _set_ctx(**_ctx_kwargs, account=self._account or "")
-            except TypeError:
-                ctx_token = _set_ctx(**_ctx_kwargs)
+            _account = {"account": self._account or ""}
+            _session = {"session_id": self._session_key(user_id, **route)}
+            for _extra in ({**_account, **_session}, _account, {}):
+                try:
+                    ctx_token = _set_ctx(**_ctx_kwargs, **_extra)
+                    break
+                except TypeError:  # an older core SDK without that field
+                    continue
         except Exception:  # pragma: no cover — defensive
             _clear_ctx = None  # type: ignore[assignment]
 
