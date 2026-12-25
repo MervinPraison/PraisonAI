@@ -630,34 +630,73 @@ class TestVideoDefaultModelParity:
 
     Guards against cross-surface default drift (issue #5172): the wrapper
     ``video_generate`` / ``avideo_generate`` defaults must match the canonical
-    ``VideoAgent.DEFAULT_MODEL`` (``openai/sora-2``).
+    ``VideoAgent.DEFAULT_MODEL`` (``vertex_ai/veo-3.1-fast-generate-001``).
     """
 
-    def _default_of(self, func, param="model"):
-        import inspect
-        return inspect.signature(func).parameters[param].default
-
-    def test_canonical_default_is_sora2(self):
+    def test_canonical_default_is_a_model_still_served(self):
         """VideoAgent.DEFAULT_MODEL is the single source of truth."""
         from praisonaiagents.agent.video_agent import VideoAgent
-        assert VideoAgent.DEFAULT_MODEL == "openai/sora-2"
+        assert VideoAgent.DEFAULT_MODEL == "vertex_ai/veo-3.1-fast-generate-001"
 
     def test_video_generate_default_matches_canonical(self):
         """Sync wrapper default matches VideoAgent.DEFAULT_MODEL."""
         from praisonaiagents.agent.video_agent import VideoAgent
+        from unittest.mock import patch
         from praisonai.capabilities.videos import video_generate
-        assert self._default_of(video_generate) == VideoAgent.DEFAULT_MODEL
+        with patch("litellm.video_generation") as generate:
+            result = video_generate("a cat")
+        assert generate.call_args.kwargs["model"] == VideoAgent.DEFAULT_MODEL
+        assert result.model == VideoAgent.DEFAULT_MODEL
 
     def test_avideo_generate_default_matches_canonical(self):
         """Async wrapper default matches VideoAgent.DEFAULT_MODEL."""
         from praisonaiagents.agent.video_agent import VideoAgent
+        import asyncio
+        from unittest.mock import AsyncMock, patch
         from praisonai.capabilities.videos import avideo_generate
-        assert self._default_of(avideo_generate) == VideoAgent.DEFAULT_MODEL
+        with patch("litellm.avideo_generation", new_callable=AsyncMock) as generate:
+            result = asyncio.run(avideo_generate("a cat"))
+        assert generate.call_args.kwargs["model"] == VideoAgent.DEFAULT_MODEL
+        assert generate.call_args.kwargs["seconds"] == "4"
+        assert result.model == VideoAgent.DEFAULT_MODEL
 
-    def test_sync_and_async_defaults_agree(self):
-        """Sync and async wrapper defaults must not drift apart."""
-        from praisonai.capabilities.videos import video_generate, avideo_generate
-        assert self._default_of(video_generate) == self._default_of(avideo_generate)
+    @pytest.mark.parametrize("options, duration", [
+        ([], 4),
+        (["-m", "vertex_ai/veo-3.1-fast-generate-001"], None),
+    ])
+    def test_videos_command_default_matches_canonical(self, options, duration):
+        """``praisonai videos`` sends VideoAgent.DEFAULT_MODEL when no model is named."""
+        from unittest.mock import MagicMock, patch
+        from praisonaiagents.agent.video_agent import VideoAgent
+        from praisonai_code.cli.features import capabilities
+        generate = MagicMock()
+        with patch.object(capabilities, "_cap", return_value=generate):
+            assert capabilities.CapabilitiesHandler.handle_videos(None, ["a cat", *options]) == 0
+        assert generate.call_args.kwargs["model"] == VideoAgent.DEFAULT_MODEL
+        assert generate.call_args.kwargs["duration"] == duration
+
+    @pytest.mark.parametrize("options, seconds", [
+        ({}, "4"),
+        ({"duration": 6}, "6"),
+        ({"seconds": "8"}, "8"),
+        ({"model": "azure/sora-2"}, None),
+        ({"model": "vertex_ai/veo-3.1-fast-generate-001"}, None),
+    ])
+    def test_default_model_keeps_four_seconds(self, options, seconds):
+        """Veo bills 8 seconds when no length is sent; Sora 2 made 4."""
+        from unittest.mock import patch
+        from praisonai.capabilities.videos import video_generate
+        with patch("litellm.video_generation") as generate:
+            video_generate("a cat", **options)
+        assert generate.call_args.kwargs.get("seconds") == seconds
+
+    def test_missing_google_package_names_the_install(self):
+        """The Vertex AI default needs google-auth; say so instead of "No module"."""
+        from unittest.mock import patch
+        from praisonai.capabilities.videos import video_generate
+        with patch("litellm.video_generation", side_effect=RuntimeError("No module named 'google'")):
+            with pytest.raises(ImportError, match="pip install google-auth"):
+                video_generate("a cat")
 
 
 class TestCapabilitiesModuleImports:
