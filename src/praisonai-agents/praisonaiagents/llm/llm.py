@@ -1829,6 +1829,7 @@ Respond with ONLY a valid JSON tool call in this format:
         values fill in the gaps. What ``previous`` (by default the initial
         profile) set for itself does not pass on to ``profile``.
         """
+        from .model_providers import require_local_server_address, to_litellm_nvidia_nim
         kwargs = dict(kwargs)
         previous = previous or self._current_profile
         model_before = kwargs.get("model")
@@ -1836,7 +1837,6 @@ Respond with ONLY a valid JSON tool call in this format:
             self._leave_profile(previous, kwargs)
         if profile.model:
             # Params were already built, so route nvidia/ ids to NIM here too.
-            from .model_providers import to_litellm_nvidia_nim
             new_model = to_litellm_nvidia_nim(profile.model) or profile.model
             if self._other_provider(kwargs.get("model"), new_model):
                 # A key or endpoint carried over to another provider is the
@@ -1854,6 +1854,7 @@ Respond with ONLY a valid JSON tool call in this format:
             if "input" in kwargs:  # litellm.responses() routes on api_base
                 kwargs["api_base"] = profile.base_url
         self._apply_nvidia_nim_credentials(kwargs)
+        require_local_server_address(kwargs)
         return kwargs
 
     def _resolve_subscription_creds(self):
@@ -8276,7 +8277,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
         # A per-call or failover-profile model override bypasses
         # _resolve_openai_compatible_model, so route nvidia/ ids here too.
-        from .model_providers import to_litellm_nvidia_nim
+        from .model_providers import require_local_server_address, to_litellm_nvidia_nim
         nim_model = to_litellm_nvidia_nim(params.get("model"))
         if nim_model:
             params["model"] = nim_model
@@ -8287,6 +8288,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 if key not in override_params:
                     params.pop(key, None)
         self._apply_nvidia_nim_credentials(params)
+        require_local_server_address(params)
 
         # Resolve temperature from the instance when the caller did not specify
         # one. Public entry points now default temperature to None so a value
@@ -8871,6 +8873,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # final base_url (after per-call overrides); an explicit api_base wins.
         if params.get("base_url") and kwargs.get("api_base") is None:
             params["api_base"] = params["base_url"]
+        from .model_providers import require_local_server_address
+        require_local_server_address(params)
 
         # ── Reasoning effort ────────────────────────────────────────────
         # Translate the unified level (Issue #4452) like

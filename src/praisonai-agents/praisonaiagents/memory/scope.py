@@ -18,6 +18,16 @@ def get_memory_user_id(config: Any = None) -> Optional[str]:
     return _TURN_USER.get() or getattr(config, "user_id", None)
 
 
+def get_store_user_id(store: Any) -> Optional[str]:
+    """Return the id ``store`` stamps on writes that name nobody, if it has one.
+
+    An agent without a ``user_id`` gives its store an id of its own, so a search
+    that names nobody has to use it too.
+    """
+    user_id = getattr(store, "_default_user_id", None)
+    return user_id if isinstance(user_id, (str, int)) else None
+
+
 @contextmanager
 def memory_user_scope(user_id: Optional[str]) -> Iterator[None]:
     """Bind ``user_id`` in this context; ``None`` or ``""`` changes nothing."""

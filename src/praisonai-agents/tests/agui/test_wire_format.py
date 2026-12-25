@@ -168,6 +168,23 @@ def test_nothing_follows_run_error(error):
     assert _types(events) == ["RUN_STARTED", "RUN_ERROR"]
 
 
+@pytest.mark.parametrize("events, error", [
+    ([], RuntimeError("boom")),
+    ([StreamEvent(type=T.ERROR, error="boom")], None),
+])
+def test_the_cause_of_a_failed_run_stays_in_the_log(caplog, events, error):
+    sent = _run(events, error=error)
+    assert sent[-1]["message"] == "The agent could not finish this run."
+    assert "boom" not in json.dumps(sent)
+    assert "boom" in caplog.text
+
+
+def test_a_retry_event_leaves_out_the_text_of_the_error():
+    retry = StreamEvent(type=T.RETRY, error="boom", metadata={"attempt": 1, "delay": 2, "reason": "boom"})
+    sent = next(e for e in _run([retry]) if e["type"] == "CUSTOM")
+    assert sent["value"] == {"message": "", "metadata": {"attempt": 1, "delay": 2}}
+
+
 def test_content_parts_and_the_other_message_roles_are_accepted():
     run_input = RunAgentInput.model_validate({**RUN_INPUT, "messages": [
         {"id": "1", "role": "developer", "content": "be kind"},

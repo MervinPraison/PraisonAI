@@ -642,12 +642,16 @@ class Knowledge:
                 all_errors = []
                 dir_failed_chunks = 0
                 
-                # Walk through directory and process all supported files
+                # Walk through directory and process all supported files that
+                # its .praisonignore and .gitignore do not name, as in index().
+                from .indexing import IgnoreMatcher
+                ignored = IgnoreMatcher.from_directory(input_path).should_ignore
                 for root, dirs, files in os.walk(input_path):
                     for filename in files:
                         file_path = os.path.join(root, filename)
                         # Only process files with supported extensions
-                        if filename.lower().endswith(SUPPORTED_EXTENSIONS):
+                        if filename.lower().endswith(SUPPORTED_EXTENSIONS) \
+                                and not ignored(os.path.relpath(file_path, input_path)):
                             try:
                                 result = self._process_single_input(
                                     file_path, user_id, agent_id, run_id, metadata

@@ -158,6 +158,7 @@ class AutoRagAgent:
         """
         self.agent = agent
         self._rag = rag
+        self._agents_own_rag = rag is None
         
         # Build config from kwargs or use provided
         if config is not None:
@@ -264,6 +265,28 @@ class AutoRagAgent:
         else:  # AUTO
             return self._needs_retrieval(query)
     
+    def _retrieve(self, *, user_id: Optional[str] = None, **options) -> "ContextPack":
+        """Search within the scope of the agent, as ``agent.retrieve()`` does.
+
+        A ``rag`` that the caller gave is searched by user only: what it holds is
+        the caller's choice.
+        """
+        from ..agent.agent import Agent, _knowledge_scope
+
+        scope = {"user_id": user_id or getattr(self.agent, 'user_id', None)}
+        if not self._agents_own_rag or not isinstance(self.agent, Agent):
+            return self.rag.retrieve(**options, **scope)
+        agent_scope = _knowledge_scope(self.agent)
+        if user_id:
+            agent_scope["user_id"] = user_id
+        try:
+            return self.rag.retrieve(**options, **agent_scope)
+        except TypeError as e:
+            # A custom store that knows no agents has no entries of other agents.
+            if "unexpected keyword argument 'agent_id'" not in str(e):
+                raise
+            return self.rag.retrieve(**options, **scope)
+
     def _format_response_with_citations(
         self,
         response: str,
@@ -331,16 +354,13 @@ class AutoRagAgent:
         if should_retrieve and self.rag is not None:
             logger.debug(f"AutoRagAgent: Performing retrieval for: {message[:50]}...")
             
-            # Get user_id from parameter or agent
-            effective_user_id = user_id or getattr(self.agent, 'user_id', None)
-            
             # Retrieve context
-            context_pack = self.rag.retrieve(
+            context_pack = self._retrieve(
                 query=message,
                 top_k=top_k or self.config.top_k,
                 hybrid=hybrid if hybrid is not None else self.config.hybrid,
                 rerank=rerank if rerank is not None else self.config.rerank,
-                user_id=effective_user_id,
+                user_id=user_id,
             )
             
             # Use agent's chat_with_context if available

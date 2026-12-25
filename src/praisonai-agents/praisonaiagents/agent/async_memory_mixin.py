@@ -95,12 +95,16 @@ class AsyncMemoryMixin:
         # as harmless protocol kwargs.
         scoped_kwargs = dict(kwargs)
         config = getattr(self, "_memory_config", None)
-        from ..memory.scope import get_memory_user_id
+        from ..memory.scope import get_memory_user_id, get_store_user_id
 
         user_id = get_memory_user_id(config)
         session_id = getattr(config, "session_id", None)
         if user_id:
             scoped_kwargs["user_id"] = user_id
+        elif "user_id" not in scoped_kwargs and "user_id" not in (scoped_kwargs.get("metadata_filter") or {}):
+            store_user_id = get_store_user_id(self._memory_instance)
+            if store_user_id:
+                scoped_kwargs["user_id"] = store_user_id
         if session_id:
             scoped_kwargs["session_id"] = session_id
             metadata_filter = dict(scoped_kwargs.get("metadata_filter") or {})
