@@ -52,6 +52,11 @@ class EventBuffer:
     # keyed by id and by stream index (later chunks often carry only the index).
     streamed_tool_call_ids: Set[str] = field(default_factory=set)
     streamed_index_to_id: Dict[Any, str] = field(default_factory=dict)
+    # Tool calls started on the wire and not ended yet. A client rejects an end
+    # for any other call, and a finished run while one is open.
+    open_tool_call_ids: Set[str] = field(default_factory=set)
+    # A tool result arrived: what follows belongs to a new assistant message.
+    tools_answered: bool = False
 
     def start_tool_call(self, tool_call_id: str) -> None:
         """Start a new tool call."""
@@ -83,10 +88,40 @@ class EventBuffer:
     
     def start_text_message(self) -> str:
         """Start a new text message and return its ID."""
+        self._new_turn_if_answered()
         self.current_text_message_id = self.next_text_message_id
         self.next_text_message_id = str(uuid.uuid4())
         return self.current_text_message_id
     
+    def _new_turn_if_answered(self) -> bool:
+        answered, self.tools_answered = self.tools_answered, False
+        if answered:
+            self.pending_tool_calls_parent_id = ""
+        return answered
+
+    def open_tool_call(self, tool_call_id: str, name: str, message_id: str) -> List[BaseEvent]:
+        """Close the open text message and start a tool call under its assistant message."""
+        if self._new_turn_if_answered():
+            message_id = str(uuid.uuid4())
+        parent_id = self.get_parent_message_id_for_tool_call() or message_id
+        self.pending_tool_calls_parent_id = parent_id
+        self.open_tool_call_ids.add(tool_call_id)
+        return self.close_text_message() + [ToolCallStartEvent(
+            tool_call_id=tool_call_id, tool_call_name=name, parent_message_id=parent_id,
+        )]
+
+    def close_text_message(self) -> List[BaseEvent]:
+        """End the open text message, if there is one."""
+        message_id, self.current_text_message_id = self.current_text_message_id, ""
+        return [TextMessageEndEvent(message_id=message_id)] if message_id else []
+
+    def close_tool_call(self, tool_call_id: str) -> List[BaseEvent]:
+        """End a tool call on the wire, once."""
+        if tool_call_id not in self.open_tool_call_ids:
+            return []
+        self.open_tool_call_ids.discard(tool_call_id)
+        return [ToolCallEndEvent(tool_call_id=tool_call_id)]
+
     def get_parent_message_id_for_tool_call(self) -> str:
         """Get the message ID to use as parent for tool calls."""
         if self.pending_tool_calls_parent_id:
@@ -360,18 +395,25 @@ def stream_event_to_agui_events(
             # Already opened and given its arguments from the streamed deltas;
             # replaying them would duplicate the arguments on the client.
             buffer.start_tool_call(tool_call_id)
-            return [ToolCallEndEvent(tool_call_id=tool_call_id)]
-        parent_id = buffer.get_parent_message_id_for_tool_call() or message_id
+            return buffer.close_tool_call(tool_call_id)
+        opened = buffer.open_tool_call(tool_call_id, tool_name, message_id)
         buffer.start_tool_call(tool_call_id)
-        return list(create_tool_call_events(tool_call_id, tool_name, args_str, parent_id))
+        return [
+            *opened,
+            ToolCallArgsEvent(tool_call_id=tool_call_id, delta=args_str),
+            *buffer.close_tool_call(tool_call_id),
+        ]
 
     if event.type == StreamEventType.TOOL_CALL_RESULT and event.tool_call:
-        tool_call_id = event.tool_call.get("id") or str(uuid.uuid4())
+        tool_call_id = buffer.resolve_tool_call_id(event.tool_call.get("id"))
         raw_result = event.tool_call.get("result")
         content = event.content if event.content is not None else str(raw_result or "")
         buffer.end_tool_call(tool_call_id)
+        buffer.tools_answered = True
+        # The result is a message of its own, so it needs an id of its own.
         events: List[BaseEvent] = [
-            create_tool_result_event(tool_call_id, str(content), message_id)
+            *buffer.close_tool_call(tool_call_id),
+            create_tool_result_event(tool_call_id, str(content)),
         ]
         if isinstance(raw_result, dict) and raw_result.get("mime_type") == A2UI_MIME_TYPE:
             events.append(
@@ -395,11 +437,7 @@ def stream_event_to_agui_events(
         if provided_id and tool_call_id not in buffer.streamed_tool_call_ids \
                 and tool_call_id not in buffer.active_tool_call_ids:
             # First delta of a streamed call: open it before any arguments.
-            out.append(ToolCallStartEvent(
-                tool_call_id=tool_call_id,
-                tool_call_name=tool_call.get("name") or "tool",
-                parent_message_id=buffer.get_parent_message_id_for_tool_call() or message_id,
-            ))
+            out += buffer.open_tool_call(tool_call_id, tool_call.get("name") or "tool", message_id)
             buffer.streamed_tool_call_ids.add(tool_call_id)
             if index is not None:
                 buffer.streamed_index_to_id[index] = tool_call_id
@@ -416,9 +454,10 @@ def stream_event_to_agui_events(
 
     if event.type == StreamEventType.TOOL_CALL_END:
         tool_call = event.tool_call or {}
-        tool_call_id = buffer.resolve_tool_call_id(tool_call.get("id"))
+        tool_call_id = tool_call.get("id") or buffer.current_tool_call_id
         buffer.end_tool_call(tool_call_id)
-        return [ToolCallEndEvent(tool_call_id=tool_call_id)]
+        # The engine sends this after the result; the client was told already.
+        return buffer.close_tool_call(tool_call_id)
 
     if event.type == StreamEventType.ERROR:
         return [create_run_error_event(event.error or event.content or "unknown error")]
@@ -501,7 +540,7 @@ async def async_stream_agent_response(
     buffer = EventBuffer()
     message_id = str(uuid.uuid4())
     text_started = False
-    text_ended = False
+    errored = False
     original_emitter = getattr(agent, "stream_emitter", None)
     owner = object()
 
@@ -538,20 +577,27 @@ async def async_stream_agent_response(
             kind, payload = await queue.get()
             if kind == "done":
                 break
+            if errored:  # RUN_ERROR is the last event of a run
+                continue
             for agui_event in stream_event_to_agui_events(payload, message_id, buffer):
+                errored = errored or isinstance(agui_event, RunErrorEvent)
                 if isinstance(agui_event, TextMessageStartEvent):
                     text_started = True
                 yield agui_event
 
         response = await chat_task
+        if errored:
+            return
 
-        if text_started and buffer.current_text_message_id and not text_ended:
-            yield TextMessageEndEvent(message_id=buffer.current_text_message_id)
-            text_ended = True
-        elif not text_started and response:
-            yield TextMessageStartEvent(message_id=message_id, role="assistant")
-            yield TextMessageContentEvent(message_id=message_id, delta=str(response))
-            yield TextMessageEndEvent(message_id=message_id)
+        # Streamed by the model but never run (for example at a limit).
+        for tool_call_id in sorted(buffer.open_tool_call_ids):
+            for agui_event in buffer.close_tool_call(tool_call_id):
+                yield agui_event
+        for agui_event in buffer.close_text_message():
+            yield agui_event
+        if not text_started and response:
+            for agui_event in create_text_message_events(str(response)):
+                yield agui_event
 
         yield create_run_finished_event(thread_id, run_id)
 
