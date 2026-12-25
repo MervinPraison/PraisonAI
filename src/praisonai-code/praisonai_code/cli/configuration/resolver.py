@@ -481,7 +481,7 @@ class ConfigResolver:
             cwd: Current working directory to start discovery from
             strict: Force strict validation (unknown keys raise). Defaults to
                 the ``PRAISONAI_STRICT_CONFIG`` environment setting.
-            skip: Config files to leave out: ``"project"``, ``"global"``, ``"managed"``.
+            skip: Config sources to leave out: ``"env"``, ``"project"``, ``"global"``, ``"managed"``.
         """
         self._skip = skip
         self.cwd = Path(cwd) if cwd else Path.cwd()
@@ -623,6 +623,8 @@ class ConfigResolver:
         an explicit path. Returns ``None`` when neither is set, so file discovery
         (global then project) runs exactly as before.
         """
+        if "env" in self._skip:
+            return None
         raw = os.environ.get(CONFIG_CONTENT_ENV)
         if raw:
             data = self._parse_config_blob(raw)
@@ -885,7 +887,10 @@ class ConfigResolver:
         # Remote URL (fail-soft, cached) layered on top of the managed dir.
         url = spec.get("url")
         if url:
-            timeout = float(spec.get("timeout", 3.0))
+            try:
+                timeout = float(spec.get("timeout", 3.0))
+            except (TypeError, ValueError):
+                timeout = 3.0
             from ..features._approval_bridge import running_command
             command = running_command()
             known = _managed_fetches.get(str(url))

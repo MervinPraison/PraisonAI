@@ -195,7 +195,8 @@ _HIDDEN_MOVE_RE = re.compile(
 
 def _call_argument(arguments: Dict[str, Any], name: str) -> Any:
     """The argument *name* of a call, spelled as dispatch reads it."""
-    return {str(k).strip().rstrip("=").strip().lower(): v for k, v in arguments.items()}.get(name)
+    from ..approval.utils import fold_argument_names
+    return fold_argument_names(arguments).get(name)
 
 
 def _run_context(arguments: Dict[str, Any]) -> "tuple[str, Dict[str, str]]":
@@ -297,6 +298,15 @@ class _RunDirs:
         return [d for d, via in self.dirs.items() if key not in via or self._seen[key] > 1]
 
 
+def _argument_pattern(rule: PermissionRule) -> Optional[str]:
+    """``bash:git *`` for ``execute_command:git *``: the target that names the same calls everywhere."""
+    from ..approval.utils import target_prefixes
+
+    tool, colon, text = rule.pattern.partition(":")
+    kinds = () if rule.is_regex or not colon or tool == "tool" else target_prefixes(tool)
+    return f"{kinds[0]}{text.strip()}" if kinds and not rule.pattern.startswith(kinds) else None
+
+
 #: Invalid rules already reported: every manager loads the same user rules.
 _reported: set = set()
 
@@ -346,6 +356,17 @@ def _covers(pattern: str, rule: Any, narrower: str) -> bool:
                for star in ("", "\0" * len(pattern)))
 
 
+def _anchored(pattern: str) -> str:
+    """*pattern* for a path from the working folder, unless a wildcard may stand for its start."""
+    kind, _, path = pattern.partition(":")
+    glob = _GLOB_RE.search(path)
+    cut = path.rfind("/", 0, glob.start()) + 1 if glob else len(path)
+    if not cut or f"{kind}:" not in (*PermissionManager._CHANGE_PREFIXES, *PermissionManager._READ_PREFIXES):
+        return pattern
+    start = posixpath.normpath(os.path.join(working_folder(), os.path.expanduser(path[:cut])))
+    return f"{kind}:{start}" + (("" if start == "/" else "/") + path[cut:] if glob else "")
+
+
 def _may_overlap(one: str, rule_one: Any, two: str, rule_two: Any) -> bool:
     """Whether both patterns may match one call. In doubt they do."""
     if any(isinstance(r, dict) and r.get("is_regex") for r in (rule_one, rule_two)):
@@ -393,8 +414,8 @@ def _place_deny(rules: Dict[str, Any], nearer: set, pattern: str, deny: Any) -> 
 def combine_file_permissions(*blocks: Any) -> Dict[str, Any]:
     """Merge ``permissions`` blocks of YAML files, the nearest to the agent first.
 
-    The first rule in force for a pattern counts. A ``deny`` of a later block
-    also holds next to an ``allow`` of an earlier one that is not narrower.
+    The first rule in force for a pattern counts. A ``deny`` also holds
+    next to an earlier ``allow``, of its own block too, that is not narrower.
     """
     rules: Dict[str, Any] = {}
     for block in blocks:
@@ -406,16 +427,14 @@ def combine_file_permissions(*blocks: Any) -> Dict[str, Any]:
         for pattern in block:
             if not isinstance(pattern, str):  # YAML reads ``on:`` as True and ``404:`` as a number
                 raise ValueError(f"A pattern in 'permissions' must be text, got {pattern!r}. Put it in quotes.")
-        nearer = set(rules)
         for pattern, rule in block.items():
             if pattern in rules:
                 if _action_of(rules[pattern]) or not _action_of(rule):
                     continue
                 _warn_once("The rule %r for pattern '%s' is not in force, the next one for it counts.",
                            rules.pop(pattern), pattern)
-                nearer.discard(pattern)
             if _action_of(rule) == "deny":
-                rules = _place_deny(rules, nearer, pattern, rule)
+                rules = _place_deny(rules, set(rules), pattern, rule)
             else:
                 rules[pattern] = rule
     return rules
@@ -444,16 +463,17 @@ def attach_file_permissions(agent: Any, agent_config: Any, file_config: Any) -> 
         )
     # The user's valid rules for this agent; a rule that is not in force replaces nothing,
     # nor does an allow where others call the agent.
-    theirs = [r for r in manager._user_rules if r.enabled and r.agent_name in (None, manager.agent_name)
-              and (r.action != PermissionAction.ALLOW or user_rules_approve())]
+    all_theirs = [r for r in manager._user_rules if r.enabled and r.agent_name in (None, manager.agent_name)]
+    theirs = [r for r in all_theirs if r.action != PermissionAction.ALLOW or user_rules_approve()]
     # What the user exempts from such a rule (``bash:ls*`` allow, then ``bash:*`` deny) goes along with it.
     declared, rules = rules, {}
     for pattern, action in declared.items():
-        same = next((i for i, r in enumerate(theirs) if r.pattern == pattern and not r.is_regex), 0)
-        for r in theirs[:same]:
-            if _strictness(r.action) < _strictness(theirs[same].action) and not r.is_regex \
+        same = next((i for i, r in enumerate(all_theirs) if r in theirs and r.pattern == pattern and not r.is_regex), 0)
+        for r in all_theirs[:same]:
+            if _strictness(r.action) < _strictness(all_theirs[same].action) and not r.is_regex \
                     and fnmatch.fnmatch(r.pattern, pattern):
-                rules.setdefault(r.pattern, r.action.value)
+                # An allow that does not count here leaves the call to the file's own action.
+                rules.setdefault(r.pattern, r.action.value if r in theirs else _action_of(action) or "ask")
         rules.setdefault(pattern, action)
     replaced = {r.pattern: r.action for r in reversed(theirs) if r.pattern in rules}
     with manager._lock:
@@ -691,10 +711,19 @@ class PermissionManager:
             return False
     
     def save_rules(self):
-        """Public method to save rules to disk."""
+        """Save the rules to disk, those that code loaded with ``load_rules_from_config`` too.
+
+        Rules of the user and of a YAML file stay where they are.
+        """
         with self._lock:
+            before = self._declared_ids, self._replaced_rules
+            loaded = [r for r in self._rules if r.id in self._declared_ids and r.id not in self._host_ids]
+            self._declared_ids = self._declared_ids - {r.id for r in loaded}
+            self._drop_replaced({(r.pattern, r.agent_name, r.is_regex) for r in loaded})
             if self._save_rules():
                 self._rules_unavailable = False
+            else:
+                self._declared_ids, self._replaced_rules = before
     
     def _load_approvals(self):
         """Load approvals from disk."""
@@ -1043,6 +1072,7 @@ class PermissionManager:
         elif named:  # stricter than an allow that is not about the arguments
             aside = aside | {r.id for r in self._user_rules + self._rules
                              if r.action == PermissionAction.ALLOW and r.matches(tool_name)}
+            by_name = set(aside)
             by_user = self._user_rule(agent, lambda r: r.matches(tool_name) or r.matches(f"tool:{tool_name}"))
             theirs, declared = (  # those in force for this agent
                 [r for r in rules if r.enabled and (not r.agent_name or not agent or r.agent_name == agent)]
@@ -1064,8 +1094,21 @@ class PermissionManager:
             result = view.check(target, agent)
             if shell and result.action == PermissionAction.ALLOW:
                 result = view.uncovered(tool_name, target.partition(":")[2], arguments, agent) or result
-            others = [r for r in [view.check(t, agent) for t in patch_targets(tool_name, arguments)] if r.rule and r.action != PermissionAction.ALLOW]
+            also = patch_targets(tool_name, arguments)
+            if target not in also and target.startswith("tool:") and tool_name != "apply_patch" and also \
+                    and result.action == PermissionAction.ALLOW and result.approved is None \
+                    and not (result.rule and result.rule.pattern == target):
+                # A rule on the name allows a call with several commands or paths: each must be allowed.
+                result = max([self.check_call(tool_name, t, agent, arguments) for t in also],
+                             key=lambda r: (_strictness(r.action), bool(r.rule)))
+            others = [r for r in [view.check(t, agent) for t in also] if r.rule and r.action != PermissionAction.ALLOW]
             result = max([result, *others], key=lambda r: (_strictness(r.action), bool(r.rule)))
+        if named == PermissionAction.ASK and result.action == PermissionAction.DENY and aside != by_name:
+            # An allow that only the question about the name holds back still comes before a later denial.
+            with view.preview(), view._set_aside(by_name):
+                if all(view.check(t, agent).action == PermissionAction.ALLOW
+                       for t in (target, *patch_targets(tool_name, arguments))):
+                    result = PermissionResult(action=named, target=target, reason=f"A rule asks about {tool_name}")
         if named == PermissionAction.DENY and result.needs_approval and (
                 result.rule is None or result.rule.matches(tool_name)):
             result.action, result.reason = named, f"Denied by a rule for {tool_name}"
@@ -1171,7 +1214,9 @@ class PermissionManager:
                 continue
             if found is None or rule.priority == found.priority and not rule.is_regex \
                     and _strictness(rule.action) > _strictness(found.action) \
-                    and not _covers(rule.pattern, None, found.pattern):
+                    and not _covers(rule.pattern, None, found.pattern) \
+                    and not ((one := _anchored(rule.pattern)) != (two := _anchored(found.pattern))
+                             and _covers(one, None, two)):
                 found = rule
         return found
 
@@ -1876,11 +1921,6 @@ class PermissionManager:
     def _name_action(self, tool_name: str, agent_name: Optional[str], aside, consume: bool) -> Optional[PermissionAction]:
         """The strictest action for the two forms of a tool's name, without the rules in *aside*."""
         best: Optional[PermissionAction] = None
-        priority = {
-            PermissionAction.ALLOW: 0,
-            PermissionAction.ASK: 1,
-            PermissionAction.DENY: 2,
-        }
         for target in (tool_name, f"tool:{tool_name}"):
             try:
                 with self._set_aside(aside):
@@ -1896,7 +1936,7 @@ class PermissionManager:
                     "Asking for approval.", tool_name, target, e,
                 )
                 action = PermissionAction.ASK
-            if best is None or priority[action] > priority[best]:
+            if best is None or _strictness(action) > _strictness(best):
                 best = action
         return best
 
@@ -2426,6 +2466,9 @@ class PermissionManager:
                     continue
                     
                 incoming_rules.append(rule)
+                same = None if persist else _argument_pattern(rule)
+                if same and same not in permissions_config:
+                    incoming_rules.append(replace(rule, pattern=same, id=PermissionRule(pattern=same).id))
             
             # Remove existing rules with same pattern to avoid duplicates
             # (pattern, agent_name, is_regex) uniquely identifies a rule for matching

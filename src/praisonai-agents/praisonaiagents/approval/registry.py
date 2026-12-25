@@ -195,12 +195,12 @@ _CALL_CONTEXT_ARGS = frozenset({
 
 def _session_target(tool_name: str, arguments: Optional[Dict]) -> str:
     """What a "this session" answer covers: the reusable target, with where and how the call runs."""
-    from .utils import build_permission_target, hash_tool_args
+    from .utils import build_permission_target, fold_argument_names, hash_tool_args
 
     target = build_permission_target(tool_name, arguments)
     # An edited call comes as the approver wrote it, so its names may still end in ``=``.
-    rest = {name: v for k, v in (arguments or {}).items()
-            if (name := str(k).strip(" \t\n=").lower()) in _CALL_CONTEXT_ARGS and v}
+    given = fold_argument_names({k: v for k, v in (arguments or {}).items() if v})
+    rest = {k: v for k, v in given.items() if k in _CALL_CONTEXT_ARGS}
     return f"{hash_tool_args(rest)} {target}" if rest and not target.startswith("tool:") else target
 
 

@@ -3620,7 +3620,7 @@ Summary:"""
                         return (decision.reason or "approval denied") \
                             + self._read_refusal_hint(name, arguments), arguments
                     if decision.modified_args:
-                        arguments = decision.modified_args
+                        arguments = self._clean_tool_arguments(name, decision.modified_args)
                         deny = self._check_permission_manager_deny(name, arguments)
                         if isinstance(deny, dict):
                             return deny.get("error"), arguments

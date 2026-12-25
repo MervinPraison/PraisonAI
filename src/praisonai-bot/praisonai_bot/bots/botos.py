@@ -452,6 +452,9 @@ class BotOS:
             return
 
         self._is_running = True
+        from ._defaults import mark_served_to_others
+
+        mark_served_to_others()  # a due job may run before the first bot is up
         logger.info(f"BotOS starting {len(self._bots)} bot(s): {', '.join(self._bots.keys())}")
 
         # Fire GATEWAY_START lifecycle hook (no-op when no hooks registered)

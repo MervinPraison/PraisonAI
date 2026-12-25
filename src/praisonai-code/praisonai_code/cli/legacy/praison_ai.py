@@ -2293,7 +2293,9 @@ class PraisonAI:
         """
         import yaml
         from praisonaiagents import Agent, AgentTeam
-        from ..features._approval_bridge import attach_file_permissions
+        from ..features._approval_bridge import attach_file_permissions, mark_served_to_others
+
+        mark_served_to_others()  # before an agent is built: a file's deny then stays above the user's allow
         
         # Determine the YAML file path
         yaml_file = None

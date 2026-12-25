@@ -17,6 +17,7 @@ import threading
 import warnings
 from contextlib import contextmanager
 from functools import lru_cache
+from itertools import chain, combinations
 from types import SimpleNamespace
 from typing import Any, Callable, Iterator, List, Optional
 
@@ -237,8 +238,9 @@ def _user_rules(flag_rules: Optional[dict] = None) -> Callable[[], dict]:
         from praisonai_code.cli.configuration.resolver import ConfigResolver
 
         # A file that cannot be loaded does not switch off the rules of the others.
-        for skip in ((), ("project",), ("global",), ("project", "global"),
-                     ("managed",), ("project", "managed"), ("global", "managed")):
+        # The managed one goes before the user's own, which names it.
+        sources = ("env", "project", "managed", "global")
+        for skip in chain.from_iterable(combinations(sources, n) for n in range(len(sources))):
             try:  # own resolver: the shared one keeps the folder it was first used in
                 with warnings.catch_warnings():  # commands that use the config show its warnings
                     warnings.simplefilter("ignore")

@@ -325,9 +325,13 @@ def _clean_argument_names(func, arguments):
     owner = getattr(func, "__self__", func)
     if isinstance(owner, FunctionTool):  # its run() takes **kwargs: read the wrapped function
         func = owner._func
-    if inspect.isfunction(func) and not hasattr(func, "__wrapped__") and not hasattr(func, "__signature__"):
-        code = func.__code__  # most calls name them right: no signature needed
-        names = code.co_varnames[:code.co_argcount + code.co_kwonlyargcount]
+    bound = inspect.ismethod(func)  # as are the built-in file and shell tools
+    plain = func.__func__ if bound else func
+    if inspect.isfunction(plain) and not hasattr(plain, "__signature__"):
+        plain = getattr(plain, "__wrapped__", plain)  # one decorator, such as require_approval
+    if inspect.isfunction(plain) and not hasattr(plain, "__wrapped__") and not hasattr(plain, "__signature__"):
+        code = plain.__code__  # most calls name them right: no signature needed
+        names = code.co_varnames[bound:code.co_argcount + code.co_kwonlyargcount]
         if "self" not in arguments and all(name in names for name in arguments):
             return arguments
     try:
@@ -336,12 +340,12 @@ def _clean_argument_names(func, arguments):
         names = []
     if all(name in names for name in arguments):
         return arguments
+    from ..approval.utils import bare_argument_name
     folded = {name.lower(): name for name in reversed(names)}
     clean = {}
     for name, value in arguments.items():
         if isinstance(name, str):
-            while name != (name := name.strip().rstrip("=")):
-                pass  # so that settling the names twice gives the same names
+            name = bare_argument_name(name)
             name = name if name in names else folded.get(name.lower(), name)
         if name in clean and name != "idempotency_key":  # a durable run sets that one itself
             raise _ToolArgumentError(f"Argument '{name}' was given more than once; give it once.")
@@ -3256,8 +3260,9 @@ class ToolExecutionMixin:
             return arguments
         names: list = []
         try:
-            tool = next((t for n, t in self._iter_active_named_tools()
-                         if tool_name in (n, getattr(t, "__name__", None))), None)
+            agent, tools = _checked_tools.get() or (None, None)  # the tools of this call, if it has its own
+            tool = self._find_declared_tool(tool_name, tools) if agent is self and tools is not None else next(
+                (t for n, t in self._iter_active_named_tools() if tool_name in (n, getattr(t, "__name__", None))), None)
             target = getattr(tool, "_signature_target", None)
             if tool is not None:
                 names = list(inspect.signature(target() if target else tool).parameters)
@@ -3303,14 +3308,12 @@ class ToolExecutionMixin:
         manager = self._manager_with_user_rules()
         if manager is None or not user_rules_approve():
             return False
-        from ..approval.utils import build_permission_target
+        from ..approval.utils import build_permission_target, fold_argument_names
         from ..permissions import PermissionAction
         agent = getattr(self, "name", None)
 
         try:
-            # Argument names as dispatch reads them.
-            target = build_permission_target(tool_name, {
-                str(k).strip().rstrip("=").strip().lower(): v for k, v in (tool_args or {}).items()})
+            target = build_permission_target(tool_name, tool_args)
             with manager._lock:
                 everything = copy.copy(manager)
                 everything._approvals = list(manager._approvals)
@@ -3830,16 +3833,15 @@ class ToolExecutionMixin:
         run = {}
         if arguments:
             try:
-                from ..approval.utils import build_call_target, build_permission_target, named_targets
-                # Normalise argument keys the same way ``_cast_arguments`` does
-                # before dispatch (strip trailing '='/whitespace LLMs hallucinate)
-                # so ``command=`` still resolves to the ``command`` command-key
-                # and an argument-scoped deny (``bash:rm *``) cannot be evaded by
-                # a malformed kwarg name that only normalises *after* this gate.
+                from ..approval.utils import (
+                    bare_argument_name, build_call_target, build_permission_target, fold_argument_names, named_targets,
+                )
+                # Names are usually settled by ``_clean_tool_arguments`` already. The
+                # arguments of an MCP tool or an unknown one arrive as they were sent.
                 normalized_args = arguments
                 if isinstance(arguments, dict):
                     normalized_args = {
-                        (k.strip().rstrip('=').strip() if isinstance(k, str) else k): v
+                        (bare_argument_name(k) if isinstance(k, str) else k): v
                         for k, v in arguments.items()
                     }
                 scoped_target = build_permission_target(function_name, normalized_args)
@@ -3852,17 +3854,12 @@ class ToolExecutionMixin:
                 targets += [t for t in named_targets(function_name, arguments) if t not in targets]
                 if function_name == "execute_command" and isinstance(arguments, dict):
                     # Judge the call ``ShellTools.execute_command`` will run:
-                    # names are cleaned and fold case in one pass over the raw
-                    # arguments, so the same one wins as in
-                    # ``_cast_arguments``; quotes, ``env`` and ``cwd`` resolve
-                    # through the executor's own helpers. ``acp_execute_command``
+                    # quotes, ``env`` and ``cwd`` resolve through the
+                    # executor's own helpers. ``acp_execute_command``
                     # is not included: it resolves and contains cwd itself.
                     from ..tools import shell_tools
                     from ..permissions.command_parser import expand_nested_home
-                    call = {
-                        k.strip().rstrip('=').strip().lower(): v
-                        for k, v in arguments.items() if isinstance(k, str)
-                    }
+                    call = fold_argument_names(arguments)
                     env = _coerce_value(call.get("env"), typing.Dict[str, str])
                     env = run["env"] = {
                         k: v for k, v in (env.items() if isinstance(env, dict) else ())
@@ -3894,7 +3891,7 @@ class ToolExecutionMixin:
             "permission_denied": True,
         }
         from ..approval.utils import patch_targets, read_tool_paths
-        targets += patch_targets(function_name, arguments)
+        targets += [t for t in patch_targets(function_name, arguments) if t not in targets]
         run.update(_file_root(self, function_name))
         is_read = read_tool_paths(function_name) is not None
         call = self._read_call("resolve_read_action", function_name, arguments) if is_read else None
@@ -5045,7 +5042,7 @@ class ToolExecutionMixin:
             elif function_name in (getattr(tool, "name", None), getattr(tool, "__name__", None)):
                 return None  # native dispatch runs the per-turn tool
 
-        for tool in self.tools if isinstance(self.tools, (list, tuple)) else (self.tools,):
+        for tool in self.tools if isinstance(self.tools, (list, tuple, set, frozenset)) else (self.tools,):
             if isinstance(tool, MCP):
                 found = _find(tool)
                 if found is not None:

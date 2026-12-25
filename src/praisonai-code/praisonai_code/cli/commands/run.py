@@ -904,6 +904,12 @@ def _warn_ignored_rule(pattern: str, action: str) -> None:
 
 
 @lru_cache(maxsize=None)
+def _warn_unread_field(pattern: str, field: str) -> None:
+    logging.getLogger(__name__).warning(
+        "Ignoring the permission rule for %r in the config: '%s' is not supported there.", pattern, field)
+
+
+@lru_cache(maxsize=None)
 def _warn_policy_first(pattern: str) -> None:
     logging.getLogger(__name__).warning(
         "The permission option for %r is not used: the managed policy decides about these calls.", pattern)
@@ -940,7 +946,14 @@ def _permissions_from_config(config) -> Optional[dict]:
     rules = permissions.get("rules")
     if isinstance(rules, list):
         for rule in rules:
-            if isinstance(rule, dict) and rule.get("pattern"):
+            if not (isinstance(rule, dict) and rule.get("pattern") and rule.get("enabled", True)):
+                continue
+            # A rule here is only pattern and action: an allow meant for one agent is not one for all.
+            allows = str(rule.get("action")).strip().lower() == "allow"
+            narrowed = "is_regex" if rule.get("is_regex") else "agent_name" if allows and rule.get("agent_name") else None
+            if narrowed:
+                _warn_unread_field(str(rule["pattern"]), narrowed)
+            else:
                 add(rule["pattern"], rule.get("action"))
 
     # Allow a flat pattern->action mapping alongside the structured form.
@@ -975,7 +988,7 @@ def _layer_flag_rules(config, flag_rules: Optional[dict]) -> Optional[dict]:
 
 
 def _is_allow(action: Any) -> bool:
-    return str(getattr(action, "get", lambda *_: action)("action", action)).lower() == "allow"
+    return str(getattr(action, "get", lambda *_: action)("action", action)).strip().lower() == "allow"
 
 
 def _is_name_ending(pattern: str) -> bool:
@@ -1034,6 +1047,8 @@ def _policy_asks(policy: dict, pattern: str, action: Any) -> bool:
             n.startswith(start) for n in names + prefixes)
 
     asked = [n.removeprefix("tool:") for n, act in policy.items() if act == "ask" and n != "*"]
+    if isinstance(action, dict) and action.get("is_regex"):
+        return bool(asked)  # what a regular expression matches is not compared with the policy
     tools = {*DEFAULT_DANGEROUS_TOOLS, *READ_CONTENT_TOOLS, *asked, pattern.removeprefix("tool:").split(":")[0]}
     if any(":" not in name and fnmatch.fnmatch(tool, name) and reaches(tool) for name in asked for tool in tools):
         return True

@@ -123,12 +123,17 @@ class InteractiveCLIApprovalBackend:
         return f"{request.tool_name}:*"
 
     @staticmethod
+    def _arguments(request: ApprovalRequest) -> Dict[str, Any]:
+        """The arguments under the names dispatch reads them by: ``Command=`` is ``command``."""
+        return {str(k).strip().rstrip("=").strip().lower(): v for k, v in (request.arguments or {}).items()}
+
+    @staticmethod
     def _call_target(request: ApprovalRequest) -> Optional[str]:
         """Target for a command with its ``cwd`` and ``env``, ``None`` where it has neither."""
         from praisonaiagents.approval.utils import build_call_target
         from praisonaiagents.tools import shell_tools
 
-        args = {str(k).strip().rstrip("=").strip().lower(): v for k, v in (request.arguments or {}).items()}
+        args = InteractiveCLIApprovalBackend._arguments(request)
         run = {k: args[k] for k in ("cwd", "env") if args.get(k)}
         if "cwd" in run:
             env = run.get("env")
@@ -449,7 +454,7 @@ class InteractiveCLIApprovalBackend:
         An allow of a command must stay inside the project; what else it does not
         cover is decided by :meth:`PermissionManager.uncovered`.
         """
-        from praisonaiagents.approval.utils import build_permission_target, read_tool_paths
+        from praisonaiagents.approval.utils import READ_CONTENT_TOOLS, build_permission_target, read_tool_paths
 
         name, agent = request.tool_name, request.agent_name
         call = self._call_target(request)
@@ -457,11 +462,8 @@ class InteractiveCLIApprovalBackend:
             saved = manager.check(call, agent_name=agent)
             if saved.rule is not None and saved.rule.pattern == call:
                 return saved
-        # Spelled as dispatch reads them.
-        args = {str(k).strip().rstrip("=").strip().lower(): v for k, v in (request.arguments or {}).items()}
-        target = build_permission_target(name, args)
-        if target.startswith("tool:"):  # holds a hash of the arguments as they were sent
-            target = build_permission_target(name, request.arguments)
+        args = self._arguments(request)
+        target = build_permission_target(name, request.arguments)
         allowed = first.action == PermissionAction.ALLOW
         shell = next((t for t in (target, first.target) if t.startswith(("bash:", "shell:"))), None)
         stored = first.rule is None and first.approved is not None or first.rule is not None and any(
@@ -470,7 +472,15 @@ class InteractiveCLIApprovalBackend:
         bounded.workspace_root = os.path.realpath(self.project_dir)
 
         def covered(result: PermissionResult) -> PermissionResult:
-            """An allow, unless it leaves a question about a command open."""
+            """An allow, unless it leaves a question about a command or a file open."""
+            paths = read_tool_paths(name, args)
+            if paths and result.action == PermissionAction.ALLOW and not stored:
+                # Under every spelling of the file, as the agent judged it.
+                read = manager.resolve_read_action(
+                    paths, agent, read_file=name.endswith("read_file"), contents=name in READ_CONTENT_TOOLS,
+                    call_targets=(name, f"tool:{name}"), consume=False, root=os.environ.get("PRAISONAI_WORKSPACE"))
+                if read in (PermissionAction.ASK, PermissionAction.DENY):
+                    return PermissionResult(action=read, target=target, reason=f"A rule about reads covers {target}")
             if shell is None or result.action != PermissionAction.ALLOW or (
                     stored and first.rule is not None and first.rule.pattern == f"{name}:*"):
                 return result
@@ -482,7 +492,7 @@ class InteractiveCLIApprovalBackend:
             if allowed and first.rule and first.rule.id in manager._declared_ids:
                 own = manager.user_rules_only()  # a file does not lift the user's ``ask``
                 rule = own.check(first.target, agent).rule is None and (
-                    own.check_call(name, target, agent, args if shell is None else None).rule
+                    own.check_call(name, target, agent, request.arguments if shell is None else None).rule
                     or own._user_rule(agent, lambda r: r.matches(name) or r.matches(f"tool:{name}")))
                 if rule and rule.action == PermissionAction.ASK:
                     return PermissionResult(
@@ -494,22 +504,16 @@ class InteractiveCLIApprovalBackend:
             return covered(first)  # a saved answer, or a rule on ``<tool>:<first argument>``
 
         # For a read, the rules on its paths count and not those on its name.
-        result = (bounded.check_call(name, target, agent, args) if read_tool_paths(name) is None
+        result = (bounded.check_call(name, target, agent, request.arguments) if read_tool_paths(name) is None
                   else (manager if allowed else bounded).check(target, agent_name=agent))
         if allowed:
             if result.rule is None and not first.rule.matches(target) and manager.resolve_tool_action(
                     name, agent, consume=False) == PermissionAction.ASK:  # another rule on the name is stricter
                 return PermissionResult(action=PermissionAction.ASK, target=target, reason=f"A rule asks about {name}")
-            result = result if result.rule or first.rule.matches(target) else first
-            paths = read_tool_paths(name, args) if result.rule and result.rule.pattern == "*" else None
-            if paths and manager.resolve_read_action(
-                    paths, agent, call_targets=(name, f"tool:{name}"), consume=False) == PermissionAction.ASK:
-                return PermissionResult(action=PermissionAction.ASK, target=target,
-                                        reason="Reading a secret file requires approval")
-            return covered(result)
+            return covered(result if result.rule or first.rule.matches(target) else first)
         if result.action == PermissionAction.ALLOW and self.permission_mode == PermissionMode.PLAN:
             return first  # plan mode asks
-        return result
+        return result if shell else covered(result)
 
     @staticmethod
     def _check_earlier_rules(

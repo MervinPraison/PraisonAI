@@ -61,6 +61,9 @@ def app_command(
         console.print("[yellow]Install with: pip install 'praisonai\\[api]'[/yellow]")
         raise typer.Abort()
     
+    from praisonai_code.cli.features._approval_bridge import mark_served_to_others
+
+    mark_served_to_others()  # before an agent is built: a file's deny then stays above the user's allow
     # Load agents from config file if provided
     agents = []
     if config:

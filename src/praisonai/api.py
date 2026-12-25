@@ -16,6 +16,9 @@ except ImportError:
 
 def basic():
     from praisonai import PraisonAI
+    from praisonai_code.cli.features._approval_bridge import mark_served_to_others
+
+    mark_served_to_others()  # the user's allow rules do not answer for callers
     praisonai = PraisonAI(agent_file="agents.yaml")
     return praisonai.run()
 

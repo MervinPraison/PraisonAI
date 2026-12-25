@@ -118,6 +118,19 @@ _READ_NAME_KEYS = ("glob", "include", "include_patterns", "file_pattern")
 _READ_ROOT_KEYS = ("workspace_root", "workspace")
 
 
+def bare_argument_name(name: Any) -> str:
+    """An argument name without the spaces and ``=`` a model may add: ``command=`` is ``command``."""
+    name = str(name)
+    while name != (name := name.strip().rstrip("=")):
+        pass  # so that cleaning a name twice gives the same name
+    return name
+
+
+def fold_argument_names(arguments: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """*arguments* under their bare names in lower case, to look one up as dispatch does."""
+    return {bare_argument_name(k).lower(): v for k, v in (arguments or {}).items()}
+
+
 def read_tool_paths(
     tool_name: str, arguments: Optional[Dict[str, Any]] = None, root: Optional[str] = None
 ) -> Optional[List[str]]:
@@ -130,7 +143,7 @@ def read_tool_paths(
     if tool_name not in READ_CONTENT_TOOLS and tool_name not in READ_LISTING_TOOLS \
             and not str(tool_name).startswith("lsp_"):
         return None
-    args = {str(k).strip().rstrip("=").strip().lower(): v for k, v in (arguments or {}).items()}
+    args = fold_argument_names(arguments)
 
     def _flatten(value: Any, keys=_READ_PATH_KEYS) -> List[str]:
         if isinstance(value, str) and value.lstrip().startswith("["):
@@ -160,7 +173,7 @@ def read_tool_paths(
 
 def _texts(arguments: Optional[Dict[str, Any]], keys: Tuple[str, ...]) -> List[str]:
     """The different texts passed under *keys*, in that order. Capitals and a trailing ``=`` do not count."""
-    given = [(str(k).strip().rstrip("=").strip().lower(), v.strip())
+    given = [(bare_argument_name(k).lower(), v.strip())
              for k, v in (arguments or {}).items() if isinstance(v, str) and v.strip()]
     return list(dict.fromkeys(v for key in keys for k, v in given if k == key))
 
@@ -239,15 +252,17 @@ def build_call_target(tool_name: str, arguments: Optional[Dict[str, Any]] = None
 def patch_targets(tool_name: str, arguments: Optional[Dict[str, Any]] = None) -> List[str]:
     """Targets of the files an ``apply_patch`` call names: ``edit:a.py``, ``write:new.py``.
 
-    Empty for other tools and for a text that is not a patch, which the tool refuses.
+    Empty for a text that is not a patch, which the tool refuses. Another tool has them only
+    when a call names several commands or paths: :func:`build_permission_target` gives none of those.
     """
     if tool_name != "apply_patch":
-        return []
+        named = named_targets(tool_name, arguments)
+        return named if len(named) > 1 else []
     from ..tools.edit_tools import EditTools
 
     targets: Dict[str, None] = {}
     for name, patch in (arguments or {}).items():
-        if not isinstance(patch, str) or str(name).strip().rstrip("=").strip().lower() != "patch":
+        if not isinstance(patch, str) or bare_argument_name(name).lower() != "patch":
             continue
         try:
             ops = EditTools._parse_patch(patch)
