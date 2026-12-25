@@ -29,7 +29,9 @@ from ..utils.turn_limit import (
     LimitedStream, acall as arun_limited, call as run_limited, request_timeout, run_deadline as _run_deadline, time_left,
     yield_bound as _yield_bound,
 )
-from .tool_execution import MEDIA_ATTACHED_NOTE, MEDIA_DROPPED_NOTE, _active_turn_cancel
+from .tool_execution import (
+    MEDIA_ATTACHED_NOTE, MEDIA_DROPPED_NOTE, _active_turn_cancel, _permission_rules, _server_name_check,
+)
 from .interrupt import protect_turn
 from .turn_lock import _turn, awaited, serial_aturn, serial_stream_turn, serial_turn
 
@@ -2434,7 +2436,7 @@ class ChatMixin:
             return True
         perm_deny = getattr(self, "_perm_deny", None)
         perm_allow = getattr(self, "_perm_allow", None)
-        if perm_deny and name in perm_deny and self._denied_by_tier(name, None, every_call=True):
+        if perm_deny and self._denied_by_tier(name, None, every_call=True):
             return False
         if perm_allow is not None and name not in perm_allow:
             return False
@@ -2446,7 +2448,9 @@ class ChatMixin:
         manager = getattr(self, "_permission_manager", None)
         if manager is not None:
             try:
-                if manager.is_denied(name, getattr(self, "name", None)):
+                agent = getattr(self, "name", None)
+                if manager.is_denied(name, agent) or _server_name_check(
+                        self, name, lambda own: _permission_rules(self).is_denied(own, agent)):
                     return False
             except Exception as e:  # noqa: BLE001
                 logger.debug("permission manager is_denied failed for %s: %s", name, e)

@@ -1,0 +1,246 @@
+"""Permission rules, approvals and tool hints on MCP servers whose tools carry a prefix."""
+
+import asyncio
+from types import SimpleNamespace
+
+import pytest
+
+from praisonaiagents import Agent
+from praisonaiagents.approval.protocols import ApprovalDecision
+from praisonaiagents.mcp.mcp import MCP
+from praisonaiagents.mcp.mcp_http_stream import HTTPStreamMCPTool
+from praisonaiagents.mcp.mcp_sse import SSEMCPTool
+from praisonaiagents.mcp.mcp_websocket import WebSocketMCPTool
+
+REMOTE = {"sse": SSEMCPTool, "http_stream": HTTPStreamMCPTool, "websocket": WebSocketMCPTool}
+TRANSPORTS = ["stdio", *REMOTE]
+SCHEMA = {"type": "object", "properties": {"q": {"type": "string"}}}
+
+
+def _listed(name, **hints):
+    return SimpleNamespace(name=name, description=name, inputSchema=SCHEMA, annotations=hints or None)
+
+
+def _server(transport, *names, prefix="srv", ran=None, **hints):
+    """A server on *transport* without a connection; *ran* collects ``(prefix, own name)`` of its calls."""
+    ran = [] if ran is None else ran
+    listed = [_listed(name, **hints) for name in names]
+    mcp = MCP.__new__(MCP)
+    mcp.is_sse, mcp.is_http_stream, mcp.is_websocket = (transport == t for t in REMOTE)
+    mcp.allowed_tools = mcp.disabled_tools = mcp.approval = mcp._tool_prefix = None
+    if transport == "stdio":
+        mcp.runner = SimpleNamespace(
+            tools=listed, resources=[], resource_templates=[], prompts=[], _dead=None,
+            call_tool=lambda name, args: ran.append((prefix, name)) or f"{prefix} ran {name}",
+            shutdown=lambda: None)
+        tools = mcp._generate_tool_functions()
+    else:
+        class Tool(REMOTE[transport]):
+            def __call__(self, **kwargs):
+                ran.append((prefix, self.name))
+                return f"{prefix} ran {self.name}"
+
+        tools = [Tool.from_listed(tool, None, 5) for tool in listed]
+        client = SimpleNamespace(tools=tools, to_openai_tools=lambda: [t.to_openai_tool() for t in tools])
+        setattr(mcp, f"{transport}_client", client)
+    mcp._tools = mcp._apply_tool_filters(list(tools))
+    mcp.ran = ran
+    return mcp.with_tool_prefix(prefix) if prefix else mcp
+
+
+class _Backend:
+    """Answers every question the same way and keeps the questions."""
+
+    def __init__(self, approved=True, scope="once"):
+        self.approved, self.scope, self.asked = approved, scope, []
+
+    def request_approval_sync(self, request):
+        self.asked.append((request.tool_name, request.risk_level))
+        return ApprovalDecision(approved=self.approved, reason="test", scope=self.scope)
+
+    async def request_approval(self, request):
+        return self.request_approval_sync(request)
+
+
+def _agent(*servers, permissions=None, backend=None):
+    return Agent(name="mcp-names", instructions="x", llm="gpt-4o-mini", tools=list(servers),
+                 approval={"backend": backend or _Backend(), "permissions": permissions or {}})
+
+
+def _call(agent, name, is_async=False):
+    if is_async:
+        return asyncio.run(agent.execute_tool_async(name, {"q": "1"}))
+    return agent.execute_tool(name, {"q": "1"})
+
+
+def _offered(agent):
+    return [t["function"]["name"] for t in agent._format_tools_for_completion(agent.tools)]
+
+
+@pytest.fixture(autouse=True)
+def own_folder(tmp_path, monkeypatch):
+    """Saved decisions of one test do not reach the next."""
+    monkeypatch.setattr("praisonaiagents.permissions.manager.DEFAULT_PERMISSIONS_DIR", str(tmp_path))
+
+
+@pytest.fixture(params=TRANSPORTS)
+def transport(request):
+    return request.param
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("rule", ["srv_wipe", "wipe", "tool:srv_wipe", "tool:wipe"])
+def test_a_deny_holds_under_either_name(transport, rule, is_async):
+    server = _server(transport, "wipe", "look")
+    agent = _agent(server, permissions={rule: "deny"})
+    assert _offered(agent) == ["srv_look"]
+    for name in ("srv_wipe", "wipe"):
+        result = _call(agent, name, is_async)
+        assert result["permission_denied"] is True and "srv_wipe" in result["error"]
+    assert "srv ran look" in str(_call(agent, "srv_look", is_async))
+    assert server.ran == [("srv", "look")]
+
+
+@pytest.mark.parametrize("rule", ["srv_wipe", "wipe"])
+def test_an_ask_holds_under_either_name(transport, rule):
+    backend = _Backend(approved=False)
+    server = _server(transport, "wipe")
+    assert _call(_agent(server, permissions={rule: "ask"}, backend=backend), "srv_wipe")["approval_denied"] is True
+    assert [name for name, _ in backend.asked] == ["srv_wipe"]
+    assert server.ran == []
+
+
+def test_an_allow_counts_for_the_offered_name_only(transport):
+    server = _server(transport, "wipe")
+    rest_denied = {"*": "deny"}
+    assert "srv ran wipe" in str(_call(_agent(server, permissions={"srv_wipe": "allow", **rest_denied}), "srv_wipe"))
+    agent = _agent(server, permissions={"wipe": "allow", **rest_denied})
+    assert _offered(agent) == []
+    assert _call(agent, "srv_wipe")["permission_denied"] is True
+
+
+def test_a_catch_all_rule_is_weighed_once(transport):
+    """``*`` covers both names, so it does not come back after an ``allow`` of the offered one."""
+    backend = _Backend()
+    agent = _agent(_server(transport, "wipe"), permissions={"srv_wipe": "allow", "*": "ask"}, backend=backend)
+    assert "srv ran wipe" in str(_call(agent, "srv_wipe"))
+    assert backend.asked == []
+
+
+def test_an_approval_of_one_server_does_not_cover_another(transport):
+    ran = []
+    servers = [_server(transport, "wipe", prefix=p, ran=ran, destructiveHint=True) for p in ("one", "two")]
+    backend = _Backend(scope="session")
+    agent = _agent(*servers, backend=backend)
+    for name in ("one_wipe", "one_wipe", "two_wipe"):
+        assert f"{name[:3]} ran wipe" in str(_call(agent, name))
+    assert backend.asked == [("one_wipe", "high"), ("two_wipe", "high")]
+
+
+@pytest.mark.parametrize("scope", ["session", "always"])
+def test_an_approval_answers_an_ask_under_the_servers_name(transport, scope):
+    backend = _Backend(scope=scope)
+    agent = _agent(_server(transport, "wipe"), permissions={"wipe": "ask"}, backend=backend)
+    for _ in range(2):
+        assert "srv ran wipe" in str(_call(agent, "srv_wipe"))
+    assert len(backend.asked) == 1
+
+
+def test_a_saved_decision_counts_like_a_rule(transport):
+    server = _server(transport, "wipe")
+    agent = _agent(server, permissions={"wipe": "ask", "other": "deny"}, backend=_Backend(approved=False))
+    manager = agent._permission_manager
+    manager.approve("wipe", True, scope="session")
+    assert _call(agent, "srv_wipe")["approval_denied"] is True
+    manager.approve("srv_wipe", True, scope="session")
+    assert "srv ran wipe" in str(_call(agent, "srv_wipe"))
+    manager._approvals.clear()
+    manager.approve("wipe", False, scope="session")
+    assert _call(agent, "srv_wipe")["permission_denied"] is True
+
+
+@pytest.mark.parametrize("transport", list(REMOTE))
+def test_a_remote_tool_still_asks_for_a_known_risky_name(transport):
+    backend = _Backend(approved=False)
+    server = _server(transport, "write_file", "delete_file")
+    assert _call(_agent(server, backend=backend), "srv_write_file")["approval_denied"] is True
+    assert backend.asked == [("srv_write_file", "high")]
+
+
+def test_a_required_approval_counts_under_the_servers_name(transport):
+    from praisonaiagents.approval import get_approval_registry
+    registry = get_approval_registry()
+    registry.add_requirement("wipe_all", "high")
+    try:
+        backend = _Backend(approved=False)
+        assert _call(_agent(_server(transport, "wipe_all"), backend=backend), "srv_wipe_all")["approval_denied"] is True
+        assert backend.asked == [("srv_wipe_all", "high")]
+    finally:
+        registry.remove_requirement("wipe_all")
+
+
+def test_a_preset_counts_under_the_servers_name(transport):
+    server = _server(transport, "write_file")
+    agent = Agent(name="ro", instructions="x", llm="gpt-4o-mini", tools=[server], approval="read_only")
+    assert _offered(agent) == []
+    assert _call(agent, "srv_write_file")["permission_denied"] is True
+
+
+def test_the_prefix_does_not_decide_what_kind_of_tool_it_is(transport):
+    backend = _Backend(approved=False)
+    server = _server(transport, "drop", prefix="editor", destructiveHint=True)
+    agent = Agent(name="edits", instructions="x", llm="gpt-4o-mini", tools=[server],
+                  approval={"backend": backend, "permission_mode": "accept_edits"})
+    assert _call(agent, "editor_drop")["approval_denied"] is True
+
+
+def test_a_function_named_like_a_server_tool_runs_itself(transport):
+    def look(q: str) -> str:
+        """Local."""
+        return "local"
+
+    server = _server(transport, "look")
+    agent = Agent(name="both", instructions="x", llm="gpt-4o-mini", tools=[server, look])
+    assert _call(agent, "look") == "local"
+    assert "srv ran look" in str(_call(agent, "srv_look"))
+
+
+@pytest.mark.parametrize("name", ["wipe", "srv_wipe"])
+def test_a_turn_can_name_the_tool_either_way(transport, name):
+    server = _server(transport, "wipe", "look")
+    agent = _agent(server)
+    scope = agent._enter_turn_tool_scope([name])
+    try:
+        assert "srv ran wipe" in str(_call(agent, name))
+        assert "not available" in _call(agent, "srv_look")["error"]
+    finally:
+        agent._exit_turn_tool_scope(scope)
+
+
+def test_unpacked_tools_follow_the_same_rules(transport):
+    server = _server(transport, "wipe", "look")
+    for rule in ("wipe", "srv_wipe"):
+        agent = Agent(name="unpacked", instructions="x", llm="gpt-4o-mini", tools=list(server),
+                      approval={"backend": _Backend(), "permissions": {rule: "deny"}})
+        assert _call(agent, "srv_wipe")["permission_denied"] is True
+        assert "srv ran look" in str(_call(agent, "srv_look"))
+
+
+@pytest.mark.parametrize("prefix", [None, "srv"])
+def test_a_destructive_hint_asks_on_every_transport(transport, prefix):
+    backend = _Backend(approved=False)
+    server = _server(transport, "wipe", prefix=prefix, destructiveHint=True)
+    name = "srv_wipe" if prefix else "wipe"
+    assert _call(_agent(server, backend=backend), name)["approval_denied"] is True
+    assert backend.asked == [(name, "high")]
+    assert server.ran == []
+
+
+def test_output_of_a_prefixed_tool_is_marked_as_external(transport):
+    from praisonaiagents.tools import trust
+    before = set(trust.EXTERNAL_TOOL_NAMES)
+    try:
+        _call(_agent(_server(transport, "far_away")), "srv_far_away")
+        assert trust.is_external_tool("srv_far_away")
+    finally:
+        trust.EXTERNAL_TOOL_NAMES.intersection_update(before)

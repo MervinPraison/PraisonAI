@@ -1252,6 +1252,21 @@ class PermissionManager:
         view._rules, view._approvals, view._rules_unavailable = [], [], False
         return view
 
+    def rules_on_own_name(self, offered: str, agent_name: Optional[str] = None) -> "PermissionManager":
+        """A copy for judging an MCP server's own name of the tool *offered* with a prefix.
+
+        Only what restricts counts there: saved denials, and the rules that do
+        not cover *offered*, where they were weighed. A saved approval of
+        *offered* also answers an ``ask``.
+        """
+        names, view = (offered, f"tool:{offered}"), copy.copy(self)
+        answered = any(a.approved and a.matches(n, agent_name or self.agent_name) for a in self._approvals for n in names)
+        view._approvals = [a for a in self._approvals if not a.approved]
+        view._rules, view._user_rules = (
+            [r for r in rules if not any(map(r.matches, names)) and not (answered and r.action == PermissionAction.ASK)]
+            for rules in (self._rules, self._user_rules))
+        return view
+
     def user_may_allow(self, tool_name: str, agent_name: Optional[str] = None) -> bool:
         """Whether an ``allow`` rule of the user can match some call of *tool_name*.
 
