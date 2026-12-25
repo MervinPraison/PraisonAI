@@ -1735,6 +1735,32 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                     f"Telegram reported: {poll_conflict}"
                 )
     
+    async def stop_fetching(self) -> None:
+        """Take no more messages. Telegram keeps them for the next start."""
+        updater = getattr(self._application, "updater", None)
+        if updater is not None and updater.running:
+            await updater.stop()
+
+    async def drain(self, timeout: float) -> int:
+        """Stop fetching and let the messages at hand be answered.
+
+        Returns how many turns still ran after ``timeout`` seconds and were cut.
+        """
+        deadline = time.monotonic() + timeout
+        await self.stop_fetching()
+        if self._application is None or not self._application.running:
+            return 0
+        # The application waits for its handlers; cancelling that cancels them.
+        stopping = asyncio.ensure_future(self._application.stop())
+        done, _ = await asyncio.wait(
+            {stopping}, timeout=max(0.1, deadline - time.monotonic())
+        )
+        cut = 0 if done else max(1, self._session.running_turns())
+        if cut:
+            stopping.cancel()
+        await asyncio.gather(stopping, return_exceptions=True)
+        return cut
+
     async def stop(self) -> None:
         """Stop the Telegram bot, including a reconnect still in progress."""
         if self._stop_event is not None:
@@ -1756,7 +1782,10 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
             self._is_running = False
             if self._application:
                 try:
-                    await self._application.stop()
+                    # Before the rest, or a message fetched meanwhile is lost.
+                    await self.stop_fetching()
+                    if self._application.running:
+                        await self._application.stop()
                     await self._application.shutdown()
                 except Exception as e:
                     logger.warning(f"Error during stop: {e}")
