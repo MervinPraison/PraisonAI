@@ -117,6 +117,65 @@ class Process:
         """Return the task whose name matches, or None. First-match, mirrors prior inline lookup."""
         return next((t for t in self.tasks.values() if t.name == name), None)
 
+    def _follow_next_tasks(self, current_task, pending):
+        """The first of ``next_tasks``; ``pending`` gets the names that are still owed a turn.
+
+        ``next_tasks`` of a decision or loop task lists candidates. Of any other
+        task it lists tasks that all run, one branch after the other. A later name
+        that only leads back to this task is not a branch: it would never end.
+        """
+        name, *siblings = current_task.next_tasks
+        if not self._picks_one(current_task):
+            for sibling in map(self._task_by_name, siblings):
+                if sibling and sibling.name not in pending and sibling is not current_task and (
+                        not self._leads_to(sibling.name, current_task.name, choices=False)):
+                    sibling.status = "not started"
+                    pending.append(sibling.name)
+        return self._task_by_name(name)
+
+    def _wait_for_branches(self, current_task, task, pending):
+        """``task``, or first a pending branch that also leads to it: a join runs last."""
+        waiting = next((name for name in pending if name != task.name
+                        and self._leads_to(name, task.name, skip=current_task)), None)
+        if waiting:
+            if task.name not in pending:
+                task.status = "not started"
+                pending.append(task.name)
+            task = self._task_by_name(waiting)
+        if task.name in pending:
+            pending.remove(task.name)
+        return task
+
+    def _next_pending(self, pending):
+        """The next branch still owed a turn, or None."""
+        while pending:
+            task = self._task_by_name(pending.pop(0))
+            if task.status == "not started":
+                return task
+        return None
+
+    @staticmethod
+    def _picks_one(task):
+        return task.task_type in ("decision", "loop") or bool(task.condition)
+
+    def _leads_to(self, name, target, choices=True, skip=None):
+        """Whether the workflow can go from the task ``name`` to ``target``, not through ``skip``.
+
+        Without ``choices``, only along tasks that always go on to all their next_tasks.
+        """
+        seen, names = {getattr(skip, "name", None)}, [name]
+        while names:
+            task = self._task_by_name(names.pop())
+            if task and task.name not in seen and (choices or not self._picks_one(task)):
+                seen.add(task.name)
+                following = list(task.next_tasks)
+                for route in task.condition.values() if isinstance(task.condition, dict) else ():
+                    following += route if isinstance(route, list) else [route]
+                if target in following:
+                    return True
+                names += following
+        return False
+
     def _hierarchical_excluded_task_ids(self):
         # A new Process may receive the same team's tasks after a prior run.
         # Persist the marker on the placeholder rather than infer it by name.
@@ -520,7 +579,9 @@ class Process:
                     elif isinstance(ctx_task, list):
                         context += f"\n{', '.join(str(item) for item in ctx_task)}"
                     elif hasattr(ctx_task, 'result') and ctx_task.result and ctx_task.name != current_task.name:
-                        context += f"\n{ctx_task.name}: {ctx_task.result.raw}"
+                        line = f"\n{ctx_task.name}: {ctx_task.result.raw}"
+                        if line not in context:  # it may also be a previous task
+                            context += line
         else:
             # New behavior: only include the most recent previous task
             if current_task.previous_tasks:
@@ -541,7 +602,9 @@ class Process:
                         context += f"\n{', '.join(str(item) for item in ctx_task)}"
                         break
                     elif hasattr(ctx_task, 'result') and ctx_task.result and ctx_task.name != current_task.name:
-                        context += f"\n{ctx_task.name}: {ctx_task.result.raw}"
+                        line = f"\n{ctx_task.name}: {ctx_task.result.raw}"
+                        if line not in context:  # it may also be a previous task
+                            context += line
                         break  # Only include the most recent one
                         
         return context
@@ -813,6 +876,7 @@ class Process:
 
         current_task = start_task
         visited_tasks = set()
+        pending = []  # branches of a fan-out that have not run yet
 
         while current_task:
             current_iter += 1
@@ -992,6 +1056,10 @@ Subtask: {st.name}
                     t.task_type == "loop" and current_task.name.startswith(t.name + "_")
                     for t in self.tasks.values()
                 ):
+                    branch = self._next_pending(pending)
+                    if branch:
+                        current_task = branch
+                        continue
                     logger.info(f"Task {current_task.name} has no next tasks, ending workflow")
                     await self._set_workflow_finished(True)
                     current_task = None
@@ -1093,8 +1161,7 @@ Subtask: {st.name}
 
             # If no condition-based routing, use next_tasks
             if not next_task and current_task and current_task.next_tasks:
-                next_task_name = current_task.next_tasks[0]
-                next_task = self._task_by_name(next_task_name)
+                next_task = self._follow_next_tasks(current_task, pending)
                 if next_task:
                     # Reset the next task to allow re-execution
                     next_task.status = "not started"
@@ -1106,7 +1173,8 @@ Subtask: {st.name}
                         await self._set_workflow_finished(False)
                     logger.debug(f"Following next_tasks to {next_task.name}")
 
-            current_task = next_task
+            current_task = (self._wait_for_branches(current_task, next_task, pending) if next_task
+                            else self._next_pending(pending))
             if not current_task and not when_routing_exhausted:
                 current_task = self._find_next_not_started_task() # General fallback if no next task in workflow
 
@@ -1486,6 +1554,7 @@ Provide a JSON with the structure:
         # end of start task handling
         current_task = start_task
         visited_tasks = set()
+        pending = []  # branches of a fan-out that have not run yet
 
         while current_task:
             current_iter += 1
@@ -1686,6 +1755,10 @@ Subtask: {st.name}
                     t.task_type == "loop" and current_task.name.startswith(t.name + "_")
                     for t in self.tasks.values()
                 ):
+                    branch = self._next_pending(pending)
+                    if branch:
+                        current_task = branch
+                        continue
                     logger.info(f"Task {current_task.name} has no next tasks, ending workflow")
                     self._set_workflow_finished_sync(True)
                     current_task = None
@@ -1785,8 +1858,7 @@ Subtask: {st.name}
 
             # If no condition-based routing, use next_tasks
             if not next_task and current_task and current_task.next_tasks:
-                next_task_name = current_task.next_tasks[0]
-                next_task = self._task_by_name(next_task_name)
+                next_task = self._follow_next_tasks(current_task, pending)
                 if next_task:
                     # Reset the next task to allow re-execution
                     next_task.status = "not started"
@@ -1798,7 +1870,8 @@ Subtask: {st.name}
                         self._set_workflow_finished_sync(False)
                     logger.debug(f"Following next_tasks to {next_task.name}")
 
-            current_task = next_task
+            current_task = (self._wait_for_branches(current_task, next_task, pending) if next_task
+                            else self._next_pending(pending))
             if not current_task and not when_routing_exhausted:
                 current_task = self._find_next_not_started_task() # General fallback if no next task in workflow
 
