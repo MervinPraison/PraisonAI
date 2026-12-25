@@ -294,13 +294,39 @@ class SqliteTranscriptStore(DefaultSessionStore):
             return SessionData.from_dict(data)
         return SessionData(session_id=session_id)
 
+    def _recover_spill(self, session_id: str) -> None:
+        """Fold turns spilled by a failed write back into the row (Issue #8285).
+
+        The parent's ``_reingest_spill`` writes a JSON file; here the fold is
+        one transaction, and the spill files go only after it has committed.
+        """
+        if not self._spill_files(session_id):
+            return
+        recovered: List[Any] = []
+
+        def _apply(session: SessionData) -> Optional[bool]:
+            recovered.extend(self._collect_spill(session_id, session))
+            messages = [m for _, spilled in recovered for m in spilled]
+            if not messages:
+                return False  # already in the row: nothing to write
+            session.messages.extend(messages)
+            return None
+
+        ok = self._modify_session_locked(
+            session_id, _apply, error_label="recover spilled messages"
+        )
+        if ok or not any(spilled for _, spilled in recovered):
+            self._discard_spill(recovered)
+
     def _read_session_fresh(self, session_id: str) -> SessionData:
+        self._recover_spill(session_id)
         session = self._load_session_from_disk(session_id, "")
         with self._lock:
             self._cache[session_id] = session
         return session
 
     def _load_session(self, session_id: str) -> SessionData:
+        self._recover_spill(session_id)
         data = self._read_row(session_id)
         if data is not None:
             session = SessionData.from_dict(data)
@@ -464,6 +490,7 @@ class SqliteTranscriptStore(DefaultSessionStore):
                 conn.execute(
                     "DELETE FROM sessions WHERE session_id = ?", (session_id,)
                 )
+                self._discard_spill(self._collect_spill(session_id))
             return True
         except Exception as exc:
             logger.error("Failed to delete session %s: %s", session_id, exc)

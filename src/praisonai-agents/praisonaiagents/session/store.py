@@ -1399,30 +1399,36 @@ class DefaultSessionStore:
             session_id, messages[-1], error, spill_path
         )
 
-    def _reingest_spill(self, session_id: str, session: SessionData) -> None:
-        """Re-ingest any spilled turns for a session on load (Issue #3597).
-
-        Merges salvaged messages that are not already present (matched on
-        role+content+timestamp) back into the loaded session, then persists and
-        deletes each spill file only after it is successfully folded in. Fully
-        guarded: a failure here must never break loading a session.
-        """
+    def _spill_files(self, session_id: str) -> List[str]:
+        """Paths of spill files that may belong to a session, oldest first."""
         try:
             spill_dir = self._spill_dir()
             if not os.path.isdir(spill_dir):
-                return
-            # Also match pre-#6024 spill names; the session_id check below
-            # rejects any spill that belongs to a colliding id.
+                return []
+            # Also match pre-#6024 spill names; the session_id check in
+            # ``_collect_spill`` rejects any spill of a colliding id.
             prefixes = (
                 f"{_safe_session_filename(session_id)}.",
                 f"{_legacy_session_filename(session_id)}.",
             )
-            candidates = sorted(
-                f for f in os.listdir(spill_dir)
+            return [
+                os.path.join(spill_dir, f) for f in sorted(os.listdir(spill_dir))
                 if f.startswith(prefixes) and f.endswith(".json")
-            )
+            ]
         except (IOError, OSError):
-            return
+            return []
+
+    def _collect_spill(
+        self, session_id: str, session: Optional[SessionData] = None
+    ) -> List[Tuple[str, List["SessionMessage"]]]:
+        """Read a session's spills as ``(path, messages)``; changes nothing.
+
+        Messages already in ``session`` (matched on role+content+timestamp) are
+        left out. Pass the result to ``_discard_spill`` once it is durable.
+        """
+        candidates = self._spill_files(session_id)
+        if not candidates:
+            return []
 
         def _freeze(value: Any) -> Any:
             # A flat, iterative key avoids recursion both while converting and
@@ -1460,15 +1466,16 @@ class DefaultSessionStore:
             ))
 
         seen = set()
-        for message in session.messages:
+        # A recovered turn may already have been compacted out of the window.
+        known = [*session.archived_messages, *session.messages] if session is not None else []
+        for message in known:
             try:
                 seen.add(_key(message))
             except (RecursionError, TypeError, ValueError):
                 # An unsupported existing value must not stop other salvage.
                 continue
         recovered: List[tuple] = []  # (filepath, [SessionMessage])
-        for filename in candidates:
-            filepath = os.path.join(spill_dir, filename)
+        for filepath in candidates:
             try:
                 with open(filepath, "r", encoding="utf-8") as f:
                     data = json.load(f)
@@ -1502,7 +1509,26 @@ class DefaultSessionStore:
                 continue
             seen.update(pending_keys)
             recovered.append((filepath, msgs))
+        return recovered
 
+    @staticmethod
+    def _discard_spill(recovered: List[Tuple[str, List["SessionMessage"]]]) -> None:
+        """Delete spill files whose messages are durable or no longer wanted."""
+        for filepath, _ in recovered:
+            try:
+                os.remove(filepath)
+            except OSError:
+                pass
+
+    def _reingest_spill(self, session_id: str, session: SessionData) -> None:
+        """Re-ingest any spilled turns for a session on load (Issue #3597).
+
+        Merges salvaged messages that are not already present back into the
+        loaded session, then persists and deletes each spill file only after it
+        is successfully folded in. Fully guarded: a failure here must never
+        break loading a session.
+        """
+        recovered = self._collect_spill(session_id, session)
         if not recovered:
             return
 
@@ -1525,11 +1551,7 @@ class DefaultSessionStore:
                 return
 
         # Persisted (or nothing new to persist) — delete the consumed spills.
-        for filepath, _ in recovered:
-            try:
-                os.remove(filepath)
-            except OSError:
-                pass
+        self._discard_spill(recovered)
 
     def _modify_session_locked(
         self,
@@ -1687,19 +1709,35 @@ class DefaultSessionStore:
             for index, message in enumerate(messages)
         ]
 
-        return self._append_rows(session_id, rows, metadata, error_label="add messages to session")
+        # The caller adds a refused batch again one by one, and each of those is
+        # salvaged on its own; a spill of the batch as well would repeat them.
+        return self._append_rows(
+            session_id, rows, metadata, error_label="add messages to session", salvage=False)
 
     def _append_rows(
         self, session_id: str, rows: List["SessionMessage"],
-        metadata: Optional[Dict[str, Any]] = None, *, error_label: str,
+        metadata: Optional[Dict[str, Any]] = None, *, error_label: str, salvage: bool = True,
     ) -> bool:
-        """Append ``rows`` and merge ``metadata`` in one locked write, then mirror the rows."""
+        """Append ``rows`` and merge ``metadata`` in one locked write, then mirror the rows.
+
+        Rows spilled by an earlier failure go in first, so history keeps its
+        order. If this write is refused, ``rows`` are spilled unless ``salvage``
+        is False. An exception is left to the caller, which may retry.
+        """
+        recovered: List[Tuple[str, List["SessionMessage"]]] = []
+
         def _apply(session: SessionData) -> None:
+            recovered.extend(self._collect_spill(session_id, session))
+            for _, messages in recovered:
+                session.messages.extend(messages)
             session.messages.extend(rows)
             self._merge_metadata(session, metadata or {})
 
         if not self._modify_session_locked(session_id, _apply, error_label=error_label):
+            if salvage:
+                self._on_write_failure(session_id, rows, f"failed to {error_label}")
             return False
+        self._discard_spill(recovered)
         self._mirror_append(session_id, rows)
         return True
 
@@ -2011,6 +2049,9 @@ class DefaultSessionStore:
         """Clear all messages from a session."""
 
         def _apply(session: SessionData) -> None:
+            # Salvaged turns are cleared too, or the next read brings them back.
+            # Before the write: an indexed store reads the session right after it.
+            self._discard_spill(self._collect_spill(session_id))
             session.messages.clear()
             # Issue #2741: drop the compaction anchor too so a subsequently
             # rebuilt transcript is not misread as a compacted tail.
@@ -2272,6 +2313,7 @@ class DefaultSessionStore:
         filepath = self._get_session_path(session_id)
         
         if not os.path.exists(filepath):
+            self._discard_spill(self._collect_spill(session_id))
             with self._lock:
                 self._cache.pop(session_id, None)
             return True
@@ -2290,6 +2332,7 @@ class DefaultSessionStore:
             with lock:
                 if os.path.exists(filepath):
                     os.remove(filepath)
+                self._discard_spill(self._collect_spill(session_id))
                 with self._lock:
                     self._cache.pop(session_id, None)
             return True

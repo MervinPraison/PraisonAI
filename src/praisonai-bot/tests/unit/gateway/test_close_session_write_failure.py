@@ -5,6 +5,23 @@ from praisonaiagents.session import SqliteTranscriptStore
 from praisonai_bot.gateway.server import GatewayMessage, WebSocketGateway
 
 
+@pytest.fixture(autouse=True)
+def _own_home(tmp_path_factory, monkeypatch):
+    """A failed write is salvaged in PRAISONAI_HOME, not in the store's folder."""
+    monkeypatch.setenv('PRAISONAI_HOME', str(tmp_path_factory.mktemp('home')))
+
+
+def test_failed_close_snapshot_does_not_override_a_later_one(tmp_path, monkeypatch):
+    gateway, session = make_gateway(tmp_path)
+    with monkeypatch.context() as m:
+        m.setattr(gateway._session_store, '_write_row', lambda *a, **k: False)
+        assert gateway.close_session('session') is False
+    session.add_message(GatewayMessage(content='after', sender_id='user', session_id='session'))
+    assert gateway.close_session('session') is True
+    resumed = gateway.create_session('agent', 'client2', 'session')
+    assert [m.content for m in resumed.get_messages()] == ['live', 'after']
+
+
 def make_gateway(tmp_path):
     config = GatewayConfig(session_config=SessionConfig(persist=True, persist_path=str(tmp_path)))
     gateway = WebSocketGateway(config=config)
