@@ -3054,8 +3054,8 @@ class ToolExecutionMixin:
             return mode_decision
         # This check uses up a one-time approval, so its answer counts even where an
         # earlier look at the rules still saw the approval.
-        asking = self._sources_that_ask(tool_name, tool_args)
-        rule_action = self._permission_manager_restriction(tool_name, tool_args)
+        asking: list = []
+        rule_action = self._permission_manager_restriction(tool_name, tool_args, asking=asking)
         if rule_action == PermissionAction.DENY or (
                 rule_action and getattr(self, "_permission_mode", None) == PermissionMode.DONT_ASK):
             refusal = ApprovalDecision(approved=False, reason=f"'{tool_name}' is not allowed by a permission rule")
@@ -3070,13 +3070,13 @@ class ToolExecutionMixin:
         own_name_risk = _server_name_risk(self, tool_name)
 
         backend = getattr(self, '_approval_backend', None)
-        if manager_forces_approval and asking and (
+        if asking and self not in asking and (
                 backend is None or getattr(backend, "attached_by_default", False) is True
         ) and get_approval_registry()._configured_backend(getattr(self, "name", None)) is None:
             # Nobody was named to answer for this agent: ask whom the agent asks whose rule it is.
             # One that approves everything does not answer for the rule of another agent.
             from ..approval.backends import AutoApproveBackend
-            backends = [source._approval_backend for source in asking]
+            backends = [source._approval_backend for source in reversed(asking)]
             backend = next((b for b in backends if not isinstance(b, AutoApproveBackend)), backends[0])
         approve_all = getattr(self, '_approve_all_tools', False)
         
@@ -3701,34 +3701,28 @@ class ToolExecutionMixin:
                                       **context) != PermissionAction.DENY
         return build(paths, getattr(self, "name", None), **context)
 
-    def _permission_manager_restriction(self, function_name, arguments=None, consume=True):
+    def _permission_manager_restriction(self, function_name, arguments=None, consume=True, asking=None):
         """Return ``ASK`` or ``DENY`` when an explicit rule restricts *function_name*, else ``None``.
 
         The rules of an agent that shared the tool in a handoff count as well.
+        The agents whose rules restrict the call are added to the list *asking*.
         """
         action = self._own_rule_restriction(function_name, arguments, consume)
+        if action and asking is not None:
+            asking.append(self)
         for source in _tools_shared_with(self):
             if action == "deny":
                 break
-            action = self._source_rule_restriction(source, function_name, arguments, consume) or action
+            # What the source is not asked about by its mode, nobody is.
+            if source._is_bypass_mode() or (
+                    getattr(source, "_permission_mode", None) == "accept_edits"
+                    and self._is_edit_tool(next(iter(_server_names(self, function_name)), function_name))):
+                continue
+            if by_source := source._own_rule_restriction(function_name, arguments, consume):
+                action = by_source
+                if asking is not None:
+                    asking.append(source)
         return action
-
-    def _source_rule_restriction(self, source, function_name, arguments=None, consume=True):
-        """What the rules of *source*, which shared the tool in a handoff, restrict for this agent."""
-        # What the source is not asked about by its mode, nobody is.
-        if source._is_bypass_mode() or (
-                getattr(source, "_permission_mode", None) == "accept_edits"
-                and self._is_edit_tool(next(iter(_server_names(self, function_name)), function_name))):
-            return None
-        return source._own_rule_restriction(function_name, arguments, consume)
-
-    def _sources_that_ask(self, function_name, arguments=None) -> list:
-        """The agents that shared the tool and whose rules, not this agent's, ask about the call; nearest first."""
-        sources = _tools_shared_with(self)
-        if not sources or self._own_rule_restriction(function_name, arguments, consume=False) is not None:
-            return []
-        return [source for source in reversed(sources)
-                if self._source_rule_restriction(source, function_name, arguments, consume=False) is not None]
 
     def _own_rule_restriction(self, function_name, arguments=None, consume=True):
         """:meth:`_permission_manager_restriction` by the rules of this agent.
