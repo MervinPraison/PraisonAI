@@ -3610,6 +3610,7 @@ class OpenAIClient:
                         messages.extend(_deferred_media_followups)
                     
                     # Continue the loop to allow more tool calls
+                    release_tool_choice(kwargs)
                     iteration_count += 1
                 else:
                     # No tool calls, we're done

@@ -49,6 +49,17 @@ def test_the_openai_client_sends_a_named_function_flat_to_responses(choice, sent
     assert params["tool_choice"] == sent
 
 
+def test_the_streaming_loop_of_the_openai_client_forces_a_tool_once(stub):
+    STATE["tool_rounds"] = 1
+    client = OpenAIClient(api_key="sk-x", base_url=stub)
+    tools = [{"type": "function", "function": {"name": "lookup", "parameters": {}}}]
+    reply = client.chat_completion_with_tools_stream(
+        [{"role": "user", "content": "go"}], model="gpt-4o-mini", tools=tools, tool_choice=FLAT, verbose=False,
+        execute_tool_fn=lambda *args, **kwargs: "found")
+    assert "".join(reply) == "hello"
+    assert [req["tool_choice"] for _, req in REQUESTS] == [NAMED, "auto"]
+
+
 @pytest.mark.parametrize("route", ROUTES)
 @pytest.mark.parametrize("mode", [*MODES, "iter_stream"])
 def test_without_tools_no_tool_choice_is_sent(stub, mode, route):
