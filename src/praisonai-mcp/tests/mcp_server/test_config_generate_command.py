@@ -15,6 +15,7 @@ import pytest
 
 from praisonai_mcp.mcp_server.cli import MCPServerCLI
 from praisonai_mcp.mcp_server.recipe_cli import RecipeMCPCLI
+from praisonai_mcp.mcp_server.registry import get_tool_registry
 
 
 def _stdio_args():
@@ -144,7 +145,12 @@ def test_exact_config_of_every_client(monkeypatch, tmp_path, capsys, client, tra
     assert target.read_text() == text
 
 
-def test_listing_and_search_print_the_same_tool_rows(capsys):
+def test_listing_and_search_print_the_same_tool_rows(capsys, monkeypatch):
+    # The registry is shared by the process: drop what other tests put in it.
+    registry = get_tool_registry()
+    monkeypatch.setattr(registry, "_tools", {
+        name: tool for name, tool in registry._tools.items() if name.startswith("praisonai.")
+    })
     rows = []
     for command in (["list-tools"], ["tools", "search"]):
         assert MCPServerCLI().handle([*command, "--limit", "2"]) == 0
