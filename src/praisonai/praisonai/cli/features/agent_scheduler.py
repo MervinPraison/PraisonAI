@@ -685,6 +685,8 @@ class AgentSchedulerHandler:
                 print(f"Timeout: {scheduler.timeout}s")
             if scheduler.max_cost:
                 print(f"Budget: ${scheduler.max_cost}")
+            if scheduler.deliver:
+                print(f"Deliver to: {scheduler.deliver}")
             print(f"{'='*60}\n")
             
             # Start scheduler

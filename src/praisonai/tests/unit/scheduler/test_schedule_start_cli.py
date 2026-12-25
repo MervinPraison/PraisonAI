@@ -52,6 +52,12 @@ def test_start_with_task_is_visible_to_other_commands(commands, monkeypatch):
     assert stopped == [os.getpid()]
 
 
+def test_the_delivery_target_reaches_the_daemon(commands):
+    result = _invoke("start", "news", "Check AI news", "--deliver", "telegram:123:7")
+    assert result.exit_code == 0, result.output
+    assert commands[0][-2:] == ["--deliver", "telegram:123:7"]
+
+
 def test_a_zero_budget_reaches_the_daemon(commands):
     assert _invoke("start", "news", "Check AI news", "--max-cost", "0").exit_code == 0
     assert commands[0][-2:] == ["--max-cost", "0.0"]
@@ -112,7 +118,8 @@ def test_daemon_command_line_really_runs_the_task(commands, tmp_path):
         def log_message(self, *args):
             pass
 
-    assert _invoke("start", "greeter", "Say hi to the team", "--max-retries", "5").exit_code == 0
+    assert _invoke("start", "greeter", "Say hi to the team", "--max-retries", "5",
+                   "--deliver", "telegram:123").exit_code == 0
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Model)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -133,6 +140,7 @@ def test_daemon_command_line_really_runs_the_task(commands, tmp_path):
         assert proc.poll() is None, output
         assert asked and "Say hi to the team" in asked[0], output
         assert "Max Retries: 5" in output
+        assert "Deliver to: telegram:123" in output
         # The documented safe defaults apply when the options are left out.
         assert "Timeout: 300s" in output and "Budget: $1.0" in output
     finally:
