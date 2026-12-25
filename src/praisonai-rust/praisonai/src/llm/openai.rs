@@ -1,19 +1,16 @@
 //! Provider for OpenAI and every server that speaks its Chat Completions API.
 
-use async_trait::async_trait;
 use serde_json::{Map, Value};
 
-use super::driver::{Driver, Fallback, Wire};
+use super::driver::{impl_provider, Driver, Fallback, Wire};
 use super::endpoint::Endpoint;
 use super::http::{Service, OPENAI};
 use super::noted::without_ours;
 use super::output::instruction;
 use super::reply::{read_reply, StreamedReply};
 use super::strict::is_strict;
-use super::{
-    text_of, LlmConfig, LlmEventStream, LlmProvider, LlmRequest, LlmResponse, Message, OutputSchema,
-};
-use crate::error::{self, LlmErrorKind, LlmFailure};
+use super::{LlmConfig, LlmRequest, LlmResponse, Message, OutputSchema};
+use crate::error::{LlmErrorKind, LlmFailure};
 use crate::tools::ToolDefinition;
 
 /// OpenAI-compatible LLM provider
@@ -427,64 +424,19 @@ impl Wire for ChatCompletions {
     }
 }
 
-#[async_trait]
-impl LlmProvider for OpenAiProvider {
-    async fn chat(
-        &self,
-        messages: &[Message],
-        tools: Option<&[ToolDefinition]>,
-    ) -> error::Result<LlmResponse> {
-        self.respond(LlmRequest::new(messages, tools)).await
-    }
-
-    /// The text of [`chat_events`](LlmProvider::chat_events), piece by piece.
-    ///
-    /// Tool calls are not text, so a reply that only calls tools gives an
-    /// empty stream here. Use `chat_events` when tools are offered.
-    async fn chat_stream(
-        &self,
-        messages: &[Message],
-        tools: Option<&[ToolDefinition]>,
-    ) -> error::Result<Box<dyn futures::Stream<Item = error::Result<String>> + Send + Unpin>> {
-        Ok(text_of(self.chat_events(messages, tools).await?))
-    }
-
-    /// Returns once the first event has arrived. Failures before that point
-    /// are retried and returned here; later ones end the stream with an error.
-    async fn chat_events(
-        &self,
-        messages: &[Message],
-        tools: Option<&[ToolDefinition]>,
-    ) -> error::Result<LlmEventStream> {
-        self.respond_events(LlmRequest::new(messages, tools)).await
-    }
-
-    async fn respond(&self, request: LlmRequest<'_>) -> error::Result<LlmResponse> {
-        self.0.respond(request).await
-    }
-
-    async fn respond_events(&self, request: LlmRequest<'_>) -> error::Result<LlmEventStream> {
-        self.0.respond_events(request).await
-    }
-
+impl_provider!(OpenAiProvider {
     /// True for every server: where one refuses `response_format`, the schema
     /// is put into the system message instead.
-    fn supports_output_schema(&self, _request: &LlmRequest<'_>) -> bool {
-        true
-    }
-
-    fn model(&self) -> &str {
-        &self.0.config.model
-    }
-}
+    supports_output_schema
+});
 
 #[cfg(test)]
 mod tests {
     use super::super::endpoint::Deadline;
     use super::super::test_server::{Reply, Request, TestServer};
-    use super::super::LlmEvent;
+    use super::super::{LlmEvent, LlmProvider};
     use super::*;
-    use crate::error::Error;
+    use crate::error::{self, Error};
     use futures::StreamExt;
     use serde_json::json;
     use std::sync::atomic::Ordering;
