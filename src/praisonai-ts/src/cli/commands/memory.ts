@@ -6,6 +6,7 @@ import { SavedList, openStore } from '../runtime/local-store';
 import { outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
 import { exitMissingArg, handleCommandError } from '../output/errors';
+import { printCommandHelp } from '../output/help';
 
 export interface MemoryOptions {
   userId?: string;
@@ -145,23 +146,13 @@ async function showHelp(outputFormat: string): Promise<void> {
     ]
   };
 
-  if (outputFormat === 'json') {
-    outputJson(formatSuccess(help));
-  } else {
-    await pretty.heading('Memory Command');
-    await pretty.plain('Manage agent memory storage\n');
-    await pretty.plain('Subcommands:');
-    for (const cmd of help.subcommands) {
-      await pretty.plain(`  ${cmd.name.padEnd(20)} ${cmd.description}`);
-    }
-    await pretty.newline();
-    await pretty.plain('Options:');
-    for (const opt of help.options) {
-      await pretty.plain(`  ${opt.name.padEnd(20)} ${opt.description}`);
-    }
-    await pretty.newline();
-    await pretty.dim('Examples:');
-    await pretty.dim('  praisonai-ts memory add "Remember this"');
-    await pretty.dim('  praisonai-ts memory list --db sqlite:./data.db');
-  }
+  await printCommandHelp(outputFormat, help, {
+    heading: 'Memory Command',
+    description: 'Manage agent memory storage\n',
+    width: 20,
+    examples: [
+      'praisonai-ts memory add "Remember this"',
+      'praisonai-ts memory list --db sqlite:./data.db',
+    ],
+  });
 }
