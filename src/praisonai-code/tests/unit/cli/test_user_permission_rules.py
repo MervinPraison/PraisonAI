@@ -483,17 +483,13 @@ def ask_on_pipe(monkeypatch):
         os.close(write_fd)
 
 
-_pollable_pipe = pytest.mark.skipif(sys.platform == "win32", reason="a pipe cannot be polled on Windows")
-
-
 @pytest.mark.parametrize("typed, approved", [
-    ("a\n", True), *(pytest.param(typed, False, marks=_pollable_pipe) for typed in ("", "x\n", "d\n")),
+    ("a\n", True), ("", False), ("a", False), ("x\n", False), ("d\n", False),
 ])
 def test_prompt_of_a_rule_takes_a_piped_answer_without_waiting(ask_on_pipe, typed, approved):
     assert ask_on_pipe(typed)[0].approved is approved
 
 
-@_pollable_pipe
 def test_prompt_of_a_rule_is_shown_before_it_waits(ask_on_pipe, monkeypatch):
     import io
 
@@ -757,13 +753,11 @@ def test_file_rules_hold_for_their_agent_and_below_saved_answers(tmp_path):
 
 
 @pytest.mark.parametrize("typed, reason", [("", "No terminal to ask"), ("n\n", "User decision")])
-@_pollable_pipe
 def test_a_prompt_that_nobody_answers_names_the_reason(ask_on_pipe, typed, reason):
     decision, = ask_on_pipe(typed)
     assert decision.approved is False and decision.reason.startswith(reason)
 
 
-@_pollable_pipe
 def test_parallel_prompts_take_one_answer_each(monkeypatch):
     import asyncio
     import os

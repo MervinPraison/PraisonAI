@@ -93,41 +93,95 @@ def prompt_on_terminal():
 _READY_ANSWER_WAIT_SECONDS = 1.0
 
 
+def _stdin_ready(wait: float) -> bool:
+    """Whether a read from stdin returns something, or its end, within *wait* seconds."""
+    import sys
+    import time
+    if sys.platform != "win32":
+        import select
+        try:
+            return bool(select.select([sys.stdin], [], [], max(0.0, wait))[0])
+        except (OSError, ValueError, TypeError):  # an object without a descriptor
+            return True
+    # ``select`` takes only sockets there; a pipe says how much it holds.
+    import _winapi
+    import msvcrt
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            if _winapi.PeekNamedPipe(msvcrt.get_osfhandle(sys.stdin.fileno()), 0)[0]:
+                return True
+        except (OSError, ValueError, TypeError, AttributeError):  # its end, a file, no descriptor
+            return True
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return False
+        time.sleep(min(left, 0.02))
+
+
 def stdin_can_answer() -> bool:
     """Whether a read from stdin will return: a terminal, piped input or its end.
 
-    False for an open pipe that stays silent. Windows cannot poll a pipe, so it
-    counts as answering there.
+    False for an open pipe that stays silent.
     """
-    import select
     import sys
     if _stdin_is_terminal():
         return True
     if sys.stdin is None or _stdin_stalled.is_set():
         return False
-    try:
-        return bool(select.select([sys.stdin], [], [], _READY_ANSWER_WAIT_SECONDS)[0])
-    except (OSError, ValueError, TypeError):  # Windows, or an object without a descriptor
-        return True
+    return _stdin_ready(_READY_ANSWER_WAIT_SECONDS)
+
+
+# The stdin of which an expired prompt has taken the start of a line. The rest of
+# that line answers no other prompt.
+_line_cut_on: Any = None
 
 
 def read_ready_line(prompt: str = "") -> str:
     """``input(prompt)`` that raises ``TimeoutError`` when stdin stays silent.
 
-    The prompt is shown before the wait. Lines sent together stay on the pipe
-    until each is asked for, because ``stdin_can_answer`` cannot see text that
-    Python has already buffered.
+    The prompt is shown before the wait. A line that has begun has as long again
+    to end. Lines sent together stay on the pipe until each is asked for, because
+    ``stdin_can_answer`` cannot see text that Python has already buffered.
     """
+    import codecs
     import io
     import sys
+    import time
+    global _line_cut_on
     if _stdin_is_terminal():
         return input(prompt)
     print(prompt, end="", flush=True)
     if not stdin_can_answer():
         raise TimeoutError("No answer on stdin (no terminal)")
-    if isinstance(sys.stdin, io.TextIOWrapper):
-        sys.stdin._CHUNK_SIZE = 1  # no read-ahead; decoding and line ends stay Python's
-    return input()
+    stdin = sys.stdin
+    if not isinstance(stdin, io.TextIOWrapper):
+        return input()
+    deadline = time.monotonic() + _READY_ANSWER_WAIT_SECONDS
+    try:
+        stdin.reconfigure(errors=stdin.errors)  # refused where Python may hold text it has read
+        decoder = codecs.getincrementaldecoder(stdin.encoding)(stdin.errors or "strict")
+    except io.UnsupportedOperation:
+        stdin._CHUNK_SIZE = 1  # no read-ahead
+        decoder = None
+    line, begun = "", False
+    while not line.endswith("\n"):
+        left = deadline - time.monotonic()
+        if left <= 0 or not _stdin_ready(left):
+            if begun:
+                _line_cut_on = stdin
+            raise TimeoutError("No complete answer on stdin (no terminal)")
+        # One at a time: a longer read could wait for more than there is.
+        taken = stdin.buffer.read1(1) if decoder else stdin.read(1)
+        if not taken:
+            if _line_cut_on is stdin or not begun:
+                raise EOFError
+            break
+        begun = True
+        line += decoder.decode(taken) if decoder else taken
+        if _line_cut_on is stdin and line.endswith("\n"):
+            _line_cut_on, line, begun = None, "", False
+    return line[:-1].removesuffix("\r") if line.endswith("\n") else line
 
 # Lazy Rich imports (same pattern as old approval.py)
 _rich_console = None

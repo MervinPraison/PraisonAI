@@ -156,16 +156,11 @@ class _AnswerOncePromptIsSeen(io.StringIO):
             self._data = b""
 
 
-_pollable_pipe = pytest.mark.skipif(sys.platform == "win32", reason="a pipe cannot be polled on Windows")
-
-
-@_pollable_pipe
 def test_ready_only_prompt_is_shown_before_it_waits(pipe_stdin, monkeypatch):
     monkeypatch.setattr(sys, "stdout", _AnswerOncePromptIsSeen(pipe_stdin, "Choice", b"o\n"))
     assert ConsoleBackend(ready_answers_only=True).request_approval_sync(_request(), timeout=10).approved is True
 
 
-@_pollable_pipe
 @pytest.mark.parametrize("sent", [b"", b"x\n"])
 def test_ready_only_prompt_on_a_silent_pipe_is_denied(pipe_stdin, sent):
     pipe_stdin(sent)
@@ -175,7 +170,7 @@ def test_ready_only_prompt_on_a_silent_pipe_is_denied(pipe_stdin, sent):
     assert time.monotonic() - started < 10
 
 
-@_pollable_pipe
+@pytest.mark.skipif(sys.platform == "win32", reason="no select on a pipe")
 def test_an_interrupted_wait_leaves_the_prompt_free(pipe_stdin, monkeypatch):
     import select
     import threading
@@ -220,12 +215,71 @@ def test_read_ready_line_reads_to_the_end_of_input(tmp_path, monkeypatch, text, 
                 approval_backends.read_ready_line()
 
 
-@_pollable_pipe
 def test_read_ready_line_starts_with_text_python_already_buffered(pipe_stdin):
     pipe_stdin(b"first\nsecond\n")
     assert sys.stdin.readline() == "first\n"  # takes both lines off the pipe
     pipe_stdin(b"third\n")
     assert approval_backends.read_ready_line() == "second"
+
+
+@pytest.fixture(params=["select", "peek"])
+def poll(request, monkeypatch):
+    """Both ways to look at a pipe; off Windows, stand-ins answer for its two modules."""
+    if sys.platform == "win32":
+        return
+    if request.param == "peek":
+        import fcntl
+        import select
+        import struct
+        import termios
+        from types import SimpleNamespace
+
+        def peek(fd, size):
+            held = struct.unpack("i", fcntl.ioctl(fd, termios.FIONREAD, b"\0" * 4))[0]
+            if not held and select.select([fd], [], [], 0)[0]:
+                raise BrokenPipeError
+            return held, 0
+
+        monkeypatch.setitem(sys.modules, "_winapi", SimpleNamespace(PeekNamedPipe=peek))
+        monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(get_osfhandle=lambda fd: fd))
+        monkeypatch.setattr(sys, "platform", "win32")
+
+
+@pytest.mark.parametrize("sent", [b"", b"o", b"o\r", b"\xc3"])
+def test_a_line_that_does_not_end_is_no_answer(poll, pipe_stdin, sent):
+    pipe_stdin(sent)
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        approval_backends.read_ready_line()
+    assert time.monotonic() - started < 5
+    pipe_stdin(b"o\ns\n")  # the end of the line that was given up, and the next answer
+    assert approval_backends.read_ready_line() == ("s" if sent else "o")
+
+
+def test_a_line_that_never_ends_is_read_for_a_moment_only(monkeypatch):
+    monkeypatch.setattr(approval_backends, "_stdin_ready", lambda wait: True)
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BufferedReader(_Endless())))
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        approval_backends.read_ready_line()
+    assert time.monotonic() - started < 5
+
+
+class _Endless(io.RawIOBase):
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        buffer[:] = b"x" * len(buffer)
+        return len(buffer)
+
+
+def test_ready_only_prompt_is_denied_when_the_answer_does_not_end(poll, pipe_stdin):
+    pipe_stdin(b"o")
+    started = time.monotonic()
+    decision = ConsoleBackend(ready_answers_only=True).request_approval_sync(_request(), timeout=30)
+    assert decision.approved is False and "no terminal" in decision.reason
+    assert time.monotonic() - started < 10
 
 
 @pytest.mark.asyncio
