@@ -1,6 +1,6 @@
 """Retry policy and fallback configuration for tools."""
 import random
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional, Set, TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -55,6 +55,12 @@ class RetryPolicy:
             policy["retry_on"] = {errors} if isinstance(errors, str) else set(errors)
         return cls(**policy)
     
+    def to_dict(self) -> Dict[str, Any]:
+        """Serialize this policy using plain configuration data."""
+        result = asdict(self)
+        result["retry_on"] = sorted(self.retry_on)
+        return result
+
     def should_retry(self, error_type: str, attempt: int) -> bool:
         """Check if should retry given error type and attempt number."""
         if attempt >= self.max_attempts:

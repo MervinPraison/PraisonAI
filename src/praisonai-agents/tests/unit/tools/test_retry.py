@@ -277,3 +277,14 @@ class TestRetryPolicyFromDict:
         assert self._build(place, policy) is policy
         with pytest.raises(TypeError, match=r"Unknown keys for retry_policy: \['delay'\].*initial_delay_ms"):
             self._build(place, {"delay": 2})
+
+
+def test_tool_config_retry_policy_survives_a_json_roundtrip():
+    import json
+
+    from praisonaiagents.config.feature_configs import ToolConfig
+
+    config = ToolConfig(retry_policy={"max_attempts": 5, "retry_on": ["timeout", "rate_limit"]})
+    exported = json.loads(json.dumps(config.to_dict()))
+    assert exported["retry_policy"]["retry_on"] == ["rate_limit", "timeout"]
+    assert ToolConfig.from_dict(exported).retry_policy == config.retry_policy
