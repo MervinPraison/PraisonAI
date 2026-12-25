@@ -3043,6 +3043,15 @@ class WebSocketGateway:
                 auth_err = await _check_hook_auth(request, hook)
                 if auth_err:
                     return auth_err
+                # With the gateway's own token, the agents of its grant count.
+                limit = None if getattr(hook, "auth", None) else _resolve_operator_agents(request)
+                if (
+                    limit is not None and hook.action == "agent" and not getattr(hook, "deliver_only", False)
+                    and (hook.agent or next(iter(self._agents), None)) not in limit
+                ):
+                    return JSONResponse(
+                        {"error": "This token cannot use the agent of this hook"}, status_code=403,
+                    )
             elif not request.headers.get(getattr(hook, "signature_header", None) or ""):
                 # Signature is the only credential: with no signature header the
                 # request cannot authenticate, so reject it before buffering.

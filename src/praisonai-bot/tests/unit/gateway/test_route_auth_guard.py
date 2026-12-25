@@ -80,7 +80,7 @@ class _Agent:
         return f"{self.name} ran"
 
 
-async def _build_app(monkeypatch, tmp_path, *, auth_token=TOKEN, scopes=None, loopback_env="false", agents=()):
+async def _build_app(monkeypatch, tmp_path, *, auth_token=TOKEN, scopes=None, loopback_env="false", agents=(), hook=None):
     # A gateway with no auth_token generates one and saves it to
     # ~/.praisonai/.env: keep HOME and PRAISONAI_HOME inside tmp_path.
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -108,7 +108,7 @@ async def _build_app(monkeypatch, tmp_path, *, auth_token=TOKEN, scopes=None, lo
         api=ApiConfig(openai=True, mcp=True),
     )
     gateway = WebSocketGateway(config=config)
-    gateway.register_hook(path="ping", message="ping")
+    gateway.register_hook(path="ping", message="ping", **(hook or {}))
     for agent_id in agents:
         gateway.register_agent(_Agent(agent_id), agent_id=agent_id)
     await gateway.start()
@@ -281,3 +281,22 @@ def test_stored_response_of_another_agent_is_not_found():
         return endpoints._lookup_owned(request)[1]
 
     assert contextvars.copy_context().run(limited) is None
+
+
+@pytest.mark.parametrize("hook, token, status", [
+    ({"agent": "support"}, TOKEN, 200),
+    ({"agent": "finance"}, TOKEN, 403),
+    ({}, TOKEN, 403),  # runs the first registered agent, finance
+    ({"agent": "finance", "auth": "hook-secret-0123456789"}, "hook-secret-0123456789", 200),
+    ({"agent": "finance", "action": "wake"}, TOKEN, 200),
+])
+def test_agent_limit_of_the_gateway_token_counts_on_hooks(monkeypatch, tmp_path, hook, token, status):
+    """A hook without ``auth`` is called with the gateway token, so its agent limit applies."""
+    async def scenario():
+        app = await _build_app(
+            monkeypatch, tmp_path, agents=("finance", "support"), hook=hook,
+            scopes={TOKEN: {"scopes": ["read", "write"], "agents": ["support"]}},
+        )
+        return await _call(app, "/hooks/{path:path}", "POST", {"Authorization": f"Bearer {token}"})
+
+    assert asyncio.run(scenario()).status_code == status
