@@ -233,18 +233,20 @@ def test_a_wrapper_does_not_hide_the_tools_of_a_task(schedule, world, monkeypatc
     assert scheduler._failure_count == 1
 
 
-@pytest.mark.parametrize("reason, failed", [
-    ("error", True), ("timeout", True), ("interrupted", True),
-    ("cancelled", True), ("max_iterations", False),
+@pytest.mark.parametrize("reason, output, failed", [
+    ("error", "", True), ("timeout", "Task timed out", True), ("interrupted", "Task interrupted: user", True),
+    ("cancelled", "Task cancelled", True), ("max_iterations", "Max iterations reached", True),
+    ("budget_exhausted", "a partial result", False), ("budget_paused", "a partial result", False),
+    ("budget_exhausted", "", True),
 ])
-def test_scheduled_autonomy_result_uses_its_terminal_reason(schedule, world, reason, failed):
+def test_scheduled_autonomy_result_uses_its_terminal_reason(schedule, world, reason, output, failed):
     from praisonaiagents.agent.autonomy import AutonomyResult
 
     class ReportingAgent(Agent):
         async def astart(self, *args, **kwargs):
             await super().astart(*args, **kwargs)
             return AutonomyResult(
-                success=False, output="a partial result", completion_reason=reason,
+                success=False, output=output, completion_reason=reason,
                 error="the model failed" if reason == "error" else None,
             )
 
@@ -255,3 +257,16 @@ def test_scheduled_autonomy_result_uses_its_terminal_reason(schedule, world, rea
     assert (scheduler._failure_count, scheduler._success_count) == (
         (1, 0) if failed else (0, 1)
     )
+
+
+@pytest.mark.parametrize("scheduler_class", [AgentScheduler, AsyncAgentScheduler])
+def test_a_real_run_at_its_iteration_limit_has_no_answer(world, scheduler_class):
+    agent = Agent(name="a", instructions="hi", output="silent", llm="gpt-4o-mini", tools=[world.pay],
+                  autonomy={"mode": "iterative", "max_iterations": 1, "completion_promise": "DONE"})
+    world.tool_hangs, delivered, failures = False, [], []
+    scheduler = scheduler_class(agent, "task", on_success=delivered.append, on_failure=failures.append)
+    ran = scheduler._execute_with_retry(3)
+    if scheduler_class is AsyncAgentScheduler:
+        asyncio.run(ran)
+    assert (world.paid, delivered, len(failures)) == ([1], [], 1)
+    assert "max_iterations" in str(failures[0])

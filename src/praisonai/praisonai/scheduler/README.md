@@ -137,6 +137,8 @@ stats = scheduler.get_stats()
 - Configurable max retries
 - A run that failed or timed out after it had started a tool is not run again,
   unless all tools are marked `restart_safe=True`
+- An autonomous run that stops without an answer (iteration limit, loop, needs help)
+  counts as failed and is not run again
 
 ```python
 scheduler.start(

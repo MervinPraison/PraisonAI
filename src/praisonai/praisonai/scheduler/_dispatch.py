@@ -7,21 +7,21 @@ import inspect
 from typing import Any
 
 
-def _finished(agent: Any, result: Any) -> Any:
-    """Return the result, or raise for a reported stop or autonomy error."""
-    reason = getattr(result, "completion_reason", None)
-    ended = getattr(result, "success", None) is False
-    output = getattr(result, "output", result)  # caller-mode autonomy wraps the answer
-    if isinstance(output, str) and output.startswith("Task interrupted: "):  # LiteLLM's notice
-        reason, ended = getattr(agent, "last_stop_reason", None), True
-    if ended and reason in ("timeout", "cancelled", "interrupted"):
-        raise InterruptedError(f"Agent run ended early: {reason}")
-    if ended and reason == "error":
-        from praisonaiagents.agent.autonomy import AutonomyResult
+def _finished(result: Any) -> Any:
+    """Return ``result``, or raise if it reports a run that has neither success nor an answer.
 
-        if isinstance(result, AutonomyResult):
-            raise RuntimeError(result.error or "Autonomous run failed")
-    return result
+    ``InterruptedError`` is never retried: such a run may have used its tools or spent its limit.
+    """
+    if getattr(result, "success", None) is not False:
+        return result
+    reason = getattr(result, "completion_reason", None)
+    output = getattr(result, "output", None)
+    if output and reason in ("budget_exhausted", "budget_paused"):
+        return result  # what the agent had written when its budget ran out
+    error = getattr(result, "error", None)
+    if reason == "error":
+        raise RuntimeError(error or "Autonomous run failed")
+    raise InterruptedError(f"Agent run ended early: {error or reason}")
 
 
 async def adispatch_agent(agent: Any, task: str) -> Any:
@@ -44,7 +44,11 @@ async def adispatch_agent(agent: Any, task: str) -> Any:
     speculatively to probe its return value, which would otherwise run the
     agent's side effects twice, mask real errors, and re-materialise a dynamic
     ``astart`` child on an unspecced ``Mock``.
+
+    A turn that a limit or a cancel cut raises ``InterruptedError`` on every
+    model route; LiteLLM alone would return a notice.
     """
+    from praisonaiagents.agent.chat_mixin import achat_or_raise_if_cut, chat_or_raise_if_cut
 
     # ---------------------------------------------------------------
     # Prefer a genuine async entry point.
@@ -57,7 +61,7 @@ async def adispatch_agent(agent: Any, task: str) -> Any:
     astart = getattr(agent, "astart", None)
 
     if inspect.iscoroutinefunction(astart):
-        return _finished(agent, await astart(task))
+        return _finished(await achat_or_raise_if_cut(agent, task, _method="astart"))
 
     # ---------------------------------------------------------------
     # Fall back to synchronous execution.
@@ -65,7 +69,7 @@ async def adispatch_agent(agent: Any, task: str) -> Any:
     start = getattr(agent, "start", None)
 
     if callable(start):
-        return _finished(agent, await asyncio.to_thread(start, task))
+        return _finished(await asyncio.to_thread(chat_or_raise_if_cut, agent, task, _method="start"))
 
     raise AttributeError(
         f"{type(agent).__name__} must expose either an async 'astart(task)' "

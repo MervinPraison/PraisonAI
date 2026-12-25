@@ -117,10 +117,15 @@ def _chat_or_raise_if_cut(agent, *args, _method="chat", **kwargs):
         return _raise_if_cut(turns, agent, getattr(agent, _method)(*args, **kwargs))
 
 
-async def _achat_or_raise_if_cut(agent, *args, **kwargs):
+async def _achat_or_raise_if_cut(agent, *args, _method="achat", **kwargs):
     """Async twin of :func:`_chat_or_raise_if_cut`."""
     with _record_turns() as turns:
-        return _raise_if_cut(turns, agent, await agent.achat(*args, **kwargs))
+        return _raise_if_cut(turns, agent, await getattr(agent, _method)(*args, **kwargs))
+
+
+# Public names for other PraisonAI packages (G-22); the private names stay.
+raise_if_cut, chat_or_raise_if_cut, achat_or_raise_if_cut = (
+    _raise_if_cut, _chat_or_raise_if_cut, _achat_or_raise_if_cut)
 
 
 # Agent whose streamed turn already records agent_start/agent_end, set while its

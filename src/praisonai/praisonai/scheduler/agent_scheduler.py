@@ -375,6 +375,7 @@ class AgentScheduler(_BaseAgentScheduler):
             self._execution_count += 1
         success = False
         result = None
+        last_exc: Optional[Exception] = None
         attempts_made = 0
         
         for attempt in range(max_retries):
@@ -457,6 +458,7 @@ class AgentScheduler(_BaseAgentScheduler):
             except Exception as e:
                 # Timeouts and generic failures share the same backoff path so a
                 # retry storm always honours a cooldown and stop() can preempt it.
+                last_exc = e
                 logger.error(f"Agent execution failed on attempt {attempt + 1}: {e}")
                 attempts_made = attempt + 1
 
@@ -482,7 +484,7 @@ class AgentScheduler(_BaseAgentScheduler):
             
             if self.on_failure:
                 try:
-                    self.on_failure(f"Failed after {attempts_made} attempts")
+                    self.on_failure(f"Failed after {attempts_made} attempts: {last_exc}")
                 except Exception as e:
                     logger.error(f"Callback error in on_failure: {e}")
             
