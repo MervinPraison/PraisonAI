@@ -84,48 +84,33 @@ class TestStreamedSurface:
             assert not surface  # the one in the history answered an earlier prompt
             return
         (part,) = surface
-        assert part["data"] == SAMPLE_A2UI_RESULT["messages"]
+        assert part["data"] == {"messages": SAMPLE_A2UI_RESULT["messages"]}  # an object before A2A 1.0
         assert part["metadata"] == {"mimeType": A2UI_MIME_TYPE}
 
 
 class TestConcurrentTurns:
-    def test_the_history_is_read_before_the_next_turn_begins(self):
+    def test_the_history_is_read_before_the_next_turn_can_begin(self):
         """Requests share one agent: the next one may start as soon as this turn ends."""
-        import threading
-
-        from praisonaiagents.agent.turn_lock import serial_turn
-        from praisonaiagents.ui.a2a.conversion import chat_in_turn, find_a2ui_tool_result
+        from praisonaiagents.agent.turn_lock import _thread_lock, serial_turn
+        from praisonaiagents.ui.a2a.conversion import chat_in_turn
 
         class Agent:
-            entries = ()
-            done = {"one": threading.Event(), "two": threading.Event()}
+            entries, reads = (), []
 
             @property
             def chat_history(self):
-                if self.done["one"].is_set() and threading.current_thread() is first:
-                    second.start()
-                    self.done["two"].wait(0.3)  # ends only if the second turn did not have to wait
+                self.reads.append(_thread_lock(self).locked())
                 return self.entries
 
             @serial_turn
             def chat(self, prompt):
-                surface = {**SAMPLE_A2UI_RESULT, "messages": [{"createSurface": {"surfaceId": prompt}}]}
-                self.entries += ({"role": "user", "content": prompt},
-                                 {"role": "tool", "content": json.dumps(surface)})
-                self.done[prompt].set()
-                return prompt
+                self.entries += (prompt,)
+                return "Done."
 
-        agent, found = Agent(), {}
-
-        def request(prompt):
-            surface = find_a2ui_tool_result(chat_in_turn(agent, prompt)[1])
-            found[prompt] = surface["messages"][0]["createSurface"]["surfaceId"]
-
-        first, second = (threading.Thread(target=request, args=(p,)) for p in ("one", "two"))
-        first.start()
-        first.join(10)
-        second.join(10)
-        assert found == {"one": "one", "two": "two"}
+        agent = Agent()
+        assert chat_in_turn(agent, "show ui") == ("Done.", ["show ui"])
+        assert agent.reads and all(agent.reads)
+        assert not _thread_lock(agent).locked()
 
 
 class TestCreateA2uiArtifact:
@@ -141,6 +126,23 @@ class TestCreateA2uiArtifact:
         assert part.metadata.get("mimeType") == A2UI_MIME_TYPE
         # A2UI since v0.9: "It MUST be an array of messages."
         assert part.data == SAMPLE_A2UI_RESULT["messages"]
+
+    def test_the_data_is_an_object_before_a2a_1_0_and_a_list_since(self):
+        from praisonaiagents.ui.a2a import wire
+        from praisonaiagents.ui.a2a.conversion import create_a2ui_artifact
+        from praisonaiagents.ui.a2a.types import DataPart
+
+        messages = SAMPLE_A2UI_RESULT["messages"]
+        (part,) = create_a2ui_artifact(SAMPLE_A2UI_RESULT).parts
+        assert part.model_dump(by_alias=True)["data"] == {"messages": messages}
+        assert wire._part(part)["data"] == messages
+        assert DataPart(data=[1]).model_dump()["data"] == [1]  # not A2UI
+
+    def test_an_empty_list_of_messages_stays_empty(self):
+        from praisonaiagents.ui.a2a.conversion import create_a2ui_artifact
+
+        (part,) = create_a2ui_artifact({"messages": [], "a2ui_part": {"messages": []}}).parts
+        assert part.data == []
 
     def test_v0_8_messages_keep_the_old_type_and_one_part_each(self):
         from praisonaiagents.ui.a2a.conversion import create_a2ui_artifact

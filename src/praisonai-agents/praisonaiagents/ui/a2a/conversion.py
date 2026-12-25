@@ -159,10 +159,10 @@ def create_a2ui_artifact(
 ) -> Artifact:
     """Create an A2A Artifact with the DataPart(s) of an A2UI tool result."""
     art_id = artifact_id or f"art-{uuid.uuid4().hex[:12]}"
-    messages = result.get("messages") or []
+    messages = result.get("messages")
     a2ui_part = result.get("a2ui_part")
-    if not messages and isinstance(a2ui_part, dict):
-        messages = a2ui_part.get("messages") or [a2ui_part]
+    if messages is None:
+        messages = a2ui_part.get("messages", [a2ui_part]) if isinstance(a2ui_part, dict) else []
     mime_type = a2ui_mime_type_for(messages)
     # Since v0.9 the data is the list of messages. v0.8 has one message per part.
     payloads = messages if mime_type == A2UI_LEGACY_MIME_TYPE else [messages]

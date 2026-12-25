@@ -64,12 +64,14 @@ def _a2a_parts():
 def create_a2ui_part(a2ui_data: Union[Dict[str, Any], List[Dict[str, Any]]]) -> Any:
     """Wrap A2UI payload for A2A transport."""
     parts = _a2a_parts()
+    local = _LocalA2uiPart(a2ui_data)
     if parts is None:
-        return _LocalA2uiPart(a2ui_data)
-    part = parts.create_a2ui_part(a2ui_data)
+        return local
+    # This helper builds a part of A2A 0.3, whose data must be an object.
+    part = parts.create_a2ui_part({"messages": local.data} if isinstance(local.data, list) else local.data)
     metadata = getattr(getattr(part, "root", part), "metadata", None)
     if isinstance(metadata, dict):  # the SDK's label differs between its releases for the same messages
-        metadata["mimeType"] = _LocalA2uiPart(a2ui_data).metadata["mimeType"]
+        metadata["mimeType"] = local.metadata["mimeType"]
     return part
 
 

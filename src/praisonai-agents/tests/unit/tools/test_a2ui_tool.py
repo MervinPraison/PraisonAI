@@ -35,8 +35,11 @@ def test_the_type_does_not_depend_on_the_sdk_release(monkeypatch):
             create_a2ui_part=lambda data, label=label: SimpleNamespace(data=data, metadata={"mimeType": label})
         )
         monkeypatch.setattr(adapter, "_a2a_parts", lambda parts=parts: parts)
-        part = adapter.create_a2ui_part({"createSurface": {"surfaceId": "main"}})
-        assert part.metadata["mimeType"] == "application/a2ui+json"
+        surface = {"createSurface": {"surfaceId": "main"}}
+        for data in (surface, [surface], {"messages": [surface]}):
+            part = adapter.create_a2ui_part(data)
+            assert part.metadata["mimeType"] == "application/a2ui+json"
+            assert part.data == {"messages": [surface]}  # a part of A2A 0.3 holds an object
         current = send_a2ui_messages([{"createSurface": {"surfaceId": "main"}}])
         v0_8 = send_a2ui_messages([{"beginRendering": {"surfaceId": "main", "root": "r"}}])
         assert current["mime_type"] == "application/a2ui+json"
