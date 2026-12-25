@@ -13,7 +13,7 @@
  */
 
 import type { LLMProvider, ProviderConfig } from './providers/types';
-import { getEnv } from './openaiClientOptions';
+import { getEnv, isOpenAIHost } from './openaiClientOptions';
 // Static imports. resolveBackendSync() used to `require()` these inside its
 // body, which in the ESM build made scripts/esm-shim.js prepend a top-level-
 // await createRequire banner -- unbuildable for the Android 8 WebView that
@@ -23,7 +23,7 @@ import { getEnv } from './openaiClientOptions';
 // first. Neither module imports this file back (no cycle), and neither loads
 // the AI SDK itself: backend.ts defers `import('ai')` until the first call.
 import { createAISDKBackend, getCustomProvider, resolveProviderAlias } from './providers/ai-sdk';
-import { getInstallHint, parseModelString as parseAISDKModelString } from './providers/ai-sdk/provider-map';
+import { getInstallHint, isProviderSupported, parseModelString as parseAISDKModelString } from './providers/ai-sdk/provider-map';
 import type { AISDKBackendConfig, AttributionContext } from './providers/ai-sdk';
 import { fetchWithAttribution } from './attribution';
 import { createProvider, hasProvider, OpenAIProvider } from './providers';
@@ -160,6 +160,23 @@ function hasOwnClient(modelString: string, providerId: string): boolean {
 }
 
 /**
+ * Whether `model`, such as `meta-llama/Llama-3.3-70B`, is a whole name on a server of
+ * the caller's own: what is before the slash is no provider. Qwen's models have such
+ * names too, and the package of the provider `qwen` is not on npm.
+ */
+export function isNameOnOwnServer(model: string, baseUrl = getEnv('OPENAI_BASE_URL')?.trim()): boolean {
+  if (!baseUrl || isOpenAIHost(baseUrl) || !model.includes('/')) return false;
+  const { providerId } = parseModelString(model);
+  return !hasProvider(providerId) && !getCustomProvider(providerId) && (providerId === 'qwen' || !isProviderSupported(providerId));
+}
+
+/** Such a model, asked with the built-in client. */
+function createOnOwnServer(model: string, options: ResolveBackendOptions): BackendResolutionResult | undefined {
+  if (!isNameOnOwnServer(model, options.config?.baseUrl)) return undefined;
+  return { provider: new OpenAIProvider(model, toOwnConfig(options)), source: 'native', providerId: 'openai', modelId: model };
+}
+
+/**
  * Resolve the best available backend for a model
  * 
  * @param modelString - Model string in format "provider/model" or just "model"
@@ -176,6 +193,8 @@ export async function resolveBackend(
   modelString: string,
   options: ResolveBackendOptions = {}
 ): Promise<BackendResolutionResult> {
+  const onOwnServer = createOnOwnServer(modelString, options);
+  if (onOwnServer) return onOwnServer;
   const { providerId, modelId } = parseModelString(modelString, options.config?.baseUrl);
   const preferredBackend = options.backend || getPreferredBackend();
   const warnings: string[] = [];
@@ -251,6 +270,8 @@ export function resolveBackendSync(
   modelString: string,
   options: ResolveBackendOptions = {}
 ): BackendResolutionResult {
+  const onOwnServer = createOnOwnServer(modelString, options);
+  if (onOwnServer) return onOwnServer;
   const { providerId, modelId } = parseModelString(modelString, options.config?.baseUrl);
   const preferredBackend = options.backend || getPreferredBackend();
 

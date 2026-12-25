@@ -31,7 +31,7 @@ import { hasNoEffect, notYetHonoured, unhonouredFor } from '../utils/parity-noti
 import { Handoff, promptWithHandoffInstructions } from './handoff';
 import { ambientHandoffChain } from './handoff-context';
 import { agentAsTool, type AgentAsTool } from './features/as-tool';
-import { pointAtModel, runWithFallback } from './features/fallback-models';
+import { pointAtModel, runWithFallback, type Home } from './features/fallback-models';
 import { loadNodeOnly } from './features/node-only';
 import type { FileDiff, FileHistory } from '../snapshot/file-history';
 import type { ProjectInstructions, ProjectInstructionsConfig } from './project-instructions';
@@ -1160,6 +1160,8 @@ export class Agent {
   private _plainFetch?: typeof fetch;
   /** The caller's `fetch`, without the headers of `auth`. */
   private _ownFetch?: typeof fetch;
+  /** Set while the agent asks another provider than the one its key and address are for. */
+  private declare _home?: Home;
   /** True when the outgoing fetch is wrapped so body extras (seed, reasoning_effort) can be injected. */
   private _fetchWrapped: boolean = false;
   /** Whether the caller chose the model explicitly (AgentTeam only overrides an implicit default). */
@@ -4865,10 +4867,11 @@ export class Agent {
    * ```
    */
   async embed(text: string | string[], options?: { model?: string }): Promise<number[] | number[][]> {
-    const [{ settingsOfAgent }, { embed, embedMany }] = await Promise.all([import('../embeddings'), import('../llm/embeddings')]);
+    const [{ settingsOfAgent }, { embed, embedMany }, { isNameOnOwnServer }] =
+      await Promise.all([import('../embeddings'), import('../llm/embeddings'), import('../llm/backend-resolver')]);
     await this.ensureAuthCredentials();
     const settings = settingsOfAgent({
-      provider: this._useAISDKBackend ? parseModelString(this.llm).providerId : 'openai',
+      provider: this._useAISDKBackend && !isNameOnOwnServer(this.llm, this._baseURL || undefined) ? parseModelString(this.llm).providerId : 'openai',
       apiKey: this._apiKey, baseUrl: this._baseURL, fetch: this._plainFetch,
     }, { model: options?.model });
     return Array.isArray(text) ? (await embedMany(text, settings)).embeddings : (await embed(text, settings)).embedding;
@@ -4883,7 +4886,8 @@ export class Agent {
 
   /**
    * Ask another model from the next request on. The conversation is kept; the
-   * key, the address and the headers are kept only for the same provider.
+   * key, the address and the headers are used only for the provider they were
+   * given for, also when the agent comes back to it.
    * Python parity: `Agent.switch_model`.
    */
   switchModel(newModel: string): void {

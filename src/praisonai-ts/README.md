@@ -189,9 +189,12 @@ You can also import a model: `import { anthropic } from 'praisonai/anthropic'` a
 `llm: anthropic('claude-sonnet-5-5')`. The same works for `praisonai/google`, `praisonai/openai` and
 `praisonai/openai-compatible`.
 
-For any other OpenAI-compatible server, set `baseURL` and `llm`. More providers work through the
-optional AI SDK packages. For Mistral, the tested pairings are `ai@6.0.347` with
-`@ai-sdk/mistral@3.0.85`, and `ai@7.1.5` with `@ai-sdk/mistral@4.0.99`.
+For any other OpenAI-compatible server, set `baseURL` and `llm`. A name such as
+`meta-llama/Llama-3.3-70B` is sent as it is. If it begins like a provider, as `google/gemma-3-27b` does,
+write `openai/google/gemma-3-27b`. Without an `apiKey` that server gets your `OPENAI_API_KEY`.
+
+More providers work through the optional AI SDK packages. For Mistral, the tested pairings are
+`ai@6.0.347` with `@ai-sdk/mistral@3.0.85`, and `ai@7.1.5` with `@ai-sdk/mistral@4.0.99`.
 AI SDK 7 sends system messages as leading instructions, in their original order.
 
 More: [Agent Teams](https://praison.ai/docs/js/agents) · [Tasks](https://praison.ai/docs/js/tasks) · [Tools](https://praison.ai/docs/js/tools) · [all TypeScript docs](https://praison.ai/docs/js/typescript) · [`examples/`](https://github.com/MervinPraison/PraisonAI/tree/main/src/praisonai-ts/examples)
