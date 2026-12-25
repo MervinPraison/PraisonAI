@@ -201,6 +201,22 @@ def _keep_registered_secrets_per_test():
     registry().intersection_update(before)
 
 
+@pytest.fixture(autouse=True)
+def _keep_user_rules_approval_per_test():
+    """Undo ``let_user_rules_approve(False)`` after a test that serves an agent.
+
+    ``launch()`` and A2A switch it off for the whole process, as a server
+    should. Left off, the user's allow rules answer nothing in later tests.
+    """
+    def rules():
+        return sys.modules.get("praisonaiagents.permissions.user_rules")
+
+    before = getattr(rules(), "_approve", True)
+    yield
+    if rules() is not None:
+        rules().let_user_rules_approve(before)
+
+
 def clear_warning_registries():
     """Clear every loaded module's ``__warningregistry__``.
 
