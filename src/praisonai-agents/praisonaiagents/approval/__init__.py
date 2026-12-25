@@ -270,8 +270,9 @@ def _call_with_edits(func: Callable, args: tuple, kwargs: Dict, decision: Approv
         return args, approved_arguments(decision, kwargs, tool_name)
     rest = next((p.name for p in params.values() if p.kind is p.VAR_KEYWORD), None)
     options = values.pop(rest, {})
-    names = {match_name(n): n for n, p in params.items() if n != rest and not (
-        flat and rest and p.kind is p.VAR_POSITIONAL and (n in options or n not in values))}  # an option has it
+    own = [n for n, p in params.items() if n != rest and not (
+        flat and rest and p.kind is p.VAR_POSITIONAL and n not in values)]  # there an option may have that name
+    names = {match_name(name): name for name in own}
     edits = {k if k in params or k in options else names.get(match_name(k), bare_argument_name(k)): v
              for k, v in edits.items()}
     shown = {k: v for k, v in values.items() if k not in ("self", "cls")}
@@ -281,7 +282,7 @@ def _call_with_edits(func: Callable, args: tuple, kwargs: Dict, decision: Approv
         options = edits.pop(rest, {})
     else:
         warn_left_out(decision, {**shown, **options}, tool_name)
-    for name in names.values():
+    for name in own:
         if match_name(name) in removed:
             values.pop(name, None)
             if params[name].default is not params[name].empty:

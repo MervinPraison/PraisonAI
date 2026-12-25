@@ -14,6 +14,11 @@ TOOL = "purge_for_removal_test"
 PATHS = ["execute_tool", "execute_tool_async", "background", "decorator", "positional", "code_mode"]
 
 
+@pytest.fixture(autouse=True)
+def _asks(monkeypatch):
+    monkeypatch.delenv("PRAISONAI_AUTO_APPROVE", raising=False)
+
+
 @pytest.fixture
 def run(caplog):
     """run(path, asked, **decision): what the tool received, and the warnings about left-out arguments."""
@@ -159,6 +164,21 @@ def test_the_trace_marks_a_removal_as_an_edit():
     assert emitter.modified is True
 
 
+def test_a_session_approval_is_stored_when_the_removed_name_is_not_in_the_call():
+    registry, scope = get_approval_registry(), "session-of-an-absent-name"
+
+    class Backend:
+        async def request_approval(self, request):
+            return ApprovalDecision(approved=True, removed_args=["force"], scope="session")
+
+    asked = {"filepath": "/a", "content": "x"}
+    try:
+        registry.approve_sync("writer", "write_file", asked, scope_id=scope, backend=Backend())
+        assert registry._is_session_scoped("writer", "write_file", asked, scope)
+    finally:
+        registry.release_scope(scope)
+
+
 @pytest.mark.parametrize("scope", ["once", "session"])
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("decision", [
@@ -216,6 +236,14 @@ def _echo(path, limit=0, *rest, **options):
 def test_the_other_arguments_keep_their_place(args, kwargs, decision, result):
     args, kwargs = _call_with_edits(_echo, args, kwargs, ApprovalDecision(approved=True, **decision), "echo")
     assert _echo(*args, **kwargs) == result
+
+
+def test_names_that_differ_only_in_capitals_are_changed_one_by_one():
+    def tool(X=1, x=2):
+        return X, x
+
+    args, kwargs = _call_with_edits(tool, (10, 20), {}, ApprovalDecision(approved=True, modified_args={"X": 99}), "tool")
+    assert tool(*args, **kwargs) == (99, 20)
 
 
 @pytest.mark.parametrize("args", [("/a",), ("/a", 1, 2)])

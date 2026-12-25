@@ -675,8 +675,9 @@ class ApprovalRegistry:
         if decision.approved is not True:
             return
         # An answer that changes the call is about the call as changed.
-        if removed_names(decision) - {match_name(name) for name in arguments or ()}:
-            return  # one of the tool's **kwargs, which stand here as one entry: the next call asks again
+        missing = removed_names(decision) - {match_name(name) for name in arguments or ()}
+        if missing and any(isinstance(value, dict) for value in (arguments or {}).values()):
+            return  # maybe one of the tool's **kwargs, which stand here as one entry: the next call asks again
         arguments = approved_arguments(decision, arguments)
 
         # In-memory "this session" grants are keyed per Agent instance

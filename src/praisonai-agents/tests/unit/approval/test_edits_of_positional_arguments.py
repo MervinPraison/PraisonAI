@@ -146,8 +146,9 @@ def test_code_mode_keeps_an_option_with_the_name_of_the_extra_arguments(monkeypa
     assert _code(monkeypatch, _echo, (0,), {"rest": [9]}, edits, policy) == result
 
 
-def test_code_mode_changes_an_option_beside_extra_arguments_of_that_name(monkeypatch):
-    assert _code(monkeypatch, _echo, (1, 2, 3), {"rest": [9]}, {"rest": [8]}, None) == (1, 2, (3,), {"rest": [8]})
+def test_code_mode_changes_the_value_that_the_approver_was_shown(monkeypatch):
+    """The extra arguments are shown, not the option of the same name."""
+    assert _code(monkeypatch, _echo, (1, 2, 3), {"rest": [9]}, {"rest": [8]}, None) == (1, 2, (8,), {"rest": [9]})
 
 
 @pytest.mark.parametrize("editor", ["approver", "policy"])

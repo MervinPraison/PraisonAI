@@ -10,6 +10,11 @@ from praisonaiagents.tools.tool_proxy import _invoke_with_approval
 ASKED = {"url": "a", "limit": 5000}
 
 
+@pytest.fixture(autouse=True)
+def _asks(monkeypatch):
+    monkeypatch.delenv("PRAISONAI_AUTO_APPROVE", raising=False)
+
+
 @pytest.fixture(params=[{"limit": 5}, {"url": "b", "limit": 5}], ids=["partial", "full"])
 def approver(request):
     class Backend:
