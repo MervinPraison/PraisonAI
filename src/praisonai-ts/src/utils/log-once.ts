@@ -21,5 +21,7 @@ export async function logErrorOnce(message: string, error: unknown, signal?: Abo
     const { code, message: limit } = (signal.reason ?? {}) as { code?: unknown; message?: string };
     return Logger.info(code === 'TIME_LIMIT' ? limit! : 'The request was cancelled.');
   }
-  await Logger.error(`${message}: ${error instanceof Error ? error.message : String(error)}`, error);
+  // Providers repeat a wrong key in their answer, and logs are read by more people than have the key.
+  const { redactError, redactText } = await import('../observability/redact');
+  await Logger.error(`${message}: ${redactText(error instanceof Error ? error.message : String(error))}`, redactError(error));
 }
