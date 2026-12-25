@@ -64,7 +64,7 @@ def load_env_after_rules() -> None:
     getattr(user_rules, "get_user_permissions", dict)()  # older cores have no such module
     try:
         _load_env_once()
-    except (OSError, ValueError) as exc:  # e.g. a file that is not UTF-8
+    except (OSError, UnicodeDecodeError) as exc:  # raised while reading, before anything is set
         print(f"Warning: the .env file was not read: {exc}", file=sys.stderr)
 
 

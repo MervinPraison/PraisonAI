@@ -1825,6 +1825,9 @@ def run_main(
         output_mode="stream-json" if stream_approval else output_mode,
     )
     apply_user_permissions(flag_rules, ctx)
+    # The key of a project's .env counts for the checks below.
+    from praisonai_code.cli.legacy.env_security import load_env_after_rules
+    load_env_after_rules()
 
     # Per-tool usage tally for `praisonai usage --by tool` (Issue #6158).
     try:
@@ -2069,11 +2072,6 @@ def run_main(
             # Continue if config resolution fails, but log in verbose mode
             if verbose:
                 report_model_info(f"Skipping config-based model fallback: {e}")
-
-    # The key of a project's .env counts for the checks below. A model it names is
-    # left to the agent, which also serves names that litellm does not know.
-    from praisonai_code.cli.legacy.env_security import load_env_after_rules
-    load_env_after_rules()
 
     # Restore the resumed session's model when none was explicitly chosen
     # (Issue #3685). Without this, resume re-resolves the *current* default, so

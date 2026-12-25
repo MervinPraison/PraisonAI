@@ -98,6 +98,7 @@ def test_base_url_of_the_environment_serves_names_litellm_does_not_know(monkeypa
     for name in ("OPENAI_BASE_URL", "OPENAI_API_BASE"):
         monkeypatch.delenv(name, raising=False)
     assert LLM(model=model)._resolve_openai_compatible_model() == model
-    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:9/v1")
-    assert LLM(model=model)._resolve_openai_compatible_model() == routed
+    for port in (9, 11434):  # 11434: Ollama's OpenAI-compatible address
+        monkeypatch.setenv("OPENAI_BASE_URL", f"http://127.0.0.1:{port}/v1")
+        assert LLM(model=model)._resolve_openai_compatible_model() == routed
     assert "Provider List" not in capfd.readouterr().out
