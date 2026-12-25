@@ -715,11 +715,11 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
             goal: Primary objective the agent aims to achieve.
             backstory: Background context shaping personality and decisions.
             instructions: Direct instructions (overrides role/goal/backstory). Recommended for simple agents.
-            llm: Model name string ("gpt-4o", "anthropic/claude-3-sonnet"), LLMConfig object, or custom LLM.
-                Can accept LLMConfig(model="gpt-4o", fallback_models=["claude-3-5-sonnet", "gpt-4o-mini"]).
+            llm: Model name string ("gpt-6-luna", "anthropic/claude-sonnet-4-5"), LLMConfig object, or custom LLM.
+                Can accept LLMConfig(model="gpt-6-luna", fallback_models=["anthropic/claude-sonnet-4-5"]).
                 Defaults to OPENAI_MODEL_NAME, then PRAISONAI_MODEL, then the
                 provider-aware walk / DEFAULT_MODEL (see ``_resolve_default_model``).
-            model: The model to use, e.g. "gpt-4o-mini" or "anthropic/claude-sonnet-4-5".
+            model: The model to use, e.g. "gpt-6-luna" or "anthropic/claude-sonnet-4-5".
                 Also accepts an LLMConfig object. This is the canonical name;
                 llm= is a deprecated alias for it. Passing both raises TypeError.
             base_url: Custom LLM endpoint URL (e.g., for Ollama). Kept separate for auth.
@@ -925,10 +925,10 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
                 "web_search": "moved into web=; use web=True (or web=WebConfig(search=True, fetch=False)).",
                 "max_iter": "moved into execution=; use execution=ExecutionConfig(max_iter=...).",
                 "temperature": (
-                    "set it on the model; use model={'model': 'gpt-4o-mini', 'temperature': ...} "
+                    "set it on the model; use model={'model': 'gpt-6-luna', 'temperature': ...} "
                     "(or pass temperature= to chat())."
                 ),
-                "max_tokens": "set it on the model; use model={'model': 'gpt-4o-mini', 'max_tokens': ...}.",
+                "max_tokens": "set it on the model; use model={'model': 'gpt-6-luna', 'max_tokens': ...}.",
                 "prompt_template": "moved into templates=; use templates=TemplateConfig(prompt=...).",
                 "response_template": "moved into templates=; use templates=TemplateConfig(response=...).",
                 "use_system_prompt": "moved into templates=; use templates=TemplateConfig(use_system_prompt=...).",
@@ -5619,7 +5619,7 @@ Summary:"""
         
         Returns:
             The LLM model/instance being used by this agent.
-            - For standard models: returns the model string (e.g., "gpt-4o-mini")
+            - For standard models: returns the model string (e.g., "gpt-6-luna")
             - For custom LLM instances: returns the LLM instance object
             - For provider models: returns the LLM instance object
         """

@@ -5,6 +5,7 @@ import { functionTool, normalizeTools, parseToolArguments, type AgentTools } fro
 import { OpenAIService } from '../llm/openai-service';
 import { isTransientError, requestedDelayMs, wait } from '../llm/retry';
 import { timerDelay } from '../utils/timers';
+import { setHidden } from '../utils/hidden';
 import { Logger } from '../utils/logger';
 import { expectAbort, logErrorOnce } from '../utils/log-once';
 import type { ChatCompletionTool } from 'openai/resources/chat/completions';
@@ -1261,7 +1262,7 @@ export class Agent {
     // (also used by AgentTeam's default model) sees them.
     // (Plain assignments, not `??`: an LLMConfig fallback is not a default the
     // parity checker should read as one.)
-    this._apiKey = config.apiKey;
+    setHidden(this, { _apiKey: config.apiKey });
     if (this._apiKey === undefined) this._apiKey = llmConfig?.apiKey;
     this._baseURL = config.baseURL;
     if (this._baseURL === undefined) this._baseURL = llmConfig?.baseURL;
@@ -2331,7 +2332,7 @@ export class Agent {
   private invokeTool(
     name: string, args: Record<string, unknown>, turn?: PreparedTurn, signal?: AbortSignal, callId?: string,
   ): Promise<unknown> {
-    return traced('tool', name, () => ({ input: args }), () => this.runTool(name, args, turn, signal, callId));
+    return traced('tool', name, () => ({ input: args }), () => this._runTool(name, args, turn, signal, callId));
   }
 
   /**
@@ -2341,7 +2342,7 @@ export class Agent {
    * execution have one seam rather than several: `toolsRunOn` decides WHERE
    * it runs (Python `tools_placement.ensure_tools_placed`).
    */
-  private async runTool(
+  private async _runTool(
     name: string,
     args: Record<string, unknown>,
     turn?: PreparedTurn,
@@ -3459,37 +3460,45 @@ export class Agent {
             // StreamChunk carries text AND toolCalls, and StreamTextOptions
             // extends GenerateTextOptions, so one shape covers both.
             let result: { text: string; toolCalls?: any[] };
-            if (streaming) {
-              const stream = await backend.streamText({
-                messages: request,
-                temperature,
-                tools: toolDefinitions,
-                toolChoice: roundChoice,
-                signal: abortSignal,
-              });
-              let streamedText = '';
-              const streamedCalls: any[] = [];
-              for await (const chunk of stream) {
-                if (chunk.finishReason) finishReason = chunk.finishReason;
-                if (chunk.text) {
-                  emitToken(chunk.text);
-                  streamedText += chunk.text;
+            let streamedText = '';
+            try {
+              if (streaming) {
+                const stream = await backend.streamText({
+                  messages: request,
+                  temperature,
+                  tools: toolDefinitions,
+                  toolChoice: roundChoice,
+                  signal: abortSignal,
+                });
+                const streamedCalls: any[] = [];
+                for await (const chunk of stream) {
+                  if (chunk.finishReason) finishReason = chunk.finishReason;
+                  if (chunk.text) {
+                    emitToken(chunk.text);
+                    streamedText += chunk.text;
+                  }
+                  if (chunk.toolCalls && chunk.toolCalls.length > 0) {
+                    streamedCalls.push(...chunk.toolCalls);
+                  }
                 }
-                if (chunk.toolCalls && chunk.toolCalls.length > 0) {
-                  streamedCalls.push(...chunk.toolCalls);
-                }
+                result = { text: streamedText, toolCalls: streamedCalls.length > 0 ? streamedCalls : undefined };
+              } else {
+                const reply = await backend.generateText({
+                  messages: request,
+                  temperature,
+                  tools: toolDefinitions,
+                  toolChoice: roundChoice,
+                  signal: abortSignal,
+                });
+                finishReason = reply.finishReason;
+                result = reply;
               }
-              result = { text: streamedText, toolCalls: streamedCalls.length > 0 ? streamedCalls : undefined };
-            } else {
-              const reply = await backend.generateText({
-                messages: request,
-                temperature,
-                tools: toolDefinitions,
-                toolChoice: roundChoice,
-                signal: abortSignal,
-              });
-              finishReason = reply.finishReason;
-              result = reply;
+            } catch (error) {
+              // `ai` 7 refuses a reply that calls a tool when none may run. Its text still counts.
+              const refused = (error as { cause?: { name?: string; content?: { type: string; text?: string }[] } })?.cause;
+              if (!wrapUp || refused?.name !== 'AI_ToolChoiceViolationError') throw error;
+              result = { text: (refused.content ?? []).map((part) => (part.type === 'text' ? part.text : '')).join('') };
+              if (streaming && !streamedText && result.text) emitToken(result.text);
             }
             if (wrapUp) result = { text: result.text };
 

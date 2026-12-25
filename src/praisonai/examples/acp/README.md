@@ -26,7 +26,7 @@ praisonai acp --debug
 praisonai acp --allow-write
 
 # Use a specific model
-praisonai acp -m gpt-4o
+praisonai acp -m gpt-6-luna
 
 # Resume last session
 praisonai acp --resume --last

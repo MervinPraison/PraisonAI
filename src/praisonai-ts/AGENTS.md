@@ -744,7 +744,7 @@ Script a model offline with `praisonai/testing` (`src/testing.ts`), in our own t
 ```json
 {
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.12.1",
+    "@modelcontextprotocol/sdk": "^1.32.0",
     "fast-xml-parser": "^5.12.2",
     "openai": "^6.49.0"
   }

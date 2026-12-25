@@ -11739,6 +11739,9 @@ class WebSocketGateway:
         resolver = getattr(self, "_identity_resolver", None)
         if resolver is None:
             return
+        from praisonai_bot.bots._session import warn_unlinked_memories
+
+        warn_unlinked_memories(*self._agents.values())
         sess = (
             getattr(bot, "_session", None)
             or getattr(bot, "_session_mgr", None)

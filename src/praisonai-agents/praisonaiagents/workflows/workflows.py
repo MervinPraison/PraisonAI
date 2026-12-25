@@ -1259,7 +1259,7 @@ class AgentFlow:
         flow = AgentFlow(
             steps=[...],
             output=WorkflowOutputConfig(verbose=True, stream=True),
-            planning=WorkflowPlanningConfig(llm="gpt-4o", reasoning=True),
+            planning=WorkflowPlanningConfig(llm="gpt-6-luna", reasoning=True),
             hooks=WorkflowHooksConfig(on_step_complete=my_callback),
         )
     
@@ -1871,7 +1871,7 @@ class AgentFlow:
         
         Args:
             input: The input text/prompt for the workflow
-            llm: LLM model to use (default: gpt-4o-mini)
+            llm: LLM model to use (default: gpt-6-luna)
             verbose: Print step outputs
             stream: Enable streaming responses (default: use workflow's stream setting)
             
@@ -2111,7 +2111,7 @@ class AgentFlow:
         # llm=config.get("llm", model). Ready-made Agent steps were skipped, so
         # AgentFlow(llm=...) silently did nothing for them. Apply the same rule
         # here: fill in agents that never named a model, leave the rest alone.
-        # The "gpt-4o-mini" fallback above is deliberately not propagated -- it
+        # The built-in fallback above is deliberately not propagated -- it
         # is not a caller's choice, and Agent has its own env-aware default.
         _default_model = llm or self.llm
         if _default_model:
@@ -2822,7 +2822,7 @@ class AgentFlow:
         
         Args:
             input: The input text/prompt for the workflow
-            llm: LLM model to use (default: gpt-4o-mini)
+            llm: LLM model to use (default: gpt-6-luna)
             verbose: Print step outputs
             
         Returns:

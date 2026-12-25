@@ -14,12 +14,12 @@ export type CheckedAnswer = { text: string } | { problem: string };
  * `decoded` says that the provider read the JSON already and found a string.
  */
 export async function checkAnswer(schema: any, answer: string, decoded = false): Promise<CheckedAnswer> {
+  // A string without its quotes can look like other JSON: `123`, `true`, `see [1]`.
+  if (decoded && await fitsAsString(schema, answer)) return { text: answer };
   const found = jsonIn(answer);
   if (found) {
     const outcome = await check(schema, found.value, readJsonForm, limits);
-    if (!('issues' in outcome)) return { text: found.text };
-    // A string without its quotes can look like other JSON: `123`, `true`, `see [1]`.
-    return decoded && await fitsAsString(schema, answer) ? { text: answer } : { problem: describeIssues(outcome.issues) };
+    return 'issues' in outcome ? { problem: describeIssues(outcome.issues) } : { text: found.text };
   }
   if (!answer.trim()) return { problem: 'it is empty' };
   return await fitsAsString(schema, answer) ? { text: answer } : { problem: 'it is not valid JSON' };

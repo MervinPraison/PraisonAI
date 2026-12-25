@@ -2,6 +2,8 @@
 Configuration validator with fail-fast validation and aggregated error reporting.
 """
 
+import os
+
 import yaml
 from pathlib import Path
 from typing import Dict, Any, List, Optional
@@ -213,6 +215,7 @@ class ConfigValidator:
         if resolve_tool is None:
             resolve_tool = self.tool_resolver.resolve
 
+        hint = self._skipped_tools_py_hint()
         for tool_name in tool_refs:
             try:
                 resolved = resolve_tool(tool_name)
@@ -226,7 +229,7 @@ class ConfigValidator:
                     else:
                         errors.append(
                             f"{file_prefix}Unknown tool '{tool_name}'. "
-                            f"Ensure it's properly installed or defined in your configuration."
+                            f"Ensure it's properly installed or defined in your configuration.{hint}"
                         )
             except Exception as e:
                 # Tool resolution failed
@@ -236,6 +239,23 @@ class ConfigValidator:
         
         return errors, warnings
     
+    def _skipped_tools_py_hint(self) -> str:
+        """Say how to have an existing ``tools.py`` loaded while local tools are off ("" otherwise)."""
+        if os.environ.get("PRAISONAI_ALLOW_LOCAL_TOOLS", "").lower() == "true":
+            return ""
+        tools_py = Path(str(getattr(self.tool_resolver, "_tools_py_path", "tools.py")))
+        try:
+            if not tools_py.is_file():
+                return ""
+            outside = Path.cwd().resolve() not in tools_py.resolve().parents
+        except OSError:  # e.g. a folder the user may not read
+            return ""
+        if outside:  # the loader refuses it whatever the variable says
+            return (f" {tools_py} was not loaded: it is outside the working directory. "
+                    "Run from its folder, or move it into the working directory.")
+        return (f" {tools_py.name} was not loaded: set PRAISONAI_ALLOW_LOCAL_TOOLS=true in the environment "
+                "(a project .env cannot set it).")
+
     def _is_known_optional_tool(self, tool_name: str) -> bool:
         """Check if a tool name is a known optional tool.
 

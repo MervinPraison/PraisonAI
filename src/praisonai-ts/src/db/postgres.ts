@@ -3,6 +3,8 @@
  * For persistent storage of sessions, messages, and runs
  */
 
+import { setHidden } from '../utils/hidden';
+
 export interface PostgresConfig {
   connectionString?: string;
   host?: string;
@@ -36,6 +38,7 @@ export class NeonPostgresAdapter implements PostgresAdapter {
       const { host, port, database, user, password, ssl } = config;
       this.connectionString = `postgres://${user}:${password}@${host}:${port || 5432}/${database}${ssl ? '?sslmode=require' : ''}`;
     }
+    setHidden(this, { connectionString: this.connectionString });
   }
 
   async query<T = any>(sql: string, params?: any[]): Promise<T[]> {

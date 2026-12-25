@@ -203,7 +203,7 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
         Priority:
         1. Agent-specific llm/model field (string or dict with 'model' key)
         2. Default model from llm_config
-        3. Fallback to gpt-4o-mini
+        3. Fallback to gpt-6-luna
         """
         # Check for agent-specific model (could be 'llm' or 'model' key)
         llm_spec = details.get('llm') or details.get('model')
@@ -213,7 +213,7 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
             return llm_spec['model']
         
         # Use default or fallback
-        return default_model or "gpt-4o-mini"
+        return default_model or "gpt-6-luna"
     
     def _resolve_agent_runtime(self, details: Dict, config: Dict) -> Optional[str]:
         """
@@ -590,7 +590,7 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
         """Extract model name from llm_config."""
         if llm_config and llm_config[0].get('model'):
             return llm_config[0]['model']
-        return "gpt-4o-mini"
+        return "gpt-6-luna"
 
     def _build_agents_and_tasks(
         self,

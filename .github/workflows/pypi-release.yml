@@ -730,7 +730,7 @@ jobs:
         if: inputs.dry_run != true
         env:
           AGENTS_VERSION: ${{ steps.versions.outputs.agents_version }}
-          FLAGS: ${{ toJSON(steps.flags.outputs) }}
+          FLAGS: ${{ toJSON(steps.pypi_exists.outputs) }}
         run: |
           set -euo pipefail
           python <<'PY'
@@ -738,19 +738,27 @@ jobs:
           import os
           import re
           from pathlib import Path
+          def version(text):
+              return tuple(int(part) for part in re.findall(r"[0-9]+", text))
           minimum = os.environ["AGENTS_VERSION"]
           flags = json.loads(os.environ["FLAGS"])
+          # On a re-run after the core was published, its version is not in this
+          # checkout yet, and `uv lock` takes the core from here.
+          core = Path("src/praisonai-agents/pyproject.toml")
+          content = core.read_text()
+          found = re.search(r'^version = "([^"]+)"', content, re.M)
+          if flags.get("skip_agents") == "true" and version(found[1]) < version(minimum):
+              core.write_text(content.replace(found[0], f'version = "{minimum}"', 1))
           for name in ("code", "bot", "train", "browser", "mcp", "sandbox", "deploy"):
               if flags.get(f"skip_{name}") == "true":
                   continue
               pyproject = Path(f"src/praisonai-{name}/pyproject.toml")
-              content, count = re.subn(
-                  r'"praisonaiagents>=[0-9.]+"', f'"praisonaiagents>={minimum}"',
-                  pyproject.read_text(), count=1,
-              )
-              if not count:
+              content = pyproject.read_text()
+              found = re.search(r'"praisonaiagents>=([0-9.]+)"', content)
+              if not found:
                   raise SystemExit(f"No praisonaiagents minimum in {pyproject}")
-              pyproject.write_text(content)
+              if version(found[1]) < version(minimum):
+                  pyproject.write_text(content.replace(found[0], f'"praisonaiagents>={minimum}"', 1))
           PY
 
       - name: Publish praisonai-code

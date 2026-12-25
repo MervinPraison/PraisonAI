@@ -317,6 +317,15 @@ class ApprovalRegistry:
             return self._agent_backends[agent_name]
         return self._global_backend
 
+    def _reuses_answers(self, backend: Optional[object], agent_name: Optional[str]) -> bool:
+        """Whether an earlier answer covers an identical call.
+
+        A backend with ``reuse_answers = False`` is asked about every call.
+        """
+        if backend is None:
+            backend = self._configured_backend(agent_name)
+        return getattr(backend, "reuse_answers", True)
+
     def _unattended_denial(
         self, interactive: bool, agent_name: Optional[str], tool_name: str
     ) -> Optional[ApprovalDecision]:
@@ -855,6 +864,8 @@ class ApprovalRegistry:
         if not force and not self.is_required(tool_name, agent_name):
             return ApprovalDecision(approved=True, reason="No approval required")
 
+        sticky = sticky and self._reuses_answers(backend, agent_name)
+
         # Already approved in this context
         if sticky and self.is_already_approved(tool_name, arguments, agent_name, scope_id):
             return ApprovalDecision(approved=True, reason="Already approved in context")
@@ -963,7 +974,8 @@ class ApprovalRegistry:
         if not force and not self.is_required(tool_name, agent_name):
             return ApprovalDecision(approved=True, reason="No approval required")
 
-        if self.is_already_approved(tool_name, arguments, agent_name, scope_id):
+        sticky = self._reuses_answers(backend, agent_name)
+        if sticky and self.is_already_approved(tool_name, arguments, agent_name, scope_id):
             return ApprovalDecision(approved=True, reason="Already approved in context")
 
         # "This session" scoped grant covers matching calls for the run
@@ -1020,7 +1032,7 @@ class ApprovalRegistry:
                 return stale
 
             decision = self._validate_backend_decision(decision)
-            if decision.approved is True:
+            if decision.approved is True and sticky:
                 self.mark_approved(tool_name, arguments, agent_name, scope_id)
             self._persist_scoped_decision(agent_name, tool_name, arguments, decision, scope_id, backend)
             return decision

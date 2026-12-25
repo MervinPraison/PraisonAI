@@ -70,7 +70,7 @@ export function normalizeError(error: unknown): CLIError {
     // Try to categorize common errors
     const message = error.message.toLowerCase();
     
-    if (message.includes('api key') || message.includes('unauthorized') || message.includes('401')) {
+    if (/api[ _]?key/.test(message) || message.includes('unauthorized') || message.includes('401')) {
       return createError(ERROR_CODES.MISSING_API_KEY, error.message, EXIT_CODES.AUTH_ERROR);
     }
     
@@ -78,7 +78,7 @@ export function normalizeError(error: unknown): CLIError {
       return createError(ERROR_CODES.NETWORK_TIMEOUT, error.message, EXIT_CODES.NETWORK_ERROR);
     }
     
-    if (message.includes('network') || message.includes('econnrefused') || message.includes('enotfound')) {
+    if (message.includes('network') || message.includes('connection error') || message.includes('econnrefused') || message.includes('enotfound')) {
       return createError(ERROR_CODES.NETWORK_UNREACHABLE, error.message, EXIT_CODES.NETWORK_ERROR);
     }
     

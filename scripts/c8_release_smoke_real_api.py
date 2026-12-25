@@ -15,7 +15,7 @@ from typing import Optional
 
 REPO = Path(__file__).resolve().parents[1]
 ENV_FILE = REPO / ".env"
-MODEL = os.environ.get("TEST_MODEL", "gpt-4o-mini")
+MODEL = os.environ.get("TEST_MODEL", "gpt-6-luna")
 
 
 @dataclass

@@ -1207,7 +1207,7 @@ class PraisonAI:
                 if not research_query:
                     print("[red]ERROR: Research query is required[/red]")
                     print("Usage: praisonai research \"Your research query\"")
-                    print("       praisonai research --model deep-research-pro \"Your query\"")
+                    print("       praisonai research --model gpt-5.6-sol \"Your query\"")
                     sys.exit(1)
                 
                 research_model = getattr(args, 'model', None)

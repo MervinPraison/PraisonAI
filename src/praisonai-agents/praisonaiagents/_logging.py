@@ -600,10 +600,10 @@ def get_logger(
         # With extra structured data:
         logger = get_logger(extra_data={"agent_id": "assistant", "session": "123"})
     """
-    import inspect
-
     # Auto-detect module name if not provided
     if name is None:
+        import inspect
+
         frame = inspect.currentframe()
         try:
             caller_frame = frame.f_back

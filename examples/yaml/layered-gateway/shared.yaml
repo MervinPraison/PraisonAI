@@ -2,7 +2,7 @@
 config_version: 1
 agents:
   default:
-    model: gpt-4o-mini
+    model: gpt-6-luna
     instructions: Respond briefly.
 channels:
   local:

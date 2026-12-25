@@ -268,7 +268,7 @@ class PreparedTurnContext:
 # Utility functions for context building
 
 def create_default_model_ref(
-    model_id: str = "gpt-3.5-turbo",
+    model_id: str = "gpt-6-luna",
     provider: str = "openai"
 ) -> ModelReference:
     """Create a default ModelReference for testing and basic usage."""

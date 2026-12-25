@@ -398,7 +398,7 @@ pub trait AgentAppProtocol: Send + Sync {
 /// Agent OS protocol (alias)
 pub trait AgentOSProtocol: AgentAppProtocol {}
 
-/// Agent application configuration
+/// Agent application configuration. For your own server: nothing here reads it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentAppConfig {
     /// Application name

@@ -294,7 +294,7 @@ def handle_workflow_command(self, action: str, action_args: list, variables: dic
             print("\n[bold]Options (uses global flags):[/bold]")
             print("  --workflow-var key=value                 - Set workflow variable (can be repeated)")
             print("  --var key=value                          - Set variable for YAML workflows")
-            print("  --llm <model>                            - LLM model (e.g., openai/gpt-4o-mini)")
+            print("  --llm <model>                            - LLM model (e.g., openai/gpt-6-luna)")
             print("  --tools <tools>                          - Tools (comma-separated, e.g., tavily)")
             print("  --planning                               - Enable planning mode")
             print("  --memory                                 - Enable memory")

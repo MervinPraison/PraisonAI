@@ -29,6 +29,7 @@ import type {
 
 import { AISDKError, SAFE_DEFAULTS } from './types';
 import { timerDelay } from '../../../utils/timers';
+import { setHidden } from '../../../utils/hidden';
 import { isOutOfCredit, withRetries } from '../../retry';
 import { parseModelString, createAISDKProvider, validateProviderApiKey, getMissingApiKeyMessage } from './provider-map';
 import { toAISDKPrompt, toAISDKSchema, toAISDKTools, fromAISDKResult, fromAISDKStreamChunk, toAISDKToolChoice, mapFinishReasonToProvider, toPraisonUsage } from './adapter';
@@ -171,7 +172,7 @@ export class AISDKBackend implements LLMProvider {
   public readonly providerId: string;
   public readonly modelId: string;
   
-  private readonly config: AISDKBackendConfig;
+  private readonly config!: AISDKBackendConfig;
   private readonly attribution?: AttributionContext;
   private provider: unknown | null = null;
   private model: unknown | null = null;
@@ -185,10 +186,7 @@ export class AISDKBackend implements LLMProvider {
     this.modelId = parsed.modelId;
     
     // Merge with safe defaults
-    this.config = {
-      ...SAFE_DEFAULTS,
-      ...config
-    };
+    setHidden(this, { config: { ...SAFE_DEFAULTS, ...config } });
     
     this.attribution = config.attribution;
   }
@@ -520,7 +518,7 @@ export class AISDKBackend implements LLMProvider {
   
   /** This client, for a caller that does its own retries. */
   withMaxRetries(maxRetries: number): this {
-    return Object.assign(Object.create(this), { config: { ...this.config, maxRetries } });
+    return setHidden(Object.create(this), { config: { ...this.config, maxRetries } });
   }
   
   /**

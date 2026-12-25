@@ -34,6 +34,7 @@ import type { Request } from '@modelcontextprotocol/sdk/types.js';
 import { listAllTools } from '../utils/mcp-pagination';
 import { timerDelay } from '../utils/timers';
 import { optionalImport } from '../utils/optional-import';
+import { setHidden } from '../utils/hidden';
 
 /**
  * MCP Transport types
@@ -153,6 +154,7 @@ export class MCPClient {
             verbose: config.verbose ?? false,
             apiKey: config.apiKey ?? '',
         };
+        setHidden(this, { config: this.config });
 
         this.session = {
             id: this.id,

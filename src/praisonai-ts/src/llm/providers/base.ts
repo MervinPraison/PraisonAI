@@ -19,6 +19,7 @@ import { DEFAULT_MAX_RETRIES, withRetries } from '../retry';
 import { jsonSchemaOf } from '../../schema/to-json-schema';
 import { linkAbortSignal } from '../../utils/abort-link';
 import { timerDelay } from '../../utils/timers';
+import { setHidden } from '../../utils/hidden';
 
 /** Stands for the user in a chat that begins with the model, where the provider refuses that. */
 export const CHAT_SO_FAR = '(The conversation so far:)';
@@ -26,18 +27,16 @@ export const CHAT_SO_FAR = '(The conversation so far:)';
 export abstract class BaseProvider implements LLMProvider {
   abstract readonly providerId: string;
   readonly modelId: string;
-  protected config: ProviderConfig;
+  protected config!: ProviderConfig;
   /** The caller's own `timeout`; the default below is not applied here. */
   private readonly timeLimit?: number;
 
   constructor(modelId: string, config: ProviderConfig = {}) {
     this.modelId = modelId;
     this.timeLimit = config.timeout;
-    this.config = {
-      maxRetries: DEFAULT_MAX_RETRIES,
-      timeout: 60000,
-      ...config,
-    };
+    setHidden(this, {
+      config: { maxRetries: DEFAULT_MAX_RETRIES, timeout: 60000, ...config },
+    });
   }
 
   abstract generateText(options: GenerateTextOptions): Promise<GenerateTextResult>;
@@ -115,6 +114,6 @@ export abstract class BaseProvider implements LLMProvider {
 
   /** This client, for a caller that does its own retries. */
   withMaxRetries(maxRetries: number): this {
-    return Object.assign(Object.create(this), { config: { ...this.config, maxRetries } });
+    return setHidden(Object.create(this), { config: { ...this.config, maxRetries } });
   }
 }

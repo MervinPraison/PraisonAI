@@ -73,7 +73,8 @@ function parseArgs(argv: string[]): ParsedArgs {
       if (flag?.type === 'boolean' || !nextArg || nextArg.startsWith('-')) {
         result.options[flagName] = true;
       } else {
-        result.options[flagName] = nextArg;
+        // `0` stays text: commands take a number 0 for a flag that was not given.
+        result.options[flagName] = flag?.type === 'integer' && /^[1-9]\d*$/.test(nextArg) ? Number(nextArg) : nextArg;
         i++;
       }
     } else if (!foundCommand) {
@@ -117,6 +118,12 @@ function withCamelCase(options: Record<string, unknown>): Record<string, unknown
  */
 async function executeCommand(parsed: ParsedArgs): Promise<void> {
   const { command, subcommand, args, options } = parsed;
+
+  // `jobs remote --help` prints its own help.
+  if ((options.help || options.h) && validateCommand(command) && !(command === 'jobs' && subcommand === 'remote')) {
+    await (await loadCommand('help')).execute([command], withCamelCase(options));
+    return;
+  }
 
   // Validate command exists
   if (!validateCommand(command)) {

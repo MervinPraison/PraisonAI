@@ -31,7 +31,7 @@ def basic_message_steering():
         name="researcher", 
         instructions="You are a helpful research assistant",
         message_steering=True,  # Enable real-time message steering
-        model="gpt-4o-mini"
+        model="gpt-6-luna"
     )
     
     print("✅ Agent created with message steering enabled")
@@ -60,7 +60,7 @@ def threaded_message_steering():
         name="writer",
         instructions="You are a content writer", 
         message_steering=True,
-        model="gpt-4o-mini"
+        model="gpt-6-luna"
     )
     
     result_holder = [None]
@@ -103,7 +103,7 @@ async def async_message_steering():
         name="analyst",
         instructions="You are a data analyst",
         message_steering=True,
-        model="gpt-4o-mini"
+        model="gpt-6-luna"
     )
     
     # Start async task
