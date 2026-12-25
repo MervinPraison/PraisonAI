@@ -21,6 +21,9 @@ logger = get_logger(__name__)
 # ``time.monotonic()`` at which work started in this context must have stopped.
 run_deadline = contextvars.ContextVar("praisonai_run_deadline", default=None)
 
+# An event for the step that runs in this context; set once nobody waits for the step.
+_left = contextvars.ContextVar("praisonai_step_left", default=None)
+
 _POLL_SECONDS = 0.05
 _LONGEST_WAIT = 1_000_000  # sockets and locks cannot wait much longer on every platform
 _END = object()
@@ -33,6 +36,18 @@ def time_left(token=None):
         return None
     left = max(0.0, deadline - time.monotonic())
     return left if left <= _LONGEST_WAIT else None
+
+
+def left_behind():
+    """Whether the turn that this step belongs to has gone on without it."""
+    left = _left.get()
+    return left is not None and left.is_set()
+
+
+def step_sleep(seconds):
+    """``time.sleep``, but end at once when the step is left behind."""
+    left = _left.get()
+    (left.wait if left else time.sleep)(seconds)
 
 
 def tool_limit(configured):
@@ -106,7 +121,8 @@ def _unblock_read(stream):
 def call(check, fn, /, *args, **kwargs):
     """Return ``fn(*args, **kwargs)``, but raise as soon as ``check`` does."""
     check()
-    box, done, context = {}, threading.Event(), contextvars.copy_context()
+    box, done, left, context = {}, threading.Event(), threading.Event(), contextvars.copy_context()
+    context.run(_left.set, left)
 
     def work():
         try:
@@ -114,7 +130,7 @@ def call(check, fn, /, *args, **kwargs):
         except BaseException as error:  # noqa: BLE001 - raised on the caller's thread
             box["error"] = error
         done.set()
-        if "left" in box:
+        if left.is_set():
             _close(box.get("result"))
 
     threading.Thread(target=work, daemon=True, name="turn-step").start()
@@ -123,7 +139,7 @@ def call(check, fn, /, *args, **kwargs):
             check()
         check()  # an answer, or an error, that came after the limit is the limit
     except BaseException:
-        box["left"] = True
+        left.set()
         if done.is_set():
             _close(box.get("result"))
         raise
@@ -161,13 +177,19 @@ async def _abandon(task):
 
 async def acall(check, awaitable):
     """Await ``awaitable``, but cancel it and raise as soon as ``check`` does."""
-    task = asyncio.ensure_future(awaitable)
+    left = threading.Event()  # for a thread that the task waits for: cancelling does not reach it
+    bound = _left.set(left)
+    try:
+        task = asyncio.ensure_future(awaitable)
+    finally:
+        _left.reset(bound)
     try:
         check()
         while not (await asyncio.wait({task}, timeout=_POLL_SECONDS))[0]:
             check()
         check()  # an answer that came after the limit is the limit
     except BaseException:
+        left.set()
         task.cancel()
         # A second cancel ends this wait, not the clean-up.
         await asyncio.wait({asyncio.ensure_future(_abandon(task))}, timeout=1)

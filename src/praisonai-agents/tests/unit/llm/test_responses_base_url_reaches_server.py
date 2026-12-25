@@ -221,13 +221,59 @@ def test_custom_base_url_falls_back_when_responses_missing(missing, mode):
     assert llm._supports_responses_api()
     result = _run(llm, mode)
     assert result == "hello"
-    assert hits[0] == "/v1/responses"
-    assert "/v1/chat/completions" in hits
+    assert hits == ["/v1/responses", "/v1/chat/completions"]  # the missing route is not tried again
     assert llm._responses_fallback_marked(base)
     before = len(hits)
     again = _run(llm, mode)
     assert again == "hello"
     assert hits[before:] == ["/v1/chat/completions"]
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("after_output", [False, True], ids=["before-output", "partial-output"])
+def test_lazy_stream_missing_route_respects_emitted_output(monkeypatch, mode, after_output):
+    import litellm
+
+    from praisonaiagents.llm.llm import _ResponsesEndpointMissing
+
+    base = "http://127.0.0.1:9/v1"
+    llm = LLM(model="gpt-4o-mini", base_url=base, api_key="x")
+    error = RuntimeError("Responses route not found")
+    error.status_code = 404
+    event = {"type": "response.output_text.delta", "delta": "partial"}
+    emitted = []
+
+    def responses(**params):
+        def stream():
+            if after_output:
+                yield event
+            raise error
+
+        return stream()
+
+    async def aresponses(**params):
+        async def stream():
+            if after_output:
+                yield event
+            raise error
+
+        return stream()
+
+    monkeypatch.setattr(litellm, "responses", responses)
+    monkeypatch.setattr(litellm, "aresponses", aresponses)
+    params = {"model": llm.model, "input": [{"role": "user", "content": "hi"}], "api_base": base}
+    stream_opts = dict(stream_callback=emitted.append, emit_events=True)
+    expected = RuntimeError if after_output else _ResponsesEndpointMissing
+    with pytest.raises(expected) as raised:
+        if mode == "sync":
+            list(llm._responses_stream_events(params, **stream_opts))
+        else:
+            asyncio.run(llm._stream_responses_api_async_impl(params, **stream_opts))
+
+    assert llm._responses_fallback_marked(base) == (not after_output)
+    assert [e.content for e in emitted] == (["partial"] if after_output else [])
+    if after_output:
+        assert raised.value is error
 
 
 def test_fallback_chat_request_carries_response_format(missing_404):

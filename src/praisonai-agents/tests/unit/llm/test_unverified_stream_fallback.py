@@ -451,7 +451,8 @@ class TestLLMLiteLLMStreamFallback:
         from praisonaiagents.llm.llm import LLM
 
         llm = LLM(model="openai/gpt-6-luna")
-        with patch.object(litellm, "responses", side_effect=Exception(UNRELATED_400_MSG)) as mock_responses:
+        error = litellm.BadRequestError(UNRELATED_400_MSG, "gpt-6-luna", "openai")  # as LiteLLM raises it
+        with patch.object(litellm, "responses", side_effect=error) as mock_responses:
             with pytest.raises(Exception, match="Invalid parameter"):
                 llm._stream_responses_api(
                     {"model": "openai/gpt-6-luna", "input": [{"role": "user", "content": "hi"}]}
