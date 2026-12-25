@@ -8,6 +8,7 @@ TDD: These tests define the expected behavior for:
 4. Tool output limits
 """
 
+import pytest
 
 
 class TestContextConfigRecipePreset:
@@ -133,6 +134,40 @@ class TestEmergencyTruncation:
         
         # Allow some margin for system message preservation
         assert result_tokens <= target_tokens * 1.5
+
+    @pytest.mark.parametrize("body", ["字" * 200, "word " * 200])
+    def test_emergency_truncate_counts_marker_and_message_overhead(self, body):
+        from praisonaiagents.context import ContextManager
+        from praisonaiagents.context.tokens import estimate_messages_tokens
+
+        manager = ContextManager(model="gpt-4o-mini")
+        prompt = "START " + body + " END"
+        user = {"role": "user", "name": "client", "content": prompt}
+
+        result = manager.emergency_truncate([user], target_tokens=150)
+
+        assert estimate_messages_tokens(result) <= 150
+        assert result[0]["content"].startswith("START ")
+        assert result[0]["content"].endswith(" END")
+        assert result[0]["content"].count(" END") == 1
+        assert result[0]["name"] == "client"
+        assert user["content"] == prompt
+
+    def test_emergency_truncate_reserves_room_for_system_and_recent_turn(self):
+        from praisonaiagents.context import ContextManager
+        from praisonaiagents.context.tokens import estimate_messages_tokens
+
+        manager = ContextManager(model="gpt-4o-mini")
+        system = {"role": "system", "content": "Be concise."}
+        older = {"role": "user", "content": "example " * 200}
+        latest = {"role": "user", "content": "Summarize it."}
+
+        result = manager.emergency_truncate([system, older, latest], target_tokens=150)
+
+        assert estimate_messages_tokens(result) <= 150
+        assert result[0] == system
+        assert "showing first/last portions" in result[1]["content"]
+        assert result[-1] == latest
 
     def test_emergency_truncate_skips_orphan_tool_results(self):
         """A budget cut must not start the transcript on a tool result."""
