@@ -344,3 +344,28 @@ def test_after_a_handoff_the_agent_whose_rule_asks_says_who_answers(
             agent._exit_turn_tool_scope(scope)
     assert {name: len(backend.requests) for name, backend in answers.items()} == {
         "source": 0, "default": 0, asked: 1}
+
+
+@pytest.mark.parametrize("call_mode", ["sync", "async"])
+@pytest.mark.parametrize("denies", ["target", "source"])
+def test_a_one_time_denial_holds_after_a_handoff(denies, call_mode, tmp_path):
+    from praisonaiagents.agent.handoff import Handoff
+    from praisonaiagents.permissions import PermissionManager
+
+    ran = []
+
+    def note(text: str) -> str:
+        """Keep a note."""
+        ran.append(text)
+        return "noted"
+
+    agents = {name: Agent(name=name, instructions="x", llm="gpt-4o-mini", tools=[note], approval=True)
+              for name in ("source", "target")}
+    manager = agents[denies]._permission_manager = PermissionManager(storage_dir=str(tmp_path))
+    manager.approve("tool:note", approved=False, scope="once")
+    target = agents["target"]
+    scope = target._enter_turn_tool_scope(Handoff(agent=target)._compute_effective_tools(agents["source"]))
+    try:
+        assert "noted" not in str(_call(target, call_mode, "note", {"text": "a"})) and not ran
+    finally:
+        target._exit_turn_tool_scope(scope)
