@@ -295,12 +295,14 @@ class ClaudeCodeBackend:
         finally:
             # An error, a cancellation, or a caller that stopped reading. The CLI may
             # have ended by itself, with a child that still holds its output.
-            guard.close()
-            if errors is not None:
-                errors.cancel()
-                await asyncio.gather(errors, return_exceptions=True)
-            if process and not finished:
-                await end_async_process(process)
+            try:
+                guard.close()
+                if errors is not None:
+                    errors.cancel()
+                    await asyncio.gather(errors, return_exceptions=True)
+            finally:
+                if process and not finished:
+                    await end_async_process(process)
     
     def _build_command(
         self,

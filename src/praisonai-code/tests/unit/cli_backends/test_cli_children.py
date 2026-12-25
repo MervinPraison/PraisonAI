@@ -6,12 +6,14 @@ reported, and a child that is not ended runs for a minute.
 """
 
 import asyncio
+import contextlib
 import os
 import select
 import shlex
 import signal
 import subprocess
 import sys
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -141,6 +143,47 @@ async def test_a_claude_with_a_long_error_output_does_not_hang(child, exit_code)
         assert len(message) <= 100_000
     else:
         assert len(deltas) == 1
+
+
+@pytest.mark.asyncio
+async def test_cancellation_while_joining_claude_stderr_still_ends_the_process(monkeypatch):
+    from praisonai_code.cli_backends import claude
+
+    draining = asyncio.Event()
+    drain_cancelled = asyncio.Event()
+    blocked = asyncio.Event()
+
+    async def read_stderr(_size):
+        draining.set()
+        try:
+            await blocked.wait()
+        except asyncio.CancelledError:
+            drain_cancelled.set()
+            await blocked.wait()
+            raise
+
+    stdout = asyncio.StreamReader()
+    stdout.feed_data(b"ready\n")
+    process = Mock(stdout=stdout, stderr=Mock(read=read_stderr), returncode=None)
+    monkeypatch.setattr(claude, "running", set())
+    monkeypatch.setattr(claude.asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
+    monkeypatch.setattr(claude, "ends_with_program", lambda process: contextlib.nullcontext())
+    end_process = AsyncMock()
+    monkeypatch.setattr(claude, "end_async_process", end_process)
+
+    backend = ClaudeCodeBackend()
+    backend.config.input = "arg"
+    stream = backend.stream("hi")
+    assert (await anext(stream)).content == "ready"
+    await asyncio.wait_for(draining.wait(), 5)
+
+    closing = asyncio.create_task(stream.aclose())
+    await asyncio.wait_for(drain_cancelled.wait(), 5)
+    closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+
+    end_process.assert_awaited_once_with(process)
 
 
 @pytest.mark.asyncio
