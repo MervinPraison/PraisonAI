@@ -3166,19 +3166,9 @@ class ToolExecutionMixin:
         manager = self._manager_with_user_rules()
         if manager is None:
             return False
-        from ..approval.utils import build_permission_target, target_prefixes
-        from ..permissions import PermissionAction, PermissionRule
+        from ..approval.utils import build_permission_target
+        from ..permissions import PermissionAction
         agent = getattr(self, "name", None)
-
-        def allows(rules, target) -> bool:
-            aside = ()
-            if rules.resolve_tool_action(tool_name, agent, consume=False) == PermissionAction.ALLOW:
-                aside = rules._defaults(tool_name, agent, False)
-                rules._user_rules = rules._user_rules + [
-                    PermissionRule(pattern=f"{kind}*", action=PermissionAction.ALLOW)
-                    for kind in (*target_prefixes(tool_name), "write:", f"tool:{tool_name}")]
-            with rules._set_aside(aside):
-                return rules._preview(target, agent).action == PermissionAction.ALLOW
 
         try:
             # Argument names as dispatch reads them.
@@ -3187,7 +3177,8 @@ class ToolExecutionMixin:
             with manager._lock:
                 everything = copy.copy(manager)
                 everything._approvals = list(manager._approvals)
-                return allows(manager.user_rules_only(), target) and allows(everything, target)
+                return all(rules.check_call(tool_name, target, agent).action == PermissionAction.ALLOW
+                           for rules in (manager.user_rules_only(), everything))
         except Exception as e:  # noqa: BLE001
             logger.warning("Permission check failed for %s, asking for approval: %s", tool_name, e)
             return False

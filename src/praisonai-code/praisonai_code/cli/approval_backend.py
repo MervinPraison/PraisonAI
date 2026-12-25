@@ -26,12 +26,6 @@ from praisonaiagents.permissions import (
     PermissionMode,
 )
 
-try:
-    from praisonaiagents.approval.utils import build_permission_target, read_tool_paths
-except ImportError:  # older core: rules are matched against ``<tool>:<first argument>`` only
-    build_permission_target = read_tool_paths = None
-
-
 logger = logging.getLogger(__name__)
 
 
@@ -395,17 +389,19 @@ class InteractiveCLIApprovalBackend:
         tool. The narrowest one that matches decides, and ``*`` only if no other does.
         A call that only these forms allow must stay inside the project.
         """
+        from praisonaiagents.approval.utils import build_permission_target, read_tool_paths
+
         name, agent = request.tool_name, request.agent_name
         # Spelled as dispatch reads them.
         args = {str(k).strip().rstrip("=").strip().lower(): v for k, v in (request.arguments or {}).items()}
         target = build_permission_target(name, args)
         if target.startswith("tool:"):  # holds a hash of the arguments as they were sent
             target = build_permission_target(name, request.arguments)
-        forms = [target]
-        if read_tool_paths(name) is None:  # for a read, the rules on its paths count
-            forms += [name, f"tool:{name}"]
-
         allowed = first.action == PermissionAction.ALLOW
+        if not first.needs_approval if first.rule is None else not (
+                first.rule.matches(target) or allowed and first.rule.matches(name)):
+            return first  # a saved answer, or a rule on ``<tool>:<first argument>``
+
         manager, cwd = self.permission_manager, None
         if not allowed:
             manager = copy.copy(manager)
@@ -419,12 +415,12 @@ class InteractiveCLIApprovalBackend:
                 cwd = os.path.realpath(cwd)
                 manager._call = SimpleNamespace(run=(cwd, {}))  # where relative paths start
 
-        result = first
-        for form in forms:
-            if not (result.rule.matches(form) if result.rule else result.reason.startswith("No matching rule")):
-                break
-            result = manager.check(form, agent_name=agent)
-        if allowed or result.action != PermissionAction.ALLOW:
+        # For a read, the rules on its paths count and not those on its name.
+        result = (manager.check_call(name, target, agent) if read_tool_paths(name) is None
+                  else manager.check(target, agent_name=agent))
+        if allowed:
+            return result if result.rule or first.rule.matches(target) else first
+        if result.action != PermissionAction.ALLOW:
             return result
         if self.permission_mode == PermissionMode.PLAN or cwd and args.get("env"):
             return first  # plan mode asks, and the rule does not show the variables
@@ -447,7 +443,8 @@ class InteractiveCLIApprovalBackend:
         
         # Check existing permissions
         result = self.permission_manager.check(target, agent_name=request.agent_name)
-        if build_permission_target is not None:
+        # An older core matches rules against ``<tool>:<first argument>`` only.
+        if hasattr(self.permission_manager, "check_call"):
             result = self._check_call(request, result)
 
         if result.action == PermissionAction.ALLOW:

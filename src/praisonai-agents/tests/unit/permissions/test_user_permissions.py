@@ -622,6 +622,43 @@ def test_a_user_allow_answers_the_default_approval(rules, own, call, expected, i
     assert _decide(agent, call, is_async) is expected
 
 
+@pytest.mark.parametrize("rules, command, expected", [
+    ({"execute_command": "allow"}, "ls && rm x", "allow"),
+    ({"execute_command": "allow", "*": "deny"}, "ls && rm x", "allow"),
+    ({"tool:execute_command": "allow", "*": "ask"}, "ls; rm x > out", "allow"),
+    ({"execute_command": "allow", "bash:rm *": "ask", "*": "ask"}, "ls && rm x", "ask"),
+    ({"bash:rm *": "deny", "execute_command": "allow"}, "ls && rm x", "deny"),
+    ({"execute_command": "allow", "write:out": "deny"}, "ls > out", "deny"),
+    ({"execute_command": "ask", "bash:ls *": "allow", "*": "allow"}, "ls -l && rm x", "ask"),
+    ({"execute_command": "deny", "*": "ask"}, "ls", "deny"),
+    ({"execute_command": "deny"}, "ls && rm x", "deny"),
+    ({}, "ls && rm x", "ask"),
+])
+@pytest.mark.parametrize("from_user", [True, False])
+def test_the_rule_on_a_name_covers_the_parts_no_other_rule_matches(tmp_path, rules, command, expected, from_user):
+    set_user_permissions(rules if from_user else None)
+    manager = PermissionManager(storage_dir=str(tmp_path))
+    if not from_user:
+        manager.load_rules_from_config(rules)
+    before = list(manager._user_rules)
+    assert manager.check_call("execute_command", f"bash:{command}").action.value == expected
+    assert manager._user_rules == before
+
+
+@pytest.mark.parametrize("rules, expected", [
+    ({"send:a": "deny", "send": "allow", "*": "ask"}, "ask"),
+    ({"send:a": "ask", "send": "allow", "*": "ask"}, "ask"),
+    ({"send:a": "deny", "send": "allow", "*": "deny"}, "ask"),
+    ({"send:a": "deny", "send": "allow"}, "allow"),
+    ({"send:a": "allow", "send": "allow", "*": "ask"}, "allow"),
+    ({"sender:a": "deny", "send": "allow", "*": "ask"}, "allow"),
+])
+def test_a_rule_on_the_first_argument_brings_the_call_to_the_backend(tmp_path, rules, expected):
+    manager = PermissionManager(storage_dir=str(tmp_path))
+    manager.load_rules_from_config(rules)
+    assert manager.resolve_tool_action("send", call_target="tool:send:0").value == expected
+
+
 def test_a_name_rule_leaves_paths_outside_the_workspace_and_secrets_open(tmp_path, no_answer):
     from praisonaiagents.approval import add_approval_requirement, remove_approval_requirement
 

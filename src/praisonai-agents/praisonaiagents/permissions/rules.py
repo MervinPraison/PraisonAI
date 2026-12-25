@@ -5,11 +5,13 @@ Provides pattern-based permission rules with allow/deny/ask actions.
 """
 
 import fnmatch
+import os
 import re
 import time
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
+from functools import lru_cache
 from typing import Any, Dict, List, Optional
 
 
@@ -89,6 +91,11 @@ _MODE_ALIASES: Dict[str, PermissionMode] = {
 }
 
 
+@lru_cache(maxsize=4096)
+def _literal_start(pattern: str) -> str:
+    return re.split(r"[*?\[]", os.path.normcase(pattern), maxsplit=1)[0]
+
+
 @dataclass
 class PermissionRule:
     """
@@ -132,8 +139,9 @@ class PermissionRule:
                 return bool(re.match(self.pattern, target))
             except re.error:
                 return False
-        else:
-            return fnmatch.fnmatch(target, self.pattern)
+        # The text before the first wildcard spares most rules the slower match.
+        return os.path.normcase(target).startswith(_literal_start(self.pattern)) \
+            and fnmatch.fnmatch(target, self.pattern)
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert rule to dictionary."""

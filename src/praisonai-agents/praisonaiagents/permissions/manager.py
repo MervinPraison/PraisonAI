@@ -818,6 +818,35 @@ class PermissionManager:
 
         return self._check_flat(target, agent)
 
+    def check_call(self, tool_name: str, target: str, agent_name: Optional[str] = None) -> PermissionResult:
+        """:meth:`check` the *target* of a call (``bash:<command>``) next to the rules on the tool's name.
+
+        The action for the name covers what no rule on the arguments matches: an
+        allow each part of a command, but no secret file and no path outside the
+        workspace.
+        """
+        from ..approval.utils import target_prefixes
+
+        agent = agent_name or self.agent_name
+        view, aside = self, self._defaults(tool_name, agent, False)
+        named = self._name_action(tool_name, agent, aside, consume=False)
+        if named == PermissionAction.ALLOW:
+            view = copy.copy(self)
+            view._user_rules = self._user_rules + [
+                PermissionRule(pattern=f"{kind}*", action=named, description=f"Rule for {tool_name}")
+                for kind in (*target_prefixes(tool_name), "write:", f"tool:{tool_name}")]
+        elif named:  # stricter than an allow that is not about the arguments
+            aside = {r.id for r in self._user_rules + self._rules
+                     if r.action == PermissionAction.ALLOW and r.matches(tool_name)}
+        else:
+            aside = ()
+        with view._set_aside(aside):
+            result = view.check(target, agent)
+        if named == PermissionAction.DENY and result.needs_approval and (
+                result.rule is None or result.rule.matches(tool_name)):
+            result.action, result.reason = named, f"Denied by a rule for {tool_name}"
+        return result
+
     def _check_file_boundary(
         self, prefix: str, path: str, original_target: str, agent: Optional[str]
     ) -> Optional[PermissionResult]:
@@ -1517,11 +1546,33 @@ class PermissionManager:
         """
         if not tool_name:
             return None
+        from ..approval.registry import DEFAULT_DANGEROUS_TOOLS
         from ..approval.utils import target_prefixes
 
         agent = agent_name or self.agent_name
         by_args = bool(call_target) and call_target.startswith(target_prefixes(tool_name) or "\0")
         aside = self._defaults(tool_name, agent, by_args)
+        best = self._name_action(tool_name, agent_name, aside, consume)
+        if best in (None, PermissionAction.ALLOW) and by_args and not call_target.startswith("read:") and any(
+                r.action != PermissionAction.ALLOW for r in [*self._user_rules, *self._rules]):
+            # Approvals are left alone: ``is_call_denied`` uses them up.
+            with self.preview(), self._set_aside(self._defaults(tool_name, agent, False)):
+                result = self.check(call_target, agent_name)
+            # A rule that matches the name too was weighed above, unless it was set aside there.
+            if result.rule and result.action != PermissionAction.ALLOW and (
+                    result.rule.id in aside
+                    or not any(result.rule.matches(n) for n in (tool_name, f"tool:{tool_name}"))):
+                best = result.action
+        # Only an approval backend reads rules on ``<tool>:<first argument>``. The catch-all
+        # that brings it such calls was set aside, and there is no default approval either.
+        if best == PermissionAction.ALLOW and call_target and aside and tool_name not in DEFAULT_DANGEROUS_TOOLS \
+                and any(r.action != best and r.enabled and r.pattern.startswith(f"{tool_name}:")
+                        for r in [*self._user_rules, *self._rules]):
+            return PermissionAction.ASK
+        return best
+
+    def _name_action(self, tool_name: str, agent_name: Optional[str], aside, consume: bool) -> Optional[PermissionAction]:
+        """The strictest action for the two forms of a tool's name, without the rules in *aside*."""
         best: Optional[PermissionAction] = None
         priority = {
             PermissionAction.ALLOW: 0,
@@ -1545,16 +1596,6 @@ class PermissionManager:
                 action = PermissionAction.ASK
             if best is None or priority[action] > priority[best]:
                 best = action
-        if best in (None, PermissionAction.ALLOW) and by_args and not call_target.startswith("read:") and any(
-                r.action != PermissionAction.ALLOW for r in [*self._user_rules, *self._rules]):
-            # Approvals are left alone: ``is_call_denied`` uses them up.
-            with self.preview(), self._set_aside(self._defaults(tool_name, agent, False)):
-                result = self.check(call_target, agent_name)
-            # A rule that matches the name too was weighed above, unless it was set aside there.
-            if result.rule and result.action != PermissionAction.ALLOW and (
-                    result.rule.id in aside
-                    or not any(result.rule.matches(n) for n in (tool_name, f"tool:{tool_name}"))):
-                best = result.action
         return best
 
     def host_rule_asks(self, tool_name: str, agent_name: Optional[str] = None) -> bool:

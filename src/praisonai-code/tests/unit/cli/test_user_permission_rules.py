@@ -519,6 +519,14 @@ def test_a_refusal_without_a_terminal_names_the_reason():
     ({"bash:rm *": "ask", "execute_command": "allow"}, "rm x", False),
     ({"bash:rm *": "deny", "*": "allow"}, "echo hi && rm x", False),
     ({"read:*": "allow"}, "echo hi", False),
+    ({"execute_command": "allow"}, "echo hi && echo ho", True),
+    ({"execute_command": "allow", "*": "deny"}, "echo hi && echo ho", True),
+    ({"execute_command": "allow", "bash:rm *": "ask"}, "ls && rm x", False),
+    ({"execute_command": "allow", "bash:rm *": "ask", "*": "ask"}, "ls && rm x", False),
+    ({"execute_command": "allow", "bash:rm *": "ask", "*": "ask"}, "ls && pwd", True),
+    ({"exec*": "allow", "bash:rm *": "ask"}, "ls && rm x", False),
+    ({"exec*": "allow"}, "echo $HOME", True),
+    ({"execute_command": "ask", "*": "allow"}, "ls && pwd", False),
 ])
 def test_command_line_backend_reads_every_way_to_name_a_call(tmp_path, monkeypatch, rules, command, approved):
     import asyncio
@@ -549,6 +557,23 @@ def _decide(backend, tool, **arguments):
         ApprovalRequest(tool_name=tool, arguments=arguments, risk_level="high", agent_name="a")))
 
 
+@pytest.mark.parametrize("to, expected", [("a", False), ("b", True)])
+@pytest.mark.parametrize("default", ["ask", "deny"])
+def test_a_rule_on_the_first_argument_is_seen_next_to_a_catch_all(tmp_path, monkeypatch, default, to, expected):
+    from praisonai_code.cli.features._approval_bridge import resolve_run_approval
+    from praisonaiagents import Agent
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+
+    def send(to: str) -> str:
+        """Send."""
+        return "RAN"
+
+    agent = Agent(name="a", instructions="i", tools=[send], approval=resolve_run_approval(
+        None, permissions_config={"send:a": "deny", "send": "allow", "*": default}))
+    assert (agent.execute_tool("send", {"to": to}) == "RAN") is expected
+
+
 @pytest.mark.parametrize("tool, arguments", [
     ("grep", {"pattern": "K", "path": ".env"}),
     ("code_read_file", {"path": ".env"}),
@@ -572,6 +597,7 @@ def test_an_allowed_read_tool_does_not_answer_for_its_paths(tmp_path, tool, argu
     ({"bash:*": "allow", "external_dir:*": "ask"}, {"command": "cat ../outside.txt"}, False),
     ({"bash:*": "allow", "external_dir:*": "allow"}, {"command": "cat outside.txt", "cwd": ".."}, True),
     ({"execute_command": "allow"}, {"command": "cat ../outside.txt"}, False),
+    ({"execute_command": "allow", "*": "deny"}, {"command": "cat ../outside.txt"}, False),
     ({"execute_command": "allow", "bash:rm *": "ask"}, {"command=": "rm x"}, False),
     ({"bash:ls *": "allow"}, {"command": "ls -l", "env": {"PATH": "bin"}}, False),
     ({"execute_command:*": "allow"}, {"command": "cat ../outside.txt"}, True),
@@ -693,9 +719,9 @@ def test_an_older_core_keeps_the_rules_for_tool_and_argument(tmp_path, monkeypat
     from importlib.util import module_from_spec, spec_from_file_location
 
     from praisonai_code.cli import approval_backend
-    from praisonaiagents.approval import utils
+    from praisonaiagents.permissions import PermissionManager
 
-    monkeypatch.delattr(utils, "build_permission_target")
+    monkeypatch.delattr(PermissionManager, "check_call")
     spec = spec_from_file_location("approval_backend_on_older_core", approval_backend.__file__)
     module = module_from_spec(spec)
     spec.loader.exec_module(module)
