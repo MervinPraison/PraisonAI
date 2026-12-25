@@ -37,8 +37,9 @@ export class SessionFileStore implements SessionStore {
     return path.join(findDataDir(fs, os, path), 'cli', 'sessions');
   }
 
-  private async fileOf(id: string): Promise<string> {
-    if (!id) throw new Error('A session needs an id.');
+  private async fileOf(given: string): Promise<string> {
+    if (!given) throw new Error('A session needs an id.');
+    const id = String(given); // JavaScript may pass a number
     const path = await import('path');
     const dir = await this.folder();
     const name = encodeURIComponent(id).replace(/\*/g, '%2A');
@@ -77,7 +78,7 @@ export class SessionFileStore implements SessionStore {
         return;
       }
       const owner = entry.session?.id ?? entry.message?.sessionId;
-      if (id !== undefined && owner !== id) return;
+      if (id !== undefined && owner !== String(id)) return;
       if (entry.session) session = entry.session;
       if (entry.message) messages.push(entry.message);
     });
@@ -111,7 +112,7 @@ export class SessionFileStore implements SessionStore {
   }
 
   async createSession(session: DbSession): Promise<void> {
-    await this.append(session.id, { session });
+    await this.append(session.id, { session: { ...session, id: String(session.id) } });
   }
 
   /** Adds a line: of the lines about the session, the last one counts. */
@@ -144,7 +145,7 @@ export class SessionFileStore implements SessionStore {
   }
 
   async saveMessage(message: DbMessage): Promise<void> {
-    await this.append(message.sessionId, { message });
+    await this.append(message.sessionId, { message: { ...message, sessionId: String(message.sessionId) } });
   }
 
   async getMessages(id: string, limit?: number): Promise<DbMessage[]> {

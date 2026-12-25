@@ -53,14 +53,17 @@ export function resolveTeamMemory(value: unknown): TeamMemorySettings {
     return off;
   }
 
-  // A backend name alone: the team's user names its file, as in Python.
-  const settings = (typeof value === 'string' && /^\w+$/.test(value) ? { backend: value } : value) as Record<string, unknown>;
-  const owner = [settings.userId, settings.user_id].find((id): id is string => typeof id === 'string') ?? off.userId;
+  const settings = value as Record<string, unknown>;
+  const given = [settings.userId, settings.user_id].find((id) => typeof id === 'string' || typeof id === 'number');
+  const owner = given === undefined ? off.userId : String(given);
   const { config } = settings;
+  // Without a user, a backend gives the team a store of its own and says so, as it does for an agent. Python names
+  // the store after the default user, so that all teams share it: a server for several customers would mix them.
   let inner: unknown = settings;
-  if (settings.backend ?? settings.provider) inner = { ...settings, userId: owner };
   // MultiAgentMemoryConfig: the store, or its settings, are in `config`.
-  else if (config && typeof config === 'object') inner = isStore(config) ? config : { userId: owner, ...config };
+  if (!(settings.backend ?? settings.provider) && config && typeof config === 'object') {
+    inner = isStore(config) ? config : { ...(given === undefined ? {} : { userId: owner }), ...config };
+  }
   const { store, source, learn } = resolveMemory(inner);
   if (learn) notYetHonoured('AgentTeam', 'memory', "'learn' keeps the team's memories in a file. For learning, pass `learn` to the agents.");
   return { store: store ?? source, userId: owner };

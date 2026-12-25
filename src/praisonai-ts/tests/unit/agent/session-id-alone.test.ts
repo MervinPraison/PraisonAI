@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Agent } from '../../../src';
 import { forkAgent } from '../../../src/agent/fork';
+import { SessionFileStore } from '../../../src/session/file-store';
 import { Logger } from '../../../src/utils/logger';
 
 describe('an agent with a sessionId and no db', () => {
@@ -96,6 +97,25 @@ describe('an agent with a sessionId and no db', () => {
     }
   });
 
+  it('takes a number as an id, the same as its text', async () => {
+    const warn = jest.spyOn(Logger, 'warnAlways').mockResolvedValue(undefined as never);
+    try {
+      await agent({ sessionId: 42 }).chat('One.');
+      await agent({ sessionId: 42 }).chat('Two.');
+      await agent({ sessionId: '42' }).chat('Three.');
+      expect(texts(server.requests[2])).toEqual(['One.', 'Noted.', 'Two.', 'Noted.', 'Three.']);
+      expect(files()).toEqual(['42.jsonl']);
+      expect((await new SessionFileStore().listSessions()).map(({ id }) => id)).toEqual(['42']);
+      const next = agent({ sessionId: 42 });
+      await next.clearHistory();
+      await next.chat('Four.');
+      expect(texts(server.requests[3])).toEqual(['Four.']);
+      expect(warn.mock.calls.filter(([text]) => /could not/.test(String(text)))).toEqual([]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it('writes nothing without a sessionId', async () => {
     await agent().chat('Hello.');
     expect(files()).toEqual([]);
@@ -104,6 +124,10 @@ describe('an agent with a sessionId and no db', () => {
   it('follows autoPersist and autoRestore', async () => {
     await agent({ sessionId: 's', autoPersist: false }).chat('Not kept.');
     expect(files()).toEqual([]);
+    await agent({ sessionId: 's', autoPersist: false }).runGoal('A task.', 'A secret goal.', { maxTurns: 1 });
+    expect(files()).toEqual([]);
+    server.requests.length = 0;
+    await agent({ sessionId: 's', autoPersist: false }).chat('Not kept.');
     await agent({ sessionId: 's' }).chat('Kept.');
     await agent({ sessionId: 's', autoRestore: false }).chat('Fresh.');
     expect(texts(server.requests[2])).toEqual(['Fresh.']);
