@@ -7,10 +7,10 @@ use super::endpoint::Endpoint;
 use super::http::{Service, OPENAI};
 use super::noted::without_ours;
 use super::output::instruction;
-use super::reply::{read_reply, StreamedReply};
+use super::reply::{read_reply, refused, StreamedReply};
 use super::strict::is_strict;
 use super::{LlmConfig, LlmRequest, LlmResponse, Message, OutputSchema};
-use crate::error::{LlmErrorKind, LlmFailure};
+use crate::error::LlmFailure;
 use crate::tools::ToolDefinition;
 
 /// OpenAI-compatible LLM provider
@@ -118,13 +118,10 @@ pub(super) fn json_schema(
     at_openai: bool,
 ) -> Result<Option<Value>, LlmFailure> {
     if !output.has_valid_name() {
-        return Err(LlmFailure::new(
-            LlmErrorKind::InvalidRequest,
-            format!(
-                "the output schema name {:?} must be 1 to 64 ASCII letters, digits, `_` or `-`",
-                output.name
-            ),
-        ));
+        return Err(refused(format!(
+            "the output schema name {:?} must be 1 to 64 ASCII letters, digits, `_` or `-`",
+            output.name
+        )));
     }
     let schema = &output.schema;
     let is_object = schema.get("type").is_some_and(|kind| kind == "object");
@@ -279,15 +276,12 @@ pub(super) fn wire_model<'a>(
     }
     let model = model.strip_prefix("openai/").unwrap_or(model);
     if let Some((provider, _)) = model.split_once('/') {
-        return Err(LlmFailure::new(
-            LlmErrorKind::InvalidRequest,
-            format!(
-                "model {model:?} names the provider {provider:?}, but requests go to \
-                 OpenAI ({}). Set base_url to a server that offers this model, or use \
-                 an OpenAI model name",
-                endpoint.host()
-            ),
-        ));
+        return Err(refused(format!(
+            "model {model:?} names the provider {provider:?}, but requests go to \
+             OpenAI ({}). Set base_url to a server that offers this model, or use \
+             an OpenAI model name",
+            endpoint.host()
+        )));
     }
     Ok(model)
 }
@@ -436,7 +430,7 @@ mod tests {
     use super::super::test_server::{Reply, Request, TestServer};
     use super::super::{LlmEvent, LlmProvider};
     use super::*;
-    use crate::error::{self, Error};
+    use crate::error::{self, Error, LlmErrorKind};
     use futures::StreamExt;
     use serde_json::json;
     use std::sync::atomic::Ordering;

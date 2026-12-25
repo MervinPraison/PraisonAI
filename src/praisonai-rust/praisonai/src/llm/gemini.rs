@@ -10,7 +10,7 @@ use super::driver::{impl_provider, Driver, StreamReader, Wire};
 use super::endpoint::Endpoint;
 use super::failure::{failure_from_error, find_error};
 use super::http::Service;
-use super::reply::{invalid, PartialCall, Reply};
+use super::reply::{array, invalid, refused, PartialCall, Reply};
 use super::{
     LlmConfig, LlmEvent, LlmRequest, LlmResponse, Message, OutputSchema, Role, ToolCall, Usage,
 };
@@ -183,10 +183,6 @@ impl Wire for GenerateContent {
         let beside_tools = !has_tools || !is_before_gemini_3(bare_model(&config.model));
         beside_tools && (request.output).is_none_or(|output| response_format(output).is_ok())
     }
-}
-
-fn refused(message: impl Into<String>) -> LlmFailure {
-    LlmFailure::new(LlmErrorKind::InvalidRequest, message)
 }
 
 /// The model without the prefixes that tell providers apart. `models/` is how
@@ -662,10 +658,6 @@ fn usage(chunk: &Value) -> Option<Usage> {
         completion_tokens,
         total_tokens,
     })
-}
-
-fn array(value: Option<&Value>) -> &[Value] {
-    value.and_then(Value::as_array).map_or(&[], Vec::as_slice)
 }
 
 fn string(value: Option<&Value>) -> Option<&str> {

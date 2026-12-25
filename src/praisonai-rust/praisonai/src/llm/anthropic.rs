@@ -9,7 +9,7 @@ use super::endpoint::Endpoint;
 use super::failure::{failure_from_error, find_error};
 use super::http::Service;
 use super::noted::{replay, Notes, Part};
-use super::reply::{invalid, PartialCall, Reply};
+use super::reply::{invalid, refused, PartialCall, Reply};
 use super::{LlmConfig, LlmEvent, LlmRequest, LlmResponse, Message, Role, ToolCall, Usage};
 use crate::error::{LlmErrorKind, LlmFailure};
 use crate::tools::ToolDefinition;
@@ -174,10 +174,6 @@ impl Wire for Messages {
     fn supports_output_schema(_: &LlmConfig, request: &LlmRequest<'_>) -> bool {
         (request.output).is_none_or(|output| schema::for_claude(&output.schema).is_ok())
     }
-}
-
-fn refused(message: impl Into<String>) -> LlmFailure {
-    LlmFailure::new(LlmErrorKind::InvalidRequest, message)
 }
 
 /// The model name without `anthropic/`, in any case, as routing reads it.
