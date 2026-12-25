@@ -13791,6 +13791,7 @@ class WebSocketGateway:
         self._config_path = config_path
         try:
             new_cfg = self.load_gateway_config(config_path)
+            operator_policy = self._yaml_operator_policy(new_cfg.get("gateway"))
         except (FileNotFoundError, ValueError) as e:
             logger.error(f"Reload failed — config invalid: {e}")
             # Issue #3049: record the failure so the operator sees the edit was
@@ -14035,6 +14036,7 @@ class WebSocketGateway:
         # leaked/revoked credential stops working within one reload cycle
         # without a full process restart.
         await self._apply_auth_secret_rotation(new_cfg)
+        await self._apply_operator_policy(operator_policy)
 
         # Update stored config
         self._loaded_config = new_cfg
@@ -14047,6 +14049,74 @@ class WebSocketGateway:
             "ok", changed_paths=tuple(sorted(changed_paths))
         )
         logger.info("Hot-reload complete")
+
+    def _yaml_operator_policy(self, gw_cfg: Any) -> Optional[Dict[str, Any]]:
+        """Return the operator policy the YAML ``gateway:`` block declares, or None.
+
+        Raises ``ValueError`` when a declared policy cannot be enforced.
+        """
+        if not isinstance(gw_cfg, dict):
+            return None
+        _auth = gw_cfg.get("auth")
+        try:
+            from praisonaiagents.gateway.config import _parse_auth_scopes
+        except ImportError:  # older core without per-agent grants
+            if gw_cfg.get("auth_scopes") or (isinstance(_auth, dict) and _auth.get("tokens")):
+                # A declared policy that cannot be enforced must not start
+                # with every operator unconfined (fail closed).
+                raise ValueError(
+                    "gateway operator policy is declared but the installed "
+                    "praisonaiagents cannot enforce it; upgrade praisonaiagents"
+                )
+            return None
+        _yaml_scopes = _parse_auth_scopes(gw_cfg)
+        if _yaml_scopes is None:
+            return None
+        _tokens_form = isinstance(_auth, dict) and isinstance(_auth.get("tokens"), list)
+        # ``load_gateway_config`` resolves ``${VAR}`` in values only, so
+        # ``auth_scopes`` *keys* still hold placeholders here. An unset
+        # var resolves to "" and that entry is dropped (it matches no one).
+        _policy = {}
+        for _tok, _grant in _yaml_scopes.items():
+            _tok = _tok if _tokens_form else self._substitute_env_vars(_tok)
+            if _tok:
+                _policy[_tok] = _grant
+        _declared = _auth.get("tokens") if _tokens_form else gw_cfg.get("auth_scopes")
+        if _declared and not _policy:
+            # An empty policy means "no policy" (every scope, every agent),
+            # so refuse to start rather than fail open.
+            raise ValueError(
+                "gateway operator policy: every token resolved to empty "
+                "(unset ${VAR}?); refusing to start without it"
+            )
+        return _policy
+
+    async def _apply_operator_policy(self, policy: Optional[Dict[str, Any]]) -> int:
+        """Adopt a reloaded operator policy and close the sessions it changes.
+
+        HTTP requests read the live policy. A ``/ws`` client keeps the rights it
+        connected with, so one whose grant was removed or changed must sign in
+        again. Returns the number of sessions closed.
+        """
+        running = (self._loaded_config or {}).get("gateway") or {}
+        auth = running.get("auth")
+        if policy is None and not running.get("auth_scopes") and not (isinstance(auth, dict) and auth.get("tokens")):
+            return 0  # the YAML never declared one; keep a policy set in Python
+        old, new = self.config.auth_scopes or {}, policy or {}
+        if old == new:
+            return 0
+        self.config.auth_scopes = policy
+        before = {_token_principal(str(t)): grant for t, grant in old.items()}
+        after = {_token_principal(str(t)): grant for t, grant in new.items()}
+        stale = []
+        for client_id in list(self._client_scopes):
+            principal = self._client_principals.get(client_id)
+            if not old or not new or before.get(principal) != after.get(principal):
+                stale.append(client_id)
+        for client_id in stale:
+            await self._force_close_credentials_rotated(client_id)
+        logger.info("Gateway operator policy reloaded; closed %d session(s)", len(stale))
+        return len(stale)
 
     async def _apply_auth_secret_rotation(self, new_cfg: Dict[str, Any]) -> int:
         """Adopt a rotated shared secret and revoke stale live sessions.
@@ -14415,38 +14485,8 @@ class WebSocketGateway:
         # Issue #6253: apply the YAML operator policy (scopes and agent
         # confinement). Only overwrite when the YAML declares one, so a policy
         # a Python caller set on ``GatewayConfig`` survives.
-        try:
-            from praisonaiagents.gateway.config import _parse_auth_scopes
-        except ImportError:  # older core without per-agent grants
-            _parse_auth_scopes = None
-            _a = gw_cfg.get("auth")
-            if gw_cfg.get("auth_scopes") or (isinstance(_a, dict) and _a.get("tokens")):
-                # A declared policy that cannot be enforced must not start
-                # with every operator unconfined (fail closed).
-                raise ValueError(
-                    "gateway operator policy is declared but the installed "
-                    "praisonaiagents cannot enforce it; upgrade praisonaiagents"
-                )
-        _yaml_scopes = _parse_auth_scopes(gw_cfg) if _parse_auth_scopes else None
-        if _yaml_scopes is not None:
-            _auth = gw_cfg.get("auth")
-            _tokens_form = isinstance(_auth, dict) and isinstance(_auth.get("tokens"), list)
-            # ``load_gateway_config`` resolves ``${VAR}`` in values only, so
-            # ``auth_scopes`` *keys* still hold placeholders here. An unset
-            # var resolves to "" and that entry is dropped (it matches no one).
-            _policy = {}
-            for _tok, _grant in _yaml_scopes.items():
-                _tok = _tok if _tokens_form else self._substitute_env_vars(_tok)
-                if _tok:
-                    _policy[_tok] = _grant
-            _declared = _auth.get("tokens") if _tokens_form else gw_cfg.get("auth_scopes")
-            if _declared and not _policy:
-                # An empty policy means "no policy" (every scope, every agent),
-                # so refuse to start rather than fail open.
-                raise ValueError(
-                    "gateway operator policy: every token resolved to empty "
-                    "(unset ${VAR}?); refusing to start without it"
-                )
+        _policy = self._yaml_operator_policy(gw_cfg)
+        if _policy is not None:
             self.config.auth_scopes = _policy
         # Issue #3593: the multi-bot CLI builds this gateway with a *default*
         # session config, so ``__init__`` already picked a store before this
