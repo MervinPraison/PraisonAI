@@ -138,13 +138,15 @@ def chat_in_turn(agent: Any, user_input: str) -> Tuple[Any, List[Dict[str, Any]]
 
     Read later, the history can already hold the turn of another request. It is
     empty when the turn left none, such as when a guardrail refused the input.
+    A turn cut by its time limit or a cancel raises on every model route.
     """
+    from praisonaiagents.agent.chat_mixin import _chat_or_raise_if_cut
     from praisonaiagents.agent.turn_lock import serial_turn
 
     @serial_turn
     def turn(agent):
         before = (getattr(agent, "chat_history", None) or [None])[-1]
-        response = agent.chat(user_input)
+        response = _chat_or_raise_if_cut(agent, user_input)
         history = list(getattr(agent, "chat_history", None) or [])
         return response, history if history and history[-1] is not before else []
 
