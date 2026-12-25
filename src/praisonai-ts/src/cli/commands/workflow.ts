@@ -98,7 +98,7 @@ function parseWorkflowYaml(content: string): WorkflowDefinition {
       const key = trimmed.slice(0, colonIdx).trim();
       const value = trimmed.slice(colonIdx + 1).trim();
       if (indent <= 2 || currentAgentKey === null) {
-        // Top of an agent definition: `writer:` (or `writer: gpt-4o` shorthand).
+        // Top of an agent definition: `writer:` (or `writer: gpt-6-luna` shorthand).
         currentAgentKey = key;
         result.agents[key] = value ? { llm: value } : {};
       } else if (currentAgentKey) {
@@ -229,7 +229,8 @@ export async function execute(args: string[], options: WorkflowOptions): Promise
         instructions: declared.instructions || declared.role ||
           'You are a helpful AI assistant executing one step of a workflow.',
         llm: declared.llm || config.model,
-        verbose: config.verbose,
+        // The steps' answers are shown as they stream; a quiet agent prints nothing.
+        verbose: config.verbose || outputFormat !== 'json',
       });
       const prompt = context.length
         ? `${context.join('\n\n')}\n\n${step.task}`

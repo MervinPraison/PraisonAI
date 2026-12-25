@@ -127,7 +127,7 @@ def main():
         skilled in identifying trends and analyzing complex data.""",
         allow_delegation=False,
         tools=[internet_search_tool],
-        model="gpt-4o-mini",
+        model="gpt-6-luna",
     )
     
     writer = Agent(
@@ -137,7 +137,7 @@ def main():
         backstory="""You are a content strategist known for 
         making complex tech topics interesting and easy to understand.""",
         allow_delegation=True,
-        model="gpt-4o-mini",
+        model="gpt-6-luna",
         tools=[],
     )
 
@@ -188,7 +188,7 @@ def main():
         agents=[researcher, writer],
         tasks=[task1, task2, task3, task4],
         process="sequential",
-        manager_llm="gpt-4o-mini"
+        manager_llm="gpt-6-luna"
     )
 
     agents.start()

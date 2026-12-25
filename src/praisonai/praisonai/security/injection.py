@@ -411,9 +411,14 @@ class InjectionDefense:
                         result.threat_level = ThreatLevel.MEDIUM
                     break
 
-        # Re-evaluate blocking with custom threshold
+        # Re-evaluate blocking with custom threshold. A clean text is LOW too, so
+        # only a text with findings can be blocked.
         is_trusted = source in self._trusted_sources
-        result.blocked = (result.threat_level >= self._block_threshold) and not is_trusted
+        result.blocked = (
+            bool(result.checks_triggered)
+            and result.threat_level >= self._block_threshold
+            and not is_trusted
+        )
 
         return result
 

@@ -90,6 +90,8 @@ async fn answer(mut stream: TcpStream, seen: Arc<Mutex<Vec<Value>>>) -> std::io:
     let message = last_message(&request);
     let reply = if message.contains("NUMBER") {
         r#"{"n": 5}"#.to_string()
+    } else if message.contains("NOTHING") {
+        " ".to_string()
     } else {
         format!("{} heard: {message}", text(&request["model"]))
     };
@@ -232,6 +234,10 @@ async fn a_prompt_that_fails_exits_with_1() {
     let output = finish(cli(&["hello"]).spawn().unwrap()).await;
     assert_eq!(output.status.code(), Some(1));
     assert!(err(&output).contains("OPENAI_API_KEY"));
+    // The words before `prompt` would be lost.
+    let output = model.run(&["explain", "-v", "prompt", "bye"]).await;
+    assert_eq!(output.status.code(), Some(2));
+    assert!(err(&output).contains("before the subcommand"));
     let output = model.run(&["--modle", "x", "hello"]).await;
     assert_eq!(output.status.code(), Some(2));
     assert_eq!(model.requests().len(), 1);
@@ -244,6 +250,21 @@ async fn a_cut_answer_warns_on_stderr() {
     assert!(output.status.success());
     assert_eq!(out(&output), "gpt-6-luna heard: CUT\n");
     assert!(err(&output).contains("cut off at the token limit"));
+}
+
+#[tokio::test]
+async fn no_answer_at_all_is_a_failure() {
+    let model = Model::start().await;
+    let output = model.run(&["CUT to NOTHING"]).await;
+    assert_eq!(output.status.code(), Some(1));
+    let told = err(&output);
+    assert!(told.contains("used up its tokens"), "{told}");
+    // A model that is done may say nothing, for example after a tool.
+    assert!(model.run(&["NOTHING"]).await.status.success());
+    let input = b"CUT to NOTHING\nlast\n";
+    let output = finish_with_input(&mut model.cli(&["chat"]), input).await;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(out(&output).ends_with("heard: last\n"), "{}", out(&output));
 }
 
 #[tokio::test]

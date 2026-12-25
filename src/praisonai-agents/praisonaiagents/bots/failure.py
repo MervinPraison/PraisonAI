@@ -163,6 +163,8 @@ def _reason_from_error(error: "PraisonAIError") -> str:
     A missing/blank config key surfaces as ``missing_key`` (distinct from an
     expired credential) so the onboarding vs re-auth guidance stays precise.
     """
+    if isinstance(error, InterruptedError):  # a turn that was stopped, or ran out of time
+        return REASON_TIMEOUT if str(error).endswith("timeout") else REASON_CANCELLED
     category = getattr(error, "error_category", None) or "unknown"
     # A config error carrying a config_key is a *missing* credential/setting,
     # not a rejected one — steer the user to onboarding rather than re-auth.
@@ -262,7 +264,9 @@ def render_failure_reply(outcome: Any) -> FailureReply:
     return FailureReply(
         text=text,
         reason_code=reason,
-        retryable=source_retryable or reason in _RETRYABLE_REASONS,
+        # A stopped turn may have run its tools: only the user may send it again.
+        retryable=source_retryable or (
+            reason in _RETRYABLE_REASONS and not isinstance(outcome, InterruptedError)),
     )
 
 

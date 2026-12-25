@@ -44,7 +44,7 @@ def example_openai_adapter():
         return
     
     # Create LLM function using OpenAI SDK directly (no litellm)
-    llm_fn = create_openai_llm_fn(model="gpt-4o-mini")
+    llm_fn = create_openai_llm_fn(model="gpt-6-luna")
     
     agent = LiteAgent(
         name="OpenAIAgent",

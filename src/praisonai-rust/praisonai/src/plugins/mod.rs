@@ -176,7 +176,7 @@ pub struct PluginInfo {
     pub description: String,
     /// Plugin type
     pub plugin_type: PluginType,
-    /// Hooks this plugin listens to
+    /// Hooks this plugin listens to. It is called for no others.
     pub hooks: Vec<PluginHook>,
     /// Whether the plugin is enabled
     pub enabled: bool,
@@ -836,6 +836,9 @@ pub fn get_plugin_manager() -> &'static RwLock<PluginManager> {
 }
 
 /// Enable plugins globally: the named ones, or all with `None`.
+///
+/// Agents use them only through a [`HookRegistry`]
+/// that was connected with [`connect_plugins`].
 ///
 /// Failures are logged. To handle them, call [`PluginManager::try_enable`] on
 /// [`get_plugin_manager`].

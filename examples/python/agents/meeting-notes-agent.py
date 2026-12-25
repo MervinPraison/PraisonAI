@@ -20,7 +20,7 @@ from praisonaiagents import Agent, AudioAgent
 
 def transcribe_meeting(audio_path: str) -> str:
     """Speech-to-text using the built-in Whisper AudioAgent."""
-    stt = AudioAgent(llm="openai/whisper-1")
+    stt = AudioAgent(llm="openai/gpt-transcribe")
     return stt.transcribe(audio_path)
 
 

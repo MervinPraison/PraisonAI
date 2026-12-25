@@ -7,10 +7,13 @@
  * Package: praisonai (npm)
  */
 
+import * as os from 'os';
+import * as path from 'path';
 import { validateCommand, COMMANDS, getAllFlags, EXIT_CODES, CLI_SPEC_VERSION } from './spec/cli-spec';
 import { exitInvalidArgs, exitError } from './runtime/exit';
 import { outputJson, formatError } from './output/json';
 import { ERROR_CODES, normalizeError } from './output/errors';
+import { loadCommand } from './runtime/lazy';
 
 export interface ParsedArgs {
   command: string;
@@ -18,6 +21,9 @@ export interface ParsedArgs {
   args: string[];
   options: Record<string, unknown>;
 }
+
+/** Still flags of this CLI after the command line of another program (`mcp add fs npx -y server --json`). */
+const OUTPUT_FLAGS = new Set(['--json', '--output', '--verbose']);
 
 /**
  * Parse command line arguments according to CLI spec
@@ -34,6 +40,18 @@ function parseArgs(argv: string[]): ParsedArgs {
 
   while (i < argv.length) {
     const arg = argv[i];
+
+    if (arg === '--') {
+      // Everything after -- is meant literally.
+      result.args.push(...argv.slice(i + 1));
+      break;
+    }
+    const literalFrom = result.subcommand ? COMMANDS[result.command].subcommands?.[result.subcommand]?.literalFrom : undefined;
+    if (literalFrom !== undefined && result.args.length >= literalFrom && !OUTPUT_FLAGS.has(arg)) {
+      result.args.push(arg);
+      i++;
+      continue;
+    }
 
     const isLongFlag = arg.startsWith('--');
     if (isLongFlag || (arg.startsWith('-') && arg.length === 2)) {
@@ -55,7 +73,8 @@ function parseArgs(argv: string[]): ParsedArgs {
       if (flag?.type === 'boolean' || !nextArg || nextArg.startsWith('-')) {
         result.options[flagName] = true;
       } else {
-        result.options[flagName] = nextArg;
+        // `0` stays text: commands take a number 0 for a flag that was not given.
+        result.options[flagName] = flag?.type === 'integer' && /^[1-9]\d*$/.test(nextArg) ? Number(nextArg) : nextArg;
         i++;
       }
     } else if (!foundCommand) {
@@ -65,7 +84,7 @@ function parseArgs(argv: string[]): ParsedArgs {
     } else if (!result.subcommand && COMMANDS[result.command]?.subcommands) {
       // Check if this is a subcommand
       const cmdSpec = COMMANDS[result.command];
-      if (cmdSpec.subcommands && arg in cmdSpec.subcommands) {
+      if (cmdSpec.subcommands && Object.prototype.hasOwnProperty.call(cmdSpec.subcommands, arg)) {
         result.subcommand = arg;
       } else {
         result.args.push(arg);
@@ -85,11 +104,26 @@ function parseArgs(argv: string[]): ParsedArgs {
   return result;
 }
 
+/** Commands read `userId` as well as `user-id`. */
+function withCamelCase(options: Record<string, unknown>): Record<string, unknown> {
+  const all = { ...options };
+  for (const [name, value] of Object.entries(options)) {
+    all[name.replace(/-([a-z0-9])/g, (_, letter: string) => letter.toUpperCase())] ??= value;
+  }
+  return all;
+}
+
 /**
  * Load and execute a command (lazy loading)
  */
 async function executeCommand(parsed: ParsedArgs): Promise<void> {
   const { command, subcommand, args, options } = parsed;
+
+  // `jobs remote --help` prints its own help.
+  if ((options.help || options.h) && validateCommand(command) && !(command === 'jobs' && subcommand === 'remote')) {
+    await (await loadCommand('help')).execute([command], withCamelCase(options));
+    return;
+  }
 
   // Validate command exists
   if (!validateCommand(command)) {
@@ -105,12 +139,12 @@ async function executeCommand(parsed: ParsedArgs): Promise<void> {
 
   // Lazy load the command module
   try {
-    const commandModule = await import(`./commands/${command}`);
+    const commandModule = await loadCommand(command);
     
     // Pass subcommand as first arg if present
     const commandArgs = subcommand ? [subcommand, ...args] : args;
     
-    await commandModule.execute(commandArgs, options);
+    await commandModule.execute(commandArgs, withCamelCase(options));
   } catch (error: unknown) {
     const cliError = normalizeError(error);
     const isJson = options.output === 'json' || options.json;
@@ -125,6 +159,21 @@ async function executeCommand(parsed: ParsedArgs): Promise<void> {
     }
     
     process.exit(cliError.exitCode);
+  }
+}
+
+/**
+ * Let Node keep the compiled form of what a command loads (Node 22.8+), so the
+ * next start does not compile the model client again. NODE_DISABLE_COMPILE_CACHE=1
+ * turns it off.
+ */
+function keepCompiledCode(): void {
+  try {
+    const { enableCompileCache } = (process.getBuiltinModule?.('node:module') ?? {}) as { enableCompileCache?: (dir: string) => unknown };
+    const cacheHome = process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache');
+    enableCompileCache?.(path.join(cacheHome, 'praisonai', 'compile'));
+  } catch {
+    // Only a speed-up.
   }
 }
 
@@ -147,6 +196,7 @@ async function main(): Promise<void> {
     return;
   }
 
+  keepCompiledCode();
   const parsed = parseArgs(argv);
   await executeCommand(parsed);
 }

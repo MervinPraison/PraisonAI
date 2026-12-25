@@ -33,7 +33,6 @@ from .sandbox_mixin import SandboxMixin
 from .message_steering import SteeringMixin
 from .skill_review import SkillReviewMixin
 from ..goal.loop import GoalLoopMixin
-from ..llm.error_classifier import is_hook_failure
 from ..llm.model_providers import DEFAULT_MODEL
 
 # Module-level logger for thread safety errors and debugging
@@ -235,7 +234,7 @@ if TYPE_CHECKING:
     from .protocols import MessageSteeringProtocol
 
 # Import structured error from central errors module
-from ..errors import BudgetExceededError
+from ..errors import BudgetExceededError, is_hook_failure
 
 # Import retry configuration
 from .retry_utils import RetryBackoffConfig
@@ -716,11 +715,11 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
             goal: Primary objective the agent aims to achieve.
             backstory: Background context shaping personality and decisions.
             instructions: Direct instructions (overrides role/goal/backstory). Recommended for simple agents.
-            llm: Model name string ("gpt-4o", "anthropic/claude-3-sonnet"), LLMConfig object, or custom LLM.
-                Can accept LLMConfig(model="gpt-4o", fallback_models=["claude-3-5-sonnet", "gpt-4o-mini"]).
+            llm: Model name string ("gpt-6-luna", "anthropic/claude-sonnet-4-5"), LLMConfig object, or custom LLM.
+                Can accept LLMConfig(model="gpt-6-luna", fallback_models=["anthropic/claude-sonnet-4-5"]).
                 Defaults to OPENAI_MODEL_NAME, then PRAISONAI_MODEL, then the
                 provider-aware walk / DEFAULT_MODEL (see ``_resolve_default_model``).
-            model: The model to use, e.g. "gpt-4o-mini" or "anthropic/claude-sonnet-4-5".
+            model: The model to use, e.g. "gpt-6-luna" or "anthropic/claude-sonnet-4-5".
                 Also accepts an LLMConfig object. This is the canonical name;
                 llm= is a deprecated alias for it. Passing both raises TypeError.
             base_url: Custom LLM endpoint URL (e.g., for Ollama). Kept separate for auth.
@@ -926,10 +925,10 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
                 "web_search": "moved into web=; use web=True (or web=WebConfig(search=True, fetch=False)).",
                 "max_iter": "moved into execution=; use execution=ExecutionConfig(max_iter=...).",
                 "temperature": (
-                    "set it on the model; use model={'model': 'gpt-4o-mini', 'temperature': ...} "
+                    "set it on the model; use model={'model': 'gpt-6-luna', 'temperature': ...} "
                     "(or pass temperature= to chat())."
                 ),
-                "max_tokens": "set it on the model; use model={'model': 'gpt-4o-mini', 'max_tokens': ...}.",
+                "max_tokens": "set it on the model; use model={'model': 'gpt-6-luna', 'max_tokens': ...}.",
                 "prompt_template": "moved into templates=; use templates=TemplateConfig(prompt=...).",
                 "response_template": "moved into templates=; use templates=TemplateConfig(response=...).",
                 "use_system_prompt": "moved into templates=; use templates=TemplateConfig(use_system_prompt=...).",
@@ -1958,7 +1957,7 @@ Your Role: {self.role}
 
         # Store user_id
         self.user_id = user_id or _DEFAULT_USER_ID
-        self._user_named = bool(user_id)
+        self._user_named, self._team_named_user = bool(user_id), False
         self.reasoning_steps = reasoning_steps
         self.plan_mode = plan_mode  # Read-only mode for planning
         self.planning = planning  # Enable planning mode
@@ -2717,6 +2716,7 @@ Your Role: {self.role}
         clone._llm_explicit = self._llm_explicit
         # Memory and knowledge are scoped to the user.
         clone.user_id, clone._user_named = self.user_id, self._user_named
+        clone._team_named_user = self._team_named_user
         # Team autonomy and runtime registration can change the live hook list.
         clone._verification_hooks = list(self._verification_hooks or [])
         plugin_owners = getattr(self, "_plugin_tool_owners", None)
@@ -3440,32 +3440,19 @@ Summary:"""
         LLM ``finish_reason``/refusal signal, ``"timeout"`` (the turn passed
         ``ExecutionConfig.max_execution_time`` or the ``run_autonomous``
         deadline), ``"planning_failed"`` (a planned turn failed), or ``"error"``. Lets CLI/CI callers
-        branch on the terminal reason instead of parsing a magic string. Reads
-        from whichever backend (OpenAI-native or LiteLLM) executed the last turn.
+        branch on the terminal reason instead of parsing a magic string.
         """
-        # OpenAI-native path records the finish-reason classification directly on
-        # the agent (see ``_extract_llm_response_content``); prefer it so a
-        # provider block/refusal isn't masked by a backend default of "completed".
+        # The OpenAI-native routes record their reason on the agent: agents share
+        # the client, whose own field may describe another agent's turn. Prefer it
+        # so a provider block/refusal isn't masked by a backend default of "completed".
         own = getattr(self, '_last_stop_reason', None)
         # Prefer a specific agent-owned provider block/refusal/truncation before
         # any backend fallback so a stale backend reason (e.g. ``max_steps``)
         # cannot mask the OpenAI-native classification recorded for this turn.
         if own and own != "completed":
             return own
-        # Read from the already-instantiated backends only. ``__openai_client``
-        # is the raw (name-mangled) attribute, never the lazy ``_openai_client``
-        # property, so this never triggers OpenAI client creation for
-        # LiteLLM-only agents.
-        for backend in (getattr(self, 'llm_instance', None),
-                        getattr(self, '_Agent__openai_client', None)):
-            if backend is None:
-                continue
-            reason = getattr(backend, '_last_stop_reason', None)
-            if reason and reason != "completed":
-                return reason
-        if own:
-            return own
-        return "completed"
+        reason = getattr(getattr(self, 'llm_instance', None), '_last_stop_reason', None)
+        return reason or own or "completed"
 
     @property
     def agent_id(self) -> str:
@@ -3561,6 +3548,8 @@ Summary:"""
             from ..tools.path_safety import read_filter
 
             def policy_hook(name, arguments):
+                if self._turn_is_over():  # code left behind by a cut turn may still be running
+                    return self._tool_not_started(name)["error"], arguments
                 if not self._is_bypass_mode():
                     deny = self._check_permission_manager_deny(name, arguments)
                     if isinstance(deny, dict):
@@ -3579,6 +3568,8 @@ Summary:"""
                 verdict = self._check_tool_policy_and_guardrails(name, arguments)
                 if isinstance(verdict, dict):
                     return verdict.get("error", "denied by policy"), arguments
+                if self._turn_is_over():  # the checks can take long
+                    return self._tool_not_started(name)["error"], arguments
                 # ``verdict`` is ``(None, rewritten_args)`` when allowed; hand the
                 # possibly-rewritten args back so the proxy dispatches with them.
                 _, rewritten = verdict
@@ -4254,10 +4245,12 @@ Summary:"""
                     with _deadline_scope(timeout_seconds and timeout_seconds - (time_module.time() - start_time)):
                         response = await self.achat(turn_prompt)
                 except Exception as e:
-                    # The run deadline cancels an overrunning turn; report it as a timeout.
+                    # The run deadline or max_execution_time cancels an overrunning turn; report
+                    # it as a timeout.
                     # A budget stop keeps its typed budget_exhausted result when a cap applies.
                     return _timeout_result(
-                        timeout_seconds, iterations, stage, actions_taken, start_time, started_at
+                        timeout_seconds, iterations, stage, actions_taken, start_time, started_at,
+                        turn_timed_out=isinstance(e, InterruptedError) and self.last_stop_reason == "timeout"
                     ) or (isinstance(e, BudgetExceededError) and self._autonomy_budget_result(
                         iterations, stage, actions_taken, start_time, started_at,
                         "", spend_baseline
@@ -5612,7 +5605,7 @@ Summary:"""
         
         Returns:
             The LLM model/instance being used by this agent.
-            - For standard models: returns the model string (e.g., "gpt-4o-mini")
+            - For standard models: returns the model string (e.g., "gpt-6-luna")
             - For custom LLM instances: returns the LLM instance object
             - For provider models: returns the LLM instance object
         """
@@ -5758,7 +5751,8 @@ Summary:"""
                 unsupported = [k for k in scope if f"unexpected keyword argument '{k}'" in str(e)]
                 if not unsupported:
                     raise
-            if unsupported == ["user_id"] and not self._user_named and self.user_id == _DEFAULT_USER_ID:
+            named = self._user_named or self._team_named_user
+            if unsupported == ["user_id"] and not named and self.user_id == _DEFAULT_USER_ID:
                 del scope["user_id"]  # nobody chose a user, so there is none to scope by
                 continue
             # Never retry with a wider scope than the caller's.

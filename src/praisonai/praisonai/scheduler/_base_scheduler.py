@@ -382,7 +382,7 @@ class _BaseAgentScheduler:
                     self._delivery_lock_obj = lock
         return lock
 
-    def _rerun_is_replay_safe(self) -> bool:
+    def _rerun_is_replay_safe(self, error: Optional[BaseException] = None) -> bool:
         """Whether a failed run may be re-executed from the top (Issue #6639).
 
         A scheduler retry re-runs the *whole* task, so if the agent carries a
@@ -392,7 +392,12 @@ class _BaseAgentScheduler:
         re-running would duplicate it. Such runs are surfaced as failures
         instead of silently retried. Undeclared tools keep the old behaviour;
         mark an idempotent tool ``restart_safe=True`` to keep it retryable.
+
+        ``error`` is what ended the run. An agent stopped by its own time limit or
+        a cancel is never run again: its tools may have run, and the limit is spent.
         """
+        if isinstance(error, InterruptedError):
+            return False
         agent = getattr(self, "agent", None)
         members = getattr(agent, "agents", None)
         agents = [agent] + (list(members) if isinstance(members, (list, tuple)) else [])

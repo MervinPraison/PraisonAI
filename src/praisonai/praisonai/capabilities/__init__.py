@@ -24,6 +24,8 @@ Capabilities:
 - a2a: Agent-to-agent gateway
 """
 
+import praisonaiagents.agent  # noqa: F401  (applies the project .env rule before litellm loads a .env)
+
 __all__ = [
     # Audio
     'transcribe',

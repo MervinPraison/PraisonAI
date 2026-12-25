@@ -713,8 +713,9 @@ def _process_task_result(agents_instance, context, agent_output):
     task_id = context.task_id
     executor_agent = context.executor_agent
     llm = context.llm
-    from ..agent.chat_mixin import _turn_counters, _turn_error
+    from ..agent.chat_mixin import _raise_if_cut, _turn_counters, _turn_error
     turns = (_turn_counters.get() or ((),))[-1]  # empty: a custom agent, or execute_task() called directly
+    _raise_if_cut(turns, executor_agent, agent_output)
     task._last_agent_error = None if agent_output is not None else (
         _turn_error(turns, executor_agent) if turns else getattr(executor_agent, "_last_error", None)
     )
@@ -1031,7 +1032,7 @@ class AgentTeam(SpawnAnnounceProtocol):
             from ..utils import warn_deprecated_param
             warn_deprecated_param(
                 "llm", since="1.0.0", removal="2.0.0", stacklevel=3,
-                alternative="use 'model' instead. Example: AgentTeam(agents=[...], model='gpt-4o-mini')")
+                alternative="use 'model' instead. Example: AgentTeam(agents=[...], model='gpt-6-luna')")
         if manager_llm is not None and manager_model is not None:
             raise TypeError(f"{type(self).__name__}() received both manager_llm= and manager_model=; "
                             "they are the same parameter. Pass only manager_model=.")
@@ -1259,9 +1260,9 @@ class AgentTeam(SpawnAnnounceProtocol):
         # Pass user_id and autonomy to each agent
         for agent in agents:
             agent.user_id = self.user_id
-            # An agent that named its user never searches knowledge without a user.
-            if hasattr(agent, "_user_named"):  # a member of another class may not have it
-                agent._user_named = _user_named or agent._user_named
+            # Once the agent or its team named a user, it never searches knowledge without one.
+            if hasattr(agent, "_team_named_user"):  # a member of another class may not have it
+                agent._team_named_user = _user_named
             # Propagate autonomy config to agents that don't already have it
             if self._autonomy is not None and self._autonomy is not False:
                 if not agent.autonomy_enabled:
@@ -2241,6 +2242,11 @@ class AgentTeam(SpawnAnnounceProtocol):
         from ..llm import LLMResponseError
         from ..llm.error_classifier import is_replay_unsafe_chain
 
+        if isinstance(exc, InterruptedError):
+            from ..agent.chat_mixin import _cut_by_limit, _run_is_over, _turn_counters
+            turns = (_turn_counters.get() or ((),))[-1]
+            if _cut_by_limit(turns, None, exc) and not _run_is_over():
+                return self._end_attempts(task, exc)  # the agent's own time limit
         if isinstance(exc, (BudgetExceededError, InterruptedError)):
             raise exc
 
@@ -3368,6 +3374,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         re-propagate (see ``_run_task_start_hook``).
         """
         self._task_variable_publications = None
+        self._team_stopped = False
         for task in self.tasks.values():
             task.status = "not started"
             task.result = task._last_error = None
@@ -3442,6 +3449,12 @@ class AgentTeam(SpawnAnnounceProtocol):
             if state.get("propagated"):
                 propagated[task_id] = task.variables
         self._propagated_variables = propagated
+
+    def _raise_if_stopped(self):
+        """Raise why a failed task stopped the last run; ``start()`` itself returns normally."""
+        if self._team_stopped:
+            errors = [t._last_error for t in self.tasks.values() if t.status == "failed" and t._last_error]
+            raise errors[0] if errors else RuntimeError("A failed task stopped the team.")
 
     def _build_batch_result(self, batch_id, items):
         """Aggregate per-item results into a batch summary dict.
@@ -3532,6 +3545,7 @@ class AgentTeam(SpawnAnnounceProtocol):
                         self.variables = {**base_variables, **item_vars}
                         self._reset_task_state_for_item()
                         result["output"] = self.start(output=output, **kwargs)
+                        self._raise_if_stopped()
                         result["success"] = True
                     except Exception as exc:  # noqa: BLE001
                         if on_error == "fail_fast":
@@ -3583,6 +3597,7 @@ class AgentTeam(SpawnAnnounceProtocol):
                         self.variables = {**base_variables, **item_vars}
                         self._reset_task_state_for_item()
                         result["output"] = await self.astart(**kwargs)
+                        self._raise_if_stopped()
                         result["success"] = True
                     except Exception as exc:  # noqa: BLE001
                         if on_error == "fail_fast":
@@ -5288,6 +5303,8 @@ class AgentTeam(SpawnAnnounceProtocol):
         
         # Execute sub-agent asynchronously using asyncio.create_task
         async def _aexecute_sub_agent():
+            from ..agent.tool_execution import leave_turn
+            leave_turn()  # it outlives the turn that spawned it
             try:
                 # Use agent's async start method
                 result = await agent.astart(str(task))

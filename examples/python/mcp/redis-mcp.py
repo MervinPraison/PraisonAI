@@ -8,7 +8,7 @@ redis_url = "redis://localhost:6379"
 redis_agent = Agent(
     instructions="""You are a helpful assistant that can interact with Redis.
     Use the available tools when relevant to manage Redis operations.""",
-    model="gpt-4o-mini",
+    model="gpt-6-luna",
     tools=MCP("npx -y @modelcontextprotocol/server-redis", args=[redis_url])
 )
 

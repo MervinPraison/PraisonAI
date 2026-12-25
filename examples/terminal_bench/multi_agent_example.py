@@ -14,7 +14,7 @@ The multi-agent approach is useful for Terminal-Bench tasks that benefit from:
 Usage:
     harbor run -d terminal-bench/terminal-bench-2 \
         --agent-import-path examples.terminal_bench.multi_agent_example:MultiAgentPraisonAI \
-        --model openai/gpt-4o-mini
+        --model openai/gpt-6-luna
 """
 
 import asyncio
@@ -102,7 +102,7 @@ class MultiAgentPraisonAI(BaseAgent):
                     "Consider potential issues and edge cases. "
                     "Output your plan as a numbered list of specific actions."
                 ),
-                model=self.model_name or "openai/gpt-4o-mini",
+                model=self.model_name or "openai/gpt-6-luna",
             )
             
             executor = Agent(
@@ -115,7 +115,7 @@ class MultiAgentPraisonAI(BaseAgent):
                     "If a step fails, try alternative approaches."
                 ),
                 tools=[bash_tool],
-                model=self.model_name or "openai/gpt-4o-mini", 
+                model=self.model_name or "openai/gpt-6-luna", 
             )
             
             verifier = Agent(
@@ -128,7 +128,7 @@ class MultiAgentPraisonAI(BaseAgent):
                     "If issues are found, suggest specific fixes."
                 ),
                 tools=[bash_tool],
-                model=self.model_name or "openai/gpt-4o-mini",
+                model=self.model_name or "openai/gpt-6-luna",
             )
 
             print(f"🚀 Multi-Agent PraisonAI starting: {instruction[:100]}...")
@@ -195,7 +195,7 @@ class MultiAgentPraisonAI(BaseAgent):
                 "framework": "praisonai-multi",
                 "agent_type": "multi-agent-team", 
                 "agents": [agent.name for agent in agents],
-                "model": self.model_name or "openai/gpt-4o-mini",
+                "model": self.model_name or "openai/gpt-6-luna",
                 "phases": ["planning", "execution", "verification"],
                 "tools_used": ["bash_tool"],
                 "result_summary": str(result.get("verification", ""))[:200],
@@ -253,14 +253,14 @@ class AgentTeamPraisonAI(BaseAgent):
             planner = Agent(
                 name="planner",
                 instructions="Create detailed execution plans for terminal tasks",
-                model=self.model_name or "openai/gpt-4o-mini"
+                model=self.model_name or "openai/gpt-6-luna"
             )
             
             executor = Agent(
                 name="executor",
                 instructions="Execute terminal commands based on plans",
                 tools=[bash_tool],
-                model=self.model_name or "openai/gpt-4o-mini"
+                model=self.model_name or "openai/gpt-6-luna"
             )
             
             # Create tasks
@@ -318,12 +318,12 @@ if __name__ == "__main__":
     print("# Multi-agent custom workflow")
     print("harbor run -d terminal-bench/terminal-bench-2 \\")
     print("  --agent-import-path examples.terminal_bench.multi_agent_example:MultiAgentPraisonAI \\")
-    print("  --model openai/gpt-4o-mini")
+    print("  --model openai/gpt-6-luna")
     print()
     print("# AgentTeam structured workflow")  
     print("harbor run -d terminal-bench/terminal-bench-2 \\")
     print("  --agent-import-path examples.terminal_bench.multi_agent_example:AgentTeamPraisonAI \\")
-    print("  --model openai/gpt-4o-mini")
+    print("  --model openai/gpt-6-luna")
     print()
     print("Benefits of multi-agent approach:")
     print("- Task decomposition and planning")

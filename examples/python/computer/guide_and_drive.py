@@ -45,7 +45,7 @@ def build_agent(*, mode: str = "guide", use_mock: bool = False, model: str | Non
         name="desktop-guide",
         role="Desktop Visual Guide",
         instructions=instructions,
-        model=model or os.getenv("PRAISONAI_MODEL", "gpt-4o-mini"),
+        model=model or os.getenv("PRAISONAI_MODEL", "gpt-6-luna"),
         tools=tools,
     )
 

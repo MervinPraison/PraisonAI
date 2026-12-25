@@ -66,7 +66,7 @@ Simpler than competitors • Type-safe • Zero-cost abstractions • Blazing fa
 │       │
 │       ├── praisonai-derive/     # Proc-macro crate
 │       │   ├── Cargo.toml
-│       │   └── src/lib.rs        # #[tool] attribute macro
+│       │   └── src/              # #[tool]: lib.rs, expand.rs, schema.rs
 │       │
 │       ├── praisonai-cli/        # CLI binary crate
 │       │   ├── Cargo.toml
@@ -116,7 +116,7 @@ Documentation site: the PraisonAIDocs repository, docs/rust/ (Mintlify)
 |--------|---------|-------|
 | `agent/` | `Agent`, `AgentBuilder`; the loop (`run.rs`), its controls (`controls.rs`), events, agent as a tool | Works |
 | `tools/` | `Tool`, `ToolRegistry`, `FunctionTool`; runtime half of `#[tool]` | Works |
-| `llm/` | `LlmProvider`, `OpenAiProvider`, `AnthropicProvider`, `GeminiProvider`, `MockLlmProvider`; the HTTP transport, also used by `embedding/` | Works |
+| `llm/` | `LlmProvider`, `OpenAiProvider` (Chat Completions), `OpenAiResponsesProvider`, `AnthropicProvider`, `GeminiProvider`, `MockLlmProvider`; the HTTP transport, also used by `embedding/` | Works |
 | `failover/` | `FailoverProvider`: several models or keys behind one `LlmProvider` | Works |
 | `sse.rs` | Event-stream parser for `llm/` and `mcp/` | Works |
 | `memory/` | `MemoryAdapter`, in-process conversation history | Works; no long-term backend |
@@ -372,10 +372,11 @@ pub struct Message {
     pub content: String,
     pub tool_call_id: Option<String>,
     pub tool_calls: Option<Vec<ToolCall>>,
+    pub reasoning_content: Option<String>,
 }
 ```
 
-An agent picks its provider with `provider_for(config)`: `anthropic/…` and `gemini/…` (or `google/…`) models use the vendor's own API, all others and every model behind a configured base URL use `OpenAiProvider`. A new model API is one file with a `Wire` (`llm/driver.rs`), which has the retries, deadlines and streaming.
+An agent picks its provider with `provider_for(config)`: `anthropic/…` and `gemini/…` (or `google/…`) models use the vendor's own API, and OpenAI's models at OpenAI itself use `OpenAiResponsesProvider`, because Chat Completions has no reasoning beside tools from GPT-5.4 on. Every model at another base URL, models of OpenAI without the Responses API, and a `max_tokens` below 16 use `OpenAiProvider`. Code that only wants "this model" calls `provider_for`; `OpenAiProvider::new` always means Chat Completions. The effort is sent only if it is set, so `gpt-6-luna` reasons beside tools at its default, `medium`; `OpenAiProvider` has to send `none` there, and both send `none` beside a custom temperature unless an effort is set. A new model API is one file with a `Wire` (`llm/driver.rs`), which has the retries, deadlines and streaming.
 
 `LlmConfig` (for all of them, or `AgentBuilder::llm_config`) has the model, key, base URL, sampling options, and:
 
@@ -384,6 +385,7 @@ An agent picks its provider with `provider_for(config)`: `anthropic/…` and `ge
 | `timeout` | 600 s | One attempt: the whole reply, or the headers of a stream |
 | `connect_timeout` | 10 s | Opening the connection |
 | `stream_idle_timeout` | 300 s | Silence between two chunks |
+| `http2` | false | Let the server choose HTTP/2, where calls share a connection |
 | `max_retries` | 2 | Repeats after rate limits, server errors, timeouts and lost connections |
 
 ### 4.7 Errors
@@ -737,6 +739,7 @@ praisonai/src/config.rs           # Inline tests
 praisonai/tests/*.rs                   # Integration tests, one binary per topic
 praisonai-cli/tests/*.rs               # Run the built binary against local servers
 praisonai/examples/real_agent_test.rs  # Real LLM run (needs OPENAI_API_KEY)
+praisonai/examples/openai_responses_check.rs  # Before a release: the Responses API (needs OPENAI_API_KEY)
 ```
 
 CI runs `cargo test --workspace` on Linux, macOS and Windows, and `cargo clippy -- -D warnings` for `praisonai-cli` and `praisonai-derive`, on every PR that touches `src/praisonai-rust/` (`.github/workflows/praisonai-rust-tests.yml`). `praisonai` still has Clippy warnings, so check there that you add none. CI does not run `cargo fmt --check`, because some files are not formatted; do not reformat them along with other changes.
@@ -792,19 +795,18 @@ cargo clippy
 # Login (one-time)
 cargo login <API_TOKEN>
 
-# Publish in dependency order
-cargo publish -p praisonai-derive
-# wait ~1 min
-cargo publish -p praisonai
-# wait ~1 min
-cargo publish -p praisonai-cli
+# Cargo orders the three crates and waits for each
+cargo publish --workspace --dry-run
+cargo publish --workspace
+# Stopped halfway? Leave out what is already published:
+cargo publish --workspace --exclude praisonai-derive
 ```
 
 ### 11.3 Version Bumping
 
-The version lives once, in `[workspace.package]` of the workspace `Cargo.toml`; the three crates use `version.workspace = true`. When releasing, bump it there and update the version of the `praisonai` and `praisonai-derive` dependencies wherever a crate names them, and in the README.
+The version lives once, in `[workspace.package]` of the workspace `Cargo.toml`; the three crates use `version.workspace = true`. When releasing, bump it there and update the version of the `praisonai` and `praisonai-derive` dependencies wherever a crate names them, and in the README. `praisonai` asks for exactly its own version of `praisonai-derive` (`=`). `CHANGELOG.md` names what users have to change.
 
-Code generated by `#[tool]` calls into `praisonai::tools::macro_support`. If that interface changes, bump the minor version (while below 1.0): Cargo would otherwise pair an older `praisonai` with the newer macro, and user code would not compile.
+Code generated by `#[tool]` calls into `praisonai::tools::macro_support`. If that interface changes, bump the minor version (while below 1.0). The exact requirement keeps the pair together, also in patch releases, so always publish both crates.
 
 ---
 
@@ -932,7 +934,7 @@ use praisonai::workflows::{AgentFlow, Route, Parallel, Loop, Repeat, Process, St
 use praisonai::tools::{Tool, ToolRegistry, ToolResult, ToolDefinition};
 
 // LLM
-use praisonai::llm::{AnthropicProvider, GeminiProvider, LlmProvider, LlmResponse, Message, MockLlmProvider, OpenAiProvider, Role};
+use praisonai::llm::{AnthropicProvider, GeminiProvider, LlmProvider, LlmResponse, Message, MockLlmProvider, OpenAiProvider, OpenAiResponsesProvider, Role};
 
 // Memory
 use praisonai::memory::{Memory, MemoryAdapter, ConversationHistory};
@@ -954,9 +956,10 @@ use praisonai::error::{Error, LlmErrorKind, Result};
 | Hooks, guardrails, approval in the loop | `praisonai/src/agent/controls.rs` |
 | Tool trait | `praisonai/src/tools/mod.rs` |
 | ToolRegistry | `praisonai/src/tools/mod.rs` |
-| #[tool] macro | `praisonai-derive/src/lib.rs` |
+| #[tool] macro | `praisonai-derive/src/expand.rs`, `schema.rs` |
 | LlmProvider | `praisonai/src/llm/mod.rs` |
 | OpenAiProvider | `praisonai/src/llm/openai.rs` |
+| OpenAiResponsesProvider | `praisonai/src/llm/responses/` |
 | AnthropicProvider | `praisonai/src/llm/anthropic.rs`, its schema rules in `anthropic/schema.rs` |
 | GeminiProvider | `praisonai/src/llm/gemini.rs` |
 | Provider for a model name | `praisonai/src/llm/route.rs` |
@@ -999,6 +1002,9 @@ What works is in the module table in section 3.1. Known gaps:
 | `GOOGLE_API_KEY`, `GEMINI_API_KEY` | API key for `GeminiProvider`; the first one set wins | Needed for Google itself |
 | `PRAISONAI_EMBEDDING_MODEL` | Embedding model, unless set in code | - |
 | `PRAISONAI_PLUGINS` | Plugins switch of the config loader in `parity/` | - |
+| `PRAISONAI_HOME` | Folder of the user's files for the config loader | `~/.praisonai` |
+| `MISTRAL_API_KEY` | API key for `OCRAgent` | - |
+| `DO_NOT_TRACK`, `PRAISONAI_TELEMETRY_DISABLED`, `PRAISONAI_DISABLE_TELEMETRY`, `PRAISONAI_PERFORMANCE_DISABLED` | Each turns telemetry off | - |
 | `PRAISONAI_JOBS_API_KEY` | CLI only: key for `jobs` | - |
 | `RUST_LOG` | CLI log filter; logs go to stderr | `warn`, or debug for this project with `-v` |
 

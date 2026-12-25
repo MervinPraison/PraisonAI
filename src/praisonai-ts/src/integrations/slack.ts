@@ -4,6 +4,10 @@
  * Provides Slack bot adapters for building AI-powered Slack bots.
  */
 
+import * as crypto from 'crypto';
+import { optionalImport } from '../utils/optional-import';
+import { setHidden } from '../utils/hidden';
+
 export interface SlackConfig {
   /** Slack Bot Token (xoxb-...) */
   botToken: string;
@@ -96,14 +100,14 @@ export function createSlackBot(config: SlackConfig): SlackBot {
 }
 
 export class SlackBot {
-  private config: SlackConfig;
+  private config!: SlackConfig;
   private messageHandler?: (message: SlackMessage) => Promise<SlackResponse | null>;
   private mentionHandler?: (message: SlackMessage) => Promise<SlackResponse | null>;
   private reactionHandler?: (event: any) => Promise<void>;
   private boltApp: any = null;
 
   constructor(config: SlackConfig) {
-    this.config = config;
+    setHidden(this, { config });
   }
 
   /**
@@ -138,7 +142,7 @@ export class SlackBot {
 
     try {
       // @ts-ignore - Optional dependency
-      const { App } = await import('@slack/bolt');
+      const { App } = await optionalImport<any>('@slack/bolt', () => import('@slack/bolt'), { neededBy: 'SlackBot' });
       
       this.boltApp = new App({
         token: this.config.botToken,
@@ -205,10 +209,7 @@ export class SlackBot {
 
       return this.boltApp;
     } catch (error: any) {
-      throw new Error(
-        `Failed to initialize Slack Bolt: ${error.message}. ` +
-        'Install with: npm install @slack/bolt'
-      );
+      throw new Error(`Failed to initialize Slack Bolt: ${error.message}`);
     }
   }
 
@@ -266,8 +267,13 @@ export class SlackBot {
   }
 }
 
+/** Slack asks receivers to ignore requests more than five minutes old. */
+const SLACK_MAX_AGE_SECONDS = 60 * 5;
+
 /**
- * Verify Slack request signature.
+ * Verify Slack request signature. Returns false, and never throws, for a
+ * missing or malformed value, a wrong signature, or a timestamp more than five
+ * minutes away from this machine's clock.
  */
 export function verifySlackSignature(
   signingSecret: string,
@@ -275,15 +281,16 @@ export function verifySlackSignature(
   timestamp: string,
   body: string
 ): boolean {
-  const crypto = require('crypto');
+  if (!signingSecret || typeof signature !== 'string' || !/^\d+$/.test(String(timestamp))) return false;
+  if (Math.abs(Date.now() / 1000 - Number(timestamp)) > SLACK_MAX_AGE_SECONDS) return false;
+
   const baseString = `v0:${timestamp}:${body}`;
   const hmac = crypto.createHmac('sha256', signingSecret);
   hmac.update(baseString);
   const computedSignature = `v0=${hmac.digest('hex')}`;
-  return crypto.timingSafeEqual(
-    Buffer.from(signature),
-    Buffer.from(computedSignature)
-  );
+  const received = Buffer.from(signature);
+  const expected = Buffer.from(computedSignature);
+  return received.length === expected.length && crypto.timingSafeEqual(received, expected);
 }
 
 /**

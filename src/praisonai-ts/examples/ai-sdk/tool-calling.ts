@@ -75,7 +75,7 @@ function executeTool(name: string, args: Record<string, unknown>): string {
 async function main() {
   console.log('AI SDK Tool Calling Example\n');
 
-  const backend = createAISDKBackend('openai/gpt-4o-mini', {
+  const backend = createAISDKBackend('openai/gpt-6-luna', {
     timeout: 30000,
   });
 

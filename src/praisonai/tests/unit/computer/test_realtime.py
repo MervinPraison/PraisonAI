@@ -6,6 +6,9 @@ import array
 import asyncio
 import base64
 import json
+import sys
+from types import SimpleNamespace
+
 import pytest
 
 from praisonaiagents.agent.protocols import RealtimeSessionProtocol
@@ -138,6 +141,65 @@ class TestGeminiLiveSession:
 
 
 class TestOpenAIRealtimeSession:
+    @pytest.mark.parametrize(
+        "config, beta",
+        [
+            ({}, False),
+            ({"model": "gpt-realtime-2.1"}, False),
+            ({"model": "gpt-4o-realtime-preview"}, True),
+            ({"endpoint": "wss://voice.example.com/v1/realtime", "model": "my-model"}, True),
+            ({"endpoint": "wss://openai.com.example.com/v1/realtime", "model": "my-model"}, True),
+            ({"endpoint": "wss://voice.example.com/v1/realtime"}, False),
+        ],
+    )
+    def test_ga_and_beta_wire_protocol(self, monkeypatch, config, beta) -> None:
+        connects = []
+
+        async def connect(url, additional_headers):
+            connects.append((url, additional_headers))
+            return _FakeTransport()
+
+        monkeypatch.setitem(sys.modules, "websockets", SimpleNamespace(connect=connect))
+        session = OpenAIRealtimeSession(OpenAIRealtimeConfig(api_key="sk-test", **config))
+        asyncio.run(session._open_websocket())
+        update = session.build_session_update()["session"]
+
+        url, headers = connects[0]
+        assert url.endswith(f"?model={session.config.model}")
+        assert headers["Authorization"] == "Bearer sk-test"
+        if beta:
+            assert headers["OpenAI-Beta"] == "realtime=v1"
+            assert update == {
+                "modalities": ["audio", "text"],
+                "voice": "alloy",
+                "input_audio_format": "pcm16",
+                "output_audio_format": "pcm16",
+            }
+        else:
+            assert "OpenAI-Beta" not in headers
+            pcm = {"type": "audio/pcm", "rate": 24000}
+            assert update == {
+                "type": "realtime",
+                "output_modalities": ["audio"],
+                "audio": {"input": {"format": pcm}, "output": {"format": pcm, "voice": "alloy"}},
+            }
+
+    @pytest.mark.parametrize("prefix", ["response.output_", "response."])
+    def test_ga_and_beta_server_events(self, prefix) -> None:
+        session = OpenAIRealtimeSession(transport=_FakeTransport())
+        received = []
+        session.on_event(received.append)
+
+        async def scenario() -> None:
+            await session.handle_server_event({"type": f"{prefix}audio.delta", "delta": "AAA="})
+            await session.handle_server_event({"type": f"{prefix}audio_transcript.delta", "delta": "hi"})
+            await session.handle_server_event({"type": f"{prefix}text.delta", "delta": "there"})
+
+        asyncio.run(scenario())
+        assert [(e.kind, e.audio_bytes or e.text) for e in received] == [
+            ("audio", b"\x00\x00"), ("text", "hi"), ("text", "there")
+        ]
+
     def test_ring_eviction_delete_barge_in_rollover_and_tools(self) -> None:
         now = [0.0]
         transport = _FakeTransport()

@@ -81,7 +81,9 @@ class Bot:
         platform: Platform name ("telegram", "discord", "slack", "whatsapp").
         agent: Agent, AgentTeam, or AgentFlow to power the bot.
         token: Explicit token. Falls back to env var ``{PLATFORM}_BOT_TOKEN``.
-        config: Optional BotConfig override.
+        config: Optional BotConfig override. Access settings passed next to it
+            (``allowed_users``, ``blocklist``, ``admin_users``, ...) are applied
+            on top of it; user lists and blocklists add up.
         transport: Optional out-of-process relay transport (Issue #2485). When
             provided, the platform connection is owned by a separate connector
             process and relayed in, so the gateway needs no public inbound port
@@ -131,6 +133,9 @@ class Bot:
         # Spliced into the adapter session in ``_build_adapter`` (same duck-typed
         # post-construction pattern as ``identity_resolver``).
         self._delivery_router: Optional[Any] = None
+        # Issue #7863: optional account label set by BotOS when multiple bots
+        # share one platform; transferred into lazily built/reconnected sessions.
+        self._account: Optional[str] = None
 
         # Issue #2454: optional gateway-wide inbound admission gate, set by the
         # owning BotOS so the adapter's ``_session`` enforces the concurrency
@@ -207,12 +212,12 @@ class Bot:
         return apply_bot_smart_defaults(agent, self._config, session_key=session_key)
 
     def _adapter_config(self) -> Optional[Any]:
-        """The given config, else one built from the channel's access settings."""
-        from ._channel_access import channel_access_kwargs
+        """The given config with the channel's access settings, else one built from them."""
+        from ._channel_access import channel_access_kwargs, with_access
 
-        access = channel_access_kwargs(self._kwargs) if self._config is None else {}
-        if not access:
-            return self._config
+        access = channel_access_kwargs(self._kwargs)
+        if self._config is not None or not access:
+            return with_access(self._config, access)
         from praisonaiagents.bots import BotConfig
 
         return BotConfig(token=self.token, **access)
@@ -259,7 +264,7 @@ class Bot:
             init_kwargs["agent"] = agent
         config = self._adapter_config()
         if config is not None:
-            if config is self._config or accepts(adapter_cls, "config"):
+            if self._config is not None or accepts(adapter_cls, "config"):
                 init_kwargs["config"] = config
             else:
                 logger.warning(
@@ -336,6 +341,16 @@ class Bot:
         rather than silently dropping admission control, delivery routing, and
         cross-platform turn locking.
         """
+        # Issue #7863: transfer account provenance onto freshly built/reconnected
+        # sessions before the early-return check so even standalone named bots
+        # preserve SessionSource.account.
+        if self._account:
+            _sess = getattr(adapter, "_session", None) or getattr(
+                adapter, "_session_mgr", None
+            )
+            if _sess is not None and hasattr(_sess, "_account"):
+                _sess._account = self._account
+
         # Nothing to inject — leave the adapter exactly as constructed. Checked
         # first (before any import) so the no-seams path stays a pure no-op and
         # never depends on the core version.
@@ -475,6 +490,10 @@ class Bot:
 
         self._adapter = self._build_adapter()
         self._is_running = True
+        if self._identity_resolver is not None:
+            from ._session import warn_unlinked_memories
+
+            warn_unlinked_memories(self._agent)
 
         if not self._supervision_enabled():
             await self._adapter.start()

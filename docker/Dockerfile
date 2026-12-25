@@ -13,12 +13,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Create praison config directory
 RUN mkdir -p /root/.praison
 
-# Install Python packages (using latest versions)
-# Note: praisonai is installed from PyPI - remove version pin to use latest available
+# Install Python packages (praisonai from PyPI: the latest, or PRAISONAI_VERSION)
+# The release build names the version. Without it, a cached layer keeps an old one.
+ARG PRAISONAI_VERSION=
 RUN pip install --no-cache-dir \
     flask \
-    praisonai \
-    "praisonai[api]" \
+    "praisonai[api]${PRAISONAI_VERSION:+==$PRAISONAI_VERSION}" \
     gunicorn \
     markdown
 

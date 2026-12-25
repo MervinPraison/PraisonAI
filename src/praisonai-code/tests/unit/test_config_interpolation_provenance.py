@@ -9,8 +9,11 @@ Covers the two remaining wrapper-config gaps:
 """
 
 import os
+import time
+from pathlib import Path
 
 import pytest
+import yaml
 
 from praisonai_code.cli.utils.env_utils import interpolate
 from praisonai_code.cli.configuration.resolver import ConfigResolver
@@ -260,3 +263,71 @@ def test_flatten_skips_empty_dicts(tmp_path):
     assert "a" not in flat  # empty dict is not a leaf
     assert flat["b.c"] == 1
     assert flat["d"] == 2
+
+
+def test_interpolate_gives_each_yaml_alias_its_own_copy(monkeypatch):
+    monkeypatch.setenv("MY_TOKEN", "secret123")
+    result = interpolate(yaml.safe_load("a: &x {t: ['${MY_TOKEN}']}\nb: *x\nc: [*x, *x]"))
+    result["a"]["t"].append("added")
+    assert result["b"] == {"t": ["secret123"]} and result["c"] == [{"t": ["secret123"]}] * 2
+    assert "&id" not in yaml.dump(result)
+
+
+def test_config_show_writes_yaml_aliases_out_in_full(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+    from praisonai_code.cli.commands.config import app
+
+    (tmp_path / ".praisonai").mkdir()
+    (tmp_path / ".praisonai" / "config.yaml").write_text(
+        "permissions: {rules: &r [{pattern: 'bash:*', action: deny}], again: *r}\n")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    monkeypatch.setattr("praisonai_code.cli.configuration.resolver._default_resolver", None)
+    monkeypatch.chdir(tmp_path)
+    result = CliRunner().invoke(app, ["show"])
+    assert result.exit_code == 0 and result.output.count("pattern: bash:*") == 2
+    assert "&id" not in result.output
+
+
+def test_interpolate_keeps_a_value_that_contains_itself(monkeypatch):
+    monkeypatch.setenv("MY_TOKEN", "secret123")
+    result = interpolate(yaml.safe_load("a: &x {t: ['${MY_TOKEN}'], self: *x, list: &l [*x, *l]}\nb: *x"))
+    for node in (result["a"], result["b"]):
+        assert node["t"] == ["secret123"] and node["self"] is node
+        assert node["list"][0] is node and node["list"][1] is node["list"]
+    assert result["a"] is not result["b"]
+
+
+def test_interpolate_limits_how_far_yaml_aliases_expand(monkeypatch):
+    """Aliases of aliases double the size at each level; past the limit they stay shared."""
+    monkeypatch.setenv("MY_TOKEN", "secret123")
+    levels = ["l0: &l0 ['${MY_TOKEN}']"] + [f"l{i}: &l{i} [*l{i - 1}, *l{i - 1}]" for i in range(1, 60)]
+    start = time.process_time()
+    result = interpolate(yaml.safe_load("\n".join(levels)))
+    assert time.process_time() - start < 10  # generous; well under a second
+    assert result["l2"] == [[["secret123"]] * 2] * 2
+    value = result["l59"]
+    for _ in range(59):
+        value = value[1]
+    assert value == ["secret123"]
+
+
+def test_interpolate_reads_a_file_once_for_all_yaml_aliases(tmp_path, monkeypatch):
+    reads = []
+    read_text = Path.read_text
+    monkeypatch.setattr(Path, "read_text", lambda self, *a, **k: reads.append(self) or read_text(self, *a, **k))
+    (tmp_path / "prompt.txt").write_text("one")
+    config = yaml.safe_load("a: &x ['{file:prompt.txt}']\nb: [*x, *x, *x]")
+    result = interpolate(config, base_dir=tmp_path)
+    assert result == {"a": ["one"], "b": [["one"]] * 3} and len(reads) == 1
+    assert result["b"][0] is not result["b"][1]
+    (tmp_path / "prompt.txt").write_text("two")
+    assert interpolate(config, base_dir=tmp_path)["a"] == ["two"]
+
+
+def test_interpolate_reads_unclosed_directives_once(monkeypatch):
+    monkeypatch.delenv("UNSET_X", raising=False)
+    text = "${" * 200_000
+    start = time.process_time()
+    assert interpolate("${UNSET_X} {" + text) == "${UNSET_X} {" + text
+    assert time.process_time() - start < 10  # generous; well under a second

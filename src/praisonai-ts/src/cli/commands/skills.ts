@@ -20,8 +20,9 @@ export async function execute(args: string[], options: SkillsOptions): Promise<v
   const outputFormat = options.json ? 'json' : (options.output || 'pretty');
 
   try {
-    const searchPath = actionArgs[0] || '.';
-    const manager = createSkillManager({ paths: [searchPath] });
+    const searchPath = action === 'list' || action === 'discover' ? actionArgs[0] : undefined;
+    const manager = createSkillManager({ paths: searchPath ? [searchPath] : ['.', './skills'] });
+    if (action === 'list' || action === 'info') await manager.discover();
 
     switch (action) {
       case 'list':
@@ -61,7 +62,7 @@ async function listSkills(manager: SkillManager, outputFormat: string): Promise<
   } else {
     await pretty.heading('Available Skills');
     if (skills.length === 0) {
-      await pretty.info('No skills loaded');
+      await pretty.info('No skills found');
       await pretty.dim('Run "praisonai-ts skills discover <path>" to discover skills');
     } else {
       for (const skill of skills) {
@@ -137,6 +138,7 @@ async function validateSkill(manager: SkillManager, args: string[], outputFormat
       if (result.valid) {
         await pretty.success(`Skill is valid: ${skillPath}`);
       } else {
+        process.exitCode = EXIT_CODES.RUNTIME_ERROR;
         await pretty.error(`Skill validation failed: ${skillPath}`);
         if (result.errors) {
           for (const err of result.errors) {
@@ -202,7 +204,7 @@ async function showHelp(outputFormat: string): Promise<void> {
   const help = {
     command: 'skills',
     subcommands: [
-      { name: 'list', description: 'List loaded skills' },
+      { name: 'list', description: 'List skills in ./skills, .praison/skills and .claude/skills' },
       { name: 'discover <path>', description: 'Discover skills in directory' },
       { name: 'validate <path>', description: 'Validate a skill' },
       { name: 'info <name>', description: 'Show skill information' },
