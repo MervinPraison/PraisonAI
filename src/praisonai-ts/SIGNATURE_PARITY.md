@@ -99,7 +99,7 @@ TS-only members: `config`, `outputSchema`?, `outputSchemaName`?, `verbose`?, `st
 
 ### `AgentTeam.__init__`
 
-- Python: `src/praisonai-agents/praisonaiagents/agents/agents.py:964`
+- Python: `src/praisonai-agents/praisonaiagents/agents/agents.py:955`
 - TypeScript: `src/praisonai-ts/src/agent/team.ts:121` (ctor `src/praisonai-ts/src/agent/team.ts:477`)
 - Python aliases: PraisonAIAgents, Agents
 - Counts: 24 python params: 20 exact, 4 camelCase, 0 alias, 0 flattened, 0 missing; 1 mismatches; 1 waived; 3 TS-only of 27
@@ -208,7 +208,7 @@ TS-only members: `expectedOutput`?, `dependencies`?
 
 ### `Agent.start`
 
-- Python: `src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1188`
+- Python: `src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1226`
 - TypeScript: `src/praisonai-ts/src/agent/simple.ts:1780`
 - Counts: 1 python params: 1 exact, 0 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 22 TS-only of 23
 
@@ -220,7 +220,7 @@ TS-only members: `previousResult`?, `onToken`?, `signal`?, `onEvent`?, `options`
 
 ### `Agent.chat`
 
-- Python: `src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5561`
+- Python: `src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5589`
 - TypeScript: `src/praisonai-ts/src/agent/simple.ts:2683`
 - Counts: 17 python params: 7 exact, 9 camelCase, 1 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 4 TS-only of 21
 
@@ -248,7 +248,7 @@ TS-only members: `previousResult`?, `options`?, `output`?, `returnOutcome`?
 
 ### `AgentTeam.start`
 
-- Python: `src/praisonai-agents/praisonaiagents/agents/agents.py:3120`
+- Python: `src/praisonai-agents/praisonaiagents/agents/agents.py:3111`
 - TypeScript: `src/praisonai-ts/src/agent/team.ts:1542`
 - Counts: 3 python params: 2 exact, 1 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 4 TS-only of 7
 
