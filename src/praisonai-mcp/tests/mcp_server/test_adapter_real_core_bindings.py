@@ -229,6 +229,17 @@ def test_video_tool_shows_the_google_setup_message(isolated_registry, monkeypatc
     assert "pip install google-auth" in answer
 
 
+def test_video_tool_default_model_matches_core(isolated_registry):
+    import inspect
+
+    from praisonai_mcp.mcp_server.adapters import extended_capabilities
+    from praisonaiagents import VideoAgent
+
+    extended_capabilities.register_extended_capability_tools()
+    tool = _tool(isolated_registry, "praisonai.videos.generate")
+    assert inspect.signature(tool).parameters["model"].default == VideoAgent.DEFAULT_MODEL
+
+
 def test_generators_signatures_accept_adapter_args():
     """AgentsGenerator needs config_list; AutoGenerator takes pattern in ctor."""
     pytest.importorskip("praisonai")

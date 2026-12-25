@@ -471,6 +471,7 @@ class TestVideoAgentUnsupportedBackend:
     def test_missing_google_package_names_the_install(self):
         """LiteLLM only says "No module named 'google'" for the Vertex AI default."""
         from praisonaiagents import VideoAgent
+        from praisonaiagents.errors import PraisonAIError
 
         def raise_missing(**kwargs):
             raise RuntimeError("APIConnectionError: No module named 'google'")
@@ -478,8 +479,14 @@ class TestVideoAgentUnsupportedBackend:
         agent = VideoAgent(verbose=False)
         agent._litellm_video = {"video_generation": raise_missing}
 
-        with pytest.raises(ImportError, match="pip install google-auth"):
+        with pytest.raises(ImportError, match="pip install google-auth") as raised:
             agent.generate("short test clip")
+        assert isinstance(raised.value, PraisonAIError)
+
+    def test_other_google_package_is_not_called_a_sign_in_problem(self):
+        from praisonaiagents.agent.video_agent import google_setup_error
+
+        assert google_setup_error(RuntimeError("No module named 'googleapiclient'")) is None
 
     def test_unrelated_error_is_not_masked(self):
         """A normal provider error (e.g. auth) must propagate unchanged."""

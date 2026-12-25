@@ -13,6 +13,7 @@ import os
 import time
 import logging
 from praisonaiagents._logging import get_logger
+from praisonaiagents.errors import PraisonAIError
 import asyncio
 import warnings
 from dataclasses import dataclass, field
@@ -80,14 +81,19 @@ class VideoConfig:
         }
 
 
-def google_auth_hint(error: Exception) -> Optional[str]:
-    """What to install when LiteLLM cannot sign in to Vertex AI, else None.
+class VideoProviderSetupError(ImportError, PraisonAIError):
+    """The chosen video provider needs a package that is not installed."""
+
+
+def google_setup_error(error: Exception) -> Optional[VideoProviderSetupError]:
+    """The error to raise when LiteLLM cannot sign in to Vertex AI, else None.
 
     LiteLLM reports the missing package only as "No module named 'google'".
     """
-    if "No module named 'google" not in str(error):
+    text = str(error)
+    if "No module named 'google'" not in text and "No module named 'google.auth" not in text:
         return None
-    return (
+    return VideoProviderSetupError(
         "Vertex AI models need Google's sign-in package: pip install google-auth. "
         "Then set GOOGLE_APPLICATION_CREDENTIALS and VERTEXAI_PROJECT, or name "
         "another video model."
@@ -340,9 +346,9 @@ class VideoAgent:
         # ("video generation is not supported for <provider>") so a working
         # backend rejecting a bad request (e.g. "video size is not supported")
         # is NOT misclassified as a missing backend and left to propagate.
-        hint = google_auth_hint(error)
-        if hint:
-            raise ImportError(hint) from error
+        setup_error = google_setup_error(error)
+        if setup_error:
+            raise setup_error from error
         message = str(error).lower()
         if "video generation is not supported" in message:
             supported = ", ".join(self.SUPPORTED_MODEL_HINTS)

@@ -57,13 +57,13 @@ def _build_call_kwargs(
 
 def _raise_if_google_auth_missing(error: Exception) -> None:
     try:
-        from praisonaiagents.agent.video_agent import google_auth_hint
+        from praisonaiagents.agent.video_agent import google_setup_error
     except ImportError:  # praisonaiagents 1.10.0 and older
         return
 
-    hint = google_auth_hint(error)
-    if hint:
-        raise ImportError(hint) from error
+    setup_error = google_setup_error(error)
+    if setup_error:
+        raise setup_error from error
 
 
 def video_generate(
