@@ -12,6 +12,7 @@ import io
 import pytest
 
 from praisonai_mcp.mcp_server.cli import MCPServerCLI
+from praisonai_mcp.mcp_server.recipe_cli import RecipeMCPCLI
 
 
 class _Cp1252Stream(io.StringIO):
@@ -90,12 +91,13 @@ def test_doctor_json_has_no_unicode_symbols(monkeypatch):
         assert symbol not in out
 
 
-def test_print_success_ascii_marker_is_literal(monkeypatch):
+@pytest.mark.parametrize("cli_class", [MCPServerCLI, RecipeMCPCLI])
+def test_print_success_ascii_marker_is_literal(monkeypatch, cli_class):
     """The ASCII fallback marker must render literally, not as Rich markup."""
     stream = _Cp1252Stream()
     monkeypatch.setattr("sys.stdout", stream)
 
-    cli = MCPServerCLI()
+    cli = cli_class()
     assert cli._supports_unicode() is False
     cli._print_success("ready to run")
 

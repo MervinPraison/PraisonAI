@@ -27,8 +27,9 @@ heavy dependencies and no import-time cost — it is lazy-imported by callers.
 
 from __future__ import annotations
 
+import json
 import os
-from typing import Optional
+from typing import Any, Optional
 
 from praisonaiagents._logging import get_logger
 
@@ -573,3 +574,44 @@ def connect(
     except Exception as exc:  # never let hardening break connection creation
         logger.debug("Journal-mode hardening skipped for %s: %s", db_path, exc)
     return conn
+
+
+def open_run_db(db_path: Optional[str], default_name: str):
+    """Open a run store's database and return ``(path, connection)``.
+
+    ``None`` means ``default_name`` in the runs folder. Unlike :func:`connect`,
+    the journal mode is left as it is where the filesystem refuses WAL.
+    """
+    import sqlite3
+
+    if db_path is None:
+        from ..paths import get_runs_dir
+
+        db_path = str(get_runs_dir() / default_name)
+    in_memory = db_path == ":memory:"
+    parent = "" if in_memory else os.path.dirname(db_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+    conn = sqlite3.connect(db_path, check_same_thread=False, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    # Wait (instead of failing fast) when another process/connection holds a
+    # write lock; overlapping gateway processes share one file.
+    conn.execute("PRAGMA busy_timeout = 5000")
+    # WAL lets readers and a writer proceed concurrently and improves crash
+    # durability. Skip for in-memory DBs where it is a no-op.
+    if not in_memory:
+        try:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
+        except sqlite3.OperationalError:
+            pass
+    return db_path, conn
+
+
+def dump_json(value: Any) -> str:
+    """Serialise ``value`` to JSON, turning non-JSON-native values into text."""
+    try:
+        return json.dumps(value)
+    except (TypeError, ValueError):
+        return json.dumps(value, default=str)

@@ -229,6 +229,44 @@ def test_video_tool_shows_the_google_setup_message(isolated_registry, monkeypatc
     assert "pip install google-auth" in answer
 
 
+_EXTENDED = {  # tool prefix -> what it calls itself when the wrapper is missing
+    "files": "File operations", "batches": "Batch operations",
+    "vector_stores": "Vector store operations", "ocr": "OCR", "assistants": "Assistants",
+    "fine_tuning": "Fine-tuning", "a2a": "A2A", "containers": "Containers",
+    "skills": "Skills", "realtime": "Realtime", "videos": "Video generation",
+}
+
+
+def test_extended_tools_answer_every_failure_as_text(isolated_registry, monkeypatch):
+    import inspect
+
+    from praisonai_mcp.mcp_server.adapters import extended_capabilities
+
+    extended_capabilities.register_extended_capability_tools()
+    tools = isolated_registry._tool_registry.list_all()
+    assert len(tools) == 27
+    for tool in tools:
+        parameters = inspect.signature(tool.handler).parameters
+        required = [n for n, p in parameters.items() if p.default is p.empty]
+        assert list(tool.input_schema["properties"]) == list(parameters)
+        assert tool.input_schema.get("required", []) == required
+        arguments = {name: "v" for name in required}
+
+        def missing(name):
+            raise ImportError(name)
+
+        def broken(**kwargs):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(extended_capabilities, "_cap", missing)
+        what = _EXTENDED[tool.name.split(".")[1]]
+        assert tool.handler(**arguments) == f"Error: {what} not available"
+        monkeypatch.setattr(extended_capabilities, "_cap", lambda name: broken)
+        assert tool.handler(**arguments) == "Error: boom"
+        with pytest.raises(TypeError, match="unexpected keyword argument 'nope'"):
+            tool.handler(**arguments, nope=1)
+
+
 def test_video_tool_default_model_matches_core(isolated_registry):
     import inspect
 

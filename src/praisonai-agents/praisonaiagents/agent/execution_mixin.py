@@ -2458,10 +2458,12 @@ Write the complete compiled report:"""
             # and mask the original failure.
             breaker_saw_outcome = {"done": False}
             breaker = None
+            bind_target, call_arguments = func, arguments
 
             try:
                 method_name = _class_tool_method(func)
                 if method_name:
+                    bind_target = None  # a constructor that fails says nothing about the arguments
                     call_target = getattr(func, method_name)
                 elif isinstance(func, BaseTool):
                     call_target = func.run
@@ -2527,9 +2529,11 @@ Write the complete compiled report:"""
                     from ..trace.context_events import copy_context_to_callable
 
                     def call():
+                        nonlocal bind_target
                         # Construct class tools inside the worker and its timeout.
-                        target = getattr(func(), method_name) if method_name else call_target
-                        return target(**call_arguments)
+                        if method_name:
+                            bind_target = getattr(func(), method_name)
+                        return (bind_target if method_name else call_target)(**call_arguments)
 
                     async def _invoke_sync():
                         result = await _run_sync(copy_context_to_callable(call))
@@ -2896,8 +2900,14 @@ Write the complete compiled report:"""
                 # exception (timeouts/pool exhaustion also carry
                 # ``_praison_retryable`` but did not raise), so the retry loop can
                 # surface it as ToolExecutionError exactly like the sync path.
+                error = self._raised_call_error(e, function_name, func, bind_target, call_arguments)
+                error.pop("_praison_retryable")
+                # An external tool's error text is external too, as on the sync path.
+                # The retry type is read before the fence holds every field.
+                from ..tools.trust import wrap_if_external
                 return {
-                    **_raised_error(e, f"Error executing {function_name}: {str(e)}"),
+                    **wrap_if_external(function_name, error),
+                    "_praison_error_type": self._classify_error_type(error, None),
                     "_praison_retryable": retryable,
                     "_praison_raised": True,
                 }

@@ -25,6 +25,7 @@
 //! ```
 
 use crate::error::{Error, Result};
+use crate::sync;
 use async_trait::async_trait;
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
@@ -132,16 +133,7 @@ pub enum DisplayType {
 
 impl std::fmt::Display for DisplayType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            DisplayType::Interaction => write!(f, "interaction"),
-            DisplayType::SelfReflection => write!(f, "self_reflection"),
-            DisplayType::ToolCall => write!(f, "tool_call"),
-            DisplayType::Error => write!(f, "error"),
-            DisplayType::Generating => write!(f, "generating"),
-            DisplayType::Instruction => write!(f, "instruction"),
-            DisplayType::Reasoning => write!(f, "reasoning"),
-            DisplayType::Working => write!(f, "working"),
-        }
+        self.serialize(f)
     }
 }
 
@@ -519,15 +511,11 @@ static CALLBACK_REGISTRY: Lazy<RwLock<CallbackRegistry>> =
     Lazy::new(|| RwLock::new(CallbackRegistry::new()));
 
 fn read_registry() -> RwLockReadGuard<'static, CallbackRegistry> {
-    CALLBACK_REGISTRY
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
+    sync::read(&CALLBACK_REGISTRY)
 }
 
 fn write_registry() -> RwLockWriteGuard<'static, CallbackRegistry> {
-    CALLBACK_REGISTRY
-        .write()
-        .unwrap_or_else(PoisonError::into_inner)
+    sync::write(&CALLBACK_REGISTRY)
 }
 
 // =============================================================================
@@ -575,20 +563,12 @@ where
 }
 
 /// Alias for register_display_callback (consistent naming)
-pub fn add_display_callback<F>(display_type: DisplayType, callback: F)
-where
-    F: Fn(&DisplayEvent) + Send + Sync + 'static,
-{
-    register_display_callback(display_type, callback);
-}
+#[doc(inline)]
+pub use self::register_display_callback as add_display_callback;
 
 /// Alias for register_approval_callback (consistent naming)
-pub fn add_approval_callback<F>(callback: F)
-where
-    F: Fn(&str, &serde_json::Value, RiskLevel) -> ApprovalDecision + Send + Sync + 'static,
-{
-    register_approval_callback(callback);
-}
+#[doc(inline)]
+pub use self::register_approval_callback as add_approval_callback;
 
 /// Remove the approval callback. Every request that would reach it is denied
 /// until one is set again.

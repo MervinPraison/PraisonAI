@@ -130,22 +130,6 @@ class PostgresConversationStore(_SQLConversationStoreBase):
         """Override to include schema prefix."""
         return f"{self.schema}.{self.table_prefix}messages"
     
-    @property
-    def _sessions_ddl(self) -> str:
-        """Sessions table DDL without schema creation."""
-        return f"""
-            CREATE TABLE IF NOT EXISTS {self.sessions_table} (
-                session_id  {self._id_type} PRIMARY KEY,
-                user_id     {self._id_type},
-                agent_id    {self._id_type},
-                name        {self._id_type},
-                state       {self._json_type},
-                metadata    {self._json_type},
-                created_at  {self._float_type},
-                updated_at  {self._float_type}
-            )
-        """
-    
     def _create_tables(self) -> None:
         """Create schema and tables."""
         def create_schema_and_tables(conn):

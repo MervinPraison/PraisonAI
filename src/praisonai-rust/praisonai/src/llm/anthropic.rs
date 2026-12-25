@@ -2,20 +2,16 @@
 
 mod schema;
 
-use async_trait::async_trait;
 use serde_json::{json, Map, Value};
 
-use super::driver::{Driver, Fallback, StreamReader, Wire};
+use super::driver::{impl_provider, Driver, Fallback, StreamReader, Wire};
 use super::endpoint::Endpoint;
 use super::failure::{failure_from_error, find_error};
 use super::http::Service;
 use super::noted::{replay, Notes, Part};
-use super::reply::{invalid, PartialCall, Reply};
-use super::{
-    text_of, LlmConfig, LlmEvent, LlmEventStream, LlmProvider, LlmRequest, LlmResponse, Message,
-    Role, ToolCall, Usage,
-};
-use crate::error::{self, LlmErrorKind, LlmFailure};
+use super::reply::{invalid, refused, PartialCall, Reply};
+use super::{LlmConfig, LlmEvent, LlmRequest, LlmResponse, Message, Role, ToolCall, Usage};
+use crate::error::{LlmErrorKind, LlmFailure};
 use crate::tools::ToolDefinition;
 
 /// Claude, over Anthropic's Messages API
@@ -174,10 +170,10 @@ impl Wire for Messages {
         answer.usage.update(&body["usage"]);
         answer.complete()
     }
-}
 
-fn refused(message: impl Into<String>) -> LlmFailure {
-    LlmFailure::new(LlmErrorKind::InvalidRequest, message)
+    fn supports_output_schema(_: &LlmConfig, request: &LlmRequest<'_>) -> bool {
+        (request.output).is_none_or(|output| schema::for_claude(&output.schema).is_ok())
+    }
 }
 
 /// The model name without `anthropic/`, in any case, as routing reads it.
@@ -651,57 +647,15 @@ fn refusal(details: &Value) -> LlmFailure {
     failure
 }
 
-#[async_trait]
-impl LlmProvider for AnthropicProvider {
-    async fn chat(
-        &self,
-        messages: &[Message],
-        tools: Option<&[ToolDefinition]>,
-    ) -> error::Result<LlmResponse> {
-        self.respond(LlmRequest::new(messages, tools)).await
-    }
-
-    /// The text of [`chat_events`](LlmProvider::chat_events), piece by piece.
-    async fn chat_stream(
-        &self,
-        messages: &[Message],
-        tools: Option<&[ToolDefinition]>,
-    ) -> error::Result<Box<dyn futures::Stream<Item = error::Result<String>> + Send + Unpin>> {
-        Ok(text_of(self.chat_events(messages, tools).await?))
-    }
-
-    async fn chat_events(
-        &self,
-        messages: &[Message],
-        tools: Option<&[ToolDefinition]>,
-    ) -> error::Result<LlmEventStream> {
-        self.respond_events(LlmRequest::new(messages, tools)).await
-    }
-
-    async fn respond(&self, request: LlmRequest<'_>) -> error::Result<LlmResponse> {
-        self.0.respond(request).await
-    }
-
-    /// Returns once the first event has arrived. Failures before that point
-    /// are retried and returned here; later ones end the stream with an error.
-    async fn respond_events(&self, request: LlmRequest<'_>) -> error::Result<LlmEventStream> {
-        self.0.respond_events(request).await
-    }
-
+impl_provider!(AnthropicProvider {
     /// Not for schemas with keywords that Claude does not hold to.
-    fn supports_output_schema(&self, request: &LlmRequest<'_>) -> bool {
-        (request.output).is_none_or(|output| schema::for_claude(&output.schema).is_ok())
-    }
-
-    fn model(&self) -> &str {
-        &self.0.config.model
-    }
-}
+    supports_output_schema
+});
 
 #[cfg(test)]
 mod tests {
     use super::super::test_server::{Reply as Answered, TestServer};
-    use super::super::OutputSchema;
+    use super::super::{LlmProvider, OutputSchema};
     use super::*;
     use crate::error::Error;
     use futures::StreamExt;

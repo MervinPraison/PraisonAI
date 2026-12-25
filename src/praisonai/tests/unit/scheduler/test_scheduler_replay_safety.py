@@ -22,9 +22,21 @@ def _tool(name, restart_safe=None):
 def _agent(*tools):
     agent = Mock()
     agent.tools = list(tools)
-    agent.agents = None
+    agent.agents, agent._turns_in_flight = None, 0
     agent.start = Mock(side_effect=RuntimeError("boom"))
     return agent
+
+
+def _litellm_cut(agent, reason="timeout"):
+    """End a turn of the fake ``agent`` as the LiteLLM route does: reply with a notice and record it."""
+    from praisonaiagents.agent import chat_mixin
+    from praisonaiagents.agent.tool_execution import _active_turn_cancel
+
+    turn = chat_mixin._enter_turn(agent, SimpleNamespace(timed_out=reason == "timeout"))
+    notice = _active_turn_cancel.get()[2]["notice"] = f"Task interrupted: {reason}"
+    chat_mixin._exit_turn(agent, turn)
+    agent.last_stop_reason = "completed"  # another run on the shared agent has begun
+    return notice
 
 
 def _run_sync(agent, max_retries=3):
@@ -126,20 +138,21 @@ def test_failure_message_reports_actual_attempts():
     scheduler = AgentScheduler(agent, "task", on_failure=on_failure)
     with patch.object(scheduler._stop_event, "wait", return_value=False):
         scheduler._execute_with_retry(3)
-    on_failure.assert_called_once_with("Failed after 1 attempts")
+    on_failure.assert_called_once_with("Failed after 1 attempts: boom")
 
 
+@pytest.mark.parametrize("reason", ["timeout", "cancelled"])
 @pytest.mark.parametrize("route", ["native", "litellm", "litellm, caller-mode autonomy"])
-def test_a_stopped_agent_is_not_run_again(route):
+def test_a_stopped_agent_is_not_run_again(route, reason):
     """Out of its own time limit, or cancelled: its undeclared tools may have run too."""
     agent = _agent(_tool("lookup"))
     if route == "native":
-        agent.start.side_effect = InterruptedError("OpenAI request cancelled: timeout")
+        agent.start.side_effect = InterruptedError(f"OpenAI request cancelled: {reason}")
+    elif route == "litellm":
+        agent.start.side_effect = lambda task: _litellm_cut(agent, reason)
     else:
-        notice = "Task interrupted: timeout"
-        agent.start.side_effect, agent.start.return_value = None, notice if route == "litellm" else (
-            SimpleNamespace(success=True, completion_reason="caller_mode", output=notice))
-        agent.last_stop_reason = "timeout"
+        agent.start.side_effect = lambda task: SimpleNamespace(
+            success=True, completion_reason="caller_mode", output=_litellm_cut(agent, reason))
     assert _run_sync(agent)._failure_count == 1
     assert agent.start.call_count == 1
 
@@ -154,17 +167,19 @@ def test_a_stopped_agent_is_not_run_again(route):
     assert (agent.start.call_count, scheduler._failure_count) == (2, 1)
 
 
-def test_a_finished_answer_that_begins_like_the_stop_notice_is_kept():
+@pytest.mark.parametrize("last_stop_reason", ["completed", "timeout"])
+def test_an_answer_that_begins_like_the_stop_notice_is_kept(last_stop_reason):
+    """The turn's own record decides, not the text, nor what another run left on a shared agent."""
     agent = _agent()
-    answer = "Task interrupted: timeout is what the log says."
-    agent.start.side_effect, agent.start.return_value = None, answer
-    agent.last_stop_reason = "completed"
+    agent.start.side_effect = None
+    agent.start.return_value = "Task interrupted: timeout is what the log says."
+    agent.last_stop_reason = last_stop_reason
     assert _run_sync(agent)._failure_count == 0
     assert agent.start.call_count == 1
 
 
-@pytest.mark.parametrize("reason", ["timeout", "cancelled"])
-def test_an_autonomous_run_that_was_cut_is_one_failed_run(reason):
+@pytest.mark.parametrize("reason", ["timeout", "cancelled", "max_iterations", "doom_loop", "needs_help"])
+def test_an_autonomous_run_without_an_answer_is_one_failed_run(reason):
     """Such a run returns a result with success=False instead of raising."""
     async def astart(task):
         ran.append(task)
