@@ -255,7 +255,41 @@ def _custom_stream_in_turn(start, cancel_token):
         except InterruptedError:
             if not cancel_token.is_set():
                 raise
-            yield f"Task interrupted: {getattr(cancel_token, 'reason', None) or 'user'}"
+            yield _stop_notice(cancel_token)
+
+
+def _stop_notice(cancel_token):
+    """What a custom LLM's turn answers once it was stopped, as LiteLLM's does."""
+    return f"Task interrupted: {getattr(cancel_token, 'reason', None) or 'user'}"
+
+
+def _ask_custom_llm(llm, llm_kwargs, cancel_token):
+    """``llm.get_response()``; the wait for a backend of the user's own ends with the turn."""
+    if cancel_token is None or _uses_builtin_llm_request_limits(llm, asynchronous=False):
+        return llm.get_response(**llm_kwargs)  # LLM's own requests end with the turn
+    try:
+        return run_limited(partial(_check_chat_cancelled, cancel_token),
+                           awaited(partial(llm.get_response, **llm_kwargs)))
+    except InterruptedError:
+        if not cancel_token.is_set():
+            raise
+        return _stop_notice(cancel_token)
+
+
+async def _aask_custom_llm(llm, llm_kwargs, cancel_token):
+    """Async twin of :func:`_ask_custom_llm`; a stopped ``get_response_async()`` is cancelled."""
+    if cancel_token is None or _uses_builtin_llm_request_limits(llm, asynchronous=True):
+        return await llm.get_response_async(**llm_kwargs)
+
+    async def ask():
+        return await llm.get_response_async(**llm_kwargs)
+
+    try:
+        return await arun_limited(partial(_check_chat_cancelled, cancel_token), awaited(ask()))
+    except InterruptedError:
+        if not cancel_token.is_set():
+            raise
+        return _stop_notice(cancel_token)
 
 
 # Cancel token of the request being sent in this context, for ``_obey_turn``.
@@ -2256,6 +2290,29 @@ class ChatMixin:
             pruned.append(tool)
         return pruned
 
+    def _permitted_llm_tools(self, tools):
+        """``tools`` for a request through ``llm_instance``, without denied ones.
+
+        That route formats tools in the LLM class, which does not know the agent's
+        permissions. The rest are passed on as given: for Ollama that class checks
+        a call's arguments against the function itself.
+        """
+        if not tools or not (
+            getattr(self, "_perm_deny", None)
+            or getattr(self, "_perm_allow", None) is not None
+            or getattr(self, "_permission_manager", None) is not None
+        ):
+            return tools
+        permitted = []
+        for tool in tools if isinstance(tools, (list, tuple)) else [tools]:
+            if hasattr(tool, "to_openai_tool") and not callable(tool):
+                tool = tool.to_openai_tool()  # an MCP server stands for several tools
+            if isinstance(tool, (dict, list)):
+                permitted.extend(self._prune_denied_tools(tool if isinstance(tool, list) else [tool]))
+            elif self._tool_name_allowed(tool if isinstance(tool, str) else self._get_tool_display_name(tool)):
+                permitted.append(tool)
+        return permitted
+
     def _tool_name_allowed(self, name):
         """Return ``True`` if ``name`` is callable under the agent's permissions.
 
@@ -3145,7 +3202,7 @@ class ChatMixin:
                 with self._llm_usage_sink(llm, tally), _bind_agent_request_limiter(llm, request_limiter, cancel_token):
                     if request_limiter is None:
                         _acquire_slot(limiter, cancel_token)
-                    return llm.get_response(**llm_kwargs)
+                    return _ask_custom_llm(llm, llm_kwargs, cancel_token)
             except (ToolExecutionError, BudgetExceededError, InterruptedError):
                 raise
             except Exception as e:
@@ -3174,7 +3231,7 @@ class ChatMixin:
                 with self._llm_usage_sink(llm, tally), _bind_agent_request_limiter(llm, request_limiter, cancel_token):
                     if request_limiter is None:
                         await _aacquire_slot(limiter, cancel_token)
-                    return await llm.get_response_async(**llm_kwargs)
+                    return await _aask_custom_llm(llm, llm_kwargs, cancel_token)
             except (ToolExecutionError, BudgetExceededError, InterruptedError):
                 raise
             except Exception as e:
@@ -5601,6 +5658,7 @@ class ChatMixin:
                                 converted_tools.append(t)
                         tool_param = converted_tools
                         logger.debug(f"Converted {len(converted_tools)} tools from list")
+                tool_param = self._permitted_llm_tools(tool_param)
                 
                 # Store chat history length for potential rollback
                 chat_history_length = len(self.chat_history)
@@ -6480,7 +6538,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         'system_prompt': _custom_system_prompt,
                         'chat_history': self._history_before_turn(effective_history, normalized_content),
                         'temperature': temperature,
-                        'tools': tools,
+                        'tools': self._permitted_llm_tools(tools),
                         'output_json': output_json,
                         'output_pydantic': output_pydantic,
                         'verbose': self.verbose,
@@ -7590,12 +7648,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         return _run_stream_tool(tool_executor, *args, **tool_kwargs)
 
                     from ..hooks import HookEvent as _HookEvent
-                    stream_tools = tool_param
-                    if tool_param and self._hook_runner.registry.has_hooks(_HookEvent.BEFORE_TOOL_DEFINITIONS):
+                    stream_tools = self._permitted_llm_tools(tool_param)
+                    if stream_tools and self._hook_runner.registry.has_hooks(_HookEvent.BEFORE_TOOL_DEFINITIONS):
                         formatter = getattr(
                             self.llm_instance, "_format_tools_for_litellm", self._format_tools_for_completion,
                         )
-                        stream_tools = self._apply_before_tool_definitions_hook(formatter(tool_param))
+                        stream_tools = self._apply_before_tool_definitions_hook(formatter(stream_tools))
 
                     # Build the request once so BEFORE_LLM can inspect or
                     # rewrite exactly what get_response_stream() will send.

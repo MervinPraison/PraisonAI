@@ -49,18 +49,9 @@ def _is_private(value):
 def hub_push_kwargs(config, flag=None):
     """Keyword arguments common to `push_to_hub_merged` / `push_to_hub_gguf`.
 
-    `flag` coerces a config value to bool; callers that have their own coercion
-    pass it so YAML's `"false"` behaves the same everywhere. The default coercion
-    is string-aware too, so a caller that omits `flag` still reads `"false"` /
-    `"0"` / `"no"` as opt-out rather than treating the nonempty string as true.
+    `flag` is accepted for callers that pass it and is not used: hf_private is the
+    only yes/no value here, and `_is_private` reads it.
     """
-    def _default_flag(value, default=False):
-        if value is None:
-            return default
-        if isinstance(value, bool):
-            return value
-        return str(value).strip().lower() in ("true", "1", "yes", "on")
-
     kwargs = {"token": os.getenv("HF_TOKEN")}
     # Deliberately NOT the generic coercion: see _is_private.
     kwargs["private"] = _is_private(config.get("hf_private"))
