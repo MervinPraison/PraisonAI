@@ -3180,7 +3180,8 @@ class OpenAIClient:
                             except ToolExecutionError as exc:
                                 return exc
 
-                    _results = iter(await asyncio.gather(*(_bounded(s) for s in _specs)))
+                    from ..agent.turn_lock import awaited
+                    _results = iter(await asyncio.gather(*(awaited(_bounded(s), batch=True) for s in _specs)))
                 else:
                     # Sequential: run each call in the loop below so it registers
                     # any deferred result before the next one starts.
