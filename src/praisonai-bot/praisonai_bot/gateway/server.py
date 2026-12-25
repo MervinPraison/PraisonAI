@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import copy
 import hashlib
 import inspect
 import logging
@@ -9507,6 +9508,13 @@ class WebSocketGateway:
         if not channel or not channel_id:
             logger.warning("Delivery target missing channel or channel_id, skipping")
             return False
+
+        # The route is split on ":", so a platform turns an id that an older
+        # version stored in another form into today's before it is built.
+        read_id = getattr(type(self._resolve_channel_bot(channel)), "read_stored_channel_id", None)
+        if read_id is not None and read_id(channel_id) != channel_id:
+            delivery = copy.copy(delivery)
+            delivery.channel_id = channel_id = read_id(channel_id)
 
         router = self.delivery_router
         if router is not None:
