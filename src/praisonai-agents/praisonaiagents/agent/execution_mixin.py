@@ -1208,11 +1208,10 @@ Write the complete compiled report:"""
                 
                 # chat() has no timeout param: enforce it via cooperative
                 # cancellation (cancel_token), unless the caller supplied one.
+                from .chat_mixin import _emptied, _last_turn, _record_turns, _TurnCancelToken
                 timeout = kwargs.pop('timeout', None)
                 cancel = None
                 if timeout is not None and timeout > 0 and kwargs.get('cancel_token') is None:
-                    from .chat_mixin import _TurnCancelToken
-
                     # Still honour stop requests on the agent's own controller
                     inner = self._turn_cancel_token(
                         getattr(self, "interrupt_controller", None), explicit=False
@@ -1222,7 +1221,8 @@ Write the complete compiled report:"""
 
                 # Use chat() — all tools, approval, doom-loop per-tool work
                 try:
-                    response = self.chat(prompt, **kwargs)
+                    with _record_turns() as turns:
+                        response = self.chat(prompt, **kwargs)
                 except InterruptedError:
                     if cancel is None or cancel.reason != "timeout":
                         raise
@@ -1233,10 +1233,12 @@ Write the complete compiled report:"""
                 response_str = str(response) if response else ""
                 # The LLM tool loop returns this text (LiteLLM) or nothing
                 # (native) when the timeout stops it, so the run did not finish.
+                # An answer that the guardrail emptied is still an answer.
                 if (
                     cancel is not None
                     and cancel.is_set()
                     and cancel.reason == "timeout"
+                    and not _emptied(_last_turn(turns, self), response)
                     and (not response_str or response_str.startswith("Task interrupted: timeout"))
                 ):
                     return self._caller_mode_timeout_result(start_time, started_at)

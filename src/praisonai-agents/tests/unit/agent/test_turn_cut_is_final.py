@@ -344,6 +344,28 @@ def test_an_answer_rewritten_as_the_time_ends_still_counts(server, route, entry,
     assert task.result.raw == member.chat_history[-1]["content"] == rewrite
 
 
+@pytest.mark.parametrize("rewrite", ["[redacted]", ""])
+@routes
+def test_start_timeout_keeps_an_answer_rewritten_as_the_time_ends(server, route, rewrite):
+    def check(text):
+        time.sleep(TOOL_LIMIT)
+        return True, rewrite
+
+    agent = make(server, route, autonomy={"mode": "caller"})
+    agent._guardrail_fn = GuardrailChain([_Guard(check)])
+    result = agent.start("go", timeout=TOOL_LIMIT)
+    assert (result.success, result.completion_reason, result.output) == (True, "caller_mode", rewrite)
+
+
+@routes
+def test_start_timeout_is_not_hidden_by_a_guardrail_that_empties(server, route):
+    agent = make(server, route, autonomy={"mode": "caller"})
+    agent._guardrail_fn = GuardrailChain([_Guard(lambda text: (True, ""))])
+    server.mode = "silent"
+    result = agent.start("go", timeout=LIMIT)
+    assert (result.success, result.completion_reason) == (False, "timeout")
+
+
 @routes
 def test_a_member_out_of_time_after_its_background_job_ended_fails_only_its_task(server, script, route):
     from praisonaiagents import AgentTeam, Task
