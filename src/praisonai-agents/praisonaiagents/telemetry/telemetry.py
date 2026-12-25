@@ -213,7 +213,7 @@ class MinimalTelemetry:
     
     def _get_posthog_client(self):
         """Lazy initialization of PostHog client."""
-        if not self.enabled:
+        if not self.enabled or _is_telemetry_explicitly_disabled():  # a .env may set the opt-out later
             return None
             
         if self._posthog_initialized:

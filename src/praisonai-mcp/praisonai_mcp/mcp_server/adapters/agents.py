@@ -125,7 +125,7 @@ def register_agent_tools() -> None:
             
             agent = Agent(
                 instructions=instructions,
-                llm="gpt-4o",
+                llm="gpt-6-luna",
             )
             result = agent.start(f"Research the following topic thoroughly: {topic}")
             return str(result)

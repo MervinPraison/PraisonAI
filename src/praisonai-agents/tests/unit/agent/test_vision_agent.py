@@ -6,6 +6,8 @@ Tests written BEFORE implementation to define expected behavior.
 
 from unittest.mock import Mock
 
+import pytest
+
 
 class TestVisionAgentInit:
     """Test VisionAgent initialization."""
@@ -233,3 +235,59 @@ class TestVisionAgentConfigResolution:
         agent = VisionAgent(vision=config)
         assert agent._vision_config.detail == "low"
         assert agent._vision_config.max_tokens == 2048
+
+
+class TestVisionAgentRequest:
+    """The request that reaches litellm, for the default and for other models."""
+
+    @staticmethod
+    def _send(agent, method="analyze", **kwargs):
+        import asyncio
+        from types import SimpleNamespace
+        sent = {}
+        reply = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))])
+
+        async def acompletion(**params):
+            sent.update(params)
+            return reply
+
+        def completion(**params):
+            sent.update(params)
+            return reply
+
+        agent._litellm = SimpleNamespace(completion=completion, acompletion=acompletion)
+        image = "https://example.com/a.jpg"
+        result = getattr(agent, method)([image, image] if "compare" in method else image, **kwargs)
+        if asyncio.iscoroutine(result):
+            result = asyncio.run(result)
+        assert result == "ok"
+        sent.pop("messages")
+        return sent
+
+    @pytest.mark.parametrize("method", ["analyze", "compare", "aanalyze", "acompare"])
+    def test_default_model_request_fits_gpt_6_luna(self, method, monkeypatch):
+        from praisonaiagents.agent.vision_agent import VisionAgent
+        monkeypatch.delenv("PRAISONAI_VISION_MODEL", raising=False)
+        assert self._send(VisionAgent(verbose=False), method) == {
+            "model": "openai/gpt-6-luna",
+            "max_completion_tokens": 4096,
+            "reasoning_effort": "none",
+            "allowed_openai_params": ["reasoning_effort"],
+            # LiteLLM 1.101.0 without its online model list refuses a temperature.
+            "drop_params": True,
+        }
+
+    def test_requested_reasoning_effort_is_kept(self):
+        from praisonaiagents.agent.vision_agent import VisionAgent
+        sent = self._send(VisionAgent(verbose=False), model="openai/gpt-6-luna", reasoning_effort="high")
+        assert sent["reasoning_effort"] == "high"
+        assert sent["max_completion_tokens"] == 4096
+
+    @pytest.mark.parametrize("model", ["gpt-4o", "azure/gpt-4o-mini", "gemini/gemini-3.8-flash", "openai/local-vlm"])
+    def test_other_models_get_the_same_request_as_before(self, model):
+        from praisonaiagents.agent.vision_agent import VisionAgent
+        agent = VisionAgent(llm=model, base_url="http://localhost:9/v1", api_key="k", verbose=False)
+        assert self._send(agent, temperature=0.2) == {
+            "model": model, "api_key": "k", "api_base": "http://localhost:9/v1",
+            "max_tokens": 4096, "temperature": 0.2,
+        }

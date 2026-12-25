@@ -703,6 +703,29 @@ def _completion_to_stream_chunk(response: Any) -> Any:
                            system_fingerprint=g(response, "system_fingerprint"), choices=choices, usage=g(response, "usage"))
 
 
+def _create_once(client: Any, responses: bool) -> Callable:
+    """The ``create`` of ``client`` without the client's own quick retries.
+
+    A client of another class, or one whose ``create`` was replaced (by a
+    tracer), is used as it is: a copy would lose the replacement.
+    """
+    def create_of(owner):
+        return (owner.responses if responses else owner.chat.completions).create
+
+    create = create_of(client)
+    if getattr(client, "max_retries", 0) == 0:
+        return create
+    if hasattr(type(client), "without_retries"):  # the fast client
+        single = client.without_retries()
+    elif type(client).__module__.partition(".")[0] == "openai":
+        single = client.with_options(max_retries=0)
+    else:
+        return create
+    once = create_of(single)
+    same = type(once) is type(create) and getattr(once, "__func__", None) is getattr(create, "__func__", None)
+    return once if same else create
+
+
 async def _async_single_chunk(response: Any):
     yield _completion_to_stream_chunk(response)
 
@@ -1160,9 +1183,10 @@ class OpenAIClient:
         if not tools:
             return None
         
-        # Check cache first
-        cache_key = self._get_tools_cache_key(tools)
-        if cache_key in self._formatted_tools_cache:
+        from ..tools.schema import _has_dynamic_tool_schema
+
+        cache_key = None if _has_dynamic_tool_schema(tools) else self._get_tools_cache_key(tools)
+        if cache_key is not None and cache_key in self._formatted_tools_cache:
             # LRU: re-insert so the entry becomes most-recently-used.
             # A concurrent eviction of the same key just falls through to a miss.
             try:
@@ -1239,7 +1263,7 @@ class OpenAIClient:
         
         # Cache the result
         result = formatted_tools if formatted_tools else None
-        if result is not None:
+        if cache_key is not None and result is not None:
             self._formatted_tools_cache[cache_key] = result
             while len(self._formatted_tools_cache) > self._max_cache_size:
                 try:
@@ -2106,8 +2130,9 @@ class OpenAIClient:
             ChatCompletion object or None if error
         """
         before_request = kwargs.pop("_before_request", None)
-        wrap_create = kwargs.pop("_wrap_create", lambda create: create)
-        raw = None
+        in_turn = kwargs.pop("_in_turn", lambda create: create)
+        wrap_create = kwargs.pop("_wrap_create", lambda create, responses=None: in_turn(create))
+        raw = resp_params = responses_failure = None
         # Lazy import StreamEvent types only when needed
         _emit = emit_events and stream_callback is not None
         if _emit:
@@ -2140,7 +2165,7 @@ class OpenAIClient:
                         messages, model, temperature, tools, **kwargs
                     )
                     raw = await self._astream_or_fallback(
-                        wrap_create(self.async_client.responses.create),
+                        in_turn(self.async_client.responses.create),
                         resp_params,
                         model,
                         wrap=False,
@@ -2185,6 +2210,7 @@ class OpenAIClient:
                     if response_failed(raw) or not _responses_error_should_fallback(e):
                         raise
                     self.logger.warning(f"Responses API async streaming failed, falling back: {redact_outbound(str(e))}")
+                    responses_failure = resp_params and (e, resp_params)
                     # Fall through to Chat Completions streaming
             
             # ── Chat Completions streaming path ─────────────────────────
@@ -2195,7 +2221,7 @@ class OpenAIClient:
             stream_options = kwargs.pop("stream_options", {"include_usage": True})
             # Create the response stream
             response_stream = await self._astream_or_fallback(
-                wrap_create(self.async_client.chat.completions.create),
+                wrap_create(self.async_client.chat.completions.create, responses_failure),
                 _normalize_chat_params(dict(
                     model=model,
                     messages=messages,
@@ -2527,10 +2553,11 @@ class OpenAIClient:
             ChatCompletion object or async stream iterator
         """
         before_request = kwargs.pop("_before_request", None)
-        wrap_create = kwargs.pop("_wrap_create", lambda create: create)
+        in_turn = kwargs.pop("_in_turn", lambda create: create)
+        wrap_create = kwargs.pop("_wrap_create", lambda create, responses=None: in_turn(create))
+        raw = resp_params = responses_failure = None
         # ── Responses API path (non-streaming only) ────────────────────
         if not stream and self._use_responses_api(model):
-            raw = None
             try:
                 resp_params = self._build_responses_input(
                     messages, model, temperature, tools,
@@ -2538,7 +2565,7 @@ class OpenAIClient:
                 )
                 if before_request is not None:
                     await before_request()
-                raw = await wrap_create(self.async_client.responses.create)(**resp_params)
+                raw = await in_turn(self.async_client.responses.create)(**resp_params)
                 return self._responses_to_chat_completion(raw)
             except (FileNotFoundError, InterruptedError, ValueError):
                 raise
@@ -2552,6 +2579,7 @@ class OpenAIClient:
                     )
                     raise
                 self.logger.warning("Responses API failed, falling back to Chat Completions: %s", redact_outbound(str(e)))
+                responses_failure = resp_params and (e, resp_params)
                 # Fall through to Chat Completions
 
         # ── Chat Completions path ─────────────────────────────────────
@@ -2575,7 +2603,7 @@ class OpenAIClient:
         try:
             if before_request is not None:
                 await before_request()
-            return await wrap_create(self.async_client.chat.completions.create)(**_normalize_chat_params(params))
+            return await wrap_create(self.async_client.chat.completions.create, responses_failure)(**_normalize_chat_params(params))
         except InterruptedError:
             raise
         except Exception as e:
@@ -2699,21 +2727,36 @@ class OpenAIClient:
         # Agent(hooks=[...]) model middleware runs around each request of the loop.
         model_middleware = kwargs.pop("_model_middleware", None)
         stream_request, create_request = self.process_stream_response_async, self.acreate_completion
-        def _wrap_followup(create):
-            if cancel_token is not None:
-                create = _in_turn(create)
+        def _wrap_followup(create, responses=None):
             # Only retry opening the request. Never replay tools or a partial stream.
+            # ``responses``: the error and parameters of a Responses request that failed
+            # just before. A model that Chat Completions does not serve waits for that one.
             async def send(**params):
-                attempt = 0
+                attempt, request, stream, on_responses = 0, create, params.get("stream"), False
                 while True:
                     try:
-                        return await create(**params)
+                        result = await (_in_turn(request) if cancel_token is not None else request)(**params)
+                        break
                     except Exception as exc:
-                        if not await followup_backoff(exc, attempt, cancel_token):
-                            raise
+                        error = exc
+                        if responses and not on_responses:
+                            from .error_classifier import ErrorCategory, classify_error, is_unverified_stream_error
+                            if classify_error(exc) is ErrorCategory.INVALID_REQUEST and not is_unverified_stream_error(exc):
+                                error = responses[0]
+                        if not await followup_backoff(error, attempt, cancel_token):
+                            raise error if attempt else exc
+                        if error is not exc:
+                            on_responses, params = True, responses[1]
                         if rate_limiter is not None:
                             await _before_request()
+                        # The SDK made its quick retries on the first try. Each later try is
+                        # one request, so the two budgets add up instead of multiplying.
+                        request = _create_once(self.async_client, on_responses)
                         attempt += 1
+                if not on_responses:
+                    return result
+                result = self._responses_to_chat_completion(result)
+                return _async_single_chunk(result) if stream else result
             return send
 
         # The verbose display streams even when the caller requested a regular
@@ -2758,7 +2801,7 @@ class OpenAIClient:
             return send
 
         if cancel_token is not None:
-            kwargs["_wrap_create"] = _in_turn
+            kwargs["_in_turn"] = _in_turn
 
         if rate_limiter is not None:
             # Synchronous Agent calls run on per-thread event loops. Keep
@@ -3196,9 +3239,8 @@ class OpenAIClient:
                     # Budget spent: ask the model to answer from the results so far.
                     kwargs["tool_choice"] = "none"
 
-                # Either the SDK or the agent owns retrying the next request.
-                # Stacking both budgets retries the same follow-up too many times.
-                if followup_backoff and self.max_retries == 0:
+                # The SDK gives up after about 1.5 s, so the agent waits on after it.
+                if followup_backoff:
                     kwargs["_wrap_create"] = _wrap_followup
                 iteration_count += 1
                 if iteration_count >= max_iterations:

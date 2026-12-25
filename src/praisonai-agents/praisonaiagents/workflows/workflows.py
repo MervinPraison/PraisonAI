@@ -85,15 +85,19 @@ class _WriteTrackingDict(dict):
     (blind to a rebind to an interned immutable like ``x = "SAME"``) - is to record
     the assignment as it happens. Keys set at construction time seed the branch's
     starting scope and are deliberately *not* counted as writes.
+
+    ``failed`` says that a step failed before the branch began or inside it. The
+    workflow's own status also changes when a sibling fails, at any moment.
     """
 
-    __slots__ = ("written_keys",)
+    __slots__ = ("written_keys", "failed")
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         # A set, not a copy of the values: only the identity of *which* keys were
         # written matters, and the current value is read from the dict at merge.
         self.written_keys = set()
+        self.failed = False
 
     def __setitem__(self, key, value):
         self.written_keys.add(key)
@@ -214,6 +218,19 @@ _BRANCH_AGENTS: "contextvars.ContextVar[Optional[dict]]" = contextvars.ContextVa
 )
 
 
+def _child_steps(step: Any) -> Optional[List[Any]]:
+    """Steps a list or pattern may run, or None for any other step."""
+    if isinstance(step, (list, tuple)):
+        return list(step)
+    if isinstance(step, Route):
+        return [*step.routes.values(), step.default]
+    if isinstance(step, If):
+        return [step.then_steps, step.else_steps]
+    if isinstance(step, (Parallel, Loop, Repeat)):
+        return [getattr(step, "step", None), getattr(step, "steps", None)]
+    return None
+
+
 def _step_agents(
     step: Any, _seen: Optional[set] = None, *, include_composed: bool = False,
 ) -> List[Any]:
@@ -227,23 +244,14 @@ def _step_agents(
         return [agent] if hasattr(agent, "_fork_history") else []
     if hasattr(step, "_fork_history"):
         return [step]
-    if isinstance(step, (list, tuple)):
-        children = list(step)
-    elif isinstance(step, Route):
-        children = [*step.routes.values(), step.default]
-    elif isinstance(step, If):
-        children = [step.then_steps, step.else_steps]
-    elif isinstance(step, (Parallel, Loop, Repeat)):
-        children = [getattr(step, "step", None), getattr(step, "steps", None)]
+    children = _child_steps(step)
     # Sequential scopes can follow composed calls without changing which
     # agents are cloned by the existing parallel dispatch.
-    elif include_composed and isinstance(step, Discussion):
+    if include_composed and isinstance(step, Discussion):
         children = step.agents
     elif include_composed and isinstance(step, Include) and isinstance(step.workflow, AgentFlow):
         children = [step.workflow.steps]
-    else:
-        return []
-    return [a for child in children for a in _step_agents(child, seen, include_composed=include_composed)]
+    return [a for child in children or [] for a in _step_agents(child, seen, include_composed=include_composed)]
 
 
 def _enter_branch(shared_agents) -> "contextvars.Token":
@@ -521,6 +529,8 @@ def _nested_result(name: str, result: dict, all_variables: dict) -> dict:
     ``no_output_stop`` says that stop came only from a model call that yielded
     nothing, the one kind a ``partial_ok`` Parallel may contain.
     """
+    if result.get("failed") and isinstance(all_variables, _WriteTrackingDict):
+        all_variables.failed = True
     return {
         "step": name,
         "output": result.get("output", ""),
@@ -530,6 +540,10 @@ def _nested_result(name: str, result: dict, all_variables: dict) -> dict:
         "failure": _nested_failure(result),
         "variables": result.get("variables", all_variables),
     }
+
+
+# Sent in place of a prompt that held only placeholders for output that is missing.
+_NO_EARLIER_OUTPUT = "There is no output from an earlier step."
 
 
 def _substitute_action_variables(
@@ -547,14 +561,16 @@ def _substitute_action_variables(
     - ``{{key}}`` substitution for each key/value in ``all_variables``
     - ``{{previous_output}}`` in-place replacement when present, otherwise
       appending a "Context from previous step" section if enabled. With no
-      previous output it stays as written: the input is not used instead, as an
-      earlier step may have returned nothing to withhold it
+      previous output it stays as written; see ``AgentFlow._render_template``
     - ``{{input}}`` substitution
 
     Returns the rendered action string.
     """
     for key, value in all_variables.items():
-        action = action.replace(f"{{{{{key}}}}}", str(value))
+        # An included flow is handed its parent's previous output. When that is
+        # None, its own steps' output is filled in below.
+        if value is not None or key != "previous_output":
+            action = action.replace(f"{{{{{key}}}}}", str(value))
     if _has_value(previous_output):
         if "{{previous_output}}" in action:
             action = action.replace("{{previous_output}}", str(previous_output))
@@ -562,6 +578,7 @@ def _substitute_action_variables(
             # Auto-append context if not explicitly referenced
             action = f"{action}\n\nContext from previous step:\n{previous_output}"
     return action.replace("{{input}}", task_input)
+
 
 def _extract_from_schema_echo(data: dict) -> Any:
     """
@@ -1242,7 +1259,7 @@ class AgentFlow:
         flow = AgentFlow(
             steps=[...],
             output=WorkflowOutputConfig(verbose=True, stream=True),
-            planning=WorkflowPlanningConfig(llm="gpt-4o", reasoning=True),
+            planning=WorkflowPlanningConfig(llm="gpt-6-luna", reasoning=True),
             hooks=WorkflowHooksConfig(on_step_complete=my_callback),
         )
     
@@ -1854,7 +1871,7 @@ class AgentFlow:
         
         Args:
             input: The input text/prompt for the workflow
-            llm: LLM model to use (default: gpt-4o-mini)
+            llm: LLM model to use (default: gpt-6-luna)
             verbose: Print step outputs
             stream: Enable streaming responses (default: use workflow's stream setting)
             
@@ -2094,7 +2111,7 @@ class AgentFlow:
         # llm=config.get("llm", model). Ready-made Agent steps were skipped, so
         # AgentFlow(llm=...) silently did nothing for them. Apply the same rule
         # here: fill in agents that never named a model, leave the rest alone.
-        # The "gpt-4o-mini" fallback above is deliberately not propagated -- it
+        # The built-in fallback above is deliberately not propagated -- it
         # is not a caller's choice, and Agent has its own env-aware default.
         _default_model = llm or self.llm
         if _default_model:
@@ -2449,8 +2466,7 @@ class AgentFlow:
                                     agent._context_manager._session_cache = self._session_dedup_cache
                         
                         # Substitute variables in action
-                        action = step.action or input
-                        action = _substitute_action_variables(action, all_variables, previous_output, input)
+                        action = self._render_template(step.action, all_variables, previous_output, input)
                         
                         # Add reasoning prompt if enabled
                         if self.reasoning:
@@ -2538,8 +2554,7 @@ class AgentFlow:
                         if shared is not None:
                             shared.attach([temp_agent])
                         # Substitute variables in action
-                        action = step.action
-                        action = _substitute_action_variables(action, all_variables, previous_output, input)
+                        action = self._render_template(step.action, all_variables, previous_output, input)
                         
                         # Add reasoning prompt if enabled
                         if self.reasoning:
@@ -2806,7 +2821,7 @@ class AgentFlow:
         
         Args:
             input: The input text/prompt for the workflow
-            llm: LLM model to use (default: gpt-4o-mini)
+            llm: LLM model to use (default: gpt-6-luna)
             verbose: Print step outputs
             
         Returns:
@@ -3267,7 +3282,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                 yaml_action = re.sub(template_variable, " ", step.action)
                 if not any(operation in yaml_action.lower() for operation in ("speech", "transcribe")):
                     for slot in re.findall(template_variable, step.action):
-                        resolved = _substitute_action_variables(
+                        resolved = self._render_template(
                             slot, variables, previous_output, task_input, append_context=False,
                         )
                         # An embedded variable can name an operation, while a
@@ -3721,9 +3736,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                         if agent._context_manager and hasattr(agent._context_manager, '_session_cache'):
                             agent._context_manager._session_cache = self._session_dedup_cache
 
-                action = normalized.action or input
-                # Substitute variables
-                action = _substitute_action_variables(action, all_variables, previous_output, input)
+                action = self._render_template(normalized.action, all_variables, previous_output, input)
                 if validation_feedback:
                     action = f"{action}\n\nPrevious attempt feedback: {validation_feedback}"
 
@@ -3757,8 +3770,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                     caching=self.caching,  # Propagate caching config
                     hooks=self.hooks,  # Propagate hooks/callbacks
                 )
-                action = normalized.action
-                action = _substitute_action_variables(action, all_variables, previous_output, input)
+                action = self._render_template(normalized.action, all_variables, previous_output, input)
                 if validation_feedback:
                     action = f"{action}\n\nPrevious attempt feedback: {validation_feedback}"
 
@@ -3786,8 +3798,14 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
         # and failure detection was lost. Instead: mark the run failed and, when
         # on_error == "stop" (the Task default), signal a stop and do NOT hand the
         # error string forward as this step's output.
+        var_name = getattr(normalized, 'output_variable', None) or f"{normalized.name}_output"
         if step_error is not None:
+            if isinstance(all_variables, _WriteTrackingDict):
+                all_variables.failed = True
             error_text = str(step_error) or type(step_error).__name__
+            if produced_nothing:
+                # As at the top level; an earlier item's value must not remain.
+                all_variables[var_name] = None
             if hasattr(normalized, 'status'):
                 normalized.status = "failed"
             # Suppress shared-status writes from a branch that outlived its run: a
@@ -3826,7 +3844,6 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
         if hasattr(normalized, 'status'):
             normalized.status = "completed"
         self.step_statuses[normalized.name] = "completed"
-        var_name = getattr(normalized, 'output_variable', None) or f"{normalized.name}_output"
         all_variables[var_name] = output
 
         if verbose:
@@ -4107,6 +4124,67 @@ CONCISE SUMMARY:"""
             return min(user_max, n)
         return min(DEFAULT_MAX_PARALLEL_WORKERS, n)
     
+    def _render_template(
+        self, template: Optional[str], all_variables: Dict[str, Any],
+        previous_output: Any, task_input: str, **options: Any,
+    ) -> str:
+        """Render a step's prompt; without a template the prompt is the input."""
+        text = self._blank_missing(template, all_variables, previous_output) if template else task_input
+        if any(v is None for v in all_variables.values()):
+            # Nor is missing output put into the text of another value.
+            missing = self._missing_outputs(all_variables)
+            all_variables = {k: v for k, v in all_variables.items() if v is not None or k not in missing}
+        rendered = _substitute_action_variables(text, all_variables, previous_output, task_input, **options)
+        if template and text != template and not rendered.strip():
+            return _NO_EARLIER_OUTPUT  # providers reject an empty message
+        return rendered
+
+    def _blank_missing(self, template: str, all_variables: Dict[str, Any], previous_output: Any) -> str:
+        """Remove the template's own placeholders for missing earlier output.
+
+        Done before any value is put in: the input or a model's answer may hold
+        the same words, and those must stay. The input is not used instead, as
+        an earlier step may have returned nothing to withhold it.
+        """
+        names = {n for n in re.findall(r"\{\{([^{}]+)\}\}", template) if all_variables.get(n) is None}
+        if not names:
+            return template
+        missing = set() if _has_value(previous_output) else {"previous_output"}
+        if names - {"previous_output"}:
+            missing.update(self._missing_outputs(all_variables))
+        for name in names & missing:
+            template = template.replace(f"{{{{{name}}}}}", "")
+        return template
+
+    def _has_failed(self, all_variables: Dict[str, Any]) -> bool:
+        """Whether a step failed before this point, leaving out parallel siblings."""
+        if isinstance(all_variables, _WriteTrackingDict):
+            return all_variables.failed
+        return self.status == "failed"
+
+    def _missing_outputs(self, all_variables: Dict[str, Any]) -> List[str]:
+        """Output variables that are None, or unset once a step has failed.
+
+        A failed step may leave its own unset, as do the steps it kept from
+        running. An included flow also gets the names its parent was missing.
+        """
+        inherited = getattr(self, "_parent_missing_outputs", [])
+        failed = self._has_failed(all_variables)
+        return [n for n in inherited if all_variables.get(n) is None] + [
+            n for n in self._output_names(self.steps)
+            if all_variables.get(n) is None and (failed or n in all_variables)
+        ]
+
+    def _output_names(self, step: Any, index: int = 0) -> List[str]:
+        """Output variables written by ``step``, or by the steps inside it."""
+        if step is None or isinstance(step, (Include, Discussion)):
+            return []
+        children = _child_steps(step)
+        if children is not None:
+            return [n for i, child in enumerate(children) for n in self._output_names(child, i)]
+        task = self._normalize_single_step(step, index)
+        return [task.output_variable or f"{task.name}_output"]
+
     @staticmethod
     def _branch_variable_delta(
         branch_variables: Optional[Dict[str, Any]]
@@ -4348,6 +4426,7 @@ CONCISE SUMMARY:"""
         uses = collections.Counter(k for b in per_branch for k in b)
         shared_agents = [a for b in per_branch for k, a in b.items() if uses[k] > 1]
 
+        failed_before = self._has_failed(all_variables)
         executor = concurrent.futures.ThreadPoolExecutor(max_workers=effective_workers)
         abandon_scope = _stop_scope()
         abandon_scope.__enter__()
@@ -4363,6 +4442,7 @@ CONCISE SUMMARY:"""
                 # not merged as per-branch clones. Keys present at construction seed
                 # the scope and are not counted as writes.
                 branch_vars = _WriteTrackingDict(_isolate_scope(all_variables))
+                branch_vars.failed = failed_before
 
                 def execute_with_branch(step=step, idx=idx, opt_prev=optimized_previous, branch_vars=branch_vars):
                     emitter = get_context_emitter()
@@ -4463,6 +4543,7 @@ CONCISE SUMMARY:"""
                     # The whole run has a failed branch regardless of on_failure mode.
                     self.status = "failed"
                     failed[idx] = {
+                        "step": step_result["step"] if step_result else f"parallel_{idx}",
                         "error": branch_error,
                         # partial_ok keeps the variables the branch's *completed*
                         # steps wrote; fail_fast/fail_all raise, so nothing from a
@@ -4519,7 +4600,7 @@ CONCISE SUMMARY:"""
                 errors.append({"step": idx, "error": info["error"]})
                 # partial_ok: record the failure but keep going; fold neither the
                 # exception text into outputs nor skip the index alignment.
-                results.append({"step": f"parallel_{idx}", "output": None, "status": "failed", "error": str(info["error"])})
+                results.append({"step": info["step"], "output": None, "status": "failed", "error": str(info["error"])})
                 if info["delta"] is not None:
                     branch_deltas.append((idx, info["delta"]))
                 outputs.append(None)
@@ -4644,6 +4725,8 @@ CONCISE SUMMARY:"""
             # Use copy_context_to_callable to propagate contextvars (needed for trace emission)
             from ..trace.context_events import copy_context_to_callable, get_context_emitter
             
+            failed_before = self._has_failed(all_variables)
+
             def execute_item(idx_item_tuple, opt_prev=optimized_previous):
                 """Execute step(s) for a single item in thread."""
                 idx, item = idx_item_tuple
@@ -4669,6 +4752,7 @@ CONCISE SUMMARY:"""
                     seed = _isolate_scope(all_variables)
                     seed.update(control)
                     loop_vars = _WriteTrackingDict(seed)
+                    loop_vars.failed = failed_before
                     
                     # Execute all steps sequentially within this iteration
                     iteration_output = opt_prev
@@ -5442,6 +5526,7 @@ CONCISE SUMMARY:"""
             # Merge parent variables into included workflow
             included_workflow.variables.update(all_variables)
             included_workflow.variables["previous_output"] = previous_output
+            included_workflow._parent_missing_outputs = self._missing_outputs(all_variables)
             
             # Execute the included workflow
             result = included_workflow.run(
@@ -5458,8 +5543,7 @@ CONCISE SUMMARY:"""
             # Pop this include so the same recipe can be reused in other branches
             _include_chain.reset(chain_token)
 
-    @staticmethod
-    def _include_input(include_step, previous_output, input, all_variables):
+    def _include_input(self, include_step, previous_output, input, all_variables):
         """Resolve the input for an included recipe/workflow."""
         from pydantic import BaseModel
 
@@ -5473,14 +5557,20 @@ CONCISE SUMMARY:"""
         recipe_input = include_step.input or (previous_output if _has_value(previous_output) else input)
 
         if _has_value(recipe_input):
-            recipe_input = as_text(recipe_input)
-            for key, value in all_variables.items():
-                if key == "previous_output" and _has_value(previous_output):
-                    continue
-                recipe_input = recipe_input.replace(f"{{{{{key}}}}}", str(value))
-            if _has_value(previous_output) and "{{previous_output}}" in recipe_input:
-                recipe_input = recipe_input.replace("{{previous_output}}", as_text(previous_output))
-            recipe_input = recipe_input.replace("{{input}}", input)
+            has_previous = _has_value(previous_output)
+            template = recipe_input = as_text(recipe_input)
+            if include_step.input:  # otherwise it is earlier output or the input
+                recipe_input = self._blank_missing(template, all_variables, previous_output)
+            blanked = recipe_input != template
+            recipe_input = _substitute_action_variables(
+                recipe_input,
+                {k: v for k, v in all_variables.items() if not (has_previous and k == "previous_output")},
+                as_text(previous_output) if has_previous else None,
+                input,
+                append_context=False,
+            )
+            if blanked and not recipe_input.strip():
+                return _NO_EARLIER_OUTPUT
         return recipe_input
 
     @staticmethod
@@ -5518,6 +5608,7 @@ CONCISE SUMMARY:"""
             **(getattr(sub_workflow, "variables", None) or {}),
             **all_variables, "previous_output": previous_output,
         }
+        run_copy._parent_missing_outputs = self._missing_outputs(all_variables)
         result = run_copy.run(
             input=recipe_input or "", llm=model, verbose=verbose, stream=stream
         )
@@ -6523,6 +6614,9 @@ class WorkflowManager:
 
         # Build step lookup for branching
         step_lookup = {step.name: (i, step) for i, step in enumerate(workflow.steps)}
+        step_outputs: Dict[str, Any] = {}
+        for step in workflow.steps:
+            self._update_variables_with_output(step, "", step_outputs, results)
 
         current_step_idx = state["start_step"]
         max_iterations = len(workflow.steps) * 10  # Prevent infinite loops
@@ -6547,8 +6641,11 @@ class WorkflowManager:
                     current_step_idx += 1
                     continue
 
-            # Handle loop_over - iterate over a variable
-            if step.loop_over and step.loop_over in all_variables:
+            # Handle loop_over - iterate over a variable. A step that gave no
+            # output leaves its variable empty; run once, as when it is not set.
+            if step.loop_over and step.loop_over in all_variables and (
+                _has_value(all_variables[step.loop_over]) or step.loop_over not in step_outputs
+            ):
                 loop_items = all_variables[step.loop_over]
                 loop_stopped = False
                 if isinstance(loop_items, (list, tuple)):
@@ -6766,6 +6863,13 @@ class WorkflowManager:
         # Update variables with step output
         if output and step_success:
             self._update_variables_with_output(step, output, all_variables, results)
+        elif step_success or step.on_error != "stop":
+            # A later prompt may name this step's output: fill what is not set yet.
+            # After "stop" there is none, and the step runs again on resume.
+            missing: Dict[str, Any] = {}
+            self._update_variables_with_output(step, "", missing, results)
+            for name, value in missing.items():
+                all_variables.setdefault(name, value)
 
         # Callback after step
         if on_result and output:

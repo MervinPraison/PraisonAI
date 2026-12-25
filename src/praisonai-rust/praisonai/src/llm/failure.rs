@@ -67,15 +67,19 @@ pub(crate) async fn failure_from_response(mut response: Response, limit: Duratio
 }
 
 /// The error inside a JSON body: `{"error": ..}`, or Gemini's `[{"error": ..}]`.
+/// A body or event of the type `error` is one itself, if it has none inside.
 pub(crate) fn find_error(body: &Value) -> Option<&Value> {
     body.get("error")
         .or_else(|| body.get(0)?.get("error"))
         .filter(|error| match error {
-            // Some servers always send the field, empty on success.
-            Value::Object(fields) => !fields.is_empty(),
+            // Some servers always send the field, empty or zero on success.
+            Value::Object(fields) => fields
+                .values()
+                .any(|value| !(value.is_null() || value == "" || value.as_f64() == Some(0.0))),
             Value::String(text) => !text.is_empty(),
             _ => false,
         })
+        .or_else(|| (body["type"] == "error").then_some(body))
 }
 
 /// The failure for a provider's error value. `status` is the HTTP status when
@@ -330,6 +334,24 @@ mod tests {
     use super::*;
     use serde_json::json;
     use LlmErrorKind::*;
+
+    #[test]
+    fn an_empty_error_field_is_no_error() {
+        for error in [
+            json!(null),
+            json!({}),
+            json!(""),
+            json!({"code": 0, "message": ""}),
+            json!({"code": 0.0, "message": null}),
+        ] {
+            assert_eq!(find_error(&json!({"error": error})), None);
+        }
+        for error in [json!("busy"), json!({"code": 429, "message": ""})] {
+            assert!(find_error(&json!({"error": error})).is_some(), "{error}");
+        }
+        let event = json!({"type": "error", "error": {"code": 0, "message": ""}});
+        assert_eq!(find_error(&event), Some(&event));
+    }
 
     #[test]
     fn errors_are_classified_by_code_then_status_then_text() {

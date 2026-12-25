@@ -14,6 +14,7 @@ import os
 import tempfile
 import shutil
 from datetime import datetime
+from pathlib import Path
 
 from praisonaiagents.checkpoints.types import (
     CheckpointConfig, Checkpoint, CheckpointDiff, FileDiff,
@@ -1019,6 +1020,80 @@ class TestCheckpointService:
         # Should have initial + 2 checkpoints
         assert len(checkpoints) >= 2
     
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("how", ["id", "short_id", "rewind"])
+    async def test_service_restore_refuses_initial_checkpoint(
+        self, temp_workspace, temp_storage, how
+    ):
+        """The initial checkpoint is empty; restoring it must not empty the folder."""
+        service = CheckpointService(workspace_dir=temp_workspace, storage_dir=temp_storage)
+        await service.initialize()
+        kept = Path(temp_workspace, "kept.txt")
+        kept.write_text("precious")
+        initial = (await service.list_checkpoints())[-1]
+
+        if how == "rewind":
+            assert (await service.save("one")).success
+            result = await service.rewind(1)
+        else:
+            result = await service.restore(getattr(initial, how))
+
+        assert not result.success
+        assert "Nothing to go back to" in result.error
+        assert kept.read_text() == "precious"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("max_file_size", [0, 2 * 1024 * 1024])
+    @pytest.mark.parametrize("ignored", ["b", "b/out.log"])
+    async def test_service_restore_never_discards_ignored_files(
+        self, temp_workspace, temp_storage, max_file_size, ignored
+    ):
+        """An ignored file is in no snapshot, so a restore may not replace it."""
+        service = CheckpointService(
+            workspace_dir=temp_workspace, storage_dir=temp_storage, max_file_size=max_file_size
+        )
+        await service.initialize()
+        live = Path(temp_workspace, ignored)
+        Path(temp_workspace, "b").write_text("old")
+        base = await service.save("base")
+        Path(temp_workspace, "b").unlink()
+        assert (await service.save("removed")).success
+        Path(temp_workspace, ".gitignore").write_text(f"/{ignored}\n")
+        live.parent.mkdir(exist_ok=True)
+        live.write_text("only copy")
+
+        result = await service.restore(base.checkpoint.id)
+
+        assert not result.success
+        assert ignored in result.error
+        assert live.read_text() == "only copy"
+
+    @pytest.mark.asyncio
+    async def test_service_restore_can_be_undone(self, temp_workspace, temp_storage):
+        """restore() names the state it left, also when that was already saved."""
+        service = CheckpointService(workspace_dir=temp_workspace, storage_dir=temp_storage)
+        await service.initialize()
+        file = Path(temp_workspace, "a.txt")
+        file.write_text("one")
+        one = await service.save("one")
+        file.write_text("two")
+        two = await service.save("two")
+
+        result = await service.restore(one.checkpoint.id)
+        assert file.read_text() == "one"
+        assert result.undo_id == two.checkpoint.id
+        assert await service._run_git(
+            "rev-parse", f"refs/pre-restore/{result.undo_id}"
+        ) == result.undo_id
+
+        # A later process can look it up although it is off the timeline.
+        later = CheckpointService(workspace_dir=temp_workspace, storage_dir=temp_storage)
+        await later.initialize()
+        kept = await later.get_checkpoint(result.undo_id[:8])
+        assert kept.message == "two"
+        assert (await later.restore(kept.id)).success
+        assert file.read_text() == "two"
+
     @pytest.mark.asyncio
     async def test_service_rewind_one_turn(self, temp_workspace, temp_storage):
         """Rewinding one turn restores the state before the last checkpoint."""

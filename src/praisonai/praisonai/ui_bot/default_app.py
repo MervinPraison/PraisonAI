@@ -17,7 +17,7 @@ app = build_ui_app(UIPreset(
     agent_kwargs={
         "name": "PraisonBot",
         "instructions": "You are a helpful bot assistant. Break down your reasoning into clear steps.",
-        "llm": os.getenv("MODEL_NAME", os.getenv("PRAISONAI_MODEL", "gpt-4o-mini")),
+        "llm": os.getenv("MODEL_NAME", os.getenv("PRAISONAI_MODEL", "gpt-6-luna")),
     },
     starters=[
         {"label": "Help", "message": "What can you help me with?", "icon": "❓"},

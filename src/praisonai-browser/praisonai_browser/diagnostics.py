@@ -107,6 +107,7 @@ def check_api_key_valid(model: str = "gpt-6-luna") -> DiagnosticResult:
         DiagnosticResult with validation status
     """
     try:
+        import praisonaiagents.agent  # noqa: F401  (applies the project .env rule before litellm loads a .env)
         import litellm
         
         from ._model_utils import is_gpt6_luna_model, is_reasoning_model

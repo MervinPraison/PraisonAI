@@ -10,6 +10,7 @@
  */
 import { readFileSync } from 'node:fs';
 import { JSDOM } from 'jsdom';
+import { composerReady, pageReady, quiet } from './page.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
@@ -30,7 +31,8 @@ const SRV = createServer((req, res) => {
 await new Promise(r => SRV.listen(0, r));
 SRV.unref();
 const ORIGIN = 'http://127.0.0.1:' + SRV.address().port;
-process.on('exit', () => SRV.close());
+// An idle keep-alive connection would hold the process open for seconds after the last test.
+test.after(() => SRV.closeAllConnections());
 const PORT = 65000;
 
 function makeFetch(calls) {
@@ -77,16 +79,12 @@ async function boot() {
     },
   });
   const { window } = dom;
-  // wait for the module script's top-level await (engine_status) to settle
-  for (let i = 0; i < 60 && !window.document.getElementById('p')?.disabled === false; i++) {
-    await new Promise((r) => setTimeout(r, 25));
-    if (!window.document.getElementById('p').disabled) break;
-  }
+  await pageReady(window, composerReady);
   return { window, doc: window.document, calls };
 }
 
 const click = (el) => el.dispatchEvent(new el.ownerDocument.defaultView.MouseEvent('click', { bubbles: true }));
-const settle = () => new Promise((r) => setTimeout(r, 120));
+const settle = quiet;
 
 test('the composer enables once the engine reports ready', async () => {
   const { doc } = await boot();
@@ -293,10 +291,7 @@ async function bootStreaming() {
     },
   });
   const { window } = dom;
-  for (let i = 0; i < 60; i++) {
-    await new Promise((r) => setTimeout(r, 25));
-    if (!window.document.getElementById('p').disabled) break;
-  }
+  await pageReady(window, composerReady);
   return { doc: window.document, window, calls, releaseStream };
 }
 
@@ -358,7 +353,7 @@ test('the queue drains when the turn finishes', async () => {
   send(doc, window, 'queued one'); await settle();
   const before = calls.filter((c) => c.includes('/chat')).length;
   releaseStream();
-  await new Promise((r) => setTimeout(r, 400));
+  await quiet();
   assert.ok(calls.filter((c) => c.includes('/chat')).length > before,
     'the queued message never sent after the turn ended');
   assert.equal(doc.querySelectorAll('.qrow').length, 0, 'the queue row was not cleared');
@@ -371,7 +366,7 @@ test('Stop discards the queue rather than silently starting the next turn', asyn
   send(doc, window, 'should not run'); await settle();
   assert.equal(doc.querySelectorAll('.qrow').length, 1);
   click(doc.getElementById('stop'));
-  await new Promise((r) => setTimeout(r, 300));
+  await settle();
   assert.equal(doc.querySelectorAll('.qrow').length, 0,
     'stopping a turn left the queue armed, so the next prompt runs unasked');
 });
@@ -409,10 +404,7 @@ async function bootWithDelete(deleteOk) {
     },
   });
   const { window } = dom;
-  for (let i = 0; i < 60; i++) {
-    await new Promise((r) => setTimeout(r, 25));
-    if (!window.document.getElementById('p').disabled) break;
-  }
+  await pageReady(window, composerReady);
   // The confirm dialog is a custom overlay, not window.confirm; auto-accept it.
   window.askConfirm = async () => true;
   return { doc: window.document, window, calls };
@@ -481,10 +473,7 @@ async function bootWithClear(failIds) {
     },
   });
   const { window } = dom;
-  for (let i = 0; i < 60; i++) {
-    await new Promise((r) => setTimeout(r, 25));
-    if (!window.document.getElementById('p').disabled) break;
-  }
+  await pageReady(window, composerReady);
   window.askConfirm = async () => true;
   return { doc: window.document, window, calls };
 }

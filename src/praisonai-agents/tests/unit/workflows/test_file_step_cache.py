@@ -17,7 +17,8 @@ def _step(name, calls, output=None, fail=False):
     return handler
 
 
-def test_resume_skips_completed_steps_across_instances(tmp_path):
+def test_resume_skips_completed_steps_across_instances(tmp_path, monkeypatch):
+    monkeypatch.setattr("praisonaiagents.workflows.workflows.time.sleep", lambda seconds: None)
     path = tmp_path / "run.json"
     calls = []
     first = AgentFlow(

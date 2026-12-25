@@ -64,7 +64,7 @@ class _StalledWS:
 
 
 @pytest.mark.asyncio
-async def test_a_stalled_client_delays_shutdown_by_one_second_at_most():
+async def test_a_stalled_client_delays_shutdown_by_one_second_at_most(skip_waits):
     """Its full buffer makes the notice evict it, which waits for its socket."""
     gateway = WebSocketGateway(config=GatewayConfig(auth_token=TOKEN, max_queued_frames=1))
     gateway.add_client("stalled", _StalledWS())
@@ -88,22 +88,29 @@ async def test_sigterm_sends_the_notice_before_closing(tmp_path):
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     client = GatewayClient(url=f"ws://127.0.0.1:{port}/ws", agent_id="a1", token=TOKEN)
-    states, connected = [], asyncio.Event()
+    # What the client saw, in order. A busy client handles the close before this
+    # test wakes up for the notice, so its state by then proves nothing.
+    seen, connected = [], asyncio.Event()
+    put = client._event_queue.put
 
     def on_state(state):
-        states.append(state)
+        seen.append(state)
         if state == "connected":
             connected.set()
 
+    async def on_event(event):
+        seen.append(event.type)
+        await put(event)
+
     client.on_state_change = on_state
+    client._event_queue.put = on_event
     try:
         await client.connect()
         await asyncio.wait_for(connected.wait(), 40)
-        states.clear()
+        seen.clear()
         server.send_signal(signal.SIGTERM)
         event = await asyncio.wait_for(client._event_queue.get(), 10)
-        assert states == []  # still connected when the notice arrives
-        assert event.type == "gateway_draining"
+        assert seen[0] == event.type == "gateway_draining"  # before "disconnected"
         assert event.data["data"] == {"reason": "shutdown"}
         await asyncio.to_thread(server.wait, 10)
     finally:

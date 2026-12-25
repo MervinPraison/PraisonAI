@@ -339,3 +339,18 @@ async def test_discord_streams_in_an_uncached_direct_message(finish):
         assert await streamer.finalize("the answer")
         channel.message.edit.assert_awaited_once_with(content="the answer")
     channel.send.assert_awaited_once()
+
+
+def test_discord_subclass_without_the_reference_parameter_still_streams():
+    """``send_message`` overridden with the 4.9 signature."""
+    import asyncio
+    from types import SimpleNamespace
+
+    class Own(DiscordBot):
+        async def send_message(self, channel_id, content, reply_to=None, thread_id=None):
+            return content
+
+    question = SimpleNamespace(to_reference=lambda **kwargs: "question")
+    old, new = (cls(token="t", config=BotConfig(token="t"))._reply_senders(question) for cls in (Own, DiscordBot))
+    assert asyncio.run(old["send_message"]("42", "hi")) == "hi"
+    assert new["send_message"].keywords == {"reference": "question"}

@@ -18,16 +18,16 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | Category | Features | Docs | Lines |
 |----------|----------|------|-------|
 | ✅ AGUI | 1 | 1 | 195 |
-| ✅ AI SDK | 39 | 8 | 1211 |
-| ✅ Agent | 119 | 7 | 2998 |
+| ✅ AI SDK | 39 | 8 | 1244 |
+| ✅ Agent | 119 | 7 | 3163 |
 | ✅ Agent-to-Agent (A2A) | 15 | 1 | 342 |
-| ✅ Approval | 18 | 1 | 640 |
-| ✅ Audio | 8 | 1 | 166 |
-| ✅ Auto Generation | 16 | 3 | 618 |
+| ✅ Approval | 18 | 1 | 690 |
+| ✅ Audio | 8 | 1 | 148 |
+| ✅ Auto Generation | 16 | 3 | 583 |
 | ✅ Autonomy | 5 | 1 | 218 |
 | ✅ Bots | 14 | 1 | 184 |
-| ✅ Budget | 2 | 1 | 348 |
-| ✅ CLI | 14 | 1 | 148 |
+| ✅ Budget | 2 | 1 | 367 |
+| ✅ CLI | 14 | 1 | 191 |
 | ✅ Caching | 2 | 1 | 249 |
 | ✅ Callbacks | 3 | 1 | 211 |
 | ✅ Chat | 4 | 1 | 100 |
@@ -36,62 +36,62 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Code Execution | 11 | 4 | 657 |
 | ✅ Conditions | 1 | 1 | 372 |
 | ✅ Configuration | 5 | 1 | 272 |
-| ✅ Context Management | 36 | 2 | 345 |
+| ✅ Context Management | 36 | 2 | 306 |
 | ✅ Criteria | 1 | 1 | 162 |
 | ✅ Database | 17 | 2 | 483 |
 | ✅ Display | 22 | 1 | 342 |
-| ✅ Embeddings | 13 | 3 | 947 |
-| ✅ Evaluation | 10 | 4 | 866 |
+| ✅ Embeddings | 13 | 3 | 950 |
+| ✅ Evaluation | 10 | 4 | 863 |
 | ✅ Events | 4 | 1 | 161 |
-| ✅ Execution | 6 | 1 | 184 |
+| ✅ Execution | 6 | 1 | 147 |
 | ✅ Failover | 5 | 1 | 164 |
 | ✅ Files | 15 | 1 | 151 |
 | ✅ Flow | 5 | 1 | 164 |
 | ✅ Gateway | 10 | 1 | 452 |
-| ✅ Guardrails | 18 | 3 | 749 |
-| ✅ Handoffs | 17 | 1 | 447 |
+| ✅ Guardrails | 18 | 3 | 702 |
+| ✅ Handoffs | 17 | 1 | 520 |
 | ✅ Hooks | 8 | 1 | 203 |
 | ✅ Image | 4 | 2 | 347 |
 | ✅ Jobs | 20 | 1 | 156 |
-| ✅ Knowledge | 37 | 2 | 392 |
-| ✅ LLM | 29 | 2 | 279 |
-| ✅ Loops | 11 | 1 | 241 |
-| ✅ MCP | 22 | 4 | 966 |
-| ✅ Memory | 24 | 4 | 769 |
+| ✅ Knowledge | 37 | 2 | 393 |
+| ✅ LLM | 29 | 2 | 317 |
+| ✅ Loops | 11 | 1 | 307 |
+| ✅ MCP | 22 | 4 | 977 |
+| ✅ Memory | 24 | 4 | 794 |
 | ✅ Middleware | 2 | 1 | 162 |
 | ✅ OCR | 7 | 1 | 253 |
-| ✅ Observability | 12 | 28 | 2692 |
+| ✅ Observability | 12 | 28 | 2663 |
 | ✅ Optimizer | 2 | 1 | 162 |
 | ✅ Output | 4 | 1 | 220 |
 | ✅ Parallel Execution | 12 | 2 | 256 |
 | ✅ Planning | 11 | 2 | 529 |
-| ✅ Plugins | 9 | 2 | 749 |
+| ✅ Plugins | 9 | 2 | 750 |
 | ✅ Prompts | 4 | 2 | 262 |
-| ✅ Providers | 26 | 116 | 8483 |
+| ✅ Providers | 26 | 116 | 8445 |
 | ✅ PubSub | 1 | 1 | 149 |
 | ✅ Query | 7 | 2 | 246 |
 | ✅ RAG | 16 | 2 | 386 |
 | ✅ Realtime | 5 | 1 | 284 |
 | ✅ Reflection | 3 | 1 | 151 |
 | ✅ Retrieval | 5 | 1 | 150 |
-| ✅ Routing | 1 | 1 | 252 |
-| ✅ Sandbox | 8 | 2 | 226 |
-| ✅ Scheduler | 2 | 2 | 401 |
+| ✅ Routing | 1 | 1 | 237 |
+| ✅ Sandbox | 8 | 2 | 230 |
+| ✅ Scheduler | 2 | 2 | 321 |
 | ✅ Security | 2 | 1 | 157 |
-| ✅ Sessions | 22 | 2 | 437 |
+| ✅ Sessions | 22 | 2 | 433 |
 | ✅ Skills | 9 | 2 | 380 |
-| ✅ Streaming | 2 | 4 | 1217 |
-| ✅ Tasks | 8 | 1 | 320 |
+| ✅ Streaming | 2 | 4 | 1296 |
+| ✅ Tasks | 8 | 1 | 439 |
 | ✅ Teams | 8 | 1 | 200 |
 | ✅ Telemetry | 6 | 2 | 270 |
 | ✅ Templates | 1 | 2 | 598 |
 | ✅ Token Management | 1 | 1 | 159 |
-| ✅ Tools | 60 | 18 | 3755 |
+| ✅ Tools | 60 | 18 | 3851 |
 | ✅ Tracing | 12 | 3 | 477 |
-| ✅ Vector Store | 9 | 2 | 530 |
-| ✅ Video | 4 | 1 | 150 |
+| ✅ Vector Store | 9 | 2 | 577 |
+| ✅ Video | 4 | 1 | 157 |
 | ✅ Vision | 4 | 1 | 155 |
-| ✅ Voice | 1 | 2 | 523 |
+| ✅ Voice | 1 | 2 | 531 |
 | ✅ Web | 6 | 1 | 154 |
 | ✅ Workflows | 8 | 3 | 1009 |
 

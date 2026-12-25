@@ -604,7 +604,7 @@ def create_subagent_tool(
                 },
                 "llm": {
                     "type": "string",
-                    "description": "Optional LLM model to use for the subagent (e.g., 'gpt-4o-mini', 'claude-3-sonnet')",
+                    "description": "Optional LLM model to use for the subagent (e.g., 'gpt-6-luna', 'anthropic/claude-sonnet-4-5')",
                 },
                 "permission_mode": {
                     "type": "string",

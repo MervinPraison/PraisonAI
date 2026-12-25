@@ -16,14 +16,14 @@ Usage::
     agent = Agent(name="b", backend=LocalAgent(
         tools_run_on="e2b",                      # or "modal", "flyio", "daytona", "docker", None
         config=LocalAgentConfig(
-            model="gpt-4o-mini",                 # LLM choice here — not provider=
+            model="gpt-6-luna",                  # LLM choice here — not provider=
             system="You are a concise assistant.",
         ),
     ))
 
     # Smallest footprint: local loop + local subprocess
     agent = Agent(name="c", backend=LocalAgent(
-        config=LocalAgentConfig(model="gpt-4o-mini"),
+        config=LocalAgentConfig(model="gpt-6-luna"),
     ))
 
 Architecture:
@@ -57,7 +57,7 @@ class LocalAgent(LocalManagedAgent):
     
     Note:
         The legacy provider= parameter is not supported on LocalAgent constructors.
-        Use config.model= for LLM selection (e.g., "gpt-4o", "gemini/gemini-2.0-flash", "ollama/llama3").
+        Use config.model= for LLM selection (e.g., "gpt-6-luna", "gemini/gemini-2.0-flash", "ollama/llama3").
     """
     
     def __init__(
@@ -98,7 +98,7 @@ class LocalAgent(LocalManagedAgent):
             warnings.warn(
                 f"LocalAgent() does not accept provider='{provider_value}'. "
                 f"Use config.model= for LLM selection instead. "
-                f"For example: LocalAgentConfig(model='gpt-4o-mini') or "
+                f"For example: LocalAgentConfig(model='gpt-6-luna') or "
                 f"LocalAgentConfig(model='gemini/gemini-2.0-flash')",
                 DeprecationWarning,
                 stacklevel=2

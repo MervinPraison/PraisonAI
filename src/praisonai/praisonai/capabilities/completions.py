@@ -7,7 +7,10 @@ Provides chat/completions and text completions functionality via LiteLLM.
 from dataclasses import dataclass, field
 from typing import Optional, Any, Dict, List, Union
 
+from ._openai_params import prepare_chat_options
 
+
+_DEFAULT_CHAT_MODEL = "gpt-6-luna"
 _DEFAULT_TEXT_COMPLETION_MODEL = "gpt-5.6-terra"
 _OPENAI_TEXT_COMPLETION_MODEL = f"openai/{_DEFAULT_TEXT_COMPLETION_MODEL}"
 
@@ -27,7 +30,7 @@ class CompletionResult:
 
 def chat_completion(
     messages: List[Dict[str, Any]],
-    model: str = "gpt-4o-mini",
+    model: str = _DEFAULT_CHAT_MODEL,
     temperature: Optional[float] = 1.0,
     max_tokens: Optional[int] = None,
     tools: Optional[List[Dict[str, Any]]] = None,
@@ -89,7 +92,7 @@ def chat_completion(
     if metadata:
         call_kwargs['metadata'] = metadata
     
-    response = litellm.completion(**call_kwargs)
+    response = litellm.completion(**prepare_chat_options(call_kwargs))
     
     choice = response.choices[0] if response.choices else None
     message = choice.message if choice else None
@@ -129,7 +132,7 @@ def chat_completion(
 
 async def achat_completion(
     messages: List[Dict[str, Any]],
-    model: str = "gpt-4o-mini",
+    model: str = _DEFAULT_CHAT_MODEL,
     temperature: Optional[float] = 1.0,
     max_tokens: Optional[int] = None,
     tools: Optional[List[Dict[str, Any]]] = None,
@@ -173,7 +176,7 @@ async def achat_completion(
     if metadata:
         call_kwargs['metadata'] = metadata
     
-    response = await litellm.acompletion(**call_kwargs)
+    response = await litellm.acompletion(**prepare_chat_options(call_kwargs))
     
     choice = response.choices[0] if response.choices else None
     message = choice.message if choice else None

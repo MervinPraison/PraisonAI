@@ -23,6 +23,20 @@ from .cdp_utils import js_string
 logger = logging.getLogger("praisonai.browser.cdp_agent")
 
 _CDP_TIMEOUT = 30
+# GPT families that accept images. Plain gpt-4 and gpt-3.5 do not.
+_GPT_VISION_MODELS = ("gpt-4o", "gpt-4.1", "gpt-4-turbo", "gpt-4-vision", "gpt-5", "gpt-6")
+
+
+def _image_model(model: str) -> str:
+    """Return the model, or gpt-6-luna for a GPT model that cannot take images."""
+    name = model.lower()
+    if "gpt" in name and (
+        "gpt-4-turbo-preview" in name  # text only, unlike gpt-4-turbo
+        or not any(m in name for m in _GPT_VISION_MODELS)
+    ):
+        return "gpt-6-luna"
+    return model
+
 
 # Suppress verbose LiteLLM and HTTP client debug logs
 logging.getLogger("LiteLLM").setLevel(logging.WARNING)
@@ -1025,11 +1039,14 @@ class CDPBrowserAgent:
         
         # Skip verification if LLM doesn't support vision
         model_lower = self.model.lower()
-        if not any(m in model_lower for m in ("gpt-4", "gpt-5", "gpt-6", "gemini", "claude", "vision")):
+        if _image_model(self.model) != self.model or not any(
+            m in model_lower for m in ("gpt-4", "gpt-5", "gpt-6", "gemini", "claude", "vision")
+        ):
             return {"success": True, "confidence": 0.5, "reason": "Vision not supported by model"}
         
         try:
             # Use LiteLLM for verification
+            import praisonaiagents.agent  # noqa: F401  (applies the project .env rule before litellm loads a .env)
             from litellm import completion
             
             action_type = action.get("action", "unknown")
@@ -1049,8 +1066,7 @@ Analyze both images and determine:
 Respond in this exact JSON format:
 {{"success": true/false, "confidence": 0.0-1.0, "reason": "brief explanation"}}"""
 
-            from ._model_utils import is_reasoning_model
-            _token_key = "max_completion_tokens" if is_reasoning_model(self.model) else "max_tokens"
+            from ._model_utils import completion_limit_kwargs
             response = completion(
                 model=self.model,
                 messages=[
@@ -1069,7 +1085,7 @@ Respond in this exact JSON format:
                         ],
                     }
                 ],
-                **{_token_key: 200},
+                **completion_limit_kwargs(self.model, 200),
             )
             
             import json
@@ -1236,10 +1252,8 @@ Respond in this exact JSON format:
             logger.info(f"Connecting to Chrome on port {self.port}")
             initial_url = await self._connect_to_page(start_url, target_id)
             
-            # Create browser agent - use vision model if enabled
-            agent_model = self.model
-            if self.enable_vision and "gpt" in self.model.lower():
-                agent_model = "gpt-4o"  # Upgrade to vision-capable model
+            # Create browser agent
+            agent_model = _image_model(self.model) if self.enable_vision else self.model
             agent = BrowserAgent(model=agent_model, max_steps=self.max_steps, verbose=self.verbose)
             
             # Reset action history for this run

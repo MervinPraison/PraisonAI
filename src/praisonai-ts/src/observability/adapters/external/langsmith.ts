@@ -28,6 +28,7 @@ import type {
   ObservabilityToolConfig
 } from '../../types';
 import { MemoryObservabilityAdapter } from '../memory';
+import { setHidden } from '../../../utils/hidden';
 
 const DEFAULT_ENDPOINT = 'https://api.smith.langchain.com';
 
@@ -150,7 +151,7 @@ export class LangSmithObservabilityAdapter implements ObservabilityAdapter {
   private endpoint: string = DEFAULT_ENDPOINT;
   private project?: string;
   private memory: MemoryObservabilityAdapter;
-  private config: ObservabilityToolConfig;
+  private config!: ObservabilityToolConfig;
 
   /** The runs that have not ended. */
   private runs: Map<string, LangSmithRun> = new Map();
@@ -164,7 +165,7 @@ export class LangSmithObservabilityAdapter implements ObservabilityAdapter {
   private deliveryErrors = 0;
 
   constructor(config?: ObservabilityToolConfig) {
-    this.config = config || { name: 'langsmith' };
+    setHidden(this, { config: config || { name: 'langsmith' } });
     this.memory = new MemoryObservabilityAdapter({ maxTraces: 100 });
   }
 

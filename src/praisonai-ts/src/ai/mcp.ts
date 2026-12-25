@@ -253,14 +253,19 @@ function fetchWithToken(provider: OAuthClientProvider): typeof fetch {
 async function createNativeTransport(config: MCPTransportConfig): Promise<any> {
   switch (config.type) {
     case 'stdio': {
-      const { StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js');
-      return new StdioClientTransport({
-        command: config.command,
-        args: config.args ?? [],
-        env: config.env
-          ? { ...(process.env as Record<string, string>), ...config.env }
-          : undefined,
-      });
+      // `else`, so that webpack leaves the import out of an edge route.
+      if (process.env.NEXT_RUNTIME === 'edge') {
+        throw new Error('An MCP server that is started as a command needs the Node.js runtime. Use `url` here.');
+      } else {
+        const { StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js');
+        return new StdioClientTransport({
+          command: config.command,
+          args: config.args ?? [],
+          env: config.env
+            ? { ...(process.env as Record<string, string>), ...config.env }
+            : undefined,
+        });
+      }
     }
     case 'sse': {
       const { SSEClientTransport } = await import('@modelcontextprotocol/sdk/client/sse.js');

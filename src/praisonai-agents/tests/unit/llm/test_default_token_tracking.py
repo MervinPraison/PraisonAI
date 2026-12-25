@@ -1,6 +1,7 @@
 """Regression coverage for token accounting with quiet output defaults."""
 
 import asyncio
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 from collections import defaultdict
@@ -586,6 +587,8 @@ async def test_async_completion_stream_options_follow_failover_target(monkeypatc
         return chunks()
 
     monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+    decide = LLM.resolve_failover_decision  # the profile switch, without its one-second pause
+    monkeypatch.setattr(LLM, "resolve_failover_decision", lambda *args: replace(decide(*args), backoff_ms=0))
     llm = LLM(model=primary, failover_manager=manager)
     params = {} if stream_options is None else {"stream_options": stream_options}
     stream = await llm._acompletion_with_retry(model=primary, stream=True, **params)

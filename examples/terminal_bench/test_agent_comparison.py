@@ -75,7 +75,7 @@ class DirectAgentRunner:
                 name=f"direct-{task['name']}",
                 instructions="You are a terminal task agent. Use execute_command tool to complete tasks.",
                 tools=[self.execute_command],
-                llm="gpt-4o-mini"
+                llm="gpt-6-luna"
             )
             
             result = agent.start(task['instruction'])
@@ -131,7 +131,7 @@ class WrapperAgentRunner:
             cmd = [
                 "praisonai",
                 task['instruction'],
-                "--model", "gpt-4o-mini"
+                "--model", "gpt-6-luna"
             ]
             
             # Run the command
@@ -270,7 +270,7 @@ def main():
     print("🔬 AGENT COMPARISON TEST - 5 Tasks")
     print("=" * 70)
     print(f"\nTesting {len(TEST_TASKS)} tasks with both approaches...")
-    print("Model: gpt-4o-mini")
+    print("Model: gpt-6-luna")
     print(f"Start time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     
     # Clean up any previous test artifacts

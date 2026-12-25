@@ -2,6 +2,7 @@
 
 use std::time::Instant;
 
+use futures::future::join_all;
 use praisonai::Error;
 use LlmErrorKind::{Connection, ContentFilter, InvalidRequest, InvalidResponse, Refusal, Timeout};
 
@@ -27,7 +28,7 @@ async fn assert_recovers(server: &Server, agent: &Agent, mode: Mode) {
 #[tokio::test]
 async fn a_rate_limit_is_waited_out() {
     // Both modes at once, as each has to wait for a real second.
-    futures::future::join_all(MODES.map(|mode| async move {
+    join_all(MODES.map(|mode| async move {
         let limited = Reply::raw(
             "429 Too Many Requests",
             "application/json",
@@ -68,12 +69,14 @@ async fn retries_run_out() {
 
 #[tokio::test]
 async fn a_failure_after_a_tool_ran_does_not_run_it_again() {
-    for mode in MODES {
+    // Both modes at once, as each has to wait for its retries.
+    join_all(MODES.map(|mode| async move {
         // A passing failure is retried by the model call alone.
         let server = Server::script([
             Reply::calls([("a", "lookup", X), ("b", "lookup", X)]),
-            Reply::error("503 Service Unavailable", "busy"),
+            // Without a hint from the server each wait is longer, so this first.
             Reply::nothing(End::Close),
+            Reply::error("503 Service Unavailable", "busy"),
             Reply::text("hello"),
         ]);
         let tool = lookup();
@@ -105,7 +108,8 @@ async fn a_failure_after_a_tool_ran_does_not_run_it_again() {
         assert_eq!(kind(Err(error)), InvalidRequest);
         assert_eq!(tool.calls().len(), 2);
         assert_recovers(&server, &agent, mode).await;
-    }
+    }))
+    .await;
 }
 
 /// A server may close an idle connection at any time. The next request then
@@ -138,31 +142,36 @@ async fn a_silent_server_times_out() {
 
 #[tokio::test]
 async fn a_server_that_stops_talking_times_out() {
-    for mode in MODES {
+    // Both modes at once, as each has to wait for its time limit.
+    join_all(MODES.map(|mode| async move {
         let server = Server::script([Reply::text("a whole sentence").cut(End::Hang)]);
         let short = Duration::from_millis(300);
         let config = llm(&server).timeout(short).stream_idle_timeout(short);
         let agent = with_llm(config).build().unwrap();
         assert_eq!(kind(turn(&agent, mode, "go").await), Timeout);
         assert!(agent.history().await.unwrap().is_empty());
-    }
+    }))
+    .await;
 }
 
 #[tokio::test]
 async fn a_lost_connection_is_not_an_answer() {
-    for mode in MODES {
-        for reply in [
+    // All at once, as a reset takes the server a moment.
+    join_all(MODES.map(|mode| {
+        let replies = [
             Reply::nothing(End::Close),
             Reply::nothing(End::Reset),
             Reply::text("a whole sentence").cut(End::Close),
             Reply::text("a whole sentence").cut(End::Reset),
-        ] {
+        ];
+        join_all(replies.map(|reply| async move {
             let server = Server::script([reply]);
             let agent = agent(&server).build().unwrap();
             assert_eq!(kind(turn(&agent, mode, "go").await), Connection, "{mode:?}");
             assert_recovers(&server, &agent, mode).await;
-        }
-    }
+        }))
+    }))
+    .await;
 }
 
 /// Text that was delivered cannot be taken back, so the call is not repeated:
