@@ -90,11 +90,28 @@ def test_a_required_choice_among_some_tools_keeps_the_limit(nested):
     assert given == choice("required")  # the caller's own object is not changed
 
 
-@pytest.mark.parametrize("route", ["openai_client", "litellm_chat"])
-@pytest.mark.parametrize("mode", MODES)
-def test_the_limit_to_some_tools_is_sent_with_every_request(stub, mode, route):
-    limit = {"mode": "required", "tools": [NAMED]}
-    choice = {"type": "allowed_tools", "allowed_tools": limit}
-    assert _ask(_agent(route, stub, tools=[lookup]), mode, tool_choice=choice) == "hello"
-    assert [req["tool_choice"] for _, req in REQUESTS] == [
-        choice, {**choice, "allowed_tools": {**limit, "mode": "auto"}}]
+CHAT_LIMIT = {"type": "allowed_tools", "allowed_tools": {"mode": "required", "tools": [NAMED]}}
+FLAT_LIMIT = {"type": "allowed_tools", "mode": "required", "tools": [FLAT]}
+
+
+@pytest.mark.parametrize("given", [CHAT_LIMIT, FLAT_LIMIT], ids=["chat_shape", "responses_shape"])
+@pytest.mark.parametrize("route", ROUTES)
+@pytest.mark.parametrize("mode", [*MODES, "iter_stream"])
+def test_the_limit_to_some_tools_is_sent_with_every_request(stub, mode, route, given):
+    """Each API gets its own shape, whichever the caller used."""
+    assert _ask(_agent(route, stub, tools=[lookup]), mode, tool_choice=given) == "hello"
+    if REQUESTS[0][0] == "/responses":
+        sent = [FLAT_LIMIT, {**FLAT_LIMIT, "mode": "auto"}]
+    else:
+        sent = [CHAT_LIMIT, {**CHAT_LIMIT, "allowed_tools": {"mode": "auto", "tools": [NAMED]}}]
+    assert [req["tool_choice"] for _, req in REQUESTS] == sent
+
+
+@pytest.mark.parametrize("route", [r for r in ROUTES if r.startswith("litellm")])
+@pytest.mark.parametrize("mode", [*MODES, "iter_stream"])
+def test_a_forced_choice_in_the_settings_of_the_model_ends_with_the_first_tool_call(stub, mode, route):
+    agent = _agent(route, stub, tools=[lookup])
+    agent.llm_instance.extra_settings["tool_choice"] = "required"
+    STATE["tool_rounds"] = 2
+    assert _ask(agent, mode) == "hello"
+    assert [req.get("tool_choice") for _, req in REQUESTS] == ["required", "auto", "auto"]

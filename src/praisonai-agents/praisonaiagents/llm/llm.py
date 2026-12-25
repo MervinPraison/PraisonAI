@@ -36,7 +36,7 @@ from ..tools.call_executor import (
 )
 from ..tools.schema import build_tool_definition
 from ._helpers import (
-    _captured_tool_turns, inject_steering, notify_tool_call, release_tool_choice,
+    _captured_tool_turns, chat_tool_choice, inject_steering, notify_tool_call, release_tool_choice,
     responses_tool_choice, split_at_tool_limit, tool_parse_error_message, usage_detail, usage_value,
 )
 from .error_classifier import is_hook_failure
@@ -4348,7 +4348,7 @@ Respond with ONLY a valid JSON tool call in this format:
 
                         # ── Handle tool calls ───────────────────────────────
                         if tool_calls and execute_tool_fn:
-                            release_tool_choice(kwargs)
+                            self._release_tool_choice(kwargs)
                             # G2: Second cancel check immediately before dispatching
                             # tools so a /stop mid-iteration skips running them.
                             if _is_cancelled():
@@ -5050,7 +5050,7 @@ Respond with ONLY a valid JSON tool call in this format:
 
                     # Handle tool calls - Sequential tool calling logic
                     if tool_calls and execute_tool_fn:
-                        release_tool_choice(kwargs)
+                        self._release_tool_choice(kwargs)
                         # G2: Second cancel check immediately before dispatching
                         # tools so a /stop mid-iteration skips running them.
                         if _is_cancelled():
@@ -5917,7 +5917,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                     # After streaming completes, handle tool calls if present
                     if tool_calls and execute_tool_fn:
-                        release_tool_choice(kwargs)
+                        self._release_tool_choice(kwargs)
                         # Guardrail: Check tool call limit to prevent infinite loops
                         if max_tool_calls_per_turn <= 0:
                             logger.warning(f"Tool call limit reached ({max_tool_calls_per_turn}). Stopping to prevent infinite loop.")
@@ -6432,7 +6432,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             stall_reason = "repeated tool call"
                             break
                         last_tool_call_fingerprint = fingerprint
-                        release_tool_choice(kwargs)
+                        self._release_tool_choice(kwargs)
 
                         # Any prose the model emitted alongside the calls is
                         # still part of the answer -- yield it before the cap
@@ -6881,7 +6881,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                     # ── Handle tool calls ────────────────────────────
                     if tool_calls and execute_tool_fn:
-                        release_tool_choice(kwargs)
+                        self._release_tool_choice(kwargs)
                         # G2: Second cancel check immediately before dispatching
                         # tools so a /stop mid-iteration skips running them.
                         if _is_cancelled():
@@ -7176,7 +7176,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 
                 # Now handle tools if we have them (either from streaming or non-streaming)
                 if tools and execute_tool_fn and tool_calls:
-                    release_tool_choice(kwargs)
+                    self._release_tool_choice(kwargs)
                     # G2: Second cancel check immediately before dispatching
                     # tools so a /stop mid-iteration skips running them.
                     if _is_cancelled():
@@ -8449,6 +8449,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
         if not params.get("tools"):
             params.pop("tool_choice", None)  # providers reject it without tools
+        elif "tool_choice" in params:
+            params["tool_choice"] = chat_tool_choice(params["tool_choice"])
         self._guard_format_with_tools(params)
         return params
 
@@ -8512,18 +8514,19 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             current = current.__cause__ or current.__context__
         return status in (404, 405)
 
+    def _release_tool_choice(self, kwargs: Dict[str, Any]) -> None:
+        release_tool_choice(kwargs, (getattr(self, "extra_settings", None) or {}).get("tool_choice"))
+
     @staticmethod
     def _rename_responses_options(params: Dict[str, Any]) -> None:
         """Give the options a caller spelled the Responses way their Chat Completions names."""
-        limit, text, choice = params.pop("max_output_tokens", None), params.pop("text", None), params.get("tool_choice")
+        limit, text = params.pop("max_output_tokens", None), params.pop("text", None)
         if limit is not None:
             params["max_tokens"] = limit
         if isinstance(text, dict) and text.get("format"):
             spec = dict(text["format"])
             kind = spec.pop("type", None)
             params["response_format"] = {"type": kind, kind: spec} if kind == "json_schema" else {"type": kind}
-        if isinstance(choice, dict) and choice.get("type") == "function" and "function" not in choice:
-            params["tool_choice"] = {"type": "function", "function": {"name": choice.get("name")}}
 
     def _raise_if_responses_missing(self, error: Exception, params: Dict[str, Any]) -> None:
         """Remember a server without /responses and send the caller to Chat Completions."""
@@ -8700,7 +8703,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     responses_tools.append(tool)
             params["tools"] = responses_tools
             if "tool_choice" not in kwargs:
-                params["tool_choice"] = "auto"
+                params["tool_choice"] = self.extra_settings.get("tool_choice") or "auto"
 
         # ── Scalar params ───────────────────────────────────────────────
         if temperature is None:

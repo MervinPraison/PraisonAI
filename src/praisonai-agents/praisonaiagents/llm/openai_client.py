@@ -13,7 +13,7 @@ import re
 from praisonaiagents._logging import get_logger
 from ._helpers import (
     _RequestLimitCancelled, _StreamToolCalls, _captured_tool_turns,
-    inject_steering, release_tool_choice, responses_tool_choice, split_at_tool_limit, tool_limit_message,
+    chat_tool_choice, inject_steering, release_tool_choice, responses_tool_choice, split_at_tool_limit, tool_limit_message,
     usage_detail, usage_value,
 )
 import time
@@ -549,6 +549,8 @@ def _normalize_chat_params(params: Dict[str, Any]) -> Dict[str, Any]:
         params.pop("tool_choice", None)
     elif params.get("tool_choice", "") is None:
         del params["tool_choice"]
+    elif "tool_choice" in params:
+        params["tool_choice"] = chat_tool_choice(params["tool_choice"])
     model = params.get("model") or ""
     has_reasoning_params = any(
         key in params for key in ("max_tokens",) + _REASONING_UNSUPPORTED_PARAMS
