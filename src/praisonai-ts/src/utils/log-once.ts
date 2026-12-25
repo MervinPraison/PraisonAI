@@ -3,8 +3,9 @@ import { Logger } from './logger';
 const logged = new WeakSet<object>();
 
 /** Never log `reason`, nor an error it caused: the abort it stands for is expected. */
-export function expectAbort(reason: object): void {
-  logged.add(reason);
+export function expectAbort(reason: unknown): void {
+  // A caller may abort with a text, and an old AbortController has no reason at all.
+  if (typeof reason === 'object' && reason !== null) logged.add(reason);
 }
 
 /**

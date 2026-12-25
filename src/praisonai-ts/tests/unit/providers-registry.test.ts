@@ -72,6 +72,15 @@ describe('Provider Registry', () => {
   });
 
   describe('Lazy Loading', () => {
+    it('makes a model from a loader that Babel turned into a plain function', () => {
+      // React Native's preset does that to `() => MockProvider`, so nothing tells it from a class.
+      class MockProvider { constructor(readonly modelId: string, readonly config: object) {} }
+      registry.register('native', function () { return MockProvider; });
+      const model = registry.resolve('native', 'm-1', { apiKey: 'k' });
+      expect(model).toBeInstanceOf(MockProvider);
+      expect(model).toMatchObject({ modelId: 'm-1', config: { apiKey: 'k' } });
+    });
+
     it('should not call loader until get', () => {
       let loaderCalled = false;
       const mockProvider = class MockProvider {};
