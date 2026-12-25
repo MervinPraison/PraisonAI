@@ -23,23 +23,8 @@ from praisonaiagents.context.artifacts import (
     QueueConfig,
     compute_checksum,
     generate_summary,
+    redact_content,
 )
-
-try:
-    from praisonaiagents.context.artifacts import redact_content
-except ImportError:  # praisonaiagents 1.9.12 and older
-    def redact_content(content: Any, patterns: List[str]) -> Any:
-        """Mask the patterns in the serialized text; a result that is no longer JSON stays text."""
-        masked = content if isinstance(content, str) else json.dumps(content, default=str)
-        for pattern in patterns:
-            try:
-                masked = re.sub(pattern, "[REDACTED]", masked, flags=re.IGNORECASE)
-            except re.error:
-                logger.warning("Invalid regex pattern: %s", pattern)
-        try:
-            return masked if isinstance(content, str) else json.loads(masked)
-        except ValueError:
-            return masked
 
 logger = logging.getLogger(__name__)
 

@@ -19,7 +19,8 @@ from praisonaiagents._logging import get_logger
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Type, TYPE_CHECKING
 
-from .grader import BaseLLMGrader, _extract_score_reasoning, _normalize_litellm_params
+from .base import agent_output
+from .grader import BaseLLMGrader, _extract_score_reasoning
 from .results import JudgeResult
 from ..llm.model_providers import DEFAULT_MODEL
 
@@ -318,6 +319,23 @@ SUGGESTIONS:
             suggestions=suggestions,
         )
     
+    @staticmethod
+    def _failure(
+        reasoning: str,
+        output: str,
+        expected: Optional[str],
+        criteria: Optional[str],
+    ) -> JudgeResult:
+        """Build the result for an output that could not be judged."""
+        return JudgeResult(
+            score=0.0,
+            passed=False,
+            reasoning=reasoning,
+            output=output,
+            expected=expected,
+            criteria=criteria,
+        )
+    
     def run(
         self,
         output: str = "",
@@ -355,14 +373,7 @@ SUGGESTIONS:
             output = self._get_agents_output(agents, input)
         
         if not output:
-            return JudgeResult(
-                score=0.0,
-                passed=False,
-                reasoning="No output provided to judge",
-                output="",
-                expected=expected,
-                criteria=criteria,
-            )
+            return self._failure("No output provided to judge", "", expected, criteria)
         
         litellm = self._get_litellm()
         
@@ -370,12 +381,7 @@ SUGGESTIONS:
         
         try:
             response = litellm.completion(
-                **_normalize_litellm_params({
-                    "model": self.model,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "temperature": self.temperature,
-                    "max_tokens": self.max_tokens,
-                })
+                **self._completion_params([{"role": "user", "content": prompt}])
             )
             
             response_text = response.choices[0].message.content or ""
@@ -388,14 +394,7 @@ SUGGESTIONS:
             
         except Exception as e:
             logger.warning(f"Judge evaluation failed: {e}")
-            return JudgeResult(
-                score=0.0,
-                passed=False,
-                reasoning=f"Evaluation error: {str(e)}",
-                output=output,
-                expected=expected,
-                criteria=criteria,
-            )
+            return self._failure(f"Evaluation error: {str(e)}", output, expected, criteria)
     
     async def run_async(
         self,
@@ -434,14 +433,7 @@ SUGGESTIONS:
             output = await self._get_agents_output_async(agents, input)
         
         if not output:
-            return JudgeResult(
-                score=0.0,
-                passed=False,
-                reasoning="No output provided to judge",
-                output="",
-                expected=expected,
-                criteria=criteria,
-            )
+            return self._failure("No output provided to judge", "", expected, criteria)
         
         litellm = self._get_litellm()
         
@@ -449,12 +441,7 @@ SUGGESTIONS:
         
         try:
             response = await litellm.acompletion(
-                **_normalize_litellm_params({
-                    "model": self.model,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "temperature": self.temperature,
-                    "max_tokens": self.max_tokens,
-                })
+                **self._completion_params([{"role": "user", "content": prompt}])
             )
             
             response_text = response.choices[0].message.content or ""
@@ -467,26 +454,11 @@ SUGGESTIONS:
             
         except Exception as e:
             logger.warning(f"Async judge evaluation failed: {e}")
-            return JudgeResult(
-                score=0.0,
-                passed=False,
-                reasoning=f"Evaluation error: {str(e)}",
-                output=output,
-                expected=expected,
-                criteria=criteria,
-            )
+            return self._failure(f"Evaluation error: {str(e)}", output, expected, criteria)
     
     def _get_agent_output(self, agent: "Agent", input_text: str) -> str:
         """Get output from an Agent."""
-        if hasattr(agent, 'chat'):
-            return str(agent.chat(input_text))
-        elif hasattr(agent, 'start'):
-            result = agent.start(input_text)
-            if hasattr(result, 'raw'):
-                return str(result.raw)
-            return str(result)
-        else:
-            raise ValueError("Agent must have 'chat' or 'start' method")
+        return agent_output(agent, input_text)
     
     async def _get_agent_output_async(self, agent: "Agent", input_text: str) -> str:
         """Get output from an Agent asynchronously."""

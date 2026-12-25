@@ -80,6 +80,44 @@ macro_rules! debug_without_secrets {
     };
 }
 
+/// The setters that every builder here has, and `build`. Fields that only some
+/// have are listed after the default model, which may depend on the config.
+macro_rules! builder_of {
+    ($agent:ident, $builder:ident, $config:ident, $model:expr $(, $field:ident)*) => {
+        impl $builder {
+            /// Set the agent name
+            pub fn name(mut self, name: impl Into<String>) -> Self {
+                self.name = Some(name.into());
+                self
+            }
+
+            /// Set the model
+            pub fn model(mut self, model: impl Into<String>) -> Self {
+                self.model = Some(model.into());
+                self
+            }
+
+            /// Set the config, in place of all that was set in it before.
+            pub fn config(mut self, config: $config) -> Self {
+                self.config = config;
+                self
+            }
+
+            #[doc = concat!("Build the ", stringify!($agent))]
+            pub fn build(self) -> Result<$agent> {
+                let default_model: fn(&$config) -> String = $model;
+                Ok($agent {
+                    name: self.name.unwrap_or_else(|| stringify!($agent).to_string()),
+                    model: self.model.unwrap_or_else(|| default_model(&self.config)),
+                    config: self.config,
+                    verbose: self.verbose,
+                    $($field: self.$field,)*
+                })
+            }
+        }
+    };
+}
+
 // =============================================================================
 // AUDIO AGENT
 // =============================================================================
@@ -484,19 +522,9 @@ pub struct AudioAgentBuilder {
     verbose: bool,
 }
 
+builder_of! { AudioAgent, AudioAgentBuilder, AudioConfig, default_speech_model }
+
 impl AudioAgentBuilder {
-    /// Set the agent name
-    pub fn name(mut self, name: impl Into<String>) -> Self {
-        self.name = Some(name.into());
-        self
-    }
-
-    /// Set the model
-    pub fn model(mut self, model: impl Into<String>) -> Self {
-        self.model = Some(model.into());
-        self
-    }
-
     /// Set the voice
     pub fn voice(mut self, voice: impl Into<String>) -> Self {
         self.config.voice = voice.into();
@@ -513,22 +541,6 @@ impl AudioAgentBuilder {
     pub fn verbose(mut self, verbose: bool) -> Self {
         self.verbose = verbose;
         self
-    }
-
-    /// Set the config. It replaces what `voice`, `speed` and the like set before.
-    pub fn config(mut self, config: AudioConfig) -> Self {
-        self.config = config;
-        self
-    }
-
-    /// Build the AudioAgent
-    pub fn build(self) -> Result<AudioAgent> {
-        Ok(AudioAgent {
-            name: self.name.unwrap_or_else(|| "AudioAgent".to_string()),
-            model: (self.model).unwrap_or_else(|| default_speech_model(&self.config)),
-            config: self.config,
-            verbose: self.verbose,
-        })
     }
 }
 
@@ -724,41 +736,13 @@ pub struct ImageAgentBuilder {
     verbose: bool,
 }
 
+builder_of! { ImageAgent, ImageAgentBuilder, ImageConfig, |_| "gpt-image-2.5-flare".into() }
+
 impl ImageAgentBuilder {
-    /// Set the agent name
-    pub fn name(mut self, name: impl Into<String>) -> Self {
-        self.name = Some(name.into());
-        self
-    }
-
-    /// Set the model
-    pub fn model(mut self, model: impl Into<String>) -> Self {
-        self.model = Some(model.into());
-        self
-    }
-
-    /// Set the config
-    pub fn config(mut self, config: ImageConfig) -> Self {
-        self.config = config;
-        self
-    }
-
     /// Set verbose mode. Has no effect.
     pub fn verbose(mut self, verbose: bool) -> Self {
         self.verbose = verbose;
         self
-    }
-
-    /// Build the ImageAgent
-    pub fn build(self) -> Result<ImageAgent> {
-        Ok(ImageAgent {
-            name: self.name.unwrap_or_else(|| "ImageAgent".to_string()),
-            model: self
-                .model
-                .unwrap_or_else(|| "gpt-image-2.5-flare".to_string()),
-            config: self.config,
-            verbose: self.verbose,
-        })
     }
 }
 
@@ -907,35 +891,7 @@ pub struct VideoAgentBuilder {
     verbose: bool,
 }
 
-impl VideoAgentBuilder {
-    /// Set the agent name
-    pub fn name(mut self, name: impl Into<String>) -> Self {
-        self.name = Some(name.into());
-        self
-    }
-
-    /// Set the model
-    pub fn model(mut self, model: impl Into<String>) -> Self {
-        self.model = Some(model.into());
-        self
-    }
-
-    /// Set the config
-    pub fn config(mut self, config: VideoConfig) -> Self {
-        self.config = config;
-        self
-    }
-
-    /// Build the VideoAgent
-    pub fn build(self) -> Result<VideoAgent> {
-        Ok(VideoAgent {
-            name: self.name.unwrap_or_else(|| "VideoAgent".to_string()),
-            model: self.model.unwrap_or_else(|| "openai/sora-2".to_string()),
-            config: self.config,
-            verbose: self.verbose,
-        })
-    }
-}
+builder_of! { VideoAgent, VideoAgentBuilder, VideoConfig, |_| "openai/sora-2".into() }
 
 // =============================================================================
 // OCR AGENT
@@ -1140,35 +1096,7 @@ pub struct OCRAgentBuilder {
     verbose: bool,
 }
 
-impl OCRAgentBuilder {
-    /// Set the agent name
-    pub fn name(mut self, name: impl Into<String>) -> Self {
-        self.name = Some(name.into());
-        self
-    }
-
-    /// Set the model
-    pub fn model(mut self, model: impl Into<String>) -> Self {
-        self.model = Some(model.into());
-        self
-    }
-
-    /// Set the config
-    pub fn config(mut self, config: OCRConfig) -> Self {
-        self.config = config;
-        self
-    }
-
-    /// Build the OCRAgent
-    pub fn build(self) -> Result<OCRAgent> {
-        Ok(OCRAgent {
-            name: self.name.unwrap_or_else(|| "OCRAgent".to_string()),
-            model: self.model.unwrap_or_else(|| "mistral/mistral-ocr-latest".to_string()),
-            config: self.config,
-            verbose: self.verbose,
-        })
-    }
-}
+builder_of! { OCRAgent, OCRAgentBuilder, OCRConfig, |_| "mistral/mistral-ocr-latest".into() }
 
 // =============================================================================
 // CODE AGENT
@@ -1398,40 +1326,13 @@ pub struct CodeAgentBuilder {
     verbose: bool,
 }
 
+builder_of! { CodeAgent, CodeAgentBuilder, CodeConfig, |_| "gpt-6-luna".into(), instructions }
+
 impl CodeAgentBuilder {
-    /// Set the agent name
-    pub fn name(mut self, name: impl Into<String>) -> Self {
-        self.name = Some(name.into());
-        self
-    }
-
-    /// Set the model
-    pub fn model(mut self, model: impl Into<String>) -> Self {
-        self.model = Some(model.into());
-        self
-    }
-
-    /// Set the config
-    pub fn config(mut self, config: CodeConfig) -> Self {
-        self.config = config;
-        self
-    }
-
     /// Set instructions
     pub fn instructions(mut self, instructions: impl Into<String>) -> Self {
         self.instructions = Some(instructions.into());
         self
-    }
-
-    /// Build the CodeAgent
-    pub fn build(self) -> Result<CodeAgent> {
-        Ok(CodeAgent {
-            name: self.name.unwrap_or_else(|| "CodeAgent".to_string()),
-            model: self.model.unwrap_or_else(|| "gpt-6-luna".to_string()),
-            config: self.config,
-            instructions: self.instructions,
-            verbose: self.verbose,
-        })
     }
 }
 
@@ -1610,35 +1511,7 @@ pub struct VisionAgentBuilder {
     verbose: bool,
 }
 
-impl VisionAgentBuilder {
-    /// Set the agent name
-    pub fn name(mut self, name: impl Into<String>) -> Self {
-        self.name = Some(name.into());
-        self
-    }
-
-    /// Set the model
-    pub fn model(mut self, model: impl Into<String>) -> Self {
-        self.model = Some(model.into());
-        self
-    }
-
-    /// Set the config
-    pub fn config(mut self, config: VisionConfig) -> Self {
-        self.config = config;
-        self
-    }
-
-    /// Build the VisionAgent
-    pub fn build(self) -> Result<VisionAgent> {
-        Ok(VisionAgent {
-            name: self.name.unwrap_or_else(|| "VisionAgent".to_string()),
-            model: self.model.unwrap_or_else(|| "gpt-6-luna".to_string()),
-            config: self.config,
-            verbose: self.verbose,
-        })
-    }
-}
+builder_of! { VisionAgent, VisionAgentBuilder, VisionConfig, |_| "gpt-6-luna".into() }
 
 // =============================================================================
 // DEEP RESEARCH AGENT
@@ -1794,40 +1667,16 @@ pub struct DeepResearchAgentBuilder {
     verbose: bool,
 }
 
+builder_of! {
+    DeepResearchAgent, DeepResearchAgentBuilder, DeepResearchConfig,
+    |_| "o3-deep-research".into(), instructions
+}
+
 impl DeepResearchAgentBuilder {
-    /// Set the agent name
-    pub fn name(mut self, name: impl Into<String>) -> Self {
-        self.name = Some(name.into());
-        self
-    }
-
-    /// Set the model
-    pub fn model(mut self, model: impl Into<String>) -> Self {
-        self.model = Some(model.into());
-        self
-    }
-
     /// Set instructions
     pub fn instructions(mut self, instructions: impl Into<String>) -> Self {
         self.instructions = Some(instructions.into());
         self
-    }
-
-    /// Set config
-    pub fn config(mut self, config: DeepResearchConfig) -> Self {
-        self.config = config;
-        self
-    }
-
-    /// Build the agent
-    pub fn build(self) -> Result<DeepResearchAgent> {
-        Ok(DeepResearchAgent {
-            name: self.name.unwrap_or_else(|| "DeepResearchAgent".to_string()),
-            model: self.model.unwrap_or_else(|| "o3-deep-research".to_string()),
-            instructions: self.instructions,
-            config: self.config,
-            verbose: self.verbose,
-        })
     }
 }
 
@@ -1965,39 +1814,13 @@ pub struct RealtimeAgentBuilder {
     verbose: bool,
 }
 
+builder_of! { RealtimeAgent, RealtimeAgentBuilder, RealtimeConfig, |_| "gpt-realtime-2.1".into() }
+
 impl RealtimeAgentBuilder {
-    /// Set the agent name
-    pub fn name(mut self, name: impl Into<String>) -> Self {
-        self.name = Some(name.into());
-        self
-    }
-
-    /// Set the model
-    pub fn model(mut self, model: impl Into<String>) -> Self {
-        self.model = Some(model.into());
-        self
-    }
-
     /// Set voice
     pub fn voice(mut self, voice: impl Into<String>) -> Self {
         self.config.voice = voice.into();
         self
-    }
-
-    /// Set config. It replaces the voice that was set before.
-    pub fn config(mut self, config: RealtimeConfig) -> Self {
-        self.config = config;
-        self
-    }
-
-    /// Build the agent
-    pub fn build(self) -> Result<RealtimeAgent> {
-        Ok(RealtimeAgent {
-            name: self.name.unwrap_or_else(|| "RealtimeAgent".to_string()),
-            model: self.model.unwrap_or_else(|| "gpt-realtime-2.1".to_string()),
-            config: self.config,
-            verbose: self.verbose,
-        })
     }
 }
 
@@ -2093,6 +1916,57 @@ pub(crate) mod routing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_builder_has_defaults_and_passes_on_what_is_set() {
+        macro_rules! check {
+            ($agent:ident, $model:expr, $config:ident { $field:ident: $value:expr }) => {
+                let agent = $agent::new().build().unwrap();
+                assert_eq!(agent.name(), stringify!($agent));
+                assert_eq!((agent.model.as_str(), agent.verbose), ($model, false));
+                assert_eq!(
+                    format!("{:?}", agent.config),
+                    format!("{:?}", $config::default())
+                );
+                let config = $config {
+                    $field: $value,
+                    ..Default::default()
+                };
+                let builder = $agent::new().name("n").model("m").config(config.clone());
+                let agent = builder.build().unwrap();
+                assert_eq!((agent.name(), agent.model.as_str()), ("n", "m"));
+                assert_eq!(format!("{:?}", agent.config), format!("{config:?}"));
+            };
+        }
+        let speech = default_speech_model(&AudioConfig::default());
+        check!(AudioAgent, speech.as_str(), AudioConfig { timeout: 1 });
+        check!(ImageAgent, "gpt-image-2.5-flare", ImageConfig { timeout: 1 });
+        check!(VideoAgent, "openai/sora-2", VideoConfig { timeout: 1 });
+        check!(OCRAgent, "mistral/mistral-ocr-latest", OCRConfig { timeout: 1 });
+        check!(CodeAgent, "gpt-6-luna", CodeConfig { timeout: 1 });
+        check!(VisionAgent, "gpt-6-luna", VisionConfig { timeout: 1 });
+        check!(DeepResearchAgent, "o3-deep-research", DeepResearchConfig { timeout: 1 });
+        check!(RealtimeAgent, "gpt-realtime-2.1", RealtimeConfig { temperature: 0.5 });
+
+        // The model that speaks depends on the server in the config.
+        let elsewhere = |api_base: &str| {
+            let config = AudioConfig {
+                api_base: Some(api_base.into()),
+                ..Default::default()
+            };
+            AudioAgent::new().config(config).build().unwrap().model
+        };
+        assert_eq!(elsewhere("https://api.openai.com/v1"), "openai/gpt-audio-1.5");
+        assert_eq!(elsewhere("https://speech.example/v1"), "openai/tts-1");
+
+        assert!(AudioAgent::new().verbose(true).build().unwrap().verbose);
+        assert!(ImageAgent::new().verbose(true).build().unwrap().verbose);
+        let code = CodeAgent::new().instructions("i").build().unwrap();
+        let research = DeepResearchAgent::new().instructions("i").build().unwrap();
+        for instructions in [code.instructions, research.instructions] {
+            assert_eq!(instructions.as_deref(), Some("i"));
+        }
+    }
 
     #[test]
     fn test_audio_agent_builder() {

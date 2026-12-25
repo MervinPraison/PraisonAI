@@ -16,6 +16,7 @@ from .base import ScheduleParser, PraisonAgentExecutor
 from .shared import ScheduleTicker, backoff_delay
 from ._base_scheduler import (
     _BaseAgentScheduler,
+    _BlueprintCost,
     build_from_blueprint,
     build_from_recipe,
     build_from_yaml,
@@ -36,23 +37,20 @@ class RecipeExecutorAgent:
         return execute_resolved_recipe(self.resolved)
 
 
-class BlueprintAgent:
+class BlueprintAgent(_BlueprintCost):
     """Wrapper that lets a blueprint prompt drive the sync scheduler."""
 
     def __init__(self, prompt_text: str, blueprint_name: str):
+        super().__init__()
         self.prompt_text = prompt_text
         self.name = f"Blueprint:{blueprint_name}"
-        self.total_cost = 0.0
 
     def start(self, task: str) -> Any:
         from praisonaiagents import Agent
         from praisonai._async_bridge import run_sync
         from praisonai.scheduler._dispatch import adispatch_agent
-        agent = Agent(instructions=self.prompt_text)
-        try:
-            return run_sync(adispatch_agent(agent, self.prompt_text))
-        finally:
-            self.total_cost += agent.total_cost
+        agent = self._watch(Agent(instructions=self.prompt_text))
+        return run_sync(adispatch_agent(agent, self.prompt_text))
 
 
 class AgentScheduler(_BaseAgentScheduler):
@@ -375,9 +373,11 @@ class AgentScheduler(_BaseAgentScheduler):
             self._execution_count += 1
         success = False
         result = None
+        last_exc: Optional[Exception] = None
         attempts_made = 0
         
         for attempt in range(max_retries):
+            turns = ()
             try:
                 logger.debug(f"Attempt {attempt + 1}/{max_retries}")
                 
@@ -385,7 +385,7 @@ class AgentScheduler(_BaseAgentScheduler):
                 # pool. A worker stuck past the timeout cannot be cancelled once
                 # running, so it is accounted as leaked and the pool recycles
                 # once enough workers are stuck (see _get_timeout_executor).
-                with self._attempt():
+                with self._attempt() as turns:
                     if self.timeout:
                         executor = self._get_timeout_executor()
                         run = contextvars.copy_context().run  # so that _attempt() sees its tools
@@ -457,10 +457,11 @@ class AgentScheduler(_BaseAgentScheduler):
             except Exception as e:
                 # Timeouts and generic failures share the same backoff path so a
                 # retry storm always honours a cooldown and stop() can preempt it.
+                last_exc = e
                 logger.error(f"Agent execution failed on attempt {attempt + 1}: {e}")
                 attempts_made = attempt + 1
 
-                if attempt < max_retries - 1 and not self._rerun_is_replay_safe(e):
+                if attempt < max_retries - 1 and not self._rerun_is_replay_safe(e, turns):
                     logger.error(
                         "Not retrying: the agent was stopped, or a tool that is not "
                         "marked restart_safe=True may already have run"
@@ -482,7 +483,7 @@ class AgentScheduler(_BaseAgentScheduler):
             
             if self.on_failure:
                 try:
-                    self.on_failure(f"Failed after {attempts_made} attempts")
+                    self.on_failure(f"Failed after {attempts_made} attempts: {last_exc}")
                 except Exception as e:
                     logger.error(f"Callback error in on_failure: {e}")
             

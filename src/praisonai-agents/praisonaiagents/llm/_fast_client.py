@@ -32,6 +32,7 @@ import threading
 import time
 
 from .._logging import get_logger
+from ..utils.turn_limit import left_behind
 from ._fast_views import FastView, parse_completion, parse_response, to_sdk
 from .protocols import LLMTransportError
 
@@ -710,6 +711,8 @@ class AsyncFastOpenAIClient(_FastClientBase):
             if not isinstance(result, _Retry):
                 return result
             await asyncio.sleep(result.delay)
+            if left_behind():
+                raise InterruptedError("The turn that sent this request is over")
             if self._closed:
                 raise RuntimeError("Cannot send a request, as the client has been closed.")
 

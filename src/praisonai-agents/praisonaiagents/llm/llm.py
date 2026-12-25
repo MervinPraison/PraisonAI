@@ -2030,6 +2030,17 @@ Respond with ONLY a valid JSON tool call in this format:
         from ..utils.turn_limit import acall
         return await acall(self._check_bound_request_cancelled, awaitable)
 
+    @staticmethod
+    def _take_retries(params):
+        """Turn the SDK's quick retries off in ``params``; return how many to make here instead."""
+        if "messages" not in params:
+            return 0
+        configured, params["max_retries"] = params.get("max_retries"), 0
+        return 2 if configured is None else configured
+
+    def _count_late_reply(self, reply):
+        self._track_token_usage(reply, self._response_model_for_tracking(reply))
+
     def _send_in_turn(self, func, *args, **params):
         """Send one provider request that ends with the turn, reads of a stream included."""
         token = self._bound_cancel_token()
@@ -2041,10 +2052,7 @@ Respond with ONLY a valid JSON tool call in this format:
         left = time_left(token)
         if left is not None:
             params["timeout"] = request_timeout(params.get("timeout"), left)
-        retries = 0
-        if "messages" in params:
-            configured = params.get("max_retries")
-            retries, params["max_retries"] = 2 if configured is None else configured, 0
+        retries = self._take_retries(params)
         for attempt in range(retries + 1):
             try:
                 result = self._in_turn(func, *args, **params)
@@ -2058,11 +2066,22 @@ Respond with ONLY a valid JSON tool call in this format:
 
     async def _asend_in_turn(self, func, *args, **params):
         """Async twin of :meth:`_send_in_turn`; cancelling closes the connection."""
-        result = await self._ain_turn(func(*args, **params))
-        if self._bound_cancel_token() is None or not params.get("stream"):
-            return result
-        from ..utils.turn_limit import LimitedStream
-        return LimitedStream(self._check_bound_request_cancelled, result)
+        token = self._bound_cancel_token()
+        if token is None:
+            return await func(*args, **params)
+        from ..utils.turn_limit import aopen
+        late = self._count_late_reply if getattr(token, "counts_cut_request", False) is True else None
+        # A request that may outlive the turn is not sent again by the SDK then, but here.
+        retries = self._take_retries(params) if late else 0
+        for attempt in range(retries + 1):
+            try:
+                return await aopen(self._check_bound_request_cancelled, func(*args, **params),
+                                   params.get("stream"), late)
+            except Exception as error:
+                delay = _sdk_retry_delay(error, attempt) if attempt < retries else None
+                if delay is None:
+                    raise
+            await self._ain_turn(asyncio.sleep(delay))
 
     def _acquire_responses_request_limits(self):
         for limiter in (self._additional_request_limiter(), self._rate_limiter):
