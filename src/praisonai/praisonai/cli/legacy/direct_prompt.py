@@ -678,18 +678,17 @@ def handle_direct_prompt(self, prompt):
             retry_on_str = getattr(self.args, 'tool_retry_on', "timeout,rate_limit,connection_error")
             retry_on = set(error_type.strip() for error_type in retry_on_str.split(',') if error_type.strip())
 
-            if retry_attempts > 1:  # Only create retry policy if retries are enabled
-                from praisonaiagents.tools.retry import RetryPolicy
-                tool_config_kwargs["retry_policy"] = RetryPolicy(
-                    max_attempts=retry_attempts,
-                    initial_delay_ms=retry_delay,
-                    backoff_factor=retry_backoff,
-                    retry_on=retry_on
-                )
+            # Also for 1 (no retry): without a policy the core tries three times.
+            from praisonaiagents.tools.retry import RetryPolicy
+            tool_config_kwargs["retry_policy"] = RetryPolicy(
+                max_attempts=max(1, retry_attempts),
+                initial_delay_ms=retry_delay,
+                backoff_factor=retry_backoff,
+                retry_on=retry_on
+            )
 
-            if tool_config_kwargs:
-                from praisonaiagents.config.feature_configs import ToolConfig
-                agent_config["tool_config"] = ToolConfig(**tool_config_kwargs)
+            from praisonaiagents.config.feature_configs import ToolConfig
+            agent_config["tool_config"] = ToolConfig(**tool_config_kwargs)
             
             # Memory
             if getattr(self.args, 'memory', False):
