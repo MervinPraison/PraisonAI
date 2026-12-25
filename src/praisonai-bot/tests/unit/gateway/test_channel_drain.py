@@ -263,10 +263,10 @@ def test_telegram_turn_is_cut_when_the_drain_time_is_over(telegram_channel, how)
 
 
 def test_every_waiting_telegram_chat_and_topic_is_told_once(telegram_channel):
-    """Two messages of one chat wait behind the running turn, one in a topic."""
+    """Two messages of one chat wait behind the running turn: a reply and one in a topic."""
     async def run():
         gateway, agent, api = await telegram_channel()
-        for number, topic in ((2, {}), (3, {"message_thread_id": 7, "is_topic_message": True})):
+        for number, topic in ((2, {"message_thread_id": 1}), (3, {"message_thread_id": 7, "is_topic_message": True})):
             api.updates.append({"update_id": number, "message": {
                 "message_id": number, "date": int(time.time()), "text": f"stop {number}",
                 "chat": {"id": 5, "type": "private"}, **topic,

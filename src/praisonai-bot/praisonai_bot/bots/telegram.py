@@ -1771,7 +1771,7 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
             stopping.cancel()
         # The turns that are cut get no answer, so their senders are told.
         unanswered = {
-            (message.chat_id, message.message_thread_id): message
+            (message.chat_id, message.is_topic_message and message.message_thread_id): message
             for message in self._unanswered.values()
         }
         await asyncio.gather(stopping, return_exceptions=True)
@@ -1780,15 +1780,16 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                 [asyncio.ensure_future(message.reply_text(
                     RESTART_NOTICE,
                     # PTB before 21.1 does not keep the topic by itself.
-                    **({"message_thread_id": topic} if message.is_topic_message else {}),
+                    **({"message_thread_id": topic} if topic else {}),
                 )) for (_, topic), message in unanswered.items()],
                 timeout=2,
             )
             for notice in late:
                 notice.cancel()
-            failed = len(late) + sum(1 for notice in sent if notice.exception())
+            failed = ["timed out" for _ in late]
+            failed += [safe_log_message(notice.exception()) for notice in sent if notice.exception()]
             if failed:
-                logger.warning("[telegram] %d restart notice(s) not sent", failed)
+                logger.warning("[telegram] Restart notices not sent: %s", "; ".join(failed))
         return cut
 
     async def stop(self) -> None:
