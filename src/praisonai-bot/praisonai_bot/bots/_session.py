@@ -3012,13 +3012,12 @@ class BotSessionManager:
     def _finish_in_flight(self, storage_key: Optional[str]) -> None:
         if storage_key is None:
             return
-        self._last_work = time.monotonic()
         remaining = self._in_flight.get(storage_key, 0) - 1
         if remaining > 0:
             self._in_flight[storage_key] = remaining
         else:
             self._in_flight.pop(storage_key, None)
-        self._last_active[storage_key] = time.monotonic()
+        self._last_work = self._last_active[storage_key] = time.monotonic()
 
     def warm_sessions(self) -> "List[WarmSession]":
         """Snapshot the warm per-session caches as :class:`WarmSession` facts.
