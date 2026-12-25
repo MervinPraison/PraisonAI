@@ -373,6 +373,29 @@ _STANDALONE_SENDERS: dict = {
     "signal": _signal_send,
 }
 
+# What each bundled sender needs before it can send anything.
+_REQUIRED_ENV: dict = {
+    "telegram": ("TELEGRAM_BOT_TOKEN",),
+    "slack": ("SLACK_BOT_TOKEN",),
+    "discord": ("DISCORD_BOT_TOKEN",),
+    "whatsapp": ("WHATSAPP_ACCESS_TOKEN", "WHATSAPP_PHONE_NUMBER_ID"),
+    "signal": ("SIGNAL_ACCOUNT",),
+}
+
+
+def lacks_credentials(channel: str) -> bool:
+    """Whether a bundled platform cannot send from this process at all."""
+    return not all(_env(name) for name in _REQUIRED_ENV.get(channel.lower(), ()))
+
+
+def can_send_directly(channel: str, *, account: Optional[str] = None) -> bool:
+    """Whether this process has a sender for ``channel`` and its credentials."""
+    try:
+        sender = resolve_standalone_sender(channel, account=account)
+    except RuntimeError:  # a named account
+        return False
+    return sender is not None and not lacks_credentials(channel)
+
 
 def resolve_standalone_sender(
     channel: str, *, account: Optional[str] = None,
