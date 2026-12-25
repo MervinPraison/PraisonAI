@@ -22,8 +22,9 @@ class TestLazyImports(unittest.TestCase):
 
     def test_trainer_lazy_imports_smoke(self):
         """Smoke test: trainer module imports quickly without heavy deps."""
-        # Remove any cached imports to get fresh import time. The limits below
-        # count CPU time, so other test workers on the runner can't use them up.
+        # Remove any cached imports to get fresh import time. The 200 ms
+        # limits count CPU time, so other test workers on the runner can't use
+        # them up; the looser elapsed limits catch an import that waits.
         modules_to_remove = [
             'praisonai.train.llm.trainer',
             'torch', 'transformers', 'unsloth', 'trl', 'datasets', 'psutil'
@@ -32,16 +33,18 @@ class TestLazyImports(unittest.TestCase):
             if module in sys.modules:
                 del sys.modules[module]
         
-        start_time = time.process_time()
+        started, start_time = time.monotonic(), time.process_time()
         
         # Import should be fast without triggering heavy deps
         from praisonai.train.llm.trainer import TrainModel
         
         import_time = time.process_time() - start_time
+        elapsed = time.monotonic() - started
         
         # Should import in well under 200ms per AGENTS.md performance target
         self.assertLess(import_time, 0.2, 
             f"Import took {import_time:.3f}s, exceeds 200ms target")
+        self.assertLess(elapsed, 1.0, "Import waited on something other than the CPU")
         
         # Heavy deps should NOT be in globals yet
         import praisonai.train.llm.trainer as trainer_module
@@ -64,16 +67,18 @@ class TestLazyImports(unittest.TestCase):
             if module in sys.modules:
                 del sys.modules[module]
         
-        start_time = time.process_time()
+        started, start_time = time.monotonic(), time.process_time()
         
         # Import should be fast
         from praisonai.upload_vision import UploadVisionModel
         
         import_time = time.process_time() - start_time
+        elapsed = time.monotonic() - started
         
         # Should import quickly
         self.assertLess(import_time, 0.2,
             f"Import took {import_time:.3f}s, exceeds 200ms target")
+        self.assertLess(elapsed, 1.0, "Import waited on something other than the CPU")
 
     @pytest.mark.skip(reason="Training lazy-import mocks brittle with optional deps")
     def test_trainer_lazy_loading_mechanism(self):
@@ -181,12 +186,13 @@ class TestLazyImports(unittest.TestCase):
         for module in saved:
             del sys.modules[module]
         try:
-            start_time = time.process_time()
+            started, start_time = time.monotonic(), time.process_time()
 
             # Import the main package
             import praisonai
 
             total_import_time = time.process_time() - start_time
+            elapsed = time.monotonic() - started
         finally:
             for module in [m for m in sys.modules if _ours(m)]:
                 del sys.modules[module]
@@ -195,6 +201,7 @@ class TestLazyImports(unittest.TestCase):
         # Must meet AGENTS.md performance requirement
         self.assertLess(total_import_time, 0.2,
             f"Package import took {total_import_time:.3f}s, exceeds 200ms target")
+        self.assertLess(elapsed, 1.0, "Import waited on something other than the CPU")
 
 
     def test_import_timing_restores_the_modules_it_cleared(self):
