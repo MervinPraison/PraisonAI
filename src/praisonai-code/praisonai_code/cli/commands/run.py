@@ -3119,8 +3119,8 @@ def _run_prompt(
         args.history = None
         args.resume_session = session_id
         args.cli_project_sessions = bool(session_id or auto_save_name)
-        args.include_rules = None if no_rules else "auto"
-        args.no_rules = no_rules
+        args.no_rules = _rules_disabled(no_rules)
+        args.include_rules = None  # follow ``[rules]`` in the config file
         args.workflow = None
         args.workflow_var = None
         args.claude_memory = False
@@ -3558,6 +3558,16 @@ def _rules_disabled(no_rules: bool) -> bool:
     )
 
 
+def _auto_rules_off_in_config() -> bool:
+    """True when the config file has ``[rules] auto = false``."""
+    try:
+        from ..configuration.loader import load_config
+
+        return not load_config().rules.auto
+    except Exception:
+        return False
+
+
 def _wire_subtree_context_hook(
     agent_config: Dict[str, Any],
     *,
@@ -3583,8 +3593,8 @@ def _wire_subtree_context_hook(
     system context before any tool call) and passed to the subtree hook as
     ``already_loaded`` so nested files are not duplicated.
 
-    No-op (leaving the default run unchanged) when the up-front rules are
-    disabled via ``--no-rules`` / ``PRAISON_NO_RULES``. The subtree-context
+    With ``--no-rules`` / ``PRAISON_NO_RULES`` it attaches nothing and turns
+    off core's own project rules (``rules=False``). The subtree-context
     helper is now resident in ``praisonai_code`` so it works on a standalone
     ``pip install praisonai-code`` without the optional ``praisonai_bot`` /
     ``praisonai`` packages. Honours the existing ``PRAISON_CONTEXT_BUDGET``
@@ -3593,7 +3603,11 @@ def _wire_subtree_context_hook(
     import os
 
     if _rules_disabled(no_rules):
+        # Core applies AGENTS.md/CLAUDE.md on its own unless told not to.
+        agent_config["rules"] = False
         return
+    if _auto_rules_off_in_config():
+        agent_config["rules"] = False
 
     try:
         import importlib
