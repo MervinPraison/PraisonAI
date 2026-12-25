@@ -9217,8 +9217,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         on_text_delta()
                     yield delta_text
 
+        except _ResponsesEndpointMissing:
+            raise  # stream creation already classified the missing route
         except Exception as exc:
             from .error_classifier import _unverified_stream_fallback_params
+            if not state["text"].tell():
+                self._raise_if_responses_missing(exc, params)
             fb = None if state["text"].tell() else _unverified_stream_fallback_params(exc, logger, params.get("model", self.model), self, params)
             if fb is None:
                 raise
@@ -9290,8 +9294,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             async for event in response_stream:
                 self._apply_responses_stream_event(event, state, stream_callback, _emit)
 
+        except _ResponsesEndpointMissing:
+            raise  # stream creation already classified the missing route
         except Exception as exc:
             from .error_classifier import _unverified_stream_fallback_params
+            if not state["text"].tell():
+                self._raise_if_responses_missing(exc, params)
             fb = None if state["text"].tell() else _unverified_stream_fallback_params(exc, logger, params.get("model", self.model), self, params)
             if fb is None:
                 raise
