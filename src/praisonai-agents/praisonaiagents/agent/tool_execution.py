@@ -136,6 +136,21 @@ def _checking_tools(agent, tools):
         _checked_tools.reset(token)
 
 
+def _reported_by_tool(agent, function_name, attribute):
+    """Return *attribute* of the tool that a call of *agent* runs, or ``None``.
+
+    A tool with a workspace of its own says there which folder it works in.
+    """
+    owner, tools = _checked_tools.get() or (None, None)
+    if tools is None or owner is not agent:
+        find = getattr(agent, "_dispatch_tools", None)
+        tools = find() if find else ()
+    for tool in tools if isinstance(tools, (list, tuple)) else [tools]:
+        if function_name in (getattr(tool, "name", None), getattr(tool, "__name__", None)):
+            return getattr(tool, attribute, None)
+    return None
+
+
 # Exceptions a tool body raises about its *input* (bad value, missing key or
 # path). They are terminal for the same arguments and say nothing about the
 # tool's health, so they are never retried and never count toward the per-tool
@@ -3429,7 +3444,7 @@ class ToolExecutionMixin:
         if method is None:
             return None
         from ..approval.utils import build_call_target, read_tool_paths
-        root = self._reported_by_tool(function_name, "read_root")
+        root = _reported_by_tool(self, function_name, "read_root")
         root = root() if callable(root) else root
         paths = read_tool_paths(function_name, arguments, root)
         if paths is None:
@@ -3441,19 +3456,6 @@ class ToolExecutionMixin:
             # Rules may be written relative to either folder.
             "root": (root, workspace) if root and workspace and str(root) != str(workspace) else workspace or root,
         }
-
-    def _reported_by_tool(self, function_name, attribute):
-        """Return *attribute* of the tool that a call runs, or ``None``.
-
-        A tool with a workspace of its own says there which folder it works in.
-        """
-        agent, tools = _checked_tools.get() or (None, None)
-        if tools is None or agent is not self:
-            tools = self._dispatch_tools()
-        for tool in tools if isinstance(tools, (list, tuple)) else [tools]:
-            if function_name in (getattr(tool, "name", None), getattr(tool, "__name__", None)):
-                return getattr(tool, attribute, None)
-        return None
 
     def _read_filter_for(self, function_name, arguments):
         """Return the check for files that a permitted read tool call finds by itself.
@@ -3720,7 +3722,7 @@ class ToolExecutionMixin:
                 named = named_targets(function_name, arguments)
                 targets += [t for t in named if t not in targets]
                 if named and function_name != "execute_command":
-                    root = self._reported_by_tool(function_name, "read_root")
+                    root = _reported_by_tool(self, function_name, "read_root")
                     root = root() if callable(root) else root
                     files = [(t, str(root)) for t in named] if root else []
                 if function_name == "execute_command" and isinstance(arguments, dict):
@@ -3753,7 +3755,7 @@ class ToolExecutionMixin:
                         run["also"] = [f"bash:{command}"]
                         if "~" in command and env.get("HOME"):
                             run["also"].append(f"bash:{expand_nested_home(command, env['HOME'])}")
-                    folder = self._reported_by_tool(function_name, "command_folder")
+                    folder = _reported_by_tool(self, function_name, "command_folder")
                     if callable(folder):  # it starts there, not in the current directory
                         cwd = folder(cwd, env)
                     if cwd and isinstance(cwd, str):

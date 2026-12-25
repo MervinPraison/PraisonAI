@@ -317,7 +317,7 @@ def _reporting_root(tool: Callable, root: str) -> Callable:
 
 def _command_in(run: Callable, root: str) -> Callable:
     """Wrap the shell tool *run* so that it starts in *root*, not in the process directory."""
-    from praisonaiagents.tools.shell_tools import start_folder
+    from praisonaiagents.tools.path_safety import start_folder
 
     # The folder a call starts in. The agent's permission check asks for it too.
     command_folder = functools.partial(start_folder, root)

@@ -17,7 +17,7 @@ from praisonaiagents._logging import get_logger
 import os
 import threading
 from functools import lru_cache
-from typing import Any, Callable, Dict, List, Optional, Sequence, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from .rules import PermissionRule, PermissionAction, PermissionResult, PersistentApproval
 from .doom_loop import DoomLoopDetector
@@ -1325,7 +1325,7 @@ class PermissionManager:
         contents: bool = True,
         call_targets: tuple = (),
         consume: bool = True,
-        root: Union[str, Sequence[str], None] = None,
+        root: "str | Sequence[str] | None" = None,
         ask_secrets: bool = True,
     ) -> Optional[PermissionAction]:
         """Return the action that approvals, rules and the secret default give a read.
@@ -1384,7 +1384,7 @@ class PermissionManager:
         agent_name: Optional[str] = None,
         *,
         call_targets: tuple = (),
-        root: Union[str, Sequence[str], None] = None,
+        root: "str | Sequence[str] | None" = None,
     ) -> Callable[[str], bool]:
         """Return a check for the files that a permitted search finds by itself.
 
@@ -1474,7 +1474,7 @@ class PermissionManager:
                             globs.append(os.path.join(os.path.dirname(glob), "*", name.lower()))
         return list(dict.fromkeys(globs))
 
-    def _read_bases(self, root: Union[str, Sequence[str], None]) -> List[str]:
+    def _read_bases(self, root: "str | Sequence[str] | None") -> List[str]:
         """Return the directories that a relative path of a read may start from."""
         roots = root if isinstance(root, (list, tuple)) else (root,)
         return list(dict.fromkeys(str(b) for b in (*roots, self.workspace_root, os.getcwd()) if b))

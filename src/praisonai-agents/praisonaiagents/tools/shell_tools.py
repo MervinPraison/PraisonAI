@@ -207,11 +207,6 @@ def _resolve_cwd(cwd: str, env: Dict[str, str]) -> str:
     return fallback
 
 
-def start_folder(root: str, cwd: Optional[str] = None, env: Optional[Dict[str, str]] = None) -> str:
-    """Return the directory for a command given *cwd* by a tool that works in *root*, not in the current one."""
-    return os.path.join(root, _expandvars(os.path.expanduser(cwd or ""), _build_subprocess_env(env)))
-
-
 class ShellTools:
     """Tools for executing shell commands safely."""
     
