@@ -61,10 +61,11 @@ class CheckpointConfig:
     ])
     
     def __post_init__(self):
-        # Expand paths
-        self.workspace_dir = os.path.expanduser(self.workspace_dir)
+        # Absolute paths: Git runs inside the workspace, so a relative path would
+        # be resolved a second time there, and "." would be one shared store.
+        self.workspace_dir = os.path.abspath(os.path.expanduser(self.workspace_dir))
         if self.storage_dir:
-            self.storage_dir = os.path.expanduser(self.storage_dir)
+            self.storage_dir = os.path.abspath(os.path.expanduser(self.storage_dir))
         else:
             # Default storage in user's home directory (uses centralized paths - DRY)
             self.storage_dir = str(get_checkpoints_dir())
