@@ -506,6 +506,21 @@ class _AgentRequestCancelled(InterruptedError, PraisonAIError):
     """An Agent turn stopped while waiting to submit a provider request."""
 
 
+def _guard_stream_with_cancel_token(stream, cancel_token):
+    """Wrap a provider stream so a read stops promptly when ``cancel_token`` fires."""
+    if cancel_token is None:
+        return stream
+    from ..utils.turn_limit import LimitedStream
+    if isinstance(stream, LimitedStream):
+        return stream
+
+    def check():
+        if getattr(cancel_token, "is_set", lambda: False)():
+            raise _AgentRequestCancelled(getattr(cancel_token, "reason", None) or "user")
+
+    return LimitedStream(check, stream)
+
+
 def _sdk_retry_delay(error, attempt) -> Optional[float]:
     """Seconds the OpenAI SDK would wait before it retries an answered request, or None.
 
@@ -5677,7 +5692,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         )
                         try:
                             _responses_text, _, _responses_final = yield from self._stream_responses_api_events(
-                                responses_params, verbose=verbose, on_text_delta=_commit_stream)
+                                responses_params, verbose=verbose, on_text_delta=_commit_stream,
+                                cancel_token=cancel_token)
                         except _ResponsesEndpointMissing:
                             pass  # no text was sent: use the Chat Completions stream below
                         else:
@@ -5688,16 +5704,19 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     'llm_content', content=_responses_text.strip(), agent_name=agent_name)
                             return
                     
-                    stream_iterator = self._completion_with_retry(
-                        **self._build_completion_params(
-                            messages=messages,
-                            tools=formatted_tools,
-                            temperature=temperature,
-                            stream=True,
-                            output_json=output_json,
-                            output_pydantic=output_pydantic,
-                            **kwargs
-                        )
+                    stream_iterator = _guard_stream_with_cancel_token(
+                        self._completion_with_retry(
+                            **self._build_completion_params(
+                                messages=messages,
+                                tools=formatted_tools,
+                                temperature=temperature,
+                                stream=True,
+                                output_json=output_json,
+                                output_pydantic=output_pydantic,
+                                **kwargs
+                            )
+                        ),
+                        cancel_token,
                     )
                     
                     # Wrap the iteration with additional error handling for LiteLLM JSON parsing errors
@@ -9067,6 +9086,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         emit_events: bool = False,
         current_time: Optional[float] = None,
         on_text_delta: Optional[Callable[[], None]] = None,
+        cancel_token: Optional[Any] = None,
     ):
         """
         Stream a Responses API call, accumulating text and tool calls, and yield
@@ -9095,6 +9115,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         response_stream = None
         try:
             response_stream = request.stream(submit, self._close_sync_stream) if request is not None else submit(**params)
+            response_stream = _guard_stream_with_cancel_token(response_stream, cancel_token)
             for event in response_stream:
                 delta_text = self._apply_responses_stream_event(event, state, stream_callback, _emit)
                 if delta_text:
@@ -9102,6 +9123,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         on_text_delta()
                     yield delta_text
 
+        except _AgentRequestCancelled:
+            raise
         except Exception as exc:
             from .error_classifier import _unverified_stream_fallback_params
             if not state["text"].tell():

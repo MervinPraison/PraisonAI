@@ -7555,7 +7555,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                     # Every model call this stream makes (the streamed one and
                     # any tool follow-ups) is recorded on the agent (F-08).
-                    from ..llm.llm import _bind_agent_request_limiter
+                    from ..llm.llm import LLM, _bind_agent_request_limiter
                     _bind_turn = self._llm_turn_binding(self.llm_instance, _custom_llm_tally, live=True)
 
                     @contextlib.contextmanager
@@ -7563,9 +7563,32 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         with _bind_turn(), _bind_agent_request_limiter(self.llm_instance, None, _stream_cancel_token):
                             yield
 
-                    with contextlib.closing(_yield_bound(
-                            _bind_step, iter(self.llm_instance.get_response_stream(**stream_llm_kwargs)))) as chunks:
-                        for chunk in chunks:
+                    stream_source = iter(self.llm_instance.get_response_stream(**stream_llm_kwargs))
+                    # Built-in LLM streams already enforce the cancel token; a
+                    # duck-typed custom backend may not. Guard its reads so a
+                    # stream that sends no text still stops promptly on cancel.
+                    custom_cancel_guard = (
+                        _stream_cancel_token is not None
+                        and not isinstance(self.llm_instance, LLM)
+                    )
+                    if custom_cancel_guard:
+                        stream_source = LimitedStream(
+                            partial(_check_chat_cancelled, _stream_cancel_token), stream_source
+                        )
+
+                    with contextlib.closing(_yield_bound(_bind_step, stream_source)) as chunks:
+                        while True:
+                            try:
+                                chunk = next(chunks)
+                            except StopIteration:
+                                break
+                            except InterruptedError:
+                                if not custom_cancel_guard or not _stream_cancel_token.is_set():
+                                    raise
+                                chunk = f"Task interrupted: {getattr(_stream_cancel_token, 'reason', None) or 'user'}"
+                                _cancelled_chunk = True
+                            else:
+                                _cancelled_chunk = False
                             if (response_content and chunk.startswith("Task interrupted: ")
                                     and _stream_cancel_token is not None and _stream_cancel_token.is_set()):
                                 chunk = "\n\n" + chunk  # a notice, not the end of the cut sentence
@@ -7576,6 +7599,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             if chunk:
                                 _yielded_text = True
                             yield chunk
+                            if _cancelled_chunk:
+                                break
 
                     _after_llm_input = self._custom_llm_after_input(
                         stream_llm_kwargs, response_content, _custom_llm_tally,
