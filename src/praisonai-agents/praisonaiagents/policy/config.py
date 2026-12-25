@@ -24,7 +24,7 @@ DEFAULT_RULES_FILE = os.path.join(DEFAULT_RULES_DIR, "default.rules")
 class PolicyConfig:
     """Configuration for the policy engine.
     
-    Pass it to ``PolicyEngine`` and set that engine as an agent's ``policy``.
+    Set it as an agent's ``policy``: the agent makes a ``PolicyEngine`` of it.
     This replaces the engine that holds the rules of policy plugins. To keep
     them, use ``agent.policy.add_policy(...)`` when ``agent.policy`` is set.
     
@@ -44,15 +44,15 @@ class PolicyConfig:
     Usage::
     
         # Also apply the rules saved with save_learned_rule
-        agent.policy = PolicyEngine(PolicyConfig(learn=True))
+        agent.policy = PolicyConfig(learn=True)
         
         # With inline rules
-        agent.policy = PolicyEngine(PolicyConfig(
+        agent.policy = PolicyConfig(
             rules=[
                 {"resource": "tool:pip*", "action": "allow"},
                 {"resource": "tool:rm*", "action": "deny"},
             ],
-        ))
+        )
     """
     enabled: bool = True
     default_action: str = "allow"  # Default action when no policy matches

@@ -2970,11 +2970,19 @@ Your Role: {self.role}
 
     @property
     def policy(self) -> Optional[Any]:
-        """PolicyEngine instance for execution control."""
+        """PolicyEngine instance for execution control. A ``PolicyConfig`` set here becomes one."""
         return self._policy
     
     @policy.setter
     def policy(self, value: Optional[Any]) -> None:
+        if value is not None and not (hasattr(value, "check_tool") or hasattr(value, "check_network")):
+            from ..policy import PolicyConfig, PolicyEngine
+            if not isinstance(value, PolicyConfig):
+                raise TypeError(
+                    f"agent.policy takes a PolicyEngine or a PolicyConfig, not {type(value).__name__}. "
+                    "Add a single Policy with engine.add_policy(policy)."
+                )
+            value = PolicyEngine(value)
         self._policy = value
 
     @property
