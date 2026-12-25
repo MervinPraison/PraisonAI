@@ -759,6 +759,10 @@ jobs:
                   raise SystemExit(f"No praisonaiagents minimum in {pyproject}")
               if version(found[1]) < version(minimum):
                   pyproject.write_text(content.replace(found[0], f'"praisonaiagents>={minimum}"', 1))
+                  # A README that states the minimum is also the package's page on PyPI.
+                  readme = pyproject.with_name("README.md")
+                  text = readme.read_text()
+                  readme.write_text(text.replace(f"`praisonaiagents>={found[1]}`", f"`praisonaiagents>={minimum}`"))
           PY
 
       - name: Publish praisonai-code
