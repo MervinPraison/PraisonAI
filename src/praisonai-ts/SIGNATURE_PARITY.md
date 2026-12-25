@@ -335,7 +335,7 @@ TS-only members: `config`?, `id`?, `parent`?, `db`?, `ttl`?
 
 ### `tool()`
 
-- Python: `src/praisonai-agents/praisonaiagents/tools/decorator.py:264`
+- Python: `src/praisonai-agents/praisonaiagents/tools/decorator.py:267`
 - TypeScript: `src/praisonai-ts/src/tools/decorator.ts:62` (ctor `src/praisonai-ts/src/tools/decorator.ts:256`)
 - Counts: 13 python params: 5 exact, 7 camelCase, 1 alias, 0 flattened, 0 missing; 3 mismatches; 3 waived; 4 TS-only of 17
 
