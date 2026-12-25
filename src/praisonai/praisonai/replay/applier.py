@@ -27,6 +27,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from praisonaiagents.utils.text_file import read_text
+
 from .plan import JudgePlan, ActionableFix
 
 
@@ -68,7 +70,7 @@ class PlanApplier:
         if not yaml_path.exists():
             raise FileNotFoundError(f"YAML file not found: {self.plan.yaml_file}")
         
-        self._original_text = yaml_path.read_text()
+        self._original_text = read_text(yaml_path)
         
         if self._use_ruamel:
             from io import StringIO
@@ -237,10 +239,10 @@ class PlanApplier:
             from io import StringIO
             stream = StringIO()
             self._yaml.dump(self._yaml_content, stream)
-            yaml_path.write_text(stream.getvalue())
+            yaml_path.write_text(stream.getvalue(), encoding="utf-8")
         else:
             import yaml
-            yaml_path.write_text(yaml.dump(self._yaml_content, default_flow_style=False, sort_keys=False, allow_unicode=True))
+            yaml_path.write_text(yaml.dump(self._yaml_content, default_flow_style=False, sort_keys=False, allow_unicode=True), encoding="utf-8")
         
         print(f"\n  ✅ Applied {len(result['applied'])}/{len(fixes_to_apply)} fixes")
         if result["failed"]:
@@ -257,7 +259,7 @@ class PlanApplier:
         """
         try:
             yaml_path = Path(self.plan.yaml_file)
-            content = yaml_path.read_text()
+            content = read_text(yaml_path)
             
             import yaml
             yaml.safe_load(content)

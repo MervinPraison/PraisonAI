@@ -1651,8 +1651,8 @@ class AgentsGenerator:
             # and tests can distinguish "no such file" from "no result".
             # Downgrading it to a print (returning None) made every public
             # entry point return a silent None for a missing file.
-            with open(self.agent_file, 'r') as f:
-                config = _yaml_safe_load(f)
+            from praisonaiagents.utils.text_file import read_text
+            config = _yaml_safe_load(read_text(self.agent_file))
 
         # Pass the per-run strictness so YAML normalization and the downstream
         # ConfigValidator agree within one run (multi-tenant isolation). See

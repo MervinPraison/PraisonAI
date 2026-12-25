@@ -5617,13 +5617,13 @@ CONCISE SUMMARY:"""
             recipe_input = self._include_input(include_step, previous_output, input, all_variables)
             
             # Parse and execute the included workflow
+            from ..utils.text_file import read_text
             from .yaml_parser import YAMLWorkflowParser
             parser = YAMLWorkflowParser(tool_registry=tool_registry)
             parser._including_permissions = getattr(self, "_file_permissions", None)
             # Match parse_file's decoding policy, but read only once: the cache
             # namespace must describe the same snapshot that the parser saw.
-            with open(recipe_yaml, 'r') as recipe_file:
-                recipe_content = recipe_file.read()
+            recipe_content = read_text(recipe_yaml)
             included_workflow = parser.parse_string(recipe_content)
             host_setup = getattr(self, "_host_setup", None)
             if host_setup is not None:

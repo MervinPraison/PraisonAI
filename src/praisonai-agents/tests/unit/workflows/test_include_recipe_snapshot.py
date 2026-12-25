@@ -48,15 +48,16 @@ def test_recipe_change_after_parse_cannot_poison_new_definition_cache(tmp_path, 
     assert calls == ["old", "new"]
 
 
+@pytest.mark.parametrize("encoding", ["utf-8", "cp1252"])
 @pytest.mark.parametrize("cache", [False, True])
-def test_include_preserves_parser_default_codec_with_cache(tmp_path, monkeypatch, cache):
+def test_include_preserves_parser_default_codec_with_cache(tmp_path, monkeypatch, cache, encoding):
     definition = tmp_path / "workflow.yaml"
-    definition.write_bytes(_definition("café").encode("cp1252"))
+    definition.write_bytes(_definition("café").encode(encoding))
     calls = []
     original_open = builtins.open
 
     def local_open(file, mode="r", *args, **kwargs):
-        if Path(file) == definition and mode == "r" and not kwargs.get("encoding"):
+        if Path(file) == definition and mode == "r" and kwargs.get("encoding") in (None, "locale"):
             kwargs["encoding"] = "cp1252"
         return original_open(file, mode, *args, **kwargs)
 

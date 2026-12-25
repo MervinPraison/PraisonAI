@@ -18,6 +18,7 @@ from ..agent.agent import Agent
 from ..llm.model_providers import DEFAULT_MODEL
 from .workflows import Workflow, route, parallel, loop, repeat, Include, include
 from ..task.task import Task
+from ..utils.text_file import read_text
 
 logger = get_logger(__name__)
 
@@ -94,10 +95,7 @@ class YAMLWorkflowParser:
         if not file_path.exists():
             raise FileNotFoundError(f"Workflow file not found: {file_path}")
         
-        with open(file_path, 'r') as f:
-            yaml_content = f.read()
-        
-        return self.parse_string(yaml_content, extra_vars=extra_vars)
+        return self.parse_string(read_text(file_path), extra_vars=extra_vars)
     
     def parse_string(self, yaml_content: str, extra_vars: Optional[Dict[str, Any]] = None) -> Workflow:
         """
