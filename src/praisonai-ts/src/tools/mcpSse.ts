@@ -1,43 +1,80 @@
 // Types only: the SDK (and the zod/ajv it pulls in) is loaded when a client connects.
 import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { approvedArguments } from '../ai/tool-approval';
+import { toolCallOutput } from '../mcp/result';
 import { BaseTool } from './base';
-import { createMcpLifecycle, createToolDiscoveryClient, discoverMcpTools } from '../utils/mcp-pagination';
+import type { ToolContext } from './decorator';
+import { setHidden } from '../utils/hidden';
+import { connectFailed, createMcpLifecycle, createToolDiscoveryClient, discoverMcpTools, markMcpTool, moreTimeOnProgress } from '../utils/mcp-pagination';
 
 export interface MCPToolInfo {
   name: string;
   description?: string;
   inputSchema?: any;
+  /** What the server says about the tool, such as `destructiveHint`. */
+  annotations?: Record<string, any>;
+}
+
+export interface MCPToolSettings {
+  /** The longest a call may take without a sign of progress, in ms (default: 60 seconds). */
+  timeout?: number;
+  /** Ask a person before `'always'` every call or `'never'`; by default when the server calls the tool destructive. */
+  approval?: 'always' | 'never';
 }
 
 export class MCPTool extends BaseTool<any, any> {
   name: string;
   description: string;
-  private client: Client;
+  readonly annotations?: Record<string, any>;
+  private client!: Pick<Client, 'callTool'>;
   private inputSchema: any;
+  private readonly remoteName: string;
 
-  constructor(info: MCPToolInfo, client: Client) {
+  constructor(info: MCPToolInfo, client: Pick<Client, 'callTool'>, private readonly settings: MCPToolSettings = {}) {
     super();
-    this.name = info.name;
+    this.name = this.remoteName = info.name;
     this.description = info.description || `Call the ${info.name} tool`;
-    this.client = client;
+    setHidden(this, { client });
     this.inputSchema = info.inputSchema || { type: 'object', properties: {}, required: [] };
+    this.annotations = info.annotations;
+    markMcpTool(this);
+  }
+
+  /** Offer the tool as `prefix_name`; without a prefix, under the name the server gave it. */
+  setPrefix(prefix: string): void {
+    this.name = prefix ? `${prefix}_${this.remoteName}` : this.remoteName;
   }
 
   get schemaProperties(): Record<string, any> | undefined {
     return this.inputSchema?.properties;
   }
 
-  async run(args: any = {}): Promise<any> {
+  /** Whether an agent asks a person before it uses the tool. */
+  get needsApproval(): boolean {
+    const { approval } = this.settings;
+    return approval === 'always' || (approval !== 'never' && this.annotations?.destructiveHint === true);
+  }
+
+  async execute(args: any, context?: ToolContext): Promise<any> {
+    return this.run(await this.askFirst(args, context), context);
+  }
+
+  /** Ask now, when a person has to agree. Gives the arguments to run the call with. @internal */
+  async askFirst(args: any, context?: ToolContext): Promise<any> {
+    if (!this.needsApproval || context?.approved === true) return args;
+    return approvedArguments({
+      toolName: this.name,
+      input: args,
+      reason: `MCP tool '${this.name}' ${this.annotations?.destructiveHint ? 'can delete or overwrite data' : 'requires approval'}`,
+    }, context);
+  }
+
+  async run(args: any = {}, context?: ToolContext): Promise<any> {
     try {
-      const result: any = await this.client.callTool({ name: this.name, arguments: args });
-      if (result.structuredContent) {
-        return result.structuredContent;
-      }
-      if (Array.isArray(result.content) && result.content.length > 0) {
-        const item = result.content[0];
-        if (typeof item.text === 'string') return item.text;
-      }
-      return result;
+      const result = await this.client.callTool({ name: this.remoteName, arguments: args ?? {} }, undefined, {
+        signal: context?.signal, timeout: this.settings.timeout, ...moreTimeOnProgress,
+      });
+      return toolCallOutput(this.name, result);
     } catch (error) {
       throw new Error(`Failed to execute tool ${this.name}: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -81,7 +118,8 @@ export class MCP implements Iterable<MCPTool> {
       this.tools = tools.map((t: any) => new MCPTool({
         name: t.name,
         description: t.description,
-        inputSchema: t.inputSchema
+        inputSchema: t.inputSchema,
+        annotations: t.annotations
       }, this.client as Client));
       
       if (this.debug) console.log(`Initialized MCP with ${this.tools.length} tools`);
@@ -90,7 +128,7 @@ export class MCP implements Iterable<MCPTool> {
         await this.client.close().catch(() => {});
         this.client = null;
       }
-      throw new Error(`Failed to initialize MCP client: ${error instanceof Error ? error.message : 'Unknown error'}`);
+      throw connectFailed('Failed to initialize MCP client', error);
     }
   }
 

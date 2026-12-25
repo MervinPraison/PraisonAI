@@ -86,6 +86,7 @@ export {
   HTMLReader,
   CodeReader,
   PDFReader,
+  OfficeReader,
   createReader,
   getReaderForPath,
   readDocument,
@@ -120,3 +121,12 @@ export * from './protocols';
 // `Knowledge` interface above shadows the class; import the class from
 // './knowledge/knowledge' directly until the top-level barrel is switched over.
 export * from './knowledge';
+
+// Export the places `Knowledge` can keep documents in, and how to add one
+export {
+  registerKnowledgeAdapter,
+  registerKnowledgeFactory,
+  listKnowledgeAdapters,
+  type KnowledgeAdapter,
+  type KnowledgeAdapterKwargs
+} from './adapters';

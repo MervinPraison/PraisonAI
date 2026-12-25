@@ -40,7 +40,7 @@ export interface TeamTaskRef {
 
 /** Python parity: MultiAgentExecutionConfig. */
 export interface TeamExecutionSettings {
-  /** Maximum manager iterations in a hierarchical run. */
+  /** Maximum manager iterations in a hierarchical run; a workflow may take this many steps on top of one for each task. */
   maxIter: number;
   /** Maximum attempts per task before it is left failed. */
   maxRetries: number;
@@ -74,7 +74,7 @@ function numberField(source: Record<string, unknown>, ...names: string[]): numbe
  * Resolve `execution` into iteration and retry limits.
  *
  * Python parity: the `MULTI_AGENT_EXECUTION_PRESETS` table, `[preset, overrides]`
- * merging, and the floor that lifts `max_retries` to 3.
+ * merging, and a `max_retries` that is used as given (0 still means one try).
  */
 export function resolveTeamExecution(value: unknown): TeamExecutionSettings {
   let resolved: TeamExecutionSettings = { ...DEFAULT_EXECUTION };
@@ -106,9 +106,7 @@ export function resolveTeamExecution(value: unknown): TeamExecutionSettings {
     applyOverrides(value as Record<string, unknown>);
   }
 
-  // Python: `if _max_retries < 3: _max_retries = 3` -- a team never gives up
-  // after fewer than three attempts, whatever the preset said.
-  if (resolved.maxRetries < 3) resolved.maxRetries = 3;
+  if (resolved.maxRetries < 0) throw new RangeError('execution.maxRetries must not be negative.');
   if (resolved.maxIter < 1) resolved.maxIter = 1;
   return resolved;
 }
@@ -127,6 +125,18 @@ export function taskAttemptLimit(task: Task | undefined, execution: unknown, tea
     ? MULTI_AGENT_EXECUTION_PRESETS[part] !== undefined
     : !!part && typeof part === 'object' && numberField(part, 'maxRetries', 'max_retries') !== undefined));
   return asked || teamLimit !== DEFAULT_EXECUTION.maxRetries ? teamLimit : 3;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// process
+// ─────────────────────────────────────────────────────────────────────────────
+
+const PROCESSES = ['sequential', 'parallel', 'workflow', 'hierarchical'] as const;
+
+/** Refuse a `process` nobody knows (Python: ValueError). A typo would run the tasks one by one. */
+export function assertTeamProcess(process: unknown): void {
+  if (PROCESSES.includes(process as typeof PROCESSES[number])) return;
+  throw new TypeError(`Unknown process ${JSON.stringify(process)}. Use ${PROCESSES.map((name) => `"${name}"`).join(', ')}.`);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -204,6 +214,9 @@ export function resolveTeamContext(value: unknown): ContextManager | undefined {
   if (value instanceof ContextManager) return value;
   if (value === true) return new ContextManager({});
   if (typeof value === 'object') return new ContextManager(value as ContextManagerConfig);
+  // The presets of `Agent({ context })`.
+  if (value === 'summarize') return new ContextManager({ strategy: value });
+  if (value === 'sliding_window' || value === 'truncate') return new ContextManager({});
   const unusable = typeof value === 'string'
     ? `Preset ${JSON.stringify(value)} is not available`
     : `A ${typeof value} is not a context config`;

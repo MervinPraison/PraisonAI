@@ -3,12 +3,14 @@ import asyncio
 import json
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
 pytest.importorskip("litellm")
 
 from praisonaiagents import Agent  # noqa: E402
+from praisonaiagents.guardrails import GuardrailChain  # noqa: E402
 from praisonaiagents.utils import turn_limit  # noqa: E402
 from tests.unit.agent.test_turn_time_limit import IGNORED, LIMIT, MODES, ROUTES, TOOL_LIMIT, Token, _own_home, make, run, server  # noqa: E402,F401  (fixtures)
 
@@ -281,6 +283,148 @@ def test_the_turn_of_a_background_job_is_not_its_submitters(server):
         return task.result, len(turns)
 
     assert asyncio.run(main()) == ("late", 1)
+
+
+class _Guard:
+    """Decides on every answer with ``check`` and keeps what it was asked about."""
+    def __init__(self, check):
+        self.check, self.seen = check, []
+
+    def validate_output(self, content, **kwargs):
+        self.seen.append(content)
+        return self.check(content)
+
+
+@pytest.mark.parametrize("entry", ["start", "astart"])
+@pytest.mark.parametrize("check", [lambda text: (True, "[redacted]"), lambda text: (True, ""),
+                                   lambda text: (False, "no")], ids=["rewrites", "empties", "rejects"])
+@routes
+def test_a_guardrail_does_not_turn_a_cut_turn_into_an_answer(server, route, check, entry):
+    from praisonaiagents import AgentTeam, Task
+    guard = _Guard(check)
+    member, last = make(server, route), make(server, route)
+    member._guardrail_fn = GuardrailChain([guard])
+    member.max_execution_time = LIMIT
+    first = Task(name="a", description="go", agent=member, on_error="continue")
+    second = Task(name="b", description="next", agent=last)
+    server.mode = "silent"
+    execute = last.chat, last.achat
+
+    def answers(*args, **kwargs):
+        server.mode = "ok"
+        return execute[0](*args, **kwargs)
+
+    async def aanswers(*args, **kwargs):
+        server.mode = "ok"
+        return await execute[1](*args, **kwargs)
+
+    last.chat, last.achat = answers, aanswers
+    team = AgentTeam(agents=[member, last], tasks=[first, second], output="silent")
+    asyncio.run(team.astart()) if entry == "astart" else team.start()
+    assert (first.status, first.result, second.status) == ("failed", None, "completed")
+    assert guard.seen == []
+
+
+AMPLE = 50  # a limit that no request reaches: the test ends the time itself
+
+
+def _end_time(agent):
+    """Let the limit of the turn that ``agent`` runs, and of its caller, pass now."""
+    turn = token = agent._turn_token()
+    while token is not None:
+        if getattr(token, "deadline", None) is not None:
+            token.deadline = time.monotonic() - 1
+        token = vars(token).get("_source")
+    assert turn.is_set() and turn.reason == "timeout"
+
+
+@pytest.mark.parametrize("rewrite", ["[redacted]", ""])
+@pytest.mark.parametrize("entry", ["start", "astart"])
+@routes
+def test_an_answer_rewritten_as_the_time_ends_still_counts(server, route, entry, rewrite):
+    from praisonaiagents import AgentTeam, Task
+
+    def check(text):
+        _end_time(member)
+        return True, rewrite
+
+    member = make(server, route)
+    member._guardrail_fn = GuardrailChain([_Guard(check)])
+    member.max_execution_time = AMPLE
+    task = Task(name="a", description="go", agent=member)
+    team = AgentTeam(agents=[member], tasks=[task], output="silent")
+    asyncio.run(team.astart()) if entry == "astart" else team.start()
+    assert task.status == "completed"
+    assert task.result.raw == member.chat_history[-1]["content"] == rewrite
+
+
+@pytest.mark.parametrize("rewrite", ["[redacted]", ""])
+@routes
+def test_start_timeout_keeps_an_answer_rewritten_as_the_time_ends(server, route, rewrite):
+    def check(text):
+        _end_time(agent)
+        return True, rewrite
+
+    agent = make(server, route, autonomy={"mode": "caller"})
+    agent._guardrail_fn = GuardrailChain([_Guard(check)])
+    result = agent.start("go", timeout=AMPLE)
+    assert (result.success, result.completion_reason, result.output) == (True, "caller_mode", rewrite)
+
+
+@pytest.mark.parametrize("ending,stored", [
+    ("rewritten", ("completed", "succeeded")), ("emptied", ("completed", "succeeded")),
+    ("rejected", ("cancelled", "cancelled")), ("cut", ("cancelled", "cancelled"))])
+@pytest.mark.parametrize("ended_by", ["limit", "cancel"])
+@pytest.mark.parametrize("mode", ["chat", "achat"])
+@routes
+def test_the_stored_run_says_whether_the_stopped_turn_answered(server, route, mode, ended_by, ending, stored, tmp_path):
+    from praisonaiagents import ExecutionConfig
+    from praisonaiagents.runtime import RunJournal
+
+    token, ends = Token(), []
+
+    def check(text):
+        _end_time(agent) if ended_by == "limit" else token._event.set()
+        return ending != "rejected", "[redacted]" if ending == "rewritten" else ""
+
+    path = str(tmp_path / "journal.db")
+    agent = make(server, route, execution=ExecutionConfig(durable=True, journal_path=path))
+    agent._db = SimpleNamespace(on_run_start=lambda **kw: None, on_run_end=lambda **kw: ends.append(kw["status"]))
+    agent._guardrail_fn = GuardrailChain([_Guard(check)])
+    agent.max_execution_time = AMPLE
+    if ending == "cut":
+        server.mode = "silent"
+        if ended_by == "limit":
+            agent.max_execution_time = LIMIT
+        else:
+            token.later()
+    run(agent, mode, cancel_token=token)
+    journal = RunJournal(path)
+    assert (*ends, journal.run_meta(agent.last_durable_run_id).status) == stored
+    journal.close()
+
+
+@routes
+def test_start_timeout_keeps_an_answer_that_begins_like_the_notice(server, route):
+    answer = "Task interrupted: timeout is what the log says."
+
+    def check(text):
+        _end_time(agent)
+        return True, answer
+
+    agent = make(server, route, autonomy={"mode": "caller"})
+    agent._guardrail_fn = GuardrailChain([_Guard(check)])
+    result = agent.start("go", timeout=AMPLE)
+    assert (result.success, result.output) == (True, answer)
+
+
+@routes
+def test_start_timeout_is_not_hidden_by_a_guardrail_that_empties(server, route):
+    agent = make(server, route, autonomy={"mode": "caller"})
+    agent._guardrail_fn = GuardrailChain([_Guard(lambda text: (True, ""))])
+    server.mode = "silent"
+    result = agent.start("go", timeout=LIMIT)
+    assert (result.success, result.completion_reason) == (False, "timeout")
 
 
 @routes

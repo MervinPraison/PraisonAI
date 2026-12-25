@@ -4,7 +4,7 @@
  * Provides embed and embedMany functions for text embeddings.
  */
 
-import { loadOpenAIProvider, requireAISDK } from './load-ai-sdk';
+import { loadGoogleProvider, loadOpenAIProvider, requireAISDK } from './load-ai-sdk';
 import { checkModelRequest } from '../model-harness/guard';
 
 export interface EmbedOptions {
@@ -69,14 +69,12 @@ async function resolveEmbeddingModel(modelString: string) {
     else if (modelString.startsWith('embed-')) provider = 'cohere';
   }
 
-  let providerModule: any;
   try {
     switch (provider) {
       case 'openai':
         return (await loadOpenAIProvider()).embedding(modelId);
       case 'google':
-        providerModule = await import('@ai-sdk/google');
-        return providerModule.google.embedding(modelId);
+        return (await loadGoogleProvider()).embedding(modelId);
       default:
         return (await loadOpenAIProvider()).embedding(modelId);
     }

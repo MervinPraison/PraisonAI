@@ -90,7 +90,7 @@ Use this section when triaging GitHub issues or reviewing PRs that touch `src/pr
 - [ ] **API surface:** Prefer existing `Agent` options; reject knobs with no consumer or that duplicate behaviour
 - [ ] **Types:** Full TypeScript types; no `any` without justification
 - [ ] **Parity:** If the change mirrors Python, check §25 and update parity trackers when needed
-- [ ] **Tests:** `npm run build && npm test` pass; new behaviour has unit tests in `tests/`
+- [ ] **Tests:** `npm run build && npx tsc -p tsconfig.test.json && npm test` pass; new behaviour has unit tests in `tests/`
 - [ ] **Deps:** Optional deps only; lazy import heavy modules
 - [ ] **Backward compatible:** Public API breaks require deprecation path
 - [ ] **Mirror:** Do not merge direct fixes to praisonai-js — sync workflow publishes after monorepo merge
@@ -98,7 +98,7 @@ Use this section when triaging GitHub issues or reviewing PRs that touch `src/pr
 **Commands for reviewers and CI**
 
 ```bash
-cd src/praisonai-ts && npm install && npm run build && npm test
+cd src/praisonai-ts && npm install && npm run build && npx tsc -p tsconfig.test.json && npm test
 ```
 
 ### 2.2 TypeScript SDK Source Structure
@@ -216,7 +216,8 @@ interface SimpleAgentConfig {
   name?: string;           // Agent identifier
   instructions?: string;   // System prompt/instructions
   llm?: string | object;   // 'gpt-6-luna', { model, temperature, ... } or a model object
-  verbose?: boolean;       // Enable logging
+  verbose?: boolean;       // Print the answer (default: on a terminal only)
+  output?: string | object; // 'silent', 'verbose', 'status', 'trace', 'debug', 'editor', 'json', a file name
   stream?: boolean;        // Enable streaming
   tools?: any[];           // Tool functions or FunctionTool instances
   db?: DbAdapter;          // Database adapter for persistence
@@ -427,6 +428,8 @@ const agent = new Agent({
 | **AI SDK** | via peer dependency | All AI SDK providers |
 
 Model precedence: `model` > `llm` > the model from `auth`, then `resolveDefaultModel()` in `src/llm/default-model.ts`. That function checks `OPENAI_MODEL_NAME`, then `PRAISONAI_MODEL`, and only then walks the provider credentials in `PROVIDER_DEFAULT_MODELS` (same order as Python; the Groq and Cohere models are newer here because those providers retired the older ones), taking the model of the first API key found. Final fallback: `gpt-6-luna`.
+
+OpenAI is asked over Chat Completions. GPT-6 Astra and GPT-6.1 and later take tools only through the Responses API, so on OpenAI's own server `createChat` loads `src/llm/openai-responses.ts` for them; `llm: { model, api: 'responses' }` asks for it with any model or server.
 
 A model can also be a static import, so that a bundle needs no lookup by name. `praisonai/anthropic`, `/google`, `/openai` and `/openai-compatible` (`src/<name>.ts`) must not import another provider, the registry or the AI SDK:
 
@@ -720,6 +723,9 @@ tests/
 ### 15.2 Run Tests
 
 ```bash
+# Types of src/ and tests/ (jest compiles without checking them)
+npx tsc -p tsconfig.test.json
+
 # All tests
 npm test
 
@@ -856,7 +862,7 @@ Every feature implemented must have a corresponding CLI representation:
 // Pattern: If you add an API, add a CLI command
 // Feature: Agent memory
 // API: await agent.clearMemory()
-// CLI: praisonai-ts memory clear --session <id>
+// CLI: praisonai-ts memory clear --user-id <name>
 ```
 
 | Feature | API | CLI Equivalent |
@@ -872,7 +878,7 @@ Every feature implemented must have a corresponding CLI representation:
 For every feature/change, verify:
 
 - [ ] **Tests pass**: `npm test`
-- [ ] **TypeScript compiles**: `npm run build`
+- [ ] **TypeScript compiles**: `npm run build`, and with the tests `npx tsc -p tsconfig.test.json`
 - [ ] **Lint clean**: `npm run lint`
 - [ ] **Package shape**: `npm run verify:dist` after a build; `npm run check:examples` when examples change
 - [ ] **Parity gates pass** (§25): exports, signatures, behaviour

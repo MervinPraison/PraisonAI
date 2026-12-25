@@ -232,6 +232,11 @@ describe('the useChat format', () => {
         ['start', 'start-step', 'text-start', 'text-delta', 'text-end', 'finish-step', 'finish']);
     });
 
+    it('createPagesHandler tells the visitor that the answer failed', async () => {
+      respond = createPagesHandler({ agent: agent(() => ({ status: 400, error: { message: 'secret detail' } })), streaming: 'ui-message' });
+      expect(await checked(await post())).toEqual([{ type: 'error', errorText: 'An error occurred.' }]);
+    });
+
     it.each<[string, (quiet: Agent) => typeof respond]>([
       ['a route', quiet => async (req, res) => {
         const reader = (await createRouteHandler({ agent: quiet, streaming: 'ui-message' })(

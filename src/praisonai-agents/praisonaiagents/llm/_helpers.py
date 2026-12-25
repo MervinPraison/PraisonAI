@@ -24,15 +24,16 @@ _captured_tool_turns = ContextVar("praisonai_captured_tool_turns", default=None)
 class _CapturedToolTurns(list):
     """``(response, tool turns)`` pairs of one completion."""
 
-    def __init__(self):
+    def __init__(self, replayed=None):
         super().__init__()
+        self.replayed = replayed or ()  # this turn's earlier tool turns, sent again by a guardrail retry
         self.steering = {}  # an agent's drain -> the notes its tool loop took from the queue
 
 
 @contextmanager
-def _capture_tool_turns(enabled=True):
+def _capture_tool_turns(enabled=True, replayed=None):
     """Collect tool turns for one completion without modifying the response."""
-    captured = _CapturedToolTurns()
+    captured = _CapturedToolTurns(replayed)
     token = _captured_tool_turns.set(captured if enabled else None)
     try:
         yield captured
@@ -43,6 +44,15 @@ def _capture_tool_turns(enabled=True):
 def _tool_turns_for_response(captured, response):
     # A nested model call or a replaced response must not supply this transcript.
     return next((turns for result, turns in reversed(captured) if result is response), [])
+
+
+def _rebind_tool_turns(original, replacement):
+    """Associate a converted answer with the provider response's tool turns."""
+    captured = _captured_tool_turns.get()
+    if captured is not None and original is not replacement:
+        turns = _tool_turns_for_response(captured, original)
+        if turns:
+            captured.append((replacement, turns))
 
 
 class _DeferredResults:

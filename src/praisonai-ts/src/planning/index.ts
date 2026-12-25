@@ -4,6 +4,7 @@
  * Python parity with praisonaiagents/planning module
  */
 
+import { connectionOf } from '../llm/openaiClientOptions';
 import type { LLMProvider } from '../llm/providers/types';
 
 // ============================================================================
@@ -581,8 +582,7 @@ export class PlanningAgent {
       llm: config.llm,
       verbose: config.verbose ?? true,
       maxSteps: config.maxSteps ?? 10,
-      apiKey: config.apiKey,
-      baseURL: config.baseURL,
+      ...connectionOf(config),
       fetch: config.fetch
     };
   }
@@ -597,6 +597,7 @@ export class PlanningAgent {
         apiKey: this.config.apiKey,
         baseURL: this.config.baseURL,
         fetch: this.config.fetch,
+        rules: false, // the agent that carries out the plan has the project's instructions
         verbose: this.config.verbose
       });
     }

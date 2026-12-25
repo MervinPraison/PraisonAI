@@ -1,3 +1,4 @@
+import { runCli } from '../helpers/run-cli';
 import { createServer, type IncomingHttpHeaders } from 'node:http';
 import { JobsApiError, JobsClient } from '../../src/jobs';
 import { executeCommand, parseArgs } from '../../src/cli';
@@ -178,6 +179,16 @@ describe('jobs remote CLI', () => {
         server.closeAllConnections();
       });
     }
+  });
+
+  it('says which server a remote command could not reach', async () => {
+    const free = createServer();
+    await new Promise<void>((resolve) => free.listen(0, '127.0.0.1', resolve));
+    const url = `http://127.0.0.1:${(free.address() as { port: number }).port}`;
+    await new Promise((resolve) => free.close(resolve));
+    const { code, err } = await runCli('jobs', 'remote', 'submit', 'Summarize', '--server-url', url);
+    expect(code).toBe(4);
+    expect(err).toContain(`Could not reach a Jobs server at ${url} (ECONNREFUSED). Start one there, or give its address with --server-url or PRAISONAI_JOBS_URL.`);
   });
 
   it('routes remote commands through JobsClient and keeps jobs list local', async () => {

@@ -39,3 +39,15 @@ export async function loadOpenAIProvider(): Promise<any> {
   const settings = { baseURL, apiKey: resolveOpenAIApiKey(undefined, baseURL), compatibility: 'strict' };
   return createOpenAI(settings);
 }
+
+/** Google's key, when it is not under the only name that `@ai-sdk/google` reads by itself. */
+export function googleKeyForAISDK(): string | undefined {
+  return getEnv('GOOGLE_GENERATIVE_AI_API_KEY') ? undefined : getEnv('GOOGLE_API_KEY') || getEnv('GEMINI_API_KEY');
+}
+
+/** The Google provider, with the key names that the rest of the SDK reads. */
+export async function loadGoogleProvider(): Promise<any> {
+  const { google, createGoogleGenerativeAI, createGoogle = createGoogleGenerativeAI }: any = await import('@ai-sdk/google');
+  const apiKey = googleKeyForAISDK();
+  return apiKey && createGoogle ? createGoogle({ apiKey }) : google;
+}

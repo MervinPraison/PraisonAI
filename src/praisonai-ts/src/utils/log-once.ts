@@ -17,6 +17,9 @@ export async function logErrorOnce(message: string, error: unknown, signal?: Abo
     if (logged.has(error) || (typeof cause === 'object' && cause !== null && logged.has(cause))) return;
     logged.add(error);
   }
-  if (signal?.aborted) return Logger.info('The request was cancelled.');
+  if (signal?.aborted) {
+    const { code, message: limit } = (signal.reason ?? {}) as { code?: unknown; message?: string };
+    return Logger.info(code === 'TIME_LIMIT' ? limit! : 'The request was cancelled.');
+  }
   await Logger.error(`${message}: ${error instanceof Error ? error.message : String(error)}`, error);
 }

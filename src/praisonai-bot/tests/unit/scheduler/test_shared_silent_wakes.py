@@ -339,7 +339,26 @@ async def test_shared_wake_persists_the_answer_after_a_tool_call(scenario):
         message["role"] == "tool" and "latest data" in str(message["content"])
         for message in worker.requests[-1].messages
     ), worker.requests[-1].messages
-    assert_transcript(agent, ["prior question", "prior answer", job.message, "new result"])
+    # The tool call and its result are kept in front of the answer.
+    assert_transcript(
+        agent, ["prior question", "prior answer", job.message, "", '"latest data"', "new result"],
+    )
+
+
+@pytest.mark.asyncio
+async def test_silent_wake_leaves_no_tool_call_behind(scenario):
+    def read_update() -> str:
+        """Read the current update."""
+        return "latest data"
+
+    agent, _, executor, delivered, _ = scenario(
+        [ScriptedModel.tool_call("read_update"), "NO_REPLY"], tools=[read_update],
+    )
+    result = await executor._execute_one(Job(delivery=Delivery()))
+
+    assert result.status == "succeeded"
+    assert delivered == []
+    assert_transcript(agent, ["prior question", "prior answer"])
 
 
 @pytest.mark.asyncio

@@ -71,7 +71,7 @@ export abstract class BaseExternalAgent {
         cwd: this.config.cwd || process.cwd(),
         env: { ...process.env, ...this.config.env },
         timeout: this.config.timeout,
-        stdio: ['pipe', 'pipe', 'pipe']
+        stdio: ['ignore', 'pipe', 'pipe'] // one that reads its input would wait for the end of it
       });
 
       let stdout = '';
@@ -90,7 +90,7 @@ export abstract class BaseExternalAgent {
           success: code === 0,
           output: stdout,
           error: stderr || undefined,
-          exitCode: code || 0,
+          exitCode: code ?? 1, // no code: ended by a signal
           duration: Date.now() - startTime
         });
       });
@@ -117,7 +117,7 @@ export abstract class BaseExternalAgent {
       cwd: this.config.cwd || process.cwd(),
       env: { ...process.env, ...this.config.env },
       timeout: this.config.timeout,
-      stdio: ['pipe', 'pipe', 'pipe']
+      stdio: ['ignore', 'pipe', 'pipe']
     });
 
     if (!proc.stdout) {
@@ -173,7 +173,7 @@ export abstract class BaseExternalAgent {
     const { spawn } = await import('child_process');
     
     return new Promise((resolve) => {
-      const proc = spawn('which', [command], { stdio: 'pipe' });
+      const proc = spawn('which', [command], { stdio: 'pipe', env: { ...process.env, ...this.config.env } });
       proc.on('close', (code) => resolve(code === 0));
       proc.on('error', () => resolve(false));
     });

@@ -504,7 +504,7 @@ describe('Task parity: engine-level options are not silently ignored', () => {
       hooks: [],
       caching: true,
       failOnMemoryError: true,
-      taskType: 'loop',
+      taskType: 'somethingElse',
       guardrails: 'llm judged',
     });
     // Derived from the ledger rather than hard-coded: the assertion is that the

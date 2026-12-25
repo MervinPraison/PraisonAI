@@ -62,6 +62,23 @@ describe('sandbox command filter', () => {
     expect(new CommandValidator({ cwd: '/root/project' }).validate('cat /ro"ot"/x').valid).toBe(false);
   });
 
+  it.each(['basic', 'strict'] as const)('stops a command, and what it started, at the time limit in %s mode', async (mode) => {
+    const pidFile = path.join(dir, `pid-${mode}`);
+    const script = path.join(dir, 'wait.sh');
+    fs.writeFileSync(script, 'echo started\nsleep 20 &\necho $! > "$1"\nwait\n');
+    const result = await new SandboxExecutor({ mode, cwd: dir, timeout: 500 }).execute(`sh ${script} ${pidFile}`);
+    expect(result).toMatchObject({ success: false, exitCode: 124, stdout: 'started\n', stderr: expect.stringContaining('500 ms') });
+    expect(result.duration).toBeLessThan(5000);
+    const child = Number(fs.readFileSync(pidFile, 'utf8'));
+    let alive = true;
+    for (let i = 0; i < 100 && alive; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      // A process that has ended stays listed until it is collected.
+      try { process.kill(child, 0); alive = !/^\d+ \(.*\) Z/.test(fs.readFileSync(`/proc/${child}/stat`, 'utf8')); } catch { alive = false; }
+    }
+    expect(alive).toBe(false);
+  });
+
   it('runs without a shell in strict mode, and with one by default', async () => {
     fs.writeFileSync(path.join(dir, 'a.txt'), 'x');
     expect(await new SandboxExecutor({ cwd: dir, mode: 'strict' }).execute('echo *.txt')).toMatchObject({ success: true, stdout: '*.txt\n' });
@@ -90,5 +107,15 @@ describe('sandbox command filter', () => {
     expect(stdout).toContain('allowed-value');
     expect(stdout).toContain('GIVEN=explicit');
     expect(stdout).toContain(`PATH=${saved.PATH}`);
+  });
+
+  it('ends at the time limit, with everything the command started', async () => {
+    fs.writeFileSync(path.join(dir, 's.sh'), '(sleep 2; echo late > late.txt) &\nwait\n');
+    const started = Date.now();
+    const result = await new SandboxExecutor({ cwd: dir, timeout: 300 }).execute('sh s.sh');
+    expect(result).toMatchObject({ success: false, exitCode: 124, stderr: 'The command was stopped after 300 ms' });
+    expect(Date.now() - started).toBeLessThan(1800);
+    await new Promise((done) => setTimeout(done, 2200));
+    expect(fs.existsSync(path.join(dir, 'late.txt'))).toBe(false);
   });
 });

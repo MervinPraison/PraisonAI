@@ -310,7 +310,7 @@ class AutonomySignal(str, Enum):
     COMPLEX_KEYWORDS = "complex_keywords"
     
     def __init_subclass__(cls, **kwargs):
-        from ..utils.deprecation import warn_deprecated_param
+        from ..utils import warn_deprecated_param
         warn_deprecated_param(
             "AutonomySignal class",
             since="1.0.0",

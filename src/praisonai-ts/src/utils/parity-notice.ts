@@ -76,7 +76,8 @@ export function unhonouredCount(): number {
 
 const seen = new Set<string>();
 
-function silenced(): boolean {
+/** Whether PRAISONAI_PARITY_SILENT turns these notices off. */
+export function silenced(): boolean {
   const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env;
   return env?.PRAISONAI_PARITY_SILENT === '1' || env?.PRAISONAI_PARITY_SILENT === 'true';
 }
@@ -104,4 +105,17 @@ export function unhonouredOptions(): string[] {
 /** Test helper: forget previously reported keys so warnings fire again. */
 export function resetParityNotices(): void {
   seen.clear();
+}
+
+/** The settings that are not in `known`, which is in camelCase; the snake_case of a known one counts as known. */
+export function unknownFields(value: Record<string, unknown>, known: readonly string[]): Record<string, unknown> {
+  const camel = (key: string) => key.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase());
+  return Object.fromEntries(Object.entries(value).filter(([key]) => !known.includes(camel(key))));
+}
+
+/** Say which settings of an option nothing reads, a misspelled one for example. */
+export function warnUnknownFields(option: string, value: Record<string, unknown>, known: readonly string[]): void {
+  const unknown = Object.keys(unknownFields(value, known));
+  if (unknown.length === 0 || silenced()) return;
+  console.warn(`[praisonai] ${option}: nothing reads ${unknown.join(', ')}. Valid fields: ${known.join(', ')}`);
 }

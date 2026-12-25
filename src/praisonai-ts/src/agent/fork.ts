@@ -3,28 +3,30 @@
  * one agent object answers many callers (AgentOS sessions, route handlers).
  *
  * Tools, hooks, knowledge, learnings, budget, approval, the model client and a
- * memory file or custom memory store stay shared with the original.
+ * memory file, database or custom memory store stay shared with the original.
  */
 import { Memory } from '../memory/memory';
+import type { Agent } from './simple';
 import { randomUUID } from '../utils/uuid';
 import { registerScopedAgent, shareTurnSeed } from './run-scope';
 
 /** Agent set-up that runs once on the template, so copies start ready. */
-const PREPARE_STEPS = [
+export const PREPARE_STEPS = [
     'ensureAuthCredentials',
-    'ensureSkillsPrompt',
+    'ensureProjectInstructions',
+    'ensureSkills',
     'loadConfiguredTools',
     'ensureKnowledgeLoaded',
     'ensureLearnManager',
-];
+] as const;
 
 /** Helpers that record the conversation and so need a copy per session. */
-const PER_SESSION_HELPERS = ['contextManager', '_doomLoop'];
+const PER_SESSION_HELPERS = ['contextManager', '_doomLoop'] as const;
 
 /** Results of the last turn, meaningless on a new copy. */
-const LAST_TURN_FIELDS = ['_lastResult', 'lastPlan', 'lastStopReason', '_taskContext'];
+const LAST_TURN_FIELDS = ['_lastResult', 'lastPlan', 'lastAutonomyResult', 'lastStopReason', '_taskContext', '_goalStore'];
 
-export function isSdkAgent(agent: any): boolean {
+export function isSdkAgent(agent: any): agent is Agent {
     return typeof agent?.getHistory === 'function' && typeof agent?.setHistory === 'function';
 }
 
@@ -44,29 +46,40 @@ function copyInstance<T extends object>(source: T): T {
 /** The same memory settings and hand-made entries, without what conversations recorded. */
 function forkMemory(source: Memory): Memory {
     const copy = copyInstance(source);
-    for (const { id, metadata } of copy.getAll()) if (metadata?.sessionId !== undefined) copy.delete(id);
+    for (const { id, metadata } of copy.getAll()) if (metadata?.sessionId !== undefined) copy['entries'].delete(id);
     return copy;
 }
 
-/** Whether every copy reads and writes the same memory: a memory file or a custom store. */
-export function sharesMemory(agent: any): boolean {
-    return Boolean(agent._memoryFile || (agent.memory && !(agent.memory instanceof Memory)));
+/** Whether every copy reads and writes the same memory: a file, a database or a custom store. */
+export function sharesMemory(agent: Agent): boolean {
+    return Boolean(agent['_memorySource'] || (agent['memory'] && !(agent['memory'] instanceof Memory)));
 }
 
 /** A copy of an SDK Agent with an empty conversation, bound to `sessionId` when given. */
 export function forkAgent(template: any, sessionId?: string): any {
-    const fork = copyInstance(template) as any;
+    const fork: Agent = copyInstance(template);
+    const fields = fork as unknown as Record<string, any>;
     for (const key of PER_SESSION_HELPERS) {
-        if (fork[key]) fork[key] = copyInstance(fork[key]);
+        if (fork[key]) fields[key] = copyInstance(fields[key]);
     }
-    if (fork.memory instanceof Memory) fork.memory = forkMemory(fork.memory);
-    for (const key of LAST_TURN_FIELDS) if (key in fork) fork[key] = null;
+    if (fork['memory'] instanceof Memory) fork['memory'] = forkMemory(fork['memory']);
+    for (const key of LAST_TURN_FIELDS) if (key in fork) fields[key] = null;
+    // A managed backend holds the conversation itself.
+    if (typeof fork['_managedBackend']?.fork === 'function') fork['_managedBackend'] = fork['_managedBackend'].fork();
     fork.setHistory([]);
-    fork.sessionId = sessionId ?? randomUUID();
+    fork['sessionId'] = sessionId ?? randomUUID();
+    fork['runId'] = randomUUID();
+    fork['_ownRunId'] = true;
+    if (fork['_sessionFiles']) {
+        // The files are for the `sessionId` in the app's own code. A copy may be
+        // bound to an id that a caller chose, which must not open them.
+        fork['dbAdapter'] = undefined;
+        fork['_sessionFiles'] = false;
+    }
     // A bound session loads its saved messages on the first turn; a one-off has none.
-    fork.dbInitialized = sessionId === undefined;
-    fork._dbRestore = undefined;
-    fork._savedUnrestored = undefined;
+    fork['dbInitialized'] = sessionId === undefined;
+    fork['_dbRestore'] = undefined;
+    fork['_savedUnrestored'] = undefined;
 
     registerScopedAgent(fork);
     shareTurnSeed(fork, template);
@@ -74,8 +87,6 @@ export function forkAgent(template: any, sessionId?: string): any {
 }
 
 /** Load credentials, skills, tools and knowledge, so that copies start ready. */
-export async function prepareAgent(agent: any): Promise<void> {
-    for (const step of PREPARE_STEPS) {
-        if (typeof agent[step] === 'function') await agent[step]();
-    }
+export async function prepareAgent(agent: Agent): Promise<void> {
+    for (const step of PREPARE_STEPS) await agent[step]?.();
 }

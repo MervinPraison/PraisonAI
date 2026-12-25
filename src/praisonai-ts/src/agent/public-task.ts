@@ -4,7 +4,7 @@
  * One name, two shapes, told apart by `execute`:
  *
  * - `new Task({ description, agent, ... })` is a task for an `AgentTeam`
- *   (Python's `Task`). It is a real `agent/types` Task, so `task.status` and
+ *   (Python's `Task`), and may be a step of an `AgentFlow` too. It is a real `agent/types` Task, so `task.status` and
  *   `task.result` are filled in by the run.
  * - `new Task({ name, execute, ... })` is a step for an `AgentFlow`, exactly as
  *   before.

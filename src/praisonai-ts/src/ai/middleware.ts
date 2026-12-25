@@ -4,6 +4,11 @@
  * Provides middleware utilities for caching, logging, and model wrapping.
  */
 
+import { AISDKModelProvider } from '../llm/providers/ai-sdk/model-object';
+import { isAISDKModelObject, type AISDKModelObject } from '../llm/providers/ai-sdk/model-object-types';
+import type { GenerateTextOptions, LLMProvider } from '../llm/providers/types';
+import { isSchemaObject, toJsonSchema } from '../schema/to-json-schema';
+
 export interface Middleware {
   /** Middleware name */
   name: string;
@@ -53,7 +58,11 @@ export interface MiddlewareConfig {
 const responseCache = new Map<string, { response: any; timestamp: number }>();
 
 /**
- * Create a caching middleware.
+ * Create a caching middleware: the same request gets the same answer for `ttl` seconds.
+ *
+ * Without a `keyGenerator` the key is the whole request as text, so that every message,
+ * setting and tool counts; `apiKey` and `headers` are left out. A request that has no
+ * complete text form, one with a `Blob` for example, is not cached.
  * 
  * @example
  * ```typescript
@@ -79,7 +88,8 @@ export function createCachingMiddleware(options?: {
     name: 'caching',
     transformRequest: async (request) => {
       const key = keyGenerator(request);
-      
+      if (key === undefined) return request;
+
       if (storage) {
         const cached = await storage.get(key);
         if (cached) {
@@ -155,22 +165,51 @@ export function createLoggingMiddleware(options?: {
 }
 
 /**
- * Wrap a model with middleware.
+ * Put middleware around every request of a model object: one of `praisonai/openai`,
+ * `/anthropic` and so on, or of an `@ai-sdk/...` package. The result is for the `llm`
+ * option of an Agent.
+ *
+ * A middleware sees the conversation in `messages`, and `prompt` is not set. As it gets
+ * the finished answer, a streamed answer arrives in one piece.
  * 
  * @example
  * ```typescript
- * const wrappedModel = wrapModel(model, [
+ * import { openai } from 'praisonai/openai';
+ * const model = wrapModel(openai('gpt-6-luna'), [
  *   createCachingMiddleware(),
  *   createLoggingMiddleware()
  * ]);
+ * const agent = new Agent({ llm: model });
  * ```
  */
-export function wrapModel(model: any, middlewares: Middleware[]): any {
-  // This is a placeholder - actual implementation would wrap the model's
-  // doGenerate and doStream methods with middleware transformations
+export function wrapModel(model: LLMProvider | AISDKModelObject, middlewares: Middleware[]): LLMProvider {
+  const provider = isAISDKModelObject(model) ? new AISDKModelProvider(model) : model as LLMProvider;
+  if (typeof provider?.generateText !== 'function') {
+    throw new TypeError('wrapModel() needs a model object, such as openai("gpt-6-luna") from "praisonai/openai", not a model name.');
+  }
+  const run = <T>(options: object, call: (request: any) => Promise<T>): Promise<T> => applyMiddleware(
+    middlewares,
+    { ...options, model: provider.modelId },
+    ({ model: _, ...request }) => call(request) as Promise<MiddlewareResponse>,
+  ) as Promise<T>;
+  const generateText = (options: GenerateTextOptions) => run(options, (request) => provider.generateText(request));
+
   return {
-    ...model,
-    __middlewares: middlewares,
+    providerId: provider.providerId,
+    modelId: provider.modelId,
+    generateText,
+    generateObject: (options) => run(options, (request) => provider.generateObject(request)),
+    async streamText({ onToken, onToolCall, ...options }) {
+      const { text, toolCalls, usage, finishReason } = await generateText(options);
+      return (async function* () {
+        if (text) onToken?.(text);
+        toolCalls?.forEach((call) => onToolCall?.(call));
+        yield { text, toolCalls, usage, finishReason };
+      })();
+    },
+    ...(provider.withMaxRetries
+      ? { withMaxRetries: (retries: number) => wrapModel(provider.withMaxRetries!(retries), middlewares) }
+      : {}),
   };
 }
 
@@ -221,17 +260,24 @@ export async function applyMiddleware(
   return transformedResponse;
 }
 
-/**
- * Default cache key generator.
- */
-function defaultKeyGenerator(request: MiddlewareRequest): string {
-  const parts = [
-    request.model,
-    request.prompt || '',
-    JSON.stringify(request.messages || []),
-    request.system || '',
-  ];
-  return parts.join(':').slice(0, 256);
+/** The whole request as text, or `undefined` when a part of it cannot be told from another one. */
+function defaultKeyGenerator({ apiKey, headers, ...request }: MiddlewareRequest): string | undefined {
+  try {
+    return JSON.stringify(request, (name, value) => {
+      // Notes of this middleware on the request, and what only says when to stop.
+      if (name.startsWith('__') || (typeof AbortSignal !== 'undefined' && value instanceof AbortSignal)) return undefined;
+      if (isSchemaObject(value)) return toJsonSchema(value);
+      if (typeof value === 'function') return String(value);
+      if (value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length === 0) {
+        const kind = Object.getPrototypeOf(value);
+        // A Map, a Blob and the like look empty whatever they hold.
+        if (kind && Object.getPrototypeOf(kind)) throw new TypeError('no text form');
+      }
+      return value;
+    });
+  } catch {
+    return undefined;
+  }
 }
 
 /**

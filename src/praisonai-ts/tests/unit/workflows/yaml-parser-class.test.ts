@@ -74,6 +74,43 @@ after: done
     expect(doc.after).toBe('done');
   });
 
+  it('reads text and lists that go on over several lines, as PyYAML does', () => {
+    expect(parseYamlDocument(`
+plain: A diligent agent, it's skilled in
+  parsing data  # not text
+
+  and more
+below:
+  Written under
+  its key
+quoted: 'it''s #1:
+  not a comment'
+double: "one
+  two\\
+  \\ three"
+list: [a,  # first
+  'b, c',
+  d]
+items:
+  - first line
+    second line
+  - next
+count: 2.0e-4
+`)).toEqual({
+      plain: "A diligent agent, it's skilled in parsing data\nand more",
+      below: 'Written under its key',
+      quoted: "it's #1: not a comment",
+      double: 'one two three',
+      list: ['a', 'b, c', 'd'],
+      items: ['first line second line', 'next'],
+      count: 0.0002,
+    });
+  });
+
+  it('refuses anchors and aliases instead of reading them as text', () => {
+    expect(() => parseYamlDocument('a: &base\n  b: 1\nc: *base')).toThrow(/line 1: anchors and aliases/);
+  });
+
   it('rejects tabs and bad indentation with line numbers', () => {
     expect(() => parseYamlDocument('a:\n\tb: 1')).toThrow(/line 2.*tabs/);
     expect(() => parseYamlDocument('a: 1\n  b: 2')).toThrow(/line 2.*bad indentation/);
@@ -137,7 +174,7 @@ steps:
     expect(flow.stepCount).toBe(1);
     expect(typeof parser.agents.writer.chat).toBe('function');
     expect(parser.agents.writer.name).toBe('writer');
-    expect((parser.agents.writer as any).instructions).toBe('Experienced');
+    expect((parser.agents.writer as any).instructions).toBe('Experienced\n\nYour Role: Writer\n\nYour Goal: Write');
 
     expect(() => new YAMLWorkflowParser().parseString('name: x\nsteps:\n  - agent: ghost\n'))
       .toThrow("Agent 'ghost' not defined in agents section");
@@ -225,10 +262,10 @@ steps:
     expect(route.default).toBe(route.routes.default);
   });
 
-  it('drops unknown agent ids like Python', () => {
-    const route = parserWith(stubAgent('a')).parseRouteStep({ route: { yes: ['a', 'ghost'], no: 'ghost' } });
-    expect(route.routes.yes).toHaveLength(1);
-    expect('no' in route.routes).toBe(false);
+  it('refuses unknown agent ids like Python', () => {
+    const parser = parserWith(stubAgent('a'));
+    expect(() => parser.parseRouteStep({ route: { yes: ['a', 'ghost'] } })).toThrow("Agent 'ghost' in route 'yes' not defined");
+    expect(() => parser.parseParallelStep({ parallel: [{ agent: 'ghost' }] })).toThrow("Agent 'ghost' in parallel not defined");
   });
 
   it('selects the branch by the previous output and falls back to default', async () => {
@@ -237,9 +274,11 @@ steps:
       const parser = parserWith(decider, stubAgent('publisher'), stubAgent('rejector'), stubAgent('fallback'));
       return (await parser.parseString(yaml).run('doc')).output;
     };
-    expect(await run('I approve')).toBe('publisher:I approve');
-    expect(await run('reject!')).toBe('rejector:reject!');
-    expect(await run('hmm')).toBe('fallback:hmm');
+    // The branch is told the request, not only the answer that chose it.
+    const told = (answer: string) => `doc\n\nContext from previous step:\n${answer}`;
+    expect(await run('I approve')).toBe(`publisher:${told('I approve')}`);
+    expect(await run('reject!')).toBe(`rejector:${told('reject!')}`);
+    expect(await run('hmm')).toBe(`fallback:${told('hmm')}`);
   });
 });
 
@@ -286,7 +325,7 @@ steps:
     await expect(flow.run('x')).rejects.toThrow(WorkflowStepError);
 
     const lenient = parser.parseString('name: p3\nsteps:\n  - parallel:\n      - agent: a\n      - agent: boom\n');
-    expect((await lenient.run('x')).output).toBeUndefined(); // partial_ok, but the failed branch asked to stop
+    expect((await lenient.run('x')).output).toBe('a:x'); // partial_ok: goes on with what there is
     expect(() => parser.parseParallelStep({ parallel: { steps: [], on_failure: 'bogus' } })).toThrow(/Invalid onFailure/);
   });
 });
@@ -404,12 +443,12 @@ describe('normalisation of legacy agents.yaml', () => {
     expect(flow.stepCount).toBe(1);
   });
 
-  it('generic steps without agent or tool fail loudly at run time, tool steps run', async () => {
+  it('generic steps with an unknown tool fail loudly at run time, tool steps run', async () => {
     const parser = new YAMLWorkflowParser({ shout: (arg: string) => arg.toUpperCase() });
     const flow = parser.parseString('name: g\nsteps:\n  - name: s\n    tool: shout\n    action: "{{input}}!"\n');
     expect((await flow.run('hi')).output).toBe('HI!');
 
-    const bad = parser.parseString('name: g\nsteps:\n  - name: orphan\n    action: do it\n');
+    const bad = parser.parseString('name: g\nsteps:\n  - name: orphan\n    tool: nope\n    action: do it\n');
     const { output, results } = await bad.run('hi');
     expect(output).toBeUndefined();
     expect(results[0].status).toBe('failed');

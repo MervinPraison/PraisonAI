@@ -114,19 +114,26 @@ export class Repeat<TStep = any> {
             prompt = prompt.replace(/\{\{previous\}\}/g, () => previousResult);
         }
 
-        // Execute based on step type
-        if (typeof this.step === 'function') {
-            return await this.step(prompt, previousResult);
+        // Several steps: each is given what the one before it returned.
+        for (const step of Array.isArray(this.step) ? this.step : [this.step]) {
+            prompt = await this.executeOne(step, prompt, previousResult, context);
+        }
+        return prompt;
+    }
+
+    private async executeOne(step: any, prompt: string, previousResult: string | null, context?: WorkflowContext): Promise<string> {
+        if (typeof step === 'function') {
+            return await step(prompt, previousResult);
         }
 
         // If step has a chat method (Agent-like)
-        if (this.step && typeof (this.step as any).chat === 'function') {
-            return await chatInScope(this.step, prompt, context);
+        if (step && typeof step.chat === 'function') {
+            return await chatInScope(step, prompt, context);
         }
 
         // If step has an execute method (Task-like)
-        if (this.step && typeof (this.step as any).execute === 'function') {
-            return await (this.step as any).execute(prompt, context);
+        if (step && typeof step.execute === 'function') {
+            return await step.execute(prompt, context);
         }
 
         throw new Error('Step must be a function, Agent (with chat method), or have execute method');

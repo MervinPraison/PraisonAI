@@ -1,16 +1,19 @@
-import * as dns from 'dns';
+import * as dns from 'node:dns';
+import * as fs from 'fs';
 import * as http from 'http';
 import type { AddressInfo } from 'net';
-import * as zlib from 'zlib';
+import * as path from 'path';
+import * as zlib from 'node:zlib';
 import { Knowledge } from '../../../src/knowledge/knowledge';
-import { isBlockedAddress, safeFetchText } from '../../../src/utils/url-safety';
+import { readUrlText } from '../../../src/knowledge/source-text';
+import { isBlockedAddress, loadUrlSafety, safeFetchText } from '../../../src/utils/url-safety';
 
-jest.mock('dns', () => {
-  const actual = jest.requireActual('dns');
+jest.mock('node:dns', () => {
+  const actual = jest.requireActual('node:dns');
   return { ...actual, lookup: jest.fn(actual.lookup) };
 });
-jest.mock('zlib', () => {
-  const actual = jest.requireActual('zlib');
+jest.mock('node:zlib', () => {
+  const actual = jest.requireActual('node:zlib');
   const spied = ['unzipSync', 'inflateRawSync', 'brotliDecompressSync'].map((name) => [name, jest.fn(actual[name])]);
   return { ...actual, ...Object.fromEntries(spied) };
 });
@@ -22,17 +25,26 @@ describe('knowledge from a URL', () => {
   const saved = process.env.ALLOW_LOCAL_CRAWL;
 
   beforeAll(async () => {
+    await loadUrlSafety();
     server = http.createServer((req, res) => {
       hits.push(req.url!);
       if (req.url === '/moved') { res.writeHead(302, { location: '/page' }); res.end(); return; }
       if (req.url === '/loop') { res.writeHead(302, { location: '/loop' }); res.end(); return; }
       if (req.url === '/file') { res.writeHead(302, { location: 'file:///etc/hostname' }); res.end(); return; }
       if (req.url === '/gzip') { res.writeHead(200, { 'content-encoding': 'gzip' }); res.end(zlib.gzipSync('packed café')); return; }
+      if (req.url === '/large') { res.writeHead(200, { 'content-encoding': 'gzip' }); res.end(zlib.gzipSync(Buffer.alloc(110 * 1024 * 1024, 97))); return; }
       if (req.url === '/deflate') { res.writeHead(200, { 'content-encoding': 'deflate' }); res.end(zlib.deflateSync('packed café')); return; }
       if (req.url === '/raw') { res.writeHead(200, { 'content-encoding': 'deflate' }); res.end(zlib.deflateRawSync('packed café')); return; }
       if (req.url === '/br') { res.writeHead(200, { 'content-encoding': 'br' }); res.end(zlib.brotliCompressSync('packed café')); return; }
       if (req.url === '/two') { res.writeHead(200, { 'content-encoding': 'gzip, br' }); res.end(zlib.brotliCompressSync(zlib.gzipSync('packed café'))); return; }
       if (req.url === '/cut') { res.writeHead(200, { 'content-encoding': 'gzip' }); res.end(zlib.gzipSync('packed café').subarray(0, 20)); return; }
+      if (req.url === '/handbook') {
+        res.writeHead(200, { 'content-type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' });
+        res.end(fs.readFileSync(path.join(__dirname, '../../fixtures/knowledge/handbook.docx'))); return;
+      }
+      if (req.url === '/latin') { res.writeHead(200, { 'content-type': 'text/html; charset=ISO-8859-1' }); res.end(Buffer.from('<p>caf\u00e9</p>', 'latin1')); return; }
+      if (req.url === '/cyrillic') { res.writeHead(200, { 'content-type': 'text/html' }); res.end(Buffer.concat([Buffer.from('<meta charset="windows-1251"><p>'), Buffer.from([0xcf, 0xf0, 0xe8, 0xe2, 0xe5, 0xf2])])); return; }
+      if (req.url === '/photo') { res.writeHead(200, { 'content-type': 'image/png' }); res.end('x'); return; }
       if (req.url === '/missing') { res.writeHead(404); res.end('no'); return; }
       if (req.url === '/endless') { res.writeHead(500); res.write('oops'); res.on('close', () => hits.push('closed')); return; }
       res.writeHead(200, { 'content-type': 'text/html' });
@@ -80,12 +92,30 @@ describe('knowledge from a URL', () => {
     }
   });
 
+  it('reads documents and pages in other encodings from the web, and refuses a picture', async () => {
+    process.env.ALLOW_LOCAL_CRAWL = 'true';
+    const textOf = async (page: string) => {
+      const knowledge = new Knowledge();
+      await knowledge.add(`${origin}${page}`);
+      return knowledge.getAll().results.map((item) => item.text).join('\n');
+    };
+    expect(await textOf('/handbook')).toContain('Refunds for cancelled flights take 14 working days');
+    expect(await textOf('/latin')).toBe('café');
+    expect(await textOf('/cyrillic')).toBe('Привет');
+    await expect(textOf('/photo')).rejects.toThrow(/no text to read/);
+  });
+
   it('unpacks a compressed page without holding up other work', async () => {
     process.env.ALLOW_LOCAL_CRAWL = 'true';
     for (const packed of ['gzip', 'deflate', 'raw', 'br']) await safeFetchText(`${origin}/${packed}`);
     for (const blocking of [zlib.unzipSync, zlib.inflateRawSync, zlib.brotliDecompressSync]) {
       expect(blocking).not.toHaveBeenCalled();
     }
+  });
+
+  it('takes no more than 100 MB, counted after unpacking', async () => {
+    process.env.ALLOW_LOCAL_CRAWL = 'true';
+    await expect(readUrlText(`${origin}/large`)).rejects.toThrow(/larger than|too large/i);
   });
 
   it('reports a compressed page that is cut short', async () => {

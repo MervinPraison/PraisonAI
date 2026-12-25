@@ -52,9 +52,9 @@ export type PraisonAgentEvent =
   | { readonly type: "finish"; readonly text: string }
   | { readonly type: "error"; readonly error: Error };
 
-/** Upstream: `praisonai`'s `StopReason`. All but "cancelled" and "error" can come with an answer. */
+/** Upstream: `praisonai`'s `StopReason`. All but "cancelled" and "error" can come with an answer. "timeout" needs `maxExecutionTime`. */
 export type PraisonStopReason =
-  | "completed" | "max_steps" | "cancelled" | "error" | "length_truncated" | "content_filtered";
+  | "completed" | "max_steps" | "cancelled" | "timeout" | "error" | "length_truncated" | "content_filtered";
 
 export interface PraisonStreamOptions {
   readonly previousResult?: string;

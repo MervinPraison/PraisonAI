@@ -23,7 +23,7 @@ from praisonaiagents.tools.call_executor import DeferredToolResult, get_deferred
 from praisonaiagents.utils import turn_limit  # noqa: E402
 
 from .test_turn_time_limit import (  # noqa: E402,F401
-    IGNORED, LIMIT, MODES, ROUTES, TOOL_LIMIT, Token, make, run, server, stream_until_cancelled,
+    IGNORED, LIMIT, MODES, ROUTES, TOOL_LIMIT, Token, _own_home, make, run, server, stream_until_cancelled,
 )
 
 TWO_ROUTES = ("native", "litellm")
@@ -458,6 +458,52 @@ def test_a_deferred_result_of_a_cut_turn_is_not_stored_without_its_call(server, 
     assert agent.chat_history == []
 
 
+@pytest.mark.parametrize("cut_in, kept", [("first", []), ("second", ["c0"]), ("request", ["c0", "c1"])])
+@pytest.mark.parametrize("mode", MODES)
+def test_a_cut_litellm_turn_keeps_only_the_tool_calls_that_ended(server, tmp_path, mode, cut_in, kept):
+    from praisonaiagents.config import MemoryConfig
+    from praisonaiagents.session.store import DefaultSessionStore
+    release = threading.Event()
+
+    def tool(name):
+        def body():
+            if name == cut_in:
+                release.wait(IGNORED)
+            return name
+        return body
+
+    agent = make(server, "litellm", tools=two_tools(tool("first"), tool("second")),
+                 memory=MemoryConfig(session_id=f"{mode}-{cut_in}", history=True))
+    agent._session_store, agent._session_store_initialized = DefaultSessionStore(str(tmp_path / "s")), True
+    sent = answer_with(server, ["tools", "silent" if cut_in == "request" else "ok", "ok"])
+    agent.max_execution_time = TOOL_LIMIT
+    out, _ = run(agent, mode)
+    release.set()
+    server.release.set()
+    assert out == "Task interrupted: timeout"
+    agent.max_execution_time = None
+    stored = agent._session_store.get_chat_history(f"{mode}-{cut_in}")
+    assert agent.chat("again") == "late"
+    for messages in (agent.chat_history, stored, sent[-1]["messages"]):
+        assert [c["id"] for m in messages for c in m.get("tool_calls") or ()] == kept
+        assert [m["tool_call_id"] for m in messages if m["role"] == "tool"] == kept
+
+
+@pytest.mark.parametrize("parallel", [False, True], ids=["one-by-one", "parallel"])
+@pytest.mark.parametrize("mode", MODES)
+def test_an_error_a_tool_returned_before_the_cut_is_kept(server, mode, parallel):
+    release = threading.Event()
+    agent = make(server, "litellm", tools=two_tools(lambda: {"error": "not found"}, lambda: release.wait(IGNORED)),
+                 execution=ExecutionConfig(parallel_tool_calls=parallel))
+    answer_with(server, ["tools", "ok"])
+    agent.max_execution_time = TOOL_LIMIT
+    out, _ = run(agent, mode)
+    release.set()
+    assert out == "Task interrupted: timeout"
+    assert [c["id"] for m in agent.chat_history for c in m.get("tool_calls") or ()] == ["c0"]
+    assert [m["tool_call_id"] for m in agent.chat_history if m["role"] == "tool"] == ["c0"]
+
+
 @pytest.mark.parametrize("how", ["limit", "cancel"])
 @pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("route", TWO_ROUTES)
@@ -504,3 +550,88 @@ def test_a_cut_fallback_stores_its_prompt_and_steering_once(server, last, how):
     assert started == (["first"] if last == "tools" else [])
     assert len(stored) == 2 and stored[0] == "go" and "focus on cost" in stored[1]
     assert agent.chat_history == []
+
+
+@pytest.mark.parametrize("reply,checked", [
+    ("Task interrupted: user", False),
+    ("Task interrupted: s3cret", True),
+    ("Task interrupted: user, and here is more", True),
+])
+def test_the_guardrail_skips_only_the_notice_of_the_stopped_turn(reply, checked):
+    """A model can write a reply that starts like the notice."""
+    from praisonaiagents.agent.chat_mixin import _TurnCancelToken
+    from praisonaiagents.agent.tool_execution import _active_turn_cancel
+
+    agent = Agent(name="a", instructions="x", guardrails=lambda output: (True, "checked"), output="silent")
+    stop = Token()
+    stop._event.set()
+    turn = _TurnCancelToken(stop)
+    assert turn.is_set()
+    bound = _active_turn_cancel.set((agent, turn, {"emptied": False}))
+    try:
+        assert agent._validate_with_guardrail(reply) == (True, "checked" if checked else reply, None)
+    finally:
+        _active_turn_cancel.reset(bound)
+
+
+def test_a_cancel_stays_a_cancel_when_the_time_runs_out_before_validation():
+    """The notice names the cancel: the guardrail must know it, and the turn did not time out."""
+    from praisonaiagents.agent.chat_mixin import _TurnCancelToken
+    from praisonaiagents.agent.tool_execution import _active_turn_cancel
+
+    agent = Agent(name="a", instructions="x", guardrails=lambda output: (True, "checked"), output="silent")
+    stop = Token()
+    stop._event.set()
+    turn = _TurnCancelToken(stop, deadline=time.monotonic() + 60)
+    assert turn.is_set()
+    turn.deadline = time.monotonic() - 1
+    assert turn.is_set()
+    assert (turn.reason, turn.timed_out) == ("user", False)
+    bound = _active_turn_cancel.set((agent, turn))
+    try:
+        assert agent._validate_with_guardrail("Task interrupted: user") == (True, "Task interrupted: user", None)
+    finally:
+        _active_turn_cancel.reset(bound)
+
+
+@pytest.mark.parametrize("ended_by", ["cancel", "limit"])
+@pytest.mark.parametrize("mode", ["chat", "achat"])
+@pytest.mark.parametrize("route", ROUTES)
+def test_an_answer_that_begins_like_the_notice_is_kept(server, route, mode, ended_by):
+    """The turn is stopped just after the model answered."""
+    from praisonaiagents.agent.chat_mixin import _achat_or_raise_if_cut, _chat_or_raise_if_cut
+
+    answer, token = "Task interrupted: timeout is what the log says.", Token()
+    agent = make(server, route)
+
+    def stop_now(output):
+        turn = agent._turn_token()
+        if ended_by == "cancel":
+            token._event.set()
+        else:
+            turn.deadline = time.monotonic() - 1
+        assert turn.is_set()
+        return True, answer
+
+    agent._guardrail_fn = stop_now
+    if mode == "chat":
+        assert _chat_or_raise_if_cut(agent, "go", cancel_token=token) == answer
+    else:
+        assert asyncio.run(_achat_or_raise_if_cut(agent, "go", cancel_token=token)) == answer
+
+
+@pytest.mark.parametrize("route", ROUTES)
+def test_a_hook_that_rewrites_the_notice_does_not_make_it_an_answer(server, route):
+    from praisonaiagents.agent.chat_mixin import _chat_or_raise_if_cut
+    from praisonaiagents.hooks import HookEvent, HookRegistry
+
+    hooks = HookRegistry()
+
+    @hooks.on(HookEvent.AFTER_AGENT)
+    def sign(data):
+        data.response = f"Reply: {data.response}"
+
+    agent = make(server, route, hooks=hooks)
+    server.mode = "silent"
+    with pytest.raises(InterruptedError, match="user"):
+        _chat_or_raise_if_cut(agent, "go", cancel_token=Token().later())
