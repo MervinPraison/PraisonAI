@@ -49,7 +49,7 @@ def _parse_memory_flag(memory: Optional[str], no_memory: bool) -> Union[bool, st
     return memory
 
 
-@app.callback(invoke_without_command=True)
+@app.callback(invoke_without_command=True, context_settings={"allow_interspersed_args": True})
 @scopes_no_plugins
 def chat_main(
     ctx: typer.Context,

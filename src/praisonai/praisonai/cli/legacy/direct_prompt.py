@@ -443,6 +443,7 @@ def handle_direct_prompt(self, prompt):
     
     # Auto-inject project instruction files unless disabled
     rules_context = ""
+    rules_off = False
     try:
         should_load_rules = False
         max_chars = 32000  # Default cap
@@ -450,7 +451,7 @@ def handle_direct_prompt(self, prompt):
         
         # First check for explicit --no-rules flag
         if hasattr(self, 'args') and getattr(self.args, 'no_rules', False):
-            should_load_rules = False
+            rules_off = True
         else:
             # Check for manual include_rules
             include_rules = getattr(self.args, 'include_rules', None) if hasattr(self, 'args') else None
@@ -466,6 +467,7 @@ def handle_direct_prompt(self, prompt):
                     from ..configuration.loader import load_config
                     config = load_config()
                     should_load_rules = config.rules.auto
+                    rules_off = not should_load_rules
                     max_chars = config.rules.max_chars
                 except Exception:
                     pass  # Config not available, use defaults
@@ -509,6 +511,10 @@ def handle_direct_prompt(self, prompt):
             "goal": "Complete the given task",
             "backstory": "You are a helpful AI assistant"
         }
+        # Core adds the project rules to the system prompt on its own. Turn that
+        # off when they are not wanted, or are already in the prompt above.
+        if rules_off or rules_context:
+            agent_config["rules"] = False
         
         # Autonomy Mode - full_auto by default for multi-turn autonomous execution
         # ACP tools disabled by default for speed (~3s vs 174s+); use --acp to enable
@@ -1293,6 +1299,9 @@ def handle_direct_prompt(self, prompt):
                 "goal": f"Process the provided content and {final_instruction.lower()}",
                 "backstory": f"You are an expert at {final_instruction.lower()}. You take research content and transform it into polished, detailed output."
             }
+            
+            if rules_off:
+                final_agent_config["rules"] = False
             
             # Use same LLM config
             if agent_config.get("llm"):
