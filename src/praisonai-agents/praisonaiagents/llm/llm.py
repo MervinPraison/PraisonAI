@@ -40,7 +40,7 @@ from ._helpers import (
     responses_tool_choice, split_at_tool_limit, tool_parse_error_message, usage_detail, usage_value,
 )
 from .error_classifier import is_hook_failure
-from .openai_client import _field, parse_tool_arguments, response_failed
+from .openai_client import _drop_private_keys, _field, parse_tool_arguments, response_failed
 from ._model_middleware import around_completion, around_responses, around_responses_build
 
 logger = get_logger(__name__)
@@ -2492,7 +2492,7 @@ Respond with ONLY a valid JSON tool call in this format:
                     fb = _unverified_stream_fallback_params(e, logger, completion_params.get("model", self.model), self, completion_params) if completion_params.get("stream") else None
                     if fb is not None:
                         from .openai_client import _completion_to_stream_chunk
-                        response = iter([_completion_to_stream_chunk(self._call_with_retry(litellm.completion, **fb))])
+                        response = iter([_completion_to_stream_chunk(self._call_with_retry(complete, **fb))])
                         break
                     if not self._shrink_on_context_overflow(e, completion_params, step):
                         raise
@@ -2511,11 +2511,15 @@ Respond with ONLY a valid JSON tool call in this format:
         return response
 
     def _completion_with_stream_usage(self, complete, /, **params):
-        """Request usage for the model selected for this attempt, after failover."""
+        """Request usage for the model selected for this attempt, after failover.
+
+        The engine's marks leave the messages here, not in ``_build_completion_params``:
+        the overflow recovery shrinks the caller's own list, and marks what it cut.
+        """
         if (params.get("stream") and "stream_options" not in params
                 and self._stream_usage_supported(params.get("model", self.model), params.get("custom_llm_provider"))):
             params["stream_options"] = {"include_usage": True}
-        return complete(**params)
+        return complete(**_drop_private_keys(params))
 
     def _stream_usage_supported(self, model: str, provider: Optional[str]) -> bool:
         """Whether LiteLLM sends ``stream_options`` for this model and provider."""
@@ -2583,7 +2587,7 @@ Respond with ONLY a valid JSON tool call in this format:
                     fb = _unverified_stream_fallback_params(e, logger, completion_params.get("model", self.model), self, completion_params) if completion_params.get("stream") else None
                     if fb is not None:
                         from .openai_client import _async_single_chunk
-                        response = _async_single_chunk(await self._call_with_retry_async(litellm.acompletion, **fb))
+                        response = _async_single_chunk(await self._call_with_retry_async(complete, **fb))
                         break
                     if not self._shrink_on_context_overflow(e, completion_params, step):
                         raise

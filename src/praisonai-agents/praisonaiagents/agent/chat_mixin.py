@@ -321,6 +321,8 @@ def _obey_turn(client):
 
 def _send_natively(client, create, cancel_token, params):
     """Call ``create`` of the sync ``client``; its request, SDK retries and reads end with the turn."""
+    from ..llm.openai_client import _drop_private_keys
+    _drop_private_keys(params)
     if cancel_token is None:
         return create(**params)
     check = partial(_check_chat_cancelled, cancel_token)
@@ -339,6 +341,8 @@ def _send_natively(client, create, cancel_token, params):
 
 async def _asend_natively(create, cancel_token, params):
     """Async twin of :func:`_send_natively`; cancelling closes the connection."""
+    from ..llm.openai_client import _drop_private_keys
+    _drop_private_keys(params)
     if cancel_token is None:
         return await create(**params)
     check = partial(_check_chat_cancelled, cancel_token)

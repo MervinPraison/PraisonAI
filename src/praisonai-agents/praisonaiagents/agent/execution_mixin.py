@@ -1929,7 +1929,7 @@ Write the complete compiled report:"""
             from ..hooks import HookEvent
             if hook_runner.registry.has_hooks(HookEvent.AFTER_TOOL):
                 from ..hooks import AfterToolInput
-                error = result.get("error") if isinstance(result, dict) else None
+                from .tool_execution import _tool_error
                 after_tool_input = AfterToolInput(
                     session_id=getattr(self, '_session_id', 'default'),
                     cwd=os.getcwd(),
@@ -1939,7 +1939,7 @@ Write the complete compiled report:"""
                     tool_name=function_name,
                     tool_input=arguments,
                     tool_output=result,
-                    tool_error=str(error) if error else None,
+                    tool_error=_tool_error(result),
                     execution_time_ms=duration_ms,
                 )
                 after_results = await hook_runner.execute(

@@ -532,6 +532,18 @@ _REASONING_UNSUPPORTED_PARAMS = (
 )
 _LUNA_NONE_EFFORT_ALLOWED_PARAMS = frozenset({"temperature", "top_p", "logprobs", "top_logprobs"})
 
+def _drop_private_keys(params: Dict[str, Any]) -> Dict[str, Any]:
+    """Send messages without the engine's own ``_`` keys (``_summarized``), which strict providers refuse.
+
+    The caller's messages keep them: only ``params`` gets a new list, and only when there is such a key.
+    """
+    messages = params.get("messages") or ()
+    if any(key.startswith("_") for m in messages if isinstance(m, dict) for key in m):
+        params["messages"] = [{k: v for k, v in m.items() if not k.startswith("_")} if isinstance(m, dict) else m
+                              for m in messages]
+    return params
+
+
 def _normalize_chat_params(params: Dict[str, Any]) -> Dict[str, Any]:
     """Make Chat Completions params acceptable to reasoning models (#5909).
 
@@ -541,6 +553,7 @@ def _normalize_chat_params(params: Dict[str, Any]) -> Dict[str, Any]:
     becomes ``max_completion_tokens`` for them and unsupported sampling
     params are dropped (mirrors ``llm.py``, #6128).
     """
+    _drop_private_keys(params)
     for key in ("temperature", "max_tokens"):
         if key in params and params[key] is None:
             del params[key]
