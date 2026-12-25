@@ -120,7 +120,15 @@ class PermissionRule:
     enabled: bool = True
     id: str = field(default_factory=lambda: str(uuid.uuid4()))
     created_at: float = field(default_factory=time.time)
-    
+
+    def __post_init__(self):
+        # Rules are sorted by it. ``"5"`` counts as 5; other text and NaN raise an error.
+        if not isinstance(self.priority, (int, float)) or self.priority != self.priority:
+            try:
+                self.priority = int(self.priority)
+            except (TypeError, ValueError):
+                raise ValueError(f"priority must be a number, got {self.priority!r}") from None
+
     def matches(self, target: str) -> bool:
         """
         Check if this rule matches the target.
@@ -184,14 +192,27 @@ class PermissionRule:
             
         Returns:
             PermissionRule instance
+
+        Raises:
+            ValueError: for a value that a rule cannot have
         """
+        agent_name, is_regex = kwargs.get("agent_name"), bool(kwargs.get("is_regex", False))
+        if not isinstance(pattern, str):
+            raise ValueError(f"a pattern must be text, got {pattern!r}")
+        if agent_name is not None and not isinstance(agent_name, str):
+            raise ValueError(f"agent_name must be text, got {agent_name!r}")
+        if is_regex:
+            try:
+                re.compile(pattern)
+            except (re.error, OverflowError) as e:
+                raise ValueError(f"invalid regex: {e}") from None
         return cls(
             pattern=pattern,
-            action=PermissionAction(action.lower() if isinstance(action, str) else action),
+            action=PermissionAction(action.strip().lower() if isinstance(action, str) else action),
             description=kwargs.get("description", f"Rule for {pattern}"),
-            is_regex=kwargs.get("is_regex", False),
+            is_regex=is_regex,
             priority=kwargs.get("priority", 0),
-            agent_name=kwargs.get("agent_name"),
+            agent_name=agent_name,
             enabled=kwargs.get("enabled", True),
         )
 

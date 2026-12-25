@@ -2126,20 +2126,21 @@ Your Role: {self.role}
         # ``permissions:`` block was supplied (ApprovalConfig/dict). Its
         # ``deny`` rules then both hide tools from the advertised schema and
         # block them at call time (native + MCP, uniformly). Failures here are
-        # non-fatal — the frozenset tier and call-time gate remain in effect.
+        # non-fatal — the frozenset tier and call-time gate remain in effect —
+        # except with rules of the user: no agent is built without those.
         # Rules the user gave the whole process (``set_user_permissions``) apply
         # to every agent, so they attach a manager even without a block.
         from ..permissions.user_rules import get_user_permissions
         if self._approval_permissions or get_user_permissions():
             try:
-                from ..permissions import PermissionManager, PermissionRule
+                from ..permissions.manager import PermissionManager, PermissionRule, working_folder
                 if isinstance(self._approval_permissions, PermissionManager):
                     # Reuse the caller's manager as-is (no disk I/O side-effect).
                     _mgr = self._approval_permissions
                 else:
                     _mgr = PermissionManager(
                         agent_name=self.name,
-                        workspace_root=os.getcwd(),
+                        workspace_root=working_folder(),
                     )
                     if isinstance(self._approval_permissions, dict):
                         _mgr.load_rules_from_config(self._approval_permissions)
@@ -2149,6 +2150,10 @@ Your Role: {self.role}
                                 _mgr.add_rule(_rule)
                 self._permission_manager = _mgr
             except Exception as _e:
+                if get_user_permissions():
+                    raise ValueError(
+                        f"The permission rules of the user could not be applied to agent {self.name!r}: {_e}"
+                    ) from _e
                 logging.getLogger(__name__).warning(
                     "Could not initialize PermissionManager from permissions config: %s", _e
                 )
