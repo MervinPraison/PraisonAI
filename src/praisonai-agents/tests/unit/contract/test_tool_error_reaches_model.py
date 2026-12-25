@@ -6,8 +6,11 @@ non-transient error (card declined, bad arguments) runs once and reaches the
 model as the tool result; a timeout or connection error is retried and then
 reported the same way. Same behaviour on the OpenAI and litellm routes.
 """
+from types import SimpleNamespace
+
 import pytest
 
+from praisonaiagents.agent import tool_execution
 from praisonaiagents.tools.retry import RetryPolicy
 from tests.unit.contract.test_chat_path_contract import (  # noqa: F401  (fixture)
     REQUESTS, _agent, _tool_outputs, _turn, stub,
@@ -62,3 +65,72 @@ def test_wrong_arguments_reach_model(stub, route, mode):
     _turn(agent, mode)  # the stub calls the tool with {"query": ...}
     assert calls == []
     assert any("query" in out for out in _tool_outputs())
+
+
+def lookup(query: str) -> str:
+    """Look something up."""
+    raise RuntimeError("card declined")
+
+
+def charge(amount: int) -> str:
+    """Charge a card."""
+    return "ok"
+
+
+class Lookup:
+    """Look something up."""
+    def run(self, query: str) -> str:
+        raise RuntimeError("card declined")
+
+
+class Unavailable:
+    """Look something up."""
+    def __init__(self):
+        raise RuntimeError("card declined")
+
+    def run(self, query: str) -> str:
+        return "ok"
+
+
+@pytest.mark.parametrize("tool", [lookup, charge, Lookup, Unavailable])
+@pytest.mark.parametrize("route", ROUTES)
+def test_achat_sends_the_same_error_text_as_chat(stub, route, tool):  # noqa: F811
+    seen = {}
+    for mode in MODES:
+        REQUESTS.clear()
+        _turn(_agent(route, stub, tools=[tool]), mode)
+        seen[mode] = _tool_outputs()
+    assert seen["achat"] == seen["chat"]
+    # Only arguments that do not fit get the parameter names.
+    assert ("card declined" in seen["chat"][0]) == (tool is not charge)
+    assert ("required: " in seen["chat"][0]) == (tool is charge)
+
+
+@pytest.mark.parametrize("exc,runs", [(KeyError(), 1), (TimeoutError(), 3)], ids=["KeyError", "TimeoutError"])
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("route", ROUTES)
+def test_an_error_without_a_message_is_named(stub, monkeypatch, route, mode, exc, runs):  # noqa: F811
+    monkeypatch.setattr(RetryPolicy, "get_delay_ms", lambda self, attempt: 1)  # no real back-off
+    calls = []
+    _turn(_agent(route, stub, tools=[_raising_tool(exc, calls)]), mode)
+    assert type(exc).__name__ in _tool_outputs()[0]
+    assert "_praison" not in _tool_outputs()[0]
+    assert len(calls) == runs  # a timeout is retried, with or without a message
+
+
+@pytest.mark.parametrize("route", ROUTES)
+def test_an_mcp_error_without_a_message_is_named(stub, monkeypatch, route):  # noqa: F811
+    class Server:
+        """Stands in for ``MCP``."""
+        runner = SimpleNamespace(tools=[SimpleNamespace(name="lookup")])
+
+        def to_openai_tool(self):
+            return [{"type": "function", "function": {"name": "lookup", "parameters": {
+                "type": "object", "properties": {"query": {"type": "string"}}}}}]
+
+        def _call_stdio_tool(self, name, arguments):
+            raise KeyError()
+
+    monkeypatch.setattr(tool_execution, "_loaded_mcp_class", lambda: Server)
+    _turn(_agent(route, stub, tools=[Server()]), "chat")
+    assert "KeyError" in _tool_outputs()[0]

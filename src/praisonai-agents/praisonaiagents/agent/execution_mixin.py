@@ -2239,7 +2239,7 @@ Write the complete compiled report:"""
         from ..errors import ToolExecutionError
         from ..hooks.middleware import work_clock_paused
         from .tool_execution import (
-            _CALLER_ERROR_TYPES, _checking_tools, _class_tool_arguments, _class_tool_method, _raised_error,
+            _CALLER_ERROR_TYPES, _checking_tools, _class_tool_arguments, _class_tool_method,
             _raised_retry_verdict, _with_tool_idempotency_key,
         )
         _holder = _model_facing_holder.get()
@@ -2422,6 +2422,7 @@ Write the complete compiled report:"""
             # and mask the original failure.
             breaker_saw_outcome = {"done": False}
             breaker = None
+            call_target, call_arguments = func, arguments
 
             try:
                 method_name = _class_tool_method(func)
@@ -2860,8 +2861,14 @@ Write the complete compiled report:"""
                 # exception (timeouts/pool exhaustion also carry
                 # ``_praison_retryable`` but did not raise), so the retry loop can
                 # surface it as ToolExecutionError exactly like the sync path.
+                error = self._raised_call_error(e, function_name, func, call_target, call_arguments)
+                error.pop("_praison_retryable")
+                # An external tool's error text is external too, as on the sync path.
+                # The retry type is read before the fence holds every field.
+                from ..tools.trust import wrap_if_external
                 return {
-                    **_raised_error(e, f"Error executing {function_name}: {str(e)}"),
+                    **wrap_if_external(function_name, error),
+                    "_praison_error_type": self._classify_error_type(error, None),
                     "_praison_retryable": retryable,
                     "_praison_raised": True,
                 }
