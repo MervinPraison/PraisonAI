@@ -6,6 +6,7 @@ import { countsUsage, telemetryOptedOut } from '../../telemetry/switch';
 import { outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
 import { exitWithError, handleCommandError } from '../output/errors';
+import { printCommandHelp } from '../output/help';
 
 
 export interface TelemetryOptions {
@@ -105,14 +106,5 @@ async function showHelp(outputFormat: string): Promise<void> {
     ]
   };
 
-  if (outputFormat === 'json') {
-    outputJson(formatSuccess(help));
-  } else {
-    await pretty.heading('Telemetry Command');
-    await pretty.plain('Usage monitoring and analytics\n');
-    await pretty.plain('Subcommands:');
-    for (const cmd of help.subcommands) {
-      await pretty.plain(`  ${cmd.name.padEnd(15)} ${cmd.description}`);
-    }
-  }
+  await printCommandHelp(outputFormat, help, { heading: 'Telemetry Command', description: 'Usage monitoring and analytics\n', width: 15 });
 }

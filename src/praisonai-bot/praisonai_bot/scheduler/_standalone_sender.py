@@ -334,7 +334,9 @@ async def _whatsapp_send(target: "DeliveryTarget", text: str) -> None:
     to = target.channel_id
     if not to:
         raise RuntimeError("no recipient for whatsapp standalone delivery")
-    url = f"https://graph.facebook.com/v20.0/{phone_number_id}/messages"
+    from praisonai_bot.bots.whatsapp import graph_api_base
+
+    url = f"{graph_api_base()}/{phone_number_id}/messages"
     headers = {"Authorization": f"Bearer {token}"}
 
     def _send(part: str) -> None:

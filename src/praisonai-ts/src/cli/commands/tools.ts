@@ -19,7 +19,7 @@ import * as pretty from '../output/pretty';
 import { nodeRequire } from '../../utils/node-require';
 import { isMissingPackage } from '../../utils/optional-import';
 import { EXIT_CODES } from '../spec/cli-spec';
-import { ERROR_CODES } from '../output/errors';
+import { ERROR_CODES, exitMissingArg } from '../output/errors';
 import { addTool, builtinTools, isPath, loadTools, registryId, savedTools, serviceOf, toolNotFound } from '../runtime/tools';
 
 export interface ToolsOptions {
@@ -143,12 +143,7 @@ async function toolInfo(args: string[], options: ToolsOptions, outputFormat: str
   const toolId = args[0];
   
   if (!toolId) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.MISSING_ARG, 'Please provide a tool ID'));
-    } else {
-      await pretty.error('Please provide a tool ID');
-    }
-    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
+    return exitMissingArg(outputFormat, 'Please provide a tool ID');
   }
 
   // A built-in tool, or a service such as firecrawl that has several.
@@ -326,12 +321,7 @@ async function toolExample(args: string[], options: ToolsOptions, outputFormat: 
   const toolId = args[0];
   
   if (!toolId) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.MISSING_ARG, 'Please provide a tool ID'));
-    } else {
-      await pretty.error('Please provide a tool ID');
-    }
-    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
+    return exitMissingArg(outputFormat, 'Please provide a tool ID');
   }
 
   // Tool examples
@@ -486,12 +476,7 @@ async function toolTest(args: string[], options: ToolsOptions, outputFormat: str
   let toolId = args[0];
   
   if (!toolId) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.MISSING_ARG, 'Please provide a tool ID'));
-    } else {
-      await pretty.error('Please provide a tool ID');
-    }
-    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
+    return exitMissingArg(outputFormat, 'Please provide a tool ID');
   }
 
   await builtinTools();

@@ -27,7 +27,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from contextlib import nullcontext
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..paths import get_sessions_dir
 
@@ -464,6 +464,45 @@ class SessionData:
             start += 1
         return messages[start:]
 
+    @staticmethod
+    def _recent_conversation(
+        messages: List["SessionMessage"], limit: Optional[int]
+    ) -> Tuple[List["SessionMessage"], int]:
+        """The last ``limit`` messages to resume from, and the index of the first.
+
+        Tool calls and results do not count, or a few tool calls would push the
+        user's messages out. They are kept as whole exchanges, newest first, up
+        to ``limit`` messages of their own, so the request stays bounded. A
+        history that had to be cut starts at a user message.
+        """
+        if not limit or len(messages) <= limit:
+            return messages, 0
+        kept: List[int] = []
+        unit: List[int] = []  # a message, or tool results up to their call
+        texts, room, cut = 0, limit, False
+        for i in range(len(messages) - 1, -1, -1):
+            row = messages[i]
+            is_call = bool(row.tool_calls)
+            if row.role != "tool" and not is_call and texts == limit:
+                cut = True
+                break
+            unit.append(i)
+            if row.role == "tool":
+                continue
+            if not is_call:
+                texts += 1
+            elif len(unit) <= room:
+                room -= len(unit)
+            else:
+                room, unit = 0, []
+            kept += unit
+            unit = []
+        kept.reverse()
+        if cut:
+            first = next((n for n, i in enumerate(kept) if messages[i].role == "user"), 0)
+            kept = kept[first:]
+        return [messages[i] for i in kept], kept[0] if kept else len(messages)
+
     def get_chat_history(self, max_messages: Optional[int] = None) -> List[Dict[str, str]]:
         """
         Get chat history in LLM-compatible format.
@@ -508,29 +547,31 @@ class SessionData:
         messages appended *after* compaction (the retained tail). Falls back to
         the full raw history when no checkpoint is present, keeping pre-existing
         sessions fully backward compatible.
+
+        ``max_messages`` counts the conversation and the summary. Tool calls and
+        results come on top, at most ``max_messages`` of them.
         """
         return self._working_history_with_start(max_messages)[0]
 
     def _working_history_with_start(self, max_messages):
         checkpoint = self.last_compaction
         if checkpoint is None:
-            history = self.get_chat_history(max_messages)
-            return history, len(self.messages) - len(history)
+            recent, start = self._recent_conversation(self.messages, max_messages)
+            return [m.to_llm_message() for m in recent], start
 
         index = max(0, min(checkpoint.message_index, len(self.messages)))
         systems = checkpoint._retained_systems(self.messages)
-        tail = self.messages[index:]
+        tail, start = self.messages[index:], index
         if max_messages and 1 + len(systems) + len(tail) > max_messages:
             budget = max(0, max_messages - 1)  # reserve the summary
-            tail = tail[-budget:] if budget else []
-            remaining = budget - len(tail)
+            tail, start = self._recent_conversation(tail, budget) if budget else ([], len(tail))
+            start += index
+            remaining = budget - sum(m.role != "tool" and not m.tool_calls for m in tail)
             systems = systems[-remaining:] if remaining else []
-            while tail and tail[0].role == "tool":
-                tail = tail[1:]  # omit a result if its initiating call was trimmed
         history = [m.to_llm_message() for m in systems]
         history.append(checkpoint.as_message())
         history.extend(m.to_llm_message() for m in tail)
-        return history, len(self.messages) - len(tail)
+        return history, start
 
 class FileLock:
     """

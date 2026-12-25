@@ -79,16 +79,7 @@ export class LangfuseObservabilityProvider extends BaseObservabilityProvider {
   }
 
   startSpan(name: string, attributes?: Record<string, any>, parentContext?: TraceContext): Span {
-    const span: Span = {
-      id: this.generateId(),
-      traceId: parentContext?.traceId || this.generateId(),
-      parentId: parentContext?.spanId,
-      name,
-      startTime: Date.now(),
-      status: 'unset',
-      attributes: attributes || {},
-      events: []
-    };
+    const span = this.createSpan(name, attributes, parentContext);
 
     // Create trace if this is root span
     if (!parentContext) {

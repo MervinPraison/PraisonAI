@@ -535,7 +535,14 @@ class Task:
                                  exc_info=True)
             self._guardrail_fn = LLMGuardrail(description=self.guardrail, llm=llm)
         else:
-            raise ValueError("Guardrail must be either a callable or a string description")
+            from ..guardrails.chain import chain_guardrail_objects
+            chain = chain_guardrail_objects(self.guardrail)
+            # A task checks its output only: a guardrail without that check would never run.
+            if chain is None or not all(callable(getattr(g, "validate_output", None)) for g in chain.guardrails):
+                raise ValueError(
+                    "Guardrail must be a callable, a string description, or an object (or a list of "
+                    "objects) with a validate_output method")
+            self._guardrail_fn = chain
 
     def set_status(self, new_status: str) -> None:
         """Set task status with transition validation.
