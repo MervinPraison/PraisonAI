@@ -3864,13 +3864,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             error_message=str(exc), operation=operation, delay_seconds=delay, attempt=retry_depth,
         )
 
-    def _notify_llm_retry(self, error, attempt, delay, max_retries):
-        """Fire ``ON_RETRY`` for a retry the custom LLM makes itself."""
+    def _notify_llm_retry(self, error, attempt, delay, max_retries=None):
+        """Fire ``ON_RETRY`` for a model request. A custom LLM that retries itself passes its ``max_retries``."""
         from ..hooks import HookEvent
         self._hook_runner.execute_sync(
             HookEvent.ON_RETRY, self._retry_hook_input(error, attempt, delay, "llm_request", max_retries))
 
-    async def _anotify_llm_retry(self, error, attempt, delay, max_retries):
+    async def _anotify_llm_retry(self, error, attempt, delay, max_retries=None):
         """Async twin of :meth:`_notify_llm_retry`."""
         from ..hooks import HookEvent
         await self._hook_runner.execute_async(
@@ -3899,8 +3899,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         delay = self._followup_delay(error, attempt)
         if delay is None:
             return False
-        from ..hooks import HookEvent
-        await self._hook_runner.execute_async(HookEvent.ON_RETRY, self._retry_hook_input(error, attempt, delay, "llm_request"))
+        await self._anotify_llm_retry(error, attempt, delay)
         await self._aemit_retry_stream_event(attempt=attempt + 1, max_attempts=self._retry_config.max_retries + 1,
                                              delay=delay, reason=str(error))
         if not await _abackoff(self, delay, cancel_token):
@@ -4819,9 +4818,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             # fallback chain is empty, which used to give up without a retry.
             _delay = self._retry_delay(e, classification, _retry_depth)
             if _delay is not None:
-                from ..hooks import HookEvent
                 logger.info(f"[{self.name}] {type(e).__name__}: retrying in {_delay:.1f}s ({_retry_depth + 1}/{self._retry_config.max_retries})")
-                self._hook_runner.execute_sync(HookEvent.ON_RETRY, self._retry_hook_input(e, _retry_depth, _delay, "llm_request"))
+                self._notify_llm_retry(e, _retry_depth, _delay)
                 self._emit_retry_stream_event(attempt=_retry_depth + 1, max_attempts=self._retry_config.max_retries + 1,
                                               delay=_delay, reason=str(e))
                 _sleep_unless_cancelled(
@@ -9777,9 +9775,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                        cancel_token=cancel_token)
 
         stream_callback = self._track_recovery_stream(stream_callback, _recovery_state)
-        from .retry_utils import jittered_backoff
-        from ..hooks import HookEvent, OnRetryInput
-        import time
         
         max_attempts = retry_config.max_retries + 1
         
@@ -9818,29 +9813,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         return recovered
                     raise
                 
-                # Calculate delay for this retry attempt
-                delay = jittered_backoff(
-                    attempt,
-                    base_delay=retry_config.base_delay,
-                    max_delay=retry_config.max_delay,
-                    jitter_ratio=retry_config.jitter_ratio,
-                )
-                
-                # Fire OnRetry hook with delay information
-                retry_input = OnRetryInput(
-                    session_id=getattr(self, '_session_id', 'default'),
-                    cwd=os.getcwd(),
-                    event_name=HookEvent.ON_RETRY,
-                    timestamp=str(time.time()),
-                    agent_name=self.name,
-                    retry_count=attempt + 1,
-                    max_retries=retry_config.max_retries,
-                    error_message=str(e),
-                    operation="llm_request",
-                    delay_seconds=delay,
-                    attempt=attempt
-                )
-                self._hook_runner.execute_sync(HookEvent.ON_RETRY, retry_input)
+                # Never sooner than the server asked (Retry-After), as on the async path.
+                delay = self._policy_backoff(e.__cause__ or e, attempt)
+                self._notify_llm_retry(e, attempt, delay)
                 
                 # Surface the retry as a first-class stream event so CLI/UI
                 # consumers can show a live "retrying in Ns" status instead of
@@ -9959,11 +9934,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             )
 
         stream_callback = self._track_recovery_stream(stream_callback, _recovery_state)
-        from .retry_utils import jittered_backoff, interruptible_sleep
-        from ..hooks import HookEvent, OnRetryInput
-        import time
-        import asyncio
-        
+        from .retry_utils import interruptible_sleep
+        from ..hooks import HookEvent
         max_attempts = retry_config.max_retries + 1
         
         resume = {}  # filled in by _handle_async_llm_error
@@ -10008,32 +9980,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         return recovered
                     raise
                 
-                # Calculate delay for this retry attempt
-                delay = jittered_backoff(
-                    attempt,
-                    base_delay=retry_config.base_delay,
-                    max_delay=retry_config.max_delay,
-                    jitter_ratio=retry_config.jitter_ratio,
-                )
                 # Never sooner than the server asked (Retry-After), as on the sync path.
-                from ..llm.error_classifier import extract_retry_after
-                delay = max(delay, extract_retry_after(e.__cause__ or e, cap_seconds=retry_config.max_delay) or 0.0)
-                
-                # Fire OnRetry hook with delay information
-                retry_input = OnRetryInput(
-                    session_id=getattr(self, '_session_id', 'default'),
-                    cwd=os.getcwd(),
-                    event_name=HookEvent.ON_RETRY,
-                    timestamp=str(time.time()),
-                    agent_name=self.name,
-                    retry_count=attempt + 1,
-                    max_retries=retry_config.max_retries,
-                    error_message=str(e),
-                    operation="async_llm_request",
-                    delay_seconds=delay,
-                    attempt=attempt
-                )
-                await self._hook_runner.execute_async(HookEvent.ON_RETRY, retry_input)
+                delay = self._policy_backoff(e.__cause__ or e, attempt)
+                await self._hook_runner.execute_async(
+                    HookEvent.ON_RETRY, self._retry_hook_input(e, attempt, delay, "async_llm_request"))
                 
                 # Surface a streaming RETRY event (see sync path for rationale).
                 # Use the async emitter so async-only consumers registered via
