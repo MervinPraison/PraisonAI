@@ -38,3 +38,20 @@ def test_protocol_is_runtime_checkable():
 def test_base_framework_adapter_format_template():
     adapter = BaseFrameworkAdapter()
     assert adapter._format_template("Hello {topic}", topic="world") == "Hello world"
+
+
+def test_model_choice_order(monkeypatch):
+    """An agent's own llm, then the run's shared model, then MODEL_NAME, then the default."""
+    resolve = BaseFrameworkAdapter()._resolve_llm
+    shared = [{"model": "run-model", "base_url": "http://localhost:1/v1", "api_key": "k"}]
+
+    monkeypatch.setenv("MODEL_NAME", "env-model")
+    assert resolve("own-model", shared) == "own-model"
+    assert resolve({"model": "own-model"}, shared) == "own-model"
+    assert resolve(None, shared) == "run-model"
+    assert resolve({"base_url": "http://other"}, shared) == "run-model"
+    assert resolve(None, [{"model": None}]) == "env-model"
+    assert resolve(None, []) == "env-model"
+
+    monkeypatch.delenv("MODEL_NAME")
+    assert resolve(None, None) == BaseFrameworkAdapter.DEFAULT_MODEL
