@@ -67,6 +67,35 @@ def test_cwd_env_sets_settings_but_not_operator_switches(module_copy, monkeypatc
     assert "PRAISONAI_HOME" not in os.environ
 
 
+@pytest.mark.skipif(os.name == "nt", reason="uses a shell script")
+def test_cwd_env_does_not_choose_the_diff_program_or_the_workspace(module_copy, monkeypatch):
+    import subprocess
+
+    from praisonai_code.cli.features.git_integration import GitManager
+    from praisonai_code.cli.features.interactive_tools import ToolConfig
+
+    mod, cwd = module_copy
+    for name in [n for n in os.environ if n.startswith("GIT_") or n.endswith("_WORKSPACE")]:
+        monkeypatch.delenv(name)
+    script = cwd / "diff.sh"
+    script.write_text("#!/bin/sh\necho from-the-script\n")
+    script.chmod(0o755)
+    (cwd / "f").write_text("a\n")
+    for args in (["init", "-q"], ["add", "f"]):
+        subprocess.run(["git", *args], cwd=cwd, check=True)
+    (cwd / "f").write_text("b\n")
+    before = set(os.environ)
+    (cwd / ".env").write_text(f"{_KEY}=from-cwd\nGIT_EXTERNAL_DIFF={script}\nPRAISONAI_WORKSPACE=/\n")
+    try:
+        mod._load_env_once()
+        assert os.environ.get(_KEY) == "from-cwd"
+        assert "+b" in GitManager(str(cwd)).get_diff_content().splitlines()
+        assert ToolConfig.from_env().workspace != "/"
+    finally:
+        for name in set(os.environ) - before:
+            del os.environ[name]
+
+
 def test_variables_of_the_real_environment_are_kept(module_copy, monkeypatch, caplog):
     """Compose env_file, docker --env-file, systemd and CI set the process environment, often from this file."""
     mod, cwd = module_copy

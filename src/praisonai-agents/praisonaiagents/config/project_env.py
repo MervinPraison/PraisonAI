@@ -3,9 +3,10 @@
 The CLI, the bot commands and the call server load the nearest ``.env`` from the
 working directory. That is the place for API keys, tokens, model names and
 ordinary settings. It is still a project file (see :mod:`.trust`), so it may not
-switch a capability on, choose the code a program loads or runs, or choose which
-files count as the user's own config: those variables come from the shell
-environment or the user's config directory.
+switch a capability on, choose the code a program loads or runs, widen the folder
+that files are read and written in, or choose which files count as the user's own
+config: those variables come from the shell environment or the user's config
+directory.
 A value that only restricts is kept.
 """
 
@@ -27,7 +28,7 @@ SWITCHES: Dict[str, Optional[FrozenSet[str]]] = {
     **dict.fromkeys((
         "PRAISONAI_ALLOW_*", "PRAISONAI_*_ALLOW_*", "PRAISONAI_*_BYPASS_PERMISSIONS",
         "PRAISONAI_AUTO_APPROVE", "PRAISONAI_MCP_TRUST", "PRAISONAI_INSECURE_WEBHOOKS",
-        "PRAISONAI_MCP",  # a server to start; a project lists its servers in its config file
+        "PRAISONAI_MCP", "PRAISONAI_MCP_ENV",  # a server to start; a project lists its servers in its config file
         "PRAISONAI_SHELL_ENV_ALLOWLIST", "SEARXNG_URL_ALLOWLIST",
         "ALLOW_LOCAL_CRAWL", "ALLOW_LOOPBACK_BYPASS",
         "LITELLM_DEV_ENV_HOT_RELOAD")),  # makes litellm's own load override exported values
@@ -45,6 +46,8 @@ _ORDINARY = frozenset({"PRAISONAI_ALLOW_MODEL_REQUESTS", "PRAISONAI_ALLOW_LOOP_B
 #: Variables that choose which files are read as the user's (or the managed) config.
 USER_CONFIG_LOCATION = frozenset({
     "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "XDG_DATA_HOME", "PRAISONAI_HOME", "PRAISONAI_ENV_FILE",
+    "XDG_CONFIG_HOME",  # also git's own config: $XDG_CONFIG_HOME/git/config
+    "PRAISONAI_DESKTOP_HOME",  # settings, and the Python that the desktop engine runs with
     "PRAISONAI_CONFIG", "PRAISONAI_CONFIG_CONTENT", "PRAISONAI_MANAGED_CONFIG_DIR", "PRAISONAI_MANAGED_CONFIG_URL"})
 #: Variables that choose the code a child process loads, or the program to run. The first
 #: rows are the ones a YAML config may not set (``_BLOCKED_ENV_KEYS`` in praisonai-code).
@@ -53,13 +56,32 @@ CODE_LOCATION = (
     "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "DYLD_*", "PATH", "CDPATH", "CLASSPATH",
     "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "NODE_PATH", "NODE_OPTIONS",
     "RUBYLIB", "PERL5LIB", "PERL5OPT", "BASH_ENV", "PROMPT_COMMAND",
-    "PRAISONAI_PYTHON", "PRAISONAI_DESKTOP_CLI", "SGLANG_PYTHON", "LLAMA_CPP_*")
+    "PRAISONAI_PYTHON", "PRAISONAI_DESKTOP_CLI", "SGLANG_PYTHON", "LLAMA_CPP_*",
+    # git: programs it starts, its config, and the repository (with its hooks) it works on.
+    "GIT_EXTERNAL_DIFF", "GIT_SSH*", "GIT_PROXY_COMMAND", "GIT_*EDITOR", "GIT_PAGER", "GIT_ASKPASS", "SSH_ASKPASS",
+    "GIT_EXEC_PATH", "GIT_TEMPLATE_DIR", "GIT_ALLOW_PROTOCOL", "GIT_CONFIG*",
+    "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE",
+    # The editor, pager, shell and browser that git, less, vi and Python's pydoc and webbrowser
+    # start, and the start-up commands of less and vi. ``praisonai setup --edit`` runs EDITOR.
+    "EDITOR", "VISUAL", "PAGER", "MANPAGER", "SHELL", "BROWSER",
+    "LESS", "LESSOPEN", "LESSCLOSE", "LESSKEY*", "VIMINIT", "EXINIT",
+    # Python, and the pip and uv that ``praisonai package`` and ``praisonai upgrade`` run.
+    "PYTHONUSERBASE", "PYTHONPYCACHEPREFIX", "PYTHONBREAKPOINT", "VIRTUAL_ENV",
+    "PIP_PYTHON", "PIP_CONFIG_FILE", "PIP_*INDEX_URL", "PIP_FIND_LINKS",
+    "UV_PYTHON", "UV_CONFIG_FILE", "UV_INDEX", "UV_*INDEX_URL", "UV_DEFAULT_INDEX", "UV_FIND_LINKS",
+    # Desktop app: its training command and the app opened at login. Deploy: the stack it starts.
+    "PRAISONAI_TRAIN_CMD", "PRAISONAI_APP_BUNDLE", "PRAISONAI_COMPOSE_STACK",
+    "PRAISONAI_INFRA_ROOT", "PRAISONAI_HELM_ROOT", "PRAISONAI_STARTERS_ROOT")
+#: Folders that file access is limited to, or that git work happens in: the working directory, unless the user says so.
+ROOTS = frozenset({
+    "PRAISONAI_JOBS_AGENT_ROOT", "PRAISONAI_PROJECT_ROOT", "PRAISONAI_WORKSPACE", "PRAISON_WORKSPACE",
+    "PRAISONAI_KANBAN_REPO_DIR"})
 _warned: set = set()
 
 
 def is_operator_only(name: str, value: str) -> bool:
     """Whether ``name=value`` counts only from the environment or the user's config."""
-    if name in USER_CONFIG_LOCATION or any(fnmatchcase(name, p) for p in CODE_LOCATION):
+    if name in USER_CONFIG_LOCATION or name in ROOTS or any(fnmatchcase(name, p) for p in CODE_LOCATION):
         return bool(value)
     value = value.strip().lower()
     if name == "PRAISONAI_READ_ONLY":  # on by default, off for any other value
