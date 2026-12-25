@@ -5,11 +5,12 @@ import json
 import sys
 
 import pytest
-import requests
-import websockets
 from typer.testing import CliRunner
 
 from praisonai_browser.cli.commands import browser
+
+requests = pytest.importorskip("requests")
+websockets = pytest.importorskip("websockets")
 
 
 def _tab(tab_id, url, **extra):
