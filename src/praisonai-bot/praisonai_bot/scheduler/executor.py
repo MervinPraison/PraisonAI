@@ -53,6 +53,8 @@ from typing import (
     TYPE_CHECKING,
 )
 
+from ._command_output import LAST_OUTPUT_SECONDS, read_output
+
 if TYPE_CHECKING:
     from praisonaiagents.scheduler import ScheduleRunner, ScheduleJob
     from praisonaiagents.scheduler.models import DeliveryTarget
@@ -1128,7 +1130,8 @@ class ScheduledAgentExecutor:
         or runaway command in the long-running gateway cannot grow the capture
         past ``_MAX_COMMAND_OUTPUT_CHARS`` (+ marker), so it cannot exhaust
         gateway memory. The wall-clock ``timeout`` still bounds total runtime and
-        kills the process group on breach.
+        kills the process group on breach. A process that the command left behind
+        may keep running and hold the output; it is not waited for after that.
         """
         popen_kwargs: dict = {}
         if _POSIX:
@@ -1145,7 +1148,7 @@ class ScheduledAgentExecutor:
 
         def _drain(stream) -> None:
             nonlocal retained, truncated
-            for line in iter(stream.readline, ""):
+            for line in read_output(stream):
                 if retained < cap:
                     room = cap - retained
                     chunks.append(line[:room])
@@ -1198,7 +1201,7 @@ class ScheduledAgentExecutor:
                     except (ProcessLookupError, PermissionError, OSError):  # pragma: no cover
                         proc.kill()
             proc.wait(timeout=5)
-            reader.join(timeout=5)
+            reader.join(timeout=LAST_OUTPUT_SECONDS)
             code = 124 if timed_out else (proc.returncode if proc.returncode is not None else 0)
         except Exception:  # pragma: no cover - defensive: reap and surface
             if proc is not None:
@@ -1207,12 +1210,6 @@ class ScheduledAgentExecutor:
                 except Exception:
                     pass
             raise
-        finally:
-            if proc is not None and proc.stdout is not None:
-                try:
-                    proc.stdout.close()
-                except Exception:  # pragma: no cover
-                    pass
 
         output = "".join(chunks)
         if timed_out:

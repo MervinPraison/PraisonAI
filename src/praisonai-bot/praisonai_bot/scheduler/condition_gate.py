@@ -46,6 +46,8 @@ from urllib import parse
 
 from praisonaiagents.scheduler.protocols import GateResult
 
+from ._command_output import LAST_OUTPUT_SECONDS, read_output
+
 logger = logging.getLogger(__name__)
 
 # On POSIX, start the shell in its own session so a timeout can kill the whole
@@ -218,10 +220,7 @@ class MonitorGate:
 
         def drain(stream, chunks: list[str], cap: int, *, stop_on_limit: bool) -> None:
             retained = 0
-            while True:
-                chunk = stream.read(4096)
-                if not chunk:
-                    break
+            for chunk in read_output(stream):
                 room = cap - retained
                 if room > 0:
                     chunks.append(chunk[:room])
@@ -246,19 +245,17 @@ class MonitorGate:
         stdout_reader.start()
         stderr_reader.start()
         timed_out = False
+        deadline = time.monotonic() + self._timeout
         try:
             proc.wait(timeout=self._timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
             self._kill_process(proc)
             proc.wait(timeout=5)
-        finally:
-            stdout_reader.join(timeout=5)
-            stderr_reader.join(timeout=5)
-            if proc.stdout is not None:
-                proc.stdout.close()
-            if proc.stderr is not None:
-                proc.stderr.close()
+        # A process that the command left behind may hold the output for longer.
+        deadline = max(deadline, time.monotonic() + LAST_OUTPUT_SECONDS)
+        for reader in (stdout_reader, stderr_reader):
+            reader.join(timeout=max(deadline - time.monotonic(), 0.0))
 
         return (
             "".join(stdout_chunks),
@@ -458,7 +455,7 @@ class ShellConditionGate:
                 except (ProcessLookupError, PermissionError, OSError):  # pragma: no cover
                     proc.kill()
                 try:
-                    proc.communicate(timeout=5)
+                    proc.wait(timeout=5)  # its output is not needed, and may stay open
                 except Exception:  # pragma: no cover - best-effort reap
                     pass
             logger.warning(
