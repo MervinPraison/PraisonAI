@@ -122,6 +122,21 @@ def test_an_inline_workflow_keeps_the_tool_policy(folder, chats):
     assert result.status == "policy_denied" and not chats
 
 
+@pytest.mark.parametrize("agents", [
+    "agents: {a: {role: A, tools: ['{{t}}'], tasks: {x: {description: d}}}}",
+    "agents: [{name: a, role: A, tools: ['{{t}}']}]\ntasks: [{name: x, agent: a, description: d}]",
+], ids=["nested", "lists"])
+@pytest.mark.parametrize("allow", [False, True])
+def test_the_tool_policy_reads_names_with_their_variables(folder, chats, agents, allow):
+    (folder / "agents.yaml").write_text(
+        f"metadata: {{name: demo, defaults: {{t: execute_command}}}}\n{agents}\n"
+    )
+
+    result = recipe.run(str(folder), options={"allow_dangerous_tools": allow})
+
+    assert (result.status, len(chats)) == (("success", 1) if allow else ("policy_denied", 0))
+
+
 @pytest.mark.parametrize("agent, setting", [
     ("{cli_backend: claude-code}", "cli_backend"),
     ("{tasks: {t: {description: d, output_file: out.md}}}", "output_file"),

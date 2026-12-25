@@ -948,28 +948,48 @@ def _collect_workflow_declared_tools(recipe_config: RecipeConfig) -> set:
             tools.add(approve)
         elif isinstance(approve, list):
             tools.update(str(t) for t in approve)
-        # Agents may be a mapping, a list, or the classic ``roles:`` mapping;
-        # the policy check must see the tools of every layout.
-        for group in (data.get("agents"), data.get("roles")):
-            cfgs = group.values() if isinstance(group, dict) else group if isinstance(group, list) else []
-            for agent_cfg in cfgs:
-                if isinstance(agent_cfg, dict):
-                    agent_tools = agent_cfg.get("tools", [])
-                    if isinstance(agent_tools, str):
-                        agent_tools = [agent_tools]
-                    if isinstance(agent_tools, list):
-                        tools.update(str(t) for t in agent_tools)
+        tools |= _agent_tool_names(data)
     return tools
 
 
-def _check_tool_policy(recipe_config: RecipeConfig, options: Optional[Dict[str, Any]] = None) -> Optional[str]:
-    """Check if recipe uses denied tools. Returns error message or None."""
+def _agent_tool_names(data: Dict[str, Any]) -> set:
+    """Tool names listed by the agents of a workflow config.
+
+    Agents may be a mapping, a list, or the classic ``roles:`` mapping; the
+    policy check must see the tools of every layout.
+    """
+    tools: set = set()
+    for group in (data.get("agents"), data.get("roles")):
+        cfgs = group.values() if isinstance(group, dict) else group if isinstance(group, list) else []
+        for agent_cfg in cfgs:
+            if isinstance(agent_cfg, dict):
+                agent_tools = agent_cfg.get("tools", [])
+                if isinstance(agent_tools, str):
+                    agent_tools = [agent_tools]
+                if isinstance(agent_tools, list):
+                    tools.update(str(t) for t in agent_tools)
+    return tools
+
+
+def _check_tool_policy(
+    recipe_config: RecipeConfig,
+    options: Optional[Dict[str, Any]] = None,
+    workflow_config: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    """Check if recipe uses denied tools. Returns error message or None.
+
+    With ``workflow_config``, the loaded workflow with its variables filled in,
+    the tools of its agents are checked instead of those in the recipe's files.
+    """
     options = options or {}
     if options.get("allow_dangerous_tools", False):
         return None
     allowed = set(recipe_config.get_allowed_tools())
     denied = set(recipe_config.get_denied_tools())
-    declared = _collect_workflow_declared_tools(recipe_config)
+    if workflow_config is None:
+        declared = _collect_workflow_declared_tools(recipe_config)
+    else:
+        declared = _agent_tool_names(workflow_config)
     
     for tool in declared:
         if tool in DEFAULT_DENIED_TOOLS and tool not in allowed:
@@ -1034,6 +1054,9 @@ def _execute_recipe(
         )
         
         workflow_config = loader.load_workflow_config(loader_config)
+        policy_error = _check_tool_policy(recipe_config, options, workflow_config)
+        if policy_error:
+            raise RecipePolicyError(policy_error, recipe=recipe_config.name)
         
         # Build tool registry
         tool_registry = create_tool_registry_with_overrides(
@@ -1059,7 +1082,7 @@ def _execute_recipe(
                 workflow_config, merged_config, tool_registry, options
             )
             
-    except RecipeExecutionError:
+    except (RecipeExecutionError, RecipePolicyError):
         raise
     except ImportError as e:
         raise RecipeError(f"Missing dependency for recipe execution: {e}")
