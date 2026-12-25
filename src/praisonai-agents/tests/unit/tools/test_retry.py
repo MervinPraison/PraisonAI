@@ -253,6 +253,7 @@ class TestRetryPolicyFromDict:
         from praisonaiagents.config.feature_configs import ToolConfig
         from praisonaiagents.tools.registry import get_registry
 
+        name = "policy_test_look_up"  # used by no other tool, so the registry is left as it was
         if place == "ToolConfig":
             return ToolConfig(retry_policy=policy).retry_policy
         if place == "ToolConfig.from_dict":
@@ -261,13 +262,13 @@ class TestRetryPolicyFromDict:
             agent = Agent(name="a", tool_config={"retry_policy": policy})
         else:
             @tool(retry_policy=policy)
-            def look_up(topic: str) -> str:
+            def policy_test_look_up(topic: str) -> str:
                 """Look up."""
                 return topic
-            get_registry().unregister("look_up")  # the agent is given the tool itself
-            agent = Agent(name="a", tools=[look_up])
+            get_registry().unregister(name)  # the agent is given the tool itself
+            agent = Agent(name="a", tools=[policy_test_look_up])
         try:
-            return agent._effective_tool_retry_policy("look_up")
+            return agent._effective_tool_retry_policy(name)
         finally:
             agent.close()
 

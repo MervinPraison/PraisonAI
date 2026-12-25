@@ -4955,6 +4955,9 @@ class ToolExecutionMixin:
                 name = self._get_tool_display_name(tool)
                 if name:
                     names.add(name)
+        # A call is checked under the name of the tool it runs, see _canonical_tool_name().
+        names.update([name for name, tool in self._iter_active_named_tools()
+                      if getattr(tool, '__name__', None) in names])
         return frozenset(names)
 
     def _resolve_callable_signature_target(self, func):

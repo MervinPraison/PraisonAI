@@ -74,8 +74,8 @@ def _names(definitions):
     return [d["function"]["name"] for d in definitions or []]
 
 
-def _stub_model(monkeypatch, agent):
-    """The model calls read_notes once if it is offered; returns the offered names."""
+def _stub_model(monkeypatch, agent, tool="read_notes"):
+    """The model calls ``tool`` once if it is offered; returns the offered names."""
     offered = []
     agent.sent_tools = sent = []
 
@@ -84,10 +84,10 @@ def _stub_model(monkeypatch, agent):
         offered.append(names)
         sent.extend(kwargs.get("tools") or [])
         message = {"role": "assistant", "content": "done"}
-        if "read_notes" in names and len(offered) == 1:
+        if tool in names and len(offered) == 1:
             message = {"role": "assistant", "content": "", "tool_calls": [{
                 "id": "c1", "type": "function",
-                "function": {"name": "read_notes", "arguments": json.dumps({"topic": "tea"})}}]}
+                "function": {"name": tool, "arguments": json.dumps({"topic": "tea"})}}]}
         return ModelResponse(choices=[{"index": 0, "message": message, "finish_reason": "stop"}])
 
     async def areply(**kwargs):
@@ -176,3 +176,27 @@ def test_stream_dispatches_mcp_from_the_turn_tools(monkeypatch, agent, also_conf
 def test_definitions_in_a_nested_list_may_be_called(agent):
     definition = {"type": "function", "function": {"name": "read_notes", "parameters": SCHEMA}}
     assert agent._turn_tool_names([[definition], local_tool]) == {"read_notes", "local_tool"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["chat", "achat", "iter_stream"])
+@pytest.mark.parametrize("given", ["server", "definitions"])
+async def test_tools_of_a_prefixed_websocket_server_run(monkeypatch, agent, path, given):
+    call = MagicMock(return_value="three notes")
+    server = _websocket_server(call, "read_notes")
+    server.with_tool_prefix("docs")
+    try:
+        agent.tools = [server]
+        seen = _stub_model(monkeypatch, agent, tool="docs_read_notes")
+        turn = {"tools": server.to_openai_tool()} if given == "definitions" else {}
+        if path == "chat":
+            result = agent.chat("read", stream=False, **turn)
+        elif path == "achat":
+            result = await agent.achat("read", stream=False, **turn)
+        else:
+            result = "".join(agent.iter_stream("read", **turn))
+    finally:
+        server._release_registered_names()
+
+    assert (result, seen[0]) == ("done", ["docs_read_notes"])
+    call.assert_called_once_with("read_notes", {"topic": "tea"})
