@@ -11,6 +11,8 @@ import json
 import re
 import threading
 
+from ..secrets import credential_pair, is_credential_name, mask_credential_items, redact_outbound
+
 # Keys that should always be redacted (case-insensitive matching)
 REDACT_KEYS: Set[str] = {
     # API keys and tokens
@@ -69,6 +71,7 @@ _REDACT_KV_PATTERN = re.compile(
     r'(["\']?)(' + '|'.join(re.escape(k) for k in sorted(REDACT_KEYS, key=len, reverse=True)) + r')'
     r'(["\']?\s*[:=]\s*["\']?)'
     r'(?:(?:Bearer|Basic|Token|Digest)\s+)?'
+    r'(?!(?:[\[({]\s*)+["\'\\\])}])'  # a list or mapping: ``mask_credential_items`` has read it
     r'([^"\'\s,}\]]+)(?:(?<=\[REDACTED)\])?',
     re.IGNORECASE
 )
@@ -85,7 +88,20 @@ _REDACT_KEY_END_PATTERN = re.compile(
 )
 
 # A name that ends in a key, as the text patterns above ask for.
-_REDACT_KEY_PATTERN = re.compile(r'(?:' + '|'.join(re.escape(k) for k in sorted(REDACT_KEYS)) + r')\Z', re.IGNORECASE)
+_REDACT_KEY_PATTERN = re.compile(r'(?:' + '|'.join(re.escape(k) for k in sorted(REDACT_KEYS)) + r')s?\Z', re.IGNORECASE)
+
+
+def _is_redact_name(name: str) -> bool:
+    """Whether a name ends in one of ``REDACT_KEYS`` or in a word of the shared rule in ``secrets``."""
+    return bool(_REDACT_KEY_PATTERN.search(name)) or is_credential_name(name)
+
+
+def _mask_item(raw: str, name: str) -> str:
+    """Mask a string or number below such a name; numbers of tokens are counts."""
+    if raw[0] in "+-0123456789":
+        return raw if re.search(r'(?i)tokens?\Z', name) else REDACTED_VALUE
+    return re.sub(r"""(?s)\A(\w*(\\{0,3}["'])).+?(\2|\Z)""", r'\1[REDACTED]\3', raw)
+
 
 # URL-borne secrets: userinfo (``scheme://user:pass@host``) and bot-token
 # path segments (``/bot<id>:<token>/``) carry credentials with no key name.
@@ -106,7 +122,7 @@ def _should_redact(key: str) -> bool:
         return True
     
     # Use compiled regex for substring matching instead of O(N) loop
-    return bool(_REDACT_PATTERN.search(normalized))
+    return bool(_REDACT_PATTERN.search(normalized)) or is_credential_name(normalized)
 
 
 def redact_dict(data: Dict[str, Any], enabled: bool = True) -> Dict[str, Any]:
@@ -132,7 +148,8 @@ def redact_dict(data: Dict[str, Any], enabled: bool = True) -> Dict[str, Any]:
 def _redact_value(value: Any) -> Any:
     """Recursively redact sensitive values."""
     if isinstance(value, dict):
-        return {k: _redact_key_value(k, v) for k, v in value.items()}
+        field, name = credential_pair(value)
+        return {k: _redact_key_value(name if k == field and _is_redact_name(name) else k, v) for k, v in value.items()}
     elif isinstance(value, list):
         return [_redact_value(item) for item in value]
     elif isinstance(value, tuple):
@@ -194,7 +211,6 @@ def scrub_pii_text(text: str) -> str:
     """
     if not text:
         return text
-    from ..secrets import redact_outbound
     result = redact_outbound(redact_string(text, enabled=True))
     for pat, repl in _VALUE_PATTERNS:
         result = pat.sub(repl, result)
@@ -209,7 +225,8 @@ _PII_HOOK_LOCK = threading.Lock()
 def _scrub_arguments(value: Any) -> Any:
     """Scrub tool-call arguments, given as JSON text or as the parsed value."""
     if isinstance(value, dict):
-        return {k: REDACTED_VALUE if v and not isinstance(v, bool) and _REDACT_KEY_PATTERN.search(str(k))
+        field, name = credential_pair(value)
+        return {k: REDACTED_VALUE if v and not isinstance(v, bool) and _is_redact_name(name if k == field else str(k))
                 else _scrub_arguments(v) for k, v in value.items()}
     if isinstance(value, list):
         return [_scrub_arguments(item) for item in value]
@@ -351,6 +368,7 @@ def redact_string(text: str, enabled: bool = True) -> str:
     if '://' in text and '@' in text:
         text = _URL_USERINFO_PATTERN.sub('[REDACTED]@', text)
     text = _URL_BOT_TOKEN_PATTERN.sub('/bot[REDACTED]', text)
+    text = mask_credential_items(text, _is_redact_name, _mask_item)
     if not _REDACT_KEY_END_PATTERN.search(text):
         return text
     has_masked_url = '://[REDACTED]@' in text
