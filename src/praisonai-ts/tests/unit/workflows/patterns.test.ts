@@ -91,6 +91,7 @@ describe('evaluateWorkflowCondition (port of conditions/evaluator.py)', () => {
     ["value === ''", '', true], ["value === ''", undefined, false], ["value !== ''", null, true], ['value == null', 'null', true], ["value == ''", undefined, true],
   ])('%s with %j is %s', (condition, value, expected) => {
     expect(evaluateWorkflowCondition(condition, { value })).toBe(expected);
+    expect(evaluateWorkflowCondition(condition.replace('value', '{{value}}'), { value })).toBe(expected);
   });
 
   it('numeric comparison with {{var}}', () => {

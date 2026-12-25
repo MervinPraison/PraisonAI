@@ -130,7 +130,7 @@ export function evaluateWhen(condition: unknown, variables: Record<string, any> 
   if (equality && (asksForNothing(from) || asksForNothing(to))) {
     const [asked, text, value] = asksForNothing(to) ? [to, leftText, left] : [from, rightText, right];
     // `===` keeps null, an empty text and a value that is not there apart.
-    if (bare && op.length === 3) return (value === (asked === 'null' ? null : '')) !== negated;
+    if (op.length === 3) return (value === (asked === 'null' ? null : '')) !== negated;
     return (text === '' || (asked === 'null' && text === 'null')) !== negated;
   }
   // Python: a comparison with a value that is not there is false.

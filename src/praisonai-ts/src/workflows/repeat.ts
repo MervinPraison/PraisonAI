@@ -62,7 +62,7 @@ export interface RepeatContext {
     allResults: string[];
     /** Additional metadata */
     metadata: Record<string, any>;
-    /** Workflow context if available */
+    /** The workflow's context. A Repeat that runs by itself has its own, with what its tasks stored. */
     workflowContext?: WorkflowContext;
 }
 
@@ -177,7 +177,7 @@ export class Repeat<TStep = any> {
                 iteration: i,
                 allResults: [...allResults],
                 metadata: {},
-                workflowContext: context,
+                workflowContext: taskContext,
             };
 
             // Check until condition
