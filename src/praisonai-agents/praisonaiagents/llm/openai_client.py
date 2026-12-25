@@ -13,7 +13,8 @@ import re
 from praisonaiagents._logging import get_logger
 from ._helpers import (
     _RequestLimitCancelled, _StreamToolCalls, _captured_tool_turns,
-    inject_steering, split_at_tool_limit, tool_limit_message, usage_detail, usage_value,
+    chat_tool_choice, inject_steering, release_tool_choice, responses_tool_choice, split_at_tool_limit, tool_limit_message,
+    usage_detail, usage_value,
 )
 import time
 import json
@@ -535,13 +536,21 @@ def _normalize_chat_params(params: Dict[str, Any]) -> Dict[str, Any]:
     """Make Chat Completions params acceptable to reasoning models (#5909).
 
     An unset ``temperature``/``max_tokens`` is omitted rather than sent as
-    JSON ``null``, which reasoning models reject; an explicit ``max_tokens``
+    JSON ``null``, which reasoning models reject, and so are ``tools`` and
+    ``tool_choice`` for a request without tools; an explicit ``max_tokens``
     becomes ``max_completion_tokens`` for them and unsupported sampling
     params are dropped (mirrors ``llm.py``, #6128).
     """
     for key in ("temperature", "max_tokens"):
         if key in params and params[key] is None:
             del params[key]
+    if not params.get("tools"):
+        params.pop("tools", None)
+        params.pop("tool_choice", None)
+    elif params.get("tool_choice", "") is None:
+        del params["tool_choice"]
+    elif "tool_choice" in params:
+        params["tool_choice"] = chat_tool_choice(params["tool_choice"])
     model = params.get("model") or ""
     has_reasoning_params = any(
         key in params for key in ("max_tokens",) + _REASONING_UNSUPPORTED_PARAMS
@@ -1514,7 +1523,7 @@ class OpenAIClient:
                 else:
                     responses_tools.append(tool)
             params["tools"] = responses_tools
-            params["tool_choice"] = kwargs.pop("tool_choice", "auto")
+            params["tool_choice"] = responses_tool_choice(kwargs.pop("tool_choice", None)) or "auto"
 
         # ── Scalar params ────────────────────────────────────────────────
         if temperature is not None:
@@ -2811,6 +2820,9 @@ class OpenAIClient:
                         result = await (_in_turn(request) if cancel_token is not None else request)(**params)
                         break
                     except Exception as exc:
+                        from .error_classifier import _refuses_to_stream
+                        if _refuses_to_stream(exc, params):
+                            raise  # do not wait after a 501: the caller asks again without streaming
                         error = exc
                         if responses and not on_responses:
                             from .error_classifier import ErrorCategory, classify_error, is_unverified_stream_error
@@ -3312,11 +3324,7 @@ class OpenAIClient:
 
                 # Continue the loop to allow more tool calls
                 # The model will see tool results and can make additional tool calls
-                # A forcing tool_choice ("required" or a named function) applies to
-                # the first request only; keeping it would force a tool call every
-                # round until max_iterations and never produce an answer.
-                if kwargs.get("tool_choice") not in (None, "auto", "none"):
-                    kwargs["tool_choice"] = "auto"
+                release_tool_choice(kwargs)
                 if max_tool_calls_per_turn is not None and tool_call_count >= int(max_tool_calls_per_turn):
                     # Budget spent: ask the model to answer from the results so far.
                     kwargs["tool_choice"] = "none"
@@ -3613,6 +3621,7 @@ class OpenAIClient:
                         messages.extend(_deferred_media_followups)
                     
                     # Continue the loop to allow more tool calls
+                    release_tool_choice(kwargs)
                     iteration_count += 1
                 else:
                     # No tool calls, we're done

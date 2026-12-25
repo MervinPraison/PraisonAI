@@ -36,8 +36,8 @@ from ..tools.call_executor import (
 )
 from ..tools.schema import build_tool_definition
 from ._helpers import (
-    _captured_tool_turns, inject_steering, notify_tool_call, split_at_tool_limit,
-    tool_parse_error_message, usage_detail, usage_value,
+    _captured_tool_turns, chat_tool_choice, inject_steering, notify_tool_call, release_tool_choice,
+    responses_tool_choice, split_at_tool_limit, tool_parse_error_message, usage_detail, usage_value,
 )
 from .error_classifier import is_hook_failure
 from .openai_client import _field, parse_tool_arguments, response_failed
@@ -161,6 +161,19 @@ def _replay_stream_result(span: Dict[str, Any], result: Any) -> None:
     except Exception:
         logger.debug("Replay tracing could not read a stream result", exc_info=True)
     _replay_llm_end(span)
+
+
+def _answered(response: Any, params: Dict[str, Any]) -> Any:
+    """``response``, unless LiteLLM gave up on the request: with ``drop_params`` it repeats
+    one refused with status 422 once, and then returns None instead of raising."""
+    if response is None:
+        import httpx
+        import litellm
+        raise litellm.UnprocessableEntityError(
+            f"The provider refused the {'stream' if params.get('stream') else 'request'} with status 422. "
+            "LiteLLM does not pass on its message.", model=params.get("model"), llm_provider=None,
+            response=httpx.Response(422, request=httpx.Request("POST", "http://litellm")))
+    return response
 
 
 class _ReplayStream:
@@ -1562,7 +1575,8 @@ Respond with ONLY a valid JSON tool call in this format:
         # The process is shutting down (e.g. Ctrl-C mid-call): every retry
         # fails the same way and only delays exit.
         from .error_classifier import is_shutdown_error, is_unverified_stream_error
-        shutting_down = is_shutdown_error(error) or is_unverified_stream_error(error)
+        shutting_down = (is_shutdown_error(error) or is_unverified_stream_error(error)
+                         or attempt_state.get("stream_refused"))
 
         # Non-retryable errors (includes billing errors)
         if shutting_down or error_kind in ["auth_permanent", "model_not_found", "format_error", "billing"]:
@@ -1887,6 +1901,7 @@ Respond with ONLY a valid JSON tool call in this format:
         # the provider already dedupes far less than a double tool action).
         side_effecting = bool(kwargs.get("tools"))
 
+        from .error_classifier import _refuses_to_stream
         # Use new typed failover decision instead of old classification
         decision = self.resolve_failover_decision(
             e,
@@ -1894,6 +1909,7 @@ Respond with ONLY a valid JSON tool call in this format:
                 "attempt": attempt + 1,
                 "max_retries": self._max_retries,
                 "side_effecting": side_effecting,
+                "stream_refused": _refuses_to_stream(e, kwargs),
             },
         )
 
@@ -2045,7 +2061,7 @@ Respond with ONLY a valid JSON tool call in this format:
         """Send one provider request that ends with the turn, reads of a stream included."""
         token = self._bound_cancel_token()
         if token is None:
-            return func(*args, **params)
+            return _answered(func(*args, **params), params)
         from ..utils.turn_limit import LimitedStream, request_timeout, time_left
         # An abandoned worker must not outlive the turn, nor let the SDK retry after it:
         # its quick retries are made here instead. litellm.responses() has none.
@@ -2055,7 +2071,7 @@ Respond with ONLY a valid JSON tool call in this format:
         retries = self._take_retries(params)
         for attempt in range(retries + 1):
             try:
-                result = self._in_turn(func, *args, **params)
+                result = _answered(self._in_turn(func, *args, **params), params)
                 break
             except Exception as error:
                 delay = _sdk_retry_delay(error, attempt) if attempt < retries else None
@@ -2068,15 +2084,18 @@ Respond with ONLY a valid JSON tool call in this format:
         """Async twin of :meth:`_send_in_turn`; cancelling closes the connection."""
         token = self._bound_cancel_token()
         if token is None:
-            return await func(*args, **params)
+            return _answered(await func(*args, **params), params)
         from ..utils.turn_limit import aopen
+
+        async def send():
+            return _answered(await func(*args, **params), params)
+
         late = self._count_late_reply if getattr(token, "counts_cut_request", False) is True else None
         # A request that may outlive the turn is not sent again by the SDK then, but here.
         retries = self._take_retries(params) if late else 0
         for attempt in range(retries + 1):
             try:
-                return await aopen(self._check_bound_request_cancelled, func(*args, **params),
-                                   params.get("stream"), late)
+                return await aopen(self._check_bound_request_cancelled, send(), params.get("stream"), late)
             except Exception as error:
                 delay = _sdk_retry_delay(error, attempt) if attempt < retries else None
                 if delay is None:
@@ -4329,6 +4348,7 @@ Respond with ONLY a valid JSON tool call in this format:
 
                         # ── Handle tool calls ───────────────────────────────
                         if tool_calls and execute_tool_fn:
+                            self._release_tool_choice(kwargs)
                             # G2: Second cancel check immediately before dispatching
                             # tools so a /stop mid-iteration skips running them.
                             if _is_cancelled():
@@ -5030,6 +5050,7 @@ Respond with ONLY a valid JSON tool call in this format:
 
                     # Handle tool calls - Sequential tool calling logic
                     if tool_calls and execute_tool_fn:
+                        self._release_tool_choice(kwargs)
                         # G2: Second cancel check immediately before dispatching
                         # tools so a /stop mid-iteration skips running them.
                         if _is_cancelled():
@@ -5897,6 +5918,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                     # After streaming completes, handle tool calls if present
                     if tool_calls and execute_tool_fn:
+                        self._release_tool_choice(kwargs)
                         # Guardrail: Check tool call limit to prevent infinite loops
                         if max_tool_calls_per_turn <= 0:
                             logger.warning(f"Tool call limit reached ({max_tool_calls_per_turn}). Stopping to prevent infinite loop.")
@@ -6411,6 +6433,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             stall_reason = "repeated tool call"
                             break
                         last_tool_call_fingerprint = fingerprint
+                        self._release_tool_choice(kwargs)
 
                         # Any prose the model emitted alongside the calls is
                         # still part of the answer -- yield it before the cap
@@ -6859,6 +6882,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                     # ── Handle tool calls ────────────────────────────
                     if tool_calls and execute_tool_fn:
+                        self._release_tool_choice(kwargs)
                         # G2: Second cancel check immediately before dispatching
                         # tools so a /stop mid-iteration skips running them.
                         if _is_cancelled():
@@ -7153,6 +7177,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 
                 # Now handle tools if we have them (either from streaming or non-streaming)
                 if tools and execute_tool_fn and tool_calls:
+                    self._release_tool_choice(kwargs)
                     # G2: Second cancel check immediately before dispatching
                     # tools so a /stop mid-iteration skips running them.
                     if _is_cancelled():
@@ -8423,6 +8448,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 extra_headers["anthropic-beta"] = ",".join(betas)
                 params["extra_headers"] = extra_headers
 
+        if not params.get("tools"):
+            params.pop("tool_choice", None)  # providers reject it without tools
+        elif "tool_choice" in params:
+            params["tool_choice"] = chat_tool_choice(params["tool_choice"])
         self._guard_format_with_tools(params)
         return params
 
@@ -8486,18 +8515,19 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             current = current.__cause__ or current.__context__
         return status in (404, 405)
 
+    def _release_tool_choice(self, kwargs: Dict[str, Any]) -> None:
+        release_tool_choice(kwargs, (getattr(self, "extra_settings", None) or {}).get("tool_choice"))
+
     @staticmethod
     def _rename_responses_options(params: Dict[str, Any]) -> None:
         """Give the options a caller spelled the Responses way their Chat Completions names."""
-        limit, text, choice = params.pop("max_output_tokens", None), params.pop("text", None), params.get("tool_choice")
+        limit, text = params.pop("max_output_tokens", None), params.pop("text", None)
         if limit is not None:
             params["max_tokens"] = limit
         if isinstance(text, dict) and text.get("format"):
             spec = dict(text["format"])
             kind = spec.pop("type", None)
             params["response_format"] = {"type": kind, kind: spec} if kind == "json_schema" else {"type": kind}
-        if isinstance(choice, dict) and choice.get("type") == "function" and "function" not in choice:
-            params["tool_choice"] = {"type": "function", "function": {"name": choice.get("name")}}
 
     def _raise_if_responses_missing(self, error: Exception, params: Dict[str, Any]) -> None:
         """Remember a server without /responses and send the caller to Chat Completions."""
@@ -8674,7 +8704,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     responses_tools.append(tool)
             params["tools"] = responses_tools
             if "tool_choice" not in kwargs:
-                params["tool_choice"] = "auto"
+                params["tool_choice"] = extra_settings.get("tool_choice") or "auto"
 
         # ── Scalar params ───────────────────────────────────────────────
         if temperature is None:
@@ -8784,6 +8814,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                           'frequency_penalty', 'logit_bias'):
                 params.pop(param, None)
 
+        if not params.get("tools"):
+            params.pop("tool_choice", None)
+        elif "tool_choice" in params:
+            params["tool_choice"] = responses_tool_choice(params["tool_choice"])
         return params
 
     def _prepare_responses_continuation(self, params: Dict[str, Any]) -> Any:

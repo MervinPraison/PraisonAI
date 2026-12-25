@@ -20,7 +20,7 @@ import warnings
 from praisonaiagents._logging import get_logger
 from ..errors import BudgetExceededError, ToolExecutionError, is_hook_failure, mark_hook_failure
 from ..llm._helpers import (
-    inject_steering, notify_tool_call, split_at_tool_limit, tool_limit_message, usage_value,
+    inject_steering, notify_tool_call, release_tool_choice, split_at_tool_limit, tool_limit_message, usage_value,
     _DeferredResults, _RequestLimitCancelled, _StreamToolCalls, _capture_tool_turns,
     _tool_turns_for_response,
 )
@@ -6675,6 +6675,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         'stream': stream
                     }
                     
+                    effective_tool_choice = tool_choice or getattr(self, '_yaml_tool_choice', None)
+                    if effective_tool_choice:
+                        llm_kwargs['tool_choice'] = effective_tool_choice
+
                     # C1 - per-call seed overrides llm_instance.seed for determinism  
                     if seed is not None:
                         llm_kwargs['seed'] = seed
@@ -7668,6 +7672,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         _prompt_stored = False  # that message is also in the session store
         _no_replay = False
         _steering_notes = []  # taken from the queue; a fallback request needs them again
+        _tool_choice = kwargs.get('tool_choice') or getattr(self, '_yaml_tool_choice', None)
         # Final text of a completed stream; the after-turn pipeline runs once,
         # outside the try below, so its failure never triggers the fallback.
         _turn_started = time.time()
@@ -7739,6 +7744,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             list(stream_history)
                         )
                     stream_sampling_kwargs = {}
+                    if _tool_choice:
+                        stream_sampling_kwargs['tool_choice'] = _tool_choice
                     if kwargs.get('max_tokens') is not None:
                         stream_sampling_kwargs['max_tokens'] = kwargs['max_tokens']
                     if kwargs.get('top_p') is not None:
@@ -8020,8 +8027,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             pass
                     if formatted_tools:
                         completion_args["tools"] = formatted_tools
+                    if _tool_choice or getattr(self, 'tool_choice', None):
+                        completion_args["tool_choice"] = _tool_choice or self.tool_choice
 
-                    from ..llm.openai_client import _normalize_chat_params, check_stream_end, parse_tool_arguments
+                    from ..llm.openai_client import (
+                        _completion_to_stream_chunk, _normalize_chat_params, check_stream_end, parse_tool_arguments)
                     completion_args = _normalize_chat_params(completion_args)
                     _model_middleware = self._model_middleware(live=True, unused=self._reply_counter(self.llm))
                     request_args = completion_args
@@ -8423,6 +8433,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 reason = getattr(_stream_cancel_token, "reason", None) or "cancelled during tools"
                                 raise InterruptedError(f"Agent stream cancelled: {reason}")
                             followup_args = dict(completion_args)
+                            release_tool_choice(followup_args)
                             followup_args['messages'] = (
                                 list(messages) + _own_messages[tool_turn_start:]
                             )
@@ -8489,11 +8500,19 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                         _client, _client.chat.completions.create, _stream_cancel_token, followup_args)
                                     break
                                 except Exception as exc:
-                                    delay = self._followup_delay(exc, attempt) if self._native_endpoint_retries() else None
+                                    from ..llm.error_classifier import _unverified_stream_fallback_params
+                                    plain = followup_args.get('stream') and _unverified_stream_fallback_params(
+                                        exc, logger, self.llm, self, followup_args)
+                                    if plain:  # repeat this request without streaming; the tools ran
+                                        delay, followup_args = 0, plain
+                                    else:
+                                        delay = self._followup_delay(exc, attempt) if self._native_endpoint_retries() else None
                                     if delay is None:
                                         raise
                                     _sleep_unless_cancelled(delay, _stream_cancel_token)
                                     attempt += 1
+                            if not followup_args.get('stream'):
+                                provider_stream = iter([_completion_to_stream_chunk(provider_stream)])
                             if _model_middleware is not None:
                                 provider_stream = _model_middleware.tee(provider_stream)
                             _finish = _last = _refusal = None
