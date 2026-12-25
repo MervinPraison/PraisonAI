@@ -863,15 +863,9 @@ class ChannelConfigSchema(BaseModel):
                     "Where the channel has pairing, unknown users must be paired before "
                     "the agent answers them."
                 )
-            else:  # deny (the validated default)
-                logger.warning(
-                    "Channel has no allowed_users and unknown_user_policy=deny. "
-                    "DMs from users not in allowed_users (and not already paired) "
-                    "are dropped and the bot responds to NOBODY new. Set "
-                    "unknown_user_policy=allow or add allowed_users to let users "
-                    "through."
-                )
-            
+            elif self.platform:  # else ``GatewayConfigSchema`` sets it and then reports
+                self._report_unanswered()
+
         # Warn about respond_all in production
         if self.group_policy == "respond_all":
             logger.warning(
@@ -879,6 +873,24 @@ class ChannelConfigSchema(BaseModel):
                 "Consider 'mention_only' for better security."
             )
         return self
+
+    def _report_unanswered(self) -> None:
+        """Log that the default policy drops messages, on a platform where it does."""
+        from ._channel_access import access_note
+
+        if (
+            self.allowed_users or self.allowlist or self.blocklist
+            or self.unknown_user_policy in ("allow", "pair")
+            or access_note(self, self.platform.lower())  # the adapter says who is answered
+        ):
+            return
+        logger.warning(
+            "Channel has no allowed_users and unknown_user_policy=deny. "
+            "DMs from users not in allowed_users (and not already paired) "
+            "are dropped and the bot responds to NOBODY new. Set "
+            "unknown_user_policy=allow or add allowed_users to let users "
+            "through."
+        )
 
     def apply_channel_descriptor(self, descriptor: Any) -> "ChannelConfigSchema":
         """Wire plugin-declared config fields from a channel descriptor.
@@ -1512,6 +1524,7 @@ class GatewayConfigSchema(BaseModel):
         for name, channel in self.channels.items():
             if not channel.platform:
                 channel.platform = name
+                channel._report_unanswered()
 
         # Fail fast on route/binding targets that don't name a declared agent
         # (Issue #3468). A one-character typo in ``routes``/``routing`` or a

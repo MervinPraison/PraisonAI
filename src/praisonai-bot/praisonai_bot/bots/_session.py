@@ -3718,7 +3718,8 @@ def _build_durable_components(config, platform: str):
 
 
 def build_session_manager(
-    config, platform: str, *, run_control=None, relayed: bool = False, opened: bool = False
+    config, platform: str, *, run_control=None, relayed: bool = False, opened: bool = False,
+    everyone: Optional[bool] = None,
 ) -> BotSessionManager:
     """Build a BotSessionManager with standard configuration from a BotConfig.
     
@@ -3735,14 +3736,18 @@ def build_session_manager(
         run_control: Optional run control for Telegram (keyword-only)
         relayed: The channel's messages come through a relay (keyword-only)
         opened: The adapter's own arguments name who may write (keyword-only)
+        everyone: Whether they admit everyone; ``None`` when *config* decides (keyword-only)
     
     Returns:
         Configured BotSessionManager instance
     """
     # Every adapter builds its session here, so each start route reports these once.
-    from ._channel_access import pairing_note, warn_if_only_listed_chats, warn_unmatched_ids
+    from ._channel_access import (
+        access_note, pairing_note, warn_if_only_listed_chats, warn_unmatched_ids,
+    )
 
-    if not opened and (note := pairing_note(config, platform, relayed)):
+    if note := (not opened and pairing_note(config, platform, relayed)) or access_note(
+            config, platform, relayed, everyone):
         logger.warning("%s: %s", platform, note)
     warn_if_only_listed_chats(config, platform)
     warn_unmatched_ids(config, platform)

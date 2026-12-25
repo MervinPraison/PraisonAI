@@ -265,6 +265,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             platform="whatsapp",
             opened=self._mode == "web" and bool(
                 self._respond_to_all or self._allowed_numbers or self._allowed_groups),
+            everyone=self._respond_to_all if self._mode == "web" else None,
         )
         self._message_handlers: List[Callable] = []
         self._runner: Any = None

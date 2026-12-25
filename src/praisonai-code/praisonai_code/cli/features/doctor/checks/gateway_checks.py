@@ -149,12 +149,19 @@ def check_gateway_security(config: DoctorConfig) -> CheckResult:
         validated_config = load_and_validate_gateway_yaml(config_path)
         from praisonai_code._bot_bridge import optional_bot_attr
 
-        pairing_note = optional_bot_attr("praisonai_bot.bots._channel_access", "pairing_note")
+        pairing_note, access_note = (
+            optional_bot_attr("praisonai_bot.bots._channel_access", name)
+            for name in ("pairing_note", "access_note"))
         
         security_issues = []
         warnings = []
         
         for channel_name, channel in validated_config.channels.items():
+            platform = str(getattr(channel, "platform", None) or channel_name).lower()
+            # Channels that answer people whom the default policy does not cover.
+            note = access_note(channel, platform) if access_note else ""
+            if note:
+                warnings.append(f"{channel_name}: {note}")
             # Check for open allowlists. Only unknown_user_policy=allow opens
             # the bot to everyone; the default deny drops unknown DMs (Issue #5092).
             if not channel.allowed_users and not channel.allowlist and not channel.blocklist:
@@ -163,14 +170,13 @@ def check_gateway_security(config: DoctorConfig) -> CheckResult:
                     security_issues.append(
                         f"{channel_name}: No user restrictions - bot responds to EVERYONE!"
                     )
-                elif policy != "pair":  # deny (default), mirrors runtime fallback
+                elif policy != "pair" and not note:  # deny (default), mirrors runtime fallback
                     warnings.append(
                         f"{channel_name}: No allowed_users and unknown_user_policy=deny "
                         "- DMs from unknown users are dropped"
                     )
                 
             # ``pair`` on a channel that cannot run the pairing exchange.
-            platform = str(getattr(channel, "platform", None) or channel_name).lower()
             opened = platform == "whatsapp" and getattr(channel, "whatsapp_mode", None) == "web" and any(
                 getattr(channel, key, None) for key in ("allowed_numbers", "allowed_groups", "respond_to_all"))
             if pairing_note and not opened and (note := pairing_note(channel, platform)):

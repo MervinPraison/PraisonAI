@@ -11290,7 +11290,7 @@ class WebSocketGateway:
             channels_cfg: The ``channels`` section of gateway.yaml.
         """
         from praisonaiagents.bots import BotConfig
-        from praisonai_bot.bots._channel_access import channel_access_kwargs
+        from praisonai_bot.bots._channel_access import access_note, channel_access_kwargs
 
         for channel_name, ch_cfg in channels_cfg.items():
             channel_type = ch_cfg.get("platform", channel_name).lower()
@@ -11416,7 +11416,7 @@ class WebSocketGateway:
             # reflect the effective ``unknown_user_policy`` — an empty allowlist
             # with the default ``deny`` policy SILENTLY DROPS unknown DMs, so the
             # old "accepts messages from everyone" text was misleading.
-            if not config.allowed_users:
+            if not config.allowed_users and not access_note(config, channel_type):
                 self._warn_empty_allowlist(
                     channel_name, config.unknown_user_policy, bool(config.allowed_channels),
                     channel_type)
@@ -13452,7 +13452,7 @@ class WebSocketGateway:
             ch_cfg: Channel configuration
         """
         from praisonaiagents.bots import BotConfig
-        from praisonai_bot.bots._channel_access import channel_access_kwargs
+        from praisonai_bot.bots._channel_access import access_note, channel_access_kwargs
         
         channel_type = ch_cfg.get("platform", channel_name).lower()
         token = ch_cfg.get("token", "")
@@ -13550,7 +13550,7 @@ class WebSocketGateway:
                 pass
 
         # Warn if no allowlist is configured (Issue #2855: deny-aware message).
-        if not config.allowed_users:
+        if not config.allowed_users and not access_note(config, channel_type):
             self._warn_empty_allowlist(
                 channel_name, config.unknown_user_policy, bool(config.allowed_channels),
                 channel_type)
