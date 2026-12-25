@@ -376,8 +376,7 @@ def test_slow_channel_delays_no_job_and_no_other_channel(monkeypatch, tmp_path):
             await until(lambda: gw._scheduled_outbox.status_for("a") == "sent")
         finally:
             gw._scheduler_task.cancel()
-            await asyncio.sleep(0.05)
-        assert len(asyncio.all_tasks()) == 1  # the drains stopped with the tick
+        await until(lambda: len(asyncio.all_tasks()) == 1)  # the drains stop with the tick
 
     release = None
     asyncio.run(asyncio.wait_for(scenario(), 20))
