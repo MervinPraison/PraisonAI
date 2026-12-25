@@ -162,7 +162,10 @@ export class Route {
  * Execute multiple steps concurrently and combine their outputs.
  *
  * Failure strategies (Python parity):
- * - `partial_ok` (default): keep going; a failed branch is `null` in `parallel_outputs` and left out of the combined text
+ * - `partial_ok` (default): run every branch, and go on without an agent that gave no answer: it is `null` in
+ *   `parallel_outputs` and left out of the combined text. As everywhere in a flow, a function or `Task` that throws
+ *   still ends the flow once the other branches are done, unless it may fail:
+ *   `new Task({ name, execute, onError: 'skip' })`. When no branch has an answer, the flow ends too
  * - `fail_fast`: stop scheduling new branches and throw on the first failure
  * - `fail_all`: wait for every branch, then throw if any failed
  *

@@ -1504,7 +1504,7 @@ async function repeatTimes<T>(execute: (iteration: number) => Promise<T>, times:
  *
  * @example
  * ```typescript
- * import { ifThen } from 'praisonai';
+ * import { ifThen } from 'praisonai/workflows';
  *
  * const result = await ifThen(
  *   () => userType === 'premium',
@@ -1550,7 +1550,7 @@ export interface IfConfig<T = any> {
  *
  * @example
  * ```typescript
- * import { whenValue } from 'praisonai';
+ * import { whenValue } from 'praisonai/workflows';
  *
  * const result = await whenValue(userIntent, {
  *   'search': async () => searchAgent.chat(query),
@@ -1591,7 +1591,7 @@ export interface WhenConfig<TValue = any, TResult = any> {
  * 
  * @example
  * ```typescript
- * import { Switch } from 'praisonai';
+ * import { Switch } from 'praisonai/workflows';
  * 
  * const result = await Switch([
  *   { when: () => score > 90, then: () => 'A' },
@@ -1628,7 +1628,7 @@ export async function Switch<T>(
  * 
  * @example
  * ```typescript
- * import { Guard } from 'praisonai';
+ * import { Guard } from 'praisonai/workflows';
  * 
  * const result = await Guard(
  *   [
