@@ -22,6 +22,32 @@ from praisonaiagents.config.protocols import (
 from praisonaiagents.rag.models import RAGConfig, RetrievalStrategy
 
 
+def build_knowledge_config(settings) -> Dict[str, Any]:
+    """Knowledge config of a RAG settings object."""
+    from praisonai_code.cli.configuration.paths import (
+        get_knowledge_store_path,
+    )
+
+    path = settings.vector_store_path or get_knowledge_store_path(settings.collection)
+    
+    config = {
+        "vector_store": {
+            "provider": settings.vector_store_provider,
+            "config": {
+                "collection_name": settings.collection,
+                "path": path,
+            }
+        }
+    }
+    
+    if settings.hybrid:
+        config["retrieval"] = {
+            "strategy": "hybrid",
+        }
+    
+    return config
+
+
 class UnifiedRAGSchema(BaseModel):
     """
     Unified RAG schema that serves as single source of truth.
@@ -150,28 +176,7 @@ class UnifiedRAGSchema(BaseModel):
     
     def to_knowledge_config(self) -> Dict[str, Any]:
         """Convert to knowledge config format."""
-        from praisonai_code.cli.configuration.paths import (
-            get_knowledge_store_path,
-        )
-
-        path = self.vector_store_path or get_knowledge_store_path(self.collection)
-        
-        config = {
-            "vector_store": {
-                "provider": self.vector_store_provider,
-                "config": {
-                    "collection_name": self.collection,
-                    "path": path,
-                }
-            }
-        }
-        
-        if self.hybrid:
-            config["retrieval"] = {
-                "strategy": "hybrid",
-            }
-        
-        return config
+        return build_knowledge_config(self)
 
 
 class RAGSchemaProvider:
