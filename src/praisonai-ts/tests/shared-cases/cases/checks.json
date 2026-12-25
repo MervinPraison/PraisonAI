@@ -97,7 +97,6 @@
       {"when": "go", "text": "Draft."},
       {"when": "Reflect on", "text": "{\"reflection\":\"too short\",\"satisfactory\":\"no\"}"},
       {"when": "Now regenerate", "text": "Better."},
-      {"when": "Now regenerate", "text": "Better."},
       {"when": "Reflect on", "text": "{\"reflection\":\"good\",\"satisfactory\":\"yes\"}"}
     ],
     "expect": {
@@ -133,20 +132,11 @@
     "wording": "The full text is long, and the same in both.",
     "differs": {
       "python": {
-        "why": "Python leaves its own answers out of these requests, and asks for the better answer twice.",
+        "why": "Python leaves its own answers out of these requests. The question after them quotes the answer.",
         "expect": {
-          "order": ["request", "request", "request", "request", "request"],
           "requests": [
             {"messages": ["user: go"]},
             {"messages": ["user: go", "user: …Reflect on your previous response: 'Draft.'…"], "response_format": "json_schema"},
-            {
-              "messages": [
-                "user: go",
-                "user: …Reflect on your previous response: 'Draft.'…",
-                "assistant: Self Reflection: too short Satisfactory?: no",
-                "user: Now regenerate your response using the reflection you made"
-              ]
-            },
             {
               "messages": [
                 "user: go",

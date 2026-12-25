@@ -1055,7 +1055,11 @@ export class BaseLLM implements LLM {
         usage.totalTokens += completion.usage.total_tokens ?? 0;
       }
       const message = completion?.choices?.[0]?.message;
-      if (!message) throw new Error('No response from LLM');
+      if (!message) {
+        if (!wrapUp) throw new Error('No response from LLM');
+        completion = undefined;
+        return { text: '' };
+      }
       const calls: any[] = Array.isArray(message.tool_calls) ? message.tool_calls : [];
       return { text: spokenText(message), toolCalls: calls.map((call, i) => BaseLLM.toLoopCall(call, records.length + i)) };
     };

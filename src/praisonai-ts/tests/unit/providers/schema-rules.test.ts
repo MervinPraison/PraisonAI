@@ -116,3 +116,18 @@ it('a Claude model object of the AI SDK gets only what Claude takes', async () =
   expect((await sent(claudeObject(), open)).output_config.format.schema).toMatchObject({ additionalProperties: false });
   expect(JSON.stringify(await sent(claudeObject(), tree))).not.toMatch(/"format":\{"type":"json_schema"/);
 });
+
+it('reads a definition once, however often it is used', () => {
+  const $defs: Record<string, any> = { D0: { type: 'object', properties: {}, additionalProperties: false } };
+  let reads = 0;
+  for (let i = 1; i <= 16; i++) {
+    const last = { $ref: `#/$defs/D${i - 1}` };
+    const properties = { a: last, b: last };
+    $defs[`D${i}`] = { type: 'object', additionalProperties: false, get properties() { reads++; return properties; } };
+  }
+  const schema = { type: 'object', properties: { a: { $ref: '#/$defs/D16' } }, additionalProperties: false, $defs };
+  expect(schemaFor('claude', schema)).toMatchObject({ type: 'object' });
+  expect(reads).toBeLessThan(500);
+  $defs.D0 = { type: 'object', properties: { back: { $ref: '#/$defs/D16' } }, additionalProperties: false };
+  expect(schemaFor('claude', schema)).toBeUndefined();
+});

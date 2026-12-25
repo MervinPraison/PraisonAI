@@ -924,7 +924,10 @@ export class AgentTeam extends TeamState {
       // (Python `_apply_task_guardrail`, `_apply_human_review`).
       const parseErrors = task.nonFatalErrors.length;
       const checked = await untilAborted(
-        checkedTaskOutput(task, result, agentName).then((given) => checkTaskOutput(task, given, judgeOf(agent, run.signal))), run.signal,
+        checkedTaskOutput(task, result, agentName, agent).then((given) => {
+          throwIfCancelled(run.signal);
+          return checkTaskOutput(task, given, judgeOf(agent, run.signal));
+        }), run.signal,
       );
       throwIfCancelled(run.signal);
       if (checked.rejection === undefined) {
@@ -944,6 +947,13 @@ export class AgentTeam extends TeamState {
     if (task && !completed && needsCheck(task)) return this.failRejected(entry, task, rejection, tried);
     if (completed && !task?.handler && key && task?.cache) task.cache.set(key, result);
 
+    // `outputPydantic` / `outputConfig`: the engine builds the TaskOutput and
+    // parses the structured payload the task asked for. The task is not done before that.
+    output ??= task
+      ? await untilAborted(checkedTaskOutput(task, result, agentName, agent), run.signal)
+      : { description: entry.prompt, raw: result, agent: agentName, outputFormat: 'RAW' };
+    if (task) throwIfCancelled(run.signal);
+
     entry.result = result;
     entry.status = completed ? 'completed' : 'failed';
     if (!completed) entry.error = NOT_ACCEPTED;
@@ -961,11 +971,6 @@ export class AgentTeam extends TeamState {
       }
     }
 
-    // `outputPydantic` / `outputConfig`: the engine builds the TaskOutput and
-    // parses the structured payload the task asked for.
-    output ??= task
-      ? await checkedTaskOutput(task, result, agentName)
-      : { description: entry.prompt, raw: result, agent: agentName, outputFormat: 'RAW' };
     if (completed) entry.value = output.value;
 
     // `outputVariable`: later prompts and conditions read it (Python `_publish_task_variable`).

@@ -1852,7 +1852,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5500",
+        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5514",
         "resolved_class": "ChatMixin"
       },
       "ts_only": [
@@ -1899,7 +1899,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/agent/simple.ts:2680",
+        "location": "src/praisonai-ts/src/agent/simple.ts:2683",
         "options_interfaces": [
           "options: AgentChatOptions"
         ],
@@ -3022,7 +3022,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/agent/team.ts:1537",
+        "location": "src/praisonai-ts/src/agent/team.ts:1542",
         "options_interfaces": [
           "options: AgentTeamStartOptions"
         ],
@@ -4076,7 +4076,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "ctor_location": "src/praisonai-ts/src/agent/handoff.ts:760",
+        "ctor_location": "src/praisonai-ts/src/agent/handoff.ts:764",
         "location": "src/praisonai-ts/src/agent/handoff.ts:525",
         "options_parameters": [
           "config"

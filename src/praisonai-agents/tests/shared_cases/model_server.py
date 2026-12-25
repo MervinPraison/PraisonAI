@@ -2,6 +2,7 @@
 
 The words of a reply are those of tests/helpers/http-model-server.ts there. A request takes the
 first reply that is left; a reply with "when" waits for a request whose last message contains that text.
+Replies with "together" are sent once all of them have been asked for.
 """
 import json
 import threading
@@ -12,6 +13,7 @@ class ModelServer:
     def __init__(self, replies, on_request):
         self.replies = list(replies)
         self.lock = threading.Lock()
+        self.together = threading.Barrier(sum("together" in reply for reply in self.replies) or 1)
         self.bodies = []
         self.on_request = on_request
         owner = self
@@ -29,6 +31,11 @@ class ModelServer:
                     owner.bodies.append(body)
                     on_request(body)
                     index, reply = len(owner.bodies) - 1, owner.take(str(body["messages"][-1]["content"]))
+                if reply.get("together"):
+                    try:
+                        owner.together.wait(timeout=2)
+                    except threading.BrokenBarrierError:
+                        reply = {"status": 400, "error": {"message": "The other requests did not come"}}
                 owner.answer(self, body, index, reply)
 
         self.http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)

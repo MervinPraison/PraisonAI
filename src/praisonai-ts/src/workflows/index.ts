@@ -905,12 +905,12 @@ export class AgentFlow<TInput = any, TOutput = any> {
     index: number,
     state: RunState
   ): Promise<NestedStepResult> {
-    let value: unknown;
-    const task = this.normalizeLeaf(step, index, (checked) => { value = checked; });
+    let checked: { value: unknown } | undefined;
+    const task = this.normalizeLeaf(step, index, (value) => { checked = { value }; });
     const place = { index: state.position, total: this.steps.length, input };
     const result = await watchedStep(context, place, task.name, agentOfStep(step), async () => {
       const ended = await task.run(input, context);
-      if (value !== undefined && ended.status === 'completed') ended.value = value;
+      if (ended.status === 'completed') Object.assign(ended, checked);
       return isTeamTask(step) ? answerOf(step, ended) : ended;
     });
     // What a cancelled agent said so far is not the output of the step.

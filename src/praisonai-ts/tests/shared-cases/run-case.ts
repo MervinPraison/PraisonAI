@@ -1,7 +1,7 @@
 /** Runs one shared case with this package and writes down what the model server saw and what came back. */
 // First: it turns off the automatic fake of the openai package.
 import { sdk, type Agent, type CaseContext } from '../contract/core/support';
-import type { RecordedRequest, ScriptedReply } from '../helpers/http-model-server';
+import type { ModelServer, RecordedRequest, ScriptedReply } from '../helpers/http-model-server';
 
 type Failed = { failed: string };
 /** What is not named here is not compared. "…" in a text stands for any text. */
@@ -19,7 +19,7 @@ export interface SharedCase {
   agent?: AgentOptions;
   team?: { process: 'sequential' | 'parallel' | 'hierarchical'; agents: AgentOptions[] };
   ask: Question[];
-  server: (ScriptedReply & { when?: string })[];
+  server: (ScriptedReply & { when?: string; together?: boolean })[];
   expect: Expected;
   /** Why a text holds "…". */
   wording?: string;
@@ -91,8 +91,6 @@ function compact(text: string): string {
   }
 }
 
-/** Sent when nothing is asked for; Python sends no temperature then. */
-const DEFAULT_TEMPERATURE = 0.7;
 const NOT_SHOWN = ['messages', 'tools', 'model', 'stream', 'stream_options'];
 
 function shown({ body }: RecordedRequest): Record<string, unknown> {
@@ -106,7 +104,6 @@ function shown({ body }: RecordedRequest): Record<string, unknown> {
   }
   if (waiting.length) throw new Error('every call must have its answer');
   const settings = Object.fromEntries(Object.entries(body).filter(([key, value]) => !NOT_SHOWN.includes(key) && value != null));
-  if (settings.temperature === DEFAULT_TEMPERATURE) delete settings.temperature;
   if (body.response_format) settings.response_format = body.response_format.type;
   return {
     messages: conversation,
@@ -121,11 +118,14 @@ const messageOf = (error: any): Failed => ({ failed: String(error?.message ?? er
 export async function runCase(shared: SharedCase, context: CaseContext): Promise<{ seen: Expected; system: string[] }> {
   const trace: string[] = [];
   const left = [...shared.server];
-  const server = await context.serve((request) => {
+  const together = left.filter((reply) => reply.together).length;
+  const server: ModelServer = await context.serve((request) => {
     trace.push('request');
     const last = JSON.stringify(request.messages.at(-1));
     const at = left.findIndex((reply) => last.includes(reply.when ?? ''));
-    return at < 0 ? { status: 400, error: { message: 'No scripted reply left' } } : left.splice(at, 1)[0];
+    if (at < 0) return { status: 400, error: { message: 'No scripted reply left' } };
+    const [reply] = left.splice(at, 1);
+    return reply.together ? { ...reply, waitFor: server.waitForRequests(together) } : reply;
   });
   const seen: Expected = { results: [] };
 
@@ -147,7 +147,10 @@ export async function runCase(shared: SharedCase, context: CaseContext): Promise
       seen.stopReasons.push((agent as any).lastStopReason ?? null);
     }
   }
-  seen.requests = server.requests.map(shown);
+  // Tasks at the same time may arrive in any order.
+  const place = ({ rawBody }: RecordedRequest) => shared.ask.findIndex((task) => rawBody.includes(task as string));
+  const requests = shared.team?.process === 'parallel' ? [...server.requests].sort((a, b) => place(a) - place(b)) : server.requests;
+  seen.requests = requests.map(shown);
   seen.order = trace;
   const system = server.requests.flatMap(({ body }) => body.messages.filter((m: any) => m.role === 'system').map((m: any) => m.content));
   return { seen, system };

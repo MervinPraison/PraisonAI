@@ -32,12 +32,14 @@ describe('deep imports of 1.13.0', () => {
   });
 
   it('self-improve', async () => {
-    const on = resolveSelfImprove('background');
+    const on: SelfImproveConfig = resolveSelfImprove('background');
+    const off: SelfImproveConfig = { enabled: false, mode: 'inline', policy: on.policy };
     expect([on.enabled, on.mode, on.policy.shouldReview({ prompt: '', response: '', toolsUsed: ['t'] })]).toEqual([true, 'background', true]);
     const ask = async () => [{ toolName: 'skill_manage', args: { action: 'create', name: 'tea' } }];
     const trajectory = { prompt: 'q', response: 'a', toolsUsed: ['t'] };
     await expect(runSkillReviewTurn(on, trajectory, ask)).resolves.toMatchObject([{ action: 'create', name: 'tea' }]);
     await expect(runSkillReviewTurn(resolveSelfImprove(false), trajectory, ask)).resolves.toEqual([]);
+    await expect(runSkillReviewTurn(off, trajectory, ask)).resolves.toEqual([]);
   });
 
   it('conversation-summary', async () => {

@@ -148,6 +148,25 @@ describe('BaseLLM tool loop', () => {
       expect(mockCreate).toHaveBeenCalledTimes(21);
     });
 
+    it('falls back in the same way when the wrap-up answer is empty, and counts its tokens', async () => {
+      const usage = { prompt_tokens: 3, completion_tokens: 1, total_tokens: 4 };
+      let said: string | null = null;
+      mockCreate.mockImplementation(async (body: any) =>
+        (body.tools ? toolReply([{ id: 'c', name: 'add', args: '{"a":1,"b":1}' }], said) : { model: 'gpt-4o-mini', choices: [], usage }));
+      const llm = new BaseLLM({ model: 'gpt-4o-mini' });
+      const run = () => llm.generateWithTools([{ role: 'user', content: 'loop' }], [add], { maxIter: 1 });
+
+      expect(await run()).toMatchObject({ stopReason: 'max_steps', text: STEP_LIMIT_FALLBACK_MESSAGE, usage: { totalTokens: 4 } });
+      said = 'Adding now';
+      expect(await run()).toMatchObject({ stopReason: 'max_steps', text: 'Adding now' });
+    });
+
+    it('an empty answer in an ordinary round is still an error', async () => {
+      mockCreate.mockResolvedValue({ model: 'gpt-4o-mini', choices: [] });
+      const llm = new BaseLLM({ model: 'gpt-4o-mini' });
+      await expect(llm.generateWithTools([{ role: 'user', content: 'hi' }], [add])).rejects.toThrow('No response from LLM');
+    });
+
     it('falls back to the last text, then the fixed message, when the wrap-up call fails', async () => {
       mockCreate.mockImplementation(async (body: any) => {
         if (!body.tools) throw new Error('wrap-up failed');

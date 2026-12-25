@@ -225,7 +225,7 @@ export abstract class TeamState {
       await Logger.warnAlways(`The team session ${JSON.stringify(sessionId)} was saved with other tasks: its state is restored, and every task will run.`);
       return true;
     }
-    const tasks = await Promise.all(saved.tasks.map((task, i) => this.readAnswer(task, team.givenTasks[i].task)));
+    const tasks = await Promise.all(saved.tasks.map((task, i) => this.readAnswer(task, i, team.givenTasks[i].task)));
     this._resume = { ...saved, tasks };
     this.applyTasks(tasks);
     // The next run clears the tasks like any later run, and then takes up `_resume`.
@@ -259,10 +259,13 @@ export abstract class TeamState {
   }
 
   /** An answer that fitted and does not any more, because the task has another schema by now, is asked for again. */
-  private async readAnswer(saved: SavedTask, task?: Task): Promise<RestoredTask> {
+  private async readAnswer(saved: SavedTask, index: number, task?: Task): Promise<RestoredTask> {
     if (!task || saved.status !== 'completed') return saved;
     const before = task.nonFatalErrors.length;
-    const output = await checkedTaskOutput(task, saved.result ?? '', saved.agent);
+    const { agents } = this.team;
+    // A generated name is another one in this process.
+    const agent = task.agent ?? agents.find(({ name }) => name === saved.agent) ?? agents[Math.min(index, agents.length - 1)];
+    const output = await checkedTaskOutput(task, saved.result ?? '', saved.agent, agent);
     const problems = task.nonFatalErrors.splice(before);
     if (problems.length === 0 || !saved.fitted) return { ...saved, output, problems };
     await Logger.warnAlways(`The restored answer of task ${JSON.stringify(saved.name)} was given for another schema, so the task runs again. ${problems.join('; ')}`);

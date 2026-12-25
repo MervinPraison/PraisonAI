@@ -27,7 +27,10 @@ let saidNameless = false;
 
 /** The store behind `learn`, made once. `undefined` where it cannot be loaded: the agent then answers without it. */
 export async function openLearning(learning: Learning, agentName: string): Promise<LearnManager | undefined> {
-  return (learning.manager ??= await (learning.opening ??= makeManager(learning, agentName)));
+  return (learning.manager ??= await (learning.opening ??= makeManager(learning, agentName).catch((error) => {
+    learning.opening = undefined; // the next turn tries again
+    throw error;
+  })));
 }
 
 async function makeManager({ config, userId, generatedName }: Learning, agentName: string): Promise<LearnManager | undefined> {

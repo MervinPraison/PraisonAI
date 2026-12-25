@@ -18,14 +18,16 @@ esac
 # Print ok, auth (rejected), limit or error. Asks through Claude Code with the
 # model the jobs use, because the API answers a direct call with HTTP 429 for
 # every OAuth token. An empty directory keeps repository settings out. Some
-# Claude Code versions exit 0 on an API error, so read the answer too.
+# Claude Code versions exit 0 on an API error, so read the answer too. Retries
+# ride out a short API error, so that it does not move the run to another login;
+# a usage limit is not retried.
 probe_token() {
   local dir
   dir=$(mktemp -d)
   if (
     cd "$dir"
     unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN_B CLAUDE_CODE_OAUTH_TOKEN_C
-    export CLAUDE_CODE_OAUTH_TOKEN="$1" CLAUDE_CONFIG_DIR="$dir/config" CLAUDE_CODE_MAX_RETRIES=1
+    export CLAUDE_CODE_OAUTH_TOKEN="$1" CLAUDE_CONFIG_DIR="$dir/config" CLAUDE_CODE_MAX_RETRIES=5
     timeout -k 5 60 claude -p --model claude-opus-5-6 --effort low --tools "" \
       --system-prompt "Reply with OK." --setting-sources "" --strict-mcp-config \
       --no-session-persistence --disable-slash-commands OK < /dev/null

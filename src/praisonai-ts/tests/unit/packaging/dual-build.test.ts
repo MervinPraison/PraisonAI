@@ -89,9 +89,9 @@ describe('praisonai dual ESM+CJS packaging', () => {
 
   it('joins what an import loads, and keeps every module path, name and class name', () => {
     const script = [
-      `import * as root from ${JSON.stringify(ESM_ENTRY)};`,
+      `import * as root from ${JSON.stringify(pathToFileURL(ESM_ENTRY).href)};`,
       ...['agent/simple', 'tools/decorator', 'memory/file-memory', 'knowledge/adapters'].map((name, i) =>
-        `import * as m${i} from ${JSON.stringify(path.join(ESM_DIR, `${name}.js`))};`),
+        `import * as m${i} from ${JSON.stringify(pathToFileURL(path.join(ESM_DIR, `${name}.js`)).href)};`),
       // esbuild tells two things of one name apart as `loop2` or `_Agent`. No export may show that.
       `const { createRequire } = await import('node:module');`,
       `const cjs = createRequire(${JSON.stringify(ESM_ENTRY)})(${JSON.stringify(path.join(PKG_ROOT, 'dist', 'index.js'))});`,
@@ -114,7 +114,7 @@ describe('praisonai dual ESM+CJS packaging', () => {
       `const { createTool } = all;`,
       `const one = own();`,
       `const missing = Object.keys(all).filter((name) => all[name] === undefined);`,
-      `import(${JSON.stringify(ESM_ENTRY)}).then((esm) => console.log(JSON.stringify([first, one < 20, typeof createTool, missing,`,
+      `import(${JSON.stringify(pathToFileURL(ESM_ENTRY).href)}).then((esm) => console.log(JSON.stringify([first, one < 20, typeof createTool, missing,`,
       `  Object.keys(esm).filter((name) => !(name in all)), Object.keys(all).filter((name) => !(name in esm)), all.Team === all.AgentTeam])));`,
     ].join('\n');
     const out = execFileSync(process.execPath, ['-e', script], { encoding: 'utf8' });

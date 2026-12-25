@@ -56,6 +56,8 @@ export function schemaFor(provider: 'claude' | 'gemini', schema: unknown): Json 
   const claude = provider === 'claude';
   /** The definitions around the place that is being read, to find one within itself. */
   const within: string[] = [];
+  /** The ones found to be right. Without it the work doubles with each one that uses another twice. */
+  const known = new Set<string>();
 
   function read(given: unknown): Json {
     if (!isObject(given) || NOT_KEPT.some((name) => name in given)) throw CANNOT_SAY;
@@ -87,12 +89,14 @@ export function schemaFor(provider: 'claude' | 'gemini', schema: unknown): Json 
 
   /** Claude takes a definition, but not one that leads back to itself. */
   function follow(ref: string): void {
+    if (known.has(ref)) return;
     const name = /^#\/(?:\$defs|definitions)\/([^/]+)$/.exec(ref)?.[1];
     const target = name && ((schema as Json).$defs?.[name] ?? (schema as Json).definitions?.[name]);
     if (!target || within.includes(ref)) throw CANNOT_SAY;
     within.push(ref);
     for (const each of schemasIn(target)) if (each.$ref) follow(each.$ref);
     within.pop();
+    known.add(ref);
   }
 
   try {

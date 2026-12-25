@@ -5,7 +5,7 @@
  */
 import { z as z3 } from 'zod';
 import { z as z4 } from 'zod/v4';
-import { Agent, AgentFlow, AgentTeam, Task, handoff, parallelHandoffs, type HandoffContext, type TeamTask } from '../../../src';
+import { Agent, AgentFlow, AgentTeam, Handoff, Task, handoff, parallelHandoffs, type HandoffContext, type Schema, type TeamTask } from '../../../src';
 import { Task as InnerTask, type TaskConfig, type TaskOutput } from '../../../src/agent/types';
 import { Task as CoreTask } from '../../../src/core';
 
@@ -76,6 +76,16 @@ async function uses(): Promise<void> {
   // Handoffs.
   const transfer = handoff({ agent, output: zod4 });
   is<Equal<Awaited<ReturnType<typeof transfer.execute>>['value'], Person>>();
+  is<Equal<Awaited<ReturnType<Handoff<Person>['execute']>>['value'], Person>>();
+  const nested = new Handoff({ agent, config: { output: zod3 } });
+  is<Equal<Awaited<ReturnType<typeof nested.execute>>['value'], Person>>();
+  new Handoff<Person>({ agent, output: json });
+  // @ts-expect-error nothing makes the answer a Person
+  new Handoff<Person>({ agent });
+  // @ts-expect-error nor here
+  handoff<Person>({ agent });
+  const toAny = <T>(output: Schema<T>) => handoff({ agent, output });
+  is<Equal<ReturnType<typeof toAny<Person>>, Handoff<Person>>>();
   const [first] = await parallelHandoffs(agent, [[agent, 'x']], { config: { allowParallel: true, output: zod3 } });
   is<Equal<typeof first.value, Person | undefined>>();
   new Agent({ instructions: 'x', handoffs: [transfer, handoff({ agent })] });

@@ -54,7 +54,10 @@ export class TypedOutput {
   }
 
   async check(answer: string, decoded?: boolean): Promise<CheckedAnswer> {
-    const checked = await checkAnswer(this.schema, answer, decoded);
+    // Without a `type` a string would fit as well, and a wrong object would pass as its text.
+    const { type, properties, required, additionalProperties } = this.json ?? {};
+    const isObject = !type && (properties ?? required ?? additionalProperties) !== undefined;
+    const checked = await checkAnswer(this.schema, answer, decoded && !isObject);
     if ('text' in checked) this.checked = checked;
     return checked;
   }

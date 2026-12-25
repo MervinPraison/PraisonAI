@@ -641,6 +641,10 @@ export interface ResolvedHandoffConfig {
   onError?: (error: Error) => void | Promise<void>;
 }
 
+/** What a config needs besides, when it says of which type the answer is: the schema that makes it so. */
+type WithSchemaFor<TValue> = 0 extends 1 & TValue ? unknown
+  : { output: Schema<TValue> | JsonSchema } | { config: { output: Schema<TValue> | JsonSchema } };
+
 function isParseableSchema(value: unknown): value is ParseableSchema {
   return !!value && typeof (value as ParseableSchema).parse === 'function';
 }
@@ -757,7 +761,7 @@ export class Handoff<TValue = any> {
   /** Whether the caller set `maxConcurrent`; see {@link runWithinConcurrencyLimit}. */
   private concurrencyChosen: boolean;
 
-  constructor(config: HandoffConfig<TValue>) {
+  constructor(config: HandoffConfig<TValue> & WithSchemaFor<TValue>) {
     // Nested `config` values sit beneath the top-level ones: a key given at
     // the top level always wins, a key given only in the block is used.
     const nested: Partial<HandoffConfig> = Object.assign({}, config.config);
@@ -1183,7 +1187,7 @@ export class Handoff<TValue = any> {
 /**
  * Create a handoff configuration
  */
-export function handoff<TValue = any>(config: HandoffConfig<TValue>): Handoff<TValue> {
+export function handoff<TValue = any>(config: HandoffConfig<TValue> & WithSchemaFor<TValue>): Handoff<TValue> {
   return new Handoff(config);
 }
 

@@ -248,12 +248,14 @@ const table: Record<string, Row> = {
   'retry with Retry-After': {
     async works(way) {
       const soon: ScriptedReply = way === 'Gemini'
-        ? { status: 429, body: { error: { code: 429, status: 'RESOURCE_EXHAUSTED', message: 'Quota', details: [{ '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '0.02s' }] } } }
-        : { status: 429, headers: { 'retry-after': '0.02' } };
+        ? { status: 429, body: { error: { code: 429, status: 'RESOURCE_EXHAUSTED', message: 'Quota', details: [{ '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '0.023s' }] } } }
+        : { status: 429, headers: { 'retry-after': '0.023' } };
       server.setScript([soon, { text: 'ok' }]);
+      const timers = jest.spyOn(global, 'setTimeout');
       expect(await agentOn(way).chat('q')).toBe('ok');
-      // Unasked, the first wait is between 375 and 500 ms.
-      expect(server.requests[1].at - server.requests[0].at).toBeLessThan(330);
+      expect(server.requests).toHaveLength(2);
+      // The wait that was set, not the time that passed. Unasked, it is between 375 and 500 ms.
+      expect(timers.mock.calls.map(([, ms]) => ms)).toContain(23);
     },
   },
   cancel: {

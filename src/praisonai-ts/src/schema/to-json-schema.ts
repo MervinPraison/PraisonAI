@@ -90,8 +90,8 @@ export function jsonSchemaOf(schema: any): any {
 
 /** Whether `value` says what it describes the way a JSON Schema does, also inside jsonSchema() of the AI SDK. */
 export function looksLikeJsonSchema(value: unknown): value is Json {
-  return !!value && typeof value === 'object' &&
-    ['type', 'properties', '$schema', 'anyOf', 'oneOf', 'allOf', '$ref', 'enum', 'const', 'jsonSchema'].some(key => key in value);
+  return !!value && typeof value === 'object' && (Array.isArray((value as Json).required) ||
+    ['type', 'properties', 'additionalProperties', '$schema', 'anyOf', 'oneOf', 'allOf', '$ref', 'enum', 'const', 'jsonSchema'].some(key => key in value));
 }
 
 /** Whether `value` is a schema of any supported kind. `{ name: z.string() }` is none: its fields need a `z.object()`. */

@@ -535,7 +535,7 @@ export class Agent {
   private autoPersist: boolean;
   private cache: boolean;
   private cacheTTL: number;
-  private responseCache: Map<string, { response: string; timestamp: number }> = new Map();
+  private responseCache: Map<string, { response: string; stopReason?: StopReason; timestamp: number }> = new Map();
   private toolCallListeners?: Set<(name: string, args: Record<string, unknown>) => void>;
   /** The `telemetry` option. */
   readonly telemetryEnabled?: boolean;
@@ -1636,14 +1636,14 @@ export class Agent {
   /**
    * Get cached response if available and not expired
    */
-  private getCachedResponse(cacheKey: string): string | null {
+  private getCachedResponse(cacheKey: string) {
     const cached = this.responseCache.get(cacheKey);
     
     if (cached) {
       const age = (Date.now() - cached.timestamp) / 1000;
       if (age < this.cacheTTL) {
         Logger.debug('Cache hit for prompt');
-        return cached.response;
+        return cached;
       }
       // Expired, remove it
       this.responseCache.delete(cacheKey);
@@ -1654,7 +1654,7 @@ export class Agent {
   /**
    * Cache a response
    */
-  private cacheResponse(cacheKey: string, response: string): void {
+  private cacheResponse(cacheKey: string, response: string, stopReason?: StopReason): void {
     const now = Date.now();
     // Oldest first, so the expired answers are at the front: drop them, or the
     // cache of a long-lived agent only ever grows.
@@ -1663,7 +1663,7 @@ export class Agent {
       if ((now - timestamp) / 1000 < this.cacheTTL) break;
       this.responseCache.delete(key);
     }
-    this.responseCache.set(cacheKey, { response, timestamp: now });
+    this.responseCache.set(cacheKey, { response, stopReason, timestamp: now });
   }
 
   /**
@@ -1825,13 +1825,13 @@ export class Agent {
     // self.instructions or "Hello"`). An agent whose instructions ALREADY
     // describe the job should not have to repeat them as a prompt.
     const [task, turnOptions] = readPromptParts(this.resolveStartPrompt(prompt), options as AgentChatOptions | undefined);
-    const run = async () => {
-      return this.savingFiles(() => this.startRun(task, previousResult, onToken, signal, onEvent, turnOptions));
+    const run = async (own = turnOptions) => {
+      return this.savingFiles(() => this.startRun(task, previousResult, onToken, signal, onEvent, own));
     };
     // The events of a cached run are gone, and a task or a handoff is not part of this conversation.
     const answer = !this.cache || onEvent || runScopeOf(options)
       ? await run()
-      : await this.fromCache(this.cacheKeyFor(task, previousResult, turnOptions), run, task, options, onToken);
+      : await this.fromCache(this.cacheKeyFor(task, previousResult, turnOptions), run, task, turnOptions, onToken);
     return typed ? typed.read(answer) : answer;
   }
 
@@ -1868,7 +1868,7 @@ export class Agent {
   private async runForOutcome<T>(options: { returnOutcome?: boolean; errorsAsNull?: boolean }, run: (options: any) => Promise<T>): Promise<EndedRun<T>> {
     const { returnOutcome: _, errorsAsNull: _null, ...own } = options;
     const { recordRun } = await import('./loop/record');
-    return recordRun(this._budget, (log) => run(withRunMark(own, { log })));
+    return recordRun(this._budget, (log) => run(withRunMark(own, { log, turns: log.turns })));
   }
 
   /** One turn; or several, when `autonomy` works until the task is done or `planning` takes it step by step. */
@@ -1991,7 +1991,7 @@ export class Agent {
       const result = await runAutonomousLoop({ ...host, turn }, task, { signal }, { ...this.runInternals(), throwErrors: true });
       if (result.success) return result.output;
       await Logger.warnAlways(`Agent ${this.name}: stopped before the task was done (${result.completionReason}, ${result.iterations} turns). See agent.lastAutonomyResult.`);
-      const ended = runMarkOf(options)?.log?.turns.slice(-1)[0];
+      const ended = runMarkOf(options)?.turns?.slice(-1)[0];
       if (ended?.stopReason === 'completed') ended.stopReason = 'max_steps';
       return last ?? result.output;
     });
@@ -2171,8 +2171,9 @@ export class Agent {
       };
     }
     const notes: TurnNotes = {};
-    const log = runMarkOf(options)?.log;
+    const { log, turns } = runMarkOf(options) ?? {};
     if (log) onEvent = log.begin(notes, prompt, onEvent);
+    else turns?.push(notes);
     let over = false;
     if (onEvent) {
       const next = onEvent;
@@ -2185,7 +2186,7 @@ export class Agent {
       const run = (events = onEvent) => tracedTurn(this, prompt, events, own, (sink) =>
         bounded(() => this.runTurnUnrecorded(prompt, previousResult, onToken, own, sink, options, toolRounds, printer, notes)),
       ).finally(printer?.end);
-      const agent = { name: this.name, model: this.llm, budget: this._budget };
+      const agent = { name: this.name, model: this.llm, budget: this._budget, meter: log?.meter };
       // Who takes the tokens prints the answer.
       const answer = await Logger.duringRun(onToken ? Logger.withoutAnswers(output.logs) : output.logs, () =>
         output.report || output.file ? runWithOutput(output, agent, onEvent, !onToken, run) : run());
@@ -2266,8 +2267,10 @@ export class Agent {
         const fitted = turn.answerSchema && !turn.answerFits ? await this.fitAnswer(turn, response) : response;
         reflected = await this.applyReflection(turn, fitted, signal);
         // Reflection rewrites as free text. What no longer fits the schema is not an improvement.
+        const said = reflected;
         if (turn.answerSchema && reflected !== fitted) reflected = await this.fitAnswer(turn, reflected).catch(() => fitted);
         if (reflected !== fitted) {
+          if (step) step.said = said;
           printer?.end();
           if (onEvent && turn.transcript.withdrawAnswer()) {
             onEvent({ type: 'retry', reason: turn.reflections[0]?.reflection ?? '', text: turn.transcript.shownText });
@@ -2778,8 +2781,8 @@ export class Agent {
     // Check cache first. previousResult is part of the key: it is substituted
     // into the prompt before the model sees it, so a different chained context
     // is a different call and must miss the cache.
-    const run = async () => {
-      return this.savingFiles(() => this.runRecorded(prompt, previousResult, undefined, signal, undefined, options));
+    const run = async (own = options) => {
+      return this.savingFiles(() => this.runRecorded(prompt, previousResult, undefined, signal, undefined, own));
     };
     if (!this.cache) return run();
     return this.fromCache(this.cacheKeyFor(prompt, previousResult, options, scope?.history), run, prompt, options);
@@ -2787,22 +2790,24 @@ export class Agent {
 
   /** The cached answer, or the one of `run`, which is then cached. */
   private async fromCache(
-    key: string | undefined, run: () => Promise<string>, prompt: string, options?: object, onToken?: (token: string) => void,
+    key: string | undefined, run: (options?: AgentChatOptions) => Promise<string>, prompt: string, options?: AgentChatOptions, onToken?: (token: string) => void,
   ): Promise<string> {
     if (key === undefined) return run();
     const typed = typedOutputOf(options);
-    const cached = this.getCachedResponse(key);
+    const { response: cached, stopReason = 'completed' } = this.getCachedResponse(key) ?? {};
     if (cached && (!typed || await typed.accepts(cached))) {
       // A served cache hit is still what the agent produced this turn, so
       // getResult() must reflect it -- runTurn (which records _lastResult) is
       // skipped on this path, so record it here.
       onToken?.(cached);
-      this.lastStopReason = 'completed';
-      runMarkOf(options)?.log?.turns.push({ prompt, answer: cached, calls: [], cached: true });
+      this.lastStopReason = stopReason;
+      runMarkOf(options)?.log?.turns.push({ prompt, answer: cached, stopReason, calls: [], cached: true });
       return (this._lastResult = cached);
     }
-    const response = await run();
-    this.cacheResponse(key, response);
+    // Not `lastStopReason`: another run of this agent may end meanwhile.
+    const { turns = [] } = runMarkOf(options) ?? {};
+    const response = await run(withRunMark(options, { turns }));
+    this.cacheResponse(key, response, turns[turns.length - 1]?.stopReason);
     return response;
   }
 

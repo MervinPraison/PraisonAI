@@ -18,8 +18,8 @@ Both talk to a real server on 127.0.0.1 that speaks OpenAI chat completions. No 
 | `agent` | Options in the names of the JavaScript package. Of its own: `tools` (names from the runner), `mustSay` (a guardrail that wants this word), `retries`, `parallelTools` |
 | `team` | In place of `agent`: `process` and `agents`; each entry of `ask` is then a task |
 | `ask` | The questions, one after the other, to the same agent. An object holds options for one question |
-| `server` | A request takes the first reply that is left. A reply with `when` waits for a request whose last message contains that text |
-| `expect` | What must have happened. A field that is left out is not compared |
+| `server` | A request takes the first reply that is left. A reply with `when` waits for a request whose last message contains that text. Replies with `together` are sent once all of them have been asked for, so the case fails when the requests come one after the other |
+| `expect` | What must have happened. A field that is left out is not compared. The requests of a `parallel` team stand in the order of its tasks |
 | `wording` | Why a text in `requests` holds `…`, which stands for any text |
 | `differs` | For one language: `why`, and what it does in place of `expect` |
 
@@ -31,7 +31,7 @@ and keeps the exception.
 ## The same everywhere, so not in each case
 
 - The system prompt: each language has its own text around what the user wrote. `system` names what must be in it.
-- `stream`: each language decides by itself. JavaScript sends its default `temperature` of 0.7, Python sends none.
+- `stream`: each language decides by itself.
 - Python writes the result of a tool as JSON, so a text has quotes around it.
 
 ## Adding one

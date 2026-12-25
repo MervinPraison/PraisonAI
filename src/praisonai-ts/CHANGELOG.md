@@ -65,6 +65,9 @@ the answers of agents on GPT-4o, older Claude models, Gemini, Ollama and similar
 - An AI SDK tool whose `execute` is an async generator answers with its last value, not `{}`.
 - A function in `toolFunctions` without a definition gets its values one by one when it has a
   plain parameter for each, as in `tools`: `(city) => ...` got `[object Object]`.
+- A cached answer keeps its stop reason: one that was cut no longer says `completed`.
+- `generateWithTools` returns the last text or the step-limit message when the model's closing
+  answer is empty.
 - `toolSearch` holds back the tools of every MCP server, not only names with `mcp_`.
 - With `learn`, `selfImprove` or a guardrail in words, a cancelled run or `maxExecutionTime`
   also ends the helper request. A finished answer is still returned.

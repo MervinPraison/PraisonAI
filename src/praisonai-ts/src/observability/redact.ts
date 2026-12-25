@@ -12,8 +12,9 @@ const REDACT_KEYS = [
 ].sort((a, b) => b.length - a.length);
 const KEYS = REDACT_KEYS.join('|');
 const SENSITIVE_KEY = new RegExp(KEYS);
+const SCHEME = '(?:Bearer|Basic|Token|Digest)\\s+';
 // An auth scheme is taken together with its value, so that the secret goes and not the word `Bearer`.
-const KEY_VALUE = new RegExp(`(["']?)(${KEYS})(["']?\\s*[:=]\\s*["']?)(?!(?:\\w+\\s+)?\\[REDACTED)(?:(?:Bearer|Basic|Token|Digest)\\s+)?([^"'\\s,}\\]]+)`, 'gi');
+const KEY_VALUE = new RegExp(`(["']?)(${KEYS})(["']?\\s*[:=]\\s*["']?)(?!(?:${SCHEME})?\\[REDACTED)(?:${SCHEME})?([^"'\\s,}\\]]+)`, 'gi');
 const URL_USER = /([a-z0-9+.-]:\/\/)[^/?#\s]+@/gi;
 /** `?key=`, as Google writes it, and signed links. */
 const URL_KEY = /([?&](?:[\w-]*key|sig|signature)=)[^&\s"'#]+/gi;

@@ -11,7 +11,7 @@
  * is added to the public option types and nothing can be sent to a backend.
  */
 import { completeToolRounds } from './features/conversation-window';
-import type { RunLog } from './loop/record';
+import type { RunLog, TurnNotes } from './loop/record';
 import type { SavedTurn } from './loop/saved-turn';
 
 /** How one run differs from an ordinary turn. An empty scope means "do not keep this turn". */
@@ -88,6 +88,8 @@ export interface RunMark {
   silent?: boolean;
   /** Receives what the run does. */
   log?: RunLog;
+  /** Receives what is noted about each turn, also without a `log`. */
+  turns?: TurnNotes[];
 }
 
 // Under a symbol, so that it stays on the copies that a run makes of its options. JSON leaves it out.
@@ -95,7 +97,9 @@ const MARK = Symbol('praisonai.run');
 
 /** A copy of `options` with `mark` added. */
 export function withRunMark<T extends object>(options: T | undefined, mark: RunMark): T {
-  return { ...options, [MARK]: { ...runMarkOf(options), ...mark } } as unknown as T;
+  const marked = { ...options, [MARK]: { ...runMarkOf(options), ...mark } } as unknown as T;
+  const scope = runScopeOf(options);
+  return scope ? withRunScope(marked, scope) : marked;
 }
 
 export function runMarkOf(options: object | undefined): RunMark | undefined {

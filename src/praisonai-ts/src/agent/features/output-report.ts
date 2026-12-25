@@ -10,7 +10,7 @@
 import type { OutputConfig } from '../../config';
 import { redact, redactText } from '../../observability/redact';
 import { Logger } from '../../utils/logger';
-import { metered, newMeter } from '../loop/record';
+import { metered, newMeter, type Meter } from '../loop/record';
 import type { AgentEvent } from '../simple';
 
 interface ReportedAgent {
@@ -18,6 +18,8 @@ interface ReportedAgent {
   model: string;
   /** What its model calls are counted on. */
   budget: object;
+  /** Counts the run that this report is about, when its outcome is asked for. */
+  meter?: Meter;
 }
 
 /** What the `editor` output calls a tool. */
@@ -46,7 +48,7 @@ export async function reportRun(
   run: (onEvent: (event: AgentEvent) => void) => Promise<string>,
 ): Promise<string> {
   const startedAt = Date.now();
-  const meter = newMeter(agent.budget, true);
+  const meter = newMeter(agent.budget, true, agent.meter);
   const { jsonOutput: json, editorOutput: editor, statusTrace: timed } = config;
   const progress = json || editor || config.actionsTrace || timed;
   const line = (text: string) => {

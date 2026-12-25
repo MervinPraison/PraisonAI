@@ -220,8 +220,8 @@ TS-only members: `previousResult`?, `onToken`?, `signal`?, `onEvent`?, `options`
 
 ### `Agent.chat`
 
-- Python: `src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5500`
-- TypeScript: `src/praisonai-ts/src/agent/simple.ts:2680`
+- Python: `src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5514`
+- TypeScript: `src/praisonai-ts/src/agent/simple.ts:2683`
 - Counts: 17 python params: 7 exact, 9 camelCase, 1 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 4 TS-only of 21
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
@@ -249,7 +249,7 @@ TS-only members: `previousResult`?, `options`?, `output`?, `returnOutcome`?
 ### `AgentTeam.start`
 
 - Python: `src/praisonai-agents/praisonaiagents/agents/agents.py:3117`
-- TypeScript: `src/praisonai-ts/src/agent/team.ts:1537`
+- TypeScript: `src/praisonai-ts/src/agent/team.ts:1542`
 - Counts: 3 python params: 2 exact, 1 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 4 TS-only of 7
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
@@ -263,7 +263,7 @@ TS-only members: `options`?, `returnResult`?, `signal`?, `rerun`?
 ### `Handoff.__init__`
 
 - Python: `src/praisonai-agents/praisonaiagents/agent/handoff.py:606`
-- TypeScript: `src/praisonai-ts/src/agent/handoff.ts:525` (ctor `src/praisonai-ts/src/agent/handoff.ts:760`)
+- TypeScript: `src/praisonai-ts/src/agent/handoff.ts:525` (ctor `src/praisonai-ts/src/agent/handoff.ts:764`)
 - Counts: 7 python params: 2 exact, 2 camelCase, 3 alias, 0 flattened, 0 missing; 2 mismatches; 2 waived; 14 TS-only of 22
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |

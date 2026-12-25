@@ -107,7 +107,7 @@ export function teamResultOf(run: TeamRun<TaskState>, error?: string): TeamResul
     ...(task.ranOn !== undefined && { agent: task.ranOn }),
     status: task.status,
     result: task.result ?? '',
-    ...(task.value !== undefined && { value: task.value }),
+    ...((task.value !== undefined || 'value' in Object(task.task?.result)) && { value: task.value }),
     ...(task.error !== undefined && { error: task.error }),
     ...(task.task?.nonFatalErrors.length && { warnings: [...task.task.nonFatalErrors] }),
   }));

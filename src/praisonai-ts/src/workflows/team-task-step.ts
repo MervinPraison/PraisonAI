@@ -45,6 +45,6 @@ export async function runTeamTask(
     throw new Error(outcome?.error ?? result?.error ?? `Task ${outcome?.name ?? task.name} ${outcome?.status ?? 'did not run'}`);
   }
   if (task.outputVariable) context.set(task.outputVariable, outcome.result);
-  onValue?.(outcome.value);
+  if ('value' in outcome) onValue?.(outcome.value);
   return outcome.result;
 }

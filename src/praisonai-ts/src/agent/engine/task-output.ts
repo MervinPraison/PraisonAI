@@ -132,16 +132,17 @@ export function buildTaskOutput(task: Task, raw: string, agentName = 'Agent'): T
  * {@link buildTaskOutput}, with the checked answer as `value` when the task has a
  * schema. An agent has made its answer fit already; what a `handler` or a guardrail
  * wrote may not, and is then a non-fatal error. So is JSON with other words around it:
- * who reads the text or the output file could not parse it.
+ * who reads the text or the output file could not parse it. `agent` had the task, when
+ * the task does not name one.
  */
-export async function checkedTaskOutput(task: Task, raw: string, agentName?: string): Promise<TaskOutput> {
+export async function checkedTaskOutput(task: Task, raw: string, agentName?: string, agent: unknown = task.agent): Promise<TaskOutput> {
     const before = task.nonFatalErrors.length;
     const output = buildTaskOutput(task, raw, agentName);
     const schema = task.outputJson ?? task.outputPydantic;
     if (!isSchema(schema)) return output; // `outputJson: true` asks for JSON of any form
     const [{ TypedOutput }, { outOfResponseTemplate }] = await Promise.all([import('../loop/typed-output'), import('../features/templates')]);
     try {
-        const { _templates: templates } = (task.agent ?? {}) as { _templates?: TemplateConfig };
+        const { _templates: templates } = (agent ?? {}) as { _templates?: TemplateConfig };
         const typed = new TypedOutput(schema, templates);
         const text = outOfResponseTemplate(templates, raw);
         if (wholeJson(text) !== undefined) {
@@ -199,7 +200,7 @@ export function readValue(task: Task, answers: readonly TaskAnswer[]): any {
         throw new Error(`${name} has no answer: ${why}`);
     }
     if ((task.outputJson ?? task.outputPydantic) == null) return answer.result ?? answer.output;
-    if (answer.value === undefined) {
+    if (!('value' in answer)) { // a schema may make `undefined` of an answer
         const why = isSchema(task.outputJson ?? task.outputPydantic) ? answer.warnings?.join('; ') ?? ''
             : 'Its `output` is no schema: give a zod schema such as z.object({ ... }), another Standard Schema or a JSON Schema.';
         throw new Error(`${name} has no checked answer. ${why}`.trim());

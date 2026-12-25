@@ -235,6 +235,31 @@ describe.each(Object.keys(ways))('%s', (way) => {
     expect(error).toMatchObject({ provider: used.provider, modelName: used.model, message: expect.stringMatching(shown) });
   });
 
+  // Claude and Gemini are asked for JSON, where a lone text is an empty answer.
+  it.each([
+    ['text/plain', `Not for ${ODD_KEY}`],
+    ...(way.startsWith('OpenAI') ? [['application/json', `"Not for ${ODD_KEY}"`]] : []),
+  ])('status 200 with a text (%s) is an error with the same words as other errors', async (type, body) => {
+    const error = await failure(calls.generateText(withKey(used.client, { fetch: async () => new Response(body, { headers: { 'content-type': type } }) })));
+    expect(error).toBeInstanceOf(LLMError);
+    expect(printed(error)).not.toContain(ODD_KEY);
+    if (!way.startsWith('AI SDK')) expect(error.message).toContain('Not for [REDACTED]');
+  });
+
+  if (way.startsWith('OpenAI')) it('the part of a long text that is shown has the same words too', async () => {
+    const error = await failure(calls.generateText(withKey(used.client, { fetch: async () => new Response(`${'x'.repeat(185)}${ODD_KEY}`) })));
+    expect(printed(error)).not.toContain(ODD_KEY.slice(0, 8));
+  });
+
+  if (way.startsWith('OpenAI')) {
+    it.each([['rate_limit_exceeded', 429], ['server_error', 500], ['server_is_overloaded', 503]])('status 200 with the error %s is tried again', async (code, status) => {
+      server.setScript(() => ({ body: { error: { code, message: 'Not now' } } }));
+      const error = await failure(calls.generateText(used.client(undefined, { maxRetries: 1 })));
+      expect(error).toMatchObject({ status, isRetryable: true, message: expect.stringContaining('Not now') });
+      expect(server.requests).toHaveLength(2);
+    });
+  }
+
   // The packages of the AI SDK read the stream themselves, and drop what is no event.
   if (!way.startsWith('AI SDK')) {
     it.each([

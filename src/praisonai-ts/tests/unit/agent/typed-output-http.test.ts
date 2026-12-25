@@ -271,6 +271,13 @@ it.each([
   expect(a.lastAutonomyResult).toMatchObject({ completionReason: 'promise', iterations: 1 });
 });
 
+it('an autonomous run hears the completion promise in the answer that reflection wrote', async () => {
+  serve([{ text: '{"name":"A","age":1}' }, { text: '{"reflection":"meh","satisfactory":"no"}' }, { text: `${ADA} <promise>DONE</promise>` }, { text: '{"reflection":"good","satisfactory":"yes"}' }]);
+  const a = agent({ autonomy: { mode: 'iterative', maxIterations: 1, completionPromise: 'DONE' }, reflection: { minIterations: 1, maxIterations: 2 }, stream: false });
+  expect(await a.start('x', { output: Person })).toEqual(ada);
+  expect(a.lastAutonomyResult).toMatchObject({ completionReason: 'promise', iterations: 1 });
+});
+
 it('takes jsonSchema() of the AI SDK, for the call and for the Agent', async () => {
   serve(() => ({ text: ADA }));
   const schema = jsonSchema<{ age: number }>(json as any);

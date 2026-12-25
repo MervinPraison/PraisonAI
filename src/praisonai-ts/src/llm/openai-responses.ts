@@ -13,7 +13,7 @@
 
 import { APIError } from 'openai/core/error';
 import { toModelError, type AskedModel } from './model-error';
-import { askedFor, askedOf, notAnAnswer, type ChatClient } from './openai-fetch';
+import { askedBy, notAnAnswer, type ChatClient } from './openai-fetch';
 import type { LLMError } from '../errors-base';
 import { withOpenAISettings } from './openai-settings';
 import { notYetHonoured } from '../utils/parity-notice';
@@ -29,10 +29,11 @@ export async function createResponse(client: ChatClient, params: Fields, options
   let kept = outputOf.get(client);
   if (!kept) outputOf.set(client, kept = new KeptOutput());
   const body = { ...toResponsesFields(fields), input: toInput(messages, kept), store: false };
-  const answer = await client.responses!.create(body, options);
-  const asked = askedFor.get(answer) ?? askedOf(client.baseURL, params.model);
+  const request = client.responses!.create(body, options);
+  const answer = await request;
+  const asked = askedBy(request, client, params.model);
   if (params.stream) return toChunks(await started(answer, asked), kept, asked);
-  if (!answer?.output && !answer?.status) throw notAnAnswer(answer, client, params.model);
+  if (!answer?.output && !answer?.status) throw notAnAnswer(answer, asked);
   if (answer.error || answer.status === 'failed') throw failure(answer.error, asked);
   kept.keep(answer);
   return Object.defineProperty(toCompletion(answer), '_request_id', { value: answer._request_id, enumerable: false });

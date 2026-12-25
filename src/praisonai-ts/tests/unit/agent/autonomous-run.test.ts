@@ -53,6 +53,18 @@ describe('runAutonomous', () => {
     expect(server.requests[3].messages).toHaveLength(1 + 3 * 2 + 1);
   });
 
+  it('does not hear the promise in an answer that reflection replaced', async () => {
+    let written = 0;
+    await serve(({ messages }) => {
+      const asked = [...messages].reverse().find((m: any) => m.role === 'user').content;
+      if (/Reflect on your/.test(asked)) return { text: `{"reflection":"meh","satisfactory":"${written === 2 ? 'no' : 'yes'}"}` };
+      return { text: [`v1`, 'Ready. <promise>X</promise>', 'Not ready.', 'Now. <promise>X</promise>'][written++] };
+    });
+    const a = agent({ reflection: { minIterations: 1, maxIterations: 2 } });
+    expect(await a.runAutonomous(TASK, { completionPromise: 'X', maxIterations: 5 }))
+      .toMatchObject({ success: true, completionReason: 'promise', iterations: 3, output: 'Now. <promise>X</promise>' });
+  });
+
   it('with a promise, "done" is not enough', async () => {
     await serve((_, i) => ({ text: `All done, task completed ${i}` }));
     const result = await agent().runAutonomous(TASK, { completionPromise: 'X', maxIterations: 3 });

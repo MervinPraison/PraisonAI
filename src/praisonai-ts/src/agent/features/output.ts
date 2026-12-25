@@ -8,6 +8,7 @@ import { OUTPUT_PRESETS, type OutputConfig } from '../../config';
 import { getEnv } from '../../llm/openaiClientOptions';
 import { isSchemaObject, looksLikeJsonSchema } from '../../schema/to-json-schema';
 import type { RunLogs } from '../../utils/logger';
+import type { Meter } from '../loop/record';
 
 const MODES = Object.keys(OUTPUT_PRESETS);
 
@@ -101,7 +102,7 @@ export function withOutputSettings<T extends Settings & { output?: unknown }>(co
 /** Run one turn with what `output` adds to it: progress lines, and saving the answer. */
 export async function runWithOutput<E>(
   output: AgentOutput,
-  agent: { name: string; model: string; budget: object },
+  agent: { name: string; model: string; budget: object; meter?: Meter },
   onEvent: ((event: E) => void) | undefined,
   showAnswer: boolean,
   run: (onEvent?: (event: E) => void) => Promise<string>,

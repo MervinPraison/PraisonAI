@@ -15,9 +15,9 @@ import { Logger } from '../../utils/logger';
 import { throwIfCancelled, untilAborted } from '../cancelled';
 import { createAsyncStore, type AsyncStore } from '../run-scope';
 import { resolveSelfImprove as resolveOption } from './self-improve-option';
-import type { SelfImproveConfig, SkillProposal, SkillReviewPolicy, SkillReviewTrajectory } from './self-improve-option';
+import type { SelfImproveConfig as ReviewConfig, SelfImproveMode, SkillProposal, SkillReviewPolicy, SkillReviewTrajectory } from './self-improve-option';
 
-export type { SelfImproveConfig, SelfImproveMode, SkillProposal, SkillReviewPolicy, SkillReviewTrajectory } from './self-improve-option'; // for 1.13.0's deep imports
+export type { SelfImproveMode, SkillProposal, SkillReviewPolicy, SkillReviewTrajectory } from './self-improve-option'; // for 1.13.0's deep imports
 
 /**
  * Python `DefaultSkillReviewPolicy`: review only when the session did real
@@ -114,7 +114,7 @@ type AskForSkill = (prompt: string, tool: typeof SKILL_MANAGE_TOOL, signal?: Abo
  * task that produced it. Failures are reported through `onError`.
  */
 async function reviewOnce(
-  agent: object, config: SelfImproveConfig, trajectory: SkillReviewTrajectory, ask: AskForSkill, onError: (error: unknown) => void,
+  agent: object, config: ReviewConfig, trajectory: SkillReviewTrajectory, ask: AskForSkill, onError: (error: unknown) => void,
   signal?: AbortSignal,
 ): Promise<SkillProposal[]> {
   const policy: SkillReviewPolicy = config.policy ?? new DefaultSkillReviewPolicy();
@@ -168,7 +168,7 @@ async function withinReview(agent: object, work: () => Promise<void>): Promise<v
 /** Review a finished run: before its answer is given, unless `signal` aborts, or beside what comes next (`background`). */
 export async function reviewRun(
   agent: { name: string },
-  config: SelfImproveConfig,
+  config: ReviewConfig,
   trajectory: SkillReviewTrajectory,
   ask: AskForSkill,
   done: (proposals: SkillProposal[]) => void,
@@ -181,15 +181,22 @@ export async function reviewRun(
   if (config.mode !== 'background') await review;
 }
 
+/** 1.13.0's type, for its deep imports. */
+export interface SelfImproveConfig {
+  enabled: boolean;
+  mode: SelfImproveMode;
+  policy: SkillReviewPolicy;
+}
+
 /** 1.13.0's `resolveSelfImprove`, for its deep imports: always an object, with a policy. */
-export function resolveSelfImprove(...option: Parameters<typeof resolveOption>): Required<SelfImproveConfig> & { enabled: boolean } {
+export function resolveSelfImprove(...option: Parameters<typeof resolveOption>): SelfImproveConfig {
   const config = resolveOption(...option);
   return { enabled: config !== undefined, mode: config?.mode ?? 'inline', policy: config?.policy ?? new DefaultSkillReviewPolicy() };
 }
 
 /** 1.13.0's `runSkillReviewTurn`, for its deep imports. */
 export async function runSkillReviewTurn(
-  config: SelfImproveConfig & { enabled: boolean }, trajectory: SkillReviewTrajectory, askModel: AskForSkill, onError: (error: unknown) => void = () => {},
+  config: SelfImproveConfig, trajectory: SkillReviewTrajectory, askModel: AskForSkill, onError: (error: unknown) => void = () => {},
 ): Promise<SkillProposal[]> {
   return config.enabled ? reviewOnce({}, config, trajectory, askModel, onError) : [];
 }

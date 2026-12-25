@@ -26,9 +26,10 @@ interface TurnLog extends TurnNotes {
 }
 
 /** The turns of one run: one, or several with `planning` or an iterative `autonomy`. */
-function newRunLog() {
+function newRunLog(meter: Meter) {
   const turns: TurnLog[] = [];
   return {
+    meter,
     turns,
     /** A turn begins, and `notes` are kept about it. Returns the event sink to use in place of `onEvent`. */
     begin(notes: TurnNotes, prompt: string, onEvent?: (event: AgentEvent) => void): (event: AgentEvent) => void {
@@ -96,11 +97,11 @@ function messagesOf({ prompt, turn, answer }: TurnLog): AgentMessage[] {
 
 // ------------------------------------------------------------------------ usage
 
-interface Meter extends AgentCostSummary {
+export interface Meter extends AgentCostSummary {
   budget: object;
   /** Count only the calls of the agent itself. */
   ownOnly?: boolean;
-  /** The run that this one is part of, such as a tool that runs an agent. */
+  /** The meter that this one is within: of a run whose tool runs an agent, or of the outcome of the same run. */
   parent?: Meter;
 }
 
@@ -109,7 +110,7 @@ let current: AsyncStore<Meter> | null | undefined;
 const open = new Set<Meter>();
 
 /** A meter for the model calls of one run. */
-export const newMeter = (budget: object, ownOnly?: boolean): Meter => ({ budget, ownOnly, tokensIn: 0, tokensOut: 0, cost: 0, llmCalls: 0 });
+export const newMeter = (budget: object, ownOnly?: boolean, parent?: Meter): Meter => ({ budget, ownOnly, parent, tokensIn: 0, tokensOut: 0, cost: 0, llmCalls: 0 });
 
 function count(meter: Meter, tokensIn: number, tokensOut: number, cost: number): void {
   meter.tokensIn += tokensIn;
@@ -128,8 +129,9 @@ export async function metered<T>(meter: Meter, run: () => Promise<T>): Promise<T
         return;
       }
       const own = [...open].filter((one) => one.budget === budget);
-      // Not known is better than wrong.
-      for (const one of own) count(one, ...(own.length === 1 ? used : [NaN, NaN, NaN] as const));
+      // Not known is better than wrong, when there is more than one run.
+      const known = own.filter((one) => !one.parent).length === 1;
+      for (const one of own) count(one, ...(known ? used : [NaN, NaN, NaN] as const));
     });
   }
   if (current) {
@@ -163,8 +165,8 @@ function reasonOf(error: unknown, stopped: StopReason | undefined): [TerminalRea
 
 /** `run`, and what it did and how it ended in place of its answer or its error. */
 export async function recordRun<T>(budget: object, run: (log: RunLog) => Promise<T>): Promise<EndedRun<T>> {
-  const log = newRunLog();
   const meter = newMeter(budget);
+  const log = newRunLog(meter);
   const began = Date.now();
   let ended: { output: T } | { error: unknown };
   try {

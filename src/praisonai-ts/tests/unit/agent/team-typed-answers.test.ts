@@ -231,6 +231,60 @@ describe('a team', () => {
     }
   });
 
+  it('gives a value that is undefined, and still none for a wrong answer', async () => {
+    const Name = z.string().max(5).transform((name) => (name === 'none' ? undefined : name));
+    const task = (answer: unknown, over: object = {}) => new Task({ name: 'who', description: 'd', handler: () => answer, output: Name, ...over });
+    const [none, wrong, skipped] = [task('none'), task('nobody'), task('none', { shouldRun: () => false })];
+    const result = await new AgentTeam({ agents: [], tasks: [none, wrong, skipped], ...quiet }).start(undefined, { returnResult: true });
+    expect([none.value, none.valueIn(result)]).toEqual([undefined, undefined]);
+    for (const each of [wrong, skipped]) {
+      expect(() => each.value).toThrow('has no checked answer');
+      expect(() => each.valueIn(result)).toThrow('has no checked answer');
+    }
+    const step = task('none');
+    expect(step.valueIn(await new AgentFlow({ steps: [step] }).run('x'))).toBeUndefined();
+  });
+
+  it.each([[true], [false]])('finishes nothing once it is cancelled in the check of an answer (guardrail: %s)', async (guarded) => {
+    let open!: () => void;
+    const held = new Promise<void>((resolve) => { open = resolve; });
+    const stop = new AbortController();
+    const late = jest.fn(() => [true, 'x'] as [boolean, string]);
+    const Held = z.string().refine(async () => { stop.abort(); await held; return true; });
+    const task = new Task({
+      description: 'd', handler: () => 'x', output: Held, onTaskComplete: late, guardrail: guarded ? late : undefined,
+    });
+    const error: any = await new AgentTeam({ agents: [], tasks: [task], onTaskComplete: late, ...quiet } as any)
+      .start(undefined, { signal: stop.signal }).catch((thrown) => thrown);
+    open();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(error.teamResult).toMatchObject({ status: 'cancelled', tasks: [{ status: 'cancelled' }] });
+    expect(() => task.value).toThrow('it is cancelled');
+    expect(late).not.toHaveBeenCalled();
+  });
+
+  it('takes the answer out of the response template of a member that the team chose', async () => {
+    await serve(() => ({ text: '42' }));
+    const wrapped = () => member('ANN', { templates: { response: 'Answer: {response}!' } });
+    for (const guardrail of [undefined, () => true as const]) {
+      const task = new Task({ description: 'Count', output: z.number(), guardrail });
+      await new AgentTeam({ agents: [wrapped()], tasks: [task], ...quiet }).start();
+      expect(task.value).toBe(42);
+    }
+  });
+
+  it('checks an answer against a JSON Schema that only has limits', async () => {
+    const task = (output: object, answer: object) => new Task({ description: 'd', handler: () => answer, output });
+    const closed = { additionalProperties: false };
+    const needs = { required: ['a'] };
+    await serve(() => ({ text: '{"a":2}' }));
+    const right = [task(closed, {}), task(needs, { a: 1 }), new Task({ description: 'd', agent: member('ANN'), output: needs })];
+    const wrong = [task(closed, { a: 1 }), task(needs, {})];
+    await new AgentTeam({ agents: [], tasks: [...right, ...wrong], ...quiet }).start();
+    expect(right.map(({ value }) => value)).toEqual([{}, { a: 1 }, { a: 2 }]);
+    for (const each of wrong) expect(() => each.value).toThrow('has no checked answer');
+  });
+
   it('asks again when the model refused', async () => {
     const refusal = { body: { id: 'm', type: 'message', role: 'assistant', model: 'claude', content: [], stop_reason: 'refusal', usage: { input_tokens: 1, output_tokens: 1 } } };
     const claude = () => member('BEN', { llm: { model: 'anthropic/claude-sonnet-5-5', baseURL: server.url, apiKey: 'test' }, stream: false });
@@ -291,6 +345,22 @@ describe('a team', () => {
       expect(server.requests.length - before).toBe(1);
       expect([facts.value.topic, draft.valueIn(result).words, review.valueIn(result).on]).toEqual(['tea', 100, day]);
       expect(result.tasks[1].value).toEqual({ title: 'Tea', words: 100 });
+    });
+
+    it('keeps the answer of a member that has a response template', async () => {
+      await serve(() => ({ text: '42' }));
+      const count = () => new Task({ name: 'count', description: 'Count', output: z.number() });
+      const team = (task: ReturnType<typeof count>) => new AgentTeam({
+        agents: [new Agent({ instructions: 'Count', verbose: false, templates: { response: 'Answer: {response}!' } })], tasks: [task], ...quiet,
+      });
+      const first = team(count());
+      await first.start();
+      await first.saveSessionState('typed');
+      const again = count();
+      const second = team(again);
+      await second.restoreSessionState('typed');
+      await second.start();
+      expect([again.value, server.requests.length]).toEqual([42, 1]);
     });
 
     it('runs a task again whose schema has changed', async () => {

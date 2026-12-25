@@ -18,6 +18,9 @@ const TOOL_TURN: ScriptedReply[] = [
 ];
 const outcome = { returnOutcome: true } as const;
 
+// Node 18 has AsyncLocalStorage, but not this way to reach it. The tests of runs "without it" take it away.
+(process as any).getBuiltinModule ??= (name: string) => jest.requireActual(`node:${name}`);
+
 let server: ModelServer;
 let stdout: jest.SpyInstance;
 beforeEach(async () => {
@@ -264,6 +267,27 @@ describe('returnOutcome', () => {
     }
   });
 
+  it('knows the usage of a run that also reports it, without AsyncLocalStorage', async () => {
+    const { getBuiltinModule } = process as any;
+    (process as any).getBuiltinModule = undefined;
+    try {
+      await jest.isolateModulesAsync(async () => {
+        const { Agent: Fresh } = await import('../../../src/agent/simple');
+        server.setScript(() => ({ text: 'Hi.', usage, delayMs: 10 }));
+        const agent = new Fresh({ instructions: 'x', llm: 'gpt-4o-mini', apiKey: 'test', baseURL: server.url, stream: false, output: 'json' });
+        const reported = () => (console.log as jest.Mock).mock.calls.map(([line]) => JSON.parse(line)).filter(({ event }) => event === 'agent_end').map((end) => end.tokens_in);
+        expect((await agent.chat('one', outcome)).usage).toMatchObject(ONE_CALL);
+        expect(reported()).toEqual([100]);
+        // Two runs are still not told apart.
+        const runs = await Promise.all(['two', 'three'].map((text) => agent.chat(text, outcome)));
+        expect(runs.map((run) => run.usage.tokensIn)).toEqual([NaN, NaN]);
+        expect(reported()).toEqual([100, null, null]);
+      });
+    } finally {
+      (process as any).getBuiltinModule = getBuiltinModule;
+    }
+  });
+
   it('counts what a handoff cost, whose steps are its own', async () => {
     const spec = agentWith({ name: 'Spec', instructions: 'SPEC' });
     const triage = agentWith({ name: 'Triage', instructions: 'TRIAGE', handoffs: [spec] }, ({ body, toolMessages }) => (
@@ -297,6 +321,22 @@ describe('returnOutcome', () => {
     expect(run.messages).toEqual([{ role: 'user', content: 'hi' }, { role: 'assistant', content: 'first' }]);
     expect(server.requests).toHaveLength(1);
     expect(agent.lastStopReason).toBe('completed');
+  });
+
+  it.each(['run', 'chat'])('a cached answer that was cut still says so (%s)', async (how) => {
+    const agent: any = agentWith({ cache: true }, ({ body }) => (question(body) === 'hi' ? { text: 'Once upon', finish: 'length', usage } : { text: 'Fine.', usage }));
+    // Another run of the agent ends well at the same time.
+    await Promise.all([agent[how]('hi'), agent[how]('other')]);
+    expect(await agent[how]('hi', outcome)).toMatchObject({ succeeded: false, reason: 'length_truncated', text: 'Once upon', usage: { llmCalls: 0 } });
+    expect(agent.lastStopReason).toBe('length_truncated');
+    expect(await agent[how]('other', outcome)).toMatchObject({ succeeded: true, reason: 'completed' });
+    expect(server.requests).toHaveLength(2);
+  });
+
+  it('a cached answer of an autonomous run that did not finish says so', async () => {
+    const agent = agentWith({ cache: true, autonomy: { mode: 'iterative', completionPromise: 'DONE', maxIterations: 1 } } as any, () => ({ text: 'Working.', usage }));
+    await agent.run('go');
+    expect(await agent.run('go', outcome)).toMatchObject({ stopReason: 'max_steps', text: 'Working.', usage: { llmCalls: 0 } });
   });
 
   it('counts the request that puts the answer into a schema as a step', async () => {

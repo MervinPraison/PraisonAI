@@ -816,10 +816,10 @@ export class Task<TValue = any> {
      */
     get value(): TValue {
         const { result, status, nonFatalErrors: warnings } = this;
-        const output = typeof result === 'object' ? result : { raw: result, value: undefined };
+        const output = typeof result === 'object' ? result : { raw: result };
         const error = status === TASK_STATUS.NOT_STARTED && !this.loopOver && !this.inputFile
             ? 'it is not started. Run it with an AgentTeam or an AgentFlow: agent.execute(task) only gives the text back' : undefined;
-        return readValue(this, [{ status, result: output?.raw, value: output?.value, error, warnings }]);
+        return readValue(this, [{ ...output, status, result: output?.raw, error, warnings }]);
     }
 
     /** {@link Task.value} in what one run returned: a team with `returnResult: true`, or an `AgentFlow`. */

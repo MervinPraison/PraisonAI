@@ -38,7 +38,7 @@
     "name": "tasks at the same time",
     "team": {"process": "parallel", "agents": [{"name": "Ann", "instructions": "You are Ann."}, {"name": "Bob", "instructions": "You are Bob."}]},
     "ask": ["Find a title", "Write a line"],
-    "server": [{"when": "Find a title", "text": "The Sea"}, {"when": "Write a line", "text": "Waves."}],
+    "server": [{"when": "Find a title", "text": "The Sea", "together": true}, {"when": "Write a line", "text": "Waves.", "together": true}],
     "expect": {
       "results": ["The Sea", "Waves."],
       "order": ["request", "request"],

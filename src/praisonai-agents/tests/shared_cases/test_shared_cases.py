@@ -2,6 +2,7 @@
 
 The cases and what their fields mean: src/praisonai-ts/tests/shared-cases/README.md.
 """
+import asyncio
 import json
 import logging
 import os
@@ -114,8 +115,10 @@ def run_team(case, server, trace):
              async_execution=team["process"] == "parallel")
         for n, text in enumerate(case["ask"])
     ]
-    process = "sequential" if team["process"] == "parallel" else team["process"]
-    AgentTeam(agents=agents, tasks=tasks, process=process).start()
+    if team["process"] == "parallel":  # start() runs such tasks one after the other
+        asyncio.run(AgentTeam(agents=agents, tasks=tasks).astart())
+    else:
+        AgentTeam(agents=agents, tasks=tasks, process=team["process"]).start()
     return [task.result.raw if task.result else None for task in tasks]
 
 
@@ -174,6 +177,8 @@ def run_case(case):
             for question in case["ask"]:
                 seen["results"].append(ask(agent, question))
                 seen["stopReasons"].append(agent.last_stop_reason)
+        if case.get("team", {}).get("process") == "parallel":  # they may arrive in any order
+            server.bodies.sort(key=lambda body: [text in str(body["messages"]) for text in case["ask"]].index(True))
         system = [m["content"] for body in server.bodies for m in body["messages"][:1] if m["role"] == "system"]
         return {**seen, "requests": [shown(body) for body in server.bodies], "order": trace}, system
     finally:
@@ -194,6 +199,7 @@ def fits(expected, seen):
 @pytest.fixture(autouse=True)
 def quiet(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     monkeypatch.setenv("OPENAI_API_KEY", "shared-case")
     monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:9/v1")
     monkeypatch.setenv("PRAISONAI_TELEMETRY", "false")

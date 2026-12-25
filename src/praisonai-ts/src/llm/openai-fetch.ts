@@ -13,7 +13,7 @@ import { timerDelay } from '../utils/timers';
 import { setHidden } from '../utils/hidden';
 import { getEnv, isBrowserLikeRuntime, isOpenAIHost } from './openaiClientOptions';
 import type { LLMError } from '../errors-base';
-import { checkHeaders, jsonOrText, noAnswer, readJson, statusIn, toModelError, type AskedModel } from './model-error';
+import { checkHeaders, jsonOrText, noAnswer, readJson, statusIn, toModelError, withoutSecrets, type AskedModel } from './model-error';
 import { addOtherText, readLines } from './sse';
 
 /**
@@ -90,7 +90,14 @@ export class OpenAIFetchClient implements ChatClient {
   }
 
   /** The answer, or a {@link ChatStream} when `params.stream` is set. */
-  async post(path: string, params: any, options: RequestOptions = {}): Promise<any> {
+  post(path: string, params: any, options: RequestOptions = {}): Promise<any> {
+    const asked = askedOf(this.baseURL, params.model);
+    const answer = this.ask(path, params, options, asked);
+    askedFor.set(answer, asked);
+    return answer;
+  }
+
+  private async ask(path: string, params: any, options: RequestOptions, asked: AskedModel): Promise<any> {
     const headers = joinHeaders(
       this.defaults,
       { authorization: `Bearer ${await this.apiKey()}` },
@@ -101,7 +108,7 @@ export class OpenAIFetchClient implements ChatClient {
     const body = JSON.stringify(params);
     if (options.signal?.aborted) throw new APIUserAbortError();
 
-    const asked = { ...askedOf(this.baseURL, params.model), headers };
+    asked.headers = headers;
     const link = linkAbortSignal(options.signal);
     let streaming = false;
     try {
@@ -110,7 +117,6 @@ export class OpenAIFetchClient implements ChatClient {
       if (!response.ok) throw await statusError(response);
       const answer = params.stream ? new ChatStream(response, link, asked) : await readAnswer(response, this.baseURL);
       streaming = Boolean(params.stream);
-      if (typeof answer === 'object' && answer) askedFor.set(answer, asked);
       return answer;
     } catch (error) {
       throw options.signal?.aborted ? error : toModelError(error, asked);
@@ -189,7 +195,7 @@ export class ChatStream implements AsyncIterable<any> {
       // [DONE] may come without its empty line. Any other event was cut off.
       if (data.startsWith('[DONE]')) this.endedWithDone = true;
       complete = true;
-      if (!started && other) throw unexpected(jsonOrText(other), this.asked, this.response.headers);
+      if (!started && other) throw notAnAnswer(jsonOrText(other), this.asked, this.response.headers);
     } catch (error) {
       // The reader of the chunks knows its own signal.
       if (!this.link.signal.aborted) throw toModelError(error, this.asked);
@@ -201,7 +207,7 @@ export class ChatStream implements AsyncIterable<any> {
 
   private parse(data: string): any {
     const chunk = JSON.parse(data);
-    if (chunk?.error) throw unexpected(chunk, this.asked, this.response.headers);
+    if (chunk?.error) throw notAnAnswer(chunk, this.asked, this.response.headers);
     return chunk;
   }
 }
@@ -210,8 +216,12 @@ export class ChatStream implements AsyncIterable<any> {
 export const askedOf = (baseURL: string, model: string): AskedModel =>
   ({ provider: isOpenAIHost(baseURL) ? 'openai' : 'openai-compatible', model, url: baseURL });
 
-/** Whom an answer came from, with the headers of its request: they say which keys to keep out of an error that is found in it. */
-export const askedFor = new WeakMap<object, AskedModel>();
+/** Whom each request asks, by its promise, with its headers: they say which keys to keep out of an error that is found in the answer. */
+const askedFor = new WeakMap<object, AskedModel>();
+
+/** Whom `request`, a promise of `client`, asks. */
+export const askedBy = (request: any, { baseURL }: ChatClient, model: string): AskedModel =>
+  askedFor.get(request) ?? askedOf(baseURL, model);
 
 function requestURL(baseURL: string, path: string, query: Record<string, string | undefined> = {}): string {
   const url = new URL(baseURL.replace(/\/$/, '') + path);
@@ -252,17 +262,16 @@ async function readAnswer(response: Response, baseURL: string): Promise<any> {
   return Object.defineProperty(answer, '_request_id', { value: response.headers.get('x-request-id'), enumerable: false });
 }
 
-/** The error for what came with status 200 and is no answer: a page of another server, or a failure that a gateway passes on. */
-export const notAnAnswer = (answer: any, { baseURL }: ChatClient, model: string): LLMError =>
-  unexpected(answer, askedFor.get(answer) ?? askedOf(baseURL, model));
-
-/** The same for what came whole or in a stream. `headers` may say how long to wait. */
-function unexpected(answer: any, asked: AskedModel, headers = new Headers()): LLMError {
+/**
+ * The error for what came with status 200, whole or in a stream, and is no answer: a page of
+ * another server, or a failure that a gateway passes on. `headers` may say how long to wait.
+ */
+export function notAnAnswer(answer: any, asked: AskedModel, headers = new Headers()): LLMError {
   const error = answer?.error;
   const status = error && statusIn(error);
   if (status) return toModelError(APIError.generate(status, { error }, undefined, headers), asked);
   const message = error ? undefined
     : answer?.choices || answer?.output ? 'The server sent its answer in one piece instead of as a stream. Set stream: false.'
-    : noAnswer(typeof answer === 'string' ? answer : JSON.stringify(answer), asked.url);
+    : noAnswer(withoutSecrets(typeof answer === 'string' ? answer : JSON.stringify(answer) ?? '', asked.headers), asked.url);
   return toModelError(new APIError(undefined, error, message, headers), asked);
 }
