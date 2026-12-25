@@ -1,8 +1,11 @@
+# praisonai: skip=true
 """OpenRouter video generation via VideoAgent.
 
 Requires OPENROUTER_API_KEY. Optionally set OPENROUTER_REFERER and
 OPENROUTER_APP_TITLE for OpenRouter dashboard attribution.
 
+LiteLLM has no video backend for OpenRouter yet (checked up to 1.115), so today
+this ends in a ValueError. replicate/, fal_ai/ and dashscope/ models work.
 The openrouter/ prefix is required so the request routes to OpenRouter.
 Discover exact model ids at https://openrouter.ai/api/v1/videos/models.
 """

@@ -18,9 +18,10 @@ import os
 import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass
 
 from .schema_provider import rag_schema_provider
+from .unified_schema import build_knowledge_config
 
 logger = logging.getLogger(__name__)
 
@@ -62,26 +63,7 @@ class RAGCliConfig:
     
     def to_knowledge_config(self) -> Dict[str, Any]:
         """Convert to knowledge config dict."""
-        from praisonai_code.cli.configuration.paths import get_knowledge_store_path
-
-        path = self.vector_store_path or get_knowledge_store_path(self.collection)
-        
-        config = {
-            "vector_store": {
-                "provider": self.vector_store_provider,
-                "config": {
-                    "collection_name": self.collection,
-                    "path": path,
-                }
-            }
-        }
-        
-        if self.hybrid:
-            config["retrieval"] = {
-                "strategy": "hybrid",
-            }
-        
-        return config
+        return build_knowledge_config(self)
     
     def to_rag_config_dict(self) -> Dict[str, Any]:
         """Convert to RAGConfig dict."""
@@ -193,24 +175,7 @@ def merge_configs(
     Returns:
         Merged configuration dict
     """
-    result = defaults.copy()
-    
-    # Apply file config (lowest priority after defaults)
-    for key, value in file_config.items():
-        if value is not None:
-            result[key] = value
-    
-    # Apply env config (higher priority)
-    for key, value in env_config.items():
-        if value is not None:
-            result[key] = value
-    
-    # Apply CLI config (highest priority)
-    for key, value in cli_config.items():
-        if value is not None:
-            result[key] = value
-    
-    return result
+    return rag_schema_provider.merge_with_precedence(cli_config, env_config, file_config, defaults)
 
 
 def load_cli_config(
@@ -228,22 +193,7 @@ def load_cli_config(
         RAGCliConfig instance with merged configuration
     """
     # Start with defaults
-    defaults = {
-        "collection": "default",
-        "top_k": 5,
-        "hybrid": False,
-        "rerank": False,
-        "min_score": 0.0,
-        "include_citations": True,
-        "max_context_tokens": 4000,
-        "vector_store_provider": "chroma",
-        "vector_store_path": None,
-        "host": "127.0.0.1",
-        "port": 8080,
-        "openai_compat": False,
-        "model": None,
-        "verbose": False,
-    }
+    defaults = asdict(RAGCliConfig())
     
     # Load from config file
     file_config = {}

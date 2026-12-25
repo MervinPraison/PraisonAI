@@ -784,6 +784,34 @@ class TestCapabilitiesModuleImports:
 class TestCLICapabilitiesHandler:
     """Tests for CLI capabilities handler."""
     
+    @pytest.mark.parametrize("command, model", [
+        (["videos", "a cat", "--model", "azure/sora-2"], "azure/sora-2"),
+        (["videos", "a cat", "--model=azure/sora-2"], "azure/sora-2"),
+        (["videos", "a cat", "-m", "azure/sora-2"], "azure/sora-2"),
+        (["videos", "a cat", "--model", "first", "-m", "second"], "second"),
+        (["completions", "hi", "--model", "azure/my-model"], "azure/my-model"),
+        (["moderate", "--model", "azure/my-moderation", "--", "some text"], "azure/my-moderation"),
+        (["images", "generate", "a cat", "--model", "azure/my-image"], "azure/my-image"),
+        (["images", "edit", "in.png", "make it red", "--model", "azure/my-image"], "azure/my-image"),
+    ])
+    def test_named_model_reaches_the_command(self, monkeypatch, command, model):
+        """The main parser also has --model and must not keep the value to itself."""
+        from unittest.mock import MagicMock
+        from praisonai.cli.legacy.dispatch import argparse_builder
+        from praisonai_code.cli.features import capabilities
+        from praisonai_code.cli.legacy.praison_ai import PraisonAI
+
+        call = MagicMock()
+        monkeypatch.setattr(capabilities, "_cap", lambda *_: call)
+        monkeypatch.setattr("sys.argv", ["praisonai", *command])
+        # Under pytest the parser is given no arguments: let it read sys.argv.
+        build = argparse_builder.build_argument_parser
+        monkeypatch.setattr(argparse_builder, "build_argument_parser", lambda _: build(False))
+        with pytest.raises(SystemExit):
+            PraisonAI().parse_args()
+        assert call.call_args.kwargs["model"] == model
+        assert not any("--model" in str(value) for value in call.call_args.kwargs.values())
+
     def test_handler_exists(self):
         """Test CapabilitiesHandler can be imported."""
         from praisonai.cli.features import CapabilitiesHandler

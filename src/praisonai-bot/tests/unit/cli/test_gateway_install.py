@@ -36,6 +36,22 @@ def test_gateway_install_failure(mock_install, mock_resolve):
     assert result.exit_code == 1
 
 
+@pytest.mark.parametrize("start", [True, False])
+@patch("praisonai_code.cli._paths.resolve_bot_config_path", side_effect=lambda path: path)
+@patch("praisonai_bot.daemon.get_daemon_status", return_value={"running": True})
+@patch("praisonai_bot.daemon.install_daemon", return_value={"ok": True, "message": "Installed"})
+def test_bot_install_daemon_passes_its_options_on(mock_install, mock_status, _resolve, start):
+    """``bot install-daemon`` honours --config and --no-start."""
+    from praisonai_bot.cli.commands.bot import app as bot_app
+
+    args = ["install-daemon", "--config", "my.yaml"] + ([] if start else ["--no-start"])
+    result = CliRunner().invoke(bot_app, args)
+
+    assert result.exit_code == 0
+    mock_install.assert_called_once_with(config_path="my.yaml")
+    assert mock_status.called is start
+
+
 @patch("praisonai_bot.daemon.uninstall_daemon")
 def test_gateway_uninstall_success(mock_uninstall):
     """Test successful gateway uninstall command."""

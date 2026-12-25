@@ -20,7 +20,7 @@ from functools import cached_property
 from praisonai_code._version import get_package_version
 from praisonai_code._framework_availability import is_available
 from praisonai_code._logging import configure_cli_logging
-from ..features.capabilities import CAPABILITY_HANDLERS, run_capability, split_capability
+from ..features.capabilities import CAPABILITY_HANDLERS, CapabilitiesHandler, run_capability, split_capability
 from .env_security import (
     _BLOCKED_ENV_KEYS,
     _BLOCKED_ENV_KEYS_UPPER,
@@ -1592,6 +1592,13 @@ class PraisonAI:
             
             # Capabilities CLI commands
             elif args.command in CAPABILITY_HANDLERS:
+                # Reached when --model stands before the command. The main parser took
+                # the value, so the command would silently use its default model. Put it
+                # back before the first option: ahead of a "--", and of a "-m", which wins.
+                if args.model and args.command in CapabilitiesHandler.MODEL_COMMANDS:
+                    at = next((i for i, arg in enumerate(unknown_args) if arg.startswith("-")),
+                              len(unknown_args))
+                    unknown_args = [*unknown_args[:at], f"--model={args.model}", *unknown_args[at:]]
                 try:
                     sys.exit(run_capability(args.command, unknown_args))
                 except ImportError as e:
