@@ -23,7 +23,7 @@ from praisonaiagents.tools.call_executor import DeferredToolResult, get_deferred
 from praisonaiagents.utils import turn_limit  # noqa: E402
 
 from .test_turn_time_limit import (  # noqa: E402,F401
-    IGNORED, LIMIT, MODES, ROUTES, TOOL_LIMIT, Token, make, run, server, stream_until_cancelled,
+    IGNORED, LIMIT, MODES, ROUTES, TOOL_LIMIT, Token, _own_home, make, run, server, stream_until_cancelled,
 )
 
 TWO_ROUTES = ("native", "litellm")
@@ -456,6 +456,52 @@ def test_a_deferred_result_of_a_cut_turn_is_not_stored_without_its_call(server, 
     assert isinstance(out, InterruptedError) and len(sent) == 2
     get_deferred_resolver().resolve(handle, "ready")
     assert agent.chat_history == []
+
+
+@pytest.mark.parametrize("cut_in, kept", [("first", []), ("second", ["c0"]), ("request", ["c0", "c1"])])
+@pytest.mark.parametrize("mode", MODES)
+def test_a_cut_litellm_turn_keeps_only_the_tool_calls_that_ended(server, tmp_path, mode, cut_in, kept):
+    from praisonaiagents.config import MemoryConfig
+    from praisonaiagents.session.store import DefaultSessionStore
+    release = threading.Event()
+
+    def tool(name):
+        def body():
+            if name == cut_in:
+                release.wait(IGNORED)
+            return name
+        return body
+
+    agent = make(server, "litellm", tools=two_tools(tool("first"), tool("second")),
+                 memory=MemoryConfig(session_id=f"{mode}-{cut_in}", history=True))
+    agent._session_store, agent._session_store_initialized = DefaultSessionStore(str(tmp_path / "s")), True
+    sent = answer_with(server, ["tools", "silent" if cut_in == "request" else "ok", "ok"])
+    agent.max_execution_time = TOOL_LIMIT
+    out, _ = run(agent, mode)
+    release.set()
+    server.release.set()
+    assert out == "Task interrupted: timeout"
+    agent.max_execution_time = None
+    stored = agent._session_store.get_chat_history(f"{mode}-{cut_in}")
+    assert agent.chat("again") == "late"
+    for messages in (agent.chat_history, stored, sent[-1]["messages"]):
+        assert [c["id"] for m in messages for c in m.get("tool_calls") or ()] == kept
+        assert [m["tool_call_id"] for m in messages if m["role"] == "tool"] == kept
+
+
+@pytest.mark.parametrize("parallel", [False, True], ids=["one-by-one", "parallel"])
+@pytest.mark.parametrize("mode", MODES)
+def test_an_error_a_tool_returned_before_the_cut_is_kept(server, mode, parallel):
+    release = threading.Event()
+    agent = make(server, "litellm", tools=two_tools(lambda: {"error": "not found"}, lambda: release.wait(IGNORED)),
+                 execution=ExecutionConfig(parallel_tool_calls=parallel))
+    answer_with(server, ["tools", "ok"])
+    agent.max_execution_time = TOOL_LIMIT
+    out, _ = run(agent, mode)
+    release.set()
+    assert out == "Task interrupted: timeout"
+    assert [c["id"] for m in agent.chat_history for c in m.get("tool_calls") or ()] == ["c0"]
+    assert [m["tool_call_id"] for m in agent.chat_history if m["role"] == "tool"] == ["c0"]
 
 
 @pytest.mark.parametrize("how", ["limit", "cancel"])

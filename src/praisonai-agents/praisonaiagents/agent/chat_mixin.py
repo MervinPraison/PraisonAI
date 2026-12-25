@@ -29,7 +29,7 @@ from ..utils.turn_limit import (
     LimitedStream, acall as arun_limited, call as run_limited, request_timeout, run_deadline as _run_deadline, time_left,
     yield_bound as _yield_bound,
 )
-from .tool_execution import _active_turn_cancel
+from .tool_execution import MEDIA_ATTACHED_NOTE, MEDIA_DROPPED_NOTE, _active_turn_cancel
 from .interrupt import protect_turn
 from .turn_lock import _turn, awaited, serial_aturn, serial_stream_turn, serial_turn
 
@@ -1591,6 +1591,8 @@ class ChatMixin:
                         ),
                     })
             normalized["tool_calls"] = serializable
+        elif normalized.get("content") == MEDIA_ATTACHED_NOTE:
+            normalized["content"] = MEDIA_DROPPED_NOTE
         return normalized
 
     def _commit_assistant_reply(self, reply, persist=True, tool_turns=None, deferred=None):
@@ -1600,21 +1602,18 @@ class ChatMixin:
         reaches history, the session store or the next turn's context.
         ``deferred`` holds the deferred tool results that came before their calls.
         """
-        for turn in tool_turns or ():
-            normalized = self._normalize_tool_turn(turn)
-            self._append_to_chat_history(normalized)
-            if persist:
-                self._persist_message(
-                    normalized["role"],
-                    normalized.get("content") or "",
-                    tool_calls=normalized.get("tool_calls"),
-                    tool_call_id=normalized.get("tool_call_id"),
-                )
+        turns = [self._normalize_tool_turn(turn) for turn in tool_turns or ()]
+        self._append_to_chat_history(*turns)
         if deferred is not None:
             deferred.release()
         text = self._assistant_reply_text(reply)
-        self._append_to_chat_history({"role": "assistant", "content": text})
-        if persist:
+        turns.append({"role": "assistant", "content": text})
+        self._append_to_chat_history(turns[-1])
+        if not persist:
+            return
+        if tool_turns:
+            self._persist_messages(turns)
+        else:
             self._persist_message("assistant", text)
 
     async def _acommit_assistant_messages(self, reply, persist, tool_turns=()):
@@ -1801,7 +1800,8 @@ class ChatMixin:
             session_history = self._read_session_view(
                 self._history_session_id, max_messages=self._history_limit
             )
-            return list(session_history) if session_history else []
+            from .memory_mixin import _complete_exchanges
+            return _complete_exchanges(session_history) if session_history else []
         except Exception as e:
             logger.debug(f"Failed to load session history: {e}")
             return []
@@ -2991,7 +2991,8 @@ class ChatMixin:
         response = self._custom_llm_dispatch(llm_kwargs, tally)
         after = self._custom_llm_after_input(llm_kwargs, response, tally, start_time)
         if after is not None:
-            self._hook_runner.execute_sync(HookEvent.AFTER_LLM, after)
+            with _capture_tool_turns(enabled=False):
+                self._hook_runner.execute_sync(HookEvent.AFTER_LLM, after)
         return response
 
     async def _custom_llm_get_response_async(self, llm_kwargs):
@@ -3007,7 +3008,8 @@ class ChatMixin:
         response = await self._custom_llm_dispatch_async(llm_kwargs, tally)
         after = self._custom_llm_after_input(llm_kwargs, response, tally, start_time)
         if after is not None:
-            await self._hook_runner.execute(HookEvent.AFTER_LLM, after)
+            with _capture_tool_turns(enabled=False):
+                await self._hook_runner.execute(HookEvent.AFTER_LLM, after)
         return response
 
     def _custom_llm_get_response_with_recovery(self, llm_kwargs):
@@ -5657,7 +5659,9 @@ class ChatMixin:
                     if hasattr(self, '_drain_steering_messages') and getattr(self, '_message_steering', None) is not None:
                         llm_kwargs['steering_drain'] = self._drain_steering_messages
 
-                    response_text = self._custom_llm_get_response_with_recovery(llm_kwargs)
+                    with _capture_tool_turns(enabled=durable_context is None) as captured:
+                        response_text = self._custom_llm_get_response_with_recovery(llm_kwargs)
+                    tool_turns = _tool_turns_for_response(captured, response_text) if durable_context is None else None
 
                     # Log completion time if in debug mode
                     if get_logger().getEffectiveLevel() == logging.DEBUG:
@@ -5669,10 +5673,10 @@ class ChatMixin:
                         validated_response = self._apply_guardrail_with_retry(
                             response_text, prompt, temperature, tools, task_name,
                             task_description, task_id, cancel_token=cancel_token,
-                            messages=self._custom_llm_hook_messages(llm_kwargs),
+                            messages=self._custom_llm_hook_messages(llm_kwargs), tool_turns=tool_turns,
                         )
                         # Commit only the approved reply (never the rejected one).
-                        self._commit_assistant_reply(validated_response)
+                        self._commit_assistant_reply(validated_response, tool_turns=tool_turns)
                         # Coerce into the requested Pydantic model so callers
                         # get a validated instance, not a raw JSON string.
                         # Only output_pydantic changes the return type; output_json
@@ -6492,7 +6496,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             history = history[:-1]
                         llm_kwargs["chat_history"] = history
 
-                    response_text = await self._custom_llm_get_response_with_recovery_async(llm_kwargs)
+                    with _capture_tool_turns(enabled=durable_context is None) as captured:
+                        response_text = await self._custom_llm_get_response_with_recovery_async(llm_kwargs)
+                    tool_turns = _tool_turns_for_response(captured, response_text) if durable_context is None else None
 
                     # Retain native session turns after a declined checkpoint so
                     # a later compaction can still summarize the whole prefix.
@@ -6510,10 +6516,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         validated_response = await self._aapply_guardrail_with_retry(
                             response_text, prompt, temperature, tools, task_name,
                             task_description, task_id,
-                            messages=self._custom_llm_hook_messages(llm_kwargs),
+                            messages=self._custom_llm_hook_messages(llm_kwargs), tool_turns=tool_turns,
                         )
                         # Commit + persist only the approved reply (matches sync chat()).
-                        await self._acommit_assistant_reply(validated_response, tool_turns=replayed_turns)
+                        await self._acommit_assistant_reply(validated_response, tool_turns=replayed_turns or tool_turns)
                         # Coerce into the requested Pydantic model so callers
                         # get a validated instance, not a raw JSON string.
                         # output_json intentionally stays a string (backward compat).
@@ -7594,6 +7600,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         # Pair partial streamed output with its accepted prompt on resume.
                         _prompt_stored = self._persist_message("user", normalized_content)
 
+                    # Keep this stream's tool records local even when generators interleave.
+                    from ..llm.llm import LLM
+                    tool_turns = []
+                    if durable_context is None and isinstance(self.llm_instance, LLM):
+                        stream_llm_kwargs["_tool_turns"] = tool_turns
+
                     # Every model call this stream makes (the streamed one and
                     # any tool follow-ups) is recorded on the agent (F-08).
                     from ..llm.llm import LLM, _bind_agent_request_limiter
@@ -7629,14 +7641,15 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     )
                     if _after_llm_input is not None:
                         self._hook_runner.execute_sync(_HookEvent.AFTER_LLM, _after_llm_input)
-                    # Add complete response to chat history
-                    if response_content:
-                        self._append_to_chat_history({"role": "assistant", "content": response_content})
-                    else:  # no reply: leave no unanswered user message, as chat()
-                        self._remove_unanswered_prompt(_own_prompt)
-                    # Finalize the streamed turn (promotes the partial record or
-                    # falls back to a single terminal write).
-                    self._finalize_assistant_turn(response_content)
+                    if tool_turns and response_content:
+                        self._discard_partial_assistant_turn()
+                        self._commit_assistant_reply(response_content, tool_turns=tool_turns)
+                    else:
+                        if response_content:
+                            self._append_to_chat_history({"role": "assistant", "content": response_content})
+                        else:  # no reply: leave no unanswered user message, as chat()
+                            self._remove_unanswered_prompt(_own_prompt)
+                        self._finalize_assistant_turn(response_content)
                     _finished_text = response_content
 
                 except GeneratorExit:
