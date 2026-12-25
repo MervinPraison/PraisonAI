@@ -23,11 +23,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 use crate::agent::Agent;
 use crate::error::{Error, Result};
+use crate::values::{current_timestamp, to_map};
 
 /// Standard gateway event types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -69,14 +69,6 @@ impl std::fmt::Display for EventType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.serialize(f)
     }
-}
-
-/// Get current timestamp in seconds since UNIX epoch.
-fn current_timestamp() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
 }
 
 /// A gateway event with metadata.
@@ -130,14 +122,7 @@ impl GatewayEvent {
 
     /// Convert to dictionary for serialization.
     pub fn to_dict(&self) -> HashMap<String, serde_json::Value> {
-        let mut map = HashMap::new();
-        map.insert("type".to_string(), serde_json::json!(self.event_type.to_string()));
-        map.insert("data".to_string(), self.data.clone());
-        map.insert("event_id".to_string(), serde_json::json!(self.event_id));
-        map.insert("timestamp".to_string(), serde_json::json!(self.timestamp));
-        map.insert("source".to_string(), serde_json::json!(self.source));
-        map.insert("target".to_string(), serde_json::json!(self.target));
-        map
+        to_map(self)
     }
 
     /// Create from dictionary, filling in what is missing.
@@ -247,15 +232,7 @@ impl GatewayMessage {
 
     /// Convert to dictionary for serialization.
     pub fn to_dict(&self) -> HashMap<String, serde_json::Value> {
-        let mut map = HashMap::new();
-        map.insert("content".to_string(), self.content.clone());
-        map.insert("sender_id".to_string(), serde_json::json!(self.sender_id));
-        map.insert("session_id".to_string(), serde_json::json!(self.session_id));
-        map.insert("message_id".to_string(), serde_json::json!(self.message_id));
-        map.insert("timestamp".to_string(), serde_json::json!(self.timestamp));
-        map.insert("metadata".to_string(), serde_json::json!(self.metadata));
-        map.insert("reply_to".to_string(), serde_json::json!(self.reply_to));
-        map
+        to_map(self)
     }
 
     /// Create from dictionary, filling in what is missing.
