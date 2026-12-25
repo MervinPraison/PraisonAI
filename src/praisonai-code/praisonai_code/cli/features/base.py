@@ -7,7 +7,9 @@ consistent interface and behavior.
 
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List
+import json
 import logging
+import os
 
 logger = logging.getLogger(__name__)
 
@@ -166,3 +168,75 @@ class FlagHandler(BaseHandler):
             Processed result
         """
         return result
+
+
+class JsonSettingsHandler:
+    """
+    Base class for commands that keep their settings in one JSON file of the project.
+    """
+    
+    #: Config file name, resolved under the canonical project data
+    #: directory (``.praisonai/``). It used to be a hard-coded path under
+    #: ``.praison/``, which created a second dot-directory
+    #: that the config loader then preferred over the project's real
+    #: ``.praisonai/config.toml`` (``_PROJECT_MARKERS`` lists
+    #: ``.praison`` first), silently changing which config was read.
+    CONFIG_NAME: str
+    
+    def __init__(self, verbose: bool = False):
+        self.verbose = verbose
+    
+    def _get_config_path(self) -> str:
+        """Path to the config file, under the canonical project data dir.
+
+        Reads fall back to an existing legacy ``./.praison/`` file so a
+        setting saved before the fix is still honoured; a save always
+        lands on the canonical ``./.praisonai/`` location.
+        """
+        from praisonai_code.cli.configuration.paths import (
+            resolve_project_data_path,
+        )
+
+        return str(resolve_project_data_path(self.CONFIG_NAME))
+
+    def _get_config_write_path(self) -> str:
+        """Canonical path to save to (never the legacy fallback)."""
+        from praisonai_code.cli.configuration.paths import (
+            get_project_data_path,
+        )
+
+        return str(get_project_data_path(self.CONFIG_NAME))
+    
+    def _load_config(self) -> Dict[str, Any]:
+        """Load config from file."""
+        config_path = self._get_config_path()
+        if os.path.exists(config_path):
+            try:
+                with open(config_path, 'r') as f:
+                    return json.load(f)
+            except (json.JSONDecodeError, IOError):
+                pass
+        return {}
+    
+    def _save_config(self, config: Dict[str, Any]):
+        """Save config to the canonical project data directory."""
+        config_path = self._get_config_write_path()
+        os.makedirs(os.path.dirname(config_path), exist_ok=True)
+        with open(config_path, 'w') as f:
+            json.dump(config, f, indent=2)
+    
+    def _print_error(self, message: str):
+        """Print error message."""
+        try:
+            from rich.console import Console
+            Console().print(f"[red]Error: {message}[/red]")
+        except ImportError:
+            print(f"Error: {message}")
+    
+    def _print_success(self, message: str):
+        """Print success message."""
+        try:
+            from rich.console import Console
+            Console().print(f"[green]✓ {message}[/green]")
+        except ImportError:
+            print(f"✓ {message}")
