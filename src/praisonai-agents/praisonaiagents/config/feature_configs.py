@@ -278,7 +278,8 @@ class MemoryConfig:
     # Continuous learning configuration
     learn: Optional[Union[bool, LearnConfig]] = None
     
-    # History injection (auto-inject session history into context)
+    # History injection (auto-inject session history into context).
+    # history_limit counts user and assistant messages, not their tool calls.
     history: bool = False
     history_limit: int = 10
 
