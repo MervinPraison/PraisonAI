@@ -40,6 +40,22 @@ def _failure_text(what: str, error: BaseException) -> str:
     return f"The {what} failed (error id {error_id})"
 
 
+def _local_requests_only(app: Any, host: str, cors_origins: Optional[List[str]]) -> Any:
+    """The shared check of keyless loopback servers: ``Host`` and any ``Origin``
+    must name this machine. An origin listed in ``cors_origins`` is let in."""
+    from praisonaiagents.agent.origin_guard import guard_loopback_requests
+
+    guarded = guard_loopback_requests(app, host)
+    listed = set(cors_origins or ())
+
+    async def served(scope, receive, send):
+        origin = dict(scope.get("headers") or ()).get(b"origin")
+        allowed = origin is not None and ("*" in listed or origin.decode("latin-1") in listed)
+        await (app if allowed else guarded)(scope, receive, send)
+
+    return served
+
+
 class AgentOS:
     """
     Production platform for deploying AI agents as web services.
@@ -735,7 +751,7 @@ class AgentOS:
 
         mark_served_to_others()
         uvicorn.run(
-            app,
+            app if self._app_token else _local_requests_only(app, resolved_host, self.config.cors_origins),
             host=resolved_host,
             port=resolved_port,
             log_level=self.config.log_level,
