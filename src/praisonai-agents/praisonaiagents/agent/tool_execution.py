@@ -4627,31 +4627,37 @@ class ToolExecutionMixin:
         dict when the call is denied, or ``(None, arguments)`` (arguments possibly
         rewritten by a guardrail) when allowed. Zero overhead when neither is set.
         """
+        offered, own, remote = function_name, (), ()
         if getattr(self, "_policy", None) is not None or getattr(self, "_tool_call_guardrails", None):
-            with _checking_tools(self, tools):  # these know a remote tool by its server's name
-                function_name = next(iter(_server_names(self, function_name, remote=True)), function_name)
+            with _checking_tools(self, tools):
+                own = _server_names(self, offered)
+                remote = own and _server_names(self, offered, remote=True)
+            function_name = next(iter(remote), offered)  # guardrails know a remote tool by its server's name
         policy = getattr(self, "_policy", None)
         if policy is not None and hasattr(policy, "check_tool"):
             try:
-                result = policy.check_tool(function_name, arguments)
+                if own and hasattr(type(policy), "check_server_tool"):
+                    result = policy.check_server_tool(offered, *own, arguments, own_allows=bool(remote))
+                else:
+                    result = policy.check_tool(function_name, arguments)
             except Exception as e:  # noqa: BLE001
                 # Fail closed: an operator opted into policy enforcement, so a
                 # broken/misconfigured PolicyEngine must deny rather than let a
                 # protected tool run without a decision.
                 logger.warning(
-                    f"Tool '{function_name}' denied: policy check_tool raised: {e}"
+                    f"Tool '{offered}' denied: policy check_tool raised: {e}"
                 )
                 return {
-                    "error": f"Tool '{function_name}' denied: policy check failed ({e})",
+                    "error": f"Tool '{offered}' denied: policy check failed ({e})",
                     "policy_denied": True,
                 }
             if not getattr(result, "allowed", True):
                 reason = getattr(result, "reason", "denied by policy")
                 logger.warning(
-                    f"Tool '{function_name}' denied by policy: {reason}"
+                    f"Tool '{offered}' denied by policy: {reason}"
                 )
                 return {
-                    "error": f"Tool '{function_name}' denied by policy: {reason}",
+                    "error": f"Tool '{offered}' denied by policy: {reason}",
                     "policy_denied": True,
                 }
 
@@ -4687,7 +4693,7 @@ class ToolExecutionMixin:
         # Per-tool guardrails run LAST, immediately before dispatch, so nothing
         # can rewrite the arguments between the tool's own verdict and the call.
         # See _check_per_tool_input_guardrails for the full ordering rationale.
-        per_tool = self._check_per_tool_input_guardrails(function_name, arguments, tools)
+        per_tool = self._check_per_tool_input_guardrails(offered, arguments, tools)
         if isinstance(per_tool, dict):
             return per_tool  # Error dict -> handed back to the model
         _, arguments = per_tool

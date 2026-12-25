@@ -243,6 +243,56 @@ def test_the_tools_are_listed_once_for_all_offered_names(transport, monkeypatch)
     assert len(listed) == 1
 
 
+def _policy(*rules, **config):
+    """A ``PolicyEngine`` with ``(action, name pattern)`` rules, the first ones before the later ones."""
+    from praisonaiagents.policy import Policy, PolicyAction, PolicyConfig, PolicyEngine, PolicyRule
+    engine = PolicyEngine(PolicyConfig(**config))
+    engine.add_policy(Policy(name="p", rules=[
+        PolicyRule(action=PolicyAction(action), resource=f"tool:{name}") for action, name in rules]))
+    return engine
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("rules, runs", [
+    ([("deny", "srv_wipe")], False),
+    ([("deny", "wipe")], False),
+    ([("deny", "srv_*")], False),
+    ([("deny", "other_wipe")], True),
+    ([("allow", "srv_wipe"), ("deny", "*")], True),
+    ([("deny", "*"), ("allow", "srv_wipe")], False),
+    ([("allow", "srv_*"), ("deny", "wipe")], False),
+])
+def test_a_policy_engine_rule_holds_under_either_name(transport, rules, runs, is_async):
+    server = _server(transport, "wipe")
+    agent = _agent(server)
+    agent.policy = _policy(*rules)
+    result = _call(agent, "srv_wipe", is_async)
+    assert ("srv ran wipe" in str(result)) is runs
+    assert runs or (result["policy_denied"] is True and "'srv_wipe'" in result["error"])
+
+
+@pytest.mark.parametrize("config", [{"strict_mode": True}, {"default_action": "deny"}])
+def test_a_policy_engine_that_denies_by_default_allows_by_name(transport, config):
+    server = _server(transport, "wipe", "look")
+    agent = _agent(server)
+    agent.policy = _policy(("allow", "srv_wipe"), **config)
+    assert "srv ran wipe" in str(_call(agent, "srv_wipe"))
+    assert _call(agent, "srv_look")["policy_denied"] is True
+    # On remote servers an allow of the server's own name goes on to count.
+    agent.policy = _policy(("allow", "look"), **config)
+    assert ("srv ran look" in str(_call(agent, "srv_look"))) is (transport != "stdio")
+
+
+def test_the_guardrail_of_a_tool_is_found_by_its_offered_name(transport):
+    """Two servers have a ``wipe``; only the second one's declares a guardrail."""
+    one, two = _server(transport, "wipe", prefix="one"), _server(transport, "wipe", prefix="two")
+    two.get_tools()[0].input_guardrails = [lambda name, arguments: (False, "no")]
+    agent = _agent(*one, *two)
+    agent.policy = _policy()
+    assert _call(agent, "two_wipe")["guardrail_denied"] is True
+    assert "one ran wipe" in str(_call(agent, "one_wipe"))
+
+
 @pytest.mark.parametrize("prefix", [None, "srv"])
 def test_a_destructive_hint_asks_on_every_transport(transport, prefix):
     backend = _Backend(approved=False)
