@@ -95,6 +95,7 @@ assert args[args.index("--model") + 1] == "claude-opus-5-6"
 assert args[args.index("--effort") + 1] == "high"
 assert os.environ["CLAUDE_CODE_SUBAGENT_MODEL"] == "claude-opus-5-6"
 assert os.environ["CLAUDE_CODE_SUBAGENT_MODEL_FORCE"] == os.environ["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] == "1"
+assert os.environ["CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH"] == "1"
 mode = os.environ["CLAUDE_MODE"]
 answer = io.StringIO()
 with contextlib.redirect_stdout(answer):
@@ -120,8 +121,11 @@ assert args[args.index("--output-format") + 1] == "stream-json" and "--verbose" 
 print(json.dumps({"type": "assistant", "message": {"content": "::error::model text"}}))
 print(json.dumps({"type": "rate_limit_event", "rate_limit_info": {"unifiedWindows": {"seven_day": {"utilization": 0.35}}}}))
 usage = {"inputTokens": 1, "cacheReadInputTokens": 20, "cacheCreationInputTokens": 300, "outputTokens": 4000}
+if os.environ.get("CLAUDE_STOPPED"):
+    raise SystemExit(124)
 print(json.dumps({
-    "type": "result", "result": answer.getvalue().rstrip("\n"), "duration_ms": 125000, "total_cost_usd": 1.239,
+    "type": "result", "result": answer.getvalue().rstrip("\n"), "duration_ms": 125000,
+    "total_cost_usd": os.environ.get("CLAUDE_COST") or 1.239,
     "modelUsage": {"claude-opus-5-6": usage}, "subagent_stats": {"spawned": 12},
 }))
 raise SystemExit(int(os.environ.get("CLAUDE_EXIT", "0")))
@@ -271,8 +275,12 @@ class OwnerClaudeTest(unittest.TestCase):
         usage = ("Claude run: 12 sub-agents, 2 min, 321 input and 4000 output tokens, "
                  "$1.24 at list prices, weekly limit 35% used\n")
         self.assertEqual(result.stdout, usage)
-        self.assertIn(usage, (self.root / "summary").read_text())
+        self.assertEqual(result.stderr, "")
+        self.assertEqual((self.root / "summary").read_text(), usage)
+        self.run_handler("fix-issue", "run", CLAUDE_COST="changed")
         self.run_handler("fix-issue", "run", expected=1, CLAUDE_EXIT="1")
+        stopped = self.run_handler("fix-issue", "run", expected=124, CLAUDE_STOPPED="1")
+        self.assertEqual(stopped.stdout, "Claude run: stopped without a result, usage unknown\n")
 
     def test_closed_issue_is_skipped_before_claude_runs(self):
         self.run_handler("triage-issue", "prepare", ISSUE_STATE="closed")
@@ -666,6 +674,7 @@ class PickOAuthTokenTest(unittest.TestCase):
                 f"#!{sys.executable}\nimport os, sys\n"
                 f"code, text = {self.REPLIES!r}[os.environ['CLAUDE_CODE_OAUTH_TOKEN'].split('-')[0]]\n"
                 "assert sys.argv[sys.argv.index('--model') + 1] == 'claude-opus-5-6'\n"
+                "assert os.environ['CLAUDE_CODE_MAX_RETRIES'] == '5'\n"
                 "print(text)\nraise SystemExit(code)\n"
             )
             program.chmod(0o755)
