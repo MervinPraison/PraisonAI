@@ -714,7 +714,7 @@ def _process_task_result(agents_instance, context, agent_output):
     executor_agent = context.executor_agent
     llm = context.llm
     from ..agent.chat_mixin import _emptied, _last_turn, _raise_if_cut, _turn_counters, _turn_error
-    turns = (_turn_counters.get() or ((),))[-1]  # empty: a custom agent, or execute_task() called directly
+    turns = (_turn_counters.get() or ((),))[-1]  # empty for a custom agent
     _raise_if_cut(turns, executor_agent, agent_output)
     task._last_agent_error = None if agent_output is not None else (
         _turn_error(turns, executor_agent) if turns else getattr(executor_agent, "_last_error", None)
@@ -1719,15 +1719,18 @@ class AgentTeam(SpawnAnnounceProtocol):
         # ConcurrencyRegistry (no-op when no limit is set) is keyed on the
         # resolved agent, so agent_config tasks are capped too, and it covers
         # only the agent call, so guardrails and callbacks run outside it.
+        from ..agent.chat_mixin import _record_turns
         from ..agent.concurrency import get_concurrency_registry
-        async with get_concurrency_registry().throttle(context.executor_agent.name):
-            agent_output = await _execute_with_agent_async(
-                context.executor_agent, context.task_prompt, context.task,
-                context.tools, stream=self.stream
-            )
 
-        # Process result using DRY helper
-        task_result = _process_task_result(self, context, agent_output)
+        with _record_turns():
+            async with get_concurrency_registry().throttle(context.executor_agent.name):
+                agent_output = await _execute_with_agent_async(
+                    context.executor_agent, context.task_prompt, context.task,
+                    context.tools, stream=self.stream
+                )
+
+            # Process result using DRY helper
+            task_result = _process_task_result(self, context, agent_output)
         if not task_result.success:
             task._last_error = RuntimeError(task_result.error)
         return task_result.task_output
@@ -2788,13 +2791,16 @@ class AgentTeam(SpawnAnnounceProtocol):
         context = _build_execution_context(self, task_id)
 
         # Execute with agent using DRY helper
-        agent_output = _execute_with_agent_sync(
-            context.executor_agent, context.task_prompt, context.task, 
-            context.tools, stream=self.stream
-        )
+        from ..agent.chat_mixin import _record_turns
 
-        # Process result using DRY helper
-        task_result = _process_task_result(self, context, agent_output)
+        with _record_turns():
+            agent_output = _execute_with_agent_sync(
+                context.executor_agent, context.task_prompt, context.task,
+                context.tools, stream=self.stream
+            )
+
+            # Process result using DRY helper
+            task_result = _process_task_result(self, context, agent_output)
         if not task_result.success:
             task._last_error = RuntimeError(task_result.error)
         return task_result.task_output
