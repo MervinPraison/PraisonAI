@@ -5,6 +5,7 @@
  * Generates embeddings for text using embedding models.
  */
 
+import { getEmbeddingConfig } from '../embeddings';
 import { connectionOf, getEnv } from '../llm/openaiClientOptions';
 import type { EmbeddingOptions } from '../llm/embeddings';
 import { setHidden } from '../utils/hidden';
@@ -75,7 +76,7 @@ export interface SimilarText {
 export interface EmbeddingAgentConfig {
   /** Agent name */
   name?: string;
-  /** Embedding model. Default: PRAISONAI_EMBEDDING_MODEL, OPENAI_EMBEDDING_MODEL, then `text-embedding-3-small` */
+  /** Embedding model. Default: that of `setEmbeddingConfig()`, PRAISONAI_EMBEDDING_MODEL, OPENAI_EMBEDDING_MODEL, then `text-embedding-3-small` */
   llm?: string;
   /** Alias for llm */
   model?: string;
@@ -114,15 +115,14 @@ export class EmbeddingAgent {
   static readonly DEFAULT_MODEL = 'text-embedding-3-small';
 
   readonly name: string;
-  private readonly model: string;
+  private readonly model?: string;
   private readonly verbose: boolean;
   private readonly embeddingConfig!: EmbeddingConfig;
 
   constructor(config: EmbeddingAgentConfig = {}) {
     const embedding = typeof config.embedding === 'object' ? config.embedding : {};
     this.name = config.name || 'EmbeddingAgent';
-    this.model = config.llm || config.model || embedding.model
-      || getEnv('PRAISONAI_EMBEDDING_MODEL') || getEnv('OPENAI_EMBEDDING_MODEL') || EmbeddingAgent.DEFAULT_MODEL;
+    this.model = config.llm || config.model || embedding.model;
     this.verbose = config.verbose ?? true;
     const { batchSize } = embedding;
     if (batchSize !== undefined && !(Number.isInteger(batchSize) && batchSize > 0)) {
@@ -145,13 +145,26 @@ export class EmbeddingAgent {
     const { dimensions, apiKey, apiBase, timeout } = this.embeddingConfig;
     const signals = [own.abortSignal, timeout ? AbortSignal.timeout(timeout * 1000) : undefined].filter((each) => each !== undefined);
     return {
-      model: this.model,
+      ...(this.model || own.model ? { model: this.model } : this.sharedSettings(Boolean(apiKey || apiBase || own.apiKey || own.baseUrl))),
       ...(dimensions === undefined ? {} : { dimensions }),
       ...(apiKey ? { apiKey } : {}),
       ...(apiBase ? { baseUrl: apiBase } : {}),
       ...own,
       ...(signals.length > 0 ? { abortSignal: signals.length > 1 ? AbortSignal.any(signals) : signals[0] } : {}),
     };
+  }
+
+  /**
+   * The model of `setEmbeddingConfig()`, for an agent that names none, so that its vectors
+   * match those of `embed()`. A key and an address belong together: with one of its own, the
+   * agent does not get the other from there.
+   */
+  private sharedSettings(ownConnection: boolean): EmbeddingOptions {
+    const { apiKey, baseUrl, headers, ...shared } = getEmbeddingConfig();
+    // A provider without a model has a default of its own.
+    const model = shared.model || (shared.provider ? undefined
+      : getEnv('PRAISONAI_EMBEDDING_MODEL') || getEnv('OPENAI_EMBEDDING_MODEL') || EmbeddingAgent.DEFAULT_MODEL);
+    return { ...shared, model, ...(ownConnection ? {} : { apiKey, baseUrl, headers }) };
   }
 
   private log(message: string): void {
@@ -180,7 +193,7 @@ export class EmbeddingAgent {
 
     return {
       embedding: result.embedding,
-      model: sent.model!,
+      model: sent.model ?? result.model!,
       usage: result.usage
         ? { promptTokens: result.usage.tokens, totalTokens: result.usage.tokens }
         : undefined,
@@ -204,15 +217,17 @@ export class EmbeddingAgent {
     const size = this.embeddingConfig.batchSize ?? Math.max(texts.length, 1);
     const embeddings: number[][] = [];
     let tokens: number | undefined;
+    let { model } = sent;
     for (let from = 0; from < texts.length; from += size) {
       const result = await embedManyAsync(texts.slice(from, from + size), sent);
       embeddings.push(...result.embeddings);
+      model ??= result.model;
       if (result.usage) tokens = (tokens ?? 0) + result.usage.tokens;
     }
 
     return {
       embeddings,
-      model: sent.model!,
+      model: model!,
       usage: tokens === undefined ? undefined : { promptTokens: tokens, totalTokens: tokens },
     };
   }

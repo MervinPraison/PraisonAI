@@ -22,10 +22,10 @@ const LLM_CLASS_ONLY: Array<[keyof LLMConfig, string]> = [
 ];
 
 /** Options often written on the Agent that belong to its model. */
-const MODEL_OPTIONS = ['maxTokens', 'topP', 'topK', 'seed', 'temperature', 'stopPhrases', 'frequencyPenalty', 'presencePenalty', 'fallbackModels', 'fallback', 'failover'];
+export const MODEL_OPTIONS = ['maxTokens', 'topP', 'topK', 'seed', 'temperature', 'stopPhrases', 'frequencyPenalty', 'presencePenalty', 'fallbackModels', 'fallback', 'failover'];
 
 /** Options of Python's Agent, or of older pages, that have another name here. */
-const OTHER_NAMES: Record<string, string> = {
+export const OTHER_NAMES: Record<string, string> = {
   execution: 'Set `maxIterations`, `maxExecutionTime`, `maxBudget` and `retry` on the Agent itself.',
   caching: 'Use `cache: true`.',
   maxIter: 'Use `maxIterations`.',

@@ -1,6 +1,7 @@
 import { Agent } from '../../../../src/agent/simple';
 
 it('says which settings of an option nothing reads', async () => {
+  delete process.env.PRAISONAI_PARITY_SILENT;
   const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
   const told = async (options: Record<string, unknown>) => {
     warn.mockClear();

@@ -6,6 +6,7 @@ import { watchForDone } from './sse';
 import { withRetries } from './retry';
 import { activeTracer } from '../trace/active';
 import { isOpenAIHost } from './openaiClientOptions';
+import { toolsNeedResponses } from './openai-settings';
 import { KeptReasoning } from './kept-reasoning';
 
 interface ChatRequestOptions {
@@ -38,6 +39,7 @@ const toolsNeedNoReasoning = new Set<string>();
  *
  * - a failed request is sent again as {@link withRetries} describes, not by the client;
  * - a stream always says how it finished (see {@link withFinishReason});
+ * - a model that takes tools only through the Responses API is asked there;
  * - `reasoning_content` that came with an answer goes back with it in later requests;
  * - when the server refuses tools together with the model's default reasoning,
  *   the request is sent again with `reasoning_effort: "none"`, and later ones
@@ -77,7 +79,18 @@ function send(client: ChatClient, params: any, options?: ChatRequestOptions): Pr
   return withRetries(() => sendOnce(client, params, options), options);
 }
 
+/** Whether to use `/responses`: as the client says, else for OpenAI's own server when the model takes tools only there. */
+function usesResponses({ api, baseURL, responses }: ChatClient, { model, tools, messages }: any): boolean {
+  if (!responses || api) return Boolean(responses) && api === 'responses';
+  return toolsNeedResponses(model) && isOpenAIHost(baseURL)
+    && (tools?.length > 0 || messages.some((message: any) => message.tool_calls?.length > 0));
+}
+
 async function sendOnce(client: ChatClient, params: any, options?: ChatRequestOptions): Promise<any> {
+  if (usesResponses(client, params)) {
+    const { createResponse } = await import('./openai-responses');
+    return createResponse(client, params, { ...options, maxRetries: 0 });
+  }
   let kept = reasoningOf.get(client);
   if (!kept) reasoningOf.set(client, kept = new KeptReasoning());
   // DeepSeek checks every earlier message, those of a restored chat too.

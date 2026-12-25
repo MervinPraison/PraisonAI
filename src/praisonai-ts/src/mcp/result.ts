@@ -14,8 +14,8 @@ const BLOCK_TYPES = ['text', 'image', 'audio', 'resource', 'resource_link'];
 
 /** True for the result of an MCP `tools/call`. */
 export function isToolCallResult(value: any): boolean {
-  return Array.isArray(value?.content) && value.content.length > 0
-    && value.content.every((block: any) => BLOCK_TYPES.includes(block?.type));
+  return Array.isArray(value?.content) && (value.isError === true
+    || (value.content.length > 0 && value.content.every((block: any) => BLOCK_TYPES.includes(block?.type))));
 }
 
 const hasText = (block: ContentBlock) => Boolean((block.text ?? block.resource?.text)?.trim());

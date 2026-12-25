@@ -89,6 +89,27 @@ describe('what an agent records in its db', () => {
     expect(new Set([mine.id, a.id, b.id]).size).toBe(3);
   });
 
+  it.each([
+    ['SQLite', () => ({ writes: store, reads: readBack })],
+    ['memory', () => { const kept = db('memory:'); return { writes: kept, reads: kept }; }],
+  ])('goes on with the run of a given runId, also in a later program (%s)', async (_name, open) => {
+    const { writes, reads } = open();
+    const ticket = () => agent({ runId: 'ticket-7', db: writes });
+    const one = ticket();
+    await one.chat('Paris');
+    await writes.updateRun('ticket-7', { startedAt: 1000, metadata: { ...(await reads.getRun('ticket-7'))!.metadata, ticket: 7 } });
+    await one.chat('Rome');
+    server.setScript(() => ({ status: 401, error: { message: 'bad key' } }));
+    await expect(ticket().chat('Oslo')).rejects.toThrow();
+    const runs = await reads.listRuns('s');
+    expect(runs).toHaveLength(1);
+    expect(runs[0]).toMatchObject({
+      id: 'ticket-7', startedAt: 1000, status: 'failed', error: expect.stringContaining('bad key'),
+      tokenUsage: { promptTokens: 80, completionTokens: 12, totalTokens: 92 }, metadata: { ticket: 7, llmCalls: 4 },
+    });
+    expect(await reads.getToolCalls('ticket-7')).toHaveLength(2);
+  });
+
   it('nothing with autoPersist: false', async () => {
     await agent({ autoPersist: false }).chat('Paris');
     expect(await readBack.listRuns('s')).toEqual([]);

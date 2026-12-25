@@ -17,7 +17,7 @@ export interface MCPOptions extends MCPConnectionOptions, MCPToolSettings {
   env?: Record<string, string>;
   /** Local server: the folder it runs in. */
   cwd?: string;
-  /** Only these tools. */
+  /** Only these tools; an empty list gives none. */
   allowedTools?: string[];
   /** All tools but these. */
   disabledTools?: string[];
@@ -185,7 +185,7 @@ export class MCP implements Iterable<MCPTool> {
 
   private allows(name: string): boolean {
     const { allowedTools, disabledTools } = this.options;
-    return allowedTools?.length ? allowedTools.includes(name) : !disabledTools?.includes(name);
+    return allowedTools ? allowedTools.includes(name) : !disabledTools?.includes(name);
   }
 
   /** Tools with which the model reads the resources and prompts of a server that has some. */
@@ -271,5 +271,5 @@ export class MCP implements Iterable<MCPTool> {
 }
 
 // Re-export components for backward compatibility
-export { MCPTool, MCPToolInfo } from './mcpSse';
+export { MCPTool, type MCPToolInfo } from './mcpSse';
 export { HTTPStreamingTransport, type MCPConnectionOptions } from './mcpHttpStreaming';

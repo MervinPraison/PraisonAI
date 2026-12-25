@@ -5,6 +5,7 @@
  * Compatible with AI SDK v6's UIMessage format for seamless integration.
  */
 
+import { redactText } from '../observability/redact';
 import { randomUUID } from '../utils/uuid';
 
 // ============================================================================
@@ -697,7 +698,7 @@ export function pipeUIMessageStreamToResponse(
       response.end();
     } catch (error) {
       if (gone) return;
-      response.write(`data: ${JSON.stringify({ error: String(error) })}\n\n`);
+      response.write(`data: ${JSON.stringify({ error: redactText(String(error)) })}\n\n`);
       response.end();
     }
   })();

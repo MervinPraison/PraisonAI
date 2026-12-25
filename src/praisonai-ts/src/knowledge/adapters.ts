@@ -6,7 +6,6 @@
  * no server; the same table as Python's), `chroma`, `qdrant`, `pinecone` and
  * `weaviate`. Anything else can be added with `registerKnowledgeFactory()`.
  */
-import { createHash } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -18,7 +17,7 @@ import { WeaviateVectorStore } from '../integrations/vector/weaviate';
 import type { SqliteConnection } from '../db/sqlite-adapter';
 import { AdapterCreationError, AdapterRegistry, type AdapterClass, type AdapterFactory } from '../utils/adapter-registry';
 import { embedOnce } from '../memory/memory';
-import { randomUUID } from '../utils/uuid';
+import { newDocuments } from './new-documents';
 import { KnowledgeBase, type Document, type EmbeddingProvider } from './rag';
 import {
   createAddResult,
@@ -70,12 +69,6 @@ function itemOf(doc: { id: string; content?: string; metadata?: Record<string, a
   });
 }
 
-/** The same text with the same settings has the same id: a program that adds its documents at each start adds them once. */
-function idOf(content: string, metadata: Record<string, any>): string {
-  const hash = createHash('sha256').update(JSON.stringify([content, metadata])).digest('hex');
-  return hash.replace(/^(.{8})(.{4}).(.{3}).(.{3})(.{12}).*$/, '$1-$2-8$3-8$4-$5');
-}
-
 /** What both kinds of store share: documents go in and out, and the scope is part of the metadata. */
 abstract class DocumentAdapter implements KnowledgeAdapter {
   protected abstract put(docs: Document[]): Promise<void>;
@@ -84,19 +77,9 @@ abstract class DocumentAdapter implements KnowledgeAdapter {
   protected abstract remove(ids: string[]): Promise<void>;
 
   async addMany(texts: string[], options: KnowledgeAddOptions = {}): Promise<string[]> {
-    const now = new Date().toISOString();
-    const own: Record<string, any> = { ...(options.metadata ?? {}), ...scopeOf({ ...options, filters: null }) };
-    // `index()` replaces the texts of a file itself, the new ones first.
-    const known = own.index_path === undefined;
-    const ids = texts.map((content) => (known ? idOf(content, own) : randomUUID()));
-    const held = new Map((known && ids.length > 0 ? await this.read({}, ids.length, [...new Set(ids)]) : []).map((doc) => [doc.id, doc.content]));
-    const docs = new Map<string, Document>();
-    texts.forEach((content, i) => {
-      if (held.get(ids[i]) === content) return;
-      if (held.has(ids[i])) ids[i] = randomUUID(); // the stored one was changed with `update()`
-      docs.set(ids[i], { id: ids[i], content, metadata: { ...own, created_at: now, updated_at: now } });
-    });
-    if (docs.size > 0) await this.put([...docs.values()]);
+    const own = { ...(options.metadata ?? {}), ...scopeOf({ ...options, filters: null }) };
+    const { ids, added } = await newDocuments(texts, own, (wanted) => this.read({}, wanted.length, wanted));
+    if (added.length > 0) await this.put(added);
     return ids;
   }
 

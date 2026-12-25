@@ -2,8 +2,10 @@
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import {
-  Agent, AgentTeam, AudioAgent, DeepResearchAgent, EmbeddingAgent, ImageAgent, OCRAgent, PlanningAgent, RouterAgent, VisionAgent,
+  Agent, AgentTeam, AudioAgent, CodeAgent, ContextAgent, DeepResearchAgent, EmbeddingAgent, ImageAgent, OCRAgent, PlanningAgent,
+  PromptExpanderAgent, QueryRewriterAgent, RouterAgent, VisionAgent, registerAuthProvider,
 } from '../../../src';
+import { EnhancedAgent } from '../../../src/agent/enhanced';
 
 interface Server { url: string; seen: Array<{ path: string; key?: string; body: any }>; close(): void }
 
@@ -67,6 +69,12 @@ describe.each(NAMES)('%s and %s', (key, address) => {
     'the settings of an OCRAgent': () => new OCRAgent({ verbose: false, ocr: mine() }).extract('https://example.com/a.pdf'),
     'a DeepResearchAgent': () => new DeepResearchAgent({ llm: 'my-model', provider: 'litellm', searchTool: async () => [], ...mine() }).research('q'),
     'a RouterAgent': () => new RouterAgent({ ...quiet, models: ['my-model'], ...mine() }).start('q'),
+    'a CodeAgent': () => new CodeAgent({ llm: 'my-model', verbose: false, ...mine() }).explain('q'),
+    'a ContextAgent': () => new ContextAgent({ instructions: 'x', llm: 'my-model', ...mine() }).chat('q'),
+    'a PromptExpanderAgent': () => new PromptExpanderAgent({ llm: 'my-model', ...mine() }).expand('q'),
+    'a QueryRewriterAgent': () => new QueryRewriterAgent({ llm: 'my-model', ...mine() }).rewrite('q'),
+    'a QueryRewriterAgent with tools': () => new QueryRewriterAgent({ llm: 'my-model', tools: [function look() { return 1; }], ...mine() }).rewrite('q'),
+    'an EnhancedAgent': () => new EnhancedAgent({ instructions: 'x', llm: 'my-model', verbose: false, ...mine() }).chat('q'),
     'one model of a RouterAgent': () => new RouterAgent({ ...quiet, models: { 'my-model': mine() } }).start('q'),
   };
 
@@ -92,6 +100,13 @@ describe.each(NAMES)('%s and %s', (key, address) => {
 it('keeps the settings in Python\'s spelling, and the SDK\'s own name when both are given', async () => {
   await new Agent({ ...quiet, llm: { model: 'm', base_url: 'http://127.0.0.1:1/v1', baseURL: named.url, api_key: 'k', max_tokens: 7, top_p: 0.5 } as any }).chat('q');
   expect(named.seen[0]).toMatchObject({ key: 'k', body: { model: 'm', max_tokens: 7, top_p: 0.5 } });
+});
+
+it('sends nothing when the provider named in auth has no key', async () => {
+  registerAuthProvider('my-seat', () => ({}));
+  const agent = new Agent({ ...quiet, llm: 'gpt-4o-mini', auth: 'my-seat' });
+  await expect(agent.chat('q')).rejects.toThrow(/"my-seat" returned no apiKey/);
+  expect(openai.seen).toEqual([]);
 });
 
 it('names a field of llm that nothing reads, once', () => {

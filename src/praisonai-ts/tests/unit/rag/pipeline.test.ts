@@ -4,7 +4,8 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { Agent } from '../../../src/agent/simple';
-import { RAG, type RetrievedText } from '../../../src/rag';
+import { AutoRagAgent } from '../../../src/protocols';
+import { RAG, RetrievalPolicy, type RetrievedText } from '../../../src/rag';
 import { KnowledgeBase } from '../../../src/knowledge/rag';
 import { Knowledge } from '../../../src/knowledge/knowledge';
 import { createMemoryVectorStore } from '../../../src/integrations/vector';
@@ -209,6 +210,38 @@ describe('an agent with knowledge', () => {
     const same = { embed: async () => [1], embedBatch: async (texts: string[]) => texts.map(() => [1]) };
     const found = await agentWith({ sources: [path.join(folder, 'docs')], embeddingProvider: same, rerank: true, retrievalK: 1 }).retrieve('refund parking days');
     expect(found.citations.map((c) => c.text)).toEqual(['refund of parking takes days']);
+  });
+
+  it('does not rank again when a call says so, also not in the store', async () => {
+    const reranker = { name: 'last first', rerank: jest.fn(async (_query: string, docs: any[]) => docs.map((doc, i) => ({ ...doc, score: i })).reverse()) } as any;
+    const agent = agentWith({ sources: ['refund one', 'refund two'], embeddingProvider: { embed: async () => [1], embedBatch: async (t: string[]) => t.map(() => [1]) }, reranker });
+    const texts = async (options?: object) => (await agent.retrieve('refund', options)).citations.map((c) => c.text);
+    expect(await texts()).toEqual(['refund two', 'refund one']);
+    expect(await texts({ rerank: false })).toEqual(['refund one', 'refund two']);
+    expect(reranker.rerank).toHaveBeenCalledTimes(1);
+  });
+
+  it('AutoRagAgent looks something up only for a question, and its options reach the search', async () => {
+    await model('5 days.', 'Hi.', '5 days.', '5 days.');
+    const reranker = { name: 'r', rerank: jest.fn(async (_query: string, docs: any[]) => docs.map((doc) => ({ ...doc, score: 1 }))) } as any;
+    const agent = agentWith({ sources: ['Refunds take 5 days.', 'Refunds need a receipt.'], reranker });
+    const auto = new AutoRagAgent({ agent, topK: 1, rerank: false, retrievalPolicy: RetrievalPolicy.AUTO });
+    expect(await auto.chat('How long do refunds take?')).toBe('5 days.\n\nSources:\n  [1] text 1\n');
+    expect(sent().at(-1)!.content).toContain('Refunds take 5 days.');
+    expect(JSON.stringify(sent())).not.toContain('receipt');
+    expect(JSON.stringify(sent())).not.toContain('Relevant knowledge');
+    expect(reranker.rerank).not.toHaveBeenCalled();
+
+    expect(await auto.chat('Hello!')).toBe('Hi.');
+    expect(JSON.stringify(sent(1).slice(-1))).not.toContain('Context');
+
+    const quiet = new AutoRagAgent({ agent, includeCitations: false, maxContextTokens: 20 });
+    expect(await quiet.chat('How long do refunds take?')).toBe('5 days.');
+    expect(sent(2).at(-1)!.content).toContain('5 days');
+    expect(sent(2).at(-1)!.content).not.toContain('receipt');
+    expect(reranker.rerank).toHaveBeenCalled(); // as the agent is set up
+    expect(await auto.chat('refunds', { forceRetrieval: true, topK: 2 })).toMatch(/\[2\] text/);
+    await expect(new AutoRagAgent().chat('x')).rejects.toThrow('new AutoRagAgent({ agent })');
   });
 
   it('does not show keys', () => {

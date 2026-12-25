@@ -10,6 +10,14 @@
  */
 import { warnUnknownFields } from '../../utils/parity-notice';
 
+const said = new Set<string>();
+/** A server makes an agent for each request: say it once. */
+function sayOnce(warn: (message: string) => void, message: string): void {
+  if (said.has(message)) return;
+  said.add(message);
+  warn(message);
+}
+
 export type LearnMode = 'disabled' | 'agentic' | 'propose';
 export type LearnScope = 'private' | 'shared' | 'global';
 export type LearnBackend = 'file' | 'sqlite' | 'postgres' | 'mongodb';
@@ -26,6 +34,7 @@ export interface LearnConfig {
   improvements: boolean;
   nudgeInterval: number;
   nudgeMinToolIters: number;
+  /** Accepted as in Python, where nothing reads it either. See the Agent option `selfImprove`. */
   proposeSkills: boolean;
   mode: LearnMode;
   scope: LearnScope;
@@ -81,6 +90,13 @@ export function resolveLearnConfig(
     'persona', 'insights', 'thread', 'patterns', 'decisions', 'feedback', 'improvements', 'nudgeInterval', 'nudgeMinToolIters',
     'proposeSkills', 'mode', 'scope', 'backend', 'dbUrl', 'storePath', 'maxEntries', 'retentionDays', 'llm',
   ]);
+  if (raw.mode === undefined || raw.mode === null) {
+    sayOnce(warn, 'learn has no `mode`, so nothing is learned from the answers. Add mode: "agentic" to save what was learned, ' +
+      '"propose" to approve it first, or "disabled" to save only what your own code captures.');
+  }
+  if (bool(raw, 'proposeSkills', 'propose_skills', false)) {
+    sayOnce(warn, 'learn.proposeSkills does nothing, as in Python. For new skills after a run, use the Agent option `selfImprove`.');
+  }
   const modeRaw = (str(raw, 'mode', 'mode') ?? 'disabled').toLowerCase();
   if (!LEARN_MODES.has(modeRaw)) throw new Error(`Invalid learn mode "${modeRaw}". Valid modes: disabled, agentic, propose`);
   return {

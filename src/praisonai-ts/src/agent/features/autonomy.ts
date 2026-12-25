@@ -127,9 +127,8 @@ function cap(raw: Record<string, unknown>, camel: string, snake: string): number
 
 /**
  * Resolve the constructor option. `true` -> level `suggest`; a preset name
- * selects the level; an unknown preset name disables autonomy (Python does
- * the same, silently -- the caller is told via the returned `undefined` and
- * a warning from the Agent); an object supplies fields.
+ * selects the level, and an unknown one throws, as in Python: the agent would
+ * otherwise run every tool without asking; an object supplies fields.
  */
 export function resolveAutonomy(
   input: boolean | string | Record<string, unknown> | undefined | null
@@ -138,8 +137,8 @@ export function resolveAutonomy(
   let raw: Record<string, unknown>;
   if (input === true) raw = {};
   else if (typeof input === 'string') {
-    const preset = AUTONOMY_PRESETS[input.trim().toLowerCase()];
-    if (!preset) return undefined;
+    const preset = AUTONOMY_PRESETS[input.trim().toLowerCase().replace(/-/g, '_')];
+    if (!preset) throw new Error(`Invalid autonomy "${input}". Use true, a settings object or one of: ${Object.keys(AUTONOMY_PRESETS).join(', ')}`);
     raw = { level: preset.level };
   } else raw = input;
 

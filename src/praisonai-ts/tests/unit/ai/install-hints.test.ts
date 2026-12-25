@@ -1,11 +1,13 @@
 /** Install commands name only packages we know, never what the caller typed. */
 import { getModel } from '../../../src/ai/models';
+import { generateImage } from '../../../src/ai/generate-image';
 import { generateText } from '../../../src/ai/generate-text';
 import { AudioAgent } from '../../../src/agent/audio';
 import { execute } from '../../../src/cli/commands/llm';
 
 jest.mock('@ai-sdk/openai', () => { throw new Error("Cannot find module '@ai-sdk/openai'"); });
 jest.mock('@ai-sdk/anthropic', () => { throw new Error("Cannot find module '@ai-sdk/anthropic'"); });
+jest.mock('@ai-sdk/cohere', () => ({ createCohere: () => () => ({}) }), { virtual: true });
 
 const messageOf = (call: Promise<unknown>) => call.then(() => 'no error', (error: Error) => error.message);
 
@@ -20,6 +22,13 @@ describe('install hints', () => {
     const unknown = await messageOf(call('not-a-provider/x'));
     expect(unknown).toContain("Failed to load provider 'not-a-provider'");
     expect(unknown).not.toContain('npm install');
+  });
+
+  it('generateImage', async () => {
+    const draw = (model: string) => messageOf(generateImage({ model, prompt: 'a fox' }));
+    expect(await draw('fal/fal-ai/flux/dev')).toMatch(/'fal'.*npm install .*@ai-sdk\/fal/);
+    expect(await draw('not-a-provider/x')).toContain("Provider 'not-a-provider' is not supported");
+    expect(await draw('cohere/x')).toContain("'cohere': it offers no image models");
   });
 
   it('AudioAgent', async () => {

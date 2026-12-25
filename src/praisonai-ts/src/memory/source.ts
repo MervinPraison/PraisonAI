@@ -15,8 +15,9 @@ export interface MemoryStoreLike {
 /** Settings for the `memory` option. Python's snake_case names work too. */
 export interface AgentMemoryConfig extends MemoryConfig {
   /**
-   * Where memories are kept: `'file'`, `'sqlite'`, `'mongodb'`, `'chroma'`, `'in_memory'` or a
-   * name given to `registerMemoryAdapter()`. Default: in memory, until the program ends.
+   * Where memories are kept: `'file'`, `'sqlite'`, `'redis'` (REDIS_URL), `'postgres'` (DATABASE_URL),
+   * `'mongodb'`, `'chroma'`, `'in_memory'` or a name given to `registerMemoryAdapter()`. Default, and for
+   * a name without a backend: in memory, until the program ends.
    */
   backend?: string;
   /** Another name for `backend`. */
@@ -67,11 +68,16 @@ export interface ResolvedMemory {
   source?: MemorySource;
   userId?: string;
   autoMemory?: boolean;
+  /** `memory: 'learn'`: memories in a file, and `learn: true`, as in Python. */
+  learn?: boolean;
   /** Settings of Python's MemoryConfig that this package does not act on. */
   unused?: string[];
 }
 
-const SCHEMES: Record<string, string> = { sqlite: 'sqlite', mongodb: 'mongodb', 'mongodb+srv': 'mongodb' };
+const SCHEMES: Record<string, string> = {
+  sqlite: 'sqlite', mongodb: 'mongodb', 'mongodb+srv': 'mongodb', redis: 'redis', rediss: 'redis', upstash: 'redis',
+  postgres: 'postgres', postgresql: 'postgres', neon: 'postgres',
+};
 /** Python's MemoryConfig fields that have another option on the JavaScript Agent. */
 const ELSEWHERE = ['learn', 'history', 'history_limit', 'historyLimit', 'session_id', 'sessionId', 'db', 'auto_save', 'autoSave',
   'claude_memory', 'claudeMemory', 'prefetch', 'prefetch_limit', 'prefetchLimit', 'prefetch_token_budget', 'prefetchTokenBudget'];
@@ -83,7 +89,7 @@ function backend(name: string, config: Record<string, unknown>, userId?: string)
   return new MemorySource(async () => (await import('./backends')).openMemoryBackend(name, config, userId));
 }
 
-/** Work out the `memory` option. An unknown backend name fails when it is opened. */
+/** Work out the `memory` option. An unknown backend name is reported when it is opened. */
 export function resolveMemory(input: unknown): ResolvedMemory {
   if (input === undefined || input === null || input === false) return {};
   if (input === true) return { store: new Memory() };
@@ -93,7 +99,7 @@ export function resolveMemory(input: unknown): ResolvedMemory {
     const scheme = /^(?:([a-z][a-z0-9+.-]+):\/\/|(sqlite):)/i.exec(input)?.slice(1).find(Boolean)?.toLowerCase();
     if (scheme) return { source: backend(SCHEMES[scheme] ?? scheme, { url: input }) };
     if (/[/\\]|\.jsonl?$/.test(input)) return { source: backend('file', { filePath: input }) };
-    return { source: backend(input.trim().toLowerCase(), {}) };
+    return named(input, {});
   }
   if (typeof input !== 'object') return {};
 
@@ -113,6 +119,14 @@ export function resolveMemory(input: unknown): ResolvedMemory {
     unused: ELSEWHERE.filter((key) => settings[key] !== undefined && settings[key] !== false),
   };
   if (name === undefined || name === 'in_memory' || name === 'none') resolved.store = new Memory(input as MemoryConfig);
-  else resolved.source = backend(String(name).trim().toLowerCase(), { ...settings, ...nested }, resolved.userId);
+  else Object.assign(resolved, named(String(name), { ...settings, ...nested }, resolved.userId));
   return resolved;
+}
+
+/** The memory behind a name alone. */
+function named(given: string, config: Record<string, unknown>, userId?: string): ResolvedMemory {
+  const name = given.trim().toLowerCase();
+  if (name === 'memory') return { store: new Memory(config as MemoryConfig) };
+  if (name === 'learn') return { source: backend('file', config, userId), learn: true };
+  return { source: backend(name, config, userId) };
 }

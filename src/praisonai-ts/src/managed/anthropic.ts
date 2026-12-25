@@ -38,7 +38,10 @@ export interface ManagedConfig {
   tools?: Array<Record<string, unknown>>;
   mcpServers?: Array<Record<string, unknown>>;
   skills?: Array<Record<string, unknown>>;
-  callableAgents?: Array<Record<string, unknown>>;
+  /** The only agents this one may hand work to: `{ type: 'agent', id, version }`, an id, or `{ type: 'self' }`. */
+  callableAgents?: Array<string | Record<string, unknown>>;
+  /** Anthropic's whole `multiagent` block, such as `{ type: 'multiagent_20261001' }`, in place of `callableAgents`. */
+  multiagent?: Record<string, unknown>;
   metadata?: Record<string, unknown>;
   /** Default `praisonai-env`. */
   envName?: string;
@@ -167,7 +170,7 @@ export class AnthropicManagedAgent implements ManagedBackendProtocol {
       tools: c.tools ?? [{ type: 'agent_toolset_20260401' }],
       ...filled({
         description: c.description, mcp_servers: c.mcpServers, skills: c.skills,
-        callable_agents: c.callableAgents, metadata: c.metadata,
+        multiagent: c.multiagent ?? delegatesTo(c.callableAgents), metadata: c.metadata,
       }),
     }).then(({ id, version }) => ({ id, version })).catch((error) => { this.shared.agent = undefined; throw error; }));
   }
@@ -520,6 +523,15 @@ function apiError(status: number, body: any, headers: Headers): ManagedAgentErro
 }
 
 /** Without the fields that are not set or empty. */
+/** Workflows and agents that the model makes up itself are on unless they are turned off. */
+function delegatesTo(agents: ManagedConfig['callableAgents']): Record<string, unknown> | undefined {
+  return agents?.length ? {
+    type: 'multiagent_20261001',
+    subagents: { type: 'enabled', inline_agents: { type: 'disabled' }, predefined_agents: agents },
+    workflows: { type: 'disabled' },
+  } : undefined;
+}
+
 function filled(fields: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(Object.entries(fields).filter(([, value]) => value && Object.keys(value as object).length > 0));
 }

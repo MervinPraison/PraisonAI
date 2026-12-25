@@ -27,7 +27,7 @@ import { openaiSamplingParams, openaiTokenLimitParam } from './openai-service';
 import { refusesN } from './openai-settings';
 import { checkModelRequest } from '../model-harness/guard';
 import { spokenText, untilFinished } from './answer-outcome';
-import { OpenAIFetchClient, type ChatClient } from './openai-fetch';
+import { OpenAIFetchClient, type ChatClient, type OpenAIApi } from './openai-fetch';
 import { createChat } from './chat-request';
 import { FunctionTool, type ToolConfig, type ToolContext } from '../tools/decorator';
 import { timerDelay } from '../utils/timers';
@@ -248,6 +248,13 @@ export interface LLMConfig {
   maxTokens?: number;
   apiKey?: string;
   baseURL?: string;
+  /**
+   * `'responses'` sends OpenAI's requests to its Responses API, where GPT-6 Sol
+   * and Luna can reason while they use tools; `'chat'` keeps to Chat Completions.
+   * Unset: Chat Completions, except for the models that take tools only through
+   * the Responses API (GPT-6 Astra, and GPT-6.1 and later) on OpenAI's own server.
+   */
+  api?: OpenAIApi;
   /** Python parity: timeout (Optional[int], default None). Seconds; applied to the client and every request. */
   timeout?: number;
   /** Python parity: top_p (Optional[float], default None). Sent as `top_p`. */
@@ -531,6 +538,7 @@ export class BaseLLM implements LLM {
       apiKey: resolveOpenAIApiKey(apiKey, baseURL || undefined),
     };
     if (baseURL) options.baseURL = baseURL;
+    if (this.config.api) options.api = this.config.api;
     if (this.config.timeout !== undefined) options.timeout = this.config.timeout * 1000;
     if (this.config.apiVersion !== undefined) {
       options.defaultQuery = { 'api-version': this.config.apiVersion };
@@ -571,7 +579,10 @@ export class BaseLLM implements LLM {
     await this.ensureAuth();
     if (this.client) return this.client;
     const { default: Client } = await import('openai');
-    return (this.client ??= new Client(this.buildClientOptions() as ConstructorParameters<typeof OpenAI>[0]));
+    if (this.client) return this.client;
+    this.client = new Client(this.buildClientOptions() as ConstructorParameters<typeof OpenAI>[0]);
+    if (this.config.api) (this.client as ChatClient).api = this.config.api;
+    return this.client;
   }
 
   /** The client that sends chat requests, kept for each failover profile. */
@@ -732,7 +743,7 @@ export class BaseLLM implements LLM {
     const lunaSampling = openaiSamplingParams(
       model,
       typeof out.temperature === 'number' ? out.temperature : 0.7,
-      hasTools,
+      hasTools && this.config.api !== 'responses',
       hasExplicitSampling,
       this.config.baseURL
     );

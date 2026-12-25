@@ -7,7 +7,7 @@
 
 import { supportsRunScope } from '../agent/run-scope';
 import type { Agent } from '../agent/simple';
-import type { AutonomyResult, RunHost } from '../agent/autonomous-run';
+import type { RunHost } from '../agent/autonomous-run';
 import type { AgentCostSummary } from '../agent/features/budget';
 import { linkAbortSignal } from '../utils/abort-link';
 import { Logger } from '../utils/logger';
@@ -47,6 +47,8 @@ export interface CheckpointServiceLike {
 export interface StageExecutionResult {
   response: string;
   success: boolean;
+  /** Why it failed, when `response` is an answer and does not say so. */
+  error?: string;
   /** The stage was stopped by its signal: no other stage is tried. */
   cancelled?: boolean;
 }
@@ -297,7 +299,7 @@ export class EscalationPipeline {
           break;
         }
         if (currentStage === EscalationStage.AUTONOMOUS) {
-          errors.push(response || 'Escalation stage failed without recovery');
+          errors.push(stageResult.error || response || 'Escalation stage failed without recovery');
           break;
         }
 
@@ -395,7 +397,8 @@ export class EscalationPipeline {
     try {
       const selectedTools = this.selectToolsHeuristically().slice(0, this.config.heuristicMaxTools);
 
-      const response = await this.chatWith(this.agent, prompt, selectedTools);
+      // Without tools of the pipeline to choose from, the agent keeps its own, as in Python.
+      const response = await (this.tools.length > 0 ? this.chatWith(this.agent, prompt, selectedTools) : this.chat(this.agent, prompt));
       this.currentContext?.addStep('heuristic_response', response.slice(0, 100), true);
       return { response, success: true };
     } catch (e) {
@@ -462,7 +465,7 @@ ${prompt}
 
 Use all available tools as needed. Verify your work before completing.`;
         const run = await this.runUntilDone(this.agent as EscalationAgent, autonomousPrompt);
-        if (run && !run.success) return { response: run.output, success: false };
+        if (run?.error) return { response: run.output, success: false, error: run.error };
         response = run ? run.output : await this.chat(this.agent as EscalationAgent, autonomousPrompt);
       }
 
@@ -554,13 +557,15 @@ Use all available tools as needed. Verify your work before completing.`;
   }
 
   /** The autonomous stage of an `Agent`: turn after turn until the task is done or a limit is reached. */
-  private async runUntilDone(agent: EscalationAgent, autonomousPrompt: string): Promise<AutonomyResult | undefined> {
+  private async runUntilDone(agent: EscalationAgent, autonomousPrompt: string): Promise<{ output: string; error?: string } | undefined> {
     if (!supportsRunScope(agent)) return undefined;
     const { runAutonomousLoop } = await import('../agent/autonomous-run');
     const { maxSteps, maxTimeSeconds, maxTokens, maxIdenticalActions } = this.config;
     const ctx = this.currentContext;
+    const host = (agent as SdkAgent).runHost();
+    let last = '';
     const result = await runAutonomousLoop(
-      (agent as SdkAgent).runHost(),
+      { ...host, turn: async (...args) => (last = await host.turn(...args)) },
       autonomousPrompt,
       {
         maxIterations: maxSteps,
@@ -569,12 +574,18 @@ Use all available tools as needed. Verify your work before completing.`;
       },
       {
         stage: 'autonomous',
+        repeatedAnswerIsFinal: true,
         throwErrors: true,
         config: { maxTokens: Math.max(0, maxTokens - (ctx?.tokensUsed ?? 0)), doomLoopThreshold: maxIdenticalActions },
       },
     );
     if (ctx) for (const { toolCalls } of result.actions) ctx.toolCalls += toolCalls;
-    return result;
+    if (result.success) return { output: result.output };
+    // A run that hits a limit still has the answer of its last turn.
+    return {
+      output: last || result.output,
+      error: result.output !== last ? result.output : `Stopped before the task was done (${result.completionReason})`,
+    };
   }
 
   /** Tokens the agent has used so far; 0 for an agent that does not count them. */

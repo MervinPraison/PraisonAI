@@ -85,7 +85,6 @@ export class LLMGuardrail {
         const { resolveBackend } = await import('../llm/backend-resolver');
         const result = await resolveBackend(model, {
           ...(apiKey || baseURL ? { config: { apiKey, baseUrl: baseURL } } : {}),
-          attribution: { agentId: `LLMGuardrail:${this.name}` },
         });
         this.provider = result.provider;
         return result.provider;

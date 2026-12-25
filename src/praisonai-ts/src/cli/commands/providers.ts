@@ -21,7 +21,10 @@ import {
   COMMUNITY_PROVIDERS,
   type ProviderInfo as AISDKProviderInfo
 } from '../../llm/providers/ai-sdk/types';
+import { getProviderKeyVariables } from '../../llm/providers/ai-sdk/provider-map';
+import { isLocalServerProvider, resolveLocalServer } from '../../llm/local-server';
 import { hasApiKey } from '../runtime/env';
+import { nameAModel, whyNoChat } from '../runtime/provider-check';
 import { outputJson, formatSuccess, formatError } from '../output/json';
 import * as pretty from '../output/pretty';
 import { ERROR_CODES, exitMissingArg, exitWithError } from '../output/errors';
@@ -69,7 +72,14 @@ const PROVIDER_MODELS: Record<string, string[]> = {
   mistral: ['mistral-large-latest', 'mistral-medium-latest', 'mistral-small-latest'],
   deepseek: ['deepseek-flash', 'deepseek-v4-pro'],
   cerebras: ['llama3.1-8b', 'llama3.3-70b'],
+  ollama: ['llama3.2'],
 };
+
+/** Whether a provider can be asked: the variable that holds its key, if any does, or no need for one. */
+function checkKey(provider: string): { ready: boolean; variable?: string } {
+  const variable = getProviderKeyVariables(provider).find((name) => process.env[name]);
+  return { ready: !!variable || isLocalServerProvider(provider), variable };
+}
 
 export async function execute(args: string[], options: ProvidersOptions): Promise<void> {
   const subcommand = args[0] || 'list';
@@ -180,28 +190,35 @@ async function doctorCommand(providerName: string | undefined, options: Provider
       return exitWithError(outputFormat, `Unknown provider: ${providerName}`, UNKNOWN_PROVIDER);
     }
     
-    const hasKey = !!process.env[providerInfo.envKey];
-    const keyValue = process.env[providerInfo.envKey];
+    const { ready, variable } = checkKey(resolved);
+    const envKey = variable ?? providerInfo.envKey;
+    const hasKey = !!variable;
+    const keyValue = process.env[envKey];
+    // An address, not a key, is what its variable holds.
+    const server = isLocalServerProvider(resolved) ? resolveLocalServer(resolved).baseURL : undefined;
     const maskedKey = keyValue ? `${keyValue.slice(0, 4)}...${keyValue.slice(-4)}` : 'not set';
     
     if (outputFormat === 'json') {
       outputJson(formatSuccess({
         provider: resolved,
-        env_key: providerInfo.envKey,
+        env_key: envKey,
         has_key: hasKey,
         key_preview: hasKey ? maskedKey : null,
         package: providerInfo.package,
         description: providerInfo.description,
         modalities: providerInfo.modalities,
-        status: hasKey ? 'ready' : 'missing_key'
+        ...(server ? { base_url: server } : {}),
+        status: ready ? 'ready' : 'missing_key'
       }));
     } else {
       await pretty.heading(`Provider Doctor: ${resolved}`);
       await pretty.plain(`  Package: ${providerInfo.package}`);
       await pretty.plain(`  Description: ${providerInfo.description || 'N/A'}`);
-      await pretty.plain(`  Environment Variable: ${providerInfo.envKey}`);
-      await pretty.plain(`  Status: ${hasKey ? '✅ Ready' : '❌ Missing API Key'}`);
-      if (hasKey) {
+      await pretty.plain(`  Environment Variable: ${envKey}`);
+      await pretty.plain(`  Status: ${ready ? '✅ Ready' : '❌ Missing API Key'}`);
+      if (server) {
+        await pretty.dim(`  Server: ${server} (needs no key)`);
+      } else if (hasKey) {
         await pretty.dim(`  Key Preview: ${maskedKey}`);
       } else {
         await pretty.newline();
@@ -216,15 +233,16 @@ async function doctorCommand(providerName: string | undefined, options: Provider
     }
   } else {
     // Check all providers
-    const results = allProviders.map(([name, info]) => ({
+    const checks = allProviders.map(([name, info]) => ({ name, info, ...checkKey(name) }));
+    const results = checks.map(({ name, info, variable }) => ({
       name,
-      envKey: info.envKey,
-      hasKey: !!process.env[info.envKey],
+      envKey: variable ?? info.envKey,
+      hasKey: !!variable,
       description: info.description
     }));
     
-    const ready = results.filter(r => r.hasKey);
-    const missing = results.filter(r => !r.hasKey);
+    const ready = checks.filter(r => r.ready);
+    const missing = checks.filter(r => !r.ready);
     
     if (outputFormat === 'json') {
       outputJson(formatSuccess({
@@ -266,14 +284,18 @@ async function testCommand(providerName: string | undefined, modelName: string |
   
   if (!providerInfo) return exitWithError(outputFormat, `Unknown provider: ${providerName}`, UNKNOWN_PROVIDER);
   
+  const noChat = whyNoChat(resolved);
+  if (noChat) return exitWithError(outputFormat, noChat, { code: ERROR_CODES.INVALID_ARGS, exitCode: EXIT_CODES.INVALID_ARGUMENTS });
+  
   // Check API key
-  if (!process.env[providerInfo.envKey]) {
+  if (!checkKey(resolved).ready) {
     if (outputFormat !== 'json') await pretty.info(`Set it with: export ${providerInfo.envKey}=your-api-key`);
     return exitWithError(outputFormat, `Missing API key: ${providerInfo.envKey}`, { code: ERROR_CODES.MISSING_API_KEY, exitCode: EXIT_CODES.AUTH_ERROR });
   }
   
   // Get default model
-  const model = modelName || PROVIDER_MODELS[resolved]?.[0] || 'default';
+  const model = modelName || PROVIDER_MODELS[resolved]?.[0];
+  if (!model) return exitMissingArg(outputFormat, nameAModel(resolved, `providers test ${resolved} <model>`));
   const modelString = `${resolved}/${model}`;
   
   if (outputFormat !== 'json') {

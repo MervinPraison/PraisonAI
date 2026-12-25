@@ -27,6 +27,7 @@ export const PERPLEXITY_METADATA: ToolMetadata = {
     search: true,
   },
   packageName: '@perplexity-ai/ai-sdk',
+  needsPackage: false,
 };
 
 export interface PerplexitySearchConfig {

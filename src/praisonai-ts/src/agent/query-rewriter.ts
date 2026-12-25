@@ -5,8 +5,10 @@
  */
 
 import { type LLMProvider } from '../llm/providers';
-import { resolveBackend } from '../llm/backend-resolver';
 import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
+import { connectionOf } from '../llm/openaiClientOptions';
+import { providerFor, type ConnectionOptions } from '../llm/provider-for';
+import { setHidden } from '../utils/hidden';
 import type { Agent } from './simple';
 
 /**
@@ -63,7 +65,7 @@ export interface RewriteOptions {
   numQueries?: number;
 }
 
-export interface QueryRewriterConfig {
+export interface QueryRewriterConfig extends ConnectionOptions {
   name?: string;
   llm?: string;
   /** The same as `llm`, under Python's name */
@@ -213,11 +215,14 @@ export class QueryRewriterAgent {
   private providerPromise: Promise<LLMProvider> | null = null;
   private agent: Agent | null = null;
   private llmModel: string;
+  private readonly connection!: ConnectionOptions;
   private defaultStrategy: RewriteStrategy;
   private verbose: boolean;
   private abbreviations: Map<string, string>;
+  private readonly config!: QueryRewriterConfig;
 
-  constructor(private readonly config: QueryRewriterConfig = {}) {
+  constructor(config: QueryRewriterConfig = {}) {
+    setHidden(this, { config, connection: connectionOf(config) });
     this.name = config.name || `QueryRewriter_${Math.random().toString(36).substr(2, 9)}`;
     this.llmModel = config.model || config.llm || `openai/${FALLBACK_DEFAULT_MODEL}`;
     this.defaultStrategy = config.defaultStrategy || 'auto';
@@ -227,7 +232,7 @@ export class QueryRewriterAgent {
   }
 
   private getProvider(): Promise<LLMProvider> {
-    this.providerPromise ??= resolveBackend(this.llmModel, { attribution: { agentId: this.name } }).then((result) => result.provider);
+    this.providerPromise ??= providerFor(this.llmModel, this.connection);
     return this.providerPromise;
   }
 
@@ -242,12 +247,10 @@ export class QueryRewriterAgent {
           name: this.name,
           instructions: 'You rewrite queries for better search results. Use the tools when they help you to understand the query. ' +
             `Your last answer is only what was asked for.${instructions ? `\n\n${instructions}` : ''}`,
-          llm: this.llmModel,
+          llm: { model: this.llmModel, ...this.connection, temperature, maxTokens },
           tools,
-          ...(temperature === undefined ? {} : { temperature }),
-          ...(maxTokens === undefined ? {} : { maxTokens }),
           verbose: this.verbose,
-        } as any);
+        });
       }
       return (await this.agent.start(system ? `${system}\n\n${user}` : user)).trim();
     }

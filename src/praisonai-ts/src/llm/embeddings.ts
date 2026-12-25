@@ -47,6 +47,10 @@ export interface EmbeddingResult {
   usage?: {
     tokens: number;
   };
+  /** The model that made it, with its provider where the name alone does not say it. */
+  model?: string;
+  /** What sent the request: the built-in client or the AI SDK. */
+  backend?: 'ai-sdk' | 'native';
 }
 
 export interface EmbeddingBatchResult {
@@ -54,6 +58,8 @@ export interface EmbeddingBatchResult {
   usage?: {
     tokens: number;
   };
+  model?: string;
+  backend?: 'ai-sdk' | 'native';
 }
 
 // Default embedding models per provider
@@ -126,8 +132,9 @@ export function resolveEmbeddingModel(options: EmbeddingOptions): string {
 }
 
 /**
- * Address, key and model for Mistral and Voyage. Without a key for them the
- * call stays as it is, for a gateway in OPENAI_BASE_URL that has the model.
+ * Address, key and model for Mistral and Voyage. Without a key for them the call
+ * stays as it is for a gateway in OPENAI_BASE_URL, which may have the model, and
+ * is refused otherwise: OpenAI has not.
  */
 function forOwnServer(options: EmbeddingOptions): { options: EmbeddingOptions; own: boolean } {
   const named = options.provider?.toLowerCase();
@@ -140,8 +147,8 @@ function forOwnServer(options: EmbeddingOptions): { options: EmbeddingOptions; o
   // A key given for another provider is not for this one.
   const apiKey = (!named || named === vendor ? options.apiKey : undefined) ?? getEnv(server.keyName);
   if (!apiKey) {
-    if (prefix && isOpenAIHost(getEnv('OPENAI_BASE_URL')?.trim() || 'https://api.openai.com/v1')) {
-      throw new Error(`Embedding model '${model}' needs a key. Set ${server.keyName}, or pass \`apiKey\`.`);
+    if (isOpenAIHost(getEnv('OPENAI_BASE_URL')?.trim() || 'https://api.openai.com/v1')) {
+      throw new Error(`Embedding model '${model ?? server.model}' needs a key. Set ${server.keyName}, or pass \`apiKey\`.`);
     }
     return { options, own: false };
   }
@@ -282,6 +289,8 @@ async function embedWithAISDK(
   return {
     embedding: result.embedding,
     usage: result.usage ? { tokens: result.usage.tokens } : undefined,
+    model,
+    backend: 'ai-sdk',
   };
 }
 
@@ -312,6 +321,8 @@ async function embedManyWithAISDK(
   return {
     embeddings: result.embeddings,
     usage: result.usage ? { tokens: result.usage.tokens } : undefined,
+    model,
+    backend: 'ai-sdk',
   };
 }
 
@@ -465,6 +476,8 @@ async function embedWithNative(
   return {
     embedding: response.data[0].embedding,
     usage: response.usage ? { tokens: response.usage.total_tokens } : undefined,
+    model: own ? `${options.provider}/${model}` : model,
+    backend: 'native',
   };
 }
 
@@ -500,7 +513,12 @@ async function embedManyWithNative(
     if (response.usage) tokens = (tokens ?? 0) + response.usage.total_tokens;
   }
   
-  return { embeddings, usage: tokens === undefined ? undefined : { tokens } };
+  return {
+    embeddings,
+    usage: tokens === undefined ? undefined : { tokens },
+    model: own ? `${options.provider}/${model}` : model,
+    backend: 'native',
+  };
 }
 
 /**

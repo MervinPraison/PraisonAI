@@ -5,6 +5,9 @@
  */
 import { BudgetExceededError } from '../../tools/registry/types';
 import { Logger } from '../../utils/logger';
+import type { ContextManager } from '../../context/manager';
+import type { Agent } from '../simple';
+import { supportsRunScope } from '../run-scope';
 import type { Message } from './turn-transcript';
 
 /** One call of the agent's model. */
@@ -66,4 +69,32 @@ export async function writeSummary(
     void Logger.warnAlways(`The older part of the conversation could not be summarized, so it is left out: ${(error as Error)?.message ?? error}`);
     return undefined;
   }
+}
+
+/**
+ * The same for the shared context of a team: when `next` would fill it, `agent` puts a
+ * summary in the place of the answers this run has so far, before the oldest are dropped.
+ *
+ * @param earlier - how many answers in `manager` belong to runs before this one.
+ */
+export async function summarizeAnswers(
+  manager: ContextManager, earlier: number, next: readonly string[], agent: Agent, signal?: AbortSignal,
+): Promise<void> {
+  const { usable, trigger } = manager.requestLimits();
+  const tokens = (text: string) => manager.estimateTokens(text);
+  const { usedTokens } = manager.getBudget();
+  if (usedTokens + next.reduce((sum, text) => sum + tokens(text), 0) < usable * trigger || !supportsRunScope(agent)) return;
+  const items = manager.getAll();
+  const answers = manager.getByRole('assistant');
+  const old = items.slice(earlier > 0 ? items.indexOf(answers[earlier - 1]) + 1 : 0).filter(({ role }) => role !== 'system');
+  const messages = old.filter(({ role }) => role === 'assistant')
+    .map(({ role, content, metadata }) => ({ role, content, name: metadata?.agent }));
+  if (messages.length === 0) return;
+  const summary = await writeSummary(messages, undefined, { room: usable, length: Math.min(500, Math.floor(usable / 8)), tokens },
+    (prompt) => agent['completeOnce']([{ role: 'user', content: prompt }], { signal }), signal)
+    // The task itself is done: a budget that is spent now must not make it fail.
+    .catch(() => undefined);
+  // Another task that ended at the same time may have done it already.
+  if (summary === undefined || !old.every(({ id }) => manager.remove(id))) return;
+  manager.add(`Summary of the answers so far:\n${summary}`, 'assistant', { priority: 0.9, metadata: { summary: true } });
 }

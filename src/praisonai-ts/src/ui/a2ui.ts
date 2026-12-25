@@ -18,14 +18,26 @@
  *
  * @example
  * ```typescript
- * import { A2UI, Agent, AGUI, sendA2uiMessages } from 'praisonai';
+ * import { Agent, AGUI, sendA2uiMessages } from 'praisonai';
  *
- * await A2UI.load();
+ * // With the tool: the server passes the messages on.
  * const agent = new Agent({
- *   instructions: A2UI.systemPrompt('You book tables.', 'Send the form with send_a2ui_messages.'),
+ *   instructions: 'You book tables. Show the form with send_a2ui_messages: A2UI 0.9, first createSurface, then updateComponents.',
  *   tools: [sendA2uiMessages],
  * });
  * await new AGUI({ agent }).serve();
+ * ```
+ *
+ * @example
+ * ```typescript
+ * import { A2UI, Agent } from 'praisonai';
+ *
+ * // With the A2UI SDK: the prompt makes the model write the messages into its
+ * // answer, between <a2ui-json> tags, and parseResponse() takes them out.
+ * await A2UI.load();
+ * const agent = new Agent({ instructions: A2UI.systemPrompt('You book tables.', 'Answer with a form.') });
+ * const parts = A2UI.parseResponse(await agent.chat('A table for two, please'));
+ * const surfaces = parts.filter((part) => A2UI.isPart(part));
  * ```
  */
 import { tool } from '../tools/decorator';
@@ -144,7 +156,10 @@ export class A2UI {
   }
 
   /**
-   * Build an LLM system prompt with embedded A2UI schema and examples.
+   * Build an LLM system prompt with embedded A2UI schema and examples. As in
+   * Python it asks for the messages in the answer, between `<a2ui-json>` tags,
+   * where {@link A2UI.parseResponse} finds them; the tool {@link sendA2uiMessages}
+   * does not need it.
    * Python parity: `generate_a2ui_system_prompt(role_description,
    * workflow_description="", ui_description="", *, version="0.9",
    * include_schema=True, include_examples=True)`.

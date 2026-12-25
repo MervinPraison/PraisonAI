@@ -368,6 +368,32 @@ describe("EscalationPipeline with the SDK's own Agent", () => {
     expect(server.requests).toHaveLength(3);
   });
 
+  it('HEURISTIC leaves the agent its own tools when the pipeline has none', async () => {
+    const a = await agent(() => ({ text: 'ok' }), { tools: [read_file] });
+    await new EscalationPipeline({ agent: a }).executeAtStage('Look at src/app.ts', EscalationStage.HEURISTIC);
+    expect(names(0)).toEqual(['read_file']);
+  });
+
+  it('AUTONOMOUS takes "The task is completed" as done', async () => {
+    const a = await agent([{ text: 'The task is completed.' }]);
+    const result = await new EscalationPipeline({ agent: a }).executeAtStage('Rebuild', EscalationStage.AUTONOMOUS);
+    expect(result).toMatchObject({ success: true, response: 'The task is completed.' });
+    expect(server.requests).toHaveLength(1);
+  });
+
+  it('AUTONOMOUS takes an answer that repeats as final', async () => {
+    const a = await agent(() => ({ text: 'The bug is in line 7.' }));
+    const result = await new EscalationPipeline({ agent: a }).executeAtStage('Find the bug', EscalationStage.AUTONOMOUS);
+    expect(result).toMatchObject({ success: true, response: 'The bug is in line 7.', errors: [] });
+    expect(server.requests).toHaveLength(3);
+  });
+
+  it('AUTONOMOUS keeps the last answer when a limit stops it', async () => {
+    const a = await agent((_, i) => ({ text: `Part ${i} is ready.` }));
+    const result = await new EscalationPipeline({ agent: a, config: { maxSteps: 2 } }).executeAtStage('Rebuild', EscalationStage.AUTONOMOUS);
+    expect(result).toMatchObject({ success: false, response: 'Part 1 is ready.', errors: ['Max iterations reached'] });
+  });
+
   it('AUTONOMOUS stops at maxSteps', async () => {
     jest.spyOn(console, 'warn').mockImplementation(() => undefined);
     const a = await agent((_, i) => ({ tools: [{ name: 'read_file', args: { path: `${i}` } }] }), { tools: [read_file], maxIterations: 1 });

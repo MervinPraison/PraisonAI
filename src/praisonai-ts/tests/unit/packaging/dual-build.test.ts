@@ -79,7 +79,7 @@ describe('praisonai dual ESM+CJS packaging', () => {
   it('rewrites relative specifiers to explicit .js paths for native ESM resolution', () => {
     // Statements only: a line of a comment starts with ' *' or '//'.
     const offenders = walk(ESM_DIR).flatMap((file) =>
-      [...fs.readFileSync(file, 'utf8').matchAll(/^(?:import|export|\})[^'"\n]*['"](\.[^'"]+)['"]/gm)]
+      [...fs.readFileSync(file, 'utf8').matchAll(/^(?:import|export|\})(?:[^'"\n]*\bfrom)?\s*['"](\.[^'"]+)['"]/gm)]
         .filter(([, spec]) => !/\.[a-zA-Z0-9]+$/.test(spec))
         .map(([, spec]) => `${path.relative(ESM_DIR, file)}: ${spec}`)
     );
@@ -170,6 +170,17 @@ describe('praisonai dual ESM+CJS packaging', () => {
     const out = execFileSync(process.execPath, ['sync.mjs'], { cwd: dir, encoding: 'utf8', env: { ...process.env, HOME: dir } });
     expect(JSON.parse(out)).toEqual(['function', 1, 'mine']);
   }, 120000);
+
+  it('finds a package for ES modules only from CommonJS', () => {
+    const script = [
+      `const { validateToolInstall } = require(${JSON.stringify(path.join(PKG_ROOT, 'dist', 'tools', 'registry', 'index.js'))});`,
+      `require(${JSON.stringify(path.join(PKG_ROOT, 'dist', 'tools', 'tools.js'))}).registerBuiltinTools();`,
+      `validateToolInstall('bedrock-code-interpreter').then(({ installed }) => console.log(installed));`,
+    ].join('\n');
+    expect(execFileSync(process.execPath, ['-e', script], { encoding: 'utf8' }).trim()).toBe('true');
+    const built = fs.readFileSync(path.join(PKG_ROOT, 'dist', 'tools', 'builtins', 'bedrock-agentcore.js'), 'utf8');
+    expect(built).toContain("import('bedrock-agentcore/code-interpreter')");
+  }, 60000);
 
   describe('bundled by esbuild in an app without any optional package', () => {
     let app: string;

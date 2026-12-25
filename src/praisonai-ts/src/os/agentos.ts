@@ -60,9 +60,10 @@ import type { AgentOSConfig } from './config';
 import { AGENTOS_BIND, DEFAULT_AGENTOS_CONFIG, mergeConfig } from './config';
 import { FOREIGN_PAGE, isFromForeignPage, requireBindToken, tokenMatches } from '../utils/bind-guard';
 import type { AgentSessions } from './agent-sessions';
-import { corsHeaders, HttpError, MAX_BODY_BYTES, sseEvent, streamResponse, toNodeHandler } from '../utils/web-server';
+import { corsHeaders, errorText, HttpError, MAX_BODY_BYTES, sseEvent, streamResponse, toNodeHandler } from '../utils/web-server';
 import { separateRun } from '../workflows/loop-scope';
 import { linkAbortSignal } from '../utils/abort-link';
+import { Logger } from '../utils/logger';
 import { nodeRequire } from '../utils/node-require';
 import { isMissingPackage, MissingPackageError, optionalImport } from '../utils/optional-import';
 
@@ -208,9 +209,14 @@ export class AgentOS implements AgentOSProtocol {
         });
         this._timeoutSeconds = options.config?.timeout;
         this._corsChosen = options.config?.corsOrigins !== undefined;
+        if (options.config?.logLevel) Logger.setLevel(options.config.logLevel);
         if (this.config.workers > 1) {
-            console.warn('AgentOS: `workers` is not supported. Run several processes behind a load balancer instead.');
+            this._warn('AgentOS: `workers` is not supported. Run several processes behind a load balancer instead.');
         }
+    }
+
+    private _warn(message: string): void {
+        if (this.config.logLevel !== 'error') console.warn(message);
     }
 
     /**
@@ -276,7 +282,7 @@ export class AgentOS implements AgentOSProtocol {
             const own = error instanceof HttpError || error instanceof URIError || error?.expose;
             const status = own ? Number(error.status) || 400 : 500;
             if (status >= 500) console.error('AgentOS error:', error);
-            res.status(status).json({ error: error?.message || 'Internal server error' });
+            res.status(status).json({ error: errorText(error) });
         });
 
         return app;
@@ -399,11 +405,13 @@ export class AgentOS implements AgentOSProtocol {
         }));
 
         // The description of all of this, and a page that shows it.
-        app.get(this.config.openapiUrl, route(async (_req, res) => {
-            res.json((await import('./openapi')).describeApi(this.name, apiPrefix, Boolean(this.config.apiKey)));
+        app.get(this.config.openapiUrl, route(async (req, res) => {
+            const { describeApi, linkFrom } = await import('./openapi');
+            res.json(describeApi(this.name, apiPrefix, Boolean(this.config.apiKey), linkFrom(req.path, '/')));
         }));
-        app.get(this.config.docsUrl, route(async (_req, res) => {
-            res.type('html').send((await import('./openapi')).docsPage(this.name, this.config.openapiUrl));
+        app.get(this.config.docsUrl, route(async (req, res) => {
+            const { docsPage, linkFrom } = await import('./openapi');
+            res.type('html').send(docsPage(this.name, linkFrom(req.path, this.config.openapiUrl)));
         }));
     }
 
@@ -471,7 +479,7 @@ export class AgentOS implements AgentOSProtocol {
             if (gone.aborted) return;
             const problem = this._timedOut(deadline) ?? error;
             console.error('Chat error:', problem);
-            yield sseEvent({ error: problem?.message || 'Internal server error' });
+            yield sseEvent({ error: errorText(problem) });
         } finally {
             link.unlink();
         }
@@ -506,7 +514,7 @@ export class AgentOS implements AgentOSProtocol {
         requireBindToken(host, this.config.apiKey, AGENTOS_BIND);
 
         if (options.reload ?? this.config.reload) {
-            console.warn('AgentOS: `reload` is not supported. Run your script with `node --watch` instead.');
+            this._warn('AgentOS: `reload` is not supported. Run your script with `node --watch` instead.');
         }
         if (!this._app) this._express ??= await importExpress();
         const app = this.getApp();
@@ -516,13 +524,14 @@ export class AgentOS implements AgentOSProtocol {
                 this._server = app.listen(port, host, (error?: Error) => {
                     // Express 5 reports a port in use here, and not as an event.
                     if (error) return reject(error);
+                    resolve();
+                    if (['warn', 'error'].includes(this.config.logLevel)) return;
                     const port = this._server.address()?.port;
                     console.log(`🚀 AgentOS "${this.name}" running at http://${host}:${port}`);
                     console.log(`   Agents: ${this.agents.length}`);
                     console.log(`   Teams: ${this.teams.length}`);
                     console.log(`   Flows: ${this.flows.length}`);
                     console.log(`   API: http://${host}:${port}${this.config.apiPrefix}`);
-                    resolve();
                 });
 
                 this._server.on('error', (error: any) => {

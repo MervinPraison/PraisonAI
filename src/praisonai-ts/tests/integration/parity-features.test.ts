@@ -332,7 +332,7 @@ describe('Parity Features Integration Tests', () => {
     test('get_plugin_template - returns a plugin template for the name', () => {
       const template = get_plugin_template('MyPlugin');
       expect(template).toContain('MyPlugin Plugin');
-      expect(template).toContain('extends Plugin');
+      expect(template).toContain('module.exports.plugin = {');
     });
 
     test('load_plugin - returns null for a path that is not a plugin', () => {

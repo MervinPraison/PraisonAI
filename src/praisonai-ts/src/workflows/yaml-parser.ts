@@ -269,38 +269,36 @@ function evaluateCondition(condition: string, context: any): boolean {
       input: context?.input
     };
 
-    // Simple expression evaluation
-    if (condition.includes('===')) {
-      const [left, right] = condition.split('===').map(s => s.trim());
-      return getNestedValue(evalContext, left) === parseValue(right);
-    }
-    if (condition.includes('!==')) {
-      const [left, right] = condition.split('!==').map(s => s.trim());
-      return getNestedValue(evalContext, left) !== parseValue(right);
-    }
-    // Check >= and <= first: splitting them on '>' or '<' leaves '= 80' as the right side.
-    if (condition.includes('>=')) {
-      const [left, right] = condition.split('>=').map(s => s.trim());
-      return getNestedValue(evalContext, left) >= parseValue(right);
-    }
-    if (condition.includes('<=')) {
-      const [left, right] = condition.split('<=').map(s => s.trim());
-      return getNestedValue(evalContext, left) <= parseValue(right);
-    }
-    if (condition.includes('>')) {
-      const [left, right] = condition.split('>').map(s => s.trim());
-      return getNestedValue(evalContext, left) > parseValue(right);
-    }
-    if (condition.includes('<')) {
-      const [left, right] = condition.split('<').map(s => s.trim());
-      return getNestedValue(evalContext, left) < parseValue(right);
+    const comparison = /^(.+?)\s*(===|!==|==|!=|>=|<=|>|<)\s*(.+)$/s.exec(condition.trim());
+    if (comparison) {
+      const left = getNestedValue(evalContext, comparison[1]);
+      const right = parseValue(comparison[3]);
+      switch (comparison[2]) {
+        case '===': return left === right;
+        case '!==': return left !== right;
+        case '==': return sameValue(left, right);
+        case '!=': return !sameValue(left, right);
+        case '>=': return left >= right;
+        case '<=': return left <= right;
+        case '>': return left > right;
+        default: return left < right;
+      }
     }
 
-    // Boolean check
-    return !!getNestedValue(evalContext, condition);
+    const value = getNestedValue(evalContext, condition);
+    if (value === undefined && /\s/.test(condition.trim())) {
+      warn(`Condition '${condition}' cannot be read, so it is false. Use one comparison, such as score >= 80, or put variables in {{ }}`);
+    }
+    return !!value;
   } catch {
     return false;
   }
+}
+
+/** `==` in a condition: the same number, or the same text. */
+function sameValue(left: any, right: any): boolean {
+  const plain = (value: any) => (typeof value === 'string' && value.trim() ? parseValue(value) : value ?? null);
+  return plain(left) === plain(right);
 }
 
 function getNestedValue(obj: any, path: string): any {

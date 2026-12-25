@@ -10,9 +10,10 @@ import type { Agent, AgentChatOptions } from './simple';
 import { supportsRunScope, withRunScope } from './run-scope';
 import { traced } from '../trace/active';
 import {
-  abortableTimer, holdTasks, messageOf, settleAll, startMember, tasksInUse, teamResultOf, throwIfCancelled, untilAborted, withTeamResult,
+  abortableTimer, holdTasks, messageOf, settleAll, startMember, tasksInUse, teamResultOf, withTeamResult,
   type TeamEvent, type TeamEventSource, type TeamResult, type TeamRun,
 } from './team-run';
+import { throwIfCancelled, untilAborted } from './cancelled';
 import { linkAbortSignal } from '../utils/abort-link';
 import { streamRun } from '../utils/event-stream';
 import { Task, type TaskOutput } from './types';
@@ -968,6 +969,12 @@ export class AgentTeam extends TeamState {
 
     if (this.sharedMemory && completed) await this.sharedMemory.remember(prompt, result, entry.name);
     if (this.contextManager) {
+      // After the last task nobody reads it.
+      if (agent && this.contextManager.requestLimits().summarize && this.tasks.some(({ status }) => status === 'not started')) {
+        const { summarizeAnswers } = await import('./features/conversation-summary');
+        await summarizeAnswers(this.contextManager, this.contextRunOffset, [prompt, result], agent, run.signal);
+        throwIfCancelled(run.signal);
+      }
       this.contextManager.add(prompt, 'user', { metadata: { task: entry.name } });
       if (result) this.contextManager.add(result, 'assistant', { metadata: { task: entry.name, agent: agentName } });
     }

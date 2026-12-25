@@ -55,17 +55,12 @@ export class ConfiguredKnowledge {
       embeddingProvider,
       similarityThreshold: this.settings.retrievalThreshold || this.settings.similarityThreshold,
       rerankerInstance: reranker,
-      reranker: { default_rerank: rerank ?? reranker !== undefined, config: { model: rerankModel } },
+      reranker: { default_rerank: rerank ?? Boolean(reranker || rerankModel), config: { model: rerankModel } },
       ...this.settings.config,
     };
     if (embedder || embedderConfig) config.embedder = { provider: embedder ?? 'openai', config: embedderConfig };
-    if (typeof vectorStore === 'string') {
-      config.vector_store = { provider: vectorStore };
-    } else if (isVectorStore(vectorStore)) {
-      config.vector_store = { provider: vectorStore };
-    } else if (vectorStore && Object.keys(vectorStore).length > 0) {
-      const { provider, config: nested, ...flat } = vectorStore;
-      config.vector_store = { provider, config: { ...flat, ...nested } };
+    if (vectorStore && (typeof vectorStore === 'string' || isVectorStore(vectorStore) || Object.keys(vectorStore).length > 0)) {
+      config.vector_store = vectorStore;
     }
     return config;
   }

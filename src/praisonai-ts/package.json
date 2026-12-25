@@ -11,7 +11,18 @@
     "fs": false,
     "fs/promises": false,
     "path": false,
-    "readline": false
+    "readline": false,
+    "better-sqlite3": false,
+    "boxen": false,
+    "chalk": false,
+    "cli-table3": false,
+    "e2b": false,
+    "figlet": false,
+    "modal": false,
+    "mongodb": false,
+    "ora": false,
+    "pdf-parse": false,
+    "pdf-parse/lib/pdf-parse.js": false
   },
   "exports": {
     ".": {
@@ -883,7 +894,6 @@
     "@vercel/sandbox": "^1.0.0 || ^2.0.0 || ^3.0.0 || ^4.0.0 || ^5.0.0",
     "ai": "^4.0.0 || ^5.0.0 || ^6.0.0 || ^7.0.0",
     "ai-sdk-tool-code-execution": "0.x",
-    "bedrock-agentcore": "0.x",
     "better-sqlite3": "*",
     "boxen": "*",
     "chalk": "*",

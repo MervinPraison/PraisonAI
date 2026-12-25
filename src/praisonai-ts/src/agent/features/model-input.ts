@@ -25,7 +25,7 @@ const LLM_CONFIG_KEYS: ReadonlyArray<string> = [
   'model', 'temperature', 'maxTokens', 'apiKey', 'baseURL', 'timeout', 'topP', 'n', 'presencePenalty',
   'frequencyPenalty', 'logitBias', 'responseFormat', 'seed', 'logprobs', 'topLogprobs', 'apiVersion',
   'stopPhrases', 'events', 'webSearch', 'webFetch', 'promptCaching', 'claudeMemory', 'failoverManager',
-  'auth', 'maxIter', 'fallbackModels',
+  'auth', 'maxIter', 'fallbackModels', 'api',
 ] satisfies Array<keyof LLMConfig>;
 
 function isModelObject(value: object): value is LLMProvider {

@@ -116,6 +116,16 @@ it('orders them: named files, local ones, the nearest folder, tool folders, the 
   expect(nearest).not.toContain('style');
 });
 
+it('gives the rules of a subfolder once, the nearest first', async () => {
+  write('packages/.praisonai/rules/style.md', 'of the packages');
+  write('packages/app/.praisonai/rules/style.md', 'of the app');
+  write('packages/app/.claude/rules/c.md', 'claude');
+  const app = join(dir, 'packages', 'app');
+  jest.spyOn(process, 'cwd').mockImplementation(() => app);
+  const text = await system();
+  expect(text.match(/^(of the|claude).*/gm)).toEqual(['claude', 'of the app', 'of the packages']);
+});
+
 it('leaves out manual rules and settings it cannot read, and adds file rules when the file is named', async () => {
   write('.praisonai/rules/manual.md', '---\nactivation: manual\n---\nonly by hand');
   write('.praisonai/rules/broken.md', '---\npriority: high\n---\nbroken');

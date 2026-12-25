@@ -5,7 +5,7 @@
  */
 
 import type { RouteAgentSource } from './request-agent';
-import { corsHeaders, sendResponse, sseEvent, streamResponse, textEvents } from '../utils/web-server';
+import { corsHeaders, errorText, HttpError, sendResponse, sseEvent, streamResponse, textEvents } from '../utils/web-server';
 
 export interface RouteHandlerConfig {
   /**
@@ -24,7 +24,13 @@ export interface RouteHandlerConfig {
    * with the agent's tool calls.
    */
   streaming?: boolean | 'ui-message';
-  /** Maximum duration in seconds */
+  /**
+   * Ends an answer that takes longer than this many seconds: with status 504, or
+   * with an error at the end of a stream that has begun. An `Agent` stops
+   * working then; a `handler` is no longer waited for, and a stream that the AI
+   * SDK sends in its own format only has to begin in time. Your host has a limit
+   * of its own, which it reads from the route file: `export const maxDuration = 60`.
+   */
   maxDuration?: number;
   /** CORS headers: `true` for every site, or the site or sites that may call */
   cors?: boolean | string | string[] | {
@@ -85,17 +91,18 @@ export function createRouteHandler(config: RouteHandlerConfig) {
         throw Object.assign(error, { name: 'BadRequestError' });
       });
 
-      if (config.streaming === 'ui-message') return await uiMessageResponse(config, body, visitor, cors);
+      const limit = timeLimit(config.maxDuration);
+      if (config.streaming === 'ui-message') return await uiMessageResponse(config, body, visitor, cors, limit);
 
       // Execute handler
-      const result = await run(body, visitor.signal);
+      const result = await limit.race(run(body, visitor.signal, limit.signal));
 
       // Handle streaming response
       if (config.streaming !== false && result.textStream) {
         return streamResponse((gone) => {
           // The visitor left: stop the model too.
           gone.addEventListener('abort', () => visitor.abort(), { once: true });
-          return sseEvents(result.textStream, Boolean(config.agent), visitor.signal);
+          return sseEvents(limit.stream(result.textStream), Boolean(config.agent), visitor.signal);
         }, cors);
       }
 
@@ -105,7 +112,7 @@ export function createRouteHandler(config: RouteHandlerConfig) {
       }
 
       // Handle regular response
-      const responseData = await toResponseData(result, Boolean(config.agent));
+      const responseData = await limit.race(toResponseData(result, Boolean(config.agent)));
 
       return new Response(JSON.stringify(responseData), {
         headers: {
@@ -117,9 +124,9 @@ export function createRouteHandler(config: RouteHandlerConfig) {
       const badRequest = error.name === 'BadRequestError';
       if (!badRequest && !visitor.signal.aborted) console.error('Route handler error:', error);
       return new Response(
-        JSON.stringify({ error: error.message || 'Internal server error' }),
+        JSON.stringify({ error: errorText(error) }),
         {
-          status: badRequest ? 400 : 500,
+          status: badRequest ? 400 : error instanceof HttpError ? error.status : 500,
           headers: {
             'Content-Type': 'application/json',
             ...cors,
@@ -166,14 +173,15 @@ export function createPagesHandler(config: RouteHandlerConfig) {
       // Sent when the visitor leaves, and harmlessly after a finished answer.
       res.on?.('close', () => visitor.abort());
 
+      const limit = timeLimit(config.maxDuration);
       if (config.streaming === 'ui-message') {
-        const response = await uiMessageResponse(config, req.body, visitor, cors);
+        const response = await uiMessageResponse(config, req.body, visitor, cors, limit);
         // It stops the answer when `res` closes. `visitor` does not tell that apart: a failed answer aborts it too.
         return await sendResponse(response, res);
       }
 
       // Execute handler
-      const result = await run(req.body, visitor.signal);
+      const result = await limit.race(run(req.body, visitor.signal, limit.signal));
 
       // Handle streaming response
       if (config.streaming !== false && result.textStream) {
@@ -182,7 +190,7 @@ export function createPagesHandler(config: RouteHandlerConfig) {
         res.setHeader('Cache-Control', 'no-cache, no-transform');
         res.setHeader('Connection', 'keep-alive');
 
-        for await (const event of sseEvents(result.textStream, Boolean(config.agent), visitor.signal)) {
+        for await (const event of sseEvents(limit.stream(result.textStream), Boolean(config.agent), visitor.signal)) {
           if (visitor.signal.aborted) return;
           res.write(event);
         }
@@ -191,26 +199,60 @@ export function createPagesHandler(config: RouteHandlerConfig) {
       }
 
       // Handle regular response
-      const responseData = await toResponseData(result, Boolean(config.agent));
+      const responseData = await limit.race(toResponseData(result, Boolean(config.agent)));
 
       res.status(200).json(responseData);
     } catch (error: any) {
       if (visitor.signal.aborted) return;
       const badRequest = error.name === 'BadRequestError';
       if (!badRequest) console.error('Pages handler error:', error);
-      res.status(badRequest ? 400 : 500).json({ error: error.message || 'Internal server error' });
+      res.status(badRequest ? 400 : error instanceof HttpError ? error.status : 500).json({ error: errorText(error) });
     }
   };
 }
 
+interface TimeLimit {
+  /** Aborts when the time is over. */
+  signal?: AbortSignal;
+  race<T>(work: Promise<T>): Promise<T>;
+  stream<T>(source: AsyncIterable<T>): AsyncIterable<T>;
+}
+
+/** The `maxDuration` of one request, from now on. */
+function timeLimit(seconds?: number): TimeLimit {
+  if (!seconds) return { race: (work) => work, stream: (source) => source };
+  const signal = AbortSignal.timeout(seconds * 1000);
+  const over = new Promise<never>((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+  over.catch(() => {});
+  const race = <T>(work: Promise<T>): Promise<T> => Promise.race([work, over]).catch((error) => {
+    // An agent that was stopped may say so first.
+    throw signal.aborted ? new HttpError(504, `No answer within ${seconds} seconds`) : error;
+  });
+  return {
+    signal,
+    race,
+    stream: (source) => ({
+      [Symbol.asyncIterator]() {
+        const pieces = source[Symbol.asyncIterator]();
+        const leave = async () => { await pieces.return?.(); };
+        signal.addEventListener('abort', () => { leave().catch(() => {}); }, { once: true });
+        return {
+          next: () => race(pieces.next()),
+          return: async () => { await leave(); return { done: true, value: undefined }; },
+        };
+      },
+    }),
+  };
+}
+
 /** The function that answers a request body: the handler, or the agent. */
-function resolveRun(config: RouteHandlerConfig): (body: any, signal: AbortSignal) => Promise<any> {
+function resolveRun(config: RouteHandlerConfig): (body: any, signal: AbortSignal, deadline?: AbortSignal) => Promise<any> {
   const { agent, handler } = config;
   if (typeof handler === 'function') return body => handler(body);
   if (typeof agent === 'function' || typeof agent?.chat === 'function') {
-    return async (body, signal) => {
+    return async (body, signal, deadline) => {
       const { runAgentRequest } = await import('./request-agent');
-      return runAgentRequest(agent, body, config.streaming === true, signal);
+      return runAgentRequest(agent, body, config.streaming === true, signal, deadline);
     };
   }
   throw new Error('A route handler needs an `agent` or a `handler` function.');
@@ -218,16 +260,20 @@ function resolveRun(config: RouteHandlerConfig): (body: any, signal: AbortSignal
 
 /** The answer to a request body in the format `useChat` reads. */
 async function uiMessageResponse(
-  config: RouteHandlerConfig, body: any, visitor: AbortController, headers: Record<string, string>,
+  config: RouteHandlerConfig, body: any, visitor: AbortController, headers: Record<string, string>, limit: TimeLimit,
 ): Promise<Response> {
   const { toUIMessageStreamResponse } = await import('./ui-message');
   if (typeof config.handler !== 'function') {
     const { streamAgentRequest } = await import('./request-agent');
-    return toUIMessageStreamResponse(await streamAgentRequest(config.agent!, body, visitor), { headers });
+    const events = await limit.race(streamAgentRequest(config.agent!, body, visitor, limit.signal));
+    return toUIMessageStreamResponse(limit.stream(events), { headers });
   }
-  const result = await config.handler(body);
+  const result = await limit.race(config.handler(body));
   if (result instanceof Response) return result;
-  if (result?.textStream || result?.[Symbol.asyncIterator]) return toUIMessageStreamResponse(result, { headers });
+  // An AI SDK result sends itself.
+  if (result?.toUIMessageStreamResponse ?? result?.toDataStreamResponse) return toUIMessageStreamResponse(result, { headers });
+  const pieces = result?.[Symbol.asyncIterator] ? result : result?.textStream;
+  if (pieces) return toUIMessageStreamResponse(limit.stream(pieces), { headers });
   const text = typeof result === 'string' ? result : String(await result?.text ?? '');
   return toUIMessageStreamResponse((async function* () { yield text; })(), { headers });
 }
@@ -246,7 +292,7 @@ async function* sseEvents(
   } catch (error: any) {
     if (signal.aborted) return;
     if (error?.code !== 'CANCELLED') console.error('Route handler error:', error);
-    yield sseEvent({ type: 'error', error: error?.message || 'Internal server error' });
+    yield sseEvent({ type: 'error', error: errorText(error) });
   }
 }
 

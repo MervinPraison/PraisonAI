@@ -147,5 +147,22 @@ describe('knowledge sources of an Agent', () => {
       expect(sent(3)).toContain('30 days (c.md)');
       expect(tries).toBe(4);
     });
+
+    it('says in one short line that the database is down, not for each file and message', async () => {
+      (Logger.warn as unknown as jest.SpyInstance).mockRestore();
+      const printed = jest.spyOn(console, 'warn').mockImplementation(() => {});
+      for (const name of ['a.md', 'b.md', 'c.md']) fs.writeFileSync(path.join(dir, name), 'Refunds take 30 days.');
+      const database = http.createServer((_req, res) => { res.writeHead(500); res.end('out of order'); });
+      await new Promise<void>((resolve) => database.listen(0, '127.0.0.1', resolve));
+      const url = `http://127.0.0.1:${(database.address() as AddressInfo).port}`;
+      const agent = agentWith({ sources: [dir], embeddingProvider, vectorStore: { provider: 'qdrant', url } });
+      try {
+        for (const message of ['Refunds?', 'Shipping?', 'Parking?']) await agent.chat(message);
+      } finally {
+        await new Promise((resolve) => database.close(resolve));
+      }
+      expect(model.requests).toHaveLength(3);
+      expect(printed.mock.calls).toEqual([[expect.stringMatching(/^\[WARN\] Not all knowledge .*a\.md and 2 more.*: Qdrant API error: 500 - out of order$/)]]);
+    });
   });
 });

@@ -230,12 +230,14 @@ class Loader {
     let dir = realpath(process.cwd()) ?? stop;
     if (!within(dir, stop)) return;
     for (; dir !== stop; dir = dirname(dir)) {
-      this.addRules('subdir', dir, '.praisonai', 100);
-      for (const tool of TOOL_DIRS) this.addRules(`subdir${tool}`, dir, tool, 150);
+      this.addRules(`subdir:${dir}`, dir, '.praisonai', 100);
+      for (const tool of TOOL_DIRS) this.addRules(`subdir${tool}:${dir}`, dir, tool, 150);
     }
   }
 
+  /** A file that was found before, in the same folder by another way, counts once: as it was found last. */
   private add(key: string, rule: Rule, more: number): void {
+    for (const [other, { file }] of this.rules) if (file === rule.file) this.rules.delete(other);
     this.rules.set(key, { ...rule, priority: rule.priority + more });
   }
 
@@ -278,7 +280,6 @@ class Loader {
       const real = realpath(file);
       const rule = real && this.readRoot(real, true);
       if (!rule) continue;
-      for (const [key, other] of this.rules) if (other.file === rule.file) this.rules.delete(key);
       this.add(`file:${rule.file}`, rule, 200);
     }
   }

@@ -2,7 +2,6 @@
  * Chat command - Chat with an AI agent
  */
 
-import { resolveBackend } from '../../llm/backend-resolver';
 import { openExtras, type AgentExtras, type ExtrasOptions } from '../runtime/agent-extras';
 import { openConversation, type Turn } from '../runtime/conversation';
 import { resolveConfig } from '../config/resolve';
@@ -22,10 +21,10 @@ export interface ChatOptions extends ExtrasOptions {
   json?: boolean;
 }
 
-/** An answer from an agent, for the options that need one (tools, memory, knowledge, MCP servers). */
-async function askWithExtras(extras: AgentExtras, prompt: string, history: Turn[], model: string, onToken?: (token: string) => void) {
+/** An answer from an agent, as in `run`: it reads the instruction files of the project, such as AGENTS.md. */
+async function ask(extras: AgentExtras | undefined, prompt: string, history: Turn[], model: string, onToken?: (token: string) => void) {
   const { Agent } = await import('../../agent/simple');
-  const agent = new Agent({ name: 'CLI Agent', instructions: 'You are a helpful AI assistant.', llm: model, verbose: false, ...extras.config });
+  const agent = new Agent({ name: 'CLI Agent', instructions: 'You are a helpful AI assistant.', llm: model, verbose: false, stream: onToken !== undefined, ...extras?.config });
   if (history.length > 0) agent.setHistory(history);
   let input = 0;
   let output = 0;
@@ -64,11 +63,8 @@ export async function execute(args: string[], options: ChatOptions): Promise<voi
   try {
     extras = await openExtras(options);
     const conversation = await openConversation(options);
-    const messages = [...conversation.history, { role: 'user' as const, content: prompt }];
 
     let responseText = '';
-    let inputTokens = 0;
-    let outputTokens = 0;
 
     if (config.stream && outputFormat !== 'json') {
       // Streaming mode (only for non-JSON output)
@@ -76,33 +72,15 @@ export async function execute(args: string[], options: ChatOptions): Promise<voi
         process.stdout.write(token);
         responseText += token;
       };
-      if (extras) {
-        const { text } = await askWithExtras(extras, prompt, conversation.history, config.model, onToken);
-        if (!responseText) process.stdout.write(text);
-        responseText = text;
-      } else {
-        const { provider } = await resolveBackend(config.model);
-        const stream = await provider.streamText({ messages, onToken });
-        for await (const chunk of stream) {
-          // Stream is consumed by onToken
-        }
-      }
+      const { text } = await ask(extras, prompt, conversation.history, config.model, onToken);
+      if (!responseText) process.stdout.write(text);
+      responseText = text;
       console.log(); // New line after streaming
       await conversation.save(prompt, responseText);
     } else {
       // Non-streaming mode
-      if (extras) {
-        const result = await askWithExtras(extras, prompt, conversation.history, config.model);
-        responseText = result.text;
-        inputTokens = result.input;
-        outputTokens = result.output;
-      } else {
-        const { provider } = await resolveBackend(config.model);
-        const result = await provider.generateText({ messages });
-        responseText = result.text;
-        inputTokens = result.usage?.promptTokens || 0;
-        outputTokens = result.usage?.completionTokens || 0;
-      }
+      const { text, input, output } = await ask(extras, prompt, conversation.history, config.model);
+      responseText = text;
       await conversation.save(prompt, responseText);
 
       if (outputFormat === 'json') {
@@ -113,8 +91,8 @@ export async function execute(args: string[], options: ChatOptions): Promise<voi
             duration_ms: duration,
             model: config.model,
             tokens: {
-              input: inputTokens,
-              output: outputTokens
+              input,
+              output
             }
           }
         ));

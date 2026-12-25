@@ -14,9 +14,18 @@ import { setHidden, withoutKeys } from '../utils/hidden';
 import { getEnv, isBrowserLikeRuntime } from './openaiClientOptions';
 import { readLines } from './sse';
 
+/**
+ * How to ask for an answer: `/chat/completions`, which every compatible server
+ * has, or OpenAI's newer `/responses`. Unset: `chat`, except for the OpenAI
+ * models that take tools only through `responses`.
+ */
+export type OpenAIApi = 'chat' | 'responses';
+
 /** What `createChat` needs of a client. A client of the `openai` package fits too. */
 export interface ChatClient {
   baseURL: string;
+  api?: OpenAIApi;
+  responses?: { create(params: any, options?: any): PromiseLike<any> };
   chat: { completions: { create(params: any, options?: any): PromiseLike<any> } };
 }
 
@@ -25,6 +34,7 @@ export interface OpenAIFetchOptions {
   /** A key, or a function that is asked for one before each request. */
   apiKey?: string | (() => string | Promise<string>);
   baseURL?: string | null;
+  api?: OpenAIApi;
   /** Milliseconds to wait for an answer to start (default 10 minutes). */
   timeout?: number;
   fetch?: typeof fetch;
@@ -46,6 +56,10 @@ const DEFAULT_TIMEOUT_MS = 600_000;
 
 export class OpenAIFetchClient implements ChatClient {
   readonly baseURL: string;
+  readonly api?: OpenAIApi;
+  readonly responses = {
+    create: (params: any, options?: RequestOptions): Promise<any> => this.post('/responses', params, options),
+  };
   readonly chat = {
     completions: { create: (params: any, options?: RequestOptions): Promise<any> => this.post('/chat/completions', params, options) },
   };
@@ -63,6 +77,7 @@ export class OpenAIFetchClient implements ChatClient {
     }
     const { baseURL = getEnv('OPENAI_BASE_URL')?.trim() } = options;
     this.baseURL = baseURL || 'https://api.openai.com/v1';
+    this.api = options.api;
     this.defaults = {
       accept: 'application/json',
       // Some hosts refuse a request that does not name its client. In a browser it would only add a CORS check.

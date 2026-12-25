@@ -4,7 +4,7 @@
  * Python parity with praisonaiagents/tools/decorator.py `tool()`.
  */
 
-import { createCLIApprovalPrompt, getApprovalManager, ToolApprovalDeniedError, type ToolApprovalDetails } from '../ai/tool-approval';
+import { approvedArguments } from '../ai/tool-approval';
 import { timerDelay } from '../utils/timers';
 import {
   INPUT,
@@ -362,24 +362,12 @@ export class FunctionTool<TParams = any, TResult = any> {
   /** The arguments to run with: those asked about, or those the approver put in place. */
   private async gateApproval(params: TParams, context?: ToolContext): Promise<TParams> {
     if (!this.needsApproval || context?.approved === true) return params;
-    let details: ToolApprovalDetails = {};
-    const approved = await getApprovalManager().requestApproval({
+    return approvedArguments({
       toolName: this.name,
       input: params,
-      toolInvocationId: context?.runId,
       reason: `Tool '${this.name}' requires approval (risk level: ${this.riskLevel})`,
       riskLevel: this.riskLevel,
-      agentName: context?.agentName,
-      onDetails: (told) => { details = told; },
-      signal: context?.signal,
-      // Nobody to ask in code: the terminal is asked, and without one the call is refused.
-      fallback: createCLIApprovalPrompt(),
-    });
-    if (!approved) {
-      throw new ToolApprovalDeniedError(this.name, params, details.feedback);
-    }
-    const { modifiedArgs } = details;
-    return modifiedArgs && Object.keys(modifiedArgs).length > 0 ? modifiedArgs as TParams : params;
+    }, context);
   }
 
   // ------------------------------------------------------------------ execution

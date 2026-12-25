@@ -264,6 +264,15 @@ describe('ImageAgent', () => {
     expect(asked[0].body.generationConfig.imageConfig).toEqual({ aspectRatio: '3:2' });
   });
 
+  it('names every variable that can hold the Google key', async () => {
+    const names = ['GOOGLE_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY'];
+    names.forEach((name) => { delete process.env[name]; });
+    const imageModel = 'google/gemini-nano-banana-3';
+    for (const agent of [new ImageAgent({ imageModel }), new ImageAgent({ imageModel, apiKey: 'k' })]) {
+      await expect(agent.generate({ prompt: 'a fox' })).rejects.toThrow('Set GOOGLE_API_KEY, GEMINI_API_KEY or GOOGLE_GENERATIVE_AI_API_KEY');
+    }
+  });
+
   it('uses its own key and address for pictures and for answers', async () => {
     const address = process.env.OPENAI_BASE_URL!;
     process.env.OPENAI_BASE_URL = 'http://127.0.0.1:9/v1';

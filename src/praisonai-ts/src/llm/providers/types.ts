@@ -1,6 +1,7 @@
 /**
  * LLM Provider Types - Core type definitions for the provider abstraction layer
  */
+import type { OpenAIApi } from '../openai-fetch';
 
 export interface Message {
   role: 'system' | 'user' | 'assistant' | 'tool';
@@ -94,6 +95,8 @@ export interface GenerateObjectResult<T = any> {
 export interface ProviderConfig {
   apiKey?: string;
   baseUrl?: string;
+  /** The API that OpenAI's client uses: see `LLMConfig.api`. */
+  api?: OpenAIApi;
   maxRetries?: number;
   /** Milliseconds to wait for an answer to start. */
   timeout?: number;

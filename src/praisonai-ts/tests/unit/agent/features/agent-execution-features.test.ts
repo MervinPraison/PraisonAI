@@ -16,7 +16,7 @@ import {
   unregisterToolPlace,
   type ToolPlaceLike,
 } from '../../../../src/agent/features/placement';
-import { checkCodeSafety } from '../../../../src/agent/features/sandbox';
+import { checkCodeSafety, formatWarnings } from '../../../../src/agent/features/sandbox';
 import { SteeringPriority } from '../../../../src/agent/features/message-steering';
 import { registerRuntime, unregisterRuntime } from '../../../../src/runtime';
 import { registerAuthProvider, resetAuthProviders } from '../../../../src/llm';
@@ -485,6 +485,13 @@ describe('Agent: sandbox', () => {
     const warnings = (result.metadata as any).securityWarnings;
     expect(warnings.map((w: any) => w.severity)).toContain('critical');
     expect(warnings[0].lineNumber).toBe(1);
+  });
+
+  it('the note under the warnings does not promise that a subprocess isolates', () => {
+    const warnings = checkCodeSafety('eval(x)');
+    expect(formatWarnings(warnings, 'subprocess')).toMatch(/can reach your files/);
+    expect(formatWarnings(warnings, 'subprocess')).not.toMatch(/real isolation/);
+    expect(formatWarnings(warnings, 'docker')).toMatch(/sandbox provides real isolation/);
   });
 
   it('the pre-check is language-aware', () => {

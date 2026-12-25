@@ -30,6 +30,7 @@ export const TAVILY_METADATA: ToolMetadata = {
     crawl: true,
   },
   packageName: '@tavily/ai-sdk',
+  needsPackage: false,
 };
 
 // Search types

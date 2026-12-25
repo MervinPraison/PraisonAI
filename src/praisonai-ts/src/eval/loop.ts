@@ -6,7 +6,7 @@
  * eval/results.py (`EvaluationLoopResult`). Loaded by `agent.runUntil()` only.
  */
 import { turnLimit, type RunHost } from '../agent/autonomous-run';
-import { throwIfCancelled, untilAborted } from '../agent/team-run';
+import { throwIfCancelled, untilAborted } from '../agent/cancelled';
 import { linkAbortSignal } from '../utils/abort-link';
 import { Logger } from '../utils/logger';
 import { Judge, type JudgeRunOptions } from './judge';

@@ -147,7 +147,6 @@ export class AutoAgents {
     if (!this.providerPromise) {
       this.providerPromise = (async () => {
         const result = await resolveBackend(this.llmModel, {
-          attribution: { agentId: 'AutoAgents' },
           config: { ...pick(this.config, ['apiKey']), ...(this.config.baseURL && { baseUrl: this.config.baseURL }) },
         });
         this.provider = result.provider;

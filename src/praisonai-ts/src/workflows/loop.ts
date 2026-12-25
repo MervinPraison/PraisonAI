@@ -26,7 +26,7 @@
  */
 
 import { randomUUID } from '../utils/uuid';
-import { chatInScope, effectiveWorkers, forkContext, mergeForks, runPool, valueOf } from './loop-scope';
+import { chatInScope, effectiveWorkers, forkContext, isTeamTask, mergeForks, runPool, valueOf } from './loop-scope';
 import type { WorkflowContext } from './index';
 
 /**
@@ -192,6 +192,9 @@ export class Loop<TStep = any, TItem = any, TOutput = string> {
     private async executeOne(step: any, input: any, context: WorkflowContext): Promise<any> {
         if (typeof step === 'function') {
             return await step(input, context);
+        }
+        if (isTeamTask(step)) {
+            return (await import('./team-task-step')).runTeamTask(step, input, context);
         }
         const text = typeof input === 'string' ? input : JSON.stringify(input);
 

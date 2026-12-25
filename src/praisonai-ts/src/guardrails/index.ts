@@ -4,6 +4,8 @@
  * Python parity with praisonaiagents/guardrails module
  */
 
+import { matchesRegex } from '../utils/matches-regex';
+
 export type GuardrailStatus = 'passed' | 'failed' | 'warning';
 
 export interface GuardrailResult {
@@ -329,7 +331,7 @@ export const builtinGuardrails = {
       name: 'pattern',
       description: `Check content against pattern: ${regex}`,
       check: (content) => {
-        const matches = regex.test(content);
+        const matches = matchesRegex(regex, content);
         if (mustMatch && !matches) {
           return {
             status: 'failed',

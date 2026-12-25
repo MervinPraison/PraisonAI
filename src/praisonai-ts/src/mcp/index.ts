@@ -153,6 +153,8 @@ export class MCPClient {
     private transport!: any;
     private connecting?: Promise<void>;
     private disconnectGeneration = 0;
+    /** Requests for the list of tools, by number: the last one sent, and the one shown. */
+    private toolLists = { asked: 0, shown: 0 };
 
     constructor(config: MCPClientConfig = {}) {
         this.id = randomUUID();
@@ -216,10 +218,10 @@ export class MCPClient {
 
             // Its own client negotiates and sends notifications/initialized.
             const client: Client | undefined = transport.client;
-            const [serverInfo, tools, resources, prompts] = [
+            const [serverInfo, , resources, prompts] = [
                 client ? serverInfoOf(client) : await this.initialize(transport),
                 ...await Promise.all([
-                    this.discoverTools(transport, Boolean(client)),
+                    this.refreshTools(),
                     client?.getServerCapabilities()?.resources ? client.listResources().then(r => r.resources, () => []) : [],
                     client?.getServerCapabilities()?.prompts ? client.listPrompts().then(p => p.prompts, () => []) : [],
                 ]),
@@ -231,7 +233,6 @@ export class MCPClient {
                 throw new Error(`MCP ${transport.type} connection closed during initialization`);
             }
             this.session.serverInfo = serverInfo;
-            this.session.tools = tools;
             this.session.resources = resources as MCPResource[];
             this.session.prompts = prompts as MCPPrompt[];
             this.session.connected = true;
@@ -448,12 +449,17 @@ export class MCPClient {
     }
 
     /**
-     * Refresh tools list from server
+     * Load the list of tools again. Done by itself when the server says that it changed;
+     * tools that an agent was given stay as they are.
      */
     async refreshTools(): Promise<void> {
         const transport = this.transport;
-        const tools = await this.discoverTools(transport);
-        if (this.transport === transport) this.session.tools = tools;
+        const asked = ++this.toolLists.asked;
+        const tools = await this.discoverTools(transport, Boolean(transport?.client));
+        // The server may say that its tools changed while an earlier list is on its way.
+        if (this.transport !== transport || asked < this.toolLists.shown) return;
+        this.toolLists.shown = asked;
+        this.session.tools = tools;
     }
 
     /**

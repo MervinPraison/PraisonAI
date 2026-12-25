@@ -24,7 +24,7 @@
 |--------|-------|
 | Python Core Features | 433 |
 | Python Wrapper Features | 0 |
-| TypeScript Features | 2254 |
+| TypeScript Features | 2257 |
 | **Gap Count** | **3** |
 | Stub Exported (parity shim only) | 0 |
 | P0 (Critical) | 0 |
@@ -865,7 +865,7 @@ import { BaseObservabilityProvider, BaseVectorStore, BaseVoiceProvider, ChromaVe
 </details>
 
 <details>
-<summary><strong>knowledge</strong> (119 exports)</summary>
+<summary><strong>knowledge</strong> (120 exports)</summary>
 
 ```typescript
 import { AddResult, BackendNotAvailableError, BaseKnowledgeBase, BaseReranker, ChonkieAdapter, ChonkieChunk, ChonkieConfig, ChonkieStrategy, Chunk, ChunkStrategy... } from 'praisonai';
@@ -919,7 +919,7 @@ import { AgentApp, AgentAppConfig, AgentAppOptions, AgentAppProtocol, AgentOS, A
 </details>
 
 <details>
-<summary><strong>other</strong> (583 exports)</summary>
+<summary><strong>other</strong> (584 exports)</summary>
 
 ```typescript
 import { A2UI, A2UIAdapter, A2UINotInstalledError, A2UISystemPromptOptions, A2UIToolResultProtocol, A2UI_MIME_TYPE, AGENT_ERROR_KINDS, ARITY, AUTONOMY_PRESETS, ActionRecord... } from 'praisonai';
@@ -946,7 +946,7 @@ import { BaseProcess, Process, ProcessConfig } from 'praisonai';
 </details>
 
 <details>
-<summary><strong>protocols</strong> (33 exports)</summary>
+<summary><strong>protocols</strong> (34 exports)</summary>
 
 ```typescript
 import { A2A, A2AAgentCapabilities, A2AAgentCard, A2AAgentSkill, A2AArtifact, A2ADataPart, A2AFilePart, A2AMessage, A2AOptions, A2APart... } from 'praisonai';

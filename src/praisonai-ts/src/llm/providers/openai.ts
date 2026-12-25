@@ -8,7 +8,6 @@ import { openaiSettings, withOpenAISettings } from '../openai-settings';
 import {
   openaiSamplingParams,
   openaiTokenLimitParam,
-  assertChatToolsSupported,
   isUnverifiedStreamError,
   openCountedStream,
   warnUnverifiedStreamFallback,
@@ -46,6 +45,7 @@ export class OpenAIProvider extends BaseProvider {
       {
         apiKey: resolveOpenAIApiKey(config.apiKey, config.baseUrl),
         baseURL: config.baseUrl,
+        api: config.api,
         timeout: config.timeout || 600_000,
       },
       { fetch: config.fetch, dangerouslyAllowBrowser: config.dangerouslyAllowBrowser }
@@ -55,7 +55,6 @@ export class OpenAIProvider extends BaseProvider {
   async generateText(options: GenerateTextOptions): Promise<GenerateTextResult> {
     return this.withRetry(async () => {
       const tools = options.tools ? this.formatTools(options.tools) : undefined;
-      if (tools?.length) assertChatToolsSupported(this.modelId, this.client.baseURL);
       const hasCustomSampling =
         options.topP !== undefined ||
         options.frequencyPenalty !== undefined ||
@@ -63,7 +62,7 @@ export class OpenAIProvider extends BaseProvider {
       const sampling = openaiSamplingParams(
         this.modelId,
         options.temperature ?? 0.7,
-        Boolean(tools?.length),
+        this.needsNoReasoning(tools),
         hasCustomSampling,
         this.client.baseURL
       );
@@ -118,13 +117,12 @@ export class OpenAIProvider extends BaseProvider {
       async *[Symbol.asyncIterator]() {
         checkModelRequest(self.modelId);
         const tools = options.tools ? self.formatTools(options.tools) : undefined;
-        if (tools?.length) assertChatToolsSupported(self.modelId, self.client.baseURL);
         let stream: AsyncIterable<ChatCompletionChunk>;
         try {
           ({ stream } = await openCountedStream(self.client, self.withSettings({
             model: self.modelId,
             messages: self.formatMessages(options.messages),
-            ...openaiSamplingParams(self.modelId, options.temperature ?? 0.7, Boolean(tools?.length), false, self.client.baseURL),
+            ...openaiSamplingParams(self.modelId, options.temperature ?? 0.7, self.needsNoReasoning(tools), false, self.client.baseURL),
             ...openaiTokenLimitParam(self.modelId, options.maxTokens ?? self.config.maxTokens),
             tools,
             tool_choice: options.toolChoice as any,
@@ -221,6 +219,11 @@ export class OpenAIProvider extends BaseProvider {
         raw: response,
       };
     }, options.maxRetries, options.signal);
+  }
+
+  /** Chat Completions takes tools with some models only when they do not reason; the Responses API always does. */
+  private needsNoReasoning(tools?: unknown[]): boolean {
+    return Boolean(tools?.length) && this.config.api !== 'responses';
   }
 
   private withSettings(params: Record<string, any>, settings: ModelSettings): Record<string, any> {

@@ -429,6 +429,8 @@ const agent = new Agent({
 
 Model precedence: `model` > `llm` > the model from `auth`, then `resolveDefaultModel()` in `src/llm/default-model.ts`. That function checks `OPENAI_MODEL_NAME`, then `PRAISONAI_MODEL`, and only then walks the provider credentials in `PROVIDER_DEFAULT_MODELS` (same order as Python; the Groq and Cohere models are newer here because those providers retired the older ones), taking the model of the first API key found. Final fallback: `gpt-6-luna`.
 
+OpenAI is asked over Chat Completions. GPT-6 Astra and GPT-6.1 and later take tools only through the Responses API, so on OpenAI's own server `createChat` loads `src/llm/openai-responses.ts` for them; `llm: { model, api: 'responses' }` asks for it with any model or server.
+
 A model can also be a static import, so that a bundle needs no lookup by name. `praisonai/anthropic`, `/google`, `/openai` and `/openai-compatible` (`src/<name>.ts`) must not import another provider, the registry or the AI SDK:
 
 ```typescript
@@ -860,7 +862,7 @@ Every feature implemented must have a corresponding CLI representation:
 // Pattern: If you add an API, add a CLI command
 // Feature: Agent memory
 // API: await agent.clearMemory()
-// CLI: praisonai-ts memory clear --session <id>
+// CLI: praisonai-ts memory clear --user-id <name>
 ```
 
 | Feature | API | CLI Equivalent |

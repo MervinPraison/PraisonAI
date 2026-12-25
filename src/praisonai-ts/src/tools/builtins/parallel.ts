@@ -29,6 +29,7 @@ export const PARALLEL_METADATA: ToolMetadata = {
     extract: true,
   },
   packageName: '@parallel-web/ai-sdk-tools',
+  needsPackage: false,
 };
 
 export interface ParallelSearchConfig {

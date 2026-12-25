@@ -48,7 +48,7 @@ import {
   ModelAnswerError,
   withPartialText,
 } from '../../answer-outcome';
-import { createStandardMiddleware, createAttributionMiddleware, composeMiddleware, type AISDKMiddleware } from './middleware';
+import { attributionHeaders } from '../../attribution';
 
 /**
  * Lazy-loaded AI SDK modules
@@ -275,6 +275,7 @@ export class AISDKBackend implements LLMProvider {
       stopSequences: options.stop,
       seed: options.seed,
       maxRetries: 0, // We handle retries ourselves
+      ...(this.attribution ? { headers: attributionHeaders(this.attribution) } : {}),
     };
     await applyAISDKPrompt(callOptions, options.messages, ai, this.reasoning);
 
@@ -352,6 +353,7 @@ export class AISDKBackend implements LLMProvider {
       stopSequences: options.stop,
       seed: options.seed,
       maxRetries: 0, // We handle retries ourselves
+      ...(this.attribution ? { headers: attributionHeaders(this.attribution) } : {}),
     };
     await applyAISDKPrompt(callOptions, options.messages, ai, this.reasoning);
 
@@ -493,6 +495,7 @@ export class AISDKBackend implements LLMProvider {
       stopSequences: options.stop,
       seed: options.seed,
       maxRetries: 0, // We handle retries ourselves
+      ...(this.attribution ? { headers: attributionHeaders(this.attribution) } : {}),
     };
     await applyAISDKPrompt(callOptions, options.messages, ai, this.reasoning);
 

@@ -292,3 +292,41 @@ def test_scripted_model_runs_the_middleware():
     agent = Agent(instructions="hi", llm=model, hooks=[redact, shout], output="silent")
     assert agent.chat("s3cret") == "HELLO"
     assert "s3cret" not in str(model.requests)
+
+
+@pytest.mark.parametrize("mode,route", _cells())
+def test_hooked_turn_keeps_its_tool_exchange_in_history(stub, mode, route):
+    """Hooks run once per request, and the next turn still sees the call and its result."""
+    ran = []
+
+    @before_model
+    def before(request):
+        ran.append("before")
+        return request
+
+    @after_model
+    def after(response):
+        ran.append("after")
+        if mode != "stream":
+            response.content = response.content.upper()
+        return response
+
+    @wrap_model_call
+    def wrap(request, call_next):
+        ran.append("wrap")
+        return call_next(request)
+
+    hooks = [before, after] if mode == "stream" else [before, after, wrap]
+    agent = _agent(route, stub, hooks=hooks, tools=[_lookup_returning("found")])
+    answer = "hello" if mode == "stream" else "HELLO"
+    assert _turn(agent, mode) == answer
+    assert len(REQUESTS) == 2
+    assert {name: ran.count(name) for name in set(ran)} == {
+        name: 2 for name in ("before", "after", "wrap")[:len(hooks)]}
+    assert [m["role"] for m in agent.chat_history] == ["user", "assistant", "tool", "assistant"]
+    assert agent.chat_history[-1]["content"] == answer
+    REQUESTS.clear()
+    _turn(agent, mode, "again")
+    assert len(REQUESTS) == 1  # the stub asks for lookup again when it gets no earlier result
+    assert _tool_outputs() == [agent.chat_history[2]["content"]] and "found" in _tool_outputs()[0]
+    assert "call_1" in str(REQUESTS[0][1])

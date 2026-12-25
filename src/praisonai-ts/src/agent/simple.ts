@@ -24,7 +24,8 @@ import { connectionOf, getEnv, isOpenAIHost } from '../llm/openaiClientOptions';
 import { openaiSettings, withOpenAISettings } from '../llm/openai-settings';
 import { resolveDefaultModel } from '../llm/default-model';
 import { randomUUID } from '../utils/uuid';
-import { parseModelString } from '../llm/model-string';
+import { ignoresTemperature, parseModelString } from '../llm/model-string';
+import { fetchWithAttribution } from '../llm/attribution';
 import { nvidiaNimReasoningKwargs } from '../llm/providers/ai-sdk/nvidia-nim';
 import { notYetHonoured, unhonouredFor } from '../utils/parity-notice';
 import { Handoff, promptWithHandoffInstructions } from './handoff';
@@ -66,6 +67,7 @@ import { loadSkills, loadToolsetTools, resolveToolsetToolNames } from './feature
 import {
   resolveKnowledgeInput,
   searchKnowledge,
+  warnOfStore,
   type AgentKnowledgeInput,
   type AgentKnowledgeStore,
   type ResolvedKnowledge,
@@ -80,6 +82,7 @@ import {
   runTurnOnRuntime,
   type ResolvedAgentRuntime,
 } from './features/runtime';
+import type { AgentRuntimeProtocol, RuntimeConfig } from '../runtime/protocols';
 import {
   assertAuthProviderRegistered,
   authDefaultModel,
@@ -158,6 +161,18 @@ export function writeTokenToStdout(token: string): void {
   if (typeof process !== 'undefined' && process.stdout) {
     process.stdout.write(token);
   }
+}
+
+/** Prints an answer as it arrives. `end()` ends its last line, so that what follows, in a pipe too, starts a new one. */
+function answerPrinter() {
+  let open = false;
+  return {
+    write: (token: string) => {
+      writeTokenToStdout(token);
+      if (token) open = !token.endsWith('\n');
+    },
+    end: () => { if (open) writeTokenToStdout('\n'); },
+  };
 }
 
 /**
@@ -343,8 +358,14 @@ export interface SimpleAgentConfig {
    * `autoRestore: false` turn that off.
    */
   sessionId?: string;
-  /** Run ID for tracing (auto-generated if not provided) */
+  /** Run ID for tracing (auto-generated if not provided). With a `db`, all turns under a given id are one run. */
   runId?: string;
+  /**
+   * Send the agent's name, run id and session id with each model request, as the
+   * headers `X-Agent-Id`, `X-Run-Id` and `X-Session-Id`, for a gateway or proxy
+   * of yours (default: false). A model object of your own sends its own headers.
+   */
+  attribution?: boolean;
   /** Max messages to restore from history (default: 100) */
   historyLimit?: number;
   /** Auto-restore conversation history from db (default: true) */
@@ -395,7 +416,8 @@ export interface SimpleAgentConfig {
   handoffs?: (Agent | Handoff)[];
   /**
    * Conversation memory: `true` for an in-memory store, a JSONL file path, a
-   * backend (`'sqlite'`, `'sqlite:./memory.db'`, `'mongodb://...'`, `'chroma'`),
+   * backend (`'sqlite'`, `'sqlite:./memory.db'`, `'mongodb://...'`, `'chroma'`, `'redis'`, `'postgres'`),
+   * `'learn'` (a file, and `learn: true`),
    * a config such as `{ backend: 'sqlite', userId: 'ana', autoMemory: true }`,
    * or any store with `search()`/`add()` (Memory, FileMemory, ChromaMemory).
    * Relevant memories are injected into the system prompt on every turn.
@@ -513,7 +535,7 @@ export interface SimpleAgentConfig {
   toolConfig?: boolean | Record<string, unknown>;
   /**
    * Learn from conversations: `true` or "agentic" stores what was learned, "propose" queues it
-   * for your review; or a settings object. Default: off.
+   * for your review; or a settings object, which needs a `mode`. It is kept under the name of the agent. Default: off.
    * @remarks Python parity: learn (Optional[Union[bool, str, Dict[str, Any], 'LearnConfig']]).
    */
   learn?: boolean | string | Record<string, unknown>;
@@ -534,12 +556,12 @@ export interface SimpleAgentConfig {
    */
   toolsRunOn?: string | ToolPlaceLike | Record<string, unknown>;
   /**
-   * A registered runtime that runs each turn: `true`, its id, or `{ runtime,
-   * requiredCapabilities, configOverrides }`. Not together with `backend` or `runOn`. Default:
+   * A runtime that runs each turn: `true`, the id of a registered one, a runtime object, or
+   * `{ runtime, requiredCapabilities, configOverrides }`. Not together with `backend` or `runOn`. Default:
    * the built-in loop.
    * @remarks Python parity: runtime (Optional[Union[bool, str, Dict[str, Any], 'AgentRuntimeConfig', 'RuntimeConfig']]).
    */
-  runtime?: boolean | string | Record<string, unknown>;
+  runtime?: boolean | string | Record<string, unknown> | AgentRuntimeProtocol | RuntimeConfig;
   /**
    * For large tool lists: send the model a search tool instead of every definition. `true`,
    * "auto" or a settings object. Default: off.
@@ -834,6 +856,9 @@ export interface AgentStreamOptions extends AgentChatOptions {
 }
 
 /** Options resolved for one turn (agent defaults merged with per-call options). */
+/** What a tool call needs to know of its turn. A turn that a `runtime` runs has no more than this. */
+type ToolTurn = Pick<PreparedTurn, 'functions'> & Partial<PreparedTurn>;
+
 interface PreparedTurn {
   /** The prompt actually sent (after {{previous}}, hooks and planning). */
   prompt: string;
@@ -886,6 +911,9 @@ interface PreparedTurn {
   stopReason: StopReason | null;
 }
 
+/** The options (and connection names) that an Agent does not keep under their own name. */
+const KEPT_ELSEWHERE = /^(?:output|model|fetch|stream|approval|maxBudget|onBudgetExceeded|db|telemetry|knowledge|rules|web|context|skills|retry|api_?[kK]ey|base_?(?:URL|Url|url)|api_?[bB]ase)$/;
+
 /** The Handoff behind each transfer tool, so the call can be given its run. The function belongs to one agent. */
 const handoffTools = new WeakMap<Function, Handoff>();
 /** The tool object behind each registered `execute`, which also takes a call context. */
@@ -895,6 +923,8 @@ const toolObjects = new WeakMap<Function, { parallel?: boolean; needsApproval?: 
 let recall: typeof import('./features/recall') | undefined;
 let answerCheck: typeof import('../schema/check-answer') | undefined;
 let instructionFiles: typeof import('./project-instructions') | undefined;
+/** That what a nameless agent learns is not found again. */
+let saidNameless = false;
 
 /** Tells functions of one name apart. */
 const functionIds = new WeakMap<Function, number>();
@@ -921,13 +951,20 @@ function wrapFetchWithBodyExtras(
     if (init && typeof init.body === 'string' && Object.keys(extras()).length > 0) {
       try {
         const parsed = JSON.parse(init.body);
-        if (parsed && Array.isArray(parsed.messages)) {
+        const url = String(input?.url ?? input);
+        // The Responses API has other names for the same fields.
+        const toResponses = /\/responses(?:\?|$)/.test(url);
+        if (parsed && (toResponses || Array.isArray(parsed.messages))) {
           const fields = extras(parsed.model);
+          const isOpenAI = isOpenAIHost(url);
+          const body = toResponses
+            ? (await import('../llm/openai-responses')).withChatFields(parsed, fields, isOpenAI)
+            : withOpenAISettings(parsed, fields, isOpenAI);
           // The client measured the body before the fields were added, and a
           // stale length fails the request. The transport sets the right one.
           const headers = new Headers(init.headers);
           headers.delete('content-length');
-          init = { ...init, headers, body: JSON.stringify(withOpenAISettings(parsed, fields, isOpenAIHost(String(input?.url ?? input)))) };
+          init = { ...init, headers, body: JSON.stringify(body) };
         }
       } catch {
         // Not a JSON body: leave it untouched.
@@ -1064,6 +1101,7 @@ export class Agent {
   /** Set when no name was given. It differs in every process, so nothing saved may depend on it. */
   private _generatedName?: string;
   private runId: string;
+  private readonly attribution: boolean;
   /** No `runId` was given: each recorded turn is a run of its own. */
   private _ownRunId: boolean;
   private _runRecorded = false;
@@ -1108,7 +1146,8 @@ export class Agent {
   private _fetchWrapped: boolean = false;
   /** Whether the caller chose the model explicitly (AgentTeam only overrides an implicit default). */
   private _llmExplicit: boolean;
-  private defaultTemperature: number | undefined = 0.7;
+  /** The `temperature` of the user; undefined next to a `topP`, or for a model object with its own. */
+  private _temperature: { own?: number } | undefined;
   private defaultMaxTokens?: number;
   /** Python `task_name`/`task_description`/`task_id` of the most recent turn. */
   private _taskContext?: TaskContext;
@@ -1226,7 +1265,7 @@ export class Agent {
   /** Python parity: tools_run_on (Optional[Union['ToolPlace', str, Any]]). */
   readonly toolsRunOn?: string | ToolPlaceLike | Record<string, unknown>;
   /** Python parity: runtime (Optional[Union[bool, str, Dict[str, Any], 'AgentRuntimeConfig', 'RuntimeConfig']]). */
-  readonly runtime?: boolean | string | Record<string, unknown>;
+  readonly runtime?: boolean | string | Record<string, unknown> | AgentRuntimeProtocol | RuntimeConfig;
   /** Python parity: tool_search (Optional[Union[bool, str, Dict[str, Any], 'ToolSearchConfig']]). */
   readonly toolSearch: boolean | string | Record<string, unknown>;
   /** Python parity: message_steering (Optional[Union[bool, 'MessageSteeringProtocol']]). */
@@ -1295,7 +1334,7 @@ export class Agent {
     this._llmExplicit = config.model !== undefined || config.llm !== undefined || config.auth !== undefined;
     // Nor is the default sent beside a `topP`: Claude refuses the two together.
     if (llmConfig?.temperature !== undefined || llmConfig?.topP !== undefined || (fromModel.name ? fromModel : fromLlm).ownTemperature) {
-      this.defaultTemperature = llmConfig?.temperature;
+      this._temperature = { own: llmConfig?.temperature };
     }
     this.defaultMaxTokens = llmConfig?.maxTokens;
     setHidden(this, { _llmConfig: llmConfig });
@@ -1317,6 +1356,7 @@ export class Agent {
     this.sessionId = config.sessionId || this.generateSessionId();
     this._sessionFiles = !!config.sessionId && !config.db && (config.autoPersist === undefined ? 'say' : true);
     this.runId = config.runId || randomUUID();
+    this.attribution = config.attribution ?? false;
     this._ownRunId = !config.runId;
     this.historyLimit = config.historyLimit ?? 100;
     this.autoRestore = config.autoRestore ?? true;
@@ -1390,10 +1430,21 @@ export class Agent {
     registerScopedAgent(this);
   }
 
+  private ids(): { agentId: string; runId: string; sessionId: string } {
+    return { agentId: this.name, runId: this.runId, sessionId: this.sessionId };
+  }
+
   private wrapFetch(): void {
-    this._fetch = wrapFetchWithBodyExtras(this._plainFetch, (model) => this.requestExtras(model));
+    const base = this.attribution ? fetchWithAttribution(this._plainFetch, () => this.ids()) : this._plainFetch;
+    this._fetch = wrapFetchWithBodyExtras(base, (model) => this.requestExtras(model));
     this._fetchWrapped = this._fetch !== undefined;
     if (!this._fetchWrapped) this._fetch = this._plainFetch;
+  }
+
+  /** 0.7 when nobody chose one; nothing for a model that ignores it. */
+  private get defaultTemperature(): number | undefined {
+    if (this._temperature) return this._temperature.own;
+    return ignoresTemperature(this.llm) ? undefined : 0.7;
   }
 
   /** Run `run` with this agent, or with one of its `fallbackModels` when its model is unavailable. */
@@ -1451,6 +1502,7 @@ export class Agent {
     const service = new OpenAIService(modelId, {
       apiKey,
       baseURL: this._baseURL,
+      api: this._llmConfig?.api,
       fetch: this._fetch,
       ...(this.retryConfig ? { maxRetries: 0 } : {}),
       // Each turn reads the finish reason of its own calls (`lastStopReason`).
@@ -1514,6 +1566,8 @@ export class Agent {
       if (value !== undefined && value !== false) notYetHonoured('Agent', name);
     }
 
+    if (this.attribution && this._modelObject) notYetHonoured('Agent', 'attribution', 'A model object makes its own requests.');
+
     // Where does this run? Resolved before anything else is built so a
     // contradiction fails at the call site, with the parameter name the caller
     // actually wanted, instead of surfacing later as tools mysteriously
@@ -1525,7 +1579,7 @@ export class Agent {
       backend: config.backend,
       defaults: {
         name: config.name, instructions: this.instructions, model: this._llmExplicit ? this.llm : undefined,
-        hasTools: Boolean(config.tools?.length),
+        hasTools: Boolean(this.tools?.length),
       },
     });
     this._managedBackend = placement.backend;
@@ -1585,8 +1639,18 @@ export class Agent {
     if (config.skills !== undefined) this._skillsInput = config.skills;
 
     checkModelSettings(this._llmConfig, config);
+    if (this._llmConfig?.api && this._useAISDKBackend) {
+      notYetHonoured('Agent', 'llm.api', 'Only OpenAI models, and models of a server at your `baseURL`, have a choice.');
+    }
     if (config.reasoningEffort !== undefined && !this._useAISDKBackend && !this._fetchWrapped) {
       notYetHonoured('Agent', 'reasoningEffort', 'No fetch implementation is available to carry it.');
+    }
+
+    // The list of options is only loaded for a key that looks wrong. A subclass may have its own.
+    const looksWrong = (key: string) => (config as Record<string, unknown>)[key] !== undefined
+      && !KEPT_ELSEWHERE.test(key) && (key === 'messages' || !Object.prototype.hasOwnProperty.call(this, key));
+    if (this.constructor === Agent && (typeof config.rules === 'string' || Object.keys(config).some(looksWrong))) {
+      void import('./features/unknown-options').then(({ reportUnknownOptions }) => reportUnknownOptions(config), () => undefined);
     }
   }
 
@@ -1654,7 +1718,7 @@ export class Agent {
   private async executeHandoff(
     h: Handoff,
     args: Record<string, unknown>,
-    turn?: PreparedTurn,
+    turn?: ToolTurn,
     signal?: AbortSignal,
   ): Promise<string> {
     const context = {
@@ -1674,11 +1738,12 @@ export class Agent {
   }
 
   private attachMemory(memory: SimpleAgentConfig['memory']): void {
-    const { store, source, userId, autoMemory, unused } = resolveMemory(memory);
+    const { store, source, userId, autoMemory, learn, unused } = resolveMemory(memory);
     this.memory = store;
     this._memorySource = source;
     this._memoryUserId = userId;
     this._autoMemory = Boolean(autoMemory);
+    if (learn && this.learn === undefined) this._learnConfig = resolveLearnConfig(true);
     if (unused?.length) notYetHonoured('Agent', 'memory', `Not used here: ${unused.join(', ')}. See the Agent options \`learn\`, \`db\` and \`sessionId\`.`);
   }
 
@@ -1751,9 +1816,11 @@ export class Agent {
     if (!this.knowledge) return '';
     await this.ensureKnowledgeLoaded();
     try {
-      return await searchKnowledge(this.knowledge, prompt);
+      const found = await searchKnowledge(this.knowledge, prompt);
+      if (!this._knowledgeRetry) this._knowledgeInput!.failure = undefined;
+      return found;
     } catch (error) {
-      await Logger.warnAlways('Knowledge retrieval failed:', error);
+      await warnOfStore(this._knowledgeInput!, 'Knowledge retrieval failed, so replies are given without it', error);
       return '';
     }
   }
@@ -1952,7 +2019,7 @@ export class Agent {
     if (this._webAttached) return;
     this._webAttached = true;
     if (web === undefined || web === false) return;
-    if (typeof web === 'object' && web.fetch) notYetHonoured('Agent', 'web.fetch', "toolsets: ['web'] has tools that read pages.");
+    if (typeof web === 'object' && web.fetch) notYetHonoured('Agent', 'web.fetch', "toolsets: ['scraping'] has tools that read pages.");
     if (typeof web === 'object' && web.search === false) return;
     const { loadWebSearchTool, WEB_SEARCH_PROVIDERS } = await import('./features/web-search');
     const tool = await loadWebSearchTool(web);
@@ -2106,10 +2173,16 @@ export class Agent {
       await Logger.warn(`Agent ${this.name}: learn is off. ${(error as Error)?.message ?? error}`);
       return;
     }
+    const { mode, backend, storePath } = this._learnConfig;
+    const nameless = this.name === this._generatedName;
+    if (nameless && this._memoryUserId === undefined && mode !== 'disabled' && backend === 'file' && !storePath) {
+      if (!saidNameless) await Logger.warnAlways('An agent without a `name` learns under a random one, so a later agent does not find it again. Give the agent a name, or its memory a userId.');
+      saidNameless = true;
+    }
     this._learnManager = new mod.LearnManager(
       this._learnConfig as unknown as ConstructorParameters<typeof mod.LearnManager>[0],
-      this.name,
-      this._learnConfig.storePath ?? null,
+      nameless ? this._memoryUserId ?? this.name : this.name,
+      storePath ?? null,
     );
   }
 
@@ -2452,23 +2525,23 @@ export class Agent {
   }
   
   /** What runs the tool `name` in this turn. */
-  private toolFunction(name: string, turn: PreparedTurn | undefined): Function | undefined {
+  private toolFunction(name: string, turn: ToolTurn | undefined): Function | undefined {
     return (turn?.functions ?? this.toolFunctions)[name];
   }
 
   /** What the hooks of a tool call are told. */
-  private hookedCall(name: string, args: Record<string, any>, callId: string, turn?: PreparedTurn): HookedCall {
+  private hookedCall(name: string, args: Record<string, any>, callId: string, turn?: ToolTurn): HookedCall {
     return { name, args, callId, tool: toolObjects.get(this.toolFunction(name, turn)!) };
   }
 
   /** Ask this agent's approval manager about a tool call; its autonomy level may answer. */
-  private approveCall(call: { id: string; name: string; args: Record<string, any> }, signal?: AbortSignal, turn?: PreparedTurn) {
+  private approveCall(call: { id: string; name: string; args: Record<string, any> }, signal?: AbortSignal, turn?: ToolTurn) {
     const approved = this._autonomyConfig?.enabled && isAutoApprovedByLevel(this._autonomyConfig.level, call.name);
     return askApproval(this.approvalManager!, this, call, signal, { approved, owner: turn?.owner });
   }
 
   private invokeTool(
-    name: string, args: Record<string, unknown>, turn?: PreparedTurn, signal?: AbortSignal, callId?: string,
+    name: string, args: Record<string, unknown>, turn?: ToolTurn, signal?: AbortSignal, callId?: string,
   ): Promise<unknown> {
     return traced('tool', name, () => ({ input: args }), () => this._runTool(name, args, turn, signal, callId));
   }
@@ -2483,7 +2556,7 @@ export class Agent {
   private async _runTool(
     name: string,
     args: Record<string, unknown>,
-    turn?: PreparedTurn,
+    turn?: ToolTurn,
     signal?: AbortSignal,
     callId?: string,
   ): Promise<unknown> {
@@ -2509,7 +2582,7 @@ export class Agent {
   }
 
   /** Whether calls of this tool never overlap another call: it says so, asks a person, or is an ordinary handoff. */
-  private toolRunsAlone(name: string, turn: PreparedTurn | undefined): boolean {
+  private toolRunsAlone(name: string, turn: ToolTurn | undefined): boolean {
     const fn = this.toolFunction(name, turn);
     if (!fn) return false;
     const handoff = handoffTools.get(fn);
@@ -2548,7 +2621,7 @@ export class Agent {
    * @param signal Optional AbortSignal; when it aborts, this rejects at once
    * @returns One tool result for every call, in the order of the calls
    */
-  private async processToolCalls(toolCalls: Array<any>, signal?: AbortSignal, onEvent?: (event: AgentEvent) => void, turn?: PreparedTurn): Promise<Array<{role: string, tool_call_id: string, name: string, content: string}>> {
+  private async processToolCalls(toolCalls: Array<any>, signal?: AbortSignal, onEvent?: (event: AgentEvent) => void, turn?: ToolTurn): Promise<Array<{role: string, tool_call_id: string, name: string, content: string}>> {
     const answers: Array<{role: string, tool_call_id: string, name: string, content: string}> = new Array(toolCalls.length);
     // Python `split_at_tool_limit`: calls over the cap are answered, not run.
     const asked = toolCalls.slice(0, this.maxToolCallsPerTurn);
@@ -2573,7 +2646,7 @@ export class Agent {
       // normal emission point -- otherwise that path emits an orphan
       // tool_result with no matching tool_call to pair by callId.
       let toolCallEmitted = false;
-      const refusal = turn?.repeats.refuse(toolCall);
+      const refusal = turn?.repeats?.refuse(toolCall);
 
       const failed = async (error: any): Promise<void> => {
         // Cancellation is terminal: surface it to the caller instead of
@@ -2648,7 +2721,7 @@ export class Agent {
 
         // Recorded after the bridge unwrap so the skill-review policy sees the
         // tool the model actually used, not `tool_call`.
-        turn?.toolsUsed.push(name);
+        turn?.toolsUsed?.push(name);
 
         // Announced BEFORE anything can reject it, so every tool_result -- a
         // denial, a missing function, a thrown error -- has a matching
@@ -2709,7 +2782,7 @@ export class Agent {
           const recovery = loop.getRecoveryAction();
           const message = doomLoopMessage(name, repeats, recovery);
           // Out of recovery steps: no more tools, the model has to answer.
-          if (recovery === 'abort') turn!.repeats.stopped = true;
+          if (recovery === 'abort' && turn?.repeats) turn.repeats.stopped = true;
           answer(false, message);
           return undefined;
         }
@@ -2755,7 +2828,7 @@ export class Agent {
     const together = asked.length > 1 && this._toolConfig?.parallel !== false;
     const alone = together ? planToolRound(asked, (name) => this.toolRunsAlone(name, turn)) : () => true;
     await runToolRound(asked.length, alone, begin, signal);
-    turn?.repeats.record(asked, answers);
+    turn?.repeats?.record(asked, answers);
 
     for (let i = asked.length; i < toolCalls.length; i++) {
       const { id, function: { name } } = toolCalls[i];
@@ -2822,7 +2895,7 @@ export class Agent {
     options?: AgentChatOptions,
   ): Promise<string> {
     const iterative = this._autonomyConfig?.enabled && this._autonomyConfig.mode === 'iterative';
-    if (!(iterative || this.planning) || runScopeOf(options) || this._managedBackend || this._runtime) {
+    if (!(iterative || this.planning) || runScopeOf(options) || runStepOf(options) || this._managedBackend || this._runtime) {
       return this.runRecorded(prompt, previousResult, onToken, signal, onEvent, options);
     }
     const task = previousResult ? prompt.replace('{{previous}}', () => previousResult) : prompt;
@@ -3043,7 +3116,7 @@ export class Agent {
     return {
       runId,
       recorder: RunRecorder.start(this.dbAdapter, {
-        agent: this, id: runId, sessionId: this.sessionId, agentName: this.name, model: this.llm, usage: () => this._budget.summary(),
+        agent: this, id: runId, given: !this._ownRunId, sessionId: this.sessionId, agentName: this.name, model: this.llm, usage: () => this._budget.summary(),
       }),
     };
   }
@@ -3090,11 +3163,12 @@ export class Agent {
     this.lastStopReason = null;
     try {
       const output = this.outputOf(options);
+      const printer = !onToken && output.print ? answerPrinter() : undefined;
       const run = (events = onEvent) => runTurnUntil<string>(this.name, signal ?? this.signal, this.maxExecutionTime, (own, bounded) => {
         ended = own;
         return tracedTurn(this, prompt, events, own, (sink) =>
-          bounded(() => this.runTurnUnrecorded(prompt, previousResult, onToken, own, sink, options, toolRounds)));
-      });
+          bounded(() => this.runTurnUnrecorded(prompt, previousResult, onToken, own, sink, options, toolRounds, printer?.write)));
+      }).finally(printer?.end);
       const agent = { name: this.name, model: this.llm, usage: () => this._budget.summary() };
       const result = await Logger.duringRun(output.logs, () =>
         output.report || output.file ? runWithOutput(output, agent, onEvent, !onToken, run) : run());
@@ -3124,6 +3198,7 @@ export class Agent {
     onEvent: ((event: AgentEvent) => void) | undefined,
     options?: AgentChatOptions,
     toolRounds?: any[],
+    print?: (token: string) => void,
   ): Promise<string> {
     // Steering guidance is folded in first, exactly where Python injects it at
     // the top of `chat()` -- before the backend/runtime branches, so a turn
@@ -3143,13 +3218,13 @@ export class Agent {
     // `unified_execution_mixin`: runtime routing precedes the local loop).
     if (this._runtime) {
       const asked = await startHooks(this, prompt);
-      return completeHooks(this, prompt, await this.delegateTurnToRuntime(this._runtime, asked, previousResult, onToken, signal, options));
+      return completeHooks(this, prompt, await this.delegateTurnToRuntime(this._runtime, asked, previousResult, onToken, signal, onEvent, options));
     }
     const turn = await this.prepareTurn(prompt, previousResult, options, signal);
     if (signal?.aborted) throw cancelledOr(undefined, signal);
     // Token sink: when a caller (e.g. stream()) supplies onToken, tokens go
     // there instead of the terminal; `output` and `verbose` say what else is printed.
-    const sink = onToken ?? (this.outputOf(options).print ? writeTokenToStdout : undefined);
+    const sink = onToken ?? print;
     const countingSink = (token: string) => {
       if (!sink || signal?.aborted) return;
       turn.transcript.noteEmitted(token);
@@ -3309,7 +3384,7 @@ export class Agent {
       return response.content ?? '';
     }
     const { resolveBackend } = await import('../llm/backend-resolver');
-    const resolved = await resolveBackend(model, { attribution: { agentId: this.name } });
+    const resolved = await resolveBackend(model, { attribution: this.attribution ? this.ids() : undefined });
     const provider = hookedModel(this, model, tracedProvider(this.meteredProvider(this.withoutOwnRetries(resolved.provider), model)));
     if (opts.schema) {
       const structured = await provider.generateObject({
@@ -3415,6 +3490,7 @@ export class Agent {
     previousResult: string | undefined,
     onToken: ((token: string) => void) | undefined,
     signal: AbortSignal | undefined,
+    onEvent: ((event: AgentEvent) => void) | undefined,
     options?: AgentChatOptions,
   ): Promise<string> {
     if (previousResult) prompt = prompt.replace('{{previous}}', () => previousResult);
@@ -3425,7 +3501,7 @@ export class Agent {
       const response = await runTurnOnRuntime(resolved, prompt, {
         systemPrompt: this.systemMessages()[0]?.content ?? null,
         modelRef: this.llm,
-        tools: opts.tools ?? this.tools,
+        tools: this.toolsForRuntime(prompt, signal, onEvent, options),
         temperature: opts.temperature ?? this.defaultTemperature,
         taskName: opts.taskName,
         taskDescription: opts.taskDescription,
@@ -3442,6 +3518,37 @@ export class Agent {
     } catch (error) {
       throw cancelledOr(error, signal);
     }
+  }
+
+  /**
+   * The definitions of this turn's tools, each with an `execute(args)` for the
+   * runtime to call. It runs the tool here, past the same hooks and approval as
+   * in the built-in loop, and throws when the tool failed or was refused.
+   */
+  private toolsForRuntime(
+    prompt: string, signal?: AbortSignal, onEvent?: (event: AgentEvent) => void, options?: AgentChatOptions,
+  ): any[] | undefined {
+    const functions: Record<string, Function> = options?.tools ? Object.create(this.toolFunctions) : this.toolFunctions;
+    const definitions = options?.tools ? this.processToolInputs(options.tools, [], functions) : this.tools;
+    const turn: ToolTurn = { functions, scope: runScopeOf(options), sentPrompt: prompt };
+    return definitions?.map((definition) => {
+      const name = definition.function?.name;
+      // Without a function here it is a tool that the provider runs.
+      if (!name || !this.toolFunction(name, turn)) return definition;
+      const execute = async (args: unknown, context?: { toolCallId?: string; signal?: AbortSignal }) => {
+        let ok = false;
+        const call = { id: context?.toolCallId ?? randomUUID(), function: { name, arguments: JSON.stringify(args ?? {}) } };
+        const [{ content }] = await this.processToolCalls([call], context?.signal ?? signal, (event) => {
+          if (event.type === 'tool_result') ok = event.ok;
+          onEvent?.(event);
+        }, turn);
+        if (!ok) throw new Error(content.replace(/^Error: /, ''));
+        return content;
+      };
+      // People are asked one question at a time.
+      const alone = this.approvalManager || this._toolConfig?.parallel === false || this.toolRunsAlone(name, turn);
+      return { ...definition, ...(alone && { parallel: false }), execute };
+    });
   }
 
   private async withRetry<T>(fn: () => Promise<T>, canRetry: () => boolean = () => true, signal?: AbortSignal): Promise<T> {
@@ -4639,14 +4746,7 @@ export class Agent {
               ...(this.defaultMaxTokens ? { maxTokens: this.defaultMaxTokens } : {}),
             }
           : undefined;
-        const result = await resolveBackend(this.llm, {
-          config,
-          attribution: {
-            agentId: this.name,
-            runId: this.runId,
-            sessionId: this.sessionId,
-          },
-        });
+        const result = await resolveBackend(this.llm, { config });
         const provider = this.meteredProvider(this.withoutOwnRetries(result.provider), this.llm);
         this._backend = provider;
         this._backendSource = result.source;
@@ -4684,7 +4784,7 @@ export class Agent {
    * ```
    */
   async embed(text: string | string[], options?: { model?: string }): Promise<number[] | number[][]> {
-    const { embed, embedMany } = await import('../llm/embeddings');
+    const { embed, embedMany } = await import('../embeddings');
     
     if (Array.isArray(text)) {
       const result = await embedMany(text, { model: options?.model });

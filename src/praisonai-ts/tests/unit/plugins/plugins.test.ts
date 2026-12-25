@@ -280,8 +280,8 @@ describe('plugin files', () => {
     const target = path.join(dir, 'new', 'plugins');
     expect(ensurePluginDir(target)).toBe(true);
     const file = path.join(target, 'my-first.js');
-    // The package itself is not installed here.
-    fs.writeFileSync(file, getPluginTemplate('My-first').replace("'praisonai'", JSON.stringify(path.join(cwd, 'src', 'plugins', 'index.ts'))));
+    // The package is not installed here, nor beside ~/.praisonai/plugins.
+    fs.writeFileSync(file, getPluginTemplate('My-first'));
     expect(discoverPlugins(target)).toMatchObject([{ name: 'my-first', version: '1.0.0', hooks: ['before_agent'] }]);
     const log = jest.spyOn(console, 'log').mockImplementation(() => undefined);
     expect(loadPlugin(file)?.name).toBe('my-first');

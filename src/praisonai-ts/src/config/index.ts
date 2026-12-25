@@ -157,7 +157,7 @@ export interface KnowledgeConfig {
   embedderConfig?: Record<string, any>;
   /** Rank what was found again, by the words of the question or with `rerankModel`. */
   rerank?: boolean;
-  /** For example "cohere/rerank-v3.5". */
+  /** For example "cohere/rerank-v3.5", or a chat model, which is asked about each text. Turns `rerank` on. */
   rerankModel?: string;
   /** Your own reranker. */
   reranker?: BaseReranker;

@@ -90,6 +90,11 @@ describe('optional packages', () => {
     expect(cjs(ours)).toBe(ours);
   });
 
+  it('for ES modules only are imported, also in the CommonJS build', () => {
+    expect(cjs("await Promise.resolve().then(() => __importStar(require('bedrock-agentcore/code-interpreter')));"))
+      .toBe("await Promise.resolve().then(async () => { try { return await import('bedrock-agentcore/code-interpreter'); } catch (error) { throw error; } });");
+  });
+
   it('cannot be static imports', () => {
     expect(() => esm("import chalk from 'chalk';")).toThrow(/'chalk' is optional/);
   });

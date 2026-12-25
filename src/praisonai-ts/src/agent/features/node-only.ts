@@ -26,4 +26,5 @@ export async function loadNodeOnly<T>(path: string): Promise<T> {
   );
 }
 
-const NOT_FOUND = /find module|find package|directory import/i;
+/** In the words of Node, then of Chrome, Firefox and Safari. */
+const NOT_FOUND = /find module|find package|directory import|dynamically imported module|importing a module script/i;

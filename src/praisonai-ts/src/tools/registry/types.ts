@@ -48,11 +48,11 @@ export interface ToolLimits {
  * Redaction hooks for sensitive data
  */
 export interface RedactionHooks {
-  /** Redact input before tool execution */
+  /** The tool gets what this returns in place of its input. Without it the input stays as it is. */
   redactInput?: (input: unknown) => unknown;
-  /** Redact output after tool execution */
+  /** Used on the result in place of the patterns */
   redactOutput?: (output: unknown) => unknown;
-  /** Patterns to redact (regex strings) */
+  /** More patterns to redact in the result (regex strings) */
   patterns?: string[];
 }
 
@@ -114,6 +114,8 @@ export interface ToolMetadata {
   capabilities: ToolCapabilities;
   /** NPM package name */
   packageName: string;
+  /** `false`: the tool works without `packageName`. */
+  needsPackage?: boolean;
   /** Version constraint (semver) */
   versionConstraint?: string;
 }
@@ -182,7 +184,8 @@ export interface ToolParameterProperty {
 export type ToolMiddleware = (
   input: unknown,
   context: ToolExecutionContext,
-  next: () => Promise<unknown>
+  /** Runs the rest of the pipeline and the tool; an argument replaces the input. */
+  next: (input?: unknown) => Promise<unknown>
 ) => Promise<unknown>;
 
 /**

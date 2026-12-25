@@ -111,6 +111,23 @@ describe('AnthropicManagedAgent', () => {
     expect(JSON.stringify(hosted)).not.toContain('sk-test');
   });
 
+  it('lets the agent hand work to the agents it lists, and to no others', async () => {
+    const reviewer = { type: 'agent', id: 'agent_9', version: 2 };
+    await make({ config: { callableAgents: [reviewer] } }).execute('hi');
+    await make({ config: { callableAgents: [] } }).execute('hi');
+    await make({ config: { multiagent: { type: 'multiagent_20261001' } } }).execute('hi');
+    expect(posted('agents').map(({ multiagent }) => multiagent)).toEqual([
+      {
+        type: 'multiagent_20261001',
+        subagents: { type: 'enabled', inline_agents: { type: 'disabled' }, predefined_agents: [reviewer] },
+        workflows: { type: 'disabled' },
+      },
+      undefined,
+      { type: 'multiagent_20261001' },
+    ]);
+    expect(JSON.stringify(posted('agents'))).not.toContain('callable_agents');
+  });
+
   it('takes the instructions of the agent it is given to, and says that its tools are not used', async () => {
     const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {

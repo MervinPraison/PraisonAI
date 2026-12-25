@@ -2,6 +2,7 @@
  * The `memory` option of an agent, a team and a task over real files, a real
  * SQLite database and a Chroma server.
  */
+import { randomUUID } from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -25,6 +26,7 @@ describe('Agent memory backends', () => {
   let cwd: string;
   let warn: jest.SpyInstance;
   let always: jest.SpyInstance;
+  const { REDIS_URL, DATABASE_URL } = process.env;
   beforeEach(() => {
     cwd = process.cwd();
     dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'praisonai-memory-')));
@@ -33,6 +35,7 @@ describe('Agent memory backends', () => {
     always = jest.spyOn(Logger, 'warnAlways').mockImplementation((text) => Logger.warn(text));
   });
   afterEach(() => {
+    for (const [name, value] of Object.entries({ REDIS_URL, DATABASE_URL })) if (value === undefined) delete process.env[name]; else process.env[name] = value;
     process.chdir(cwd);
     fs.rmSync(dir, { recursive: true, force: true });
     warn.mockRestore();
@@ -143,13 +146,82 @@ describe('Agent memory backends', () => {
     expect(warn.mock.calls.flat().join()).toMatch(/maxEntries is not used.*embeddingProvider is not used/);
   });
 
+  it.each([
+    ['sqllite', /no memory backend of that name\. Available: file, redis, postgres, chroma, in_memory, mongodb, sqlite\. /],
+    ['mem0', /no JavaScript adapter/],
+    ['redis', /Set REDIS_URL to/],
+    ['postgres', /Set DATABASE_URL to/], // which is there, for another database
+  ])('remembers within the program where there is no backend for %s, and says why once', async (name, why) => {
+    delete process.env.REDIS_URL;
+    process.env.DATABASE_URL = 'mysql://localhost/app';
+    const { agent: asked, llm } = agent(name);
+    await asked.chat(FACT);
+    asked.setHistory([]);
+    await asked.chat(QUESTION);
+    expect(String((llm.requests[1] as any).messages[0].content)).toContain(FACT);
+    expect(warn.mock.calls.flat().filter((text) => /lasts only until the program ends/.test(String(text)))).toEqual([expect.stringMatching(why)]);
+  });
+
+  it("'memory' is a memory in the program, as in 1.12.0", async () => {
+    const { agent: asked } = agent('memory');
+    await asked.chat(FACT);
+    expect((asked.getMemory() as any).getAll()).toHaveLength(2);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('recalls from Redis at REDIS_URL, each user their own', async () => {
+    const texts = new Map<string, string>();
+    const lists = new Map<string, Array<[number, string]>>();
+    const commands: Record<string, (...args: string[]) => unknown> = {
+      SET: (key, text) => { texts.set(key, text); },
+      ZADD: (key, score, id) => { lists.set(key, [...lists.get(key) ?? [], [Number(score), id] as [number, string]].sort((a, b) => a[0] - b[0])); },
+      ZRANGE: (key, from) => (lists.get(key) ?? []).slice(Number(from)).map(([, id]) => id),
+      MGET: (...keys) => keys.map((key) => texts.get(key) ?? null),
+    };
+    const urls: string[] = [];
+    jest.doMock('redis', () => ({
+      createClient: ({ url }: any) => {
+        urls.push(url);
+        return { isOpen: true, on() {}, ref() {}, unref() {}, connect: async () => undefined, sendCommand: async ([name, ...args]: string[]) => commands[name](...args) };
+      },
+    }), { virtual: true });
+    process.env.REDIS_URL = 'redis://localhost:1/0';
+    try {
+      const memory = (userId: string) => ({ backend: 'redis', userId });
+      await agent(memory('ana')).agent.chat(FACT);
+      expect(await told(memory('ana'))).toContain(FACT);
+      expect(await told(memory('bob'))).not.toContain(FACT);
+      await agent('redis://other:1').agent.chat(FACT);
+      expect([urls[0], urls[3]]).toEqual(['redis://localhost:1/0', 'redis://other:1']);
+    } finally {
+      jest.dontMock('redis');
+    }
+  });
+
+  // With the packages `redis` and `pg` installed.
+  for (const [backend, url] of [['redis', process.env.PRAISONAI_TEST_REDIS_URL], ['postgres', process.env.PRAISONAI_TEST_POSTGRES_URL]]) {
+    (url ? it : it.skip)(`recalls from a real ${backend} server`, async () => {
+      process.env.REDIS_URL = process.env.DATABASE_URL = url;
+      const id = randomUUID();
+      const memory = (userId: string) => ({ backend, userId: `${userId}-${id}` });
+      await agent(memory('ana')).agent.chat(FACT);
+      expect(await told(memory('ana'))).toContain(FACT);
+      expect(await told(memory('bob'))).not.toContain(FACT);
+      const db = createDbAdapter({ type: backend as 'redis' | 'postgres', connectionString: url });
+      expect((await db.listSessions(1000)).filter((session) => session.id.includes(id))).toEqual([]);
+      for (const user of ['ana', 'bob']) await db.deleteSession(`praisonai-memory:${user}-${id}`);
+      await db.disconnect();
+      expect(warn).not.toHaveBeenCalled();
+    });
+  }
+
   it('answers without a memory that cannot be opened, and says why once', async () => {
-    const { agent: asked } = agent('sqllite');
+    fs.writeFileSync('taken', '');
+    const { agent: asked } = agent('sqlite:./taken/memory.db');
     expect(await asked.chat('one')).toBe('ok');
     expect(await asked.chat('two')).toBe('ok');
     const said = warn.mock.calls.flat().filter((text) => /works without its memory/.test(String(text)));
     expect(said).toHaveLength(1);
-    expect(said[0]).toMatch(/"sqllite" is not available\. Available: file, .*sqlite/);
   });
 
   it('copies of an agent share one open file or database', async () => {

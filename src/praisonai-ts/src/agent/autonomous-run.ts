@@ -12,7 +12,7 @@ import { DoomLoopTracker, type AutonomyConfig, type VerificationHook, type Verif
 import type { AgentCostSummary } from './features/budget';
 import { ranOutOfTime } from './features/turn-end';
 import type { RunStep } from './run-scope';
-import { throwIfCancelled, untilAborted } from './team-run';
+import { throwIfCancelled, untilAborted } from './cancelled';
 import { EscalationTrigger } from '../escalation/triggers';
 import { EscalationStage } from '../escalation/types';
 import { BudgetExceededError } from '../tools/registry/types';
@@ -100,6 +100,8 @@ export interface RunInternals {
   goal?: GoalGate;
   /** Where the run starts, instead of what the prompt suggests. */
   stage?: AutonomyStageName;
+  /** The same answer over and over, without a tool call or an error in it, is the final answer and not a loop. */
+  repeatedAnswerIsFinal?: boolean;
   /** Reject when a turn fails, instead of returning an `error` result. */
   throwErrors?: boolean;
   /** Told how the run ended, in every case. */
@@ -113,6 +115,7 @@ const STAGES: readonly AutonomyStageName[] = ['direct', 'heuristic', 'planned', 
 /** Python `_COMPLETION_PATTERNS`: what a finished answer says, and whether a "not" before it counts. */
 const COMPLETION: ReadonlyArray<[pattern: RegExp, negatable: boolean]> = [
   [/\btask\s+completed?\b/, false],
+  [/\btask\s+(?:is|was|has\s+been)\s+(?:(?:now|fully|successfully)\s+)*completed?\b/, true],
   [/\bcompleted\s+successfully\b/, false],
   [/\ball\s+done\b/, false],
   [/\bdone\b/, true],
@@ -120,12 +123,17 @@ const COMPLETION: ReadonlyArray<[pattern: RegExp, negatable: boolean]> = [
 ];
 const NEGATION = /\b(?:not|never|no longer|hardly|barely|(?:is|are|was|were|has|have|had|wo|would|ca|could|should|do|does|did)n['’]t)\b.{0,20}/;
 
+/** "until the task is completed", "make sure the task is complete": not said to be so. */
+const OPEN = /\b(?:until|till|once|when|whenever|if|unless|whether|before|after|as soon as|ensure|sure|verify|check|confirm)\b[^.!?\n]*$/;
+
 /** Whether an answer says that the task is complete (Python `_is_completion_signal`). */
 export function isCompletionSignal(response: string): boolean {
   const text = response.toLowerCase();
   return COMPLETION.some(([pattern, negatable]) => {
     const match = pattern.exec(text);
-    return match !== null && !(negatable && NEGATION.test(text.slice(Math.max(0, match.index - 30), match.index)));
+    if (!match || !negatable) return match !== null;
+    const before = text.slice(Math.max(0, match.index - 30), match.index);
+    return !NEGATION.test(before) && !(match[0].startsWith('task') && OPEN.test(before));
   });
 }
 
@@ -181,7 +189,7 @@ export async function runAutonomousLoop(
   host: RunHost,
   task: string,
   options: RunAutonomousOptions = {},
-  { config = {}, goal, stage: firstStage, throwErrors, onEnd }: RunInternals = {},
+  { config = {}, goal, stage: firstStage, repeatedAnswerIsFinal, throwErrors, onEnd }: RunInternals = {},
 ): Promise<AutonomyResult> {
   const maxIterations = turnLimit(options.maxIterations ?? config.maxIterations ?? 20, 'maxIterations');
   const timeoutSeconds = options.timeoutSeconds || undefined;
@@ -251,6 +259,9 @@ export async function runAutonomousLoop(
       loops.recordResponse(response);
       loops.record('chat', { response: response.slice(0, 500) }, undefined, !saysFailure(response));
       if (loops.isDoomLoop()) {
+        if (repeatedAnswerIsFinal && toolCalls === 0 && turnsWithoutTools > 0 && !saysFailure(response)) {
+          return end('no_tool_calls', true, response);
+        }
         const recovery = loops.getRecoveryAction();
         await Logger.debug(`Agent ${host.name}: the answers repeat (turn ${iterations}): ${recovery}`);
         if (recovery === 'request_help') return end('needs_help', false, 'Task needs human guidance (doom loop recovery exhausted)');

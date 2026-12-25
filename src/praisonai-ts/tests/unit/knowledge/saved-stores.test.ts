@@ -209,6 +209,35 @@ describe('vector_store', () => {
     expect((await new Knowledge({ vector_store, embeddingProvider }).search('refunds')).results).toHaveLength(1);
   });
 
+  it('is found under both names, with its settings flat or in `config`', async () => {
+    const db = (name: string) => path.join(folder, `${name}.db`);
+    const forms: Array<[string, object]> = [
+      ['a', { vectorStore: { provider: 'sqlite', dbPath: db('a') } }],
+      ['b', { vectorStore: { provider: 'sqlite', config: { db_path: db('b') } } }],
+      ['c', { vector_store: { provider: 'sqlite', db_path: db('c') } }],
+      ['d', { vector_store: { provider: 'sqlite', config: { dbPath: db('d') } } }],
+    ];
+    for (const [name, config] of forms) {
+      expect((await new Knowledge(config).store('Refunds take 5 days.')).success).toBe(true);
+      expect(fs.existsSync(db(name))).toBe(true);
+      expect((await new Knowledge(config).agetAll()).results).toHaveLength(1);
+    }
+    await new Knowledge({ vectorStore: createMemoryVectorStore(), embeddingProvider }).store('a');
+  });
+
+  it('keeps the same text once, also in memory', async () => {
+    for (const vector_store of [undefined, { provider: 'sqlite', db_path: path.join(folder, 'once.db') }]) {
+      const kb = new Knowledge({ vector_store });
+      const first = await kb.store('Refunds take 5 days.');
+      expect((await kb.store('Refunds take 5 days.')).id).toBe(first.id);
+      await kb.store('Refunds take 5 days.', { userId: 'u1' });
+      expect((await kb.agetAll()).results).toHaveLength(2);
+      await kb.update(first.id, 'Refunds take 9 days.');
+      await kb.store('Refunds take 5 days.');
+      expect((await kb.agetAll()).results.map((item) => item.text).sort()).toEqual(['Refunds take 5 days.', 'Refunds take 5 days.', 'Refunds take 9 days.']);
+    }
+  });
+
   it('refuses an unknown name and lists the known ones', async () => {
     await expect(new Knowledge({ vector_store: { provider: 'nowhere' } }).search('x')).rejects.toThrow(/"nowhere".*chroma, pinecone, qdrant, sqlite, weaviate.*registerKnowledgeFactory/);
   });

@@ -77,7 +77,7 @@ function parseArgs(argv: string[]): ParsedArgs {
       // First non-flag argument is the command
       result.command = arg;
       foundCommand = true;
-    } else if (!result.subcommand && COMMANDS[result.command]?.subcommands) {
+    } else if (!result.subcommand && result.args.length === 0 && COMMANDS[result.command]?.subcommands) {
       // Check if this is a subcommand
       const cmdSpec = COMMANDS[result.command];
       if (cmdSpec.subcommands && Object.prototype.hasOwnProperty.call(cmdSpec.subcommands, arg)) {
@@ -125,6 +125,15 @@ function keepCompiledCode(): void {
 }
 
 /**
+ * Log lines without their context: a stack, and what the server sent. A command
+ * says itself what went wrong; `--verbose` and LOGLEVEL=debug show the rest.
+ */
+async function shortLogLines(): Promise<void> {
+  const { Logger } = await import('../utils/logger');
+  Logger.setFormatter({ format: ({ level, message }) => `[${level === 'WARNING' ? 'WARN' : level}] ${message}` });
+}
+
+/**
  * Main CLI entry point
  */
 async function main(): Promise<void> {
@@ -147,11 +156,12 @@ async function main(): Promise<void> {
 
   keepCompiledCode();
   const parsed = parseArgs(argv);
+  if (!parsed.options.verbose && process.env.LOGLEVEL !== 'debug') await shortLogLines();
   await executeCommand(parsed);
 }
 
 // Export for programmatic use
-export { parseArgs, executeCommand, CLI_SPEC_VERSION };
+export { main, parseArgs, executeCommand, CLI_SPEC_VERSION };
 
 // Run CLI if executed directly
 if (require.main === module) {

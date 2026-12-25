@@ -42,6 +42,11 @@ export class Workspace {
     return resolveWorkspacePath(this.root, given);
   }
 
+  /** The same, but a path that names a link stays that link. Its folder must be in the workspace. */
+  resolveEntry(given: string): string {
+    return resolveWorkspacePath(this.root, given, true);
+  }
+
   /** A path as the model should see and use it. */
   show(target: string): string {
     return path.relative(this.root, target).split(path.sep).join('/') || '.';

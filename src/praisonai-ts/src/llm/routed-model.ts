@@ -125,7 +125,6 @@ export class RoutedModel {
       // A server of your own is taken to speak OpenAI's protocol, as in Agent.
       const fullName = model.includes('/') ? model : `${baseUrl ? 'openai' : this.vendorOf(model)}/${model}`;
       client = resolveBackend(fullName, {
-        attribution: { agentId: this.name },
         config: {
           ...(apiKey ? { apiKey } : {}),
           ...(baseUrl ? { baseUrl } : {}),

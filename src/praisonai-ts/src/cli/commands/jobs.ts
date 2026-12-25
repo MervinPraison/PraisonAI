@@ -117,9 +117,16 @@ async function handleRemote(args: string[], options: Record<string, unknown>, is
     return;
   }
 
+  const baseUrl = remoteStringOption(options, 'server-url') ?? process.env.PRAISONAI_JOBS_URL ?? 'http://127.0.0.1:8005';
   const jobs = new JobsClient({
-    baseUrl: remoteStringOption(options, 'server-url') ?? process.env.PRAISONAI_JOBS_URL,
-    apiKey: process.env.PRAISONAI_JOBS_API_KEY
+    baseUrl,
+    apiKey: process.env.PRAISONAI_JOBS_API_KEY,
+    fetch: (url, init) => fetch(url, init).catch((error: Error & { cause?: { code?: string; message?: string } }) => {
+      if (error.message !== 'fetch failed') throw error; // a timeout says so itself
+      throw createError(ERROR_CODES.NETWORK_UNREACHABLE,
+        `Could not reach a Jobs server at ${baseUrl} (${error.cause?.code ?? error.cause?.message ?? error.message}). Start one there, or give its address with --server-url or PRAISONAI_JOBS_URL.`,
+        EXIT_CODES.NETWORK_ERROR);
+    })
   });
 
   const print = (response: unknown) => console.log(JSON.stringify(response, null, isJson ? 0 : 2));

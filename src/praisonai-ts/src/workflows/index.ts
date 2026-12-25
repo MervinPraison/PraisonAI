@@ -7,11 +7,10 @@ import { timerDelay } from '../utils/timers';
 import { ranOutOfTime } from '../agent/features/turn-end';
 import { Loop, type LoopConfig } from './loop';
 import {
-  agentOfStep, chatInScope, effectiveWorkers, forkContext, mergeForks, mergeIncluded, noteRetry, noteStepAgent, noteWrite, runPool,
-  setWatch, shareFork, sharedAgents, valueOf, watchOf, watchedStep,
+  agentOfStep, chatInScope, effectiveWorkers, forkContext, isTeamTask, mergeForks, mergeIncluded, noteRetry, noteStepAgent, noteWrite,
+  runPool, setWatch, shareFork, sharedAgents, valueOf, watchOf, watchedStep, withStepSignal,
 } from './loop-scope';
-import { throwIfCancelled, untilAborted } from '../agent/team-run';
-import type { Task as TeamTask } from '../agent/types';
+import { throwIfCancelled, untilAborted } from '../agent/cancelled';
 import type { WorkflowHooksConfig } from '../hooks/workflow-hooks';
 import { linkAbortSignal } from '../utils/abort-link';
 import { streamRun } from '../utils/event-stream';
@@ -380,16 +379,18 @@ export class Task<TInput = any, TOutput = any> {
       return this.execute(input, context);
     }
 
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    const link = linkAbortSignal(context.signal);
+    const late = () => {
+      const error = new Error(`Step ${this.name} timed out after ${this.timeout}ms`);
+      expectAbort(error);
+      // Once the step has failed with this error, what is still at work in it stops.
+      queueMicrotask(() => link.abort(error));
+      return error;
+    };
     try {
-      return await Promise.race([
-        this.execute(input, context),
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error(`Step ${this.name} timed out after ${this.timeout}ms`)), timerDelay(this.timeout!));
-        }),
-      ]);
+      return await withinTime(Promise.resolve(this.execute(input, withStepSignal(context, link.signal))), this.timeout, late);
     } finally {
-      clearTimeout(timer);
+      link.unlink();
     }
   }
 }
@@ -796,9 +797,7 @@ export class AgentFlow<TInput = any, TOutput = any> {
         return undefined;
       }
 
-      if (outcome.passthrough) {
-        lastOutput = undefined;
-      } else {
+      if (!outcome.passthrough) {
         currentInput = outcome.output;
         lastOutput = outcome.output;
         const step = this.steps[i];
@@ -1300,12 +1299,6 @@ const MAX_JUMPS = 1000;
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-/** A `Task({ description, agent })`, which an `AgentTeam` runs too. */
-function isTeamTask(candidate: unknown): candidate is TeamTask {
-  const task = candidate as TeamTask | null;
-  return typeof task?.needsRun === 'function' && Boolean(task.agent || task.handler);
 }
 
 const toError = (error: unknown): Error => (error instanceof Error ? error : new Error(String(error)));

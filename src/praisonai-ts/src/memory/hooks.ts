@@ -149,7 +149,7 @@ export class MemoryHooks {
 
         if (this.config.beforeRetrieve) {
             const result = await this.config.beforeRetrieve(key);
-            return result ?? key;
+            return result === undefined ? key : result; // null cancels
         }
 
         return key;
@@ -277,9 +277,9 @@ export function createLoggingHooks(logger?: (msg: string) => void): MemoryHooks 
     const log = logger ?? console.log;
 
     return new MemoryHooks({
-        beforeStore: async (key, value) => {
+        beforeStore: async (key, value, metadata) => {
             log(`[Memory] Storing: ${key}`);
-            return { key, value };
+            return { key, value, metadata };
         },
         afterStore: async (key) => {
             log(`[Memory] Stored: ${key}`);
@@ -298,6 +298,14 @@ export function createLoggingHooks(logger?: (msg: string) => void): MemoryHooks 
         },
         afterDelete: async (key, success) => {
             log(`[Memory] Deleted: ${key} (${success ? 'success' : 'failed'})`);
+        },
+        beforeSearch: async (query, options) => {
+            log(`[Memory] Searching: ${query}`);
+            return { query, options };
+        },
+        afterSearch: async (query, results) => {
+            log(`[Memory] Searched: ${query} (${results.length} results)`);
+            return results;
         },
     });
 }

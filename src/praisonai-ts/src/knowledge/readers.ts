@@ -466,7 +466,7 @@ async function loadPdfParse(): Promise<(data: Uint8Array) => Promise<PdfText>> {
     let loaded: any;
     try {
         // @ts-ignore - optional package. The main file of version 1 opens a test file when an ES module loads it.
-        loaded = await import('pdf-parse/lib/pdf-parse.js');
+        loaded = await optionalImport('pdf-parse', () => import('pdf-parse/lib/pdf-parse.js'));
     } catch {
         // @ts-ignore - optional package
         loaded = await optionalImport('pdf-parse', () => import('pdf-parse'), { neededBy: 'Reading a PDF' });

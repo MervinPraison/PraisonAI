@@ -3,6 +3,7 @@
  * responses, with an adapter for Node servers (`http`, Express, Next.js pages).
  */
 import type { IncomingMessage, ServerResponse } from 'http';
+import { redactText } from '../observability/redact';
 
 /** Longest accepted request body. */
 export const MAX_BODY_BYTES = 10 * 1024 * 1024;
@@ -30,10 +31,18 @@ export function jsonResponse(body: unknown, status = 200, headers: Record<string
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json', ...headers } });
 }
 
+/**
+ * What a caller is told about a failure: its message, without the credentials
+ * it may quote. A provider names the refused key, and Node the header or the URL
+ * that it cannot send.
+ */
+export const errorText = (error: unknown, otherwise = 'Internal server error'): string =>
+  redactText(String((error as Error | undefined)?.message || otherwise));
+
 /** The answer to a request that failed. A 413 leaves the body unread, so that connection cannot be used again. */
 export function errorResponse(error: unknown): Response {
   const status = error instanceof HttpError ? error.status : 500;
-  return jsonResponse({ error: (error as Error)?.message || 'Internal server error' }, status, status === 413 ? { Connection: 'close' } : {});
+  return jsonResponse({ error: errorText(error) }, status, status === 413 ? { Connection: 'close' } : {});
 }
 
 /**
@@ -99,7 +108,7 @@ export async function* textEvents(textStream: AsyncIterable<string>, signal: Abo
   } catch (error: any) {
     if (signal.aborted) return;
     console.error('Error while streaming an answer:', error);
-    yield sseEvent({ error: error?.message || 'Internal server error' });
+    yield sseEvent({ error: errorText(error) });
   }
 }
 
@@ -154,7 +163,8 @@ function toWebRequest(req: IncomingMessage & { body?: unknown }): Request {
           if (done) controller.close();
           else controller.enqueue(new Uint8Array(value));
         },
-      });
+        // Nothing is read ahead: a route that is not ours leaves the body to `next()`.
+      }, { highWaterMark: 0 });
       init.duplex = 'half';
     }
   }

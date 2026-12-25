@@ -77,6 +77,17 @@ describe('keyless web search', () => {
 });
 
 describe('web search with a key', () => {
+  it('web needs no `process`, which a browser lacks', async () => {
+    await loadWebSearchTool(true); // the modules below it are loaded, which needs Node
+    const { process } = globalThis;
+    try {
+      delete (globalThis as any).process;
+      expect((await loadWebSearchTool(true))!.name).toBe('search_web');
+    } finally {
+      globalThis.process = process;
+    }
+  });
+
   it('web takes the names of the Python WebConfig', async () => {
     process.env.BRAVE_API_KEY = 'bk';
     const { requests } = await serve(() => ({ body: { web: { results: [{ title: 'B', url: 'https://b', description: 'd' }] } } }));

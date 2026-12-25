@@ -6,11 +6,14 @@
  * Provides:
  * - A2A (Agent-to-Agent) server and protocol types
  * - AGUI (AG-UI) server
- * - AutoRagAgent configuration
+ * - AutoRagAgent: looks something up only when the message asks for it
  * - Tools class
  * - Global singletons (config, memory, obs, workflows)
  * - Guardrail policy resolver
  */
+import type { Agent, AgentChatOptions } from '../agent/simple';
+import type { RAG } from '../rag/pipeline';
+import { notYetHonoured } from '../utils/parity-notice';
 
 // ============================================================================
 // A2A Protocol Types (Agent-to-Agent)
@@ -230,15 +233,38 @@ export enum RetrievalPolicy {
  * Python parity: praisonaiagents/agents/auto_rag_agent.py
  */
 export interface AutoRagAgentConfig {
-  retrievalPolicy?: RetrievalPolicy;
+  /** Who answers in `chat()`: an Agent with `knowledge`. What it remembers in `memory` is then not looked up. */
+  agent?: Agent;
+  /** Where `chat()` looks things up (default: the knowledge of the agent). */
+  rag?: Pick<RAG, 'retrieve'>;
+  /** When to look things up: "auto" (default) for a question, "always" or "never". */
+  retrievalPolicy?: `${RetrievalPolicy}`;
+  /** How many texts to find (default 5). */
+  topK?: number;
+  /** No effect yet: texts are found the way the knowledge store finds them. */
+  hybrid?: boolean;
+  /** Rank what was found again (default: as the knowledge of the agent is set up). */
+  rerank?: boolean;
+  /** Name the sources under the answer (default true). */
+  includeCitations?: boolean;
+  /** "append" (default) lists the sources under the answer, the others do not. */
+  citationsMode?: 'append' | 'hidden' | 'none';
+  /** Most tokens of found text in the prompt (default 4000). */
+  maxContextTokens?: number;
+  /** With "auto": words that ask for a search. */
+  autoKeywords?: Set<string>;
+  /** With "auto": a shorter message is answered without a search (default 10 characters). */
+  autoMinLength?: number;
+}
+
+/** Options of one `AutoRagAgent.chat()`; the others go to `agent.chat()`. */
+export interface AutoRagChatOptions extends AgentChatOptions {
   topK?: number;
   hybrid?: boolean;
   rerank?: boolean;
-  includeCitations?: boolean;
-  citationsMode?: 'append' | 'hidden' | 'none';
-  maxContextTokens?: number;
-  autoKeywords?: Set<string>;
-  autoMinLength?: number;
+  /** Only texts of this user. */
+  userId?: string;
+  signal?: AbortSignal;
 }
 
 /**
@@ -252,8 +278,13 @@ export const DEFAULT_AUTO_KEYWORDS = new Set([
 ]);
 
 /**
- * AutoRagAgent class.
+ * An agent that looks something up only when the message asks for it.
  * Python parity: praisonaiagents/agents/auto_rag_agent.py
+ *
+ * @example
+ * const auto = new AutoRagAgent({ agent: new Agent({ knowledge: ['docs/manual.pdf'] }) });
+ * await auto.chat('What are the key findings?'); // finds texts first
+ * await auto.chat('Hello!');                     // does not
  */
 export class AutoRagAgent {
   private config: AutoRagAgentConfig;
@@ -263,7 +294,6 @@ export class AutoRagAgent {
       retrievalPolicy: RetrievalPolicy.AUTO,
       topK: 5,
       hybrid: false,
-      rerank: false,
       includeCitations: true,
       citationsMode: 'append',
       maxContextTokens: 4000,
@@ -271,6 +301,32 @@ export class AutoRagAgent {
       autoMinLength: 10,
       ...config,
     };
+  }
+
+  /** Answer with the agent, from texts found first when `shouldRetrieve()` says so. */
+  async chat(message: string, options: AutoRagChatOptions = {}): Promise<string> {
+    const { agent, includeCitations, citationsMode, maxContextTokens } = this.config;
+    if (!agent) throw new Error('AutoRagAgent: chat() needs an agent. Pass one: new AutoRagAgent({ agent }).');
+    const {
+      topK = this.config.topK, hybrid = this.config.hybrid, rerank = this.config.rerank,
+      userId, signal, forceRetrieval, skipRetrieval, ...rest
+    } = options;
+    if (hybrid) notYetHonoured('AutoRagAgent', 'hybrid', 'Texts are found the way the knowledge store finds them.');
+    const own = agent.getKnowledge() !== undefined;
+    const chatOptions = { ...rest, skipRetrieval: skipRetrieval || own }; // decided here: the agent does not search again
+    const source = this.config.rag ?? (own ? agent : undefined);
+    if (!source || skipRetrieval || !(forceRetrieval || this.shouldRetrieve(message))) {
+      return agent.chat(message, undefined, signal, chatOptions);
+    }
+    const context = await source.retrieve(message, { topK, rerank, maxContextTokens, userId, signal });
+    return agent.chatWithContext(message, context, {
+      ...chatOptions, signal, citationsMode: includeCitations === false ? 'none' : citationsMode,
+    });
+  }
+
+  /** The same as `chat()`, under Python's name. */
+  run(message: string, options?: AutoRagChatOptions): Promise<string> {
+    return this.chat(message, options);
   }
 
   /**
@@ -285,7 +341,7 @@ export class AutoRagAgent {
     }
 
     // AUTO mode - check heuristics
-    if (query.length < (this.config.autoMinLength ?? 10)) {
+    if (query.trim().length < (this.config.autoMinLength ?? 10)) {
       return false;
     }
 
@@ -296,7 +352,7 @@ export class AutoRagAgent {
       }
     }
 
-    return false;
+    return query.includes('?');
   }
 
   getConfig(): AutoRagAgentConfig {
@@ -379,12 +435,13 @@ export class Tools {
 // Global Singletons
 // ============================================================================
 
-/**
- * Global config singleton.
- * Python parity: praisonaiagents.config
- */
 let _globalConfig: Record<string, any> = {};
 
+/**
+ * A store for settings that parts of your program share. No agent reads it:
+ * pass a value on, as in `new Agent({ llm: config.get('model') })`. For a model
+ * of every agent, set the environment variable `OPENAI_MODEL_NAME`.
+ */
 export const config = {
   get<T = any>(key: string, defaultValue?: T): T | undefined {
     return _globalConfig[key] ?? defaultValue;
@@ -400,12 +457,12 @@ export const config = {
   },
 };
 
-/**
- * Global memory singleton.
- * Python parity: praisonaiagents.memory
- */
 let _globalMemory: Map<string, any> = new Map();
 
+/**
+ * A store for values that parts of your program share while it runs. It is not
+ * the memory of an agent: that is the `memory` option of `Agent`.
+ */
 export const memory = {
   get<T = any>(key: string): T | undefined {
     return _globalMemory.get(key);
@@ -430,13 +487,13 @@ export const memory = {
   },
 };
 
-/**
- * Global observability singleton.
- * Python parity: praisonaiagents.obs
- */
 let _obsEnabled = false;
 let _obsProvider: any = null;
 
+/**
+ * A switch for traces of your own code: `trace` and `span` go to the object given
+ * to `enable`. No agent reports to it: that is `setObservabilityAdapter()`.
+ */
 export const obs = {
   enable(provider?: any): void {
     _obsEnabled = true;

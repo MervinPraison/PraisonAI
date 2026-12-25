@@ -13,13 +13,15 @@ import type { AgentCostSummary } from '../agent/features/budget';
 import { redact, redactText } from '../observability/redact';
 import { Logger } from '../utils/logger';
 import { randomUUID } from '../utils/uuid';
-import type { DbAdapter, DbToolCall } from './types';
+import type { DbAdapter, DbRun, DbToolCall } from './types';
 
 export interface RecordedRun {
   /** The agent, whose runs share the counts of `usage()`. */
   agent: object;
   /** Id of the run: the `runId` of its messages. */
   id: string;
+  /** The id was given to the agent, so its turns, and a later program, go on with one run. */
+  given?: boolean;
   sessionId: string;
   agentName: string;
   model?: string;
@@ -55,9 +57,15 @@ export class RunRecorder {
       if (typeof db.getSession === 'function' && typeof db.createSession === 'function' && !(await db.getSession(run.sessionId))) {
         await db.createSession({ id: run.sessionId, createdAt: startedAt, updatedAt: startedAt, metadata: { agentName: run.agentName } });
       }
+      if (await recorder.known()) return db.updateRun(run.id, { status: 'running' });
       await db.createRun({ id: run.id, sessionId: run.sessionId, agentName: run.agentName, status: 'running', startedAt });
     });
     return recorder;
+  }
+
+  /** What is recorded under a given id already. */
+  private async known(): Promise<DbRun | null | undefined> {
+    return this.run.given && typeof this.db.getRun === 'function' ? this.db.getRun(this.run.id) : undefined;
   }
 
   /** The event sink to use in place of `onEvent`. */
@@ -80,14 +88,23 @@ export class RunRecorder {
     const completionTokens = tokensOut - this.before.tokensOut;
     const known = !this.overlapped && promptTokens + completionTokens > 0;
     this.add(async () => {
+      // Its earlier turns count as well.
+      const { tokenUsage, metadata } = (await this.known()) ?? {};
       await this.db.updateRun(this.run.id, {
         status: failure ? 'failed' : 'completed',
         completedAt,
         ...(failure ? { error: redactText(String((failure.error as Error)?.message ?? failure.error)) } : {}),
-        ...(known ? { tokenUsage: { promptTokens, completionTokens, totalTokens: promptTokens + completionTokens } } : {}),
+        ...(known ? {
+          tokenUsage: {
+            promptTokens: promptTokens + (tokenUsage?.promptTokens ?? 0),
+            completionTokens: completionTokens + (tokenUsage?.completionTokens ?? 0),
+            totalTokens: promptTokens + completionTokens + (tokenUsage?.totalTokens ?? 0),
+          },
+        } : {}),
         metadata: {
+          ...metadata,
           ...(this.run.model ? { model: this.run.model } : {}),
-          ...(known ? { cost: cost - this.before.cost, llmCalls: llmCalls - this.before.llmCalls } : {}),
+          ...(known ? { cost: cost - this.before.cost + (metadata?.cost ?? 0), llmCalls: llmCalls - this.before.llmCalls + (metadata?.llmCalls ?? 0) } : {}),
         },
       });
       await this.db.updateSession?.(this.run.sessionId, { updatedAt: completedAt });

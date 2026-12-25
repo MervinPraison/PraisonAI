@@ -12,7 +12,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 // Comes with the MCP SDK; it has no types here.
 const express = require('express');
 
-export async function startOAuthServer() {
+export async function startOAuthServer({ sameRefreshToken = false } = {}) {
   const app = express();
   const http = createServer(app);
   await new Promise<void>(resolve => http.listen(0, '127.0.0.1', resolve));
@@ -49,9 +49,13 @@ export async function startOAuthServer() {
       if (!codes.delete(code)) throw new InvalidGrantError('unknown code');
       return issue(client.client_id);
     },
-    // Each refresh token works once, and ends the access tokens before it.
+    // Each refresh token works once, unless they stay the same, and ends the access tokens before it.
     async exchangeRefreshToken(client: any, token: string) {
       seen.refreshes++;
+      if (sameRefreshToken) {
+        access.clear();
+        return { ...issue(client.client_id), refresh_token: undefined };
+      }
       if (!refresh.delete(`${client.client_id} ${token}`)) throw new InvalidGrantError('refresh token used before');
       access.clear();
       return issue(client.client_id);

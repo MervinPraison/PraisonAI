@@ -54,14 +54,18 @@ it('still warns then', async () => {
 it('prints the answer on a terminal, or when asked to', async () => {
   onTerminal(true);
   await agent().chat('go');
-  expect(out).toBe('It is sunny.');
+  expect(out).toBe('It is sunny.\n');
   onTerminal(false);
   for (const config of [{ verbose: true }, { output: 'verbose' }, { output: true }, { output: 'stream' }]) {
     out = '';
     server.setScript([{ text: 'Hi.' }]);
     await agent(config).start('go');
-    expect(out).toBe('Hi.');
+    expect(out).toBe('Hi.\n');
   }
+  out = '';
+  server.setScript([{ text: 'Done.\n' }]);
+  await agent({ verbose: true }).start('go');
+  expect(out).toBe('Done.\n'); // no second line break
   for (const config of [{ output: 'silent' }, { verbose: false }, { verbose: true, output: 'Silent' }]) {
     out = '';
     onTerminal(true);
@@ -137,7 +141,7 @@ it('one call can print something else', async () => {
   const bot = agent();
   await bot.start('go', undefined, undefined, undefined, undefined, { output: 'verbose' });
   await bot.chat('go');
-  expect(out).toBe('Hi.');
+  expect(out).toBe('Hi.\n');
 });
 
 it('PRAISONAI_OUTPUT is the default, below the options', async () => {
@@ -145,11 +149,11 @@ it('PRAISONAI_OUTPUT is the default, below the options', async () => {
   server.setScript(() => ({ text: 'Hi.' }));
   await agent().start('go');
   await agent({ verbose: false }).start('go');
-  expect(out).toBe('Hi.');
+  expect(out).toBe('Hi.\n');
   delete process.env.PRAISONAI_OUTPUT;
   process.env.PRAISON_VERBOSE = '1';
   await agent().start('go');
-  expect(out).toBe('Hi.Hi.');
+  expect(out).toBe('Hi.\nHi.\n');
 });
 
 it('saves the answer inside the project folder', async () => {

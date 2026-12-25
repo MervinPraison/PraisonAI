@@ -2,11 +2,13 @@
  * The stores behind `memory: 'sqlite'`, `{ backend: 'chroma' }` and the like.
  * Loaded on the first turn of an agent that names one.
  */
-import { getMemoryAdapter, hasMemoryAdapter, listMemoryAdapters, resolveMemoryAdapterName, type MemoryProtocol, type MemoryRecord } from './adapters';
+import { getMemoryAdapter, listMemoryAdapters, resolveMemoryAdapterName, type MemoryProtocol, type MemoryRecord } from './adapters';
+import { loadNodeOnly } from '../agent/features/node-only';
 import { FileMemory } from './file-memory';
 import { Logger } from '../utils/logger';
+import { MissingPackageError } from '../utils/optional-import';
 import { randomUUID } from '../utils/uuid';
-import type { MemoryEntry, SearchResult } from './memory';
+import { Memory, type MemoryEntry, type SearchResult } from './memory';
 import type { MemoryStoreLike } from './source';
 
 /** `_<user>` for a file name. As in Python, a user id must not reach another folder. */
@@ -15,13 +17,30 @@ function suffixOf(userId: string): string {
   return userId.trim().replace(/[^\p{L}\p{N}_.-]/gu, '_');
 }
 
+/** Why a name has no memory behind it, now or after waiting. */
+class NoBackend extends Error {}
+
 /**
- * Open the memory an agent named.
- *
+ * Open the memory an agent named. Where there is none, for lack of a backend, an
+ * address or a package, the agent remembers until the program ends, and is told so.
+ */
+export async function openMemoryBackend(name: string, config: Record<string, any>, userId?: string): Promise<MemoryStoreLike> {
+  try {
+    const store = await openBackend(name, config, userId);
+    if (config.hooks) void Logger.warnAlways(`Agent memory "${name}" runs no hooks: only a memory in the program does.`);
+    return store;
+  } catch (error) {
+    if (!(error instanceof NoBackend || error instanceof MissingPackageError)) throw error;
+    await Logger.warnAlways(`Agent memory "${name}" lasts only until the program ends. ${error.message}`);
+    return new Memory(config);
+  }
+}
+
+/**
  * Without a user id and a place of its own, the store gets a name that no other
  * agent has, as in Python: two people's memories must not end up in one file.
  */
-export async function openMemoryBackend(name: string, config: Record<string, any>, userId?: string): Promise<MemoryStoreLike> {
+async function openBackend(name: string, config: Record<string, any>, userId?: string): Promise<MemoryStoreLike> {
   const owner = (what: string): string => {
     if (userId) return suffixOf(userId);
     const made = `agent-${randomUUID().replace(/-/g, '').slice(0, 12)}`;
@@ -33,15 +52,15 @@ export async function openMemoryBackend(name: string, config: Record<string, any
 
   if (name === 'file') {
     const filePath = config.filePath ?? config.storePath ?? path.join(folder, 'memory', `${owner('a file')}.jsonl`);
-    if (await isSqliteFile(filePath)) return openMemoryBackend('sqlite', { ...config, dbPath: filePath }, userId);
+    if (await isSqliteFile(filePath)) return openBackend('sqlite', { ...config, dbPath: filePath }, userId);
     const store = new FileMemory({ ...config, filePath });
     await store.initialize();
     return store;
   }
 
   const adapterName = resolveMemoryAdapterName(name);
-  if (!adapterName || !hasMemoryAdapter(adapterName)) {
-    throw new Error(`Memory backend "${name}" is not available. Available: file, ${listMemoryAdapters().join(', ')}. ` +
+  if (!adapterName && name !== 'redis' && name !== 'postgres') {
+    throw new NoBackend(`There is no memory backend of that name. Available: ${available()}. ` +
       'Add your own with registerMemoryAdapter(), or pass any object with search() and add().');
   }
 
@@ -49,6 +68,17 @@ export async function openMemoryBackend(name: string, config: Record<string, any
   const byMeaning = adapterName === 'chroma' || (adapterName === 'mongodb' && (config.useVectorSearch ?? config.use_vector_search));
   if (config.embeddingProvider && !byMeaning) {
     void Logger.warn(`Agent memory "${name}" is searched by words: embeddingProvider is not used.${adapterName === 'mongodb' ? ' Set useVectorSearch: true in config.' : ' Use "chroma" to search by meaning.'}`);
+  }
+
+  if (!adapterName) {
+    // Not in a bundle: a page cannot reach these servers.
+    const { DbMemoryAdapter, openServer } = await loadNodeOnly<typeof import('./db-memory')>('memory/db-memory')
+      .catch((error) => { throw new NoBackend(error.message); });
+    const server = await openServer(name as 'redis' | 'postgres', config);
+    if (typeof server === 'string') throw new NoBackend(server);
+    const adapter = new DbMemoryAdapter(server, userId ?? owner('entries'));
+    await adapter.connect();
+    return new TieredMemory(adapter, userId);
   }
 
   let settings = config;
@@ -69,9 +99,14 @@ export async function openMemoryBackend(name: string, config: Record<string, any
   // connect() below says which package is missing.
   if (adapterName === 'sqlite' || adapterName === 'mongodb') settings = { ...settings, assumeInstalled: true };
   const adapter = getMemoryAdapter(adapterName, settings);
-  if (!adapter) throw new Error(`Memory backend "${name}" has no JavaScript adapter. Add one with registerMemoryAdapter().`);
+  if (!adapter) throw new NoBackend(`It has no JavaScript adapter. Available: ${available()}. Add your own with registerMemoryAdapter().`);
   await adapter.connect?.();
   return new TieredMemory(adapter, userId);
+}
+
+/** The names that work here. Python's `mem0` and `dakera` are registered, but have no adapter. */
+function available(): string {
+  return ['file', 'redis', 'postgres', ...listMemoryAdapters().filter((name) => name !== 'mem0' && name !== 'dakera')].join(', ');
 }
 
 /** `sqlite:///abs.db`, `sqlite://rel.db` and `sqlite:rel.db`; a path as it is. Same rule as `db()`. */

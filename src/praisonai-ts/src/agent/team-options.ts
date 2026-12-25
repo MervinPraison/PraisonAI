@@ -214,6 +214,9 @@ export function resolveTeamContext(value: unknown): ContextManager | undefined {
   if (value instanceof ContextManager) return value;
   if (value === true) return new ContextManager({});
   if (typeof value === 'object') return new ContextManager(value as ContextManagerConfig);
+  // The presets of `Agent({ context })`.
+  if (value === 'summarize') return new ContextManager({ strategy: value });
+  if (value === 'sliding_window' || value === 'truncate') return new ContextManager({});
   const unusable = typeof value === 'string'
     ? `Preset ${JSON.stringify(value)} is not available`
     : `A ${typeof value} is not a context config`;

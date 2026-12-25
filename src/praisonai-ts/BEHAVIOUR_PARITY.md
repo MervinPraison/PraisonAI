@@ -25,7 +25,7 @@ needs a test proving the option changes what the code does.
 | `Task.__init__` | 4 |
 | **Total** | **10** |
 
-Plus 26 options that work for some inputs and announce themselves for the rest.
+Plus 30 options that work for some inputs and announce themselves for the rest.
 
 ## The queue
 
@@ -52,9 +52,11 @@ add a test proving the option changes what the code does, and regenerate.
 
 | Surface | Option | Declared in |
 |---|---|---|
+| `Agent` | `attribution` | `src/praisonai-ts/src/agent/simple.ts` |
 | `Agent` | `context` | `src/praisonai-ts/src/agent/simple.ts` |
 | `Agent` | `guardrails` | `src/praisonai-ts/src/agent/simple.ts` |
 | `Agent` | `knowledge` | `src/praisonai-ts/src/agent/features/knowledge-input.ts` |
+| `Agent` | `llm.api` | `src/praisonai-ts/src/agent/simple.ts` |
 | `Agent` | `memory` | `src/praisonai-ts/src/agent/simple.ts` |
 | `Agent` | `planning` | `src/praisonai-ts/src/agent/features/planner-credentials.ts` |
 | `Agent` | `reasoningEffort` | `src/praisonai-ts/src/agent/features/model-settings.ts` |
@@ -73,7 +75,9 @@ add a test proving the option changes what the code does, and regenerate.
 | `AgentTeam` | `execution` | `src/praisonai-ts/src/agent/team-options.ts` |
 | `AgentTeam` | `hooks` | `src/praisonai-ts/src/agent/team-options.ts` |
 | `AgentTeam` | `memory` | `src/praisonai-ts/src/agent/team-memory.ts` |
+| `AgentTeam` | `memory` | `src/praisonai-ts/src/agent/team-memory.ts` |
 | `AgentTeam` | `planning` | `src/praisonai-ts/src/agent/team-planning.ts` |
+| `AutoRagAgent` | `hybrid` | `src/praisonai-ts/src/protocols/index.ts` |
 | `ChromaMemory` | `ragDbPath` | `src/praisonai-ts/src/memory/adapters.ts` |
 | `LLM` | `fallbackModels` | `src/praisonai-ts/src/llm/index.ts` |
 | `RAG` | `retrievalStrategy` | `src/praisonai-ts/src/rag/pipeline.ts` |

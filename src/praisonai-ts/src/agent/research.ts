@@ -267,7 +267,6 @@ export class DeepResearchAgent {
     if (!provider) {
       const { apiKey, baseUrl } = this.config;
       provider = resolveBackend(model, {
-        attribution: { agentId: this.name },
         ...(apiKey || baseUrl ? { config: { ...(apiKey ? { apiKey } : {}), ...(baseUrl ? { baseUrl } : {}) } } : {}),
       }).then((result) => result.provider);
       this.providers.set(model, provider);
@@ -281,7 +280,7 @@ export class DeepResearchAgent {
     const { provider, baseUrl } = this.config;
     if (provider && provider !== 'auto') return provider;
     if (this.searchTool) return Provider.LITELLM;
-    const { providerId } = parseModelString(model);
+    const { providerId } = parseModelString(model, baseUrl);
     // A client that the caller chose for this vendor speaks chat only.
     if (getPreferredBackend() === 'ai-sdk' || getCustomProvider(providerId)) return Provider.LITELLM;
     if (['google', 'gemini'].includes(providerId) || /^deep-research|^gemini-/.test(model)) return Provider.GEMINI;

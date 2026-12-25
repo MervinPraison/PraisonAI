@@ -46,7 +46,7 @@ function copyInstance<T extends object>(source: T): T {
 /** The same memory settings and hand-made entries, without what conversations recorded. */
 function forkMemory(source: Memory): Memory {
     const copy = copyInstance(source);
-    for (const { id, metadata } of copy.getAll()) if (metadata?.sessionId !== undefined) copy.delete(id);
+    for (const { id, metadata } of copy.getAll()) if (metadata?.sessionId !== undefined) copy['entries'].delete(id);
     return copy;
 }
 

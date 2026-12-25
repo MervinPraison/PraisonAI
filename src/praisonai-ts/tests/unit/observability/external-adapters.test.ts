@@ -459,6 +459,26 @@ describe('observability CLI reports delivery truthfully', () => {
     }
   });
 
+  it('calls SigNoz ready when it can send, and names only packages that are needed', async () => {
+    const { execute } = require('../../../src/cli/commands/observability');
+    const saved = { ...process.env };
+    const doctor = async (tool: string) => { await execute(['doctor', tool], { json: true }); return lastJson().data; };
+    try {
+      for (const name of ['SIGNOZ_ENDPOINT', 'SIGNOZ_INGESTION_KEY', 'SIGNOZ_ACCESS_TOKEN']) delete process.env[name];
+      expect((await doctor('signoz')).status).toBe('missing_key');
+      process.env.SIGNOZ_ENDPOINT = 'https://ingest.eu.signoz.cloud:443';
+      expect((await doctor('signoz')).status).toBe('missing_key');
+      process.env.SIGNOZ_ENDPOINT = 'http://127.0.0.1:4318';
+      expect(await doctor('signoz')).toMatchObject({ status: 'ready' });
+      expect([(await doctor('signoz')).package, (await doctor('langfuse')).package]).toEqual([undefined, 'langfuse']);
+      logSpy.mockClear();
+      await execute(['doctor', 'signoz'], { output: 'pretty' });
+      expect(logSpy.mock.calls.flat().join('\n')).not.toMatch(/Missing|Package/);
+    } finally {
+      process.env = saved;
+    }
+  });
+
   it('does not report a passing test when the backend refused the trace', async () => {
     const { execute } = require('../../../src/cli/commands/observability');
     const { clearAdapterCache } = require('../../../src/observability/adapters');

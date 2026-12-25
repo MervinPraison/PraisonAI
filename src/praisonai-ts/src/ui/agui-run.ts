@@ -4,6 +4,7 @@ import { completeToolRounds } from '../agent/features/conversation-window';
 import { isSdkAgent } from '../agent/fork';
 import type { Answerer } from '../agent/served-events';
 import { AgentSessions } from '../os/agent-sessions';
+import { errorText } from '../utils/web-server';
 import { a2uiMessagesOf, A2UI_MIME_TYPE } from './a2ui';
 import { promptOf, type Part } from './parts';
 
@@ -108,7 +109,7 @@ export class AGUIRuns {
     } catch (error: any) {
       if (signal.aborted) return;
       console.error('AG-UI run failed:', error);
-      yield { type: 'RUN_ERROR', message: error?.message || 'The agent failed' };
+      yield { type: 'RUN_ERROR', message: errorText(error, 'The agent failed') };
     }
   }
 }

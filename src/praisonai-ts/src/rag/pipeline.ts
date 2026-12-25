@@ -46,7 +46,9 @@ export interface RAGOptions {
 /** Options of one call. They change nothing for the next one. */
 export interface RAGQueryOptions {
   topK?: number;
+  /** True: also rank here what was found. False: no ranking, not even by a `Knowledge` that does it by default. */
   rerank?: boolean;
+  maxContextTokens?: number;
   /** Only texts whose metadata has these values. */
   filters?: Record<string, any>;
   userId?: string;
@@ -166,10 +168,11 @@ export class RAG {
     if (!this.knowledge) return createContextPack({ query: question });
     const started = Date.now();
     const topK = options.topK ?? this.config.topK;
+    const maxContextTokens = options.maxContextTokens ?? this.config.maxContextTokens;
     const results = await this.search(question, topK, options);
     const { context, used } = this.contextBuilder
-      ? { context: this.contextBuilder.build(results, this.config.maxContextTokens), used: results }
-      : fit(results, this.config.maxContextTokens);
+      ? { context: this.contextBuilder.build(results, maxContextTokens), used: results }
+      : fit(results, maxContextTokens);
     const citations = this.config.includeCitations ? this.citationFormatter.format(used) : [];
     return createContextPack({
       context, citations, query: question,
@@ -229,7 +232,9 @@ export class RAG {
     let found: any;
     if (typeof store.agetAll === 'function') { // Knowledge applies the scope and the filters itself
       const { userId, agentId, runId, filters } = options;
-      found = await store.search(question, { limit: wanted, userId, agentId, runId, filters });
+      // Its own ranking stays as it is set up, unless this call wants none.
+      const own = options.rerank === false ? { rerank: false } : {};
+      found = await store.search(question, { limit: wanted, userId, agentId, runId, filters, ...own });
     } else {
       const limit = conditions.length === 0 ? wanted : store instanceof KnowledgeBase ? Math.max(store.size, 1) : wanted * 4;
       found = await store.search(question, limit);

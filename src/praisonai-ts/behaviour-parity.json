@@ -2,6 +2,11 @@
   "partial": [
     {
       "file": "src/praisonai-ts/src/agent/simple.ts",
+      "option": "attribution",
+      "surface": "Agent"
+    },
+    {
+      "file": "src/praisonai-ts/src/agent/simple.ts",
       "option": "context",
       "surface": "Agent"
     },
@@ -13,6 +18,11 @@
     {
       "file": "src/praisonai-ts/src/agent/features/knowledge-input.ts",
       "option": "knowledge",
+      "surface": "Agent"
+    },
+    {
+      "file": "src/praisonai-ts/src/agent/simple.ts",
+      "option": "llm.api",
       "surface": "Agent"
     },
     {
@@ -106,9 +116,19 @@
       "surface": "AgentTeam"
     },
     {
+      "file": "src/praisonai-ts/src/agent/team-memory.ts",
+      "option": "memory",
+      "surface": "AgentTeam"
+    },
+    {
       "file": "src/praisonai-ts/src/agent/team-planning.ts",
       "option": "planning",
       "surface": "AgentTeam"
+    },
+    {
+      "file": "src/praisonai-ts/src/protocols/index.ts",
+      "option": "hybrid",
+      "surface": "AutoRagAgent"
     },
     {
       "file": "src/praisonai-ts/src/memory/adapters.ts",

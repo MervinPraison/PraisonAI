@@ -6,8 +6,12 @@ const chat = object({ message: text, agent_name: text, session_id: text }, ['mes
 const run = object({ message: text, session_id: text }, ['message']);
 const nameIn = (name: string, where: 'path' | 'query') => ({ name, in: where, required: where === 'path', schema: text });
 
-/** The endpoints as an OpenAPI 3.1 document. */
-export function describeApi(title: string, apiPrefix: string, needsKey: boolean): object {
+/** `route` as a link on the page at `path`: right also when the app is mounted under a path or behind a proxy. */
+export const linkFrom = (path: string, route: string): string =>
+    ('../'.repeat(path.split('/').length - 2) || './') + route.slice(1);
+
+/** The endpoints as an OpenAPI 3.1 document. `root` is the way from it to `/`. */
+export function describeApi(title: string, apiPrefix: string, needsKey: boolean, root: string): object {
     const operation = (summary: string, body?: object, parameters: object[] = [], type = 'application/json') => ({
         summary,
         ...(parameters.length > 0 && { parameters }),
@@ -20,6 +24,7 @@ export function describeApi(title: string, apiPrefix: string, needsKey: boolean)
     return {
         openapi: '3.1.0',
         info: { title, version: '1.0.0' },
+        servers: [{ url: root }],
         paths: {
             '/': { get: operation('Names of the agents, teams and flows') },
             '/health': { get: { ...operation('Whether the server is up'), security: [] } },

@@ -4,8 +4,10 @@
  * the same for all of them. The last traces stay readable in this process too.
  */
 
-import type {
-  AttributionContext, ObservabilityAdapter, ObservabilityToolConfig, ObservabilityToolName, SpanContext, SpanKind, SpanStatus, TraceContext, TraceData,
+import {
+  OBSERVABILITY_TOOLS,
+  type AttributionContext, type ObservabilityAdapter, type ObservabilityToolConfig, type ObservabilityToolName, type SpanContext, type SpanKind,
+  type SpanStatus, type TraceContext, type TraceData,
 } from '../types';
 import { MemoryObservabilityAdapter } from './memory';
 import { openTelemetryTarget } from './opentelemetry';
@@ -21,8 +23,6 @@ interface Vendor {
   /** Environment variables, in order of preference. */
   key: string[];
   baseEnv?: string[];
-  /** A server of your own may take traces without a key. */
-  keyOptional?: (base: string) => boolean;
   format?: 'json';
   /** `project` is `projectId`. A variable that `need` asks for and that is not set keeps the adapter off. */
   connect(settings: {
@@ -80,7 +80,6 @@ const OTLP_VENDORS = {
   // https://signoz.io/docs/ingestion/signoz-cloud/overview: https://ingest.<region>.signoz.cloud:443, or your own server
   signoz: {
     path: '/v1/traces', key: ['SIGNOZ_INGESTION_KEY', 'SIGNOZ_ACCESS_TOKEN'], baseEnv: ['SIGNOZ_ENDPOINT'],
-    keyOptional: (base) => !/\.signoz\.cloud\b/.test(base),
     connect: ({ key }) => (key ? { headers: { 'signoz-ingestion-key': key } } : {}),
   },
   // https://docs.traceloop.com/docs/openllmetry/integrations/traceloop
@@ -136,7 +135,7 @@ export abstract class OtlpObservabilityAdapter implements ObservabilityAdapter {
     const need = (what: string, value: string | undefined) => value ?? (missing.push(what), '');
 
     const base = need(vendor.baseEnv?.[0] ?? 'baseUrl', this.config.baseUrl ?? first(vendor.baseEnv) ?? vendor.base).replace(/\/+$/, '');
-    const key = this.config.apiKey ?? first(vendor.key) ?? (vendor.keyOptional?.(base) ? '' : need(vendor.key[0], undefined));
+    const key = this.config.apiKey ?? first(vendor.key) ?? (OBSERVABILITY_TOOLS[this.name].keyOptional?.(base) ? '' : need(vendor.key[0], undefined));
     const { headers, resource } = vendor.connect({ key, project: this.config.projectId, base, env, need });
     if (missing.length > 0) {
       return this.warn(`The "${this.name}" adapter sends nothing yet: set ${missing.join(' and ')}. Traces are held in memory only.`);

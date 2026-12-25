@@ -28,6 +28,7 @@ export const AIRWEAVE_METADATA: ToolMetadata = {
     search: true,
   },
   packageName: '@airweave/sdk',
+  needsPackage: false,
 };
 
 export interface AirweaveSearchConfig {

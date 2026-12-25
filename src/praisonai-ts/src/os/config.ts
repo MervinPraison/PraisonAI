@@ -53,7 +53,11 @@ export interface AgentOSConfig {
     /** Enable debug mode (default: false) */
     debug?: boolean;
 
-    /** Logging level (default: "info") */
+    /**
+     * The least important messages to print (default: "info"): "debug" adds what
+     * the agents do, "warn" and "error" also leave out the lines about the start.
+     * When you set it, it applies to all agents of the process, in place of `LOGLEVEL`.
+     */
     logLevel?: 'debug' | 'info' | 'warn' | 'error';
 
     /** Not supported, and says so when above 1: run several processes behind a load balancer instead. */

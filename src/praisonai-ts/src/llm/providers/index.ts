@@ -24,10 +24,10 @@ export { GoogleProvider } from './google';
 // Export registry types and functions
 export {
   ProviderRegistry,
-  ProviderConstructor,
-  ProviderLoader,
-  RegisterOptions,
-  IProviderRegistry,
+  type ProviderConstructor,
+  type ProviderLoader,
+  type RegisterOptions,
+  type IProviderRegistry,
   getDefaultRegistry,
   createProviderRegistry,
   registerProvider,
@@ -119,7 +119,7 @@ export function createProvider(
 
   // Case 3: String - parse and resolve
   if (typeof input === 'string') {
-    const { providerId, modelId } = parseModelString(input);
+    const { providerId, modelId } = parseModelString(input, opts.config?.baseUrl);
     return registry.resolve(providerId, modelId, opts.config);
   }
 

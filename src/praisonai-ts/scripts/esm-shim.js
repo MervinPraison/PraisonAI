@@ -18,6 +18,8 @@
 //      webpack, Turbopack and esbuild fail the build on a missing package unless
 //      the import itself sits in a try: then they bundle it when it is installed
 //      and leave an error for run time when it is not.
+//      In dist, a package for ES modules only is loaded with a real import(),
+//      because `require` refuses it.
 //   5. Comments are taken out of the .js files: they were a third of the package.
 //      The .d.ts files keep them, and that is where editors read the docs.
 //
@@ -54,6 +56,10 @@ function isOptionalPackage(spec) {
   const name = spec.split('/').slice(0, spec.startsWith('@') ? 2 : 1).join('/');
   return name !== pkg.name && !builtinModules.includes(name) && !(name in pkg.dependencies);
 }
+
+/** Packages that offer no file for `require`, or one that Node 18 cannot load that way. */
+const ESM_ONLY = ['@superagent-ai/ai-sdk', '@valyu/ai-sdk', 'bedrock-agentcore'];
+const isEsmOnly = (spec) => ESM_ONLY.some((name) => spec === name || spec.startsWith(`${name}/`));
 
 /** Bundlers look for a try block in the same function as the import. */
 function isInTry(node) {
@@ -146,16 +152,19 @@ function transformCjs(code, file) {
   return transform(code, file, (node, { replace }) => {
     if (!ts.isArrowFunction(node) || ts.isBlock(node.body)) return;
     let optional = false;
+    let esmOnly;
     const look = (child) => {
       if (ts.isCallExpression(child) && isIdentifier(child.expression, 'require')) {
         const argument = literalArgument(child);
         if (argument && isOptionalPackage(argument.text)) optional = true;
+        if (argument && isEsmOnly(argument.text)) esmOnly = argument.getText();
       }
       if (!ts.isFunctionLike(child)) ts.forEachChild(child, look);
     };
     look(node.body);
     if (!optional) return;
-    replace(node.body, `{ try { return ${node.body.getText()}; } catch (error) { throw error; } }`);
+    if (esmOnly) replace(node, `async () => { try { return await import(${esmOnly}); } catch (error) { throw error; } }`);
+    else replace(node.body, `{ try { return ${node.body.getText()}; } catch (error) { throw error; } }`);
     return true;
   });
 }

@@ -190,7 +190,9 @@ export type ObservabilityToolName =
  */
 export interface ObservabilityToolInfo {
   name: ObservabilityToolName;
+  /** The vendor's own package. Traces are sent without it, unless `needsPackage` is set. */
   package?: string;
+  needsPackage?: boolean;
   envKey: string;
   /**
    * Additional environment variables that also satisfy this tool's credential
@@ -200,6 +202,8 @@ export interface ObservabilityToolInfo {
   altEnvKeys?: string[];
   /** What else has to be set, all of it, before anything is sent. */
   requiredEnv?: string[];
+  /** Whether the server at this address, the first of `requiredEnv`, takes traces without a key. */
+  keyOptional?: (address: string) => boolean;
   description: string;
   /**
    * Whether traces actually reach this tool's backend. False means the adapter
@@ -224,6 +228,7 @@ export const OBSERVABILITY_TOOLS: Record<ObservabilityToolName, ObservabilityToo
   langfuse: {
     name: 'langfuse',
     package: 'langfuse',
+    needsPackage: true,
     envKey: 'LANGFUSE_SECRET_KEY',
     requiredEnv: ['LANGFUSE_PUBLIC_KEY'],
     description: 'Langfuse observability platform',
@@ -331,6 +336,7 @@ export const OBSERVABILITY_TOOLS: Record<ObservabilityToolName, ObservabilityToo
     envKey: 'SIGNOZ_INGESTION_KEY',
     altEnvKeys: ['SIGNOZ_ACCESS_TOKEN'],
     requiredEnv: ['SIGNOZ_ENDPOINT'],
+    keyOptional: (address) => !/\.signoz\.cloud\b/.test(address),
     description: 'SigNoz OpenTelemetry',
     delivers: true,
     features: { traces: true, spans: true, events: true, errors: true, metrics: false, export: true },
@@ -399,7 +405,7 @@ export function hasObservabilityToolEnvVar(name: ObservabilityToolName): boolean
   const info = OBSERVABILITY_TOOLS[name];
   if (!info || !info.envKey) return true; // Built-in tools don't need env vars
   if (info.requiredEnv?.some(key => !process.env[key])) return false;
-  if (process.env[info.envKey]) return true;
+  if (process.env[info.envKey] || info.keyOptional?.(process.env[info.requiredEnv?.[0] ?? ''] ?? '')) return true;
   // A vendor's legacy/alternate key name also counts as configured.
   return (info.altEnvKeys || []).some(key => !!process.env[key]);
 }

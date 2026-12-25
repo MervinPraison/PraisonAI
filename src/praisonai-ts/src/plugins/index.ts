@@ -801,12 +801,11 @@ export function discoverAndLoadPlugins(directories?: string[]): Plugin[] {
 }
 
 /**
- * The text of a new plugin file, to be saved as `.js` or `.cjs` in a plugin directory.
+ * The text of a new plugin file, to be saved as `.js` or `.cjs` in a plugin directory. It
+ * is a plain object, so it loads from a directory where `praisonai` is not installed.
  * Python parity: praisonaiagents/plugins/discovery.py
  */
 export function getPluginTemplate(name: string): string {
-  const words = name.match(/[A-Za-z0-9]+/g) ?? ['My'];
-  const className = words.map((word) => word[0].toUpperCase() + word.slice(1)).join('').replace(/^(?=\d)/, 'Plugin');
   return `/**
  * ${name} Plugin
  *
@@ -816,28 +815,17 @@ export function getPluginTemplate(name: string): string {
  * Hooks: before_agent
  */
 
-const { Plugin, PluginHook, PluginType } = require('praisonai');
-
-class ${className}Plugin extends Plugin {
-  constructor() {
-    super({
-      name: ${JSON.stringify(name.toLowerCase())},
-      version: '1.0.0',
-      description: 'A custom plugin',
-      hooks: [PluginHook.BEFORE_AGENT],
-      type: PluginType.HOOK,
-    });
-  }
+module.exports.plugin = {
+  name: ${JSON.stringify(name.toLowerCase())},
+  version: '1.0.0',
+  description: 'A custom plugin',
+  hooks: ['before_agent'],
 
   onHook(hook, context) {
-    if (hook === PluginHook.BEFORE_AGENT) {
-      console.log(\`Before \${context.agentName}:\`, context.prompt);
-    }
+    console.log(\`Before \${context.agentName}:\`, context.prompt);
     return context;
-  }
-}
-
-module.exports.plugin = new ${className}Plugin();
+  },
+};
 `;
 }
 

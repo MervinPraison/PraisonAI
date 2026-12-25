@@ -28,20 +28,26 @@ export function fileTools(options: LocalToolOptions | Workspace = {}) {
     };
   };
 
+  /** What `given` names, for a tool that acts on it: a link itself, not the file it points at. */
   const existing = (given: string): string => {
-    const target = workspace.resolve(given);
-    if (!fs.existsSync(target)) throw new Error(`File not found: ${given}`);
+    const target = workspace.resolveEntry(given);
+    if (!fs.lstatSync(target, { throwIfNoEntry: false })) throw new Error(`File not found: ${given}`);
     if (target === workspace.root) throw new Error('The working folder itself cannot be copied, moved or deleted');
     return target;
   };
 
-  /** Where a copy or move ends: inside `dst` when that is a folder. */
-  const destination = (source: string, dst: string, force?: boolean): string => {
-    let target = workspace.resolve(dst);
-    if (fs.statSync(target, { throwIfNoEntry: false })?.isDirectory()) target = workspace.resolve(path.join(target, path.basename(source)));
-    if (target === source) throw new Error('Source and destination are the same file');
-    if (fs.statSync(target, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`${workspace.show(target)} is a folder`);
-    if (!force) workspace.assertUnchangedOnDisk(target);
+  const isFolder = (target: string) => fs.statSync(target, { throwIfNoEntry: false })?.isDirectory() ?? false;
+
+  /** Where a copy or move ends: inside `dst` when that is a folder. A copy writes through a link, a move replaces it. */
+  const destination = (source: string, dst: string, by: 'copy' | 'move'): string => {
+    const locate = (given: string) => (by === 'move' ? workspace.resolveEntry(given) : workspace.resolve(given));
+    let target = locate(dst);
+    if (isFolder(target)) target = locate(path.join(workspace.resolve(dst), path.basename(source)));
+    if (target === source || (fs.existsSync(target) && fs.existsSync(source) && fs.realpathSync(target) === fs.realpathSync(source))) {
+      throw new Error('Source and destination are the same file');
+    }
+    if (isFolder(target)) throw new Error(`${workspace.show(target)} is a folder`);
+    workspace.assertUnchangedOnDisk(target);
     fs.mkdirSync(path.dirname(target), { recursive: true });
     return target;
   };
@@ -148,9 +154,10 @@ export function fileTools(options: LocalToolOptions | Workspace = {}) {
       parameters: fields({ src: ['string', 'The file to copy'], dst: ['string', 'Where the copy goes'] }),
       execute: ({ src, dst }: { src: string; dst: string }) => {
         const source = existing(src);
-        if (!fs.statSync(source).isFile()) throw new Error(`${src} is not a file`);
-        const target = destination(source, dst);
-        fs.copyFileSync(source, target);
+        const content = workspace.resolve(src);
+        if (!fs.statSync(content).isFile()) throw new Error(`${src} is not a file`);
+        const target = destination(source, dst, 'copy');
+        fs.copyFileSync(content, target);
         workspace.forget(target);
         return true;
       },
@@ -164,7 +171,7 @@ export function fileTools(options: LocalToolOptions | Workspace = {}) {
       execute: ({ src, dst }: { src: string; dst: string }) => {
         const source = existing(src);
         workspace.assertUnchangedOnDisk(source);
-        const target = destination(source, dst);
+        const target = destination(source, dst, 'move');
         fs.renameSync(source, target);
         workspace.forget(source);
         workspace.forget(target);
@@ -179,7 +186,8 @@ export function fileTools(options: LocalToolOptions | Workspace = {}) {
       parameters: fields({ filepath: ['string', 'Path of the file, relative to the working folder'] }),
       execute: ({ filepath }: { filepath: string }) => {
         const target = existing(filepath);
-        if (!fs.statSync(target).isFile()) throw new Error(`${filepath} is not a file`);
+        const stat = fs.lstatSync(target);
+        if (!stat.isFile() && !stat.isSymbolicLink()) throw new Error(`${filepath} is not a file`);
         workspace.assertUnchangedOnDisk(target);
         fs.unlinkSync(target);
         workspace.forget(target);

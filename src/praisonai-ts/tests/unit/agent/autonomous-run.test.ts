@@ -239,15 +239,16 @@ describe('start() of an autonomous agent', () => {
 });
 
 describe('isCompletionSignal', () => {
-  it.each(['Done.', 'The task is completed successfully', 'All done!', 'I have finished the work', 'Task completed'])('%s', (text) => {
+  it.each(['Done.', 'The task is completed successfully', 'All done!', 'I have finished the work', 'Task completed', 'The task is completed.', 'Fixed, and the task is now complete.', 'The task has been completed'])('%s', (text) => {
     expect(isCompletionSignal(text)).toBe(true);
   });
-  it.each(['It was abandoned', 'unfinished work', 'This is not done yet', "I haven't finished", 'It isn’t done', 'Working on it'])('not: %s', (text) => {
+  it.each(['It was abandoned', 'unfinished work', 'This is not done yet', "I haven't finished", 'It isn’t done', 'Working on it', 'I will go on until the task is completed', 'Let me check whether the task is complete', 'The task is completely different'])('not: %s', (text) => {
     expect(isCompletionSignal(text)).toBe(false);
   });
 });
 
 it('says which options of autonomy do nothing', async () => {
+  delete process.env.PRAISONAI_PARITY_SILENT;
   const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
   await serve([]);
   agent({ autonomy: { level: 'full_auto', trackChanges: true } });

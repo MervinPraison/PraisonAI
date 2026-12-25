@@ -7,6 +7,9 @@
 import { Agent, SimpleAgentConfig } from './simple';
 import { buildChildEnv } from '../utils/child-env';
 import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
+import { connectionOf } from '../llm/openaiClientOptions';
+import type { ConnectionOptions } from '../llm/provider-for';
+import { setHidden } from '../utils/hidden';
 import { nodeBuiltin } from '../utils/node-builtin';
 import { timerDelay } from '../utils/timers';
 
@@ -96,7 +99,7 @@ export interface CodeExecutionResult {
 /**
  * Configuration for creating a CodeAgent.
  */
-export interface CodeAgentConfig {
+export interface CodeAgentConfig extends ConnectionOptions {
   /** Agent name */
   name?: string;
   /** LLM model (default: gpt-6-luna) */
@@ -161,6 +164,7 @@ const DEFAULT_CODE_CONFIG: ResolvedCodeConfig = {
 export class CodeAgent {
   readonly name: string;
   private readonly llm: string;
+  private readonly connection!: ConnectionOptions;
   private readonly instructions?: string;
   private readonly verbose: boolean;
   private readonly codeConfig: ResolvedCodeConfig;
@@ -168,6 +172,7 @@ export class CodeAgent {
   constructor(config: CodeAgentConfig = {}) {
     this.name = config.name || 'CodeAgent';
     this.llm = config.llm || config.model || process.env.OPENAI_MODEL_NAME || FALLBACK_DEFAULT_MODEL;
+    setHidden(this, { connection: connectionOf(config) });
     this.instructions = config.instructions;
     this.verbose = config.verbose ?? true;
 
@@ -184,7 +189,7 @@ export class CodeAgent {
   /** Ask the model one thing. Nothing is remembered, so a review is not swayed by the task before it. */
   private ask(system: string, user: string): Promise<string> {
     const instructions = this.instructions ? `${system}\n\nAdditional instructions: ${this.instructions}` : system;
-    return new Agent({ name: this.name, instructions, llm: this.llm, verbose: this.verbose }).chat(user);
+    return new Agent({ name: this.name, instructions, llm: this.llm, ...this.connection, verbose: this.verbose }).chat(user);
   }
 
   /** The same for an answer that is only code: without the Markdown fence that models like to put around it. */

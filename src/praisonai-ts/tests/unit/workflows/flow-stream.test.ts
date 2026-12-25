@@ -160,3 +160,26 @@ describe('getHistory', () => {
     expect(plain.getHistory()).toEqual([]);
   });
 });
+
+it.each([['planning', { planning: true }], ['autonomy', { autonomy: 'full_auto' }]])(
+  'an agent with %s takes as many requests as in run()', async (_, more) => {
+    server.setScript((_request, i) => ({ text: `1. Look at part ${i}\n2. Write about part ${i}` }));
+    const flow = () => new AgentFlow({ steps: [agent('A', more)] });
+    await flow().run('Refactor the module and add tests for each part');
+    const alone = server.requests.length;
+    const events = await read(flow().streamEvents('Refactor the module and add tests for each part'));
+    expect(events[events.length - 1].type).toBe('finish');
+    expect(server.requests.length - alone).toBe(alone);
+  });
+
+it('the time limit of a step stops the request at work, and not the run', async () => {
+  server.setScript(({ messages }) => (messages[messages.length - 1].content === 'x' ? { hang: true } : { text: 'later' }));
+  const slow = agent('Slow');
+  const step = new Task({ name: 'slow', timeout: 100, onError: 'skip', execute: (input, context) => new AgentFlow({ steps: [slow] }).run(input, { signal: context.signal }) });
+  const named = new AgentFlow({ steps: [step, (_input: string) => 'go', agent('W')] });
+  const { output, results } = await named.run('x');
+  await server.waitForAborts(1);
+  expect(results.map(({ status }) => status)).toEqual(['skipped', 'completed', 'completed']);
+  expect(results[0].error?.message).toBe('Step slow timed out after 100ms');
+  expect(output).toBe('later');
+});

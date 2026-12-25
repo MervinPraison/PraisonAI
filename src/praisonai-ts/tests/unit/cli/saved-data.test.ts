@@ -88,6 +88,8 @@ describe.each([['the PraisonAI folder', []], ['--db', ['--db', 'sqlite:./data.db
 
   it('session', async () => {
     await json('session', 'create', 's1', ...db);
+    expect((await runCli('session', 'create', 's2')).out).toMatch(/--session s2$/m);
+    if (db.length) expect((await runCli('session', 'create', 's2', ...db)).out).toMatch(/--session s2 --db sqlite:.*data\.db$/m);
     await json('memory', 'add', 'not a session', ...db);
     expect(JSON.stringify(await json('session', 'list', ...db))).toContain('s1');
     expect(JSON.stringify(await json('session', 'list', ...db))).not.toContain('cli-memory');
@@ -198,8 +200,8 @@ describe('saved lists of the CLI', () => {
     expect(JSON.stringify(await json('planning', 'list'))).toContain('my plan');
     await json('planning', 'todo', 'add', 'buy milk');
     expect(JSON.stringify(await json('planning', 'todo', 'list'))).toContain('buy milk');
-    await json('cost', 'add', 'gpt-4o', '--input', '100', '--output-tokens', '5');
-    expect((await json('cost', 'summary')).stats.requestCount).toBe(1);
+    await json('cost', 'add', 'gpt-4o', '100', '5');
+    expect((await json('cost', 'summary')).stats).toMatchObject({ requestCount: 1, totalTokens: 105 });
     await json('cost', 'reset');
     expect((await json('cost', 'summary')).stats.requestCount).toBe(0);
     await json('autonomy', 'set', 'full_auto');

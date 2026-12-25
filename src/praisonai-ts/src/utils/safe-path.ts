@@ -32,15 +32,17 @@ export function resolveInside(base: string, ...names: string[]): string {
 /**
  * The real path of `given`, which a model chose: absolute, `~/...` or relative
  * to `root`. Throws when it lies outside `root`, also when a symbolic link leads
- * there. The file need not exist yet.
+ * there. The file need not exist yet. With `keepLink` a link at the end of the
+ * path is not followed: for what moves or removes the link itself.
  */
-export function resolveWorkspacePath(root: string, given: string): string {
+export function resolveWorkspacePath(root: string, given: string, keepLink = false): string {
   if (typeof given !== 'string' || !given.trim() || given.includes('\0')) {
     throw new Error(`Invalid path ${JSON.stringify(given)}`);
   }
   const base = fs.realpathSync(root);
   const home = /^~(?=$|[/\\])/.test(given) ? os.homedir() + given.slice(1) : given;
-  const target = realPath(path.resolve(base, home));
+  const wanted = path.resolve(base, home);
+  const target = keepLink ? path.join(realPath(path.dirname(wanted)), path.basename(wanted)) : realPath(wanted);
   const relative = path.relative(base, target);
   if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
     throw new Error(`Path ${JSON.stringify(given)} is outside the working folder`);

@@ -6,7 +6,7 @@
 
 import type { IncomingMessage, ServerResponse } from 'http';
 import {
-  corsHeaders, HttpError, MAX_BODY_BYTES, sendResponse, streamResponse, textEvents, type CorsRules,
+  corsHeaders, errorText, HttpError, MAX_BODY_BYTES, sendResponse, streamResponse, textEvents, type CorsRules,
 } from '../utils/web-server';
 
 export interface ServerHandler {
@@ -41,13 +41,19 @@ export type CorsConfig = CorsRules;
 async function answer(
   config: ServerHandlerConfig,
   input: unknown,
-  signal: AbortSignal,
+  client: AbortController,
   headers?: Record<string, string>,
 ): Promise<{ stream: Response } | { json: unknown }> {
-  const result = await config.handler(input, { signal });
+  const result = await config.handler(input, { signal: client.signal });
   // A finished `text` beside the stream has always been sent as JSON, unless asked otherwise.
   if (result?.textStream && (config.streaming ?? typeof result.text !== 'string')) {
-    return { stream: streamResponse((gone) => textEvents(result.textStream, gone), headers) };
+    return {
+      stream: streamResponse((gone) => {
+        // Some runtimes report a client that left only here.
+        gone.addEventListener('abort', () => client.abort(), { once: true });
+        return textEvents(result.textStream, gone);
+      }, headers),
+    };
   }
   if (config.responseFormatter) return { json: config.responseFormatter(result) };
   if (!result?.textStream || typeof result.text === 'string') return { json: result ?? null };
@@ -62,10 +68,10 @@ async function answer(
 const statusOf = (error: unknown): number => (error instanceof HttpError ? error.status : 500);
 
 /** Aborts when the connection of `res` closes. */
-function departure(res: any): AbortSignal {
+function departure(res: any): AbortController {
   const gone = new AbortController();
   res.on?.('close', () => gone.abort());
-  return gone.signal;
+  return gone;
 }
 
 function setHeaders(res: any, headers: Record<string, string>): void {
@@ -110,7 +116,7 @@ export function createHttpHandler(config: ServerHandlerConfig): ServerHandler {
         else json(reply.json ?? null);
       } catch (error: any) {
         if (config.onError) await config.onError(error, req, res);
-        else json({ error: error.message }, statusOf(error));
+        else json({ error: errorText(error) }, statusOf(error));
       }
     },
   };
@@ -153,7 +159,7 @@ async function sendThrough(config: ServerHandlerConfig, read: () => Promise<unkn
     else res.json(reply.json);
   } catch (error: any) {
     if (config.onError) await config.onError(error, req, res);
-    else res.status(statusOf(error)).json({ error: error.message });
+    else res.status(statusOf(error)).json({ error: errorText(error) });
   }
 }
 
@@ -182,11 +188,15 @@ export function createHonoHandler(config: ServerHandlerConfig): (c: any) => Prom
       const body = await c.req.json().catch((error: unknown) => {
         throw error instanceof SyntaxError ? new HttpError(400, 'Invalid JSON body') : error;
       });
-      const reply = await answer(config, body, c.req.raw?.signal ?? new AbortController().signal, headers);
+      const client = new AbortController();
+      const { signal } = c.req.raw ?? {};
+      if (signal?.aborted) client.abort();
+      else signal?.addEventListener('abort', () => client.abort(), { once: true });
+      const reply = await answer(config, body, client, headers);
       return 'stream' in reply ? reply.stream : c.json(reply.json, 200, headers);
     } catch (error: any) {
       const own = await config.onError?.(error, c.req, c);
-      return own instanceof Response ? own : c.json({ error: error.message }, statusOf(error), headers);
+      return own instanceof Response ? own : c.json({ error: errorText(error) }, statusOf(error), headers);
     }
   };
 }
@@ -221,7 +231,7 @@ export function createFastifyHandler(config: ServerHandlerConfig): (request: any
       await sendResponse(result.stream, reply.raw);
     } catch (error: any) {
       if (config.onError) await config.onError(error, request, reply);
-      else reply.status(statusOf(error)).send({ error: error.message });
+      else reply.status(statusOf(error)).send({ error: errorText(error) });
     }
   };
 }
@@ -259,10 +269,16 @@ export function createNestHandler(config: ServerHandlerConfig): (body: any, res:
 async function parseJsonBody(req: IncomingMessage): Promise<any> {
   const parts: Buffer[] = [];
   let size = 0;
-  for await (const part of req) {
+  // Leaving the loop must not close the connection: the 413 is still to be sent on it.
+  for await (const part of req.iterator({ destroyOnReturn: false })) {
     size += part.length;
-    if (size > MAX_BODY_BYTES) throw new HttpError(413, `Request body exceeds ${MAX_BODY_BYTES} bytes`);
+    if (size > MAX_BODY_BYTES) break;
     parts.push(Buffer.from(part));
+  }
+  if (size > MAX_BODY_BYTES) {
+    // The rest is dropped as it comes: only then is the connection good for another request.
+    req.resume();
+    throw new HttpError(413, `Request body exceeds ${MAX_BODY_BYTES} bytes`);
   }
   if (size === 0) return {};
   try {

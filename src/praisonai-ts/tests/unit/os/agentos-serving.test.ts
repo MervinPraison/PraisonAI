@@ -1,6 +1,8 @@
 /** AgentOS over real HTTP, with a model on a local socket: streaming, teams, flows, CORS, errors. */
+import http from 'http';
 import { startModelServer, type ModelServer, type RecordedRequest } from '../../helpers/http-model-server';
 import { Agent, AgentFlow, AgentOS, AgentTeam } from '../../../src';
+import { Logger } from '../../../src/utils/logger';
 
 let model: ModelServer;
 let os: AgentOS | undefined;
@@ -152,6 +154,56 @@ describe('the web server', () => {
     expect(page).toMatch('<title>A &#60;b&#62;</title>');
     expect(JSON.stringify(os)).not.toMatch('"k"');
     expect(os!.config.apiKey).toBe('k');
+  });
+
+  it.each(['/docs', '/help/api/'])('shows the endpoints at %s when it is mounted under a path', async (docsUrl) => {
+    const mounted = new AgentOS({ agents: [newAgent()], config: { docsUrl } });
+    const app = require('express')();
+    app.use('/ai', mounted.getApp());
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => { server.listen(0, '127.0.0.1', resolve); });
+    try {
+      const page = `http://127.0.0.1:${(server.address() as any).port}/ai${docsUrl}`;
+      const [, link] = /SwaggerUIBundle\({ url: "([^"]+)"/.exec(await (await fetch(page)).text())!;
+      const description = new URL(link, page);
+      const api: any = await (await fetch(description)).json();
+      const agents = new URL(`.${Object.keys(api.paths).find((path) => path.endsWith('/agents'))}`, new URL(api.servers[0].url, description));
+      expect(await (await fetch(agents)).json()).toMatchObject({ agents: [{ name: 'helper' }] });
+    } finally {
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  it('keeps the key out of its error answers', async () => {
+    await serve({ agents: [newAgent({ llm: 'anthropic/claude-x', apiKey: 'plainkey1\nplainkey2' })] });
+    for (const path of ['/api/chat', '/api/chat/stream']) {
+      const text = await (await post(path, { message: 'x' })).text();
+      expect(text).toMatch('is an invalid header value');
+      expect(text).not.toMatch('plainkey');
+    }
+  });
+
+  it('honours logLevel', async () => {
+    const before = (Logger as any)._level;
+    const printed = (method: 'log' | 'warn') => (console[method] as jest.Mock).mock.calls.flat().join('\n');
+    try {
+      await serve({ agents: [newAgent({ verbose: true })], config: { logLevel: 'debug' } });
+      await (await post('/api/chat', { message: 'x' })).text();
+      expect(printed('log')).toMatch('running at');
+      expect(printed('log')).toMatch('[DEBUG]');
+      await os!.stop();
+      Logger.setLevel('info');
+      const agent = newAgent({ verbose: true });
+      (console.log as jest.Mock).mockClear();
+      await serve({ agents: [agent], config: { logLevel: 'error', workers: 2 } });
+      expect(printed('log')).toBe('');
+      await (await post('/api/chat', { message: 'x' })).text();
+      expect(printed('log')).not.toMatch('DEBUG');
+      expect(printed('warn')).toBe('');
+    } finally {
+      (Logger as any)._level = before;
+    }
   });
 
   it.each([

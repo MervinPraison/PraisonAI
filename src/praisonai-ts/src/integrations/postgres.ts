@@ -20,7 +20,10 @@ export interface PostgresConfig {
    * needs: a superuser can read files of the server with a SELECT.
    */
   readOnly?: boolean;
-  /** Allowed tables (whitelist); checked against the tables a statement locks */
+  /**
+   * Allowed tables (whitelist); checked against the tables a statement locks.
+   * Without it, `getSchema()` and the model leave out the `praisonai_` tables, in which `db()` keeps conversations.
+   */
   allowedTables?: string[];
   /** Blocked tables (blacklist); checked against the tables a statement locks */
   blockedTables?: string[];
@@ -218,6 +221,7 @@ export class NLPostgresClient {
     
     for (const row of result.rows) {
       if (!this.isTableAllowed(row.table_name)) continue;
+      if (!this.config.allowedTables && row.table_name.startsWith('praisonai_')) continue;
 
       if (!tableMap.has(row.table_name)) {
         tableMap.set(row.table_name, {
@@ -371,7 +375,6 @@ SQL:`;
     const result = await generateText({
       model,
       prompt,
-      temperature: 0,
     });
 
     // Extract SQL from response

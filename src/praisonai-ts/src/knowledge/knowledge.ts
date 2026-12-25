@@ -14,13 +14,14 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { randomUUID } from 'crypto';
 
 import { KnowledgeBase, type Document, type EmbeddingProvider } from './rag';
 import { Chunking } from './chunking';
 import { chunkingConfigOf } from './chunker-config';
+import { newDocuments } from './new-documents';
 import type { BaseReranker } from './reranker';
 import type { BaseVectorStore } from '../integrations/vector/base';
+import { isVectorStore } from '../agent/features/knowledge-store';
 import type { KnowledgeAdapter } from './adapters';
 import { setHidden } from '../utils/hidden';
 import {
@@ -68,6 +69,10 @@ const ALL_EXTENSIONS: readonly string[] = Object.values(DOCUMENT_EXTENSIONS).fla
 /** Extensions `store()` treats as a file path rather than raw text. knowledge.py:363 */
 const STORE_FILE_EXTENSIONS = ['.pdf', '.doc', '.docx', '.txt'];
 
+/** Where documents are kept: a name, a store, or a name with its settings. */
+export type VectorStoreSetting =
+  | string | BaseVectorStore | { provider?: string | BaseVectorStore; config?: Record<string, any>; [setting: string]: any };
+
 /**
  * Configuration accepted by {@link Knowledge}. Keys mirror the Python config
  * dict (knowledge.py:94-173) so a config written for Python works unchanged.
@@ -77,18 +82,20 @@ export interface KnowledgeStoreConfig {
   /**
    * Where the documents are kept: "sqlite" (one file, `config.db_path`), "chroma",
    * "qdrant", "pinecone", "weaviate", a name given to `registerKnowledgeFactory()`,
-   * or a vector store object. Settings go in `config`, such as `url`, `api_key`
-   * and `collection_name`. Left out, or "memory": in the memory of this program.
+   * or a vector store object. Settings such as `url`, `api_key` and `collection_name`
+   * go in `config` or beside `provider`. Left out, or "memory": in the memory of this program.
    */
-  vector_store?: { provider?: string | BaseVectorStore; config?: Record<string, any> };
+  vector_store?: VectorStoreSetting;
+  /** The same as `vector_store`. */
+  vectorStore?: VectorStoreSetting;
   /** Config version (default "v1.1"). */
   version?: string;
   /** Prompt string carried through for parity (default: the Python fact prompt). */
   custom_prompt?: string;
   /**
    * Reranker settings: `default_rerank` (default false) reranks every search.
-   * `provider` "cohere" or "llm" with `config.model` picks one; without a
-   * provider results are reranked by the words of the query.
+   * `config.model` picks one, such as "cohere/rerank-v3.5" or a chat model, which
+   * is asked about each text; without it results are reranked by the words of the query.
    */
   reranker?: { enabled?: boolean; default_rerank?: boolean; provider?: string; config?: Record<string, any>; [key: string]: any };
   /** Embedding model: `{ provider: "openai", config: { model, api_key, base_url } }`. */
@@ -178,13 +185,14 @@ const SCOPE_KEYS: Array<[keyof KnowledgeScope, string]> = [
  * Port of `Knowledge` (knowledge.py:53-885).
  */
 export class Knowledge implements KnowledgeStoreProtocol {
-  private readonly _config!: KnowledgeStoreConfig | null;
+  private readonly _config!: (KnowledgeStoreConfig & { vector_store?: VectorStoreBlock }) | null;
   private readonly _verbose: number;
   private _memory: KnowledgeBase | null = null;
   private _chunker: Chunking | null = null;
   private _mergedConfig!: Record<string, any> | null;
   private _saved?: Promise<KnowledgeAdapter>;
   private _reranker?: Promise<BaseReranker>;
+  private _rerankFailure?: string;
   private _corpusStats: CorpusStats | null = null;
   private readonly _history = new Map<string, KnowledgeHistoryEntry[]>();
 
@@ -195,7 +203,8 @@ export class Knowledge implements KnowledgeStoreProtocol {
    * @param verbose - Verbosity level; falsy means quiet (default None -> 0)
    */
   constructor(config: KnowledgeStoreConfig | null = null, verbose: number | boolean | null = null) {
-    setHidden(this, { _config: config, _mergedConfig: null, _saved: undefined }); // they can hold keys
+    const place = vectorStoreBlock(config?.vector_store ?? config?.vectorStore);
+    setHidden(this, { _config: config && { ...config, vector_store: place }, _mergedConfig: null, _saved: undefined }); // they can hold keys
     this._verbose = typeof verbose === 'boolean' ? Number(verbose) : verbose || 0;
     // Python sets ANONYMIZED_TELEMETRY=False for chromadb (knowledge.py:57).
     process.env.ANONYMIZED_TELEMETRY = 'False';
@@ -380,13 +389,17 @@ export class Knowledge implements KnowledgeStoreProtocol {
     const now = new Date().toISOString();
     const own = Object.fromEntries(SCOPE_KEYS.map(([option, key]) => [key, scope[option] ?? null]));
     const ids: string[] = [];
+    const made: string[] = []; // in memory
     try {
       for (let i = 0; i < texts.length; i += STORED_AT_ONCE) {
         const part = texts.slice(i, i + STORED_AT_ONCE);
         if (!saved) {
-          ids.push(...(await this.memory.addBatch(part.map((content) => ({
-            id: randomUUID(), content, metadata: { ...(metadata ?? {}), ...own, created_at: now, updated_at: now },
-          })))).map((doc) => doc.id));
+          const { ids: found, added } = await newDocuments(
+            part, { ...(metadata ?? {}), ...own }, (wanted) => wanted.flatMap((id) => this.memory.get(id) ?? []),
+          );
+          await this.memory.addBatch(added);
+          ids.push(...found);
+          made.push(...added.map((doc) => doc.id));
         } else if (saved.addMany) {
           ids.push(...(await saved.addMany(part, { ...scope, metadata })));
         } else {
@@ -398,10 +411,10 @@ export class Knowledge implements KnowledgeStoreProtocol {
         }
       }
     } catch (error) {
-      for (const id of ids) {
-        // What was there before stays.
-        if (saved && ((await saved.get(id))?.createdAt ?? now) < now) continue;
-        await (saved ? saved.delete(id) : this.memory.delete(id));
+      // What was there before stays.
+      for (const id of made) this.memory.delete(id);
+      for (const id of saved ? ids : []) {
+        if (((await saved!.get(id))?.createdAt ?? now) >= now) await saved!.delete(id);
       }
       throw error;
     }
@@ -474,11 +487,11 @@ export class Knowledge implements KnowledgeStoreProtocol {
         .map((r) => toItem(r.document, r.score));
     }
 
-    if (rerank && matched.length > 0) {
-      matched = await this.applyRerank(query, matched);
+    const totalCount = matched.length;
+    if (rerank && totalCount > 0) {
+      matched = await this.applyRerank(query, matched.slice(0, limit * 4)); // a model may be asked about each
     }
-    const results = matched.slice(0, limit);
-    return createSearchResult({ results, query, totalCount: matched.length });
+    return createSearchResult({ results: matched.slice(0, limit), query, totalCount });
   }
 
   private async applyRerank(query: string, items: SearchResultItem[]): Promise<SearchResultItem[]> {
@@ -486,10 +499,16 @@ export class Knowledge implements KnowledgeStoreProtocol {
       this._config?.rerankerInstance ?? createReranker(this._config?.reranker));
     const reranker = await this._reranker;
     const byId = new Map(items.map((i) => [i.id, i]));
-    const reranked = await reranker.rerank(
-      query,
-      items.map((i) => ({ id: i.id, content: i.text, metadata: i.metadata })),
-    );
+    let reranked: Awaited<ReturnType<BaseReranker['rerank']>>;
+    try {
+      reranked = await reranker.rerank(query, items.map((i) => ({ id: i.id, content: i.text, metadata: i.metadata })));
+      this._rerankFailure = undefined;
+    } catch (error) {
+      const why = (error as Error)?.message ?? String(error);
+      if (why !== this._rerankFailure) console.warn(`[praisonai] Knowledge: reranking failed, so the order of the search is used: ${why}`);
+      this._rerankFailure = why; // said once, not for each search
+      return items;
+    }
     return reranked
       .map((r) => {
         const item = byId.get(r.id);
@@ -888,6 +907,19 @@ export class Knowledge implements KnowledgeStoreProtocol {
 // ---------------------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------------------
+
+interface VectorStoreBlock {
+  provider?: string | BaseVectorStore;
+  config?: Record<string, any>;
+}
+
+/** Python's form of `vector_store`: every setting in `config`. */
+function vectorStoreBlock(value: VectorStoreSetting | null | undefined): VectorStoreBlock | undefined {
+  if (!value) return undefined;
+  if (typeof value === 'string' || isVectorStore(value)) return { provider: value };
+  const { provider, config, ...flat } = value;
+  return { provider, config: config || Object.keys(flat).length > 0 ? { ...flat, ...config } : undefined };
+}
 
 /** The embedding provider that a Python `embedder` block names. */
 function embedderFrom(embedder: Record<string, any>): EmbeddingProvider {

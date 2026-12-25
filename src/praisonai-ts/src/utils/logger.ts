@@ -286,6 +286,11 @@ export class Logger {
         }
     }
 
+    /** The lowest level that is printed, in place of the environment variable `LOGLEVEL`. */
+    static setLevel(level: 'debug' | 'info' | 'warn' | 'error'): void {
+        this._level = LogLevel[level.toUpperCase() as keyof typeof LogLevel] ?? this.level;
+    }
+
     static setVerbose(verbose: boolean): void {
         this.verbose = verbose;
     }

@@ -82,6 +82,17 @@ it('refreshes an expired token for calls that run together, without a new sign-i
   expect(server.seen.refreshes).toBeLessThan(4);
 });
 
+it('refreshes again and again when the refresh token stays the same', async () => {
+  await server.close();
+  server = await startOAuthServer({ sameRefreshToken: true });
+  const mcp = await open({ oauth: { openBrowser: browse, redirectUri } });
+  for (const round of [1, 2, 3]) {
+    server.expire();
+    expect(await Promise.all([1, 2, 3].map(() => mcp.tools[0].run()))).toEqual(['pong', 'pong', 'pong']);
+    expect(server.seen).toMatchObject({ logins: 1, refreshes: round });
+  }
+});
+
 it('asks to sign in again, once, when the login has ended', async () => {
   const mcp = await open({ oauth: { openBrowser: browse, redirectUri } });
   server.expire(true);

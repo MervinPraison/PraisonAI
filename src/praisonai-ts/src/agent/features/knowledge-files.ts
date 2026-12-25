@@ -4,7 +4,7 @@ import type { KnowledgeBase } from '../../knowledge/rag';
 import { extensionOf, isMediaFile, listFiles, readFileText, readUrlText } from '../../knowledge/source-text';
 import { passagesOf } from '../../search/entries';
 import { Logger } from '../../utils/logger';
-import type { ResolvedKnowledge } from './knowledge-input';
+import { warnOfStore, type ResolvedKnowledge } from './knowledge-input';
 import { ConfiguredKnowledge } from './knowledge-store';
 
 /** Characters in one embedded piece of a file, and pieces in one request to the embedder. */
@@ -20,9 +20,10 @@ export async function loadKnowledgeSources(input: ResolvedKnowledge): Promise<bo
   const done = (input.loaded ??= new Set());
   const fs = await import('fs');
   const path = await import('path');
+  const hasFiles = typeof fs.statSync === 'function'; // an empty module in a browser, where a text still works
   const base = store as KnowledgeBase | ConfiguredKnowledge;
   const chunker = chunking && new (await import('../../knowledge/chunking')).Chunking(chunking);
-  const failures: unknown[] = [];
+  const failures: Array<{ name?: string; error: unknown }> = [];
   let unreachable = false;
   const keep = async (name: string, text: string, folder?: string) => {
     const error = await addKnowledgeFile(base, name, text, chunker, folder);
@@ -30,7 +31,7 @@ export async function loadKnowledgeSources(input: ResolvedKnowledge): Promise<bo
       done.add(name);
       return;
     }
-    failures.push(error);
+    failures.push({ name: withoutSecrets(name), error });
     // No answer from the database: do not wait for the same with every other file.
     const cause = (error as { cause?: { name?: string; cause?: { code?: string } } })?.cause;
     unreachable = Boolean(cause?.cause?.code) || cause?.name === 'TimeoutError';
@@ -51,7 +52,7 @@ export async function loadKnowledgeSources(input: ResolvedKnowledge): Promise<bo
       await add(source, () => readUrlText(source));
       continue;
     }
-    const found = fs.statSync(source, { throwIfNoEntry: false });
+    const found = hasFiles ? fs.statSync(source, { throwIfNoEntry: false }) : undefined;
     if (found?.isFile()) {
       await add(source, () => readFileText(source));
     } else if (found) {
@@ -64,7 +65,7 @@ export async function loadKnowledgeSources(input: ResolvedKnowledge): Promise<bo
       }
       // An empty folder is more likely one that is not mounted.
       if (base instanceof ConfiguredKnowledge && files.length > 0 && !unreachable) {
-        await base.forgetDeleted(folder).catch((error) => failures.push(error));
+        await base.forgetDeleted(folder).catch((error) => failures.push({ error }));
       }
       if (media.length > 0) {
         await Logger.warn(`Knowledge folder ${source}: ${media.length} picture, sound or video files have no text to search, such as ${media[0]}`);
@@ -72,11 +73,15 @@ export async function loadKnowledgeSources(input: ResolvedKnowledge): Promise<bo
     } else if (/\s/.test(source.trim()) && !/^[.~]{0,2}[\\/]|[\\/]$/.test(source) && !/^[a-z0-9]{1,5}$/.test(extensionOf(source))) {
       if (!done.has(`text ${i + 1}`)) await keep(`text ${i + 1}`, source); // Python takes a text as well
     } else {
-      await Logger.warn(`Knowledge source not found: ${source}`);
+      await Logger.warn(hasFiles ? `Knowledge source not found: ${source}` : `Knowledge source not used, files cannot be read here: ${source}`);
     }
   }
   if (failures.length > 0) {
-    await Logger.warnAlways('Not all knowledge of an agent could be stored. Until it is, replies are given without it; it is tried again later:', failures[0]);
+    const names = failures.flatMap(({ name }) => name ?? []);
+    const which = names.length === 0 ? '' : ` (${names[0]}${names.length > 1 ? ` and ${names.length - 1} more` : ''})`;
+    await warnOfStore(
+      input, `Not all knowledge of an agent could be stored${which}. Until it is, replies are given without it; it is tried again later`, failures[0].error,
+    );
   }
   return failures.length === 0;
 }
@@ -117,7 +122,6 @@ export async function addKnowledgeFile(
     for (let i = 0; i < pieces.length; i += PIECES_AT_ONCE) await store.addBatch(pieces.slice(i, i + PIECES_AT_ONCE));
     return undefined;
   } catch (error) {
-    await Logger.warn(`Knowledge file could not be stored, so it is not searched: ${withoutSecrets(file)}`, error);
     return error ?? new Error('unknown');
   }
 }

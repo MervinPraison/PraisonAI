@@ -4,6 +4,9 @@ import { Agent } from '../../../src/agent/simple';
 import { Logger } from '../../../src/utils/logger';
 import { resetParityNotices, unhonouredOptions } from '../../../src/utils/parity-notice';
 
+// GitHub silences the notices that some of these tests read.
+delete process.env.PRAISONAI_PARITY_SILENT;
+
 let server: ModelServer;
 beforeAll(async () => { server = await startModelServer(); });
 afterAll(() => server.close());

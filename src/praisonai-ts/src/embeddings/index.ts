@@ -9,7 +9,7 @@
  * - Embedding result types
  */
 
-import type { EmbeddingOptions } from '../llm/embeddings';
+import type { EmbeddingBatchResult, EmbeddingOptions } from '../llm/embeddings';
 
 // ============================================================================
 // Embedding Result Types
@@ -65,22 +65,61 @@ export function setEmbeddingConfig(config: Partial<EmbeddingConfig>): void {
   _globalConfig = { ..._globalConfig, ...config };
 }
 
+/** What `setEmbeddingConfig()` was given. @internal */
+export function getEmbeddingConfig(): Readonly<EmbeddingConfig> {
+  return _globalConfig;
+}
+
+/** The settings of one call: its own, else those of `setEmbeddingConfig()`. */
+function settingsOf(own: EmbeddingConfig = {}): EmbeddingConfig {
+  return { ..._globalConfig, ...Object.fromEntries(Object.entries(own).filter(([, value]) => value !== undefined)) };
+}
+
+/** Python's table (`embedding/dimensions.py`), and the default models of Google, Voyage and Mistral. */
+const MODEL_DIMENSIONS: Record<string, number> = {
+  'text-embedding-3-small': 1536,
+  'text-embedding-3-large': 3072,
+  'text-embedding-ada-002': 1536,
+  'text-embedding-002': 1536,
+  'embed-english-v3.0': 1024,
+  'embed-multilingual-v3.0': 1024,
+  'embed-english-light-v3.0': 384,
+  'embed-multilingual-light-v3.0': 384,
+  'gemini-embedding': 3072,
+  'text-embedding-004': 768,
+  'voyage-3-lite': 512,
+  'voyage-3': 1024,
+  'voyage-4': 1024,
+  'voyage-code-3': 1024,
+  'mistral-embed': 1024,
+  'codestral-embed': 1536,
+  'jina-embeddings-v3': 1024,
+  'jina-embeddings-v2-base-en': 768,
+  'nomic-embed-text': 768,
+  'bge-m3': 1024,
+  'bge-large': 1024,
+  'bge-base': 768,
+  'bge-small': 384,
+  'snowflake-arctic-embed': 1024,
+  'granite-embedding': 384,
+  'paraphrase-multilingual': 768,
+  'qwen3-embedding': 1024,
+  'mxbai-embed-large': 1024,
+  'all-minilm': 384,
+  'all-mpnet-base-v2': 768,
+};
+
 /**
- * Get embedding dimensions for a model.
- * Python parity: praisonaiagents/knowledge
+ * How many numbers a vector of this model has, from a table: "mistral/mistral-embed" and
+ * "nomic-embed-text:v1.5" are found too. For a model that is not in it: the `dimensions` of
+ * `setEmbeddingConfig()`, else 1536. The `dimensions` of an `embed()` result are always right.
+ * Python parity: praisonaiagents/embedding/dimensions.py
  */
 export function getDimensions(model?: string): number {
-  const modelName = model ?? _globalConfig.model ?? 'text-embedding-3-small';
-  
-  const dimensionMap: Record<string, number> = {
-    'text-embedding-3-small': 1536,
-    'text-embedding-3-large': 3072,
-    'text-embedding-ada-002': 1536,
-    'embed-english-v3.0': 1024,
-    'embed-multilingual-v3.0': 1024,
-  };
-  
-  return dimensionMap[modelName] ?? _globalConfig.dimensions ?? 1536;
+  const name = (model ?? _globalConfig.model ?? 'text-embedding-3-small').toLowerCase();
+  // The longest name that fits, so that "voyage-3-lite" is not taken for "voyage-3".
+  const [known] = Object.keys(MODEL_DIMENSIONS).filter((each) => name.includes(each)).sort((a, b) => b.length - a.length);
+  return MODEL_DIMENSIONS[known] ?? _globalConfig.dimensions ?? 1536;
 }
 
 // ============================================================================
@@ -102,7 +141,7 @@ function toUsage(usage?: { tokens: number }): EmbeddingResult['usage'] {
  * Python parity: praisonaiagents/knowledge
  */
 export async function aembed(text: string, config?: EmbeddingConfig): Promise<EmbeddingResult> {
-  const cfg = { ..._globalConfig, ...config };
+  const cfg = settingsOf(config);
   const { embed: embedAsync, getDefaultEmbeddingModel } = await import('../llm/embeddings');
   const { embedding, usage } = await embedAsync(text, cfg);
   return {
@@ -127,7 +166,7 @@ export async function aembedding(text: string, config?: EmbeddingConfig): Promis
  * Python parity: praisonaiagents/knowledge
  */
 export async function aembeddings(texts: string[], config?: EmbeddingConfig): Promise<BatchEmbeddingResult> {
-  const cfg = { ..._globalConfig, ...config };
+  const cfg = settingsOf(config);
   const { embedMany, getDefaultEmbeddingModel } = await import('../llm/embeddings');
   const { embeddings: vectors, usage } = await embedMany(texts, cfg);
   return {
@@ -136,6 +175,11 @@ export async function aembeddings(texts: string[], config?: EmbeddingConfig): Pr
     dimensions: vectors[0]?.length ?? getDimensions(cfg.model),
     usage: toUsage(usage),
   };
+}
+
+/** Generate embeddings for multiple texts, with the settings of `setEmbeddingConfig()` like `embed()`. */
+export async function embedMany(texts: string[], options?: EmbeddingOptions): Promise<EmbeddingBatchResult> {
+  return (await import('../llm/embeddings')).embedMany(texts, settingsOf(options));
 }
 
 /** Same as aembed(): an embedding needs the network, so this returns a promise too. */

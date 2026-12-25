@@ -1,7 +1,7 @@
 /** The A2A server over real HTTP, with a model on a local socket. Wire forms as @a2a-js/sdk 1.3 and 0.3 read them. */
 import http from 'http';
 import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
-import { A2A, Agent, AgentTeam, sendA2uiMessages, type A2AOptions } from '../../../src';
+import { A2A, Agent, AgentTeam, AGUI, sendA2uiMessages, type A2AOptions } from '../../../src';
 
 let model: ModelServer;
 let a2a: A2A | undefined;
@@ -217,6 +217,13 @@ describe('tasks', () => {
     expect(status.message.parts[0].text).toMatch('no such model');
   });
 
+  it('say why they failed without the key that the model server was sent', async () => {
+    await serve({ agent: newAgent({ llm: 'anthropic/claude-x', apiKey: 'plainkey1\nplainkey2' }) });
+    const { status } = (await call('SendMessage', v1('x'))).result.task;
+    expect(status.message.parts[0].text).toMatch('is an invalid header value');
+    expect(JSON.stringify(status)).not.toMatch('plainkey');
+  });
+
   it('are listed page by page, for one context unless there is a token', async () => {
     await serve();
     for (const text of ['1', '2', '3']) await call('SendMessage', v1(text, { contextId: 'c' }));
@@ -246,11 +253,39 @@ it('answers wrong calls with the errors of the specification', async () => {
   expect(await code('SendMessage', {})).toBe(-32602);
   expect(await code('SendMessage', { message: { parts: [] } })).toBe(-32602);
   expect(await code('SendMessage', v1('x', { taskId: 'none' }))).toBe(-32001);
+  for (const configuration of [{ historyLength: -1 }, { historyLength: '2' }, { blocking: 'no' }, { returnImmediately: 1 }, 'x']) {
+    expect(await code('SendMessage', { ...v1('x'), configuration })).toBe(-32602);
+    expect(await code('SendStreamingMessage', { ...v1('x'), configuration })).toBe(-32602);
+  }
+  expect(await code('SendMessage', { ...v1('x'), metadata: [] })).toBe(-32602);
+  expect(await code('SendMessage', v1('x', { contextId: 5 }))).toBe(-32602);
+  expect(await code('ListTasks', { contextId: 'c', historyLength: -1 })).toBe(-32602);
   expect(await code('GetTask', { id: 'none' })).toBe(-32001);
   expect(await code('tasks/pushNotificationConfig/set', {})).toBe(-32003);
   expect(await code('GetExtendedAgentCard')).toBe(-32007);
   expect(await code('SendMessage', v1('x'), { 'A2A-Version': '2.0' })).toBe(-32009);
+  await new Promise((resolve) => setTimeout(resolve, 50));
   expect(model.requests).toHaveLength(0);
+});
+
+it.each([['A2A', A2A], ['AGUI', AGUI]])('%s leaves the body of other requests to the routes behind it', async (_name, Kind) => {
+  const app = require('express')();
+  app.use(new Kind({ agent: newAgent() }).getRouter());
+  // Whoever comes next may read the body later.
+  app.use((_req: unknown, _res: unknown, next: () => void) => { setTimeout(next, 20); });
+  app.use(require('express').json());
+  app.post('/own', (req: any, res: any) => res.json(req.body));
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => { server.listen(0, '127.0.0.1', resolve); });
+  try {
+    const response = await fetch(`http://127.0.0.1:${(server.address() as any).port}/own`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"mine":1}', signal: AbortSignal.timeout(3000),
+    });
+    expect(await response.json()).toEqual({ mine: 1 });
+  } finally {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
 });
 
 it('mounts in an Express app and in a server that speaks web requests', async () => {

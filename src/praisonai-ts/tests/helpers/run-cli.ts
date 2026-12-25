@@ -12,7 +12,24 @@ export interface CliResult {
 
 class Exit extends Error {}
 
-export async function runCli(...argv: string[]): Promise<CliResult> {
+export function runCli(...argv: string[]): Promise<CliResult> {
+  return capture(({ parseArgs, executeCommand }) => executeCommand(parseArgs(argv)));
+}
+
+/** The same, from the entry point of the program on. */
+export async function runMain(...argv: string[]): Promise<CliResult> {
+  const { argv: before, env } = process;
+  process.argv = [...before.slice(0, 2), ...argv];
+  process.env = { ...env, NODE_DISABLE_COMPILE_CACHE: '1' };
+  try {
+    return await capture(({ main }) => main());
+  } finally {
+    process.argv = before;
+    process.env = env;
+  }
+}
+
+async function capture(run: (cli: typeof import('../../src/cli')) => Promise<void>): Promise<CliResult> {
   let code: number | undefined;
   let out = '';
   let err = '';
@@ -30,8 +47,7 @@ export async function runCli(...argv: string[]): Promise<CliResult> {
   process.exitCode = undefined;
   try {
     jest.resetModules();
-    const { parseArgs, executeCommand } = require('../../src/cli') as typeof import('../../src/cli');
-    await executeCommand(parseArgs(argv));
+    await run(require('../../src/cli'));
   } catch (error) {
     if (!(error instanceof Exit)) throw error;
   } finally {

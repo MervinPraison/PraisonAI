@@ -153,6 +153,13 @@ describe('what a step reads and writes', () => {
     expect(context.get('text')).toBe('ok');
   });
 
+  it('a Task with an agent runs in a loop outside a flow too', async () => {
+    const greet = new Task({ description: 'Greet {{item}}', agent: agent('G') } as any);
+    const result = await loop(greet, { over: 'names' }).run({ names: ['Ann', 'Bo'] });
+    expect(result).toMatchObject({ success: true, results: ['ok', 'ok'] });
+    expect(asked().map((text) => text.split('\n')[0])).toEqual(['Greet Ann', 'Greet Bo']);
+  });
+
   it('one team `Task` serves the items of a parallel loop', async () => {
     const task = new Task({ name: 'greet', description: 'Greet {{item}}', agent: agent('G') } as any);
     expect(await run([new Loop(task, { over: 'items', parallel: true })], { items: ['a', 'b', 'c'] })).toBe('ok\n---\nok\n---\nok');

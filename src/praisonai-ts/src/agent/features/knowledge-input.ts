@@ -11,6 +11,7 @@ import { chunkingConfigOf } from '../../knowledge/chunker-config';
 import type { ChunkingConfig } from '../../knowledge/chunking';
 import type { KnowledgeConfig } from '../../config';
 import type { BaseVectorStore } from '../../integrations/vector/base';
+import { Logger } from '../../utils/logger';
 import { notYetHonoured } from '../../utils/parity-notice';
 import { ConfiguredKnowledge, isVectorStore, needsConfiguredStore, STORE_SETTINGS } from './knowledge-store';
 
@@ -35,6 +36,8 @@ export interface ResolvedKnowledge {
   sources: string[];
   /** The sources and files that are in the store. */
   loaded?: Set<string>;
+  /** Why the store could not be used, as it was said last: the same is not said again with each message. */
+  failure?: string;
   /** How to split the sources, when the caller said so. */
   chunking?: ChunkingConfig;
 }
@@ -97,6 +100,14 @@ export function resolveKnowledgeInput(knowledge: unknown): ResolvedKnowledge | u
     'a KnowledgeBaseConfig ({ embeddingProvider, similarityThreshold, maxResults }), a KnowledgeConfig ' +
     '({ sources, vectorStore, topK }), or a store with search() (such as Knowledge or KnowledgeBase).'
   );
+}
+
+/** Say in one line that the store cannot be used, also when quiet, and only once for the same reason. */
+export async function warnOfStore(input: ResolvedKnowledge, message: string, error: unknown): Promise<void> {
+  const reason = error instanceof Error ? error.message : String(error);
+  if (input.failure === reason) return;
+  input.failure = reason;
+  await Logger.warnAlways(`${message}: ${reason}`);
 }
 
 function hitText(hit: any): string {

@@ -30,6 +30,9 @@ apps. Read [Behaviour changes](#behaviour-changes-in-1130) before you upgrade.
   can give tools.
 - An approval can change the arguments, tell the model what to do instead, and be
   remembered for the session or for good.
+- Agents with tools work on GPT-6 Astra and GPT-6.1 to 6.3, over OpenAI's Responses API
+  with nothing stored there. `llm: { model, api: 'responses' }` asks for it elsewhere.
+- `attribution: true` sends the agent, run and session ids as headers.
 - `role`, `goal` and `backstory` reach the model also when `instructions` are given.
 - `baseUrl`, `base_url`, `apiBase`, `api_base` and `api_key` are read as `baseURL` and
   `apiKey`. They were ignored, and the requests went to the default server.
@@ -46,7 +49,8 @@ apps. Read [Behaviour changes](#behaviour-changes-in-1130) before you upgrade.
   `history`, `toMermaid()`, a `timeout` for `Parallel`, and routes and parallel steps
   made of agents.
 - Workflow files in Python's format run, with `route`, `parallel`, `loop`, conditions,
-  schemas, limits and text over several lines.
+  schemas, limits and text over several lines. A step's `timeout` stops its request.
+- `AgentTeam({ context: 'summarize' })` summarizes earlier answers near the limit.
 - `BackgroundRunner` runs functions and agents in the background, with a limit,
   progress, time limits and cancelling.
 
@@ -55,7 +59,8 @@ apps. Read [Behaviour changes](#behaviour-changes-in-1130) before you upgrade.
 - An agent with a `sessionId` and no `db` remembers its conversation after a restart.
 - `db()` also takes `postgres://`, `mysql://`, `libsql://` (Turso) and `redis://`, and
   records runs, tokens and tool calls.
-- `memory` takes `sqlite`, `chroma` and `mongodb`, and `userId` keeps people apart.
+- `memory` takes `sqlite`, `chroma`, `mongodb`, `redis`, `postgres` and `learn`, and
+  `userId` keeps people apart. `Memory` runs its `hooks`.
   Python reads the same SQLite tables.
 - `knowledge` takes web addresses, folders, PDF, Word, Excel, PowerPoint and ZIP files,
   and can be saved in SQLite, Chroma, Qdrant, Pinecone or Weaviate.
@@ -71,6 +76,7 @@ apps. Read [Behaviour changes](#behaviour-changes-in-1130) before you upgrade.
 - Web search works without a key.
 - Agents open skills when they need them, and can run their scripts after approval.
 - `sandbox` and `toolsRunOn` take `docker`, `daytona`, `e2b` and `modal`.
+- `tools: mcp` takes an `MCP` object as it is.
 - MCP clients reach local, streamable HTTP and SSE servers, with sign-in in the
   browser. `serveAgents([support, billing])` offers agents to any MCP client.
 
@@ -97,6 +103,7 @@ apps. Read [Behaviour changes](#behaviour-changes-in-1130) before you upgrade.
 
 - Traces go to LangWatch, Arize, Axiom, Braintrust, Helicone, Laminar, Maxim,
   Scorecard, SigNoz, Traceloop, Weave or any OTLP address, without another package.
+- Managed Agents send `callableAgents` as Anthropic's `multiagent`.
 - `accuracyEval({ model })` lets a model judge an answer.
 
 ### Command line
@@ -105,7 +112,9 @@ apps. Read [Behaviour changes](#behaviour-changes-in-1130) before you upgrade.
   `--session`. `run --agent file.yaml` runs the agent of a file.
 - `praisonai/scheduler` and `scheduler create` keep schedules such as
   "every monday 9am". Several workers can share one job queue.
-- The commands read the instruction files of the project.
+- `llm json "<prompt>"` answers in JSON. `benchmark --real` fails when a request fails.
+- YAML config files with `profiles`, and `PRAISONAI_CONFIG`, work.
+- `chat`, `run` and the other commands with an agent read the instruction files of the project.
   `PRAISONAI_INSTRUCTION_FILES=false` turns that off.
 
 ### Fixed
@@ -115,6 +124,17 @@ apps. Read [Behaviour changes](#behaviour-changes-in-1130) before you upgrade.
 - A model request that timed out was sent up to three times. It is sent once.
 - Models other than OpenAI's had one minute to answer. Every model has ten.
 - Agents with tools work with DeepSeek and Kimi models that think.
+- A plain name such as `mistral-large-latest` goes to its own provider, not to OpenAI,
+  unless you set an address. `aiGenerateImage` uses the provider that the model names.
+- Rules given as a regular expression with the `g` flag match every time.
+- `createCachingMiddleware()` tells apart prompts that begin the same.
+- Error answers of the web handlers, A2A, AG-UI and AgentOS leave out keys, header
+  values and passwords in addresses.
+- The file tools delete or move a link itself, not the file it points to.
+- Firecrawl 4, Superagent and Bedrock AgentCore tools work with the current packages.
+- Turns under one `runId` are one run in the database.
+- `maxDuration` of the Next.js handlers ends an answer that takes longer, and
+  `AgentOSConfig.logLevel` works.
 - Next.js and other bundles can use the sandbox and other Node features on the server.
 
 ### Behaviour changes in 1.13.0
@@ -124,18 +144,23 @@ apps. Read [Behaviour changes](#behaviour-changes-in-1130) before you upgrade.
 - `start()` with `autonomy: 'full_auto'` or `mode: 'iterative'` works over up to 20
   turns until the task is done, so it can cost more. Set `autonomy.maxIterations`
   lower, or `mode: 'caller'` for one turn. `chat()` stays one turn. `start()` with
-  `planning` makes one request for each step.
+  `planning` makes one request for the plan, one for each step and one for the report.
 - A `sessionId` without `db` saves the conversation as text in
   `~/.praisonai/cli/sessions`, and any agent with that id goes on with it. A message
   says so once. `autoPersist: false` and `autoRestore: false` turn it off.
 - Guardrails send a rejected answer back up to 3 times. It was 0: set
   `maxGuardrailRetries: 0` for that. `stream()` then gives the text once it is accepted.
-- `maxBudget` with `onBudgetExceeded: 'stop'` refuses a request whose estimated cost
+- `maxBudget` with `onBudgetExceeded: 'stop'`, the default, refuses a request whose estimated cost
   does not fit, before it is sent. The estimate includes `maxTokens`, or 1,024 tokens.
 - `DeepResearchAgent` without a search tool starts a paid background job at OpenAI.
   `provider: 'litellm'` keeps the old way.
 - A `vector_store` of `Knowledge` that was ignored is now used. Await `aget()`,
   `agetAll()` and `adelete()` with it. The same text is kept once.
+- `rerankModel` turns reranking on, also without `rerank: true`. A chat model there gets
+  one paid request for each text.
+- `context: { strategy: 'summarize' }` makes an extra request each time it shortens.
+- `setEmbeddingConfig()` also applies to `embedMany()` and `EmbeddingAgent`: embed saved
+  texts again if you use it. A named embedding provider without its key is an error.
 - `memory: { backend: 'sqlite' }` writes files; it was kept in the program's memory.
 
 **Agents and tools**
@@ -146,9 +171,11 @@ apps. Read [Behaviour changes](#behaviour-changes-in-1130) before you upgrade.
   more call. `PRAISONAI_DISABLE_SKILL_TOOLS=1` sends their full text again.
 - Local MCP servers no longer get all environment variables, only basic ones and those
   in `env`. Name the keys that a server needs there.
-- Tools that an MCP server marks as destructive ask for approval with the `MCP` class.
-  A failed MCP tool throws.
-- A remembered approval is asked again when a call names another place or command.
+- Tools that an MCP server marks as destructive ask for approval with the `MCP` class,
+  and a failed tool of that class throws. `allowedTools: []` gives no tools.
+- "Always" as the answer to an approval is remembered, for the same place or command.
+- A named `auth` provider that returns no key is an error, as is an unknown name for
+  `autonomy`. Unknown options of an agent give one warning.
 - A tool with `approval` also asks when `toolsRunOn` runs it elsewhere.
 - `web: true` without a Tavily key searches without a key.
 - Settings that did nothing before now work or give a warning that names them.
@@ -172,12 +199,14 @@ apps. Read [Behaviour changes](#behaviour-changes-in-1130) before you upgrade.
   `authToken` answers this computer only.
 - The Slack bot needs no `@slack/bolt`. With `agent`, unknown users are refused unless
   you allow them.
+- A2A refuses wrong parameters before the agent runs.
 - Chroma needs its v2 API, and Qdrant version 1.10 or later.
 
 **Command line**
 
 - Failed commands and unknown subcommands end with an exit code above 0. Several ended
   with 0. `eval accuracy` asks a model to judge.
+- Unknown options end with exit code 2 and the nearest name. They were ignored.
 
 ## 1.12.0 (December 2026)
 

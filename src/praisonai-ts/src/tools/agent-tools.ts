@@ -5,13 +5,14 @@
 import { checkArguments } from '../schema/check-arguments';
 import { toToolParameters } from '../schema/to-json-schema';
 import { isToolCallResult, toolCallOutput } from '../mcp/result';
+import { MCP_TOOL } from '../utils/mcp-pagination';
 import { describeFunction } from './from-function';
 
 /** One entry of an Agent's `tools`: a function, a tool object, or a named set of tool objects. */
 export type AgentTool = ((...args: any[]) => any) | object;
 
-/** An Agent's `tools`: a list, or a named set as the AI SDK and `createMCP()` give it. */
-export type AgentTools = AgentTool[] | Record<string, object>;
+/** An Agent's `tools`: a list, an `MCP` connection, or a named set as the AI SDK and `createMCP()` give it. */
+export type AgentTools = Iterable<AgentTool> | Record<string, object>;
 
 /** Tools of enabled plugins, offered to every agent made while they are here. */
 export const pluginTools: Array<{ name: string; description?: string; parameters?: any; execute: (args: any) => Promise<unknown> }> = [];
@@ -31,7 +32,7 @@ const isExecutable = (value: unknown): boolean =>
   isObject(value) && (typeof value.execute === 'function' || typeof value.run === 'function');
 
 /** Every tool in `tools`, ready to offer and to run. Throws on anything that is not a tool. */
-export function normalizeTools(tools: AgentTools | Iterable<AgentTool>): NormalizedTool[] {
+export function normalizeTools(tools: AgentTools): NormalizedTool[] {
   if (!isObject(tools)) throw notATool(tools, '`tools`');
   if (!(Symbol.iterator in tools)) return namedSet(tools) ?? [normalizeTool(tools, '`tools`')];
   if ('isConnected' in tools && tools.isConnected === false) {
@@ -113,7 +114,7 @@ function normalizeTool(tool: Record<string, any>, place: string, key?: string): 
         tool.inputSchema ? { messages: [], ...context } : context,
       );
       // Tools of `createMCP()` and `@ai-sdk/mcp` give the answer as MCP sends it.
-      return tool.inputSchema && isToolCallResult(result) ? toolCallOutput(name, result) : result;
+      return (tool.inputSchema || MCP_TOOL in tool) && isToolCallResult(result) ? toolCallOutput(name, result) : result;
     },
     tool,
   };

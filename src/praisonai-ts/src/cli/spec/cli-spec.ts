@@ -42,6 +42,8 @@ const EVAL_AGENT_FLAGS: CommandFlag[] = [
   { name: 'agent', short: 'a', type: 'string', description: 'A YAML file with the agent to test (the first in it)' },
   { name: 'llm', type: 'string', description: 'Model of the agent' }
 ];
+const MODEL_FLAG: CommandFlag = { name: 'model', short: 'm', type: 'string', description: 'Model to use' };
+const EVAL_PROMPT_FLAGS: CommandFlag[] = [{ name: 'prompt', type: 'string', description: 'Another name for --input' }, MODEL_FLAG];
 
 export const COMMANDS: Record<string, Command> = {
   chat: {
@@ -79,11 +81,13 @@ export const COMMANDS: Record<string, Command> = {
   workflow: {
     description: 'Execute a multi-agent workflow',
     args: [
-      { name: 'file', type: 'string', required: true, position: 0, description: 'Workflow YAML file path' }
+      { name: 'file', type: 'string', required: true, position: 0, description: 'Workflow YAML file path' },
+      { name: 'input', type: 'string', required: false, position: 1, description: 'What the workflow works on: {{input}} in the file' }
     ],
     flags: [
       { name: 'parallel', type: 'boolean', default: false, description: 'Run workflow steps in parallel where possible' },
-      { name: 'model', short: 'm', type: 'string', description: 'Model of the agents that name none' }
+      { name: 'model', short: 'm', type: 'string', description: 'Model of the agents that name none' },
+      { name: 'trace', type: 'boolean', default: false, description: 'Print what ran and how long it took to stderr' }
     ]
   },
   agents: {
@@ -96,7 +100,7 @@ export const COMMANDS: Record<string, Command> = {
     },
     flags: [
       { name: 'agents', short: 'a', type: 'string', description: 'Comma-separated agent instructions' },
-      { name: 'process', short: 'p', type: 'string', enum: ['sequential', 'parallel'], default: 'sequential', description: 'Process mode' },
+      { name: 'process', type: 'string', enum: ['sequential', 'parallel'], default: 'sequential', description: 'Process mode' },
       { name: 'model', short: 'm', type: 'string', description: 'Model for all agents' }
     ]
   },
@@ -121,6 +125,7 @@ export const COMMANDS: Record<string, Command> = {
           { name: 'input', short: 'i', type: 'string', description: 'What to ask' },
           { name: 'iterations', short: 'n', type: 'integer', default: 10 },
           { name: 'warmup', short: 'w', type: 'integer', default: 2 },
+          ...EVAL_PROMPT_FLAGS,
           ...EVAL_AGENT_FLAGS
         ]
       },
@@ -130,6 +135,7 @@ export const COMMANDS: Record<string, Command> = {
           { name: 'input', short: 'i', type: 'string', required: true, description: 'The question that should make the model call the tools' },
           { name: 'expected-tools', type: 'string', description: 'Comma-separated tools it must call' },
           { name: 'forbidden-tools', type: 'string', description: 'Comma-separated tools it must not call' },
+          ...EVAL_PROMPT_FLAGS,
           ...EVAL_AGENT_FLAGS
         ]
       },
@@ -140,7 +146,8 @@ export const COMMANDS: Record<string, Command> = {
           { name: 'file', short: 'f', type: 'string', description: 'A file with the text to judge' },
           { name: 'expected', short: 'e', type: 'string', description: 'What it should mean' },
           { name: 'criteria', type: 'string', description: 'What it should fulfil' },
-          { name: 'threshold', short: 't', type: 'string', default: '7', description: 'Score to pass, up to 10' }
+          { name: 'threshold', short: 't', type: 'string', default: '7', description: 'Score to pass, up to 10' },
+          MODEL_FLAG
         ]
       },
       'list-judges': { description: 'List the kinds of judges' },
@@ -156,7 +163,8 @@ export const COMMANDS: Record<string, Command> = {
       info: { description: 'Show one provider', args: [{ name: 'provider', type: 'string', required: true, position: 0 }] }
     },
     flags: [
-      { name: 'model', short: 'm', type: 'string', description: 'With test: the model to ask' }
+      { name: 'model', short: 'm', type: 'string', description: 'With test: the model to ask' },
+      { name: 'provider', type: 'string', description: 'With test and doctor: the provider, the same as the argument' }
     ]
   },
   llm: {
@@ -179,13 +187,13 @@ export const COMMANDS: Record<string, Command> = {
       config: { description: 'Show the configuration' },
       trace: { description: 'Run a prompt and show its trace', args: [{ name: 'prompt', type: 'string', required: false, position: 0 }] },
       tools: { description: 'Run a prompt with a tool', args: [{ name: 'prompt', type: 'string', required: false, position: 0 }] },
-      json: { description: 'Run a prompt that answers in JSON', args: [{ name: 'prompt', type: 'string', required: false, position: 0 }] }
+      json: { description: 'Run a prompt and print the answer as JSON; without one, show sample code', args: [{ name: 'prompt', type: 'string', required: false, position: 0 }] }
     },
     flags: [
       { name: 'model', short: 'm', type: 'string', description: 'Model to use (provider/model format)' },
       { name: 'stream', short: 's', type: 'boolean', default: false, description: 'Enable streaming output' },
       { name: 'timeout', type: 'integer', description: 'Request timeout in milliseconds' },
-      { name: 'provider', short: 'p', type: 'string', description: 'Provider ID' }
+      { name: 'provider', type: 'string', description: 'Provider ID' }
     ]
   },
   tools: {
@@ -285,8 +293,9 @@ export const COMMANDS: Record<string, Command> = {
     description: 'Auto-generate agents from topic',
     args: [{ name: 'topic', type: 'string', required: true, position: 0 }],
     flags: [
-      { name: 'pattern', type: 'string', description: 'Agent pattern (sequential, parallel, routing, orchestrator-workers, evaluator-optimizer)' },
-      { name: 'agents', type: 'integer', description: 'Most agents to generate, 1 to 10 (default 3)' }
+      { name: 'pattern', type: 'string', enum: ['sequential', 'parallel', 'routing', 'orchestrator-workers', 'evaluator-optimizer'], description: 'Agent pattern (sequential, parallel, routing, orchestrator-workers, evaluator-optimizer)' },
+      { name: 'agents', type: 'integer', description: 'Most agents to generate, 1 to 10 (default 3)' },
+      MODEL_FLAG
     ]
   },
   image: {
@@ -299,7 +308,8 @@ export const COMMANDS: Record<string, Command> = {
       { name: 'size', type: 'string', description: 'Image size' },
       { name: 'quality', type: 'string', description: 'Image quality' },
       { name: 'style', type: 'string', description: 'Image style' },
-      { name: 'file', type: 'string', description: 'Where to save the generated image' }
+      { name: 'file', type: 'string', description: 'Where to save the generated image' },
+      { ...MODEL_FLAG, description: 'With analyze: the model that looks at the image' }
     ]
   },
   research: {
@@ -307,7 +317,8 @@ export const COMMANDS: Record<string, Command> = {
     args: [{ name: 'query', type: 'string', required: true, position: 0 }],
     flags: [
       { name: 'depth', type: 'integer', description: 'Most rounds of searching; with OpenAI, most tool calls' },
-      { name: 'max-sources', type: 'integer', description: 'Most sources to list' }
+      { name: 'max-sources', type: 'integer', description: 'Most sources to list' },
+      MODEL_FLAG
     ]
   },
   guardrail: {
@@ -316,7 +327,8 @@ export const COMMANDS: Record<string, Command> = {
       check: { description: 'Check content against guardrails', args: [{ name: 'content', type: 'string', required: true, position: 0 }] }
     },
     flags: [
-      { name: 'criteria', type: 'string', description: 'Custom validation criteria' }
+      { name: 'criteria', type: 'string', description: 'Custom validation criteria' },
+      MODEL_FLAG
     ]
   },
   telemetry: {
@@ -358,14 +370,17 @@ export const COMMANDS: Record<string, Command> = {
     description: 'Rewrite queries for better search results',
     args: [{ name: 'query', type: 'string', required: true, position: 0 }],
     flags: [
-      { name: 'strategy', type: 'string', description: 'Rewrite strategy (auto, basic, hyde, step_back, sub_queries, multi_query, contextual, expand, simplify, decompose, rephrase)' }
+      { name: 'strategy', type: 'string', description: 'Rewrite strategy (auto, basic, hyde, step_back, sub_queries, multi_query, contextual, expand, simplify, decompose, rephrase)' },
+      { name: 'count', type: 'integer', description: 'How many queries the multi_query strategy writes (default 5)' },
+      MODEL_FLAG
     ]
   },
   'prompt-expand': {
     description: 'Expand prompts with more detail',
     args: [{ name: 'prompt', type: 'string', required: true, position: 0 }],
     flags: [
-      { name: 'strategy', type: 'string', description: 'Expand strategy (detail, context, examples, constraints, auto)' }
+      { name: 'strategy', type: 'string', description: 'Expand strategy (detail, context, examples, constraints, auto)' },
+      MODEL_FLAG
     ]
   },
   router: {
@@ -412,7 +427,10 @@ export const COMMANDS: Record<string, Command> = {
       list: { description: 'List the saved texts' },
       stats: { description: 'Show how many texts are saved' },
       clear: { description: 'Remove every saved text' }
-    }
+    },
+    flags: [
+      { name: 'store', type: 'string', description: 'memory, the only store that the CLI can use' }
+    ]
   },
   observability: {
     description: 'Monitoring and tracing',
@@ -422,7 +440,10 @@ export const COMMANDS: Record<string, Command> = {
       list: { description: 'List available providers' },
       doctor: { description: 'Check configured providers' },
       test: { description: 'Test a provider' }
-    }
+    },
+    flags: [
+      { name: 'tool', type: 'string', description: 'With doctor and test: the provider, the same as the argument' }
+    ]
   },
   voice: {
     description: 'Text-to-speech and speech-to-text',
@@ -638,8 +659,8 @@ export const COMMANDS: Record<string, Command> = {
   flow: {
     description: 'Workflow flow visualization',
     subcommands: {
-      show: { description: 'Display workflow as text', args: [{ name: 'steps', type: 'string', required: false, position: 0 }] },
-      dot: { description: 'Export as DOT format', args: [{ name: 'steps', type: 'string', required: false, position: 0 }] }
+      show: { description: 'Display workflow as text', args: [{ name: 'steps', type: 'string', required: false, position: 0, description: 'Step names, or a workflow YAML file' }] },
+      dot: { description: 'Export as DOT format', args: [{ name: 'steps', type: 'string', required: false, position: 0, description: 'Step names, or a workflow YAML file' }] }
     },
     flags: [
       { name: 'steps', type: 'string', description: 'Steps as JSON or comma-separated' },
@@ -682,7 +703,7 @@ export const COMMANDS: Record<string, Command> = {
     ]
   },
   embed: {
-    description: 'Generate embeddings using AI SDK',
+    description: 'Generate embeddings',
     args: [{ name: 'text', type: 'string', required: false, position: 0, description: 'Text to embed, the same as embed text' }],
     subcommands: {
       text: { description: 'Embed text(s)', args: [{ name: 'text', type: 'string', required: true, position: 0 }] },
@@ -692,7 +713,7 @@ export const COMMANDS: Record<string, Command> = {
     },
     flags: [
       { name: 'model', short: 'm', type: 'string', description: 'Embedding model to use' },
-      { name: 'provider', type: 'string', description: 'Provider (openai, google, cohere)' },
+      { name: 'provider', type: 'string', description: 'Provider (openai, google, cohere, mistral, voyage)' },
       { name: 'backend', type: 'string', description: 'Backend (ai-sdk, native, auto)' },
       { name: 'save', type: 'string', description: 'Save embeddings to file' },
       { name: 'file', type: 'string', description: 'Embeddings file for query' }
@@ -731,6 +752,8 @@ export const COMMANDS: Record<string, Command> = {
     ],
     flags: [
       { name: 'instructions', short: 'i', type: 'string', description: 'Agent instructions' },
+      { name: 'stream', short: 's', type: 'boolean', default: false, description: 'Enable streaming output' },
+      { name: 'session-id', type: 'string', description: 'Session ID of the agent, as shown with --json' },
       { name: 'model', short: 'm', type: 'string', description: 'Model to use' },
       { name: 'tools', short: 't', type: 'string', description: 'Comma-separated list of tools' }
     ]

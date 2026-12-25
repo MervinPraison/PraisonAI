@@ -5,6 +5,7 @@
  * Compatible with AI SDK v6's needsApproval pattern.
  */
 
+import { matchesRegex } from '../utils/matches-regex';
 import { randomUUID } from '../utils/uuid';
 import { timerDelay } from '../utils/timers';
 
@@ -247,7 +248,7 @@ export class ApprovalManager extends SimpleEventEmitter {
     for (const pattern of this.autoApprovePatterns) {
       const nameMatches = typeof pattern.toolName === 'string'
         ? pattern.toolName === toolName
-        : pattern.toolName.test(toolName);
+        : matchesRegex(pattern.toolName, toolName);
       
       if (!nameMatches) continue;
       
@@ -256,8 +257,7 @@ export class ApprovalManager extends SimpleEventEmitter {
       if (typeof pattern.inputPattern === 'function') {
         if (pattern.inputPattern(input)) return true;
       } else {
-        const inputStr = JSON.stringify(input);
-        if (pattern.inputPattern.test(inputStr)) return true;
+        if (matchesRegex(pattern.inputPattern, JSON.stringify(input))) return true;
       }
     }
     return false;
@@ -270,7 +270,7 @@ export class ApprovalManager extends SimpleEventEmitter {
     for (const pattern of this.autoDenyPatterns) {
       const nameMatches = typeof pattern.toolName === 'string'
         ? pattern.toolName === toolName
-        : pattern.toolName.test(toolName);
+        : matchesRegex(pattern.toolName, toolName);
       
       if (!nameMatches) continue;
       
@@ -279,8 +279,7 @@ export class ApprovalManager extends SimpleEventEmitter {
       if (typeof pattern.inputPattern === 'function') {
         if (pattern.inputPattern(input)) return true;
       } else {
-        const inputStr = JSON.stringify(input);
-        if (pattern.inputPattern.test(inputStr)) return true;
+        if (matchesRegex(pattern.inputPattern, JSON.stringify(input))) return true;
       }
     }
     return false;
@@ -462,6 +461,30 @@ export function getApprovalManager(): ApprovalManager {
  */
 export function setApprovalManager(manager: ApprovalManager): void {
   globalApprovalManager = manager;
+}
+
+/**
+ * For a tool that asks in its own `execute()`: ask the global manager, and give the arguments to
+ * run with, which are those asked about or those the approver put in place. Throws on a refusal.
+ * @internal
+ */
+export async function approvedArguments<T>(
+  call: { toolName: string; input: T; reason: string; riskLevel?: string },
+  context?: { agentName?: string; runId?: string; signal?: AbortSignal },
+): Promise<T> {
+  let details: ToolApprovalDetails = {};
+  const approved = await getApprovalManager().requestApproval({
+    ...call,
+    toolInvocationId: context?.runId,
+    agentName: context?.agentName,
+    onDetails: (told) => { details = told; },
+    signal: context?.signal,
+    // Nobody to ask in code: the terminal is asked, and without one the call is refused.
+    fallback: createCLIApprovalPrompt(),
+  });
+  const { modifiedArgs, feedback } = details;
+  if (!approved) throw new ToolApprovalDeniedError(call.toolName, call.input, feedback);
+  return modifiedArgs && Object.keys(modifiedArgs).length > 0 ? modifiedArgs as T : call.input;
 }
 
 // ============================================================================
@@ -699,6 +722,6 @@ export function createDangerousPatternChecker(
 
   return (input: unknown): boolean => {
     const str = typeof input === 'string' ? input : JSON.stringify(input);
-    return patterns.some(pattern => pattern.test(str));
+    return patterns.some(pattern => matchesRegex(pattern, str));
   };
 }

@@ -105,6 +105,27 @@ describe('MCPClient', () => {
     await refreshed;
     expect((await client.listTools()).map(tool => tool.name)).toContain('late');
   });
+
+  it('keeps the tools it knows when the list cannot be loaded again', async () => {
+    const server = await startOfficialServer();
+    const client = track(new MCPClient({ serverUrl: server.base }));
+    await client.connect();
+    await server.close();
+    await expect(client.refreshTools()).rejects.toThrow();
+    expect(client.getSession().tools.map(tool => tool.name)).toEqual(['add', 'lines', 'fail']);
+  });
+
+  it('shows the tools of the last list it asked for, also when an earlier one comes later', async () => {
+    const answers: Array<(page: object) => void> = [];
+    const client = track(new MCPClient());
+    Object.assign(client, { transport: { send: () => new Promise(resolve => answers.push(resolve)), close() {} } });
+    const both = [client.refreshTools(), client.refreshTools()];
+    answers[1]({ tools: [{ name: 'new' }] });
+    await both[1];
+    answers[0]({ tools: [{ name: 'old' }] });
+    await both[0];
+    expect(client.getSession().tools).toEqual([{ name: 'new' }]);
+  });
 });
 
 describe('MCP', () => {
@@ -158,6 +179,8 @@ describe('MCP', () => {
     };
     expect(await names({ allowedTools: ['add'], disabledTools: ['add'] })).toEqual(['add']);
     expect(await names({ disabledTools: ['add'] })).toEqual(['lines', 'fail']);
+    expect(await names({ allowedTools: [] })).toEqual([]);
+    expect(await names({ allowedTools: undefined })).toHaveLength(3);
     const mcp = track(new MCP(`${base}/mcp`));
     await mcp.initialize();
     mcp.withToolPrefix('my server');

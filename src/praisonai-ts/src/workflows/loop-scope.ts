@@ -6,9 +6,10 @@
  * context when all are done, in item order (Python: `_isolate_scope`).
  */
 
-import { supportsRunScope, withRunScope } from '../agent/run-scope';
+import { runScopeOf, supportsRunScope, withRunScope, withRunStep } from '../agent/run-scope';
 import type { Agent } from '../agent/simple';
 import { startMember } from '../agent/team-run';
+import type { Task as TeamTask } from '../agent/types';
 import { linkAbortSignal } from '../utils/abort-link';
 import { DEFAULT_MAX_PARALLEL_WORKERS } from './patterns';
 import type { FlowEvent, FlowWatch, WatchedStep } from './flow-run';
@@ -39,6 +40,16 @@ export function watchOf(context: object): FlowWatch | undefined {
 
 export function setWatch(context: object, watch: FlowWatch | undefined): void {
   if (watch) watched.set(context, { watch });
+}
+
+/** `context` for one attempt at a step, which stops on `signal` instead. */
+export function withStepSignal(context: WorkflowContext, signal: AbortSignal): WorkflowContext {
+  const attempt = { ...context, signal };
+  const entry = watched.get(context);
+  const fork = forks.get(context);
+  if (entry) watched.set(attempt, entry);
+  if (fork) forks.set(attempt, fork);
+  return attempt;
 }
 
 /** Run a step and report it to whoever watches the run. */
@@ -79,7 +90,9 @@ async function ask(agent: any, prompt: string, context: WorkflowContext | undefi
   const signal = context?.signal;
   if (entry?.watch.emit && entry.step) {
     const run = { tasks: [], signal, emit: entry.watch.emit as (event: any) => void };
-    return startMember(agent, run, entry.step.source as any, prompt, undefined, options);
+    // `start()` may take several turns. A step takes one, as `chat()` does without a reader.
+    const turn = runScopeOf(options) ? options : withRunStep(options, { toolRounds: [] });
+    return startMember(agent, run, entry.step.source as any, prompt, undefined, turn);
   }
   if (!signal) return options ? agent.chat(prompt, undefined, undefined, options) : agent.chat(prompt);
   const link = linkAbortSignal(signal, agent.signal);
@@ -129,6 +142,12 @@ export function noteStepAgent(step: object, agent: object): void {
 export function agentOfStep(step: any): object | undefined {
   return typeof step?.chat === 'function' ? step
     : agentsOfTasks.get(step) ?? (typeof step?.agent?.chat === 'function' ? step.agent : undefined);
+}
+
+/** A `Task({ description, agent })`, which an `AgentTeam` runs too. */
+export function isTeamTask(candidate: unknown): candidate is TeamTask {
+  const task = candidate as TeamTask | null;
+  return typeof task?.needsRun === 'function' && Boolean(task.agent || task.handler);
 }
 
 /** Every agent a step runs on, including inside nested patterns (Python: `_step_agents`). */

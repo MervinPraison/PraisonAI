@@ -76,7 +76,8 @@ export function unhonouredCount(): number {
 
 const seen = new Set<string>();
 
-function silenced(): boolean {
+/** Whether PRAISONAI_PARITY_SILENT turns these notices off. */
+export function silenced(): boolean {
   const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env;
   return env?.PRAISONAI_PARITY_SILENT === '1' || env?.PRAISONAI_PARITY_SILENT === 'true';
 }

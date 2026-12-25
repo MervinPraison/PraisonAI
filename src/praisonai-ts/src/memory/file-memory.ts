@@ -6,7 +6,7 @@
 import { embedOnce, MemoryEntry, MemoryConfig, SearchResult, EmbeddingProvider } from './memory';
 import type { EntrySearch } from '../search/entries';
 
-export interface FileMemoryConfig extends MemoryConfig {
+export interface FileMemoryConfig extends Omit<MemoryConfig, 'hooks'> {
   filePath: string;
   compactionThreshold?: number;
   autoCompact?: boolean;

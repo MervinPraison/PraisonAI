@@ -124,6 +124,23 @@ describe.each(names)('%s', (name) => {
     release();
   });
 
+  it('says why the model refused, without the key or the password in the URL', async () => {
+    const failing = (settings: object) => async (input: any) => ({
+      text: await new Agent({ instructions: 'Help.', llm: 'anthropic/claude-x', verbose: false, ...settings } as any).chat(input.message),
+    });
+    const settings = [
+      { apiKey: 'plainkey1\nplainkey2', baseURL: model.url },
+      { apiKey: 'plainkey1', baseURL: model.url.replace('//', '//user:plainkey2@') },
+    ];
+    for (const [i, reason] of ['is an invalid header value', 'URL that includes credentials'].entries()) {
+      const response = await post(await start({ handler: failing(settings[i]) }));
+      const { error } = await response.json() as { error: string };
+      expect([response.status, error]).toEqual([500, expect.stringContaining(reason)]);
+      expect(error).not.toMatch('plainkey');
+      await stop!();
+    }
+  });
+
   it('sends CORS headers for the origin that asks, also on a stream', async () => {
     const url = await start({ handler: streams, cors: { origin: ['https://a.example', 'https://b.example'], credentials: true } });
     const headers = { Origin: 'https://b.example' };
@@ -143,6 +160,28 @@ describe.each(names)('%s', (name) => {
     const response = await post(await start({ handler: streams }), '{"message": ');
     expect(response.status).toBe(400);
   });
+});
+
+it.each(['http', 'express without express.json()'])('%s: answers 413 for a body that is too long', async (name) => {
+  const url = await servers[name]({ handler: streams });
+  for (const megabytes of [11, 40]) {
+    const response = await post(url, JSON.stringify({ message: 'x'.repeat(megabytes * 1024 * 1024) }));
+    expect([response.status, await response.json()]).toEqual([413, { error: expect.stringContaining('exceeds') }]);
+  }
+  expect((await post(url)).status).toBe(200);
+});
+
+it('hono: stops the model when the runtime only cancels the answer', async () => {
+  model.setScript([{ chunks: (async function* () { yield 'a'; await new Promise(() => {}); })() }]);
+  const app = new (require('hono').Hono)();
+  app.post('/chat', createHonoHandler({ handler: streams }));
+  const before = model.aborted;
+  const response: Response = await app.request('/chat', { method: 'POST', body: '{"message":"hi"}' });
+  const reader = response.body!.getReader();
+  await reader.read();
+  void reader.read();
+  await reader.cancel();
+  await model.waitForAborts(before + 1);
 });
 
 describe('Next.js handlers', () => {
@@ -171,6 +210,43 @@ describe('Next.js handlers', () => {
     const page = await post(url, {}, { headers });
     expect(page.headers.get('access-control-allow-origin')).toBe('https://b.example');
     expect(events(await page.text())).toEqual([{ text: 'a' }, { error: 'lost' }]);
+  });
+
+  describe('maxDuration', () => {
+    const hang = () => model.setScript([{ chunks: (async function* () { yield 'a'; await new Promise(() => {}); })() }]);
+    const body = { message: 'hi' };
+    const both = (config: Parameters<typeof createPagesHandler>[0]) => [
+      ['app', (async () => createRouteHandler(config)(new Request('http://localhost/', { method: 'POST', body: JSON.stringify(body) })))],
+      ['pages', async () => post(await pages(config), body)],
+    ] as Array<[string, () => Promise<Response>]>;
+
+    it('answers 504 and stops the agent, in both routers', async () => {
+      for (const [, ask] of both({ agent: newAgent(), maxDuration: 0.1 })) {
+        hang();
+        const before = model.aborted;
+        const response = await ask();
+        expect([response.status, await response.json()]).toEqual([504, { error: 'No answer within 0.1 seconds' }]);
+        await model.waitForAborts(before + 1);
+      }
+      await stop!();
+      const handler = () => new Promise<never>(() => {});
+      for (const [, ask] of both({ handler, maxDuration: 0.1 })) expect((await ask()).status).toBe(504);
+    });
+
+    it.each([true, 'ui-message'] as const)('ends a stream that has begun with an error (streaming: %s)', async (streaming) => {
+      for (const [, ask] of both({ agent: newAgent(), maxDuration: 0.3, streaming })) {
+        hang();
+        const before = model.aborted;
+        const text = await (await ask()).text();
+        expect(text).toMatch(/"(content|delta)":"a"/);
+        expect(text).toMatch(streaming === true ? 'No answer within 0.3 seconds' : '"type":"error"');
+        await model.waitForAborts(before + 1);
+      }
+    });
+
+    it('leaves an answer in time alone', async () => {
+      for (const [, ask] of both({ agent: newAgent(), maxDuration: 20 })) expect(await (await ask()).json()).toMatchObject({ text: 'one two three' });
+    });
   });
 
   it('answers a preflight request, and 400 for a body that is not JSON', async () => {

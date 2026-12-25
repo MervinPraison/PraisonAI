@@ -1,5 +1,5 @@
 import { startModelServer, type ModelScript, type ModelServer, type RecordedRequest, type ScriptedReply } from '../../helpers/http-model-server';
-import { Agent, ContextManager } from '../../../src/index';
+import { Agent, AgentTeam, ContextManager } from '../../../src/index';
 import { AGGRESSIVE_POLICY } from '../../../src/context/policy';
 import { chatInScope, forkContext } from '../../../src/workflows/loop-scope';
 
@@ -263,5 +263,33 @@ describe("context: 'summarize'", () => {
       expect(messages[0].content).toContain('SUMMARY');
     }
     expect(a.getHistory()).toHaveLength(34);
+  });
+});
+
+describe("AgentTeam with context: 'summarize'", () => {
+  const team = (tasks: number, context: any) => new AgentTeam({
+    agents: [agent({ name: 'Ann', context: undefined })], tasks: Array.from({ length: tasks }, (_, i) => `task-${i}`), context, verbose: false,
+  });
+  const answers: ModelScript = ({ messages }) => ({ text: `answer-${/task-(\d+)/.exec(messages[1].content)?.[1]} ${'y'.repeat(2000)}` });
+
+  it('hands on a summary of the answers in place of those that do not fit', async () => {
+    await serve(answers);
+    await team(6, { strategy: 'summarize', maxTokens: 3000 }).start();
+    expect(summaries().length).toBeGreaterThan(0);
+    expect(all(summaries()[0])).toContain('answer-0');
+    const last = all(turns()[5]);
+    expect(last).toContain('SUMMARY');
+    expect(last).toContain('answer-4');
+    expect(last).not.toContain('answer-0');
+  });
+
+  it.each(['summarize', 'sliding_window', 'truncate'])('knows the preset %s, and asks for no summary while all fits', async (context) => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await serve(() => ({ text: 'ok' }));
+    const t = team(3, context);
+    await t.start();
+    expect(t.getContextManager()).toBeDefined();
+    expect(summaries()).toHaveLength(0);
+    expect(warn).not.toHaveBeenCalled();
   });
 });

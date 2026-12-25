@@ -219,7 +219,7 @@ describe('Knowledge add (files)', () => {
       return texts.map(() => [1, 0]);
     };
     const k = new Knowledge({ embeddingProvider: { embed: async () => [1, 0], embedBatch }, chunker: { chunk_size: 20 } });
-    await expect(k.add(write('long.md', 'Some more words. '.repeat(200)))).rejects.toThrow('quota used up');
+    await expect(k.add(write('long.md', Array.from({ length: 200 }, (_, i) => `Words, part ${i}. `).join('')))).rejects.toThrow('quota used up');
     expect(k.getAll().results).toEqual([]);
   });
 

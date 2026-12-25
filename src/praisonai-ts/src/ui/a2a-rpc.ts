@@ -12,7 +12,7 @@ import type { Answerer } from '../agent/served-events';
 import { AgentSessions } from '../os/agent-sessions';
 import type { A2AAgentCard } from '../protocols';
 import { streamRun } from '../utils/event-stream';
-import { HttpError, jsonResponse, readJsonBody, sseEvent, streamResponse } from '../utils/web-server';
+import { errorText, HttpError, jsonResponse, readJsonBody, sseEvent, streamResponse } from '../utils/web-server';
 import { a2uiMessagesOf, a2uiPart } from './a2ui';
 import { promptOf, UnreadablePartError, type Part } from './parts';
 
@@ -141,8 +141,8 @@ export class A2ARpc {
   private async call(method: string, params: any, version: Version, context: A2ACallContext): Promise<unknown> {
     switch (method) {
       case 'SendMessage': {
-        const { returnImmediately, blocking, historyLength } = params.configuration ?? {};
         const task = this.start(params);
+        const { returnImmediately, blocking, historyLength } = params.configuration ?? {};
         if (!returnImmediately && blocking !== false) await task.ended;
         const result = taskOnWire(task, version, lengthOf(historyLength));
         return version === '1.0' ? { task: result } : result;
@@ -170,10 +170,17 @@ export class A2ARpc {
 
   // --- tasks -------------------------------------------------------------
 
-  /** Make a task of a message and start on it. */
+  /** Make a task of a message and start on it, once every parameter is checked. */
   private start(params: any): Task {
     const { message, configuration, metadata } = params;
     if (!message || typeof message !== 'object') throw invalid("'message' required");
+    for (const [name, value] of Object.entries({ configuration, metadata, 'message.metadata': message.metadata })) {
+      if (typeof (value ?? {}) !== 'object' || Array.isArray(value)) throw invalid(`'${name}' must be an object`);
+    }
+    for (const name of ['returnImmediately', 'blocking']) {
+      if (typeof (configuration?.[name] ?? true) !== 'boolean') throw invalid(`'${name}' must be true or false`);
+    }
+    lengthOf(configuration?.historyLength);
     if (configuration?.taskPushNotificationConfig ?? configuration?.pushNotificationConfig) throw noPush();
     if (!['user', 'ROLE_USER', undefined].includes(message.role)) throw invalid('the message must come from the user');
     if (message.taskId) {
@@ -286,7 +293,7 @@ export class A2ARpc {
     } catch (error: any) {
       if (isOver(task)) return;
       console.error('A2A task failed:', error);
-      this.setState(task, 'failed', error?.message || 'The agent failed');
+      this.setState(task, 'failed', errorText(error, 'The agent failed'));
     } finally {
       task.watchers.clear();
     }
@@ -320,6 +327,7 @@ export class A2ARpc {
     if (!Number.isInteger(start) || start < 0) throw invalid('unknown pageToken');
     const after = statusTimestampAfter ? Date.parse(statusTimestampAfter) : 0;
     if (Number.isNaN(after)) throw invalid('statusTimestampAfter is not a time');
+    const historyLength = lengthOf(params.historyLength);
 
     const found = [...this.tasks.values()].reverse()
       .filter((task) => (!contextId || task.contextId === contextId)
@@ -327,7 +335,7 @@ export class A2ARpc {
         && Date.parse(task.timestamp) >= after)
       .sort((a, b) => b.timestamp.localeCompare(a.timestamp));
     const page = found.slice(start, start + pageSize).map((task) => {
-      const { artifacts, ...rest } = taskOnWire(task, version, lengthOf(params.historyLength)) as any;
+      const { artifacts, ...rest } = taskOnWire(task, version, historyLength) as any;
       return includeArtifacts ? { ...rest, artifacts } : rest;
     });
     const next = start + pageSize;

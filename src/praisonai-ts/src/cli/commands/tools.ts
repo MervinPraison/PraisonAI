@@ -12,15 +12,15 @@
 
 import { getRegistry } from '../../tools/decorator';
 import { getToolsRegistry } from '../../tools/registry/registry';
-import { registerBuiltinTools } from '../../tools/tools';
 import { getAllBuiltinMetadata } from '../../tools/builtins';
-import type { ToolMetadata } from '../../tools/registry/types';
+import type { ToolMetadata, ToolParameterSchema } from '../../tools/registry/types';
 import { outputJson, formatSuccess, formatError } from '../output/json';
 import * as pretty from '../output/pretty';
 import { nodeRequire } from '../../utils/node-require';
+import { isMissingPackage } from '../../utils/optional-import';
 import { EXIT_CODES } from '../spec/cli-spec';
 import { ERROR_CODES } from '../output/errors';
-import { addTool, isPath, loadTools, registryId, savedTools } from '../runtime/tools';
+import { addTool, builtinTools, isPath, loadTools, registryId, savedTools, serviceOf, toolNotFound } from '../runtime/tools';
 
 export interface ToolsOptions {
   verbose?: boolean;
@@ -30,14 +30,13 @@ export interface ToolsOptions {
   tag?: string;
 }
 
-// Ensure built-in tools are registered
-let builtinsRegistered = false;
-function ensureBuiltinsRegistered() {
-  if (!builtinsRegistered) {
-    registerBuiltinTools();
-    builtinsRegistered = true;
-  }
+/** Several tools of one service share its metadata. What each does, the tool itself says. */
+function describe(meta: ToolMetadata): string {
+  return getToolsRegistry().create(meta.id).description;
 }
+
+/** The package to install, or null for a tool that works without one. */
+const packageOf = (meta: ToolMetadata) => (meta.needsPackage === false ? null : meta.packageName);
 
 export async function execute(args: string[], options: ToolsOptions): Promise<void> {
   const subcommand = args[0] || 'list';
@@ -74,10 +73,7 @@ export async function execute(args: string[], options: ToolsOptions): Promise<vo
 }
 
 async function listTools(options: ToolsOptions, outputFormat: string): Promise<void> {
-  ensureBuiltinsRegistered();
-  
-  // Get all built-in tool metadata
-  const builtinMetadata = await getAllBuiltinMetadata();
+  const builtinMetadata = await builtinTools();
   
   // Get registered tools from decorator registry (legacy)
   const decoratorRegistry = getRegistry();
@@ -97,9 +93,9 @@ async function listTools(options: ToolsOptions, outputFormat: string): Promise<v
       builtinTools: filteredMetadata.map(m => ({
         id: m.id,
         name: m.displayName,
-        description: m.description,
+        description: describe(m),
         tags: m.tags,
-        packageName: m.packageName,
+        packageName: packageOf(m),
         requiredEnv: m.requiredEnv,
         capabilities: m.capabilities,
       })),
@@ -117,8 +113,8 @@ async function listTools(options: ToolsOptions, outputFormat: string): Promise<v
     for (const meta of filteredMetadata) {
       const tags = meta.tags.slice(0, 3).join(', ');
       await pretty.plain(`  • ${meta.id} (${meta.displayName})`);
-      await pretty.dim(`    ${meta.description}`);
-      await pretty.dim(`    Tags: ${tags} | Package: ${meta.packageName}`);
+      await pretty.dim(`    ${describe(meta)}`);
+      await pretty.dim(`    Tags: ${tags} | Package: ${packageOf(meta) ?? 'none needed'}`);
     }
     
     if (registeredTools.length > 0) {
@@ -144,7 +140,6 @@ async function listTools(options: ToolsOptions, outputFormat: string): Promise<v
 }
 
 async function toolInfo(args: string[], options: ToolsOptions, outputFormat: string): Promise<void> {
-  ensureBuiltinsRegistered();
   const toolId = args[0];
   
   if (!toolId) {
@@ -156,9 +151,10 @@ async function toolInfo(args: string[], options: ToolsOptions, outputFormat: str
     process.exit(EXIT_CODES.INVALID_ARGUMENTS);
   }
 
-  // Look for tool in built-in metadata
-  const builtinMetadata = await getAllBuiltinMetadata();
-  const metadata = builtinMetadata.find(m => m.id === toolId);
+  // A built-in tool, or a service such as firecrawl that has several.
+  const single = (await builtinTools()).find(m => m.id === toolId);
+  const service = single ? undefined : await serviceOf(toolId);
+  const metadata = single ? { ...single, description: describe(single) } : service?.metadata;
   
   // Also check decorator registry
   const decoratorRegistry = getRegistry();
@@ -182,10 +178,11 @@ async function toolInfo(args: string[], options: ToolsOptions, outputFormat: str
         name: metadata.displayName,
         description: metadata.description,
         tags: metadata.tags,
-        packageName: metadata.packageName,
+        packageName: packageOf(metadata),
         requiredEnv: metadata.requiredEnv,
         optionalEnv: metadata.optionalEnv,
-        install: metadata.install,
+        install: packageOf(metadata) && metadata.install,
+        ...(service && { tools: service.tools }),
         capabilities: metadata.capabilities,
         docsSlug: metadata.docsSlug,
       } : {
@@ -201,7 +198,8 @@ async function toolInfo(args: string[], options: ToolsOptions, outputFormat: str
       await pretty.keyValue({
         'ID': metadata.id,
         'Description': metadata.description,
-        'Package': metadata.packageName,
+        'Package': packageOf(metadata) ?? 'none needed',
+        ...(service && { 'Tools': service.tools.join(', ') }),
         'Tags': metadata.tags.join(', '),
         'Docs': `https://docs.praison.ai/js/${metadata.docsSlug}`,
       });
@@ -217,9 +215,11 @@ async function toolInfo(args: string[], options: ToolsOptions, outputFormat: str
         await pretty.dim('  None');
       }
       
-      await pretty.newline();
-      await pretty.plain('Installation:');
-      await pretty.plain(`  ${metadata.install.npm}`);
+      if (packageOf(metadata)) {
+        await pretty.newline();
+        await pretty.plain('Installation:');
+        await pretty.plain(`  ${metadata.install.npm}`);
+      }
       
       await pretty.newline();
       await pretty.plain('Capabilities:');
@@ -239,8 +239,17 @@ async function toolInfo(args: string[], options: ToolsOptions, outputFormat: str
   }
 }
 
+/** Whether the package can be found from here. One for ES modules only is found, though `require` refuses it. */
+function isInstalled(packageName: string): boolean {
+  try {
+    nodeRequire().resolve(packageName);
+    return true;
+  } catch (error) {
+    return !isMissingPackage(error, packageName);
+  }
+}
+
 async function toolDoctor(options: ToolsOptions, outputFormat: string): Promise<void> {
-  ensureBuiltinsRegistered();
   const builtinMetadata = await getAllBuiltinMetadata();
   
   const results: Array<{
@@ -255,23 +264,8 @@ async function toolDoctor(options: ToolsOptions, outputFormat: string): Promise<
     // Check env vars
     const missingEnv = meta.requiredEnv.filter(env => !process.env[env]);
     
-    // Check if package is installed (check node_modules)
-    let installed = false;
-    try {
-      // First try require.resolve for CJS packages
-      nodeRequire().resolve(meta.packageName);
-      installed = true;
-    } catch {
-      // For ESM packages, check if the package directory exists
-      try {
-        const path = await import('path');
-        const fs = await import('fs');
-        const packagePath = path.join(process.cwd(), 'node_modules', ...meta.packageName.split('/'));
-        installed = fs.existsSync(packagePath);
-      } catch {
-        installed = false;
-      }
-    }
+    const packageName = packageOf(meta);
+    const installed = packageName === null || isInstalled(packageName);
 
     results.push({
       id: meta.id,
@@ -301,7 +295,7 @@ async function toolDoctor(options: ToolsOptions, outputFormat: string): Promise<
     await pretty.heading('Tools Health Check');
     
     await pretty.newline();
-    await pretty.plain(`Summary: ${installedCount}/${results.length} packages installed, ${envIssues} with missing env vars`);
+    await pretty.plain(`Summary: ${installedCount}/${results.length} have the package they need, ${envIssues} with missing env vars`);
     await pretty.newline();
 
     for (const result of results) {
@@ -349,8 +343,7 @@ const agent = new Agent({
   tools: [tools.codeExecution()],
 });
 
-const result = await agent.run('Calculate the factorial of 10');
-console.log(result.text);
+console.log(await agent.start('Calculate the factorial of 10'));
 `,
     'tavily': `
 import { Agent, tools } from 'praisonai';
@@ -361,8 +354,7 @@ const agent = new Agent({
   tools: [tools.tavily()],
 });
 
-const result = await agent.run('What are the latest AI developments?');
-console.log(result.text);
+console.log(await agent.start('What are the latest AI developments?'));
 `,
     'exa': `
 import { Agent, tools } from 'praisonai';
@@ -373,8 +365,7 @@ const agent = new Agent({
   tools: [tools.exa()],
 });
 
-const result = await agent.run('Find AI companies in Europe');
-console.log(result.text);
+console.log(await agent.start('Find AI companies in Europe'));
 `,
     'superagent': `
 import { Agent, tools } from 'praisonai';
@@ -389,8 +380,7 @@ const agent = new Agent({
   ],
 });
 
-const result = await agent.run('Check this text for security issues');
-console.log(result.text);
+console.log(await agent.start('Check this text for security issues'));
 `,
     'valyu': `
 import { Agent, tools } from 'praisonai';
@@ -404,8 +394,7 @@ const agent = new Agent({
   ],
 });
 
-const result = await agent.run('What is Apple stock price trend?');
-console.log(result.text);
+console.log(await agent.start('What is Apple stock price trend?'));
 `,
   };
 
@@ -470,6 +459,28 @@ async function toolAdd(args: string[], options: ToolsOptions, outputFormat: stri
   }
 }
 
+/** Something small for the arguments of the built-in tools, and by type for others. */
+const SAMPLES: Record<string, unknown> = {
+  query: 'test',
+  code: '1 + 1', // valid in Python and in JavaScript
+  url: 'https://example.com',
+  urls: ['https://example.com'],
+  text: 'Write to jane@example.com',
+  claim: 'Water boils at 100 degrees Celsius at sea level',
+  sources: ['At sea level water boils at 100 degrees Celsius.'],
+  selector: 'body',
+  value: 'test',
+  company: 'Apple',
+  sections: ['summary'], // each section is a paid request
+};
+
+const SAMPLES_BY_TYPE: Record<string, unknown> = { number: 1, integer: 1, boolean: true, array: [], object: {} };
+
+function sampleInput({ properties = {}, required = [] }: Partial<ToolParameterSchema> = {}): Record<string, unknown> {
+  const names = Object.keys(properties).filter((name) => required.includes(name) || name === 'sections');
+  return Object.fromEntries(names.map((name) => [name, SAMPLES[name] ?? SAMPLES_BY_TYPE[properties[name].type] ?? 'test']));
+}
+
 async function toolTest(args: string[], options: ToolsOptions, outputFormat: string): Promise<void> {
   let toolId = args[0];
   
@@ -482,7 +493,7 @@ async function toolTest(args: string[], options: ToolsOptions, outputFormat: str
     process.exit(EXIT_CODES.INVALID_ARGUMENTS);
   }
 
-  ensureBuiltinsRegistered();
+  await builtinTools();
   const registry = getToolsRegistry();
   const saved = savedTools().find((tool) => tool.name === toolId);
   if (saved) {
@@ -492,10 +503,11 @@ async function toolTest(args: string[], options: ToolsOptions, outputFormat: str
   const metadata = registry.getMetadata(toolId);
 
   if (!metadata) {
+    const problem = await toolNotFound(toolId);
     if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.TOOL_NOT_FOUND, `Tool not found: ${toolId}`));
+      outputJson(formatError(ERROR_CODES.TOOL_NOT_FOUND, problem));
     } else {
-      await pretty.error(`Tool not found: ${toolId}`);
+      await pretty.error(problem);
     }
     process.exit(EXIT_CODES.RUNTIME_ERROR);
   }
@@ -514,7 +526,7 @@ async function toolTest(args: string[], options: ToolsOptions, outputFormat: str
     } else {
       await pretty.info(`Dry run for ${toolId}:`);
       await pretty.plain(`  Tool ID: ${metadata.id}`);
-      await pretty.plain(`  Package: ${metadata.packageName}`);
+      await pretty.plain(`  Package: ${packageOf(metadata) ?? 'none needed'}`);
       await pretty.warn(`  Missing env vars: ${missingEnv.join(', ')}`);
       await pretty.dim('\nUse --live flag to run actual test (requires env vars)');
     }
@@ -533,11 +545,8 @@ async function toolTest(args: string[], options: ToolsOptions, outputFormat: str
 
     try {
       const tool = registry.create(toolId);
-      await pretty.info(`Live test for ${toolId}...`);
-      
-      // Simple test execution
-      const testInput = { query: 'test' };
-      const result = await tool.execute(testInput);
+      if (outputFormat !== 'json') await pretty.info(`Live test for ${toolId}...`);
+      const result = await tool.execute(sampleInput(tool.parameters));
       
       if (outputFormat === 'json') {
         outputJson(formatSuccess({
@@ -565,7 +574,7 @@ async function toolTest(args: string[], options: ToolsOptions, outputFormat: str
         message: 'Dry run completed successfully.',
         metadata: {
           id: metadata.id,
-          package: metadata.packageName,
+          package: packageOf(metadata),
           envVars: metadata.requiredEnv,
         }
       }));

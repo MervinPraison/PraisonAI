@@ -8,7 +8,7 @@ import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
 import { checkModelRequest } from '../model-harness/guard';
 import { readImageBytes, saveFile, toImageUrl, type MediaConnection } from './features/media-input';
 import { withRetries } from '../llm/retry';
-import { connectionOf } from '../llm/openaiClientOptions';
+import { connectionOf, getEnv } from '../llm/openaiClientOptions';
 import { setHidden } from '../utils/hidden';
 import { optionalImport } from '../utils/optional-import';
 
@@ -124,7 +124,6 @@ export class ImageAgent {
     if (!this.providerPromise) {
       this.providerPromise = (async () => {
         const result = await resolveBackend(this.llmModel, {
-          attribution: { agentId: this.name },
           config: this.providerConfig,
         });
         this.provider = result.provider;
@@ -154,7 +153,7 @@ export class ImageAgent {
 
     // The parts above are OpenAI's own format, which the native OpenAI provider
     // sends as they are.
-    this.visionProvider ??= parseModelString(this.llmModel).providerId === 'openai'
+    this.visionProvider ??= parseModelString(this.llmModel, this.providerConfig.baseUrl).providerId === 'openai'
       ? resolveBackend(this.llmModel, { backend: 'native', config: this.providerConfig }).then(result => result.provider)
       : this.getProvider();
     const provider = await this.visionProvider;
@@ -273,9 +272,13 @@ export class ImageAgent {
   }
 
   private async generateWithGoogle({ prompt, n, size, output }: ImageGenerationConfig): Promise<string[]> {
+    const keys = ['GOOGLE_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY'];
+    const advice = `Set ${keys.slice(0, 2).join(', ')} or ${keys[2]}`;
     if (this.connection.apiKey || this.connection.baseURL) {
-      throw new Error('ImageAgent: `apiKey` and `baseURL` are not used for Google images. Set GOOGLE_GENERATIVE_AI_API_KEY instead.');
+      throw new Error(`ImageAgent: \`apiKey\` and \`baseURL\` are not used for Google images. ${advice} instead.`);
     }
+    // `@ai-sdk/google` would name only the last one.
+    if (!keys.some(getEnv)) throw new Error(`ImageAgent: a Google API key is missing. ${advice}.`);
     const { generateImage } = await import('../ai/generate-image');
     const { images } = await generateImage({
       model: this.imageModel.replace(/^gemini\//, 'google/'),

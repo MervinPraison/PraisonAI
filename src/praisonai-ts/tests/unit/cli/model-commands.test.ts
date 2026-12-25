@@ -5,7 +5,7 @@ import os from 'os';
 import path from 'path';
 import { Readable } from 'stream';
 import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
-import { runCli } from '../../helpers/run-cli';
+import { runCli, runMain } from '../../helpers/run-cli';
 
 const saved = { ...process.env };
 const stdin = Object.getOwnPropertyDescriptor(process, 'stdin')!;
@@ -95,6 +95,27 @@ describe('agents run', () => {
       expect(JSON.stringify(request.body.messages.slice(1))).toContain('Make a poster');
     }
   });
+
+  it.each(['sequential', 'parallel'])('prints each answer on lines of its own (%s)', async (mode) => {
+    await start(() => ({ text: 'Hello from a model.' }));
+    const { out } = await runCli('agents', 'run', '--agents', 'plan,write', '--process', mode, 'Make a poster');
+    expect(out.match(/^Hello from a model\.$/gm)).toHaveLength(2);
+  });
+
+  it('-p is the profile in every command', () => {
+    const { COMMANDS, GLOBAL_FLAGS } = require('../../../src/cli/spec/cli-spec') as typeof import('../../../src/cli/spec/cli-spec');
+    const taken = GLOBAL_FLAGS.map(({ short }) => short).filter(Boolean);
+    const twice = Object.entries(COMMANDS).flatMap(([name, { flags = [] }]) => flags.filter(({ short }) => taken.includes(short)).map((flag) => `${name} ${flag.name}`));
+    expect(twice).toEqual([]);
+  });
+});
+
+it('auto refuses a pattern it does not know, before it asks the model', async () => {
+  await start([]);
+  const { code, json } = await runCli('auto', 'a poster', '--pattern', 'foo', '--json');
+  expect(code).toBe(2);
+  expect(json.error.message).toContain('Unknown pattern: foo. Use one of: sequential');
+  expect(server.requests).toHaveLength(0);
 });
 
 describe('eval reliability', () => {
@@ -228,4 +249,104 @@ it('eval performance asks what it is given, as often as it is told', async () =>
   const { json } = await runCli('eval', 'performance', '--input', 'Hi', '--iterations', '3', '--warmup', '0', '--json');
   expect(json.data.summary).toMatchObject({ iterations: 3, warmup_runs: 0 });
   expect(conversations()).toEqual([['Hi'], ['Hi'], ['Hi']]);
+});
+
+it('chat gives the model AGENTS.md, as run does', async () => {
+  fs.writeFileSync('AGENTS.md', 'Answer in French.');
+  await start(() => ({ text: 'Bonjour.' }));
+  expect((await runMain('chat', 'Hi')).out).toBe('Bonjour.\n');
+  expect((await runMain('chat', 'Hi', '--stream')).out).toBe('Bonjour.\n');
+  const { json } = await runMain('chat', 'Hi', '--json');
+  expect(json).toMatchObject({ data: { response: 'Bonjour.' }, meta: { tokens: { input: 100, output: 20 } } });
+  expect(server.requests).toHaveLength(3);
+  for (const { body } of server.requests) expect(body.messages[0]).toMatchObject({ role: 'system', content: expect.stringContaining('Answer in French.') });
+});
+
+it('a failed job says so in short lines, and with --verbose in full', async () => {
+  await start(() => ({ status: 400, error: { message: 'bad request' } }));
+  await runMain('jobs', 'add', 'report', 'Write it');
+  const { err } = await runMain('jobs', 'start', '--once');
+  expect(err.match(/^✗ report .*attempt \d of 3: .*bad request$/gm)).toHaveLength(3);
+  expect(err).not.toMatch(/Context|stack|\n\s+at /);
+  await runMain('jobs', 'add', 'report', 'Write it');
+  expect((await runMain('jobs', 'start', '--once', '--verbose')).err).toContain('"stack"');
+});
+
+describe('llm', () => {
+  /** The AI SDK asks OpenAI's Responses API. */
+  const answer = (text: string) => ({ body: {
+    id: 'r', object: 'response', created_at: 1, status: 'completed', model: 'm', usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8 },
+    output: [{ type: 'message', id: 'm', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text, annotations: [] }] }],
+  } });
+  const asked = () => server.requests.map(({ body }) => ({ model: body.model, input: JSON.stringify(body.input) }));
+
+  it('json asks the model and prints its JSON', async () => {
+    await start([answer('```json\n{"city":"Paris"}\n```'), answer('{"city":"Paris"}'), answer('Paris, I think')]);
+    expect(JSON.parse((await runCli('llm', 'json', 'A city')).out)).toEqual({ city: 'Paris' });
+    expect((await runCli('llm', 'json', 'A city', '--json')).json).toMatchObject({ success: true, data: { object: { city: 'Paris' } } });
+    expect(asked()[0].input).toContain('A city');
+    expect(await runCli('llm', 'json', 'A city')).toMatchObject({ code: 1, err: expect.stringContaining('the answer is not JSON: Paris, I think') });
+    expect((await runCli('llm', 'json')).out).toContain('Example code');
+    expect(server.requests).toHaveLength(3);
+  });
+
+  it('trace sends the prompt, to the model of --config', async () => {
+    fs.writeFileSync('my.yaml', 'model: openai/gpt-6-sol');
+    await start([answer('Paris.')]);
+    const { json } = await runCli('llm', 'trace', 'Capital of France?', '--config', 'my.yaml', '--json');
+    expect(json.data.response).toBe('Paris.');
+    expect(asked()).toEqual([{ model: 'gpt-6-sol', input: expect.stringContaining('Capital of France?') }]);
+  });
+});
+
+describe('providers and llm test', () => {
+  const KEYS = ['GOOGLE_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY', 'GEMINI_API_KEY', 'OLLAMA_BASE_URL', 'OLLAMA_API_BASE', 'OLLAMA_HOST', 'OLLAMA_API_KEY'];
+  const plainFetch = globalThis.fetch;
+  beforeEach(() => { KEYS.forEach((name) => delete process.env[name]); });
+  afterEach(() => { globalThis.fetch = plainFetch; });
+
+  it.each(['GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY'])('take the Google key from %s, as agents do', async (name) => {
+    process.env[name] = 'google-key';
+    await start(() => ({ text: 'test ok' }));
+    globalThis.fetch = ((url: string, init: RequestInit) =>
+      plainFetch(String(url).replace(/^https:\/\/generativelanguage\.googleapis\.com/, server.origin), init)) as typeof fetch;
+
+    expect((await runCli('providers', 'doctor', 'google', '--json')).json.data).toMatchObject({ env_key: name, status: 'ready' });
+    const all = (await runCli('providers', 'doctor', '--json')).json.data;
+    expect(JSON.stringify(all)).toContain(`"${name}"`);
+    expect(await runCli('providers', 'test', 'google', '--json')).toMatchObject({ code: 0 });
+    expect(server.requests[0].headers['x-goog-api-key']).toBe('google-key');
+  });
+
+  it('need no key for a server on this machine', async () => {
+    expect((await runCli('providers', 'doctor', 'ollama', '--json')).json.data)
+      .toMatchObject({ status: 'ready', base_url: 'http://127.0.0.1:11434/v1' });
+    await start(() => ({ text: 'test ok' }));
+    // Not OLLAMA_BASE_URL, which was the only variable they looked at.
+    process.env.OLLAMA_HOST = server.origin;
+    for (const command of ['providers', 'llm']) {
+      expect(await runCli(command, 'test', 'ollama', '--json')).toMatchObject({ code: 0, json: { success: true } });
+    }
+    expect(server.requests.map(({ body }) => body.model)).toEqual(['llama3.2', 'llama3.2']);
+  });
+
+  it.each(['elevenlabs', 'deepgram'])('say that %s has no chat models', async (provider) => {
+    process.env[`${provider.toUpperCase()}_API_KEY`] = 'k';
+    for (const command of ['providers', 'llm']) {
+      const { code, json } = await runCli(command, 'test', provider, '--json');
+      expect(code).toBe(2);
+      expect(json.error.message).toContain(`'${provider}' has no chat models, only `);
+    }
+  });
+
+  it('never ask for a model called "default"', async () => {
+    process.env.XAI_API_KEY = process.env.TOGETHER_API_KEY = 'k';
+    // @ai-sdk/xai may be missing here; the line before the request names the model either way.
+    expect((await runCli('llm', 'test', 'xai')).out).toContain('xai/grok-');
+    for (const command of ['providers', 'llm']) {
+      const { code, json } = await runCli(command, 'test', 'togetherai', '--json');
+      expect(code).toBeGreaterThan(0);
+      expect(json.error.message).toContain("Which model of 'togetherai'?");
+    }
+  });
 });

@@ -6,9 +6,7 @@
 import type { Agent, AgentChatOptions, AgentEvent } from './simple';
 import type { Task } from './types';
 import type { TeamTaskStatus } from './team-options';
-import { cancelledOr } from '../llm/answer-outcome';
 import { linkAbortSignal } from '../utils/abort-link';
-import { expectAbort } from '../utils/log-once';
 
 /** The agent and task an event belongs to. */
 export interface TeamEventSource {
@@ -125,25 +123,6 @@ export function withTeamResult(error: unknown, teamResult: TeamResult): unknown 
 }
 
 // ------------------------------------------------------------------ cancelling
-
-export function throwIfCancelled(signal: AbortSignal | undefined): void {
-  if (signal?.aborted) throw cancelledOr(undefined, signal);
-}
-
-/** `work`, or a rejection the moment `signal` aborts, also when something in the work does not stop. */
-export function untilAborted<T>(work: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
-  if (!signal) return work;
-  return new Promise((resolve, reject) => {
-    const stop = () => {
-      // The run says once that it was cancelled: not every agent at work as well.
-      if (typeof signal.reason === 'object' && signal.reason !== null) expectAbort(signal.reason);
-      reject(cancelledOr(undefined, signal));
-    };
-    if (signal.aborted) stop();
-    else signal.addEventListener('abort', stop, { once: true });
-    work.then(resolve, reject);
-  });
-}
 
 /** A timer for `Task.waitBeforeRetry` that does not outlast a cancelled run. */
 export function abortableTimer(signal: AbortSignal | undefined): ((wake: () => void, ms: number) => void) | undefined {

@@ -159,7 +159,7 @@ async function doctorCommand(toolName: string | undefined, options: Observabilit
       envKey: tool.envKey,
       hasKey: hasObservabilityToolEnvVar(tool.name),
       delivers: tool.delivers,
-      package: tool.package
+      ...(tool.needsPackage ? { package: tool.package } : {})
     }));
 
     // "Ready" must mean traces will actually arrive, not merely that a key is set.
@@ -208,7 +208,7 @@ async function doctorCommand(toolName: string | undefined, options: Observabilit
       ...(tool.requiredEnv ? { required_env: tool.requiredEnv } : {}),
       has_key: hasKey,
       key_preview: keyValue ? maskedKey : null,
-      package: tool.package,
+      ...(tool.needsPackage ? { package: tool.package } : {}),
       description: tool.description,
       features: tool.features,
       delivers: tool.delivers,
@@ -225,11 +225,11 @@ async function doctorCommand(toolName: string | undefined, options: Observabilit
     } else if (tool.delivers) {
       await pretty.plain(`  Delivery: ✅ Implemented`);
     }
-    if (tool.package) {
+    if (tool.needsPackage) {
       await pretty.plain(`  Package: ${tool.package}`);
     }
     if (tool.envKey) {
-      await pretty.plain(`  Environment Variable: ${tool.envKey}`);
+      await pretty.plain(`  Environment Variable: ${tool.envKey}${tool.keyOptional ? ' (not needed for a server of your own)' : ''}`);
       await pretty.plain(`  Status: ${!tool.delivers ? '❌ Not Implemented' : (hasKey ? '✅ Ready' : '❌ Missing settings')}`);
       if (keyValue) await pretty.dim(`  Key Preview: ${maskedKey}`);
       if (!hasKey) {

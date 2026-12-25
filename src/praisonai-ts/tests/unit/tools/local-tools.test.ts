@@ -73,6 +73,40 @@ describe('file tools', () => {
     expect(await tools.read_file.execute({ filepath: path.join(root, 'ok.txt') })).toBe('1\tok');
   });
 
+  it('deletes and moves a link itself, never the file it points at', async () => {
+    write('real.txt', 'keep');
+    write('other.txt', 'other');
+    fs.writeFileSync(path.join(outside, 'far.txt'), 'far');
+    const link = (target: string, name: string) => fs.symlinkSync(target, path.join(root, name));
+    link('real.txt', 'one');
+    link(path.join(outside, 'far.txt'), 'two');
+    link('gone.txt', 'three');
+    link(outside, 'four');
+    for (const filepath of ['one', 'two', 'three', 'four']) await tools.delete_file.execute({ filepath });
+    expect(fs.readdirSync(root).sort()).toEqual(['other.txt', 'real.txt']);
+
+    link('real.txt', 'one');
+    await tools.move_file.execute({ src: 'one', dst: 'moved' });
+    expect(fs.readlinkSync(path.join(root, 'moved'))).toBe('real.txt');
+    await expect(tools.move_file.execute({ src: 'moved', dst: 'real.txt' })).rejects.toThrow(/same file/);
+    await tools.move_file.execute({ src: 'other.txt', dst: 'moved' }); // replaces the link
+    expect([read('moved'), read('real.txt')]).toEqual(['other', 'keep']);
+
+    link('real.txt', 'one');
+    await tools.copy_file.execute({ src: 'one', dst: 'copy.txt' });
+    expect(fs.lstatSync(path.join(root, 'copy.txt')).isFile()).toBe(true);
+
+    // The folder of the link must be inside, and a link does not lead a file out.
+    fs.symlinkSync('far.txt', path.join(outside, 'link'));
+    link(outside, 'four');
+    link(path.join(outside, 'far.txt'), 'two');
+    await expect(tools.delete_file.execute({ filepath: 'four/link' })).rejects.toThrow(/outside/);
+    await expect(tools.move_file.execute({ src: 'real.txt', dst: 'four' })).rejects.toThrow(/outside/);
+    await expect(tools.copy_file.execute({ src: 'two', dst: 'x' })).rejects.toThrow(/outside/);
+    await expect(tools.copy_file.execute({ src: 'real.txt', dst: 'two' })).rejects.toThrow(/outside/);
+    expect([fs.readdirSync(outside).sort(), read('real.txt')]).toEqual([['far.txt', 'link'], 'keep']);
+  });
+
   it('does not overwrite a file that changed after it was read, unless forced', async () => {
     write('a.txt', 'one');
     await tools.read_file.execute({ filepath: 'a.txt' });

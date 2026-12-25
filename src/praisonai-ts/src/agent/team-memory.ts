@@ -61,7 +61,8 @@ export function resolveTeamMemory(value: unknown): TeamMemorySettings {
   if (settings.backend ?? settings.provider) inner = { ...settings, userId: owner };
   // MultiAgentMemoryConfig: the store, or its settings, are in `config`.
   else if (config && typeof config === 'object') inner = isStore(config) ? config : { userId: owner, ...config };
-  const { store, source } = resolveMemory(inner);
+  const { store, source, learn } = resolveMemory(inner);
+  if (learn) notYetHonoured('AgentTeam', 'memory', "'learn' keeps the team's memories in a file. For learning, pass `learn` to the agents.");
   return { store: store ?? source, userId: owner };
 }
 

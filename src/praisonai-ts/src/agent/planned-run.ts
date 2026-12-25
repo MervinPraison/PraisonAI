@@ -7,7 +7,7 @@
  */
 import type { Plan } from '../planning';
 import type { RunHost } from './autonomous-run';
-import { throwIfCancelled } from './team-run';
+import { throwIfCancelled } from './cancelled';
 import { Logger } from '../utils/logger';
 
 export interface PlannedRunOptions {

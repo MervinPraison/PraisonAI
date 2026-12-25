@@ -18,6 +18,16 @@ function openaiEffort(model: string, effort: string | undefined): string | undef
 /** "Newer models reject an explicit `n`, even `n=1`" (OpenAI's reference). */
 export const refusesN = (model: string): boolean => /^gpt-6(?:$|[.-])/i.test(bare(model));
 
+/**
+ * Whether OpenAI takes tools for `model` only through its Responses API: GPT-6
+ * Astra, and every model from GPT-6.1 on. Their Chat Completions refuse tools
+ * with any reasoning effort. Checked 25 December 2026 against
+ * https://developers.openai.com/api/docs/guides/latest-model/gpt-6-astra and
+ * the pages of the models. OpenAI does not say it for GPT-6.2 and 6.3, but they
+ * refuse `none`, the only effort that Chat Completions takes with tools.
+ */
+export const toolsNeedResponses = (model: string): boolean => /^gpt-6(?:-astra|\.[1-9])(?:$|[.-])/i.test(bare(model));
+
 /** Only what is set. What a reasoning model refuses is left out, and said once. */
 export function openaiSettings(model: string, settings: ModelSettings & OpenAIOnly): Record<string, unknown> {
   let effort = openaiEffort(model, settings.reasoningEffort);

@@ -209,13 +209,10 @@ Document: ${doc.content.slice(0, 500)}
 
 Respond with only a number between 0 and 10.`;
 
-      try {
-        const response = await this.generateFn(prompt);
-        const score = parseFloat(response.trim()) / 10;
-        scores.push({ index: i, score: isNaN(score) ? 0 : Math.min(1, Math.max(0, score)) });
-      } catch {
-        scores.push({ index: i, score: 0 });
-      }
+      // A failed call is thrown: as a score of 0 it would look like a text that does not fit.
+      const response = await this.generateFn(prompt);
+      const score = parseFloat(response.trim()) / 10;
+      scores.push({ index: i, score: isNaN(score) ? 0 : Math.min(1, Math.max(0, score)) });
     }
 
     scores.sort((a, b) => b.score - a.score);
@@ -237,30 +234,39 @@ Respond with only a number between 0 and 10.`;
   }
 }
 
+/** Who ranks with this model, when no provider is named: Cohere's have "rerank" in front, any other chat model scores each text. */
+function providerOf(model: string | undefined): string {
+  if (!model) return 'simple';
+  const [prefix] = model.split('/');
+  if (['cohere', 'llm', 'simple'].includes(prefix)) return prefix;
+  if (/^rerank-/.test(model)) return 'cohere';
+  return /rerank|cross-encoder/i.test(model) ? model : 'llm';
+}
+
 /**
  * The reranker that a Python `reranker` block names: `{ provider: "cohere", config: { model } }`,
- * or "llm" with a model of yours. Without a provider: by the words of the query, no service needed.
+ * or "llm" with a model of yours. Without a provider the name of the model says it: "cohere/rerank-v3.5",
+ * "gpt-6-luna". Without either: by the words of the query, no service needed.
  */
 export function createReranker(settings: { provider?: string; config?: Record<string, any> } = {}): BaseReranker {
   const { model: named, api_key: apiKey } = settings.config ?? {};
-  const [prefix, ...rest] = String(named ?? '').split('/');
-  const provider = settings.provider ?? (rest.length > 0 ? prefix : undefined);
+  const provider = settings.provider ?? providerOf(named);
+  const model = named === provider ? undefined : named?.startsWith(`${provider}/`) ? named.slice(provider.length + 1) : named;
   switch (provider) {
-    case undefined:
     case 'simple':
       return new CrossEncoderReranker();
     case 'cohere':
-      return new CohereReranker({ apiKey, model: prefix === 'cohere' && rest.length > 0 ? rest.join('/') : named });
+      return new CohereReranker({ apiKey, model });
     case 'llm':
       return new LLMReranker({
         generateFn: async (prompt) => {
           const { createProvider } = await import('../llm/providers');
           const { resolveDefaultModel } = await import('../llm/default-model');
-          return (await createProvider(named ?? resolveDefaultModel()).generateText({ messages: [{ role: 'user', content: prompt }] })).text;
+          return (await createProvider(model ?? resolveDefaultModel()).generateText({ messages: [{ role: 'user', content: prompt }] })).text;
         },
       });
     default:
-      throw new Error(`Unknown reranker "${provider}". Use "cohere", "llm" or "simple", or pass a reranker object.`);
+      throw new Error(`Unknown reranker "${provider}". Use "cohere", "llm" or "simple", a chat model, or pass a reranker object.`);
   }
 }
 

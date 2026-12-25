@@ -141,7 +141,7 @@ function authOptions(
 
 /** Calls refused at the same time each refresh the token; a server may accept that only once. */
 function shareRefresh(provider: SDKOAuthClientProvider): typeof fetch {
-  let last: { token: string; response: Promise<Response> } | undefined;
+  let last: { token: string; replaces?: string; response: Promise<Response> } | undefined;
   return async (input, init) => {
     const { body } = init ?? {};
     const form = body instanceof URLSearchParams ? body : undefined;
@@ -157,8 +157,12 @@ function shareRefresh(provider: SDKOAuthClientProvider): typeof fetch {
       headers.set('Authorization', `Bearer ${current}`);
       return fetch(input, { ...init, headers });
     }
-    if (last?.token !== token) {
-      const mine = { token, response: fetch(input, init) };
+    // An answer is shared until its tokens are saved. A server may let the refresh token stay
+    // the same, and then a later refresh needs an answer of its own.
+    const saved = await provider.tokens();
+    const over = saved?.refresh_token === token && saved.access_token !== last?.replaces;
+    if (last?.token !== token || over) {
+      const mine = { token, replaces: saved?.access_token, response: fetch(input, init) };
       last = mine;
       const forget = () => { if (last === mine) last = undefined; };
       mine.response.then(response => { if (!response.ok) forget(); }, forget);

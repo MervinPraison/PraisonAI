@@ -25,6 +25,7 @@ import type { LLMProvider } from '../llm/providers/types';
 import type { ModelRoutingConfig, ModelUsage, RoutedModel, RoutingStrategy } from '../llm/routed-model';
 import { connectionOf } from '../llm/openaiClientOptions';
 import { setHidden } from '../utils/hidden';
+import { matchesRegex } from '../utils/matches-regex';
 
 // Support both Agent and EnhancedAgent
 type AnyAgent = Agent | EnhancedAgent;
@@ -224,7 +225,7 @@ export const routeConditions = {
    * Match by regex
    */
   pattern: (regex: RegExp) => {
-    return (input: string): boolean => regex.test(input);
+    return (input: string): boolean => matchesRegex(regex, input);
   },
 
   /**

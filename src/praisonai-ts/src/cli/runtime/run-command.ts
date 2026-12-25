@@ -2,7 +2,7 @@
 import type { ParsedArgs } from '../index';
 import { formatError, outputJson } from '../output/json';
 import { ERROR_CODES, normalizeError } from '../output/errors';
-import { COMMANDS, EXIT_CODES, validateCommand } from '../spec/cli-spec';
+import { COMMANDS, EXIT_CODES, getAllFlags, validateCommand } from '../spec/cli-spec';
 import { loadCommand } from './lazy';
 
 /** Commands read `userId` as well as `user-id`. */
@@ -12,6 +12,27 @@ function withCamelCase(options: Record<string, unknown>): Record<string, unknown
     all[name.replace(/-([a-z0-9])/g, (_, letter: string) => letter.toUpperCase())] ??= value;
   }
   return all;
+}
+
+/** What is wrong with the first option that the command does not have. Undefined when it has them all. */
+export async function unknownOption({ command, subcommand, options }: ParsedArgs): Promise<string | undefined> {
+  // An option may have swallowed the command (`--quiet chat hi`): then it is the option that is wrong.
+  const commands = validateCommand(command) ? [command] : Object.keys(COMMANDS);
+  const known = new Set(commands.flatMap((name) => {
+    const { subcommands = {} } = COMMANDS[name];
+    const chosen = subcommand ? [subcommands[subcommand]] : Object.values(subcommands);
+    return [...getAllFlags(name), ...chosen.flatMap(({ flags = [] }) => flags)].map((flag) => flag.name);
+  }));
+  const wrong = Object.keys(options).find((name) => !known.has(name) && name !== 'help' && name !== 'h');
+  if (wrong === undefined) return undefined;
+
+  const [name] = wrong.split('=');
+  const { suggest_similar } = await import('../../config');
+  const near = known.has(name) ? [`${name} <value>`] : name.length === 1 ? [] : suggest_similar(name.replace(/^no-/, ''), [...known]);
+  const written = `${wrong.length === 1 ? '-' : '--'}${wrong}`;
+  if (near.length === 0 && commands.length > 1) return `Unknown option: ${written}. "praisonai-ts help" shows the commands and options`;
+  const names = (near.length > 0 ? near : [...known]).map((option) => `--${option}`).join(', ');
+  return `Unknown option: ${written}. ${near.length > 0 ? 'The nearest is' : 'The options are'} ${names}. Text that starts with a dash goes after "--".`;
 }
 
 /**
@@ -24,6 +45,13 @@ export async function runCommand(parsed: ParsedArgs): Promise<void> {
   if ((options.help || options.h) && validateCommand(command) && !(command === 'jobs' && subcommand === 'remote')) {
     await (await loadCommand('help')).execute([command], withCamelCase(options));
     return;
+  }
+
+  const wrongOption = await unknownOption(parsed);
+  if (wrongOption) {
+    if (options.output === 'json' || options.json) outputJson(formatError(ERROR_CODES.INVALID_FLAG, wrongOption));
+    else console.error(`Error: ${wrongOption}`);
+    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
   }
 
   // Validate command exists

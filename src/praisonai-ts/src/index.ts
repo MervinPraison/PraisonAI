@@ -86,8 +86,8 @@ export type {
 // AgentOS is the primary class (Python parity), AgentApp is a silent alias
 export {
   AgentOS, AgentApp,
-  AgentOSConfig, AgentAppConfig,
-  AgentOSProtocol, AgentAppProtocol,
+  type AgentOSConfig, type AgentAppConfig,
+  type AgentOSProtocol, type AgentAppProtocol,
   DEFAULT_AGENTOS_CONFIG, mergeConfig,
 } from './os';
 export type { AgentOSOptions, AgentAppOptions } from './os';
@@ -104,7 +104,7 @@ export type { DbAdapter, DbConfig, DbMessage, DbRun, DbTrace } from './db';
 // at the factory registry below, where `register_tool(myFn)` was a type error
 // and `get_tool` built an instance rather than looking one up.
 export {
-  BaseTool, ToolResult, ToolValidationError, validateTool, validate_tool, createTool,
+  BaseTool, type ToolResult, ToolValidationError, validateTool, validate_tool, createTool,
   FunctionTool, tool, ToolRegistry,
   getRegistry, registerTool, getTool, hasTool, removeTool, listTools, getToolDefinitions,
   get_registry, register_tool, get_tool, has_tool, remove_tool, list_tools,
@@ -210,7 +210,7 @@ export * from './context';
 export {
   MCPClient, createMCPClient, getMCPTools, finishMCPAuth, type MCPOAuthOptions,
   MCPServer, createMCPServer, serveAgents, type ServeAgentsOptions, type MCPToolContext,
-  MCPSession as MCPSessionManager, createMCPSession,
+  type MCPSession as MCPSessionManager, createMCPSession,
   MCPSecurity, createMCPSecurity, createApiKeyPolicy, createRateLimitPolicy,
   type MCPClientConfig, type MCPSession, type MCPTransportType,
   type MCPServerConfig, type MCPServerTool,
@@ -963,7 +963,7 @@ export {
   // Types
   type EmbeddingResult, type BatchEmbeddingResult, type EmbeddingConfig,
   // Functions
-  embed, embedding, embeddings, aembed, aembedding, aembeddings,
+  embed, embedMany, embedding, embeddings, aembed, aembedding, aembeddings,
   getDimensions, setEmbeddingConfig,
   getDimensions as get_dimensions,
   cosineSimilarity, euclideanDistance, normalizeEmbedding,
@@ -1058,7 +1058,7 @@ export {
   AGUI, type AGUIOptions,
   // AutoRagAgent
   RetrievalPolicy as AutoRetrievalPolicy,
-  type AutoRagAgentConfig,
+  type AutoRagAgentConfig, type AutoRagChatOptions,
   DEFAULT_AUTO_KEYWORDS,
   AutoRagAgent,
   // Tools class
@@ -1173,9 +1173,10 @@ export {
   getRuntimeRegistry, registerRuntime, registerRuntime as register_runtime,
   unregisterRuntime, listRuntimes, listRuntimes as list_runtimes,
   resolveRuntime, resolveRuntime as resolve_runtime, addRuntimeAlias, isRuntimeAvailable,
+  RuntimeConfig, RuntimeResult, RuntimeDelta,
 } from './runtime';
 export type {
-  RuntimeMode, TurnRuntimeProtocol, TurnContextBuilderProtocol, RuntimeConfig, RuntimeResult, RuntimeDelta,
+  RuntimeMode, TurnRuntimeProtocol, TurnContextBuilderProtocol,
   RuntimeDeltaType, RuntimeCapabilityMatrix, RunTurnOptions, AgentRuntimeProtocol, RuntimeRegistryEntryInit,
   RuntimeFactory, RuntimeRegistryProtocol,
 } from './runtime';

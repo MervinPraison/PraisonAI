@@ -28,10 +28,11 @@ export const CODE_MODE_METADATA: ToolMetadata = {
     code: true,
   },
   packageName: 'praisonai', // Built-in
+  needsPackage: false,
 };
 
 export interface CodeModeConfig {
-  /** Allowed tools that can be imported */
+  /** Not used: the code can import nothing. */
   allowedTools?: string[];
   /** Blocked tools that cannot be imported */
   blockedTools?: string[];

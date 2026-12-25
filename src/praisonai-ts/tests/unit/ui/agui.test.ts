@@ -103,6 +103,13 @@ it('ends a failed run with RUN_ERROR, and refuses input without a question', asy
   }
 });
 
+it('keeps the key out of RUN_ERROR', async () => {
+  await serve({ agent: newAgent({ llm: 'anthropic/claude-x', apiKey: 'plainkey1\nplainkey2' }) });
+  const { message } = (await run(input([user('hi')])))[1];
+  expect(message).toMatch('is an invalid header value');
+  expect(message).not.toMatch('plainkey');
+});
+
 it('stops the model when the client leaves', async () => {
   model.setScript([{ hang: true }]);
   await serve();

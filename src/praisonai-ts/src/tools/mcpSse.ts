@@ -1,6 +1,6 @@
 // Types only: the SDK (and the zod/ajv it pulls in) is loaded when a client connects.
 import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { getApprovalManager, createCLIApprovalPrompt, ToolApprovalDeniedError } from '../ai/tool-approval';
+import { approvedArguments } from '../ai/tool-approval';
 import { toolCallOutput } from '../mcp/result';
 import { BaseTool } from './base';
 import type { ToolContext } from './decorator';
@@ -56,18 +56,17 @@ export class MCPTool extends BaseTool<any, any> {
   }
 
   async execute(args: any, context?: ToolContext): Promise<any> {
-    if (this.needsApproval) {
-      const approved = await getApprovalManager().requestApproval({
-        toolName: this.name,
-        input: args,
-        toolInvocationId: context?.runId,
-        reason: `MCP tool '${this.name}' ${this.annotations?.destructiveHint ? 'can delete or overwrite data' : 'requires approval'}`,
-        signal: context?.signal,
-        fallback: createCLIApprovalPrompt(),
-      });
-      if (!approved) throw new ToolApprovalDeniedError(this.name, args);
-    }
-    return this.run(args, context);
+    return this.run(await this.askFirst(args, context), context);
+  }
+
+  /** Ask now, when a person has to agree. Gives the arguments to run the call with. @internal */
+  async askFirst(args: any, context?: ToolContext): Promise<any> {
+    if (!this.needsApproval || context?.approved === true) return args;
+    return approvedArguments({
+      toolName: this.name,
+      input: args,
+      reason: `MCP tool '${this.name}' ${this.annotations?.destructiveHint ? 'can delete or overwrite data' : 'requires approval'}`,
+    }, context);
   }
 
   async run(args: any = {}, context?: ToolContext): Promise<any> {

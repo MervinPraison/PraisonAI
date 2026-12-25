@@ -14,6 +14,7 @@ import { ERROR_CODES, normalizeError } from '../output/errors';
 export interface WorkflowOptions {
   parallel?: boolean;
   model?: string;
+  trace?: boolean;
   verbose?: boolean;
   profile?: string;
   config?: string;
@@ -36,7 +37,7 @@ interface WorkflowDefinition {
 }
 
 /** The file's settings. `writer: gpt-6-luna` under `agents:` is short for `writer: { llm: gpt-6-luna }`. */
-function readWorkflow(content: string): WorkflowDefinition {
+export function readWorkflow(content: string): WorkflowDefinition {
   const data = parseYamlDocument(content);
   const workflow: WorkflowDefinition = data && typeof data === 'object' && !Array.isArray(data) ? data : {};
   const { agents, steps } = workflow;
@@ -50,20 +51,27 @@ function readWorkflow(content: string): WorkflowDefinition {
 }
 
 /** What only an AgentFlow file has: steps with an `action`, a pattern such as `route:`, or agents under `roles:`. */
-function isFlowFile(content: string, workflow: WorkflowDefinition): boolean {
+export function isFlowFile(content: string, workflow: WorkflowDefinition): boolean {
   if (/^roles:/m.test(content)) return true;
   const steps = Array.isArray(workflow.steps) ? workflow.steps : [];
   return steps.some((step) => !('task' in step) && ['action', 'description', 'route', 'parallel', 'loop', 'repeat', 'include', 'if'].some((key) => key in step));
 }
 
-/** Run a file in the format of AgentFlow, which is also Python's. Throws when a step stops it. */
-async function runFlowFile(content: string, model: string | undefined, show: boolean) {
+/** The flow in a file in the format of AgentFlow, which is also Python's. `input` takes the place of the file's `topic`. */
+export async function readFlowFile(content: string, model?: string, input?: string) {
   const { YAMLWorkflowParser, parseYamlDocument } = await import('../../workflows/yaml-parser');
   const parser = new YAMLWorkflowParser();
-  const data = parser.normalizeYamlConfig(parseYamlDocument(content));
-  const flow = parser.parseWorkflowData({ ...data, workflow: { default_llm: model, ...data.workflow } });
-  const results: Record<string, { status: string; output?: unknown; error?: string }> = {};
-  for await (const event of flow.streamEvents()) {
+  const file = parseYamlDocument(content);
+  const data = parser.normalizeYamlConfig(input && file && 'topic' in file ? { ...file, topic: input } : file);
+  return parser.parseWorkflowData({ ...data, workflow: { default_llm: model, ...data.workflow } });
+}
+
+type StepResults = Record<string, { status: string; output?: unknown; error?: string }>;
+
+/** Run a flow file and add how each step ended to `results`. Throws when a step stops it. */
+async function runFlowFile(content: string, results: StepResults, model: string | undefined, input: string | undefined, show: boolean): Promise<void> {
+  const flow = await readFlowFile(content, model, input);
+  for await (const event of flow.streamEvents(input)) {
     if (event.type === 'step_start' && show) await pretty.info(`Running step: ${event.step}`);
     else if (event.type === 'step_finish') {
       let name = event.step;
@@ -72,7 +80,29 @@ async function runFlowFile(content: string, model: string | undefined, show: boo
       if (show && event.text) console.log(event.text);
     } else if (event.type === 'error') throw event.error;
   }
-  return results;
+}
+
+const INPUT = /\{\{\s*input\s*\}\}/g;
+
+/** Record what runs from here on. The returned function prints it to stderr, so that `--json` stays JSON. */
+async function startTrace(): Promise<() => void> {
+  const { MemoryObservabilityAdapter, setObservabilityAdapter, resetObservabilityAdapter } = await import('../../observability');
+  const recorded = new MemoryObservabilityAdapter();
+  setObservabilityAdapter(recorded);
+  return () => {
+    resetObservabilityAdapter();
+    const spans = recorded.getAllSpans();
+    if (spans.length === 0) return;
+    const print = (parentId: string | undefined, indent: string) => {
+      for (const span of spans.filter((one) => one.parentId === parentId)) {
+        const took = span.endTime === undefined ? 'not finished' : `${span.endTime - span.startTime}ms`;
+        console.error(`${indent}${span.kind} ${span.name}: ${span.status}, ${took}`);
+        print(span.id, `${indent}  `);
+      }
+    };
+    console.error('Trace:');
+    print(undefined, '  ');
+  };
 }
 
 export async function execute(args: string[], options: WorkflowOptions): Promise<void> {
@@ -97,8 +127,12 @@ export async function execute(args: string[], options: WorkflowOptions): Promise
 
   const startTime = Date.now();
   const outputFormat = options.json ? 'json' : (options.output || 'pretty');
+  const input = args.slice(1).join(' ') || undefined;
+  const results: Record<string, any> = {};
+  let printTrace: (() => void) | undefined;
 
   try {
+    if (options.trace) printTrace = await startTrace();
     // Read and parse workflow file
     const filePath = path.resolve(workflowFile);
     if (!fs.existsSync(filePath)) {
@@ -116,12 +150,15 @@ export async function execute(args: string[], options: WorkflowOptions): Promise
     }
 
     // Execute workflow steps
-    const results: Record<string, any> = {};
     let steps = workflow.steps || [];
     const isFlow = isFlowFile(content, workflow);
     if (isFlow) {
       if (options.parallel) throw new Error("--parallel does not work with this file. Put the steps under a 'parallel:' step instead.");
-      Object.assign(results, await runFlowFile(content, config.model, outputFormat !== 'json'));
+      const first = (Array.isArray(steps) ? steps[0] : undefined) as object | undefined;
+      if (input !== undefined && !/\{\s*(input|topic)\s*\}/.test(content) && (!first || 'action' in first || 'description' in first)) {
+        await pretty.warn(`No step of this file says {{input}}, so "${input}" may not reach an agent.`);
+      }
+      await runFlowFile(content, results, config.model, input, outputFormat !== 'json');
       steps = Object.keys(results).map((name) => ({ name }));
     }
 
@@ -156,6 +193,13 @@ export async function execute(args: string[], options: WorkflowOptions): Promise
         }
       }
     }
+
+    // The text after the file goes where the tasks say `{{input}}`, else to the steps that nothing comes before.
+    const placed = steps.some((step) => step.task?.match(INPUT));
+    const taskOf = (step: Task, first: boolean): string => {
+      if (input === undefined) return String(step.task);
+      return placed ? step.task!.replace(INPUT, () => input) : `${step.task}${first ? `\n\nInput: ${input}` : ''}`;
+    };
 
     const { Agent } = await import('../../agent');
 
@@ -194,9 +238,7 @@ export async function execute(args: string[], options: WorkflowOptions): Promise
         // The steps' answers are shown as they stream; a quiet agent prints nothing.
         verbose: config.verbose || outputFormat !== 'json',
       });
-      const prompt = context.length
-        ? `${context.join('\n\n')}\n\n${step.task}`
-        : String(step.task);
+      const prompt = [...context, taskOf(step, context.length === 0)].join('\n\n');
       const output = await agent.start(prompt);
       if (outputFormat !== 'json') await pretty.newline();
       return String(output ?? '');
@@ -235,6 +277,7 @@ export async function execute(args: string[], options: WorkflowOptions): Promise
     }
 
     const duration = Date.now() - startTime;
+    printTrace?.();
 
     if (outputFormat === 'json') {
       outputJson(formatSuccess(
@@ -259,9 +302,12 @@ export async function execute(args: string[], options: WorkflowOptions): Promise
 
   } catch (error) {
     const cliError = normalizeError(error);
+    printTrace?.();
     
     if (outputFormat === 'json') {
-      outputJson(formatError(cliError.code, cliError.message, cliError.details));
+      // The answers so far, in the form they have under `data` when all went well.
+      const details = Object.keys(results).length > 0 ? { ...cliError.details, results } : cliError.details;
+      outputJson(formatError(cliError.code, cliError.message, details));
     } else {
       await pretty.error(cliError.message);
       if (config.verbose && error instanceof Error && error.stack) {

@@ -126,7 +126,7 @@ function scan(code: string, rules: readonly PatternRule[]): SecurityWarning[] {
 
 /**
  * Static analysis of code about to be sandboxed (Python `check_code_safety`).
- * Warnings only: the sandbox provides the real isolation.
+ * Warnings only: what isolates the code is the sandbox, and `subprocess` hardly does.
  */
 export function checkCodeSafety(code: string, language: string = 'python'): SecurityWarning[] {
   if (language === 'python') return scan(code, PYTHON_PATTERNS);
@@ -134,8 +134,8 @@ export function checkCodeSafety(code: string, language: string = 'python'): Secu
   return scan(code, GENERIC_PATTERNS);
 }
 
-/** Python `format_warnings`. */
-export function formatWarnings(warnings: readonly SecurityWarning[]): string {
+/** Python `format_warnings`. `sandboxType` is where the code runs: `subprocess` keeps it from nothing on this machine. */
+export function formatWarnings(warnings: readonly SecurityWarning[], sandboxType?: string): string {
   if (warnings.length === 0) return 'No security issues detected.';
   const bySeverity: Record<string, SecurityWarning[]> = { critical: [], high: [], medium: [], low: [] };
   for (const warning of warnings) bySeverity[warning.severity].push(warning);
@@ -151,9 +151,13 @@ export function formatWarnings(warnings: readonly SecurityWarning[]): string {
     }
     lines.push('');
   }
-  lines.push('Note: These are warnings only. The sandbox provides real isolation.');
+  lines.push(isSubprocess(sandboxType)
+    ? 'Note: These are warnings only. The code runs as a process on this machine and can reach your files and the network. A sandbox such as docker isolates it.'
+    : 'Note: These are warnings only. The sandbox provides real isolation.');
   return lines.join('\n');
 }
+
+const isSubprocess = (type = '') => ['subprocess', 'local'].includes(type.toLowerCase());
 
 const runners = new Map<string, (config: SandboxConfig) => SandboxRunner>();
 
@@ -312,7 +316,7 @@ export function createSandboxRunner(config: SandboxConfig): SandboxRunner {
   const type = config.sandboxType.toLowerCase();
   const factory = runners.get(type);
   if (factory) return factory(config);
-  if (type === 'subprocess' || type === 'local') return createSubprocessRunner(config);
+  if (isSubprocess(type)) return createSubprocessRunner(config);
   if (COMPUTE_SANDBOXES.includes(type)) return computeRunner(type);
   throw new Error(
     `No sandbox runner is registered for "${config.sandboxType}" (available: ${sandboxRunnerNames().join(', ')}).\n` +
@@ -353,7 +357,7 @@ export async function executeCodeInSandbox(params: {
   let warnings: SecurityWarning[] = [];
   if (options.checkSecurity !== false) {
     warnings = checkCodeSafety(code, language);
-    if (warnings.length > 0) params.onWarning?.(formatWarnings(warnings));
+    if (warnings.length > 0) params.onWarning?.(formatWarnings(warnings, config.sandboxType));
   }
 
   let runner = runners.get(config.sandboxType);
