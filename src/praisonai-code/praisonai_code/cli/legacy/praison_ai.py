@@ -20,7 +20,7 @@ from functools import cached_property
 from praisonai_code._version import get_package_version
 from praisonai_code._framework_availability import is_available
 from praisonai_code._logging import configure_cli_logging
-from ..features.capabilities import CAPABILITY_HANDLERS, run_capability
+from ..features.capabilities import CAPABILITY_HANDLERS, run_capability, split_capability
 from .env_security import (
     _BLOCKED_ENV_KEYS,
     _BLOCKED_ENV_KEYS_UPPER,
@@ -387,13 +387,10 @@ class PraisonAI:
         # options with the same names and would take them. A program that uses this
         # class as a library has its own argv, which is never read as a command
         # (see parse_args).
-        if (
-            "praisonai" in sys.argv[0]
-            and sys.argv[1:2]
-            and sys.argv[1] in CAPABILITY_HANDLERS
-        ):
+        capability = split_capability(sys.argv[1:]) if "praisonai" in sys.argv[0] else None
+        if capability:
             try:
-                sys.exit(run_capability(sys.argv[1], sys.argv[2:]))
+                sys.exit(run_capability(*capability))
             except ImportError as e:
                 print(f"ERROR: {e}")
                 sys.exit(1)

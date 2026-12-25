@@ -285,13 +285,21 @@ def _is_implemented_legacy_verb(first_cmd):
     return first_cmd in _get_legacy_verbs()
 
 
-def _is_capability_verb(first_cmd):
-    """True for a legacy verb that prints its own help and has no Typer command."""
-    if not _is_implemented_legacy_verb(first_cmd):
-        return False
-    from praisonai_code.cli.features.capabilities import CAPABILITY_HANDLERS
+def _is_capability_command(argv):
+    """True when ``argv`` calls a legacy verb that prints its own help.
 
-    return first_cmd in CAPABILITY_HANDLERS and first_cmd not in _get_typer_commands()
+    A verb that is also a Typer command keeps its Typer help.
+    """
+    if not any(_is_implemented_legacy_verb(token) for token in argv):
+        return False
+    try:
+        from praisonai_code.cli.features.capabilities import split_capability
+    except ImportError:
+        # A praisonai-code older than this wrapper: its verbs have no own help.
+        return False
+
+    found = split_capability(argv)
+    return found is not None and found[0] not in _get_typer_commands()
 
 
 def _iter_argv_tokens(argv, value_opts=None):
@@ -631,7 +639,7 @@ def main():
     #    Capability verbs (``videos``, ``audio`` ...) are not Typer commands and
     #    print their own help.
     if "--help" in argv or "-h" in argv:
-        if _is_capability_verb(argv[0]):
+        if _is_capability_command(argv):
             _run_legacy(argv)
         else:
             _run_typer(argv)

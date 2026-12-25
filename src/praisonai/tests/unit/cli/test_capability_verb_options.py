@@ -99,3 +99,57 @@ def test_typer_command_help_stays_with_typer(monkeypatch):
         dispatcher.main()
     typer.assert_called_once()
     legacy.assert_not_called()
+
+
+@pytest.mark.parametrize("before", [["--quiet"], ["--verbose"], ["-q", "-vv"]])
+def test_display_switches_may_stand_before_the_verb(monkeypatch, capsys, before):
+    with mock.patch.object(CapabilitiesHandler, "handle_videos", return_value=0) as handler:
+        assert _run(monkeypatch, *before, "videos", "a cat", "--output", "cat.mp4") == 0
+    assert handler.call_args.args[1] == ["a cat", "--output", "cat.mp4"]
+    assert _run(monkeypatch, *before, "videos", "--help") == 0
+    assert "usage: praisonai videos" in capsys.readouterr().out
+
+
+def test_images_keeps_its_short_quality_option(monkeypatch):
+    with mock.patch.object(CapabilitiesHandler, "handle_images", return_value=0) as handler:
+        assert _run(monkeypatch, "images", "generate", "a cat", "-q", "hd", "--quiet") == 0
+    assert handler.call_args.args[1] == ["generate", "a cat", "-q", "hd"]
+
+
+def test_text_after_a_double_dash_is_not_an_option(monkeypatch):
+    with mock.patch.object(CapabilitiesHandler, "handle_moderate", return_value=1) as handler:
+        assert _run(monkeypatch, "moderate", "--quiet", "--", "--quiet") == 1
+        assert _run(monkeypatch, "moderate", "--", "--help") == 1
+    assert [call.args[1] for call in handler.call_args_list] == [["--", "--quiet"], ["--", "--help"]]
+
+
+@pytest.mark.parametrize("argv", [
+    ["batches", "list"], ["assistants", "list"], ["fine-tuning", "list"], ["containers", "files"],
+])
+def test_help_of_a_subcommand_calls_no_provider(monkeypatch, capsys, argv):
+    from praisonai_code.cli.features import capabilities
+
+    provider = mock.Mock()
+    monkeypatch.setattr(capabilities, "_cap", provider)
+    assert _run(monkeypatch, *argv, "--help") == 0
+    provider.assert_not_called()
+    assert f"usage: praisonai {' '.join(argv)}" in capsys.readouterr().out.lower()
+
+
+def test_failed_list_is_an_error(monkeypatch):
+    from praisonai_code.cli.features import capabilities
+
+    monkeypatch.setattr(capabilities, "_cap", lambda *_: mock.Mock(side_effect=RuntimeError("down")))
+    assert _run(monkeypatch, "batches", "list") == 1
+
+
+def test_help_with_a_praisonai_code_without_the_capability_table(monkeypatch):
+    """The wrapper allows an older praisonai-code; help goes to Typer there, as before."""
+    from praisonai_code.cli.features import capabilities
+
+    monkeypatch.delattr(capabilities, "split_capability")
+    for argv in (["videos", "--help"], ["thinking", "--help"]):
+        monkeypatch.setattr(sys, "argv", ["praisonai", *argv])
+        with mock.patch.object(dispatcher, "_run_typer") as typer:
+            dispatcher.main()
+        typer.assert_called_once_with(argv)

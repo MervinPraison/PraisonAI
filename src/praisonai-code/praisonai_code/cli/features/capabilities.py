@@ -5,8 +5,9 @@ Provides CLI commands for all LiteLLM endpoint capabilities.
 """
 
 import argparse
+import re
 import sys
-from typing import Optional, List
+from typing import List, Optional, Tuple
 
 
 def _cap(submodule: str, attr: str):
@@ -538,6 +539,12 @@ class CapabilitiesHandler:
     @staticmethod
     def _handle_batches_list(args, remaining_args):
         """Handle: praisonai batches list"""
+        parser = argparse.ArgumentParser(prog="praisonai batches list")
+        
+        try:
+            parser.parse_args(remaining_args)
+        except SystemExit:
+            return 1
         batch_list = _cap("batches", "batch_list")
         try:
             results = batch_list()
@@ -734,6 +741,12 @@ class CapabilitiesHandler:
     @staticmethod
     def _handle_assistants_list(args, remaining_args):
         """Handle: praisonai assistants list"""
+        parser = argparse.ArgumentParser(prog="praisonai assistants list")
+        
+        try:
+            parser.parse_args(remaining_args)
+        except SystemExit:
+            return 1
         assistant_list = _cap("assistants", "assistant_list")
         try:
             results = assistant_list()
@@ -803,6 +816,12 @@ class CapabilitiesHandler:
     @staticmethod
     def _handle_fine_tuning_list(args, remaining_args):
         """Handle: praisonai fine-tuning list"""
+        parser = argparse.ArgumentParser(prog="praisonai fine-tuning list")
+        
+        try:
+            parser.parse_args(remaining_args)
+        except SystemExit:
+            return 1
         fine_tuning_list = _cap("fine_tuning", "fine_tuning_list")
         try:
             results = fine_tuning_list()
@@ -1165,7 +1184,7 @@ class CapabilitiesHandler:
     @staticmethod
     def _handle_container_files(args, remaining_args):
         """Handle: praisonai containers files <action>"""
-        if not remaining_args:
+        if not remaining_args or remaining_args[0] in ("--help", "-h"):
             print("Usage: praisonai containers files <read|write|list> [options]")
             return 1
         
@@ -1388,6 +1407,20 @@ _SUBCOMMAND_VERBS = frozenset({
 })
 
 
+def split_capability(argv: List[str]) -> Optional[Tuple[str, List[str]]]:
+    """Return the capability verb of a command line and what follows it.
+
+    Display switches may stand before the verb (``--quiet videos ...``). With
+    anything else in front, or another command, the answer is ``None``.
+    """
+    for at, token in enumerate(argv):
+        if token in CAPABILITY_HANDLERS:
+            return token, argv[at + 1:]
+        if not re.fullmatch(r"--verbose|--quiet|-[vq]+", token):
+            break
+    return None
+
+
 def run_capability(command: str, argv: List[str]) -> int:
     """Run a capability verb with everything that followed it on the command line.
 
@@ -1395,9 +1428,14 @@ def run_capability(command: str, argv: List[str]) -> int:
     owns options with the same names (``--model``, ``--output``, ``--help``) and
     takes them away from the verb.
     """
-    # Display switches of the main parser: no verb has them, scripts may pass them.
-    argv = [token for token in argv if token not in ("--verbose", "--quiet", "-q")]
-    wants_help = "--help" in argv or "-h" in argv
+    # Display switches of the main parser that scripts may pass. Only ``images``
+    # has an option of the same name: ``-q`` is its --quality.
+    switches = {"--verbose", "--quiet"} if command == "images" else {"--verbose", "--quiet", "-q"}
+    # Everything after "--" is text for the verb, also when it looks like an option.
+    end = argv.index("--") if "--" in argv else len(argv)
+    options = [token for token in argv[:end] if token not in switches]
+    argv = options + argv[end:]
+    wants_help = "--help" in options or "-h" in options
     if command in _SUBCOMMAND_VERBS and argv[:1] in (["--help"], ["-h"]):
         argv = []
     code = getattr(CapabilitiesHandler, CAPABILITY_HANDLERS[command])(None, argv)
