@@ -13216,7 +13216,7 @@ class WebSocketGateway:
         only = whatsapp_filter(ch_cfg)
         if web:
             channel._respond_to_all = only["respond_to_all"]
-            channel._allowed_groups = set(split_ids(only["allowed_groups"]))
+            channel._allowed_groups = set(only["allowed_groups"] or ())
             channel._allowed_numbers = [
                 *split_ids(only["allowed_numbers"]), *channel.config.allowed_users
             ]

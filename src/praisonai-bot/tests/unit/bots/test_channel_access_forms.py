@@ -404,6 +404,7 @@ def _web_event(monkeypatch, sender, chat, from_me=False, alt=None, chat_alt=None
     (ANN, GROUP, {"allowed_groups": ["120363@g.us"]}, "15550002@s.whatsapp.net"),
     (ANN, GROUP, {"allowed_groups": ["9@g.us"]}, None),
     (ANN, GROUP, {"config": BotConfig(allowed_channels=["120363@g.us"])}, "15550002@s.whatsapp.net"),
+    (ANN, GROUP, {"config": BotConfig(allowed_channels=["120363@g.us"]), "allowed_groups": [""]}, None),
 ])
 def test_whatsapp_web_reads_jid_objects(sender, chat, event, user, monkeypatch):
     turns, replies = _web_event(monkeypatch, sender, chat, **event)
