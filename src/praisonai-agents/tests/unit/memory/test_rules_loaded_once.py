@@ -98,3 +98,38 @@ def test_linked_rules_folder_keeps_its_best_priority(tmp_path, monkeypatch, repo
     assert rules.build_rules_context().count("Use tabs.") == 1
     if target.startswith("pkg"):  # created and deleted as a workspace rule, as without the link
         assert rules.delete_rule("shared", scope="workspace")
+
+
+@pytest.mark.parametrize("folder", [".praisonai/rules", ".claude/rules"])
+@pytest.mark.parametrize("linked", [
+    False,
+    pytest.param(True, marks=pytest.mark.skipif(os.name == "nt", reason="symlinks need extra rights on Windows")),
+])
+def test_the_nearest_rule_of_a_name_wins(tmp_path, monkeypatch, repo, folder, linked):
+    """Also when a folder further out links to the nearest one, which then has two places."""
+    _write_rule(repo / "pkg" / folder, "style", "Outer rule.")
+    _write_rule(repo / "pkg" / "sub" / folder, "style", "Inner rule.")
+    if linked:
+        (repo / "pkg" / ".cursor").mkdir()
+        (repo / "pkg" / ".cursor" / "rules").symlink_to(repo / "pkg" / "sub" / folder)
+    monkeypatch.chdir(repo / "pkg" / "sub")
+
+    context = _rules(tmp_path, repo).build_rules_context()
+
+    assert context.count("Inner rule.") == 1
+    assert "Outer rule." not in context
+
+
+def test_deleted_current_directory_keeps_the_workspace_rules(tmp_path, monkeypatch, repo):
+    from pathlib import Path
+
+    _write_rule(repo / "pkg" / ".praisonai" / "rules", "style", "Use tabs.")
+    rules = _rules(tmp_path, repo / "pkg")
+
+    def gone():
+        raise FileNotFoundError("No such file or directory")
+
+    monkeypatch.setattr(Path, "cwd", gone)
+    rules.reload()
+
+    assert "Use tabs." in rules.build_rules_context()

@@ -37,6 +37,7 @@ Rule File Format (YAML frontmatter + Markdown):
     - Follow PEP 8
 """
 
+import itertools
 import os
 import posixpath
 import re
@@ -714,7 +715,8 @@ class RulesManager:
         # on the way up from the current directory, or through a link. It is read
         # once, with the highest priority any of these gives it and in that place;
         # it keeps the scope it was found with first, e.g. for delete_rule().
-        rules_dirs: Dict[str, tuple[int, str, str]] = {}
+        rules_dirs: Dict[str, tuple[str, int, int, str]] = {}
+        places = itertools.count()
 
         def add_rules_dir(directory, rules_dir_name, scope, bonus):
             rules_dir = os.path.join(directory, rules_dir_name.replace("/", os.sep))
@@ -722,10 +724,10 @@ class RulesManager:
                 return
             source = os.path.normcase(os.path.realpath(rules_dir))
             if source in rules_dirs:
-                if bonus <= rules_dirs[source][0]:
+                scope, found_bonus, *_ = rules_dirs[source]
+                if bonus <= found_bonus:
                     return
-                scope = rules_dirs.pop(source)[1]
-            rules_dirs[source] = (bonus, scope, rules_dir)
+            rules_dirs[source] = (scope, bonus, next(places), rules_dir)
 
         additional = [(name, name.split("/")[0].strip(".")) for name in self.ADDITIONAL_RULES_DIRS]
 
@@ -743,7 +745,10 @@ class RulesManager:
         # higher priority. Skipped when cwd is outside that tree, so ancestors
         # such as the user's home directory are never scanned.
         stop_at = git_root if git_root else workspace
-        current = _resolve(Path.cwd())
+        try:
+            current = _resolve(Path.cwd())
+        except OSError:  # The current directory was deleted.
+            current = stop_at
         if not current.is_relative_to(stop_at):
             current = stop_at
         while current != stop_at and current != current.parent:
@@ -752,10 +757,15 @@ class RulesManager:
                 add_rules_dir(current, rules_dir_name, f"subdir_{dir_prefix}", 150)
             current = current.parent
 
-        for bonus, scope, rules_dir in rules_dirs.values():
-            for rule in self._discover_rules_in_dir(rules_dir):
+        # The nearest folder is found first: its rule wins over one of the same name.
+        found: Dict[str, tuple[int, Rule]] = {}
+        for scope, bonus, place, rules_dir in rules_dirs.values():
+            rules = {f"{scope}:{rule.name}": rule for rule in self._discover_rules_in_dir(rules_dir)}
+            for key, rule in rules.items():
                 rule.priority += bonus
-                self._rules[f"{scope}:{rule.name}"] = rule
+                found.setdefault(key, (place, rule))
+        for key, (_, rule) in sorted(found.items(), key=lambda item: item[1][0]):
+            self._rules[key] = rule
         
         for path in self._extra_rule_files:
             self._load_extra_rule_file(path)
