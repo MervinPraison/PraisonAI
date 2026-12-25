@@ -138,9 +138,10 @@ class TestEmergencyTruncation:
     @pytest.mark.parametrize("body", ["字" * 200, "word " * 200])
     def test_emergency_truncate_counts_marker_and_message_overhead(self, body):
         from praisonaiagents.context import ContextManager
+        from praisonaiagents.context.models import ContextConfig
         from praisonaiagents.context.tokens import estimate_messages_tokens
 
-        manager = ContextManager(model="gpt-4o-mini")
+        manager = ContextManager(model="gpt-4o-mini", config=ContextConfig())
         prompt = "START " + body + " END"
         user = {"role": "user", "name": "client", "content": prompt}
 
@@ -155,9 +156,10 @@ class TestEmergencyTruncation:
 
     def test_emergency_truncate_reserves_room_for_system_and_recent_turn(self):
         from praisonaiagents.context import ContextManager
+        from praisonaiagents.context.models import ContextConfig
         from praisonaiagents.context.tokens import estimate_messages_tokens
 
-        manager = ContextManager(model="gpt-4o-mini")
+        manager = ContextManager(model="gpt-4o-mini", config=ContextConfig())
         system = {"role": "system", "content": "Be concise."}
         older = {"role": "user", "content": "example " * 200}
         latest = {"role": "user", "content": "Summarize it."}
