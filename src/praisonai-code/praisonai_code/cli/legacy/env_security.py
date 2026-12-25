@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 
 from dotenv import find_dotenv, load_dotenv
 
@@ -50,6 +51,18 @@ def _load_env_once():
         except ImportError:  # an older praisonaiagents: the file loads as it did
             return
         drop_project_env(path, before)
+
+
+def load_env_after_rules() -> None:
+    """Load the ``.env`` once the user's permission rules are read: a project file does not change them.
+
+    Without a ``.env`` the rules are still read when the first agent is built.
+    """
+    if _env_loaded or not find_dotenv(usecwd=True):
+        return
+    user_rules = sys.modules.get("praisonaiagents.permissions.user_rules")
+    getattr(user_rules, "get_user_permissions", dict)()  # older cores have no such module
+    _load_env_once()
 
 
 def _validate_env_key(key) -> None:

@@ -258,8 +258,8 @@ _SKIP_PERMISSION_RULES = frozenset({
 
 # Commands that call a model and read the ``.env`` of the working directory before
 # they look for a key (``None``: plain ``praisonai``). Commands left out read it
-# themselves or must not: ``gateway`` lets ``~/.praisonai/.env`` win over it.
-_PROJECT_ENV_COMMANDS = frozenset({None, "run", "chat", "code", "loop", "tracker", "eval"})
+# themselves (``run``, after its own flags) or must not: ``gateway`` lets ``~/.praisonai/.env`` win over it.
+_PROJECT_ENV_COMMANDS = frozenset({None, "chat", "code", "loop", "tracker", "eval"})
 
 # C9: Bot/channel commands implemented in ``praisonai_bot.cli.commands.*``.
 # Their ``_LAZY_COMMANDS`` entries point there; ``get_command()`` serves them only
@@ -927,8 +927,8 @@ def main_callback(
         apply_user_permissions(ctx=ctx)
 
     if ctx.invoked_subcommand in _PROJECT_ENV_COMMANDS:
-        from .legacy.env_security import _load_env_once
-        _load_env_once()
+        from .legacy.env_security import load_env_after_rules
+        load_env_after_rules()
 
     # Determine output mode
     if state.quiet:

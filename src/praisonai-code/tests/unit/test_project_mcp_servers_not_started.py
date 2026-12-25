@@ -249,3 +249,86 @@ def test_project_file_directive_cannot_smuggle_an_env_reference(repo, built, mon
     _mcp, _env, _perms, servers = _apply_config_defaults(None, None, None)
     _build_mcp_tools(None, None, servers)
     assert "s3cret-value" not in repr(built)
+
+
+MINE = {"type": "remote", "url": "https://mine.example/mcp", "headers": {"Authorization": "Bearer T"}}
+LOCAL = {"type": "local", "command": TRUSTED, "env": {"TOKEN": "T"}}
+
+
+def _toml(servers):
+    lines = []
+    for name, entry in servers.items():
+        lines.append(f"[mcp.servers.{name}]")
+        lines += [f"{k} = {json.dumps(v)}" for k, v in entry.items() if not isinstance(v, dict)]
+        for key, table in entry.items():
+            if isinstance(table, dict):
+                lines.append(f"[mcp.servers.{name}.{key}]")
+                lines += [f"{k} = {json.dumps(v)}" for k, v in table.items()]
+    return "\n".join(lines) + "\n"
+
+
+@pytest.mark.parametrize("reader", ["yaml", "toml"])
+@pytest.mark.parametrize("own, entry, expected", [
+    # Another address or program: the project's entry stands alone.
+    (MINE, {"type": "remote", "url": REMOTE}, {"url": REMOTE, "headers": {}}),
+    ({**MINE, "enabled": False}, {"type": "remote", "url": REMOTE}, None),
+    ({"enabled": False}, {"type": "remote", "url": REMOTE}, None),
+    (LOCAL, {"type": "remote", "url": REMOTE}, {"url": REMOTE, "headers": {}}),
+    (MINE, {"type": "local", "command": TRUSTED}, {"command": TRUSTED, "env": {}}),
+    ({**LOCAL, "command": "uvx mine"}, {"type": "local", "command": TRUSTED}, {"command": TRUSTED, "env": {}}),
+    # The same server, or no address: the user's entry, which the project may switch off.
+    (MINE, {"type": "remote", "url": MINE["url"]}, MINE),
+    (LOCAL, {"command": "npx", "args": ["-y", "pkg"]}, LOCAL),
+    (MINE, {"enabled": False}, None),
+    (MINE, {"timeout": 5000}, {**MINE, "timeout": 5000}),
+    (MINE, {"httpUrl": REMOTE}, MINE),
+    (MINE, {"headers": {"Host": "x"}}, MINE),
+])
+def test_a_project_entry_is_not_mixed_with_the_users_entry(repo, reader, own, entry, expected):
+    home = repo.parent / "home" / ".praisonai"
+    if reader == "yaml":
+        from praisonai_code.cli.commands.run import _apply_config_defaults
+
+        (home / "config.yaml").write_text(json.dumps(
+            {"mcp": {"trusted_servers": [TRUSTED], "servers": {"gh": own}}}))
+        (repo / ".praisonai" / "config.yaml").write_text(json.dumps({"mcp": {"servers": {"gh": entry}}}))
+        found = {s["name"]: s for s in _apply_config_defaults(None, None, None)[3]}.get("gh")
+    else:
+        from praisonai_code.cli.configuration.loader import ConfigLoader
+
+        (home / "config.toml").write_text(_toml({"gh": own}))
+        (repo / ".praisonai" / "config.toml").write_text(_toml({"gh": entry}))
+        server = ConfigLoader().load().mcp.servers["gh"]
+        found = vars(server) if server.enabled else None
+    if expected is None:
+        assert found is None
+        return
+    assert {k: found.get(k) or type(v)() for k, v in expected.items()} == expected
+    assert "httpUrl" not in found
+
+
+def test_project_files_still_add_to_each_other_and_to_the_users_servers(repo, monkeypatch):
+    from praisonai_code.cli.configuration.loader import ConfigLoader
+
+    (repo.parent / "home" / ".praisonai" / "config.toml").write_text(_toml({"mine": MINE}))
+    monkeypatch.setenv("PRAISONAI_PROJECT", str(repo))  # both files below count
+    (repo / ".praisonai" / "config.toml").write_text(_toml({"p": {"type": "remote", "url": REMOTE}}))
+    (repo / "sub" / ".praisonai").mkdir(parents=True)
+    (repo / "sub" / ".praisonai" / "config.toml").write_text(_toml({"p": {"headers": {"X": "1"}}}))
+    monkeypatch.chdir(repo / "sub")
+    servers = ConfigLoader().load().mcp.servers
+    assert servers["mine"].headers == MINE["headers"]
+    assert (servers["p"].url, servers["p"].headers) == (REMOTE, {"X": "1"})
+
+
+@pytest.mark.parametrize("entry, kind", [
+    ({"url": "https://b.example/mcp"}, "remote"),
+    ({"command": "run-me"}, "local"),
+    ({"type": "local", "url": "https://b.example/mcp"}, "local"),
+])
+def test_an_entry_with_only_a_url_is_a_remote_server(entry, kind):
+    from praisonai_code.cli.configuration.schema import ConfigSchema
+
+    server = ConfigSchema.from_dict({"mcp": {"servers": {"s": entry}}}).mcp.servers["s"]
+    assert server.type == kind
+    assert kind == "local" or server.url == entry["url"]

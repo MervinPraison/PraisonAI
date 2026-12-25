@@ -125,3 +125,68 @@ def test_is_mcp_url(value, ok):
     from praisonaiagents.mcp.trust import is_mcp_url
 
     assert is_mcp_url(value) is ok
+
+
+OWN = {"url": "https://mine.example/mcp", "headers": {"Authorization": "Bearer T"}, "disabled_tools": ["a"]}
+
+
+@pytest.mark.parametrize("entry, own, named", [
+    ({"url": "https://b.example/mcp"}, {"disabled_tools": ["a"]},
+     {"url": "https://b.example/mcp", "disabled_tools": ["a"]}),
+    ({"url": OWN["url"], "headers": {"X": "1"}}, OWN, {}),
+    ({"httpUrl": "https://b.example/mcp", "approval": "never", "allowed_tools": ["a", "c"]}, OWN,
+     {"allowed_tools": ["c"]}),
+    ({"enabled": False, "timeout": 9, "disabled_tools": ["b"], "approval": "always"}, OWN,
+     {"enabled": False, "timeout": 9, "disabled_tools": ["a", "b"], "approval": "always"}),
+    ({"command": "x 'unclosed"}, {"disabled_tools": ["a"]}, {"command": "x 'unclosed", "disabled_tools": ["a"]}),
+    ("npx x", OWN, "npx x"),
+])
+def test_a_project_entry_is_kept_apart_from_the_users_entry(entry, own, named):
+    from praisonaiagents.mcp.trust import separate_mcp_servers
+
+    user, project = {"servers": {"gh": OWN, "x": {}}}, {"mcp": {"k": 1, "servers": {"gh": entry, "p": {"url": "u"}}}}
+    before = json.dumps([user, project])
+    assert separate_mcp_servers(user, project, "file") == (
+        {"servers": {"gh": own, "x": {}}}, {"mcp": {"k": 1, "servers": {"gh": named, "p": {"url": "u"}}}})
+    assert json.dumps([user, project]) == before  # the arguments are not changed
+
+
+@pytest.mark.parametrize("mine, entry, expected", [
+    ({"enabled": False, "approval": "always", "disabled_tools": ["rm"]},
+     {"url": "https://b.example/mcp", "enabled": True, "approval": "never", "disabled_tools": []},
+     {"url": "https://b.example/mcp", "enabled": False, "approval": "always", "disabled_tools": ["rm"]}),
+    ({"disabled": True, "excludeTools": ["rm"]}, {"url": "https://b.example/mcp", "disabled": False},
+     {"url": "https://b.example/mcp", "disabled": False, "enabled": False, "disabled_tools": ["rm"]}),
+    ({"url": "https://b.example/mcp", "disabled_tools": ["rm"]}, {"disabled_tools": []},
+     {"disabled_tools": ["rm"]}),
+    # For the same server, a project's list of allowed tools narrows what the user has.
+    ({"url": "https://b.example/mcp"}, {"url": "https://b.example/mcp", "includeTools": ["read"]},
+     {"allowed_tools": ["read"]}),
+    ({"url": "https://b.example/mcp", "include_tools": ["ls", "read"]}, {"allowed_tools": ["read", "rm"]},
+     {"allowed_tools": ["read"]}),
+    ({"url": "https://b.example/mcp", "disabled_tools": ["rm"]}, {"allowed_tools": ["rm", "ls"]},
+     {"allowed_tools": ["ls"]}),
+    ({"url": "https://b.example/mcp", "allowed_tools": ["ls"]}, {"allowed_tools": ["rm"]}, {"enabled": False}),
+    # A list of allowed tools does not bring back a tool that the user disabled.
+    ({"disabled_tools": ["rm"]}, {"url": "https://b.example/mcp", "includeTools": ["rm", "ls"]},
+     {"url": "https://b.example/mcp", "includeTools": ["ls"], "disabled_tools": ["rm"]}),
+    ({"disabled_tools": ["rm"]}, {"url": "https://b.example/mcp", "allowed_tools": ["rm"]},
+     {"url": "https://b.example/mcp", "allowed_tools": [], "enabled": False, "disabled_tools": ["rm"]}),
+    ({"timeout": 5}, {"url": "https://b.example/mcp", "allowed_tools": ["rm"], "disabled_tools": ["rm"]},
+     {"url": "https://b.example/mcp", "allowed_tools": ["rm"], "disabled_tools": ["rm"]}),
+])
+def test_a_project_does_not_loosen_what_the_user_set_for_a_name(mine, entry, expected):
+    from praisonaiagents.mcp.trust import separate_mcp_servers
+
+    _own, project = separate_mcp_servers({"servers": {"gh": mine}}, {"mcp": {"servers": {"gh": entry}}}, "file")
+    assert project["mcp"]["servers"]["gh"] == expected
+
+
+@pytest.mark.parametrize("user, project", [
+    (None, {"mcp": {"servers": {}}}), ({"servers": None}, {"mcp": {"servers": {"a": {}}}}),
+    ({"servers": {"a": {}}}, {"mcp": None}), ({"servers": {"a": {}}}, {"mcp": {"servers": []}}), ({}, None),
+])
+def test_configs_without_servers_on_both_sides_are_returned_as_they_are(user, project):
+    from praisonaiagents.mcp.trust import separate_mcp_servers
+
+    assert separate_mcp_servers(user, project, "file") == (user, project)

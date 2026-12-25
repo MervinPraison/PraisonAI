@@ -190,18 +190,8 @@ class IgnoreMatcher:
         Args:
             patterns: List of gitignore-style patterns
         """
-        self._include_patterns: List[str] = []
-        self._exclude_patterns: List[str] = []
-        
-        if patterns:
-            for pattern in patterns:
-                pattern = pattern.strip()
-                if not pattern or pattern.startswith("#"):
-                    continue
-                if pattern.startswith("!"):
-                    self._include_patterns.append(pattern[1:])
-                else:
-                    self._exclude_patterns.append(pattern)
+        lines = [line.strip() for line in patterns or []]
+        self._rules: List[str] = [line for line in lines if line and not line.startswith("#")]
     
     def should_ignore(self, path: str) -> bool:
         """
@@ -217,20 +207,19 @@ class IgnoreMatcher:
         path = path.replace("\\", "/")
         basename = os.path.basename(path)
         
-        # Check exclude patterns
-        ignored = False
-        for pattern in self._exclude_patterns:
+        # The last rule that matches decides, as in gitignore.
+        # A rule that keeps a folder undoes the rules that ignore that folder, not
+        # those that ignore the file itself.
+        folder_kept = False
+        for rule in reversed(self._rules):
+            keeps, pattern = rule.startswith("!"), rule.removeprefix("!")
             if self._rule_matches(path, basename, pattern):
-                ignored = True
-                break
-        
-        # Check include patterns (negation)
-        if ignored:
-            for pattern in self._include_patterns:
-                if self._rule_matches(path, basename, pattern):
-                    return False
-        
-        return ignored
+                return not keeps
+            if "/" in pattern and fnmatch.fnmatch(path, pattern + "/*"):  # a folder the file is in
+                if not keeps and not folder_kept:
+                    return True
+                folder_kept = True
+        return False
     
     def _rule_matches(self, path: str, basename: str, pattern: str) -> bool:
         """Check a rule against the path and, unless it is anchored, the basename."""
@@ -358,9 +347,11 @@ class IgnoreMatcher:
     @classmethod
     def from_directory(cls, directory: str) -> "IgnoreMatcher":
         """
-        Auto-detect and load .praisonignore from directory.
+        Load the .gitignore and .praisonignore of a directory.
         
-        Also checks for .gitignore as fallback.
+        A rule in .praisonignore wins over one in .gitignore. A .gitignore that
+        only keeps the whole directory out of git ("*") says nothing about its
+        files, so that rule does not count; its other rules do.
         
         Args:
             directory: Directory to search
@@ -369,24 +360,15 @@ class IgnoreMatcher:
             IgnoreMatcher with loaded patterns
         """
         patterns = []
-        
-        # Check for .praisonignore
-        praison_ignore = os.path.join(directory, ".praisonignore")
-        if os.path.exists(praison_ignore):
+        for name in (".gitignore", ".praisonignore"):
             try:
-                with open(praison_ignore, "r", encoding="utf-8-sig", errors="replace") as f:
-                    patterns.extend(f.read().splitlines())
-            except (OSError, IOError):
-                pass
-        
-        # Also check .gitignore
-        git_ignore = os.path.join(directory, ".gitignore")
-        if os.path.exists(git_ignore):
-            try:
-                with open(git_ignore, "r", encoding="utf-8-sig", errors="replace") as f:
-                    patterns.extend(f.read().splitlines())
-            except (OSError, IOError):
-                pass
+                with open(os.path.join(directory, name), "r", encoding="utf-8-sig", errors="replace") as f:
+                    rules = cls(patterns=f.read().splitlines())._rules
+            except OSError:
+                continue
+            if name == ".gitignore" and all(rule.startswith(("!.", "!/.")) for rule in rules if rule.startswith("!")):
+                rules = [rule for rule in rules if rule not in ("*", "/*", "**", "/**")]
+            patterns.extend(rules)
         
         return cls(patterns=patterns)
 
@@ -677,7 +659,8 @@ def index_source(knowledge: Any, source: str, scope: Dict[str, Any], stored: Dic
         logger.warning("%s: files that its ignore files name are still in the knowledge store, from an earlier "
                        "run or another source; clear the store if they should not be there", root)
     if not paths:
-        logger.warning("No supported files found in directory: %s", root)
+        logger.warning("No supported files found in directory: %s%s", root,
+                       f" (its ignore files name all {len(left_out)})" if left_out else "")
     for path in paths:
         try:
             _index_one(knowledge, path, scope, stored)

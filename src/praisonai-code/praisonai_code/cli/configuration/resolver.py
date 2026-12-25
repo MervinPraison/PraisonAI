@@ -553,7 +553,10 @@ class ConfigResolver:
             # Layer 4: Project config (with walk-up discovery)
             project_config = None if "project" in self._skip else self._load_project_config()
             if project_config:
+                from .loader import _separate_mcp_servers
                 user_permissions = config.permissions
+                config.mcp, project_config = _separate_mcp_servers(
+                    config.mcp, project_config, project_config["_source"])
                 config = self._merge_configs(config, project_config)
                 if user_permissions and "permissions" in project_config:
                     config.permissions = _keep_restrictions(user_permissions, config.permissions)
