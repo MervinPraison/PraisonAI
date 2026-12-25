@@ -309,6 +309,18 @@ class _ToolArgumentError(ValueError, PraisonAIError):
     """A model-typed tool argument failed validation; reported to the LLM as the tool error."""
 
 
+class _GuardedArguments(dict):
+    """Native arguments whose abstract containers have already passed the tool's input check."""
+
+
+def _has_abstract_container(annotation):
+    import collections.abc as cabc
+
+    if typing.get_origin(annotation) in (cabc.Mapping, cabc.MutableMapping, cabc.Sequence, cabc.MutableSequence):
+        return True
+    return any(_has_abstract_container(arg) for arg in typing.get_args(annotation))
+
+
 def _coerce_value(value, annotation, *, strict_model=False):
     """Best-effort cast of an LLM-supplied value to ``annotation``.
 
@@ -1278,7 +1290,7 @@ class ToolExecutionMixin:
                         current.append(skill)
                 self._skills = current
 
-    def _cast_arguments(self, func, arguments, *, bind_idempotency_key=False):
+    def _cast_arguments(self, func, arguments, *, bind_idempotency_key=False, before_guardrail=False):
         """Normalize argument names, optionally bind a tool key, and cast values."""
         if not callable(func) or (not arguments and not bind_idempotency_key):
             return arguments
@@ -1296,6 +1308,15 @@ class ToolExecutionMixin:
             except Exception:
                 hints = {}
             valid_params = set(sig.parameters.keys()) - {'self'}
+            checked = isinstance(arguments, _GuardedArguments)
+            abstract = ()
+            if before_guardrail or checked:
+                abstract = {
+                    name for name, param in sig.parameters.items()
+                    if _has_abstract_container(hints.get(name, param.annotation))
+                }
+                if before_guardrail and not abstract:
+                    return arguments
             casted_args = {}
             
             # Sanitize argument names: strip trailing '=', whitespace, and
@@ -1320,7 +1341,12 @@ class ToolExecutionMixin:
                 arguments = _with_tool_idempotency_key(func, arguments, get_current_state())
             
             for param_name, arg_value in arguments.items():
-                if param_name in sig.parameters:
+                # Only the new container conversions move ahead of the tool's
+                # own check. Never reinterpret a guardrail's explicit rewrite.
+                if ((before_guardrail and param_name not in abstract)
+                        or (checked and param_name in abstract)):
+                    casted_args[param_name] = arg_value
+                elif param_name in sig.parameters:
                     param = sig.parameters[param_name]
                     if param.annotation != inspect.Parameter.empty:
                         annotation = hints.get(param_name, param.annotation)
@@ -4215,6 +4241,14 @@ class ToolExecutionMixin:
         chain = get_tool_guardrail_chain(tool_obj, INPUT)
         if chain is None:
             return None, arguments
+        from ..tools.base import BaseTool
+        target = tool_obj._signature_target() if isinstance(tool_obj, BaseTool) else tool_obj
+        native = callable(target) and not inspect.isclass(target)
+        if native:
+            try:
+                arguments = self._cast_arguments(target, arguments, before_guardrail=True)
+            except _ToolArgumentError as e:
+                return _raised_error(e, str(e))
         with self._bind_model_middleware():
             is_valid, processed = chain.validate_tool_call(function_name, arguments)
         if not is_valid:
@@ -4235,7 +4269,7 @@ class ToolExecutionMixin:
             }
         if isinstance(processed, dict):
             arguments = processed
-        return None, arguments
+        return None, _GuardedArguments(arguments) if native else arguments
 
     def _apply_per_tool_output_guardrails(self, function_name, result, tools=None):
         """Run the guardrails declared on THIS tool against its raw result.
