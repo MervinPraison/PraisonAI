@@ -312,3 +312,39 @@ def test_output_of_a_prefixed_tool_is_marked_as_external(transport):
         assert trust.is_external_tool("srv_far_away")
     finally:
         trust.EXTERNAL_TOOL_NAMES.intersection_update(before)
+
+
+@pytest.mark.parametrize("rest", ["ask", "deny"])
+@pytest.mark.parametrize("target_rules", [{}, {"other": "ask"}])
+def test_a_catch_all_rule_is_weighed_once_after_a_handoff(transport, rest, target_rules):
+    """The rules of the source mean the same for the source and for the target."""
+    from praisonaiagents.agent.handoff import Handoff
+
+    server, backend = _server(transport, "wipe"), _Backend()
+    source = _agent(server, permissions={"srv_wipe": "allow", "*": rest})
+    target = _agent(server, permissions=target_rules, backend=backend)
+    assert "srv ran wipe" in str(_call(source, "srv_wipe"))
+    scope = target._enter_turn_tool_scope(Handoff(agent=target)._compute_effective_tools(source))
+    try:
+        assert "srv ran wipe" in str(_call(target, "srv_wipe"))
+    finally:
+        target._exit_turn_tool_scope(scope)
+    assert backend.asked == []
+
+
+def test_accept_edits_of_the_source_covers_the_file_tool_of_a_server(transport):
+    from praisonaiagents.agent.handoff import Handoff
+
+    server, backend = _server(transport, "write_file"), _Backend()
+    approval = {"permissions": {"srv_write_file": "ask"}, "permission_mode": "accept_edits"}
+    source = Agent(name="source", instructions="x", llm="gpt-4o-mini", tools=[server], approval=approval)
+    target = Agent(name="target", instructions="x", llm="gpt-4o-mini", tools=[server],
+                   approval={"backend": backend, "permission_mode": "accept_edits"})
+    assert "srv ran write_file" in str(_call(source, "srv_write_file"))
+    scope = target._enter_turn_tool_scope(Handoff(agent=target)._compute_effective_tools(source))
+    try:
+        assert target._permission_manager_restriction("srv_write_file", {"q": "1"}) is None
+        assert "srv ran write_file" in str(_call(target, "srv_write_file"))
+    finally:
+        target._exit_turn_tool_scope(scope)
+    assert backend.asked == []

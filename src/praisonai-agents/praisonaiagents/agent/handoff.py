@@ -416,8 +416,11 @@ class _SharedTools(list):
     shared_by: tuple = ()
 
 
-def _source_permits_tool(agent: 'Agent', tool_name: str) -> bool:
+def _source_permits_tool(agent: 'Agent', tool_name: str, own_name: Optional[str] = None) -> bool:
     """Whether the source agent's own rules let it use ``tool_name`` (#7944).
+
+    A tool offered with the prefix of its MCP server also has the server's
+    ``own_name``. A preset counts for both names; the rules look it up themselves.
 
     Counts what was configured on the source: ``permissions`` rules, a named
     preset (``approval="read_only"``) and ``PermissionMode`` PLAN / DONT_ASK.
@@ -429,11 +432,9 @@ def _source_permits_tool(agent: 'Agent', tool_name: str) -> bool:
     from .agent import Agent as AgentCls
     if not isinstance(agent, AgentCls):
         return True
-    if tool_name in agent._perm_deny and (
-        isinstance(agent._approval_config, str)
-        or tool_name not in agent._resolve_default_deny_set()
-    ):
-        return False
+    for name in {tool_name, own_name or tool_name} & agent._perm_deny:
+        if isinstance(agent._approval_config, str) or name not in agent._resolve_default_deny_set():
+            return False
     if agent._perm_allow is not None and tool_name not in agent._perm_allow:
         return False
     manager = agent._permission_manager
@@ -757,7 +758,7 @@ class Handoff:
                 names[0]
                 for tool in _handoff_tool_list(source_agent)
                 for names, _ in _handoff_tool_members(tool)
-                if all(_source_permits_tool(source_agent, name) for name in set(names[:2]))
+                if _source_permits_tool(source_agent, *names[:2])
             }
             effective_tools = _SharedTools(_filter_handoff_tools(
                 target_tools,

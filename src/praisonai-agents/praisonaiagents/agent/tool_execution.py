@@ -122,7 +122,12 @@ _turn_tool_scope: "contextvars.ContextVar[Optional[tuple]]" = contextvars.Contex
 
 
 def _tools_shared_with(agent) -> tuple:
-    """The agents that shared the tools of *agent*'s current turn in a handoff."""
+    """The agents that shared the tools of *agent*'s current turn in a handoff.
+
+    None while an MCP server's own name for a tool is judged: each agent does that by its own rules.
+    """
+    if _server_name_rules.get() is not None:
+        return ()
     scope = _turn_tool_scope.get()
     return scope[3] if scope is not None and scope[0] is agent and len(scope) > 3 else ()
 
@@ -3695,7 +3700,8 @@ class ToolExecutionMixin:
                 break
             # What the source is not asked about by its mode, nobody is.
             if not source._is_bypass_mode() and not (
-                    getattr(source, "_permission_mode", None) == "accept_edits" and self._is_edit_tool(function_name)):
+                    getattr(source, "_permission_mode", None) == "accept_edits"
+                    and self._is_edit_tool(next(iter(_server_names(self, function_name)), function_name))):
                 action = source._own_rule_restriction(function_name, arguments, consume) or action
         return action
 
