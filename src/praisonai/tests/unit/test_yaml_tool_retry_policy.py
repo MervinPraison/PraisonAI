@@ -1,0 +1,98 @@
+"""The tool retry policy an agent has in YAML is the one it runs with, unless a flag says otherwise."""
+
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+YAML = """
+framework: praisonai
+topic: t
+{section}:
+  own:
+    role: Own
+    goal: G
+    backstory: B
+    tool_retry_policy: {{max_attempts: 7, delay: 0.5, max_delay: 20, retry_on: [timeout]}}
+    tasks: {{t1: {{description: d, expected_output: e}}}}
+  limited:
+    role: Limited
+    goal: G
+    backstory: B
+    max_retry_limit: 5
+    tasks: {{t2: {{description: d, expected_output: e}}}}
+  plain:
+    role: Plain
+    goal: G
+    backstory: B
+    tasks: {{t3: {{description: d, expected_output: e}}}}
+"""
+ALL = {"timeout", "rate_limit", "connection_error"}
+
+
+@pytest.mark.parametrize("section", ["roles", "agents"])
+@pytest.mark.parametrize("argv,own,limited,plain", [
+    ([], (7, 500, 2.0, 20000, {"timeout"}), 6, (3, 1000, 2.0, 60000, ALL)),
+    # A flag at its default value is still a choice of the user.
+    (["--tool-retry-attempts", "3"], (3, 500, 2.0, 20000, {"timeout"}), 3, (3, 1000, 2.0, 60000, ALL)),
+    (["--tool-retry-attempts", "1"], (1, 500, 2.0, 20000, {"timeout"}), 1, (1, 1000, 2.0, 60000, ALL)),
+    (["--tool-retry-attempts", "5", "--tool-retry-delay", "250", "--tool-retry-backoff", "3",
+      "--tool-retry-on", "timeout, rate_limit"],
+     (5, 250, 3.0, 20000, {"timeout", "rate_limit"}), 5, (5, 250, 3.0, 60000, {"timeout", "rate_limit"})),
+])
+def test_yaml_policy_survives_the_run(tmp_path, monkeypatch, section, argv, own, limited, plain):
+    """``PraisonAI(agent_file=...).run()``, up to the start of the team."""
+    from praisonai.cli.main import PraisonAI
+    from praisonai.cli.legacy.dispatch.argparse_builder import build_argument_parser
+    from praisonaiagents import AgentTeam
+
+    agent_file = tmp_path / "agents.yaml"
+    agent_file.write_text(YAML.format(section=section), encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setattr(sys, "argv", ["praisonai", *argv])
+    args = build_argument_parser(in_test_env=False)[0]
+    policies = {}
+
+    async def astart(team, *a, **k):
+        for agent in team.agents:
+            policy = agent._effective_tool_retry_policy("any")
+            policies[agent.name] = (policy.max_attempts, policy.initial_delay_ms, policy.backoff_factor,
+                                    policy.max_delay_ms, set(policy.retry_on))
+        raise RuntimeError("started")
+
+    monkeypatch.setattr(AgentTeam, "astart", astart)
+    app = PraisonAI(agent_file=str(agent_file))
+    monkeypatch.setattr(app, "parse_args", lambda: args)
+    with pytest.raises(RuntimeError, match="started"):
+        app.run()
+
+    assert policies["Own"] == own
+    assert policies["Limited"][0] == limited
+    assert policies["Plain"] == plain
+
+
+@pytest.mark.parametrize("args,expected", [
+    ({}, None),
+    ({"tool_retry_attempts": 3, "tool_retry_delay": 1000}, None),
+    ({"tool_retry_attempts": 5, "tool_retry_delay": 1000}, {"max_attempts": 5}),
+])
+def test_args_from_another_parser(args, expected):
+    """``praisonai run`` builds its own args, without the retry flags or the parser's marker."""
+    from praisonai_code.cli.legacy.praison_ai import PraisonAI
+
+    cli = object.__new__(PraisonAI)
+    cli.args = SimpleNamespace(**args)
+    assert cli._extract_cli_config_for_yaml().get("tool_retry_policy") == expected
+
+
+def test_a_policy_object_of_a_caller_still_replaces_the_yaml_policy():
+    from praisonai.agents_generator import AgentsGenerator
+    from praisonaiagents.tools.retry import RetryPolicy
+
+    generator = AgentsGenerator(agent_file="a.yaml", framework="praisonai", config_list=[], agent_yaml="{}")
+    config = {"roles": {"r": {"tool_retry_policy": {"max_attempts": 7, "delay": 0.5}}}}
+    generator._merge_cli_config(config, {"tool_retry_policy": RetryPolicy(max_attempts=2)})
+    policy = config["roles"]["r"]["tool_retry_policy"]
+    assert (policy["max_attempts"], policy["delay"]) == (2, 1.0)
