@@ -123,6 +123,20 @@ def _slack_conversation_id(event: Dict[str, Any]) -> str:
     return f"{channel}:{thread}" if channel and thread else channel
 
 
+_SLACK_EMOJI_NAMES = {
+    "🤔": "thinking_face",
+    "⏳": "hourglass",
+    "🔧": "wrench",
+    "✅": "white_check_mark",
+    "❌": "x",
+}
+
+
+def _slack_emoji_name(emoji: str) -> str:
+    """Slack's name for a common Unicode emoji, or *emoji* without its colons."""
+    return _SLACK_EMOJI_NAMES.get(emoji) or emoji.strip(":")
+
+
 class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
     """Slack bot runtime for PraisonAI agents.
     
@@ -1361,26 +1375,10 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
             return False
         
         try:
-            # Map common Unicode emojis to Slack names
-            emoji_mapping = {
-                "🤔": "thinking_face",
-                "⏳": "hourglass",
-                "🔧": "wrench",
-                "✅": "white_check_mark",
-                "❌": "x",
-            }
-            
-            # If it's a Unicode emoji, try to map it
-            if emoji in emoji_mapping:
-                emoji_name = emoji_mapping[emoji]
-            else:
-                # Otherwise strip colons if present (for :emoji_name: format)
-                emoji_name = emoji.strip(':')
-            
             await self._client.reactions_add(
                 channel=channel_id,
                 timestamp=message_id,
-                name=emoji_name,
+                name=_slack_emoji_name(emoji),
             )
             return True
         except Exception as e:
@@ -1393,26 +1391,10 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
             return False
         
         try:
-            # Map common Unicode emojis to Slack names
-            emoji_mapping = {
-                "🤔": "thinking_face",
-                "⏳": "hourglass",
-                "🔧": "wrench",
-                "✅": "white_check_mark",
-                "❌": "x",
-            }
-            
-            # If it's a Unicode emoji, try to map it
-            if emoji in emoji_mapping:
-                emoji_name = emoji_mapping[emoji]
-            else:
-                # Otherwise strip colons if present (for :emoji_name: format)
-                emoji_name = emoji.strip(':')
-            
             await self._client.reactions_remove(
                 channel=channel_id,
                 timestamp=message_id,
-                name=emoji_name,
+                name=_slack_emoji_name(emoji),
             )
             return True
         except Exception as e:
