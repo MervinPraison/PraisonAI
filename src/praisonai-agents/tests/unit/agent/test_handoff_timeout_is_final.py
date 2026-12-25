@@ -149,6 +149,67 @@ def test_an_async_timeout_says_whether_the_target_began(release, typed, reached)
     assert error.is_retryable  # the caller may still decide to try again
 
 
+@pytest.mark.parametrize("typed", [True, False])
+@pytest.mark.parametrize(
+    "timeout, after_deadline",
+    [(LIMIT, True), (LIMIT, False), (0, False)],
+    ids=["during-deadline-cancellation", "before-deadline", "without-deadline"],
+)
+def test_async_handoff_distinguishes_target_and_deadline_timeouts(release, typed, timeout, after_deadline):
+    from praisonaiagents.agent.tool_execution import _raised_retry_verdict
+
+    target = Agent(name="target", instructions="x", llm=ScriptedModel(["unused"]))
+    source = Agent(name="source", instructions="x", llm=ScriptedModel(["unused"]))
+
+    async def achat(prompt, **kwargs):
+        if after_deadline:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                raise asyncio.TimeoutError("target transport timed out during cancellation")
+        raise asyncio.TimeoutError("target transport timed out before handoff deadline")
+
+    target.achat = achat
+    config = HandoffConfig(timeout_seconds=timeout)
+    edge = TypedHandoff(target, Payload, config=config) if typed else Handoff(target, config=config)
+
+    with pytest.raises(HandoffTimeoutError) as error:
+        asyncio.run(edge.execute_async(source, Payload(task="go") if typed else "go"))
+    assert error.value.target_started is after_deadline
+    assert _raised_retry_verdict(error.value) is (None if after_deadline else True)
+
+
+@pytest.mark.parametrize("typed", [True, False])
+def test_async_handoff_does_not_retry_a_started_sync_fallback(release, typed):
+    from praisonaiagents.agent.tool_execution import _raised_retry_verdict
+
+    target = Agent(name="target", instructions="x", llm=ScriptedModel(["unused"]))
+    source = Agent(name="source", instructions="x", llm=ScriptedModel(["unused"]))
+    started = threading.Event()
+
+    def chat(prompt, **kwargs):
+        started.set()
+        release.wait(10)
+        return "late"
+
+    target.achat = None
+    target.chat = chat
+    config = HandoffConfig(timeout_seconds=LIMIT)
+    edge = TypedHandoff(target, Payload, config=config) if typed else Handoff(target, config=config)
+
+    async def main():
+        try:
+            with pytest.raises(HandoffTimeoutError) as error:
+                await edge.execute_async(source, Payload(task="go") if typed else "go")
+            assert started.is_set()
+            assert error.value.target_started
+            assert _raised_retry_verdict(error.value) is None
+        finally:
+            release.set()
+
+    asyncio.run(main())
+
+
 @pytest.mark.parametrize("ran_a_tool", [True, False])
 def test_waiting_for_a_busy_target_is_not_its_turn(release, ran_a_tool):
     """The target answers somebody else, or it has run a tool that waits for a busy agent."""

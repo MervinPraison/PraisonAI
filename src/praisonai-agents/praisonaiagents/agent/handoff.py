@@ -17,6 +17,7 @@ from enum import Enum
 import copy
 import inspect
 import re
+import sys
 from contextlib import ExitStack, contextmanager, asynccontextmanager, nullcontext
 from praisonaiagents._logging import get_logger
 from ..llm.model_providers import DEFAULT_MODEL
@@ -515,6 +516,46 @@ class HandoffResult:
         )
     
     
+class _HandoffDeadlineExpired(asyncio.TimeoutError):
+    """The handoff's own wait expired."""
+
+
+async def _wait_for_handoff(run, timeout: float) -> Any:
+    """Keep the timeout of the wait distinct from a timeout raised by the target."""
+    if not timeout > 0:
+        return await run
+
+    # wait_for runs a positive-timeout coroutine in the caller's task on 3.12+.
+    if sys.version_info >= (3, 12):
+        deadline = asyncio.timeout(timeout)
+        try:
+            async with deadline:
+                return await run
+        except asyncio.TimeoutError as err:
+            if deadline.expired():
+                raise _HandoffDeadlineExpired from err
+            raise
+
+    task = asyncio.ensure_future(run)
+    try:
+        done, _ = await asyncio.wait((task,), timeout=timeout)
+    except asyncio.CancelledError:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        raise
+    if task in done:
+        return task.result()
+
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    if task.cancelled():
+        raise _HandoffDeadlineExpired
+    try:
+        return task.result()
+    except asyncio.TimeoutError as err:
+        raise _HandoffDeadlineExpired from err
+
+
 class Handoff:
     """
     Represents a handoff configuration for delegating tasks to another agent.
@@ -972,14 +1013,16 @@ class Handoff:
 
         async with self._seed_target_history_async(prior_messages):
             async_chat = getattr(self.agent, 'achat', None)
-            with reports_begin(started or threading.Event()):
-                if callable(async_chat) and inspect.iscoroutinefunction(async_chat):
+            if callable(async_chat) and inspect.iscoroutinefunction(async_chat):
+                with reports_begin(started or threading.Event()):
                     response = await _achat_or_raise_if_cut(self.agent, prompt, tools=effective_tools)
-                else:
-                    loop = asyncio.get_running_loop()
-                    response = await loop.run_in_executor(
-                        None, lambda: self.agent.chat(prompt, tools=effective_tools)
-                    )
+            else:
+                if started is not None:
+                    started.set()
+                loop = asyncio.get_running_loop()
+                response = await loop.run_in_executor(
+                    None, lambda: self.agent.chat(prompt, tools=effective_tools)
+                )
             return self._raise_if_target_failed(response)
     
     def _trace_handoff(self, source_agent: 'Agent', context: Optional[Dict[str, Any]], reason: Optional[str] = None) -> None:
@@ -1320,26 +1363,14 @@ class Handoff:
         try:
             if semaphore is not None:
                 async with semaphore:
-                    if self.config.timeout_seconds > 0:
-                        result = await asyncio.wait_for(
-                            _execute(),
-                            timeout=self.config.timeout_seconds
-                        )
-                    else:
-                        result = await _execute()
+                    result = await _wait_for_handoff(_execute(), self.config.timeout_seconds)
             else:
-                if self.config.timeout_seconds > 0:
-                    result = await asyncio.wait_for(
-                        _execute(),
-                        timeout=self.config.timeout_seconds
-                    )
-                else:
-                    result = await _execute()
+                result = await _wait_for_handoff(_execute(), self.config.timeout_seconds)
             
             self._execute_callback(self.config.on_complete, source_agent, kwargs, result)
             return result
             
-        except asyncio.TimeoutError:
+        except asyncio.TimeoutError as err:
             result = HandoffResult(
                 success=False,
                 target_agent=self.agent.name,
@@ -1352,7 +1383,7 @@ class Handoff:
             raise HandoffTimeoutError(
                 f"Handoff to {self.agent.name} timed out after {self.config.timeout_seconds}s",
                 timeout_seconds=self.config.timeout_seconds,
-                target_started=started.is_set(),
+                target_started=isinstance(err, _HandoffDeadlineExpired) and started.is_set(),
                 source_agent=source_agent.name if hasattr(source_agent, "name") else "unknown",
                 target_agent=self.agent.name,
                 agent_id=source_agent.name if hasattr(source_agent, "name") else "unknown"
@@ -2187,21 +2218,9 @@ class TypedHandoff(Handoff, Generic[T]):
         try:
             if semaphore is not None:
                 async with semaphore:
-                    if self.config.timeout_seconds > 0:
-                        result = await asyncio.wait_for(
-                            _execute(),
-                            timeout=self.config.timeout_seconds
-                        )
-                    else:
-                        result = await _execute()
+                    result = await _wait_for_handoff(_execute(), self.config.timeout_seconds)
             else:
-                if self.config.timeout_seconds > 0:
-                    result = await asyncio.wait_for(
-                        _execute(),
-                        timeout=self.config.timeout_seconds
-                    )
-                else:
-                    result = await _execute()
+                result = await _wait_for_handoff(_execute(), self.config.timeout_seconds)
             
             self._execute_callback(self.config.on_complete, source_agent, kwargs, result)
             return result
@@ -2219,7 +2238,7 @@ class TypedHandoff(Handoff, Generic[T]):
             raise HandoffTimeoutError(
                 f"Typed handoff to {self.agent.name} timed out after {self.config.timeout_seconds}s",
                 timeout_seconds=self.config.timeout_seconds,
-                target_started=started.is_set(),
+                target_started=isinstance(err, _HandoffDeadlineExpired) and started.is_set(),
                 source_agent=source_agent.name,
                 target_agent=self.agent.name,
                 agent_id=source_agent.name
