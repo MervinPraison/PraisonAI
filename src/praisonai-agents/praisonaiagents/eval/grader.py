@@ -256,6 +256,32 @@ EXPECTED OUTPUT (ideal response):
                 "Install with: pip install litellm"
             )
     
+    def _completion_params(self, messages: List[Dict[str, str]]) -> Dict[str, Any]:
+        """Build the litellm completion arguments for ``messages``."""
+        return _normalize_litellm_params({
+            "model": self.model,
+            "messages": messages,
+            "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
+        })
+    
+    @staticmethod
+    def _grading_error(
+        error: Exception,
+        input_text: str,
+        output: str,
+        expected_output: Optional[str],
+    ) -> GradeResult:
+        """Build the result for a grading call that failed."""
+        return GradeResult(
+            score=5.0,
+            reasoning=f"Grading error: {str(error)}",
+            suggestions=[],
+            input_text=input_text,
+            output=output,
+            expected_output=expected_output,
+        )
+    
     def _make_llm_call(self, messages: List[Dict[str, str]]) -> str:
         """
         Make an LLM call with chat-style messages.
@@ -276,12 +302,7 @@ EXPECTED OUTPUT (ideal response):
         
         try:
             response = litellm.completion(
-                **_normalize_litellm_params({
-                    "model": self.model,
-                    "messages": messages,
-                    "temperature": self.temperature,
-                    "max_tokens": self.max_tokens,
-                })
+                **self._completion_params(messages)
             )
             
             return response.choices[0].message.content or ""
@@ -313,12 +334,7 @@ EXPECTED OUTPUT (ideal response):
         
         try:
             response = litellm.completion(
-                **_normalize_litellm_params({
-                    "model": self.model,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "temperature": self.temperature,
-                    "max_tokens": self.max_tokens,
-                })
+                **self._completion_params([{"role": "user", "content": prompt}])
             )
             
             response_text = response.choices[0].message.content or ""
@@ -326,14 +342,7 @@ EXPECTED OUTPUT (ideal response):
             
         except Exception as e:
             logger.warning(f"Grading failed: {e}")
-            return GradeResult(
-                score=5.0,
-                reasoning=f"Grading error: {str(e)}",
-                suggestions=[],
-                input_text=input_text,
-                output=output,
-                expected_output=expected_output,
-            )
+            return self._grading_error(e, input_text, output, expected_output)
     
     async def grade_async(
         self,
@@ -358,12 +367,7 @@ EXPECTED OUTPUT (ideal response):
         
         try:
             response = await litellm.acompletion(
-                **_normalize_litellm_params({
-                    "model": self.model,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "temperature": self.temperature,
-                    "max_tokens": self.max_tokens,
-                })
+                **self._completion_params([{"role": "user", "content": prompt}])
             )
             
             response_text = response.choices[0].message.content or ""
@@ -371,14 +375,7 @@ EXPECTED OUTPUT (ideal response):
             
         except Exception as e:
             logger.warning(f"Async grading failed: {e}")
-            return GradeResult(
-                score=5.0,
-                reasoning=f"Grading error: {str(e)}",
-                suggestions=[],
-                input_text=input_text,
-                output=output,
-                expected_output=expected_output,
-            )
+            return self._grading_error(e, input_text, output, expected_output)
 
 def _parse_score_value(value: str) -> Optional[float]:
     """Read a 1-10 score from a judge's field value.

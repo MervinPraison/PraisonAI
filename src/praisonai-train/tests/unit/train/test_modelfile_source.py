@@ -42,3 +42,29 @@ def test_fallback_when_unsloth_has_no_template(monkeypatch):
 def test_fallback_llava_stop_tokens_spelled_right():
     content = _tm("llava-hf/llava-1.5-7b-hf").prepare_modelfile_content()
     assert "ASSSISTANT" not in content and "PARAMETER stop ASSISTANT:" in content
+
+
+def _template_and_parameters(model_name):
+    content = _tm(model_name).prepare_modelfile_content()
+    head, template, parameters = content.split('"""')
+    assert head == "FROM out_model\nTEMPLATE "
+    return template, parameters.strip().splitlines()
+
+
+def test_fallback_qwen_and_llava_write_the_same_template_with_their_own_stops():
+    qwen, qwen_parameters = _template_and_parameters("unsloth/Qwen2.5-7B")
+    llava, llava_parameters = _template_and_parameters("llava-hf/llava-1.5-7b-hf")
+    assert qwen == llava
+    lines = qwen.splitlines()
+    assert len(lines) == 47
+    assert lines[:3] == [
+        "{{- if .Suffix }}<|fim_prefix|>{{ .Prompt }}<|fim_suffix|>{{ .Suffix }}<|fim_middle|>",
+        "{{- else if .Messages }}",
+        "{{- if or .System .Tools }}<|im_start|>system"]
+    assert lines[-1] == "{{ end }}{{ .Response }}{{ if .Response }}<|im_end|>{{ end }}"
+    assert qwen_parameters == [
+        "SYSTEM You are Qwen, created by Alibaba Cloud. You are a helpful assistant.",
+        "PARAMETER num_ctx 32768", "PARAMETER stop <|im_end|>",
+        "PARAMETER stop <|im_start|>", "PARAMETER stop <|endoftext|>"]
+    assert llava_parameters == [
+        "PARAMETER stop </s>", "PARAMETER stop USER:", "PARAMETER stop ASSISTANT:"]

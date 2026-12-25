@@ -7,6 +7,8 @@ Provides vector store management functionality via LiteLLM.
 from dataclasses import dataclass, field
 from typing import Optional, Union, List, Any, Dict
 
+from ._request import call_kwargs
+
 
 @dataclass
 class VectorStoreResult:
@@ -26,6 +28,53 @@ class VectorSearchResult:
     results: List[Dict[str, Any]]
     query: Optional[str] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
+
+
+def _to_store_result(
+    response: Any, name: str, metadata: Optional[Dict[str, str]]
+) -> VectorStoreResult:
+    file_counts = None
+    if hasattr(response, 'file_counts'):
+        file_counts = {
+            'in_progress': getattr(response.file_counts, 'in_progress', 0),
+            'completed': getattr(response.file_counts, 'completed', 0),
+            'failed': getattr(response.file_counts, 'failed', 0),
+            'cancelled': getattr(response.file_counts, 'cancelled', 0),
+            'total': getattr(response.file_counts, 'total', 0),
+        }
+    
+    return VectorStoreResult(
+        id=getattr(response, 'id', ''),
+        object=getattr(response, 'object', 'vector_store'),
+        name=getattr(response, 'name', name),
+        status=getattr(response, 'status', None),
+        created_at=getattr(response, 'created_at', None),
+        file_counts=file_counts,
+        metadata=metadata or {},
+    )
+
+
+def _to_search_result(response: Any, query: str) -> VectorSearchResult:
+    results = []
+    if hasattr(response, 'data'):
+        for item in response.data:
+            result_dict = {
+                'score': getattr(item, 'score', 0.0),
+            }
+            if hasattr(item, 'content'):
+                content_list = []
+                for c in item.content:
+                    content_list.append({
+                        'type': getattr(c, 'type', 'text'),
+                        'text': getattr(c, 'text', ''),
+                    })
+                result_dict['content'] = content_list
+            results.append(result_dict)
+    
+    return VectorSearchResult(
+        results=results,
+        query=query,
+    )
 
 
 def vector_store_create(
@@ -62,49 +111,20 @@ def vector_store_create(
         >>> print(result.id)
     """
     import litellm
-    
-    call_kwargs = {
-        'name': name,
-        'custom_llm_provider': custom_llm_provider,
-        'timeout': timeout,
-    }
-    
-    if file_ids:
-        call_kwargs['file_ids'] = file_ids
-    if expires_after:
-        call_kwargs['expires_after'] = expires_after
-    if chunking_strategy:
-        call_kwargs['chunking_strategy'] = chunking_strategy
-    if api_key:
-        call_kwargs['api_key'] = api_key
-    if api_base:
-        call_kwargs['api_base'] = api_base
-    if store_metadata:
-        call_kwargs['metadata'] = store_metadata
-    
-    call_kwargs.update(kwargs)
-    
-    response = litellm.create_vector_store(**call_kwargs)
-    
-    file_counts = None
-    if hasattr(response, 'file_counts'):
-        file_counts = {
-            'in_progress': getattr(response.file_counts, 'in_progress', 0),
-            'completed': getattr(response.file_counts, 'completed', 0),
-            'failed': getattr(response.file_counts, 'failed', 0),
-            'cancelled': getattr(response.file_counts, 'cancelled', 0),
-            'total': getattr(response.file_counts, 'total', 0),
-        }
-    
-    return VectorStoreResult(
-        id=getattr(response, 'id', ''),
-        object=getattr(response, 'object', 'vector_store'),
-        name=getattr(response, 'name', name),
-        status=getattr(response, 'status', None),
-        created_at=getattr(response, 'created_at', None),
-        file_counts=file_counts,
-        metadata=store_metadata or {},
-    )
+
+    response = litellm.create_vector_store(**call_kwargs(
+        {'name': name, 'custom_llm_provider': custom_llm_provider, 'timeout': timeout},
+        {
+            'file_ids': file_ids,
+            'expires_after': expires_after,
+            'chunking_strategy': chunking_strategy,
+            'api_key': api_key,
+            'api_base': api_base,
+            'metadata': store_metadata,
+        },
+        kwargs,
+    ))
+    return _to_store_result(response, name, store_metadata)
 
 
 async def avector_store_create(
@@ -125,49 +145,20 @@ async def avector_store_create(
     See vector_store_create() for full documentation.
     """
     import litellm
-    
-    call_kwargs = {
-        'name': name,
-        'custom_llm_provider': custom_llm_provider,
-        'timeout': timeout,
-    }
-    
-    if file_ids:
-        call_kwargs['file_ids'] = file_ids
-    if expires_after:
-        call_kwargs['expires_after'] = expires_after
-    if chunking_strategy:
-        call_kwargs['chunking_strategy'] = chunking_strategy
-    if api_key:
-        call_kwargs['api_key'] = api_key
-    if api_base:
-        call_kwargs['api_base'] = api_base
-    if store_metadata:
-        call_kwargs['metadata'] = store_metadata
-    
-    call_kwargs.update(kwargs)
-    
-    response = await litellm.acreate_vector_store(**call_kwargs)
-    
-    file_counts = None
-    if hasattr(response, 'file_counts'):
-        file_counts = {
-            'in_progress': getattr(response.file_counts, 'in_progress', 0),
-            'completed': getattr(response.file_counts, 'completed', 0),
-            'failed': getattr(response.file_counts, 'failed', 0),
-            'cancelled': getattr(response.file_counts, 'cancelled', 0),
-            'total': getattr(response.file_counts, 'total', 0),
-        }
-    
-    return VectorStoreResult(
-        id=getattr(response, 'id', ''),
-        object=getattr(response, 'object', 'vector_store'),
-        name=getattr(response, 'name', name),
-        status=getattr(response, 'status', None),
-        created_at=getattr(response, 'created_at', None),
-        file_counts=file_counts,
-        metadata=store_metadata or {},
-    )
+
+    response = await litellm.acreate_vector_store(**call_kwargs(
+        {'name': name, 'custom_llm_provider': custom_llm_provider, 'timeout': timeout},
+        {
+            'file_ids': file_ids,
+            'expires_after': expires_after,
+            'chunking_strategy': chunking_strategy,
+            'api_key': api_key,
+            'api_base': api_base,
+            'metadata': store_metadata,
+        },
+        kwargs,
+    ))
+    return _to_store_result(response, name, store_metadata)
 
 
 def vector_store_search(
@@ -203,46 +194,19 @@ def vector_store_search(
         ...     print(r['score'], r['content'])
     """
     import litellm
-    
-    call_kwargs = {
-        'vector_store_id': vector_store_id,
-        'query': query,
-        'max_num_results': max_num_results,
-        'custom_llm_provider': custom_llm_provider,
-        'timeout': timeout,
-    }
-    
-    if filters:
-        call_kwargs['filters'] = filters
-    if api_key:
-        call_kwargs['api_key'] = api_key
-    if api_base:
-        call_kwargs['api_base'] = api_base
-    
-    call_kwargs.update(kwargs)
-    
-    response = litellm.search_vector_store(**call_kwargs)
-    
-    results = []
-    if hasattr(response, 'data'):
-        for item in response.data:
-            result_dict = {
-                'score': getattr(item, 'score', 0.0),
-            }
-            if hasattr(item, 'content'):
-                content_list = []
-                for c in item.content:
-                    content_list.append({
-                        'type': getattr(c, 'type', 'text'),
-                        'text': getattr(c, 'text', ''),
-                    })
-                result_dict['content'] = content_list
-            results.append(result_dict)
-    
-    return VectorSearchResult(
-        results=results,
-        query=query,
-    )
+
+    response = litellm.search_vector_store(**call_kwargs(
+        {
+            'vector_store_id': vector_store_id,
+            'query': query,
+            'max_num_results': max_num_results,
+            'custom_llm_provider': custom_llm_provider,
+            'timeout': timeout,
+        },
+        {'filters': filters, 'api_key': api_key, 'api_base': api_base},
+        kwargs,
+    ))
+    return _to_search_result(response, query)
 
 
 async def avector_store_search(
@@ -262,43 +226,16 @@ async def avector_store_search(
     See vector_store_search() for full documentation.
     """
     import litellm
-    
-    call_kwargs = {
-        'vector_store_id': vector_store_id,
-        'query': query,
-        'max_num_results': max_num_results,
-        'custom_llm_provider': custom_llm_provider,
-        'timeout': timeout,
-    }
-    
-    if filters:
-        call_kwargs['filters'] = filters
-    if api_key:
-        call_kwargs['api_key'] = api_key
-    if api_base:
-        call_kwargs['api_base'] = api_base
-    
-    call_kwargs.update(kwargs)
-    
-    response = await litellm.asearch_vector_store(**call_kwargs)
-    
-    results = []
-    if hasattr(response, 'data'):
-        for item in response.data:
-            result_dict = {
-                'score': getattr(item, 'score', 0.0),
-            }
-            if hasattr(item, 'content'):
-                content_list = []
-                for c in item.content:
-                    content_list.append({
-                        'type': getattr(c, 'type', 'text'),
-                        'text': getattr(c, 'text', ''),
-                    })
-                result_dict['content'] = content_list
-            results.append(result_dict)
-    
-    return VectorSearchResult(
-        results=results,
-        query=query,
-    )
+
+    response = await litellm.asearch_vector_store(**call_kwargs(
+        {
+            'vector_store_id': vector_store_id,
+            'query': query,
+            'max_num_results': max_num_results,
+            'custom_llm_provider': custom_llm_provider,
+            'timeout': timeout,
+        },
+        {'filters': filters, 'api_key': api_key, 'api_base': api_base},
+        kwargs,
+    ))
+    return _to_search_result(response, query)
