@@ -32,8 +32,12 @@ class MockWebSocket extends EventEmitter {
     queueMicrotask(() => this.emit('open'));
   }
 
-  send(data: string) {
-    MockWebSocket.onRequest(this, JSON.parse(data));
+  terminate() {}
+
+  send(data: string, sent: () => void) {
+    sent();
+    const message = JSON.parse(data);
+    if (message.id !== undefined) MockWebSocket.onRequest(this, message);
   }
 }
 
@@ -158,19 +162,18 @@ describe('MCP tools/list pagination', () => {
     const close = jest.fn();
     const failure = new Error('page fetch failed');
     let failDiscovery = true;
-    const connectWebSocket = jest.fn(async () => {
+    const connectSdk = jest.fn(async () => {
       const send = async (method: string, params?: Request['params']) => {
-        if (method === 'initialize') return { serverInfo: { name: 'test' } };
         if (method === 'tools/call') return { content: [{ type: 'text', text: 'ok' }] };
         if (failDiscovery && params?.cursor) throw failure;
         return readPage({ method, params });
       };
-      Object.assign(client, { transport: { type: 'websocket', close, send } });
+      Object.assign(client, { transport: { type: 'websocket', close, send, client: { transport: {}, getServerVersion() {}, getServerCapabilities() {} } } });
     });
-    Object.assign(client, { connectWebSocket });
+    Object.assign(client, { connectSdk });
 
     const initial = await Promise.allSettled([client.listTools(), client.callTool('a')]);
-    expect(connectWebSocket).toHaveBeenCalledTimes(1);
+    expect(connectSdk).toHaveBeenCalledTimes(1);
     expect(initial).toEqual([
       { status: 'rejected', reason: failure },
       { status: 'rejected', reason: failure },
@@ -180,7 +183,7 @@ describe('MCP tools/list pagination', () => {
 
     failDiscovery = false;
     const [tools, result] = await Promise.all([client.listTools(), client.callTool('a')]);
-    expect(connectWebSocket).toHaveBeenCalledTimes(2);
+    expect(connectSdk).toHaveBeenCalledTimes(2);
     expect(tools.map(tool => tool.name)).toEqual(['a', 'b', 'c']);
     expect(result.content).toEqual([{ type: 'text', text: 'ok' }]);
     await client.disconnect();
@@ -256,6 +259,7 @@ describe('MCP tools/list pagination', () => {
   }, 2500);
 
   it('rejects pending WebSocket discovery and leaves the replacement open', async () => {
+    jest.restoreAllMocks(); // the SDK's own client runs here
     MockWebSocket.sockets = [];
     let markPageStarted!: () => void;
     const pageStarted = new Promise<void>(resolve => { markPageStarted = resolve; });
@@ -266,9 +270,9 @@ describe('MCP tools/list pagination', () => {
         return;
       }
       const result = message.method === 'initialize'
-        ? { serverInfo: { name: 'test' } }
+        ? { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'test', version: '1' } }
         : first ? readPage(message) : { tools: pages.p3.tools };
-      socket.emit('message', JSON.stringify({ id: message.id, result }));
+      socket.emit('message', JSON.stringify({ jsonrpc: '2.0', id: message.id, result }));
     };
 
     const client = new MCPClient({ transport: 'websocket', serverUrl: 'ws://localhost' });

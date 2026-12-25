@@ -8,6 +8,8 @@ import type { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { HTTPStreamingTransport } from '../tools/mcpHttpStreaming';
 import { buildChildEnv } from '../utils/child-env';
+import { setHidden } from '../utils/hidden';
+import { MissingPackageError, optionalImport } from '../utils/optional-import';
 import type { MCPOAuthOptions } from './oauth';
 
 /**
@@ -60,6 +62,85 @@ class SSETransport extends HTTPStreamingTransport {
   }
 }
 
+/** The SDK's own cannot send headers, and says nothing useful when it fails. */
+class WebSocketTransport implements Transport {
+  onclose?: Transport['onclose'];
+  onerror?: Transport['onerror'];
+  onmessage?: Transport['onmessage'];
+  private declare socket: any;
+  private declare readonly headers: Record<string, string>;
+  private closed = false;
+
+  constructor(private readonly Socket: any, private readonly url: string, headers: Record<string, string>) {
+    setHidden(this, { Socket, headers, socket: undefined });
+  }
+
+  async start(): Promise<void> {
+    try {
+      await this.open(['mcp']);
+    } catch (error) {
+      // The Python SDK's server insists on the subprotocol; some others do not know it.
+      if (this.closed || !/subprotocol/.test((error as Error).message)) throw error;
+      await this.open([]);
+    }
+  }
+
+  private open(protocols: string[]): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const socket = this.socket = new this.Socket(this.url, protocols, { headers: this.headers });
+      let opened = false;
+      socket.on('open', () => (opened = true, resolve()));
+      socket.on('error', (error: Error) => opened ? this.onerror?.(error) : reject(error));
+      socket.on('close', () => opened ? this.end() : reject(new Error('WebSocket connection closed')));
+      socket.on('message', (data: unknown) => {
+        let message;
+        try {
+          message = JSON.parse(String(data));
+        } catch (error) {
+          return this.onerror?.(error as Error);
+        }
+        this.onmessage?.(message);
+      });
+    });
+  }
+
+  private end(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.onclose?.();
+  }
+
+  async send(message: unknown): Promise<void> {
+    if (this.closed || !this.socket) throw new Error('WebSocket connection closed');
+    await new Promise<void>((resolve, reject) => this.socket.send(JSON.stringify(message), (error?: Error) => error ? reject(error) : resolve()));
+  }
+
+  async close(): Promise<void> {
+    const { socket } = this;
+    socket?.close();
+    // A server that does not answer must not keep the program running.
+    setTimeout(() => socket?.terminate(), 1000).unref?.();
+    this.end();
+  }
+}
+
+/** The `ws` package, or undefined where only the WebSocket of the platform is there. */
+async function loadWs(): Promise<any> {
+  if (typeof process === 'undefined' || !process.versions?.node) return undefined;
+  if (process.env.NEXT_RUNTIME === 'edge') {
+    return undefined;
+  } else {
+    try {
+      // @ts-ignore - optional dependency
+      const ws: any = await optionalImport('ws', () => import('ws'), { neededBy: 'The MCP WebSocket transport' });
+      return ws.default ?? ws.WebSocket;
+    } catch (error) {
+      if (error instanceof MissingPackageError && typeof (globalThis as any).WebSocket === 'function') return undefined;
+      throw error;
+    }
+  }
+}
+
 /** Build a transport of the MCP SDK. */
 export async function createTransport(target: MCPTarget): Promise<Transport> {
   switch (target.type) {
@@ -85,8 +166,14 @@ export async function createTransport(target: MCPTarget): Promise<Transport> {
     }
     case 'websocket': {
       if (!target.url) throw new Error('Server URL is required for WebSocket transport');
-      if (Object.keys(target.headers ?? {}).length > 0 || target.authProvider || target.oauth) {
-        throw new Error('The WebSocket transport cannot send headers or tokens. Use `http` for a server that needs them.');
+      if (target.oauth) throw new Error('The WebSocket transport cannot sign in. Use `http`, or send a token in `headers`.');
+      const { authProvider: provider } = target;
+      const token = provider && ('tokens' in provider ? (await provider.tokens())?.access_token : await provider.getAccessToken());
+      const headers = { ...(token ? { Authorization: `Bearer ${token}` } : {}), ...target.headers };
+      const Socket = await loadWs();
+      if (Socket) return new WebSocketTransport(Socket, target.url, headers);
+      if (Object.keys(headers).length > 0) {
+        throw new Error('The WebSocket transport cannot send headers or tokens without Node.js and the `ws` package. Use `http` for a server that needs them.');
       }
       const { WebSocketClientTransport } = await import('@modelcontextprotocol/sdk/client/websocket.js');
       return new WebSocketClientTransport(new URL(target.url)) as Transport;
