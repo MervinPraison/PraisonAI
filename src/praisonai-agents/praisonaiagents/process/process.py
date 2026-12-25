@@ -125,55 +125,110 @@ class Process:
         that only leads back to this task is not a branch: it would never end.
         """
         name, *siblings = current_task.next_tasks
-        if not self._picks_one(current_task):
+        if siblings and not self._picks_one(current_task):
+            routes = self._routes(choices=False)
             for sibling in map(self._task_by_name, siblings):
                 if sibling and sibling.name not in pending and sibling is not current_task and (
-                        not self._leads_to(sibling.name, current_task.name, choices=False)):
+                        not self._leads_to(routes, sibling.name, current_task.name)):
                     sibling.status = "not started"
                     pending.append(sibling.name)
         return self._task_by_name(name)
 
-    def _wait_for_branches(self, current_task, task, pending):
+    def _wait_for_branches(self, task, pending):
         """``task``, or first a pending branch that also leads to it: a join runs last."""
-        waiting = next((name for name in pending if name != task.name
-                        and self._leads_to(name, task.name, skip=current_task)), None)
-        if waiting:
-            if task.name not in pending:
-                task.status = "not started"
-                pending.append(task.name)
-            task = self._task_by_name(waiting)
-        if task.name in pending:
-            pending.remove(task.name)
+        others = [name for name in pending if name != task.name]
+        if others:
+            routes = self._forward_routes()
+            if any(self._leads_to(routes, name, task.name) for name in others):
+                if len(others) == len(pending):
+                    task.status = "not started"
+                    pending.append(task.name)
+                return self._next_pending(pending)
+        pending[:] = others
         return task
 
     def _next_pending(self, pending):
-        """The next branch still owed a turn, or None."""
+        """The next branch still owed a turn, or None. One that another branch leads to waits."""
         while pending:
-            task = self._task_by_name(pending.pop(0))
+            routes = self._forward_routes() if len(pending) > 1 else {}
+            name = next(name for name in pending if not any(
+                self._leads_to(routes, other, name) for other in pending if other != name))
+            pending.remove(name)
+            task = self._task_by_name(name)
             if task.status == "not started":
                 return task
+        return None
+
+    def _unfinished_loop(self, current_task):
+        """What the loop of ``current_task`` still has to run: a row, or the route of its condition."""
+        for loop in self.tasks.values() if current_task else ():
+            if loop.task_type == "loop" and loop.status != "completed" and getattr(loop, "_subtasks_created", False) and (
+                    current_task is loop or current_task.name.startswith(loop.name + "_")):
+                rows = [t for t in self.tasks.values() if t.name.startswith(loop.name + "_")]
+                row = next((t for t in rows if t.status == "not started"), None)
+                if row or (loop.condition and rows and all(t.status == "completed" for t in rows)):
+                    return row or loop
         return None
 
     @staticmethod
     def _picks_one(task):
         return task.task_type in ("decision", "loop") or bool(task.condition)
 
-    def _leads_to(self, name, target, choices=True, skip=None):
-        """Whether the workflow can go from the task ``name`` to ``target``, not through ``skip``.
-
-        Without ``choices``, only along tasks that always go on to all their next_tasks.
-        """
-        seen, names = {getattr(skip, "name", None)}, [name]
-        while names:
-            task = self._task_by_name(names.pop())
-            if task and task.name not in seen and (choices or not self._picks_one(task)):
-                seen.add(task.name)
-                following = list(task.next_tasks)
+    def _routes(self, choices=True):
+        """The names each task can go on to. Without ``choices``, only where it always goes to all of them."""
+        routes = {}
+        for task in self.tasks.values():
+            if task.name in routes:
+                continue  # a name means the first task that has it
+            following = routes[task.name] = []
+            if choices or not (self._picks_one(task) or self._has_when_routing(task)):
+                following += task.next_tasks or []
+            if choices:
                 for route in task.condition.values() if isinstance(task.condition, dict) else ():
                     following += route if isinstance(route, list) else [route]
-                if target in following:
+                following += [task.then_task, task.else_task]
+        return {name: [n for n in following if n in routes] for name, following in routes.items()}
+
+    def _forward_routes(self):
+        """:meth:`_routes` without those that lead back, such as a retry, so that it has no cycle."""
+        rank = {}
+        starts = [t.name for t in sorted(self.tasks.values(), key=lambda t: not t.is_start)]
+        # The first pass ranks tasks by the routes that are always taken. Where a workflow
+        # enters a retry loop at two places, this tells the retry from the way forward.
+        for choices in (False, True):
+            routes, forward, done = self._routes(choices), {}, {}
+            for start in starts:
+                path = [start]
+                while path:
+                    name = path[-1]
+                    if name not in forward:
+                        forward[name] = []
+                        routes[name] = iter(sorted(
+                            routes[name], key=lambda n: -rank[n]) if choices else routes[name][::-1])
+                    for following in routes[name]:
+                        if following not in done and following in forward:
+                            continue  # still on the path: it leads back
+                        forward[name].append(following)
+                        if following not in done:
+                            path.append(following)
+                            break
+                    else:
+                        done.setdefault(name, len(done))
+                        path.pop()
+            rank = done
+        return forward
+
+    @staticmethod
+    def _leads_to(routes, name, target):
+        """Whether ``routes`` go from the task ``name`` to ``target``."""
+        seen, names = set(), [name]
+        while names:
+            name = names.pop()
+            if name not in seen:
+                seen.add(name)
+                if target in routes[name]:
                     return True
-                names += following
+                names += routes[name]
         return False
 
     def _hierarchical_excluded_task_ids(self):
@@ -1008,6 +1063,9 @@ Subtask: {st.name}
                                 next_task.status = "not started"  # Reset status to allow execution
                                 logger.debug(f"Routing to {next_task.name} based on decision: {decision_str}")
                                 await self._set_workflow_finished(False)
+                                if pending:
+                                    current_task = self._wait_for_branches(next_task, pending)
+                                    continue
                                 current_task = next_task
                                 # Ensure the task is yielded for execution
                                 if current_task.id not in visited_tasks:
@@ -1173,8 +1231,8 @@ Subtask: {st.name}
                         await self._set_workflow_finished(False)
                     logger.debug(f"Following next_tasks to {next_task.name}")
 
-            current_task = (self._wait_for_branches(current_task, next_task, pending) if next_task
-                            else self._next_pending(pending))
+            current_task = (self._wait_for_branches(next_task, pending) if next_task else
+                            self._unfinished_loop(current_task) or self._next_pending(pending))
             if not current_task and not when_routing_exhausted:
                 current_task = self._find_next_not_started_task() # General fallback if no next task in workflow
 
@@ -1714,6 +1772,9 @@ Subtask: {st.name}
                                 next_task.status = "not started"  # Reset status to allow execution
                                 logger.debug(f"Routing to {next_task.name} based on decision: {decision_str}")
                                 self._set_workflow_finished_sync(False)
+                                if pending:
+                                    current_task = self._wait_for_branches(next_task, pending)
+                                    continue
                                 current_task = next_task
                                 # Ensure the task is yielded for execution
                                 if current_task.id not in visited_tasks:
@@ -1870,8 +1931,8 @@ Subtask: {st.name}
                         self._set_workflow_finished_sync(False)
                     logger.debug(f"Following next_tasks to {next_task.name}")
 
-            current_task = (self._wait_for_branches(current_task, next_task, pending) if next_task
-                            else self._next_pending(pending))
+            current_task = (self._wait_for_branches(next_task, pending) if next_task else
+                            self._unfinished_loop(current_task) or self._next_pending(pending))
             if not current_task and not when_routing_exhausted:
                 current_task = self._find_next_not_started_task() # General fallback if no next task in workflow
 

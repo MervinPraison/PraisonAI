@@ -93,6 +93,74 @@ def test_a_decision_in_one_branch_waits_for_the_other_branch(run, is_async):
 
 
 @pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("specs, order", [
+    pytest.param([
+        ("start", {"is_start": True, "next_tasks": ["left", "right"]}),
+        ("left", {"next_tasks": ["join"]}),
+        ("right", {"next_tasks": ["leaf", "late"]}),
+        ("leaf", {}),
+        ("late", {"next_tasks": ["join"]}),
+        ("join", {}),
+    ], ["start", "left", "right", "leaf", "late", "join"], id="fork in a branch"),
+    pytest.param([
+        ("start", {"is_start": True, "next_tasks": ["left", "right"]}),
+        ("left", {"next_tasks": ["join"]}),
+        ("right", {"then_task": "late", "else_task": "late"}),
+        ("late", {"next_tasks": ["join"]}),
+        ("join", {}),
+    ], ["start", "left", "right", "late", "join"], id="when routing in a branch"),
+    pytest.param([
+        ("start", {"is_start": True, "next_tasks": ["draft", "check"]}),
+        ("draft", {"next_tasks": ["check"]}),
+        ("check", {"task_type": "decision", "condition": {"retry": ["draft"], "ok": ["publish"]}}),
+        ("publish", {}),
+    ], ["start", "draft", "check", "publish"], id="fork into a retry loop"),
+    pytest.param([
+        ("start", {"is_start": True, "next_tasks": ["check", "draft"]}),
+        ("draft", {"next_tasks": ["check"]}),
+        ("check", {"task_type": "decision", "condition": {"retry": ["draft"], "ok": ["publish"]}}),
+        ("publish", {}),
+    ], ["start", "draft", "check", "publish"], id="fork into a retry loop, check first"),
+])
+def test_a_join_waits_for_every_branch_that_can_reach_it(run, is_async, specs, order):
+    _, prompts = run(is_async, *specs)
+    assert list(prompts) == order
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("other, order", [
+    ({}, ["start", "sum", "other"]),
+    ({"next_tasks": ["sum"]}, ["start", "other", "sum"]),
+])
+def test_a_loop_in_a_branch_follows_its_condition(monkeypatch, tmp_path, is_async, other, order):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "rows.csv").write_text("one\ntwo\n")
+    agent, ran = Agent(name="A", instructions="x", llm="gpt-4o-mini", output="silent", rules=False), []
+    agent.chat = lambda prompt, *a, **k: "ok"
+
+    async def achat(prompt, *args, **kwargs):
+        return "ok"
+
+    agent.achat = achat
+
+    def task(name, **options):
+        return Task(name=name, description=name, agent=agent, on_task_complete=lambda out: ran.append(name), **options)
+
+    tasks = [
+        task("start", is_start=True, next_tasks=["rows", "other"]),
+        Task(name="rows", description="row", agent=agent, task_type="loop", input_file="rows.csv",
+             condition={"done": ["sum"]}),
+        task("sum"),
+        task("other", **other),
+    ]
+    team = AgentTeam(agents=[agent], tasks=tasks, process="workflow", output="silent")
+    asyncio.run(team.astart()) if is_async else team.start()
+    assert ran == order
+    assert [t.status for t in team.tasks.values() if t.name.startswith("rows_")] == ["completed"] * 2
+
+
+@pytest.mark.parametrize("is_async", [False, True])
 def test_two_tasks_with_one_name_both_run(monkeypatch, tmp_path, caplog, is_async):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     monkeypatch.chdir(tmp_path)

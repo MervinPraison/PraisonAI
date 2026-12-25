@@ -361,6 +361,8 @@ class ExecutionMixin:
         return result
 
     async def _aexecute_run_prompt(self, prompt, **kwargs):
+        if self.planning:
+            kwargs.pop("show_progress", None)  # start() takes it; async planning prints no panels
         # Initial async parity covers planning with the Agent's native model.
         if (
             self.planning
@@ -562,7 +564,7 @@ class ExecutionMixin:
 
         def _execute():
             if self.planning:
-                _result = self._start_with_planning(prompt, show_progress=False, **kwargs)
+                _result = self._start_with_planning(prompt, **{"show_progress": False, **kwargs})
             else:
                 _result = self.chat(prompt, **kwargs)
             # Auto-save session if enabled
@@ -1340,7 +1342,7 @@ Write the complete compiled report:"""
             # Check if planning mode is enabled
             if self.planning:
                 result = self._start_with_planning(
-                    prompt, show_progress=self._shows_plan(output_override), **kwargs)
+                    prompt, **{"show_progress": self._shows_plan(output_override), **kwargs})
             elif stream_requested:
                 # Return a generator for streaming response
                 if kwargs.get('output_pydantic') or kwargs.get('output_json'):

@@ -147,6 +147,20 @@ def test_start_prints_the_plan_unless_the_output_is_quiet(capsys, agent_output, 
         assert out == ""
 
 
+@pytest.mark.parametrize("method, default", [("start", True), ("run", False)])
+def test_show_progress_of_the_call_decides(capsys, method, default):
+    for options, shown in (({}, default), ({"show_progress": False}, False), ({"show_progress": True}, True)):
+        assert getattr(_agent(lambda prompt, **kwargs: "ok"), method)("do it", **options) == "ok"
+        assert ("Generated Plan" in capsys.readouterr().out) is shown
+
+
+@pytest.mark.parametrize("method", ["arun", "astart"])
+def test_async_planning_accepts_show_progress(method):
+    agent, requests = _scripted(["one", "two", "three", "summary"])
+    assert asyncio.run(getattr(agent, method)("do it", stream=False, show_progress=False)) == "summary"
+    assert len(requests) == 5
+
+
 class _Report(BaseModel):
     title: str
 
