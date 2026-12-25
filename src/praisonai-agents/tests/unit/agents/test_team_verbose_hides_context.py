@@ -66,6 +66,16 @@ def test_team_context_reaches_the_model_and_not_the_screen(model, capsys, use_as
     assert seen and all("ZEBRA-7" in message for message in seen)
 
 
+@pytest.mark.parametrize("use_async", [False, True])
+def test_the_screen_shows_the_task_with_its_variables_filled_in(model, capsys, use_async):
+    agent = Agent(name="A", instructions="Answer.", model="gpt-4o-mini", output="verbose")
+    task = Task(name="t", description="Name the {{kind}}", expected_output="a word",
+                agent=agent, async_execution=use_async)
+    team = AgentTeam(agents=[agent], tasks=[task], variables={"kind": "otter"})
+    asyncio.run(team.astart()) if use_async else team.start()
+    assert "📝 Name the otter" in capsys.readouterr().out
+
+
 def test_async_display_shows_the_task_words_too(capsys):
     asyncio.run(display.adisplay_interaction(
         "built prompt ZEBRA-7", "ok", task_description="Name the animal"))

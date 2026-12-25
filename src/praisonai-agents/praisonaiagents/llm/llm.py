@@ -5630,7 +5630,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             # If we've exhausted reflection attempts
             if verbose and not interaction_displayed:
                 _get_display_functions()['display_interaction'](prompt, response_text, markdown=markdown,
-                                 generation_time=time.time() - start_time, console=self.console)
+                                 generation_time=time.time() - start_time, console=self.console,
+                                 task_name=task_name, task_description=task_description, task_id=task_id)
                 interaction_displayed = True
             return _prepare_return_value(response_text)
 
