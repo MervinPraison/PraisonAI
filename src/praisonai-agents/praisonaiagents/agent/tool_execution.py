@@ -1877,17 +1877,14 @@ class ToolExecutionMixin:
 
         blocked_result = None
         try:
-            # Check for steering messages before tool execution
+            # A high-priority steering note stops the call and is answered as its result
             _refusal = None
-            if hasattr(self, '_check_steering_messages'):
+            if hasattr(self, '_take_interrupting_note'):
                 try:
-                    steering_msg = self._check_steering_messages()
+                    steering_msg = self._take_interrupting_note()
                     if steering_msg:
-                        # Check if steering message indicates interruption priority
-                        # (SteeringMixin formats HIGH/URGENT as "[URGENT USER GUIDANCE]" and INTERRUPT as "[INTERRUPT USER GUIDANCE]")
-                        if "[URGENT USER GUIDANCE]" in steering_msg or "[INTERRUPT USER GUIDANCE]" in steering_msg:
-                            logger.info(f"Tool {function_name} execution interrupted by high-priority steering")
-                            _refusal = f"Tool execution interrupted by user guidance: {steering_msg}"
+                        logger.info(f"Tool {function_name} execution interrupted by high-priority steering")
+                        _refusal = f"Tool execution interrupted by user guidance: {steering_msg}"
                 except Exception as e:
                     logger.warning(f"Steering check failed, continuing with tool execution: {e}")
             if _refusal is not None:

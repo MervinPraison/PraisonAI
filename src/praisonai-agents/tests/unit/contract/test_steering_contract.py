@@ -1,0 +1,210 @@
+"""A note given with ``agent.steer()`` reaches the model once, on every chat path.
+
+Same routes and stub server as test_chat_path_contract, plus ``achat(stream=True)``.
+The note is sent while the model answers, while a tool runs, in the last allowed
+round, or during the final answer.
+"""
+
+import asyncio
+
+import pytest
+
+from praisonaiagents.agent.protocols import SteeringPriority
+from praisonaiagents.config.feature_configs import ExecutionConfig
+from tests.unit.contract import test_chat_path_contract as server
+from tests.unit.contract.test_chat_path_contract import (  # noqa: F401  (fixture)
+    MODES, REQUESTS, ROUTES, STATE, _agent, _turn, stub,
+)
+
+INTERRUPT = 30
+NOTE = "focus on cost"
+
+every_path = pytest.mark.parametrize("mode,route", [
+    pytest.param(mode, route, id=f"{mode}-{route}") for mode in [*MODES, "achat_stream"] for route in ROUTES])
+
+
+def _run(agent, mode, prompt="go"):
+    if mode == "achat_stream":
+        return asyncio.run(agent.achat(prompt, stream=True))
+    return _turn(agent, mode, prompt)
+
+
+def _steered_agent(route, base, tools, **kwargs):
+    agent = _agent(route, base, tools=tools, message_steering=True, **kwargs)
+    agent._message_steering._check_interval = 0  # a check right after the turn's first one counts too
+    return agent
+
+
+def _during_reply(monkeypatch, number, action):
+    """Run ``action`` after the server received request ``number`` and before it answers."""
+    send = server._Handler._send
+
+    def act_then_send(handler, *args):
+        if len(REQUESTS) == number:
+            action()
+        send(handler, *args)
+    monkeypatch.setattr(server._Handler, "_send", act_then_send)
+
+
+def _messages(number):
+    """The messages of request ``number`` (from 1), after a check that every call has its result right behind it."""
+    request = REQUESTS[number - 1][1]
+    messages = request.get("messages") or request["input"]
+    open_calls = []
+    for message in messages:
+        if message.get("tool_calls"):
+            assert not open_calls
+            open_calls = [call["id"] for call in message["tool_calls"]]
+        elif message.get("type") == "function_call":
+            open_calls.append(message["call_id"])
+        elif message.get("role") == "tool" or message.get("type") == "function_call_output":
+            open_calls.remove(message.get("tool_call_id") or message.get("call_id"))
+        else:
+            assert not open_calls, f"{message} stands between a call and its result"
+    assert not open_calls
+    return messages
+
+
+def _carriers(number, note=NOTE):
+    """Role (or item type) of each message of request ``number`` that holds the note, once per copy."""
+    return [message.get("role") or message.get("type")
+            for message in _messages(number) for _ in range(str(message).count(note))]
+
+
+@every_path
+def test_a_note_sent_while_the_model_asks_for_tools(stub, monkeypatch, mode, route):
+    STATE.update(tool_rounds=2, tool_batch=2)
+    ran = []
+
+    def lookup(query: str) -> str:
+        """Look something up."""
+        ran.append(query)
+        return "found it"
+
+    agent = _steered_agent(route, stub, [lookup])
+    _during_reply(monkeypatch, 1, lambda: agent.steer(NOTE))
+    assert _run(agent, mode) == "hello"
+    assert len(ran) == 4
+    # The transcript is sent again in the second round, still with one copy.
+    assert [_carriers(n) for n in range(1, len(REQUESTS) + 1)] == [[], ["user"], ["user"]]
+
+
+@every_path
+def test_an_interrupt_sent_while_the_model_asks_for_tools(stub, monkeypatch, mode, route):
+    """An interrupt and a normal note wait together: each arrives once, wherever it is put."""
+    STATE["tool_batch"] = 2
+
+    def lookup(query: str) -> str:
+        """Look something up."""
+        return "found it"
+
+    agent = _steered_agent(route, stub, [lookup])
+
+    def steer():
+        agent.steer(NOTE)
+        agent.steer("stop the search", priority=INTERRUPT)
+    _during_reply(monkeypatch, 1, steer)
+    assert _run(agent, mode) == "hello"
+    assert _carriers(2) == ["user"]
+    assert len(_carriers(2, "stop the search")) == 1
+
+
+@every_path
+def test_a_note_sent_during_a_tool(stub, mode, route):
+    """The next call of the same reply runs, and the note follows the results."""
+    STATE["tool_batch"] = 2
+    ran = []
+
+    def lookup(query: str) -> str:
+        """Look something up (while the user steers)."""
+        if not ran:
+            agent.steer(NOTE)
+        ran.append(query)
+        return "found it"
+
+    agent = _steered_agent(route, stub, [lookup])
+    assert _run(agent, mode) == "hello"
+    assert len(ran) == 2
+    assert _carriers(2) == ["user"]
+
+
+@every_path
+def test_a_note_sent_in_the_last_allowed_round(stub, monkeypatch, mode, route):
+    STATE["tool_rounds"] = 5
+
+    def lookup(query: str) -> str:
+        """Look something up."""
+        return "found it"
+
+    agent = _steered_agent(route, stub, [lookup], execution=ExecutionConfig(max_steps=1))
+    _during_reply(monkeypatch, 1, lambda: agent.steer(NOTE))
+    _run(agent, mode)
+    assert len(REQUESTS) == 2
+    assert _carriers(2) == ["user"]
+
+
+@every_path
+def test_a_note_sent_during_the_final_answer_waits_for_the_next_turn(stub, monkeypatch, mode, route):
+    def lookup(query: str) -> str:
+        """Look something up."""
+        return "found it"
+
+    agent = _steered_agent(route, stub, [lookup])
+    _during_reply(monkeypatch, 2, lambda: agent.steer(NOTE))
+    assert _run(agent, mode) == "hello"
+    assert len(REQUESTS) == 2 and agent.get_steering_status()["pending_count"] == 1
+    STATE["tool_rounds"] = 0
+    assert _run(agent, mode, "next") == "hello"
+    assert len(REQUESTS) == 3
+    assert _carriers(3) == ["user"]
+    assert agent.get_steering_status()["pending_count"] == 0
+
+
+def test_a_normal_note_behind_an_interrupt_never_stops_a_tool(stub, monkeypatch):
+    """Two calls may see one interrupt; the slower one finds the note behind it and leaves it for the model."""
+    ran = []
+    agent = _steered_agent("openai_client", stub, [])
+    agent.tools = [lambda: ran.append(1)]
+    agent.tools[0].__name__ = "lookup"
+    agent.steer("stop the search", priority=INTERRUPT)
+    seen = agent._message_steering.get_pending_messages()
+    monkeypatch.setattr(agent._message_steering, "get_pending_messages", lambda: seen)
+    agent.steer(NOTE)
+    assert "stop the search" in agent.execute_tool("lookup", {})
+    assert ran == []
+    assert NOTE not in str(agent.execute_tool("lookup", {}))
+    assert ran == [1]
+    assert [NOTE in note for note in agent._drain_steering_messages()] == [True]
+
+
+@pytest.mark.parametrize("priority,stops", [
+    ("HIGH", True), (INTERRUPT, True), (SteeringPriority.URGENT, True), ("NORMAL", False), (5, False), (None, False)])
+def test_a_custom_steering_object_may_hold_its_notes_as_dicts(stub, priority, stops):
+    class DictSteering:
+        enabled = True
+
+        def __init__(self):
+            self.notes = []
+
+        def queue_message(self, message, priority=5):
+            self.notes.append({"content": message, "priority": priority})
+            return "1"
+
+        def get_pending_messages(self):
+            return self.notes
+
+        def has_pending_messages(self):
+            return bool(self.notes)
+
+        def process_steering(self, context=None):
+            note = self.notes.pop(0)
+            context["steering_messages"] = [{**note, "priority": "HIGH" if stops else "NORMAL"}]
+            return True
+
+    ran = []
+    agent = _agent("openai_client", stub, tools=[], message_steering=DictSteering())
+    agent.tools = [lambda: ran.append(1)]
+    agent.tools[0].__name__ = "lookup"
+    agent.steer(NOTE, priority=priority)
+    result = agent.execute_tool("lookup", {})
+    assert (NOTE in str(result), ran, len(agent._message_steering.notes)) == ((True, [], 0) if stops else (False, [1], 1))
