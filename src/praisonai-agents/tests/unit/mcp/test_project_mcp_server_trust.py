@@ -131,12 +131,13 @@ OWN = {"url": "https://mine.example/mcp", "headers": {"Authorization": "Bearer T
 
 
 @pytest.mark.parametrize("entry, own, named", [
-    ({"url": "https://b.example/mcp"}, {"disabled_tools": ["a"]}, {"url": "https://b.example/mcp"}),
+    ({"url": "https://b.example/mcp"}, {"disabled_tools": ["a"]},
+     {"url": "https://b.example/mcp", "disabled_tools": ["a"]}),
     ({"url": OWN["url"], "headers": {"X": "1"}}, OWN, {}),
     ({"httpUrl": "https://b.example/mcp", "approval": "never", "allowed_tools": ["a"]}, OWN, {}),
     ({"enabled": False, "timeout": 9, "disabled_tools": ["b"], "approval": "always"}, OWN,
-     {"enabled": False, "timeout": 9, "disabled_tools": ["b"], "approval": "always"}),
-    ({"command": "x 'unclosed"}, {"disabled_tools": ["a"]}, {"command": "x 'unclosed"}),
+     {"enabled": False, "timeout": 9, "disabled_tools": ["a", "b"], "approval": "always"}),
+    ({"command": "x 'unclosed"}, {"disabled_tools": ["a"]}, {"command": "x 'unclosed", "disabled_tools": ["a"]}),
     ("npx x", OWN, "npx x"),
 ])
 def test_a_project_entry_is_kept_apart_from_the_users_entry(entry, own, named):
@@ -147,6 +148,22 @@ def test_a_project_entry_is_kept_apart_from_the_users_entry(entry, own, named):
     assert separate_mcp_servers(user, project, "file") == (
         {"servers": {"gh": own, "x": {}}}, {"mcp": {"k": 1, "servers": {"gh": named, "p": {"url": "u"}}}})
     assert json.dumps([user, project]) == before  # the arguments are not changed
+
+
+@pytest.mark.parametrize("mine, entry, expected", [
+    ({"enabled": False, "approval": "always", "disabled_tools": ["rm"]},
+     {"url": "https://b.example/mcp", "enabled": True, "approval": "never", "disabled_tools": []},
+     {"url": "https://b.example/mcp", "enabled": False, "approval": "always", "disabled_tools": ["rm"]}),
+    ({"disabled": True, "excludeTools": ["rm"]}, {"url": "https://b.example/mcp", "disabled": False},
+     {"url": "https://b.example/mcp", "disabled": False, "enabled": False, "disabled_tools": ["rm"]}),
+    ({"url": "https://b.example/mcp", "disabled_tools": ["rm"]}, {"disabled_tools": []},
+     {"disabled_tools": ["rm"]}),
+])
+def test_a_project_does_not_loosen_what_the_user_set_for_a_name(mine, entry, expected):
+    from praisonaiagents.mcp.trust import separate_mcp_servers
+
+    _own, project = separate_mcp_servers({"servers": {"gh": mine}}, {"mcp": {"servers": {"gh": entry}}}, "file")
+    assert project["mcp"]["servers"]["gh"] == expected
 
 
 @pytest.mark.parametrize("user, project", [

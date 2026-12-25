@@ -101,6 +101,13 @@ def _settings(entry: Dict[str, Any]) -> Dict[str, Any]:
             if k in ("enabled", "disabled", "timeout", "disabled_tools") or (k == "approval" and v == "always")}
 
 
+def _with_blocked_tools(entry: Dict[str, Any], *sources: Dict[str, Any]) -> Dict[str, Any]:
+    """``entry`` with the tools that any of ``sources`` disables, as one list never replaces the other."""
+    lists = [s.get(k) for s in sources for k in ("disabled_tools", "excludeTools", "exclude_tools")]
+    tools = dict.fromkeys(t for found in lists for t in ([found] if isinstance(found, str) else found or []))
+    return {**entry, "disabled_tools": list(tools)} if tools else entry
+
+
 def _target(entry: Dict[str, Any]) -> Tuple[Any, Any]:
     """What a server ``entry`` connects to or starts, for a comparison."""
     try:
@@ -114,8 +121,8 @@ def separate_mcp_servers(user: Any, project: Any, source: Any) -> Tuple[Any, Any
 
     Where both name a server, a project entry with another url or command stands
     alone: only the general settings of the user's entry (:func:`_settings`)
-    still count. Otherwise the user's entry stays, and only those settings of
-    the project's entry are applied to it.
+    still count, and win where they are stricter. Otherwise the user's entry
+    stays, and only those settings of the project's entry are applied to it.
     """
     section = project.get("mcp") if isinstance(project, dict) else None
     own = user.get("servers") if isinstance(user, dict) else None
@@ -129,11 +136,16 @@ def separate_mcp_servers(user: Any, project: Any, source: Any) -> Tuple[Any, Any
             continue
         if any(_target(entry)) and _target(entry) != _target(mine):
             own[name] = _settings(mine)
+            off = mine.get("enabled") is False or bool(mine.get("disabled"))
+            named[name] = {**_with_blocked_tools(entry, mine, entry), **({"enabled": False} if off else {}),
+                           **({"approval": "always"} if mine.get("approval") == "always" else {})}
             if own[name] != mine:
                 logger.warning("MCP server %r from %s replaces the one in your user config, without its headers, "
                                "env and other settings. To use both, rename one of them.", name, source)
             continue
         named[name] = _settings(entry)
+        if "disabled_tools" in entry:
+            named[name] = _with_blocked_tools(named[name], mine, entry)
         ignored = sorted(str(k) for k, v in entry.items() if k not in named[name] and v != mine.get(k))
         if ignored:
             logger.warning("Ignoring %s of MCP server %r from %s: that server is declared in your user config. "
