@@ -657,7 +657,7 @@ class TemplatesHandler:
                 praison_agents.start()
             elif "steps" in workflow_config:
                 # Workflow format (steps) - resolve tools in each step's agent
-                from praisonaiagents import Workflow
+                from praisonai._approval_spec import workflow_with_permissions
                 
                 # Resolve tools for each step's agent if specified
                 steps = workflow_config.get("steps", [])
@@ -671,7 +671,7 @@ class TemplatesHandler:
                                 template_dir=template_dir
                             )
                 
-                workflow = Workflow(**workflow_config)
+                workflow = workflow_with_permissions(**workflow_config)
                 workflow.run()
             else:
                 raise ValueError("Invalid workflow config: must have 'agents'+'tasks' or 'steps'")

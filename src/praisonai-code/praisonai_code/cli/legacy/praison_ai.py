@@ -2293,6 +2293,7 @@ class PraisonAI:
         """
         import yaml
         from praisonaiagents import Agent, AgentTeam
+        from ..features._approval_bridge import attach_file_permissions
         
         # Determine the YAML file path
         yaml_file = None
@@ -2337,6 +2338,7 @@ class PraisonAI:
                     instructions=agent_config.get('instructions', ''),
                     llm=agent_config.get('llm', 'gpt-6-luna'), output="minimal"
                 )
+                attach_file_permissions(agent, agent_config, config)
                 agents_dict[agent_id] = agent
                 agents_list.append(agent)
                 print(f"  ✓ Loaded agent: {agent.name}")

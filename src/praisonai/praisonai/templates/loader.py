@@ -572,6 +572,7 @@ def create_agent_from_template(
     
     # Merge with kwargs
     final_config = {**agent_config, **agent_kwargs}
+    rules = {**agent_config, "permissions": final_config.pop("permissions", None)}
     
     # Import Agent lazily
     from praisonaiagents import Agent
@@ -580,7 +581,10 @@ def create_agent_from_template(
     if template.skills:
         final_config["skills"] = template.skills
     
-    return Agent(**final_config)
+    agent = Agent(**final_config)
+    from praisonai._approval_spec import attach_file_permissions
+    attach_file_permissions(agent, rules, agents_config or {})
+    return agent
 
 
 def create_workflow_from_template(
@@ -610,10 +614,9 @@ def create_workflow_from_template(
     # Merge with kwargs
     final_config = {**workflow_config, **workflow_kwargs}
     
-    # Import Workflow lazily
-    from praisonaiagents import Workflow
+    from praisonai._approval_spec import workflow_with_permissions
     
-    return Workflow(**final_config)
+    return workflow_with_permissions(**final_config)
 
 
 def create_agents_from_template(
@@ -646,4 +649,9 @@ def create_agents_from_template(
     # Merge with kwargs
     final_config = {**workflow_config, **agents_kwargs}
     
-    return AgentTeam(**final_config)
+    rules = {"permissions": final_config.pop("permissions", None)}
+    team = AgentTeam(**final_config)
+    from praisonai._approval_spec import attach_file_permissions
+    for agent in team.agents:
+        attach_file_permissions(agent, {}, rules)
+    return team

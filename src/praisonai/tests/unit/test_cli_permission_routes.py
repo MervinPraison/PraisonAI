@@ -362,7 +362,9 @@ def test_a_framework_without_rule_support_says_so_for_file_rules(monkeypatch, ca
 
     monkeypatch.setattr(PraisonAIAdapter, "SUPPORTED_YAML_FIELDS", frozenset({"llm"}))
     generator = AgentsGenerator("agents.yaml", "praisonai", [{"model": "m"}])
-    generator._prepare_for_run(yaml.safe_load(AGENTS + RULE))
+    with pytest.raises(ValueError, match=r"cannot enforce safety field\(s\) \['permissions'\]"):
+        generator._prepare_for_run(yaml.safe_load(AGENTS + RULE))
+    generator._prepare_for_run(yaml.safe_load(AGENTS + RULE.replace("deny", "allow")))
     assert "ignores YAML field(s) ['permissions']" in caplog.text
 
 
