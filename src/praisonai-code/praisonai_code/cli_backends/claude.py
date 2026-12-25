@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 
 # One event is one line, with a whole message or tool result in it. asyncio allows 64 KB.
 MAX_LINE_BYTES = 64 * 1024 * 1024
+_STDERR_TAIL_MAX_BYTES = 100_000
 
 try:
     from praisonaiagents import CliBackendProtocol, CliBackendConfig, CliSessionBinding, CliBackendResult, CliBackendDelta
@@ -80,6 +81,15 @@ DEFAULT_CONFIG = CliBackendConfig(
     serialize=True,
     timeout_ms=300_000
 )
+
+
+async def _read_stderr_tail(stream: asyncio.StreamReader) -> bytearray:
+    """Drain stderr without retaining more than the last diagnostic bytes."""
+    tail = bytearray()
+    while chunk := await stream.read(8192):
+        tail.extend(chunk)
+        del tail[:-_STDERR_TAIL_MAX_BYTES]
+    return tail
 
 
 class ClaudeCodeBackend:
@@ -219,7 +229,7 @@ class ClaudeCodeBackend:
             running.add(process)
             guard.enter_context(ends_with_program(process))
             # Read from the start: the CLI stops once the pipe is full.
-            errors = asyncio.ensure_future(process.stderr.read())
+            errors = asyncio.create_task(_read_stderr_tail(process.stderr))
             loop = asyncio.get_running_loop()
             deadline = loop.time() + self.config.timeout_ms / 1000
             
@@ -258,7 +268,7 @@ class ClaudeCodeBackend:
             if process.returncode != 0:
                 # A child that is still running may hold it
                 stderr = await asyncio.wait_for(errors, deadline - loop.time())
-                error_msg = stderr.decode() if stderr else f"Process exited {process.returncode}"
+                error_msg = stderr.decode(errors="replace") if stderr else f"Process exited {process.returncode}"
                 yield CliBackendDelta(
                     type="error",
                     content=f"Claude CLI error: {error_msg}",
@@ -286,8 +296,9 @@ class ClaudeCodeBackend:
             # An error, a cancellation, or a caller that stopped reading. The CLI may
             # have ended by itself, with a child that still holds its output.
             guard.close()
-            if errors:
+            if errors is not None:
                 errors.cancel()
+                await asyncio.gather(errors, return_exceptions=True)
             if process and not finished:
                 await end_async_process(process)
     

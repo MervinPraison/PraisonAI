@@ -133,7 +133,14 @@ async def test_a_claude_with_a_long_error_output_does_not_hang(child, exit_code)
     backend.config.timeout_ms = 30_000
     deltas = [delta async for delta in backend.stream("hi")]
     assert deltas[0].content == "ok"
-    assert [delta.content[-4:] for delta in deltas[1:]] == (["xwhy"] if exit_code else [])
+    if exit_code:
+        error, = deltas[1:]
+        assert error.type == "error"
+        message = error.content.removeprefix("Claude CLI error: ")
+        assert message.endswith("xwhy")
+        assert len(message) <= 100_000
+    else:
+        assert len(deltas) == 1
 
 
 @pytest.mark.asyncio
