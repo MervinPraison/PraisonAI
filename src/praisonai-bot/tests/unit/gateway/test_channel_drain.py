@@ -258,4 +258,4 @@ def test_telegram_turn_is_cut_when_the_drain_time_is_over(telegram_channel, how)
         return took, api.sent
 
     took, sent = asyncio.run(run())
-    assert took < 3 and sent == []
+    assert took < 3 and sent == [RESTART_NOTICE]

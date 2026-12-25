@@ -57,7 +57,7 @@ from ._commands import (
     build_custom_command_resolver,
 )
 from . import _automations
-from ._session import BotSessionManager
+from ._session import RESTART_NOTICE, BotSessionManager
 from ._debounce import ArrivalOrder, InboundDebouncer, should_debounce_inbound
 from ._album import (
     AlbumCoalescer,
@@ -1757,6 +1757,16 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
         )
         cut = 0 if done else max(1, self._session.running_turns())
         if cut:
+            # The turns that are cut get no answer, so their senders are told.
+            notices = [
+                asyncio.ensure_future(self._application.bot.send_message(chat, RESTART_NOTICE))
+                for chat in {chat for _, _, chat in self._session._run_origins.values()}
+            ]
+            if notices:
+                await asyncio.wait(notices, timeout=2)
+                for notice in notices:
+                    if not notice.cancel() and notice.exception():
+                        logger.warning("[telegram] Restart notice not sent: %s", notice.exception())
             stopping.cancel()
         await asyncio.gather(stopping, return_exceptions=True)
         return cut
