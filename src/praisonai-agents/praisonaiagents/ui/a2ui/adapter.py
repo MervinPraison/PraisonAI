@@ -10,6 +10,8 @@ from __future__ import annotations
 import importlib.util
 from typing import Any, Dict, List, Optional
 
+from praisonaiagents.ui.protocols import a2ui_mime_type_for, is_a2ui_mime_type
+
 
 _A2UI_INSTALL_HINT = (
     "A2UI support requires the optional dependency. "
@@ -39,7 +41,7 @@ class _LocalA2uiPart:
 
     def __init__(self, data: Dict[str, Any]) -> None:
         self.data = data
-        self.metadata = {"mimeType": "application/json+a2ui"}
+        self.metadata = {"mimeType": a2ui_mime_type_for(data.get("messages") or [data])}
         self.root = self
 
 
@@ -58,7 +60,7 @@ def _a2a_parts():
 
 
 def create_a2ui_part(a2ui_data: Dict[str, Any]) -> Any:
-    """Wrap A2UI payload for A2A transport (MIME: application/json+a2ui)."""
+    """Wrap A2UI payload for A2A transport."""
     parts = _a2a_parts()
     if parts is None:
         return _LocalA2uiPart(a2ui_data)
@@ -69,7 +71,7 @@ def is_a2ui_part(part: Any) -> bool:
     """Return True if an A2A part contains A2UI data."""
     root = getattr(part, "root", part)
     metadata = getattr(root, "metadata", None) or {}
-    if isinstance(metadata, dict) and metadata.get("mimeType") == "application/json+a2ui":
+    if isinstance(metadata, dict) and is_a2ui_mime_type(metadata.get("mimeType")):
         return True
     parts = _a2a_parts()
     if parts is None:

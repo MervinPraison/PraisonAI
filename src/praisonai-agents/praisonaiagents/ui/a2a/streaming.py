@@ -208,6 +208,11 @@ async def stream_agent_response(
             context_id=context_id,
             last_chunk=True,
         )
+        # As in message/send: a surface the agent sent goes out as A2UI data.
+        from praisonaiagents.ui.a2a.conversion import create_response_artifact
+        artifact_event.artifact = create_response_artifact(
+            response, chat_history=getattr(agent, "chat_history", None),
+        )
         if task_store is not None:
             task_store.add_to_history(
                 task_id, praisonai_to_a2a_message(response, task_id=task_id)

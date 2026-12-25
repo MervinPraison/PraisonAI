@@ -14,7 +14,7 @@ import json
 from typing import Any, Dict, List, Union
 
 from praisonaiagents.tools.decorator import tool
-from praisonaiagents.ui.protocols import A2UI_MIME_TYPE
+from praisonaiagents.ui.protocols import a2ui_mime_type_for
 
 
 def _unwrap_messages(messages: Union[List[Dict[str, Any]], Dict[str, Any], str]) -> List[Dict[str, Any]]:
@@ -57,10 +57,10 @@ def send_a2ui_messages(messages: Union[List[Dict[str, Any]], Dict[str, Any], str
 
     part = create_a2ui_part({"messages": messages})
     data = getattr(getattr(part, "root", part), "data", messages)
-    metadata = getattr(getattr(part, "root", part), "metadata", {}) or {}
 
     return {
-        "mime_type": metadata.get("mimeType", A2UI_MIME_TYPE),
+        # Not the SDK's value: it differs between releases for the same messages.
+        "mime_type": a2ui_mime_type_for(messages),
         "messages": messages,
         "a2ui_part": data,
     }
