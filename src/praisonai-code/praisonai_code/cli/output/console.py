@@ -152,6 +152,9 @@ class OutputController:
         self.run_id = run_id
         self.trace_id = trace_id
         self._events: List[StreamEvent] = []
+        # Where NDJSON events go; None follows sys.stdout. Set while other
+        # output on stdout is redirected, so events keep the real one.
+        self.event_stream = None
         self._console = None
     
     @property
@@ -331,7 +334,7 @@ class OutputController:
         self._events.append(event)
         
         if self.mode == OutputMode.STREAM_JSON:
-            print(event.to_json(), flush=True)
+            print(event.to_json(), file=self.event_stream, flush=True)
     
     def emit_start(self, message: Optional[str] = None, data: Optional[Dict[str, Any]] = None) -> None:
         """Emit a start event.

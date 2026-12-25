@@ -75,7 +75,8 @@ _SHELL_TOOLS = frozenset({
 # NOTE: ``apply_patch`` is deliberately absent. It takes ``patch`` (multi-file
 # patch text), not a single path, so there is no stable path to pin a scoped
 # grant to — it falls through to ``tool:apply_patch:<args-hash>`` rather than a misleading
-# ``edit:<...>`` target that could silently cover unrelated files on reuse.
+# ``edit:<...>`` target that could silently cover unrelated files on reuse. Rules that
+# deny or ask about one of its files count through :func:`patch_targets`.
 _FILE_TOOL_PREFIXES: Dict[str, str] = {
     "edit_file": "edit",
     "acp_edit_file": "edit",
@@ -103,7 +104,7 @@ READ_CONTENT_TOOLS = frozenset({
     "grep", "grep_search", "grep_count", "search_files",
     "ast_grep_search", "ast_grep_scan",
 })
-_READ_LISTING_TOOLS = frozenset({
+READ_LISTING_TOOLS = frozenset({
     "list_files", "code_list_files", "list_directory", "list_skill_scripts",
     "glob", "glob_search", "glob_files", "get_file_info", "copy_file", "move_file",
 })
@@ -117,6 +118,19 @@ _READ_NAME_KEYS = ("glob", "include", "include_patterns", "file_pattern")
 _READ_ROOT_KEYS = ("workspace_root", "workspace")
 
 
+def bare_argument_name(name: Any) -> str:
+    """An argument name without the spaces and ``=`` a model may add: ``command=`` is ``command``."""
+    name = str(name)
+    while name != (name := name.strip().rstrip("=")):
+        pass  # so that cleaning a name twice gives the same name
+    return name
+
+
+def fold_argument_names(arguments: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """*arguments* under their bare names in lower case, to look one up as dispatch does."""
+    return {bare_argument_name(k).lower(): v for k, v in (arguments or {}).items()}
+
+
 def read_tool_paths(
     tool_name: str, arguments: Optional[Dict[str, Any]] = None, root: Optional[str] = None
 ) -> Optional[List[str]]:
@@ -126,10 +140,10 @@ def read_tool_paths(
     are ignored). A call without a path reads the current directory. A workspace
     argument, or the tool's own workspace *root*, adds each path as seen from there.
     """
-    if tool_name not in READ_CONTENT_TOOLS and tool_name not in _READ_LISTING_TOOLS \
+    if tool_name not in READ_CONTENT_TOOLS and tool_name not in READ_LISTING_TOOLS \
             and not str(tool_name).startswith("lsp_"):
         return None
-    args = {str(k).strip().rstrip("=").strip().lower(): v for k, v in (arguments or {}).items()}
+    args = fold_argument_names(arguments)
 
     def _flatten(value: Any, keys=_READ_PATH_KEYS) -> List[str]:
         if isinstance(value, str) and value.lstrip().startswith("["):
@@ -159,7 +173,7 @@ def read_tool_paths(
 
 def _texts(arguments: Optional[Dict[str, Any]], keys: Tuple[str, ...]) -> List[str]:
     """The different texts passed under *keys*, in that order. Capitals and a trailing ``=`` do not count."""
-    given = [(str(k).strip().rstrip("=").strip().lower(), v.strip())
+    given = [(bare_argument_name(k).lower(), v.strip())
              for k, v in (arguments or {}).items() if isinstance(v, str) and v.strip()]
     return list(dict.fromkeys(v for key in keys for k, v in given if k == key))
 
@@ -219,9 +233,50 @@ def build_permission_target(
     return build_call_target(tool_name, args)
 
 
+def target_prefixes(tool_name: str) -> tuple:
+    """Prefixes of the argument targets that rules use for *tool_name* (``("bash:",)``)."""
+    if tool_name in _SHELL_TOOLS:
+        return ("bash:",)
+    if tool_name in _FILE_TOOL_PREFIXES:
+        return (f"{_FILE_TOOL_PREFIXES[tool_name]}:",)
+    if read_tool_paths(tool_name) is None:
+        return ()
+    return ("read:", "read_file:") if tool_name.endswith("read_file") else ("read:",)
+
+
 def build_call_target(tool_name: str, arguments: Optional[Dict[str, Any]] = None) -> str:
     """Target for one exact call: ``tool:<name>:<args-hash>`` (bare without arguments)."""
     return f"tool:{tool_name}:{hash_tool_args(arguments)}" if arguments else f"tool:{tool_name}"
+
+
+def patch_targets(tool_name: str, arguments: Optional[Dict[str, Any]] = None) -> List[str]:
+    """Targets of the files an ``apply_patch`` call names: ``edit:a.py``, ``write:new.py``.
+
+    Empty for a text that is not a patch, which the tool refuses. Another tool has them only
+    when a call names several commands or paths: :func:`build_permission_target` gives none of those.
+    """
+    if tool_name != "apply_patch":
+        named = named_targets(tool_name, arguments)
+        return named if len(named) > 1 else []
+    from ..tools.edit_tools import EditTools
+
+    targets: Dict[str, None] = {}
+    for name, patch in (arguments or {}).items():
+        if not isinstance(patch, str) or bare_argument_name(name).lower() != "patch":
+            continue
+        try:
+            ops = EditTools._parse_patch(patch)
+        except ValueError:
+            continue
+        for op in ops:
+            if op["op"] == "move":
+                targets[f"move:{op['src']}"] = targets[f"write:{op['dst']}"] = None
+                if op["hunks"]:
+                    targets[f"edit:{op['src']}"] = None
+            else:
+                kind = {"add": "write", "update": "edit"}.get(op["op"], op["op"])
+                targets[f"{kind}:{op['path']}"] = None
+    return list(targets)
 
 
 def build_diff_preview(

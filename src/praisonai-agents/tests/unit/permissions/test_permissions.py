@@ -923,7 +923,7 @@ class TestShellCwdWorkspaceBoundary:
         pm.add_rule(
             PermissionRule(pattern="external_dir:*", action=PermissionAction.DENY)
         )
-        agent = types.SimpleNamespace(_permission_manager=pm, name="assistant")
+        agent = types.SimpleNamespace(_permission_manager=pm, _deny_manager=lambda: pm, name="assistant")
 
         gate = ToolExecutionMixin._check_permission_manager_deny(
             agent,
@@ -954,7 +954,7 @@ class TestShellCwdWorkspaceBoundary:
                 action=PermissionAction.DENY,
             )
         )
-        agent = types.SimpleNamespace(_permission_manager=pm, name="assistant")
+        agent = types.SimpleNamespace(_permission_manager=pm, _deny_manager=lambda: pm, name="assistant")
 
         gate = ToolExecutionMixin._check_permission_manager_deny(
             agent,
@@ -981,7 +981,7 @@ class TestShellCwdWorkspaceBoundary:
         pm.add_rule(
             PermissionRule(pattern="external_dir:*", action=PermissionAction.DENY)
         )
-        agent = types.SimpleNamespace(_permission_manager=pm, name="assistant")
+        agent = types.SimpleNamespace(_permission_manager=pm, _deny_manager=lambda: pm, name="assistant")
 
         for args in (
             {"command": "cat id_rsa", "cwd": "../.ssh"},
@@ -1016,7 +1016,7 @@ class TestShellCwdWorkspaceBoundary:
         pm.add_rule(
             PermissionRule(pattern="external_dir:*", action=PermissionAction.DENY)
         )
-        agent = types.SimpleNamespace(_permission_manager=pm, name="assistant")
+        agent = types.SimpleNamespace(_permission_manager=pm, _deny_manager=lambda: pm, name="assistant")
 
         # Model-supplied env variable expanding cwd outside workspace
         gate_env = ToolExecutionMixin._check_permission_manager_deny(
@@ -1060,7 +1060,7 @@ class TestShellCwdWorkspaceBoundary:
         pm.add_rule(
             PermissionRule(pattern="external_dir:*", action=PermissionAction.DENY)
         )
-        agent = types.SimpleNamespace(_permission_manager=pm, name="assistant")
+        agent = types.SimpleNamespace(_permission_manager=pm, _deny_manager=lambda: pm, name="assistant")
 
         gate = ToolExecutionMixin._check_permission_manager_deny(
             agent,
@@ -1085,7 +1085,7 @@ class TestShellCwdWorkspaceBoundary:
         pm.add_rule(
             PermissionRule(pattern="external_dir:*", action=PermissionAction.DENY)
         )
-        agent = types.SimpleNamespace(_permission_manager=pm, name="assistant")
+        agent = types.SimpleNamespace(_permission_manager=pm, _deny_manager=lambda: pm, name="assistant")
 
         for cwd in (str(sub), "sub"):
             gate = ToolExecutionMixin._check_permission_manager_deny(
@@ -1124,7 +1124,7 @@ class TestShellDenyTildeExpansion:
         res = pm.check("bash:cat ~/.ssh/id_rsa")
         assert res.action == PermissionAction.DENY
 
-        agent = types.SimpleNamespace(_permission_manager=pm, name="assistant")
+        agent = types.SimpleNamespace(_permission_manager=pm, _deny_manager=lambda: pm, name="assistant")
         gate = ToolExecutionMixin._check_permission_manager_deny(
             agent, "execute_command", {"command": "cat ~/.ssh/id_rsa"}
         )
