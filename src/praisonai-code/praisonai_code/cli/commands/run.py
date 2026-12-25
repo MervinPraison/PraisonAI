@@ -1543,7 +1543,7 @@ def _worktree_isolation(enabled: bool, name: str, *, keep: bool = False):
             adapter.remove(unique_name)
 
 
-@app.callback(invoke_without_command=True)
+@app.callback(invoke_without_command=True, context_settings={"allow_interspersed_args": True})
 @scopes_no_plugins
 def run_main(
     ctx: typer.Context,

@@ -133,7 +133,7 @@ def _clear_bypass_approval_backend() -> None:
         pass
 
 
-@app.callback(invoke_without_command=True)
+@app.callback(invoke_without_command=True, context_settings={"allow_interspersed_args": True})
 @scopes_no_plugins
 def code_main(
     ctx: typer.Context,
