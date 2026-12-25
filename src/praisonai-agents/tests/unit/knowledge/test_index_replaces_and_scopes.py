@@ -1,4 +1,6 @@
 """Knowledge.index(): one set of chunks per file and scope, however often it runs."""
+import json
+
 import pytest
 
 from praisonaiagents.knowledge import Knowledge
@@ -105,3 +107,96 @@ def test_smart_retriever_reports_an_error_that_the_store_returned():
     assert found.retrieval_failed and found.error == "no connection"
     store.result = [SearchResultItem(text="typed item in a list", score=0.5)]
     assert [c["text"] for c in SmartRetriever(knowledge=store).retrieve("q").chunks] == ["typed item in a list"]
+
+
+def older_state(docs, edit=lambda record: None):
+    """Turn the only state file into the one an older version kept for all scopes."""
+    (state,) = (docs / ".praisonai").glob(".index_state*.json")
+    records = json.loads(state.read_text())
+    for record in records.values():
+        edit(record)
+    state.unlink()
+    (docs / ".praisonai" / ".index_state.json").write_text(json.dumps(records))
+
+
+@pytest.mark.parametrize("wider", [{"user_id": "u1"}, {"agent_id": "a"}])
+def test_older_state_of_a_narrower_scope_is_not_taken_over(knowledge, docs, wider):
+    """A search for u1 finds the chunks of (u1, a) too, but they are not u1's to replace."""
+    narrow = {"user_id": "u1", "agent_id": "a"}
+    knowledge.index(str(docs), **narrow)
+    owned = {item.id for item in knowledge.get_all(**narrow).results}
+    older_state(docs)
+    assert knowledge.index(str(docs), force=True, **wider).files_indexed == 1
+    assert owned <= {item.id for item in knowledge.get_all(**narrow).results}
+
+
+def test_older_state_that_also_names_chunks_of_another_user_leaves_those(knowledge, docs):
+    knowledge.index(str(docs), user_id="u2")
+    other = [item.id for item in knowledge.get_all(user_id="u2").results]
+    for state in (docs / ".praisonai").glob(".index_state*.json"):
+        state.unlink()
+    knowledge.index(str(docs), user_id="u1")
+    older_state(docs, lambda record: record["memory_ids"].extend(other))
+    assert knowledge.index(str(docs), user_id="u1", force=True).success
+    assert texts(knowledge, user_id="u1") == texts(knowledge, user_id="u2") == BOTH
+
+
+def test_older_state_without_ids_does_not_store_twice(knowledge, docs):
+    """What MongoDB's records look like: its ids were not kept."""
+    knowledge.index(str(docs), user_id="u1")
+    older_state(docs, lambda record: record.pop("memory_ids"))
+    assert knowledge.index(str(docs), user_id="u1").files_skipped == 1
+    assert knowledge.index(str(docs), user_id="u2").files_indexed == 1
+    assert texts(knowledge, user_id="u1") == texts(knowledge, user_id="u2") == BOTH
+
+
+def test_nothing_is_indexed_when_the_store_cannot_tell_what_an_older_state_means(knowledge, docs, monkeypatch):
+    knowledge.index(str(docs), user_id="u1")
+    older_state(docs)
+    with monkeypatch.context() as patch:
+        patch.setattr(knowledge.memory, "get_all", lambda **k: (_ for _ in ()).throw(RuntimeError("busy")))
+        failed = knowledge.index(str(docs), user_id="u1")
+    assert not failed.success and failed.errors and failed.files_indexed == 0
+    assert knowledge.index(str(docs), user_id="u1").files_skipped == 1
+    assert texts(knowledge, user_id="u1") == BOTH
+
+
+def test_a_store_that_returns_the_id_of_an_unchanged_chunk_keeps_it(knowledge, docs, monkeypatch):
+    """Ids made from the text: an unchanged chunk is stored under its old id again."""
+    rows = {}
+    monkeypatch.setattr(knowledge.memory, "add", lambda content=None, messages=None, **k:
+                        rows.setdefault(messages[0]["content"], messages[0]["content"]))
+    monkeypatch.setattr(knowledge.memory, "delete", lambda item_id: bool(rows.pop(item_id, None)))
+    knowledge.index(str(docs), user_id="u1")
+    (docs / "a.txt").write_text("alpha one\nalpha three\n")
+    assert knowledge.index(str(docs), user_id="u1").chunks_created == 2
+    assert sorted(rows) == ["alpha one", "alpha three"]
+
+
+def test_a_partly_failed_run_keeps_the_old_chunks_and_is_repeated(knowledge, docs, monkeypatch):
+    knowledge.index(str(docs), user_id="u1")
+    add = knowledge.memory.add
+
+    def fails_for_two(*args, **kwargs):
+        if "two" in str((args, kwargs)):
+            raise RuntimeError("rate limit")
+        return add(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(knowledge.memory, "add", fails_for_two)
+        assert not knowledge.index(str(docs), user_id="u1", force=True).success
+    assert set(texts(knowledge, user_id="u1")) == set(BOTH)
+    assert knowledge.index(str(docs), user_id="u1").files_indexed == 1
+    assert texts(knowledge, user_id="u1") == BOTH
+
+
+def test_smart_retriever_accepts_the_graph_relations_of_mem0():
+    from praisonaiagents.knowledge.models import SearchResult, SearchResultItem
+    from praisonaiagents.rag.retriever import SmartRetriever
+
+    class Store:
+        def search(self, query, **kwargs):
+            return SearchResult(results=[SearchResultItem(text="x")], metadata=[{"source": "a"}])
+
+    found = SmartRetriever(knowledge=Store()).retrieve("q")
+    assert not found.retrieval_failed and [c["text"] for c in found.chunks] == ["x"]

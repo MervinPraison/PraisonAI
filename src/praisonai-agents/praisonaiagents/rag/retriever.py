@@ -190,7 +190,8 @@ class SmartRetriever:
                 limit=top_k,
             )
             # mem0's adapter reports a failure in the result instead of raising.
-            failure = (getattr(results, "metadata", None) or {}).get("error")
+            metadata = getattr(results, "metadata", None)  # a list with mem0's graph
+            failure = metadata.get("error") if isinstance(metadata, dict) else None
             return results, str(failure) if failure else None
         except Exception as e:
             # Record the failure rather than returning a bare [] that is

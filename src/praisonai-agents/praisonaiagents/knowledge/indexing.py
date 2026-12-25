@@ -524,22 +524,33 @@ class FileTracker:
 def load_file_tracker(knowledge: Any, state_dir: str, scope: Dict[str, Any]) -> FileTracker:
     """The state of the folder's files as indexed for one scope (user, agent, run).
 
-    Older versions kept one state for all scopes. The files in it count for this
-    scope only if the store holds their chunks here.
+    Older versions kept one state for all scopes. A file in it counts for this
+    scope only if the store holds its chunks here, and only those are taken over:
+    the chunks of a record are deleted when the file is indexed again.
     """
-    shared = FileTracker(os.path.join(state_dir, ".index_state.json"))
-    if not any(scope.values()):
-        shared.load()
-        return shared
-    key = hashlib.sha256(json.dumps(scope, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+    scope = {key: value or None for key, value in scope.items()}
+    key = hashlib.sha256(json.dumps(scope, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:16]
     tracker = FileTracker(os.path.join(state_dir, f".index_state-{key}.json"))
-    tracker.load()
-    if not tracker._tracked and not os.path.exists(tracker._state_file):
-        shared.load()
-        if shared._tracked:
-            stored = {entry.id for entry in _list_entries(knowledge, scope) or []}
-            tracker._tracked = {path: record for path, record in shared._tracked.items()
-                                if stored.intersection(record.get("memory_ids") or [])}
+    if os.path.exists(tracker._state_file):
+        tracker.load()
+        return tracker
+    shared = FileTracker(os.path.join(state_dir, ".index_state.json"))
+    shared.load()
+    if not shared._tracked:
+        return tracker
+    entries = _list_entries(knowledge, scope)
+    if entries is None:
+        raise RuntimeError("The stored knowledge could not be listed, so nothing is indexed now")
+    # A search for a user also finds what that user stored for one agent or run.
+    own = [e for e in entries if not any(e.metadata.get(k) for k, value in scope.items() if value is None)]
+    stored, names = {e.id for e in own}, {e.metadata.get("filename") for e in own}
+    for path, record in shared._tracked.items():
+        recorded = record.get("memory_ids") or []
+        held = [i for i in recorded if i in stored]
+        if len(held) < len(recorded):
+            record = {**record, "hash": None}  # not complete here: index it again
+        if held or (not recorded and os.path.basename(path) in names):
+            tracker._tracked[path] = {**record, "memory_ids": held}
     return tracker
 
 
@@ -581,7 +592,7 @@ def _list_entries(knowledge: Any, scope: Dict[str, Any]) -> Optional[list]:
         found = SearchResult(metadata={"error": str(e)})
     if not isinstance(found, SearchResult):
         found = normalize_search_result(found)
-    if (found.metadata or {}).get("error"):
+    if isinstance(found.metadata, dict) and found.metadata.get("error"):  # a list with mem0's graph
         logger.warning("Could not list the stored knowledge: %s", found.metadata["error"])
         return None
     return found.results

@@ -793,6 +793,8 @@ class Knowledge:
                                             memory_result.message or "Failed to store chunk"
                                         )
                                     all_results.append(memory_result.id)
+                                elif isinstance(memory_result, str):  # a bare id, as MongoDB's
+                                    all_results.append(memory_result)
                                 elif hasattr(memory_result, 'results'):
                                     all_results.extend(memory_result.results)
                                 else:
@@ -963,9 +965,14 @@ class Knowledge:
         state_dir = os.path.join(os.path.dirname(path) if os.path.isfile(path) else path, DEFAULT_DIR_NAME)
         os.makedirs(state_dir, exist_ok=True)
         stored_user, stored_agent = self._stored_ids(user_id, agent_id)
-        tracker = load_file_tracker(
-            self, state_dir, {"user_id": stored_user, "agent_id": stored_agent, "run_id": run_id}
-        )
+        try:
+            tracker = load_file_tracker(
+                self, state_dir, {"user_id": stored_user, "agent_id": stored_agent, "run_id": run_id}
+            )
+        except RuntimeError as e:
+            result.success = False
+            result.errors.append(str(e))
+            return result
         
         # Initialize ignore matcher
         ignore_matcher = IgnoreMatcher.from_directory(path if os.path.isdir(path) else os.path.dirname(path))
@@ -1039,6 +1046,7 @@ class Knowledge:
                 
                 # Count chunks and collect the new memory IDs for this file
                 new_memory_ids = []
+                failed_chunks = 0
                 if add_result and isinstance(add_result, dict):
                     results_list = add_result.get('results', [])
                     chunks = len(results_list)
@@ -1059,13 +1067,17 @@ class Knowledge:
                             f"chunk(s) failed to index"
                         )
                 
-                if not delete_first:
-                    old_ids = self._delete_stale_chunks(old_ids, filepath)
+                if not delete_first and not failed_chunks:
+                    # A store that derives ids from the text can return an old one.
+                    old_ids = self._delete_stale_chunks(
+                        [i for i in old_ids if i not in new_memory_ids], filepath)
 
                 # Mark as indexed (with memory IDs for future stale-chunk
                 # cleanup). Any old IDs that failed to delete are retained so the
                 # next re-index retries them rather than leaving orphaned chunks.
                 file_info = tracker.get_file_info(filepath)
+                if failed_chunks:
+                    file_info["hash"] = None  # incomplete: index it again next time
                 tracker.mark_indexed(filepath, file_info, memory_ids=old_ids + new_memory_ids)
                 
                 result.files_indexed += 1
