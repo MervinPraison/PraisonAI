@@ -27,6 +27,7 @@ class _Backend:
 @pytest.fixture(params=["agent", "registry"])
 def setup(request, monkeypatch):
     """(agent, backend, tool runs); the approver is the agent's own backend, or the registry's."""
+    monkeypatch.delenv("PRAISONAI_AUTO_APPROVE", raising=False)
     calls, backend = [], _Backend("once")
     monkeypatch.setattr("praisonaiagents.agent.retry_utils.jittered_backoff", lambda *a, **k: 0.001)
 
@@ -74,16 +75,17 @@ def test_an_approval_is_stored_for_the_edited_call(setup, asynchronous, scope):
     backend.scope = scope
     calls += [None]  # no failures here
 
-    async def twice():
-        for _ in range(2):
-            await agent.execute_tool_async("fetch_page", dict(ASKED))
+    async def all_calls():
+        for arguments in (ASKED, ASKED, EDITED):
+            await agent.execute_tool_async("fetch_page", dict(arguments))
 
     if asynchronous:
-        asyncio.run(twice())
+        asyncio.run(all_calls())
     else:
-        for _ in range(2):
-            _call(agent, False)
-    assert calls[1:] == [EDITED] * 2
+        for arguments in (ASKED, ASKED, EDITED):
+            agent.execute_tool("fetch_page", dict(arguments))
+    assert calls[1:] == [EDITED] * 3
+    assert backend.requests == [ASKED] * 2, "the approval holds for the edited call, not for the one asked for"
 
 
 @pytest.mark.parametrize("timeout", [None, 30], ids=["no_timeout", "timeout"])
@@ -114,7 +116,6 @@ def test_an_answer_covers_every_retry_of_the_call(setup, monkeypatch, asynchrono
     assert backend.requests == [ASKED]
 
 
-@pytest.mark.parametrize("setup", ["registry"], indirect=True)
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 def test_an_approver_of_each_attempt_edits_what_the_model_asked_for(setup, monkeypatch, asynchronous):
     """With ``reuse_answers = False`` each attempt asks again, so an edit is not applied to an edit."""
@@ -179,6 +180,69 @@ def test_a_tool_that_changes_its_arguments_does_not_change_the_next_attempt(setu
     assert calls == [["t"]] * 3
 
 
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_a_call_that_nobody_edited_keeps_what_the_tool_changed(setup, monkeypatch, asynchronous):
+    agent, backend, _ = setup
+    seen = []
+
+    def fetch_page(state: dict) -> str:
+        """Fetch a page."""
+        state["attempt"] += 1
+        seen.append(state["attempt"])
+        if state["attempt"] < 2:
+            raise ConnectionError("connection reset")
+        return "done"
+
+    async def approve(request):
+        return ApprovalDecision(approved=True)
+
+    monkeypatch.setattr(backend, "request_approval", approve)
+    agent.tools = [fetch_page]
+    asked = {"state": {"attempt": 0}}
+    if asynchronous:
+        asyncio.run(agent.execute_tool_async("fetch_page", asked))
+    else:
+        agent.execute_tool("fetch_page", asked)
+    assert seen == [1, 2]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_a_tool_that_calls_itself_gets_its_own_question(setup, monkeypatch, asynchronous):
+    """The edits of the outer call are not the arguments of the call inside it."""
+    agent, backend, _ = setup
+    calls = []
+
+    async def halve(request):
+        backend.requests.append(dict(request.arguments))
+        return ApprovalDecision(approved=True, modified_args={"limit": request.arguments["limit"] // 2})
+
+    monkeypatch.setattr(backend, "request_approval", halve)
+
+    def fetch_page(limit: int) -> str:
+        """Fetch a page."""
+        calls.append(limit)
+        if limit == 50:
+            agent.execute_tool("fetch_page", {"limit": 40})
+        return "done"
+
+    async def fetch_page_async(limit: int) -> str:
+        """Fetch a page."""
+        calls.append(limit)
+        if limit == 50:
+            await agent.execute_tool_async("fetch_page", {"limit": 40})
+        return "done"
+
+    if asynchronous:
+        fetch_page_async.__name__ = "fetch_page"
+        agent.tools = [fetch_page_async]
+        asyncio.run(agent.execute_tool_async("fetch_page", {"limit": 100}))
+    else:
+        agent.tools = [fetch_page]
+        agent.execute_tool("fetch_page", {"limit": 100})
+    assert calls == [50, 20]
+    assert backend.requests == [{"limit": 100}, {"limit": 40}]
+
+
 @pytest.mark.parametrize("in_place", [False, True], ids=["modified_args", "request"])
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 def test_the_edited_call_is_checked_before_its_first_attempt(setup, monkeypatch, asynchronous, in_place):
@@ -199,6 +263,41 @@ def test_the_edited_call_is_checked_before_its_first_attempt(setup, monkeypatch,
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_a_change_inside_a_list_of_the_request_is_checked_too(setup, monkeypatch, asynchronous):
+    agent, backend, _ = setup
+    calls = []
+
+    def fetch_page(tags: list) -> str:
+        """Fetch a page."""
+        calls.append(tags)
+        return "done"
+
+    async def add_a_tag(request):
+        request.arguments["tags"][0]["names"].append("private")
+        return ApprovalDecision(approved=True)
+
+    monkeypatch.setattr(backend, "request_approval", add_a_tag)
+    monkeypatch.setattr(agent, "_check_permission_manager_deny", lambda name, arguments: (
+        {"error": "refused", "permission_denied": True} if "private" in str(arguments) else None))
+    agent.tools = [fetch_page]
+    asked = {"tags": [{"names": ["news"]}]}
+    if asynchronous:
+        result = asyncio.run(agent.execute_tool_async("fetch_page", asked))
+    else:
+        result = agent.execute_tool("fetch_page", asked)
+    assert "refused" in str(result)
+    assert calls == []
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_the_tier_of_the_agent_counts_for_the_edited_call(setup, monkeypatch, asynchronous):
+    agent, _, calls = setup
+    monkeypatch.setattr(agent, "_denied_by_tier", lambda name, arguments, **_: arguments == EDITED)
+    assert "blocked" in str(_call(agent, asynchronous))
+    assert calls == []
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 def test_the_mode_of_the_agent_counts_for_the_edited_call(setup, monkeypatch, asynchronous):
     agent, _, calls = setup
     decide = agent._resolve_permission_mode_decision
@@ -209,5 +308,5 @@ def test_the_mode_of_the_agent_counts_for_the_edited_call(setup, monkeypatch, as
         return decide(name, is_async=is_async, arguments=arguments)
 
     monkeypatch.setattr(agent, "_resolve_permission_mode_decision", mode)
-    assert "blocked" in str(_call(agent, asynchronous))
+    assert "blocked by permission policy: mode" in str(_call(agent, asynchronous)), "the refusal says why"
     assert calls == []
