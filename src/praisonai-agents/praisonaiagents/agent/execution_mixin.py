@@ -361,6 +361,18 @@ class ExecutionMixin:
         return result
 
     async def _aexecute_run_prompt(self, prompt, **kwargs):
+        if getattr(self, "auto_save", None):
+            return await self._aexecute_and_save(prompt, **kwargs)
+        return await self._aexecute_prompt(prompt, **kwargs)
+
+    @serial_aturn
+    async def _aexecute_and_save(self, prompt, **kwargs):
+        """One turn and its save. The next turn waits: its unsaved messages must not be saved here."""
+        result = await self._aexecute_prompt(prompt, **kwargs)
+        await asyncio.to_thread(self._auto_save_session)  # file work stays off the loop
+        return result
+
+    async def _aexecute_prompt(self, prompt, **kwargs):
         if self.planning:
             kwargs.pop("show_progress", None)  # start() takes it; async planning prints no panels
         # Initial async parity covers planning with the Agent's native model.

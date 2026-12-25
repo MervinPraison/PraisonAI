@@ -103,9 +103,20 @@ def _isolate_agent_histories(agents, branch_agents):
     scope = ({id(agent) for agent in agents}, branch_agents or {}, {}, _SCOPED_CHAT_HISTORY.get())
     token = _SCOPED_CHAT_HISTORY.set(scope)
     try:
-        yield
+        yield scope[0]  # an agent created in this scope joins it by its id
     finally:
         _SCOPED_CHAT_HISTORY.reset(token)
+
+
+def _agents_with_private_history(agents):
+    """The agents whose transcript is only in memory; a session or database history is shared on purpose."""
+    return [
+        agent for agent in agents
+        if isinstance(agent, Agent)
+        and getattr(agent, "_session_id", None) is None
+        and getattr(agent, "_db", None) is None
+        and not getattr(agent, "auto_save", False)
+    ]
 
 
 def _get_llm_functions():
@@ -2880,8 +2891,8 @@ Your Role: {self.role}
         if (key in agent_ids and key not in branch_agents) or any(
             branch_agents.get(original_id) is self for original_id in agent_ids
         ):
-            states[key] = AsyncSafeState(list(baseline.get()))
-            return states[key]
+            # Two tasks of one agent may get here at once: both must use one state.
+            return states.setdefault(key, AsyncSafeState(list(baseline.get())))
         return baseline
     
     def _append_to_chat_history(self, *messages: dict):

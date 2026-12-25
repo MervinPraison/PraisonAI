@@ -394,21 +394,35 @@ def create_subagent_tool(
             job_id = uuid4().hex[:12]
 
             from ..memory.scope import get_memory_user_id, memory_user_scope
+            from ..session.context import (
+                clear_session_context,
+                get_session_context,
+                set_session_context,
+            )
 
-            # The worker thread has no turn context: carry the turn's memory user.
+            from .injected import current_conversation_id
+
+            turn_session_id = current_conversation_id()
+
+            # The worker thread has no turn context: carry the turn's memory user
+            # and the conversation's id.
             @memory_user_scope(get_memory_user_id())
             def _job() -> Dict[str, Any]:
-                return _run_subagent(
-                    task=task,
-                    agent_name=agent_name,
-                    context=context,
-                    tools=tools,
-                    effective_llm=effective_llm,
-                    effective_permission_mode=effective_permission_mode,
-                    parent_depth=parent_depth,
-                    session_id=hook_session_id,
-                    job_id=job_id,
-                )
+                token = set_session_context(session_id=turn_session_id)
+                try:
+                    return _run_subagent(
+                        task=task,
+                        agent_name=agent_name,
+                        context=context,
+                        tools=tools,
+                        effective_llm=effective_llm,
+                        effective_permission_mode=effective_permission_mode,
+                        parent_depth=parent_depth,
+                        session_id=hook_session_id,
+                        job_id=job_id,
+                    )
+                finally:
+                    clear_session_context(token)
 
             # Capture origin/delivery context so a gateway can route the
             # result back to the originating conversation when the job
@@ -419,10 +433,7 @@ def create_subagent_tool(
             if deliver:
                 # Fill the origin from the current turn (still in scope here)
                 # rather than from the model; explicit arguments still win.
-                from praisonaiagents.session.context import (
-                    get_outbound_messenger,
-                    get_session_context,
-                )
+                from praisonaiagents.session.context import get_outbound_messenger
 
                 ctx = get_session_context()
                 use_ctx = not chat_id or chat_id == ctx.chat_id
