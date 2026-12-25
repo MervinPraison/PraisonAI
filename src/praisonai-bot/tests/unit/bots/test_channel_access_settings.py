@@ -873,6 +873,7 @@ MESSAGES = {  # mode -> (send, sender id and chat id of the run it starts)
     {"allowed_users": ["15550001"], "allowed_channels": ["g1", "g1=", "g1@g.us"]},
     {"allowed_channels": ["15550001", "g1", "g1=", "g1@g.us"]},
     {"allowed_numbers": ["15550003"], "allowed_groups": ["g2"]},
+    {"allowed_groups": "", "allowed_channels": ["g1", "g1=", "g1@g.us"]},
     {"respond_to": "+1 555-0003", "respond_to_groups": "g2", "respond_to_all": "false"},
     {"respond_to_all": True, "blocklist": ["+1 555-0001"]},
 ])

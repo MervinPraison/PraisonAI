@@ -697,6 +697,7 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
                 return
             elif text == "/retry":
                 user_id = event.get("user", "unknown")
+                await self.route_turn(bot_message)
                 last_user_msg = get_last_user_message(self._session, user_id)
                 if not last_user_msg:
                     await say(

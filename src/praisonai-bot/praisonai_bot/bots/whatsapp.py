@@ -252,7 +252,8 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         listed = [*split_ids(only["allowed_numbers"]), *users]
         self._allowed_numbers.update(key for n in listed if (key := user_key(n, "whatsapp")))
         warn_if_nobody_matches(listed if self._mode == "web" else users, "whatsapp")
-        self._allowed_groups.update(split_ids(only["allowed_groups"]))
+        # A list that is written but names no group stays one: {""} matches none.
+        self._allowed_groups.update(only["allowed_groups"] or ())
 
         self._is_running = False
         self._started_at: Optional[float] = None
@@ -263,7 +264,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
             self.config,
             platform="whatsapp",
             opened=self._mode == "web" and bool(
-                self._respond_to_all or self._allowed_numbers or self._allowed_groups),
+                self._respond_to_all or self._allowed_numbers or any(self._allowed_groups)),
             everyone=self._respond_to_all if self._mode == "web" else None,
         )
         self._message_handlers: List[Callable] = []
