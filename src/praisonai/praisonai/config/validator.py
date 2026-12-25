@@ -220,8 +220,11 @@ class ConfigValidator:
             try:
                 resolved = resolve_tool(tool_name)
                 if resolved is None:
+                    load_error = getattr(self.tool_resolver, "_load_errors", {}).get(tool_name)
                     # Check if it might be a valid tool that's not installed
-                    if self._is_known_optional_tool(tool_name):
+                    if load_error:
+                        warnings.append(f"{file_prefix}Tool '{tool_name}' cannot be loaded: {load_error}")
+                    elif self._is_known_optional_tool(tool_name):
                         warnings.append(
                             f"{file_prefix}Tool '{tool_name}' requires additional dependencies. "
                             f"Install with: pip install 'praisonai[tools]' or the specific tool package."

@@ -323,6 +323,8 @@ class ToolResolver:
         self._local_tools_cache: Mapping[str, Callable] = MappingProxyType({})
         self._local_tools_loaded: bool = False
         self._praisonai_tools_available: Optional[bool] = None
+        # Tools that exist but could not be loaded -> why, for describe_unresolved()
+        self._load_errors: Dict[str, str] = {}
         self._local_tools_lock = threading.Lock()
         # Cache for the tools/ directory class scan so a long-running multi-agent
         # process does not re-glob the directory and re-import every module on
@@ -515,14 +517,17 @@ class ToolResolver:
         # Genuinely not present
         return _ResolveResult(None)
     
-    def _resolve_from_praisonai_tools(self, name: str) -> Optional[Callable]:
+    def _resolve_from_praisonai_tools(
+        self, name: str
+    ) -> Union[Optional[Callable], _ResolveResult]:
         """Resolve tool from praisonai-tools package (external).
-        
+
         Args:
             name: Tool name to resolve
-            
+
         Returns:
-            Callable if found, None otherwise
+            Callable if found, None otherwise. A tool that exists but lacks an
+            optional package gives an uncached ``_ResolveResult(None)``.
         """
         # Cache availability check
         if self._praisonai_tools_available is None:
@@ -534,17 +539,25 @@ class ToolResolver:
         
         try:
             import praisonai_tools
-            
+        except ImportError:
+            self._praisonai_tools_available = False
+            return None
+        except Exception as e:  # a broken install must not hide the "not found" message
+            logger.debug(f"Error importing praisonai-tools: {e}")
+            return None
+
+        try:
             # Try to get the tool via __getattr__ (lazy loading)
             tool = getattr(praisonai_tools, name, None)
             if tool is not None:
                 logger.debug(f"Resolved '{name}' from praisonai-tools")
                 return tool
-                
-        except ImportError:
-            self._praisonai_tools_available = False
-        except AttributeError:
-            pass
+        except ImportError as e:
+            # This one tool lacks an optional package. The other tools still load,
+            # and this one does as soon as the package is installed.
+            logger.debug(f"Tool '{name}' of praisonai-tools cannot be loaded: {e}")
+            self._load_errors[name] = str(e)
+            return _ResolveResult(None, cacheable=False)
         except Exception as e:
             logger.debug(f"Error resolving '{name}' from praisonai-tools: {e}")
         
@@ -738,6 +751,8 @@ class ToolResolver:
                 if not _quiet_lookup.get():
                     logger.warning("Tool %r not found in any source", name)
                 self._resolve_cache[name] = None
+            elif name in self._load_errors and not _quiet_lookup.get():
+                logger.warning("Tool %r cannot be loaded: %s", name, self._load_errors[name])
             else:
                 logger.debug(f"Tool '{name}' failed transiently; not caching None")
 
@@ -990,6 +1005,9 @@ class ToolResolver:
 
         clean = (name or "").strip()
 
+        if clean in self._load_errors:
+            return f"'{name}' cannot be loaded: {self._load_errors[clean]}"
+
         try:
             available = list(self._discover_available().keys())
         except Exception:  # pragma: no cover — defensive
@@ -1201,7 +1219,10 @@ class ToolResolver:
             tools_dict.update(local_tools)
 
         for name in sorted(tool_names - tools_dict.keys()):
-            logger.warning("Tool %r not found", name)
+            if name in self._load_errors:
+                logger.warning("Tool %r cannot be loaded: %s", name, self._load_errors[name])
+            else:
+                logger.warning("Tool %r not found", name)
         return tools_dict
 
     def _yaml_local_tool_sources(self) -> List[Dict[str, Any]]:
