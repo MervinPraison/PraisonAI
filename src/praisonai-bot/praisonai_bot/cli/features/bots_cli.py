@@ -396,11 +396,11 @@ class BotHandler:
                 mode=channel.whatsapp_mode if hasattr(channel, 'whatsapp_mode') and channel.whatsapp_mode else "cloud",
                 creds_dir=channel.creds_dir if hasattr(channel, 'creds_dir') else None,
                 graph_api_version=getattr(channel, "graph_api_version", None),
-                **{**only, "respond_to_all": only["respond_to_all"] is not False and not (
-                    only["allowed_numbers"] or only["allowed_groups"]
-                    or channel.allowed_users or channel.allowlist or channel.blocklist
+                **{**only, "respond_to_all": not (
+                    channel.allowed_users or channel.allowlist or channel.blocklist
                     or channel.unknown_user_policy in ("deny", "pair")
-                )},
+                ) and (not (only["allowed_numbers"] or only["allowed_groups"])
+                       if only["respond_to_all"] is None else only["respond_to_all"])},
             )
         elif platform == "email":
             self.start_email(

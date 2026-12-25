@@ -47,7 +47,8 @@ def test_the_command_line_names_who_is_answered(mode, args, cloud, web, monkeypa
     ({"respond_to": "${UNSET_NUMBERS}"}, [], []),
     ({"respond_to": []}, [LISTED, OTHER], [LISTED, OTHER]),  # as ``allowed_users: []``
     ({"respond_to": ["15550002"], "allowed_users": [LISTED]}, [LISTED], [LISTED]),
-    ({"respond_to": [LISTED], "respond_to_all": True}, [LISTED], [LISTED]),
+    ({"respond_to": [LISTED], "respond_to_all": True}, [LISTED, OTHER], [LISTED, OTHER]),
+    ({"allowed_users": [LISTED], "respond_to_all": True}, [LISTED], [LISTED]),
     ({"respond_to_all": True}, [LISTED, OTHER], [LISTED, OTHER]),
 ])
 @pytest.mark.parametrize("mode", ["cloud", "web"])
@@ -96,6 +97,7 @@ def test_groups_in_cloud_mode_are_reported(caplog):
     ({"respond_to": [LISTED]}, [LISTED]),
     ({"allowed_numbers": f"{LISTED}, 15550002"}, [LISTED]),
     ({"respond_to": [LISTED], "respond_to_all": "false"}, [LISTED]),
+    ({"respond_to": [LISTED], "respond_to_all": True}, [LISTED, OTHER]),
 ])
 def test_every_start_route_applies_them(start, channel, answered, tmp_path, monkeypatch):
     if start is routes._started_as_relay:

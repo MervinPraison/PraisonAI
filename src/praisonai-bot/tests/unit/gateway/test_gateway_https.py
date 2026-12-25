@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from praisonaiagents.gateway import GatewayConfig
 
-from praisonai_bot.gateway.port_utils import GatewayPIDLock, local_endpoint
+from praisonai_bot.gateway.port_utils import GatewayPIDLock, local_endpoint, state_lock
 from praisonai_bot.gateway.server import WebSocketGateway
 
 pytest.importorskip("uvicorn")
@@ -144,3 +144,14 @@ def test_a_local_request_trusts_only_the_gateways_own_certificate(port, pair, tm
                 f"https://127.0.0.1:{port}/health", timeout=5, **tls)
 
     _serve(port, {"ssl_cert": pair[0], "ssl_key": pair[1]}, check)
+
+
+def test_a_gateway_on_another_machine_is_not_asked_over_https(port, pair):
+    lock = state_lock()
+    lock.ssl_cert = pair[0]
+    assert lock.acquire_lock("127.0.0.1", port)
+    try:
+        assert local_endpoint("localhost", port)[0] == "https"
+        assert local_endpoint("192.0.2.10", port) == ("http", {})
+    finally:
+        lock.release_lock()

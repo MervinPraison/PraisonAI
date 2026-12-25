@@ -343,8 +343,10 @@ def access_note(config: Any, platform: str, relayed: bool = False, everyone: Any
         if block and platform == "whatsapp":
             keys = ("allowed_numbers", "allowed_groups", *RESPOND_KEYS)
             only = whatsapp_filter({key: getattr(config, key, None) for key in keys})
-            limited = only["allowed_groups"] or only["respond_to_all"] is False
-            everyone = everyone and not (only["allowed_numbers"] or (web and limited))
+            limited = only["allowed_numbers"] or (
+                web and (only["allowed_groups"] or only["respond_to_all"] is False))
+            everyone = everyone and not (limited and not only["respond_to_all"]) and not (
+                web and getattr(config, "blocklist", None))
             web = web and not only["respond_to_all"]
     else:
         web = False

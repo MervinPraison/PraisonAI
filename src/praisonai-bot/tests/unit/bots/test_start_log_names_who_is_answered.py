@@ -3,6 +3,8 @@
 import pytest
 import test_channel_access_settings as routes
 from praisonaiagents.bots import BotConfig
+from praisonai_bot.bots._channel_access import access_note
+from praisonai_bot.bots._config_schema import ChannelConfigSchema
 from test_channel_access_settings import _isolated_home  # noqa: F401 - autouse fixture
 
 STRANGER = "15550009"
@@ -63,12 +65,17 @@ def test_channels_without_a_sender_check_say_so(
 @pytest.mark.parametrize("channel", [
     {}, {"respond_to_all": False}, {"respond_to": ["15550001"]}, {"allowed_users": ["15550001"]},
     {"respond_to_groups": ["g1@g.us"]}, {"unknown_user_policy": "deny"},
+    {"respond_to": ["15550001"], "respond_to_all": True}, {"blocklist": ["15550001"]},
+    {"blocklist": ["15550001"], "respond_to_all": True},
 ])
 def test_whatsapp_web_from_a_bot_file(channel, tmp_path, monkeypatch, caplog):
     bot = routes._started_by_cli("whatsapp", {"whatsapp_mode": "web", **channel}, tmp_path, monkeypatch)
     answered = routes._web_reaches_agent(bot, STRANGER)
     assert _open(caplog, "whatsapp") == answered
     assert not answered or not any(text in caplog.text for text in DROPPED)
+    # ``doctor`` reads the same block.
+    block = ChannelConfigSchema(platform="whatsapp", token="t", whatsapp_mode="web", **channel)
+    assert (OPEN in access_note(block, "whatsapp")) is answered
 
 
 @pytest.mark.parametrize("arguments, answered", [

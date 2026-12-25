@@ -380,6 +380,17 @@ def tls_files(config) -> Tuple[Optional[str], Optional[str]]:
     return cert, key
 
 
+def _on_this_machine(host: str) -> bool:
+    """Whether *host* is an address of this machine: only those can be bound."""
+    try:
+        family, *_, address = socket.getaddrinfo(host, 0, type=socket.SOCK_STREAM)[0]
+        with socket.socket(family, socket.SOCK_STREAM) as sock:
+            sock.bind(address)
+    except (OSError, UnicodeError):
+        return False
+    return True
+
+
 def local_endpoint(host: str, port: int) -> tuple:
     """Scheme and extra ``urlopen`` arguments to reach the gateway running here on *port*.
 
@@ -393,7 +404,7 @@ def local_endpoint(host: str, port: int) -> tuple:
             info = lock.get_lock_info() or {}
             if info.get("is_running") and info.get("port") == port:
                 cert = cert or info.get("ssl_cert", "")
-    if not cert:
+    if not cert or not _on_this_machine(host):
         return "http", {}
     import ssl
 
