@@ -64,7 +64,7 @@ def test_argv_of_a_program_using_the_library_is_not_a_command(monkeypatch):
     assert result == "ran team.yaml"
 
 
-@pytest.mark.parametrize("switch", ["--verbose", "--quiet", "-q"])
+@pytest.mark.parametrize("switch", ["--verbose", "--quiet", "-q", "-v"])
 def test_display_switches_are_still_accepted(monkeypatch, switch):
     with mock.patch.object(CapabilitiesHandler, "handle_completions", return_value=0) as handler:
         assert _run(monkeypatch, "completions", "hi", switch, "--model", "m") == 0

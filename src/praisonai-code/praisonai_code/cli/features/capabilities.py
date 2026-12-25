@@ -1439,7 +1439,11 @@ def run_capability(command: str, argv: List[str]) -> int:
     """
     # Display switches of the main parser that scripts may pass. Only ``images``
     # has an option of the same name: ``-q`` is its --quality.
-    switches = {"--verbose", "--quiet"} if command == "images" else {"--verbose", "--quiet", "-q"}
+    switches = {"--verbose", "--quiet"}
+    if command != "images":
+        switches.add("-q")
+    if command not in ("audio", "rag"):  # -v is their --voice and --vector-store
+        switches.add("-v")
     # Everything after "--" is text for the verb, also when it looks like an option.
     end = argv.index("--") if "--" in argv else len(argv)
     options = [token for token in argv[:end] if token not in switches]
