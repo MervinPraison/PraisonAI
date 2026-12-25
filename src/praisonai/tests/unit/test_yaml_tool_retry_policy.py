@@ -41,6 +41,8 @@ ALL = {"timeout", "rate_limit", "connection_error"}
     (["--tool-retry-attempts", "5", "--tool-retry-delay", "250", "--tool-retry-backoff", "3",
       "--tool-retry-on", "timeout, rate_limit"],
      (5, 250, 3.0, 20000, {"timeout", "rate_limit"}), 5, (5, 250, 3.0, 60000, {"timeout", "rate_limit"})),
+    # An empty list of error types is a choice too, and not the default list.
+    (["--tool-retry-on", ""], (7, 500, 2.0, 20000, set()), 6, (3, 1000, 2.0, 60000, set())),
 ])
 def test_yaml_policy_survives_the_run(tmp_path, monkeypatch, section, argv, own, limited, plain):
     """``PraisonAI(agent_file=...).run()``, up to the start of the team."""
@@ -103,6 +105,20 @@ def test_a_policy_without_attempts_keeps_the_agents_own_limit(details, attempts)
     PraisonAIAdapter._translate_execution(details, kwargs)
     PraisonAIAdapter._translate_tool_planning_web({"tool_retry_policy": {"delay": 0.5}}, kwargs, {}, "r")
     assert kwargs["tool_config"].retry_policy.max_attempts == attempts
+
+
+@pytest.mark.parametrize("retry_on,expected", [([], set()), (None, ALL)])
+def test_empty_retry_on_in_yaml_is_kept_beside_a_flag(retry_on, expected):
+    from praisonai.agents_generator import AgentsGenerator
+    from praisonai.framework_adapters.praisonai_adapter import PraisonAIAdapter
+
+    generator = AgentsGenerator(agent_file="a.yaml", framework="praisonai", config_list=[], agent_yaml="{}")
+    config = {"roles": {"r": {"tool_retry_policy": {"retry_on": retry_on}}}}
+    generator._merge_cli_config(config, {"tool_retry_policy": {"delay": 0.25}})
+    kwargs = {}
+    PraisonAIAdapter._translate_tool_planning_web(config["roles"]["r"], kwargs, {}, "r")
+    policy = kwargs["tool_config"].retry_policy
+    assert (policy.initial_delay_ms, policy.retry_on) == (250, expected)
 
 
 def test_a_policy_object_of_a_caller_still_replaces_the_yaml_policy():

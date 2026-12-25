@@ -408,7 +408,7 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
                     attempts = getattr(execution, 'max_retry_limit', 2) + 1
                 attempts = attempts or 3
                 extra = {}
-                if get('retry_on', None):
+                if get('retry_on', None) is not None:  # an empty list is a choice too
                     extra['retry_on'] = set(get('retry_on'))
                 retry = RetryPolicy(
                     max_attempts=attempts,
