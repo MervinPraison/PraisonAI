@@ -784,6 +784,8 @@ def handle_direct_prompt(self, prompt):
                             from praisonaiagents.approval import console_approval_callback
                             return console_approval_callback(function_name, arguments, risk_level)
                     
+                    # Above the level it is the default prompt: an ``allow`` rule of the user answers it.
+                    level_based_approve.attached_by_default = True
                     set_approval_callback(level_based_approve)
                     print(f"[bold cyan]Auto-approve enabled for tools up to '{max_level}' risk level[/bold cyan]")
             

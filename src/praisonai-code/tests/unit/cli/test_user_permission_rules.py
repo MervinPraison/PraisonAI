@@ -711,6 +711,30 @@ def test_agents_that_a_plan_run_delegates_to_are_in_plan_mode(tmp_path, monkeypa
     assert isinstance(call, dict) is plan  # an error
 
 
+@pytest.mark.parametrize("terminal", [False, True])
+@pytest.mark.parametrize("name, approved", [("console", True), ("plan", False), ("host", False)])
+def test_a_backend_named_for_chat_decides_as_it_does_for_run(monkeypatch, terminal, name, approved):
+    """``chat --approval`` and ``code --plan`` set the backend in the registry, ``run`` on the agent."""
+    from praisonaiagents import Agent
+    from praisonaiagents.approval import ApprovalDecision, get_approval_registry
+    from praisonai_code.cli.features._approval_bridge import resolve_approval_backend
+
+    class Host:
+        async def request_approval(self, request):
+            return ApprovalDecision(approved=False)
+
+    set_user_permissions({"write:*": "allow"})
+    monkeypatch.setattr("sys.stdin", None)
+    monkeypatch.setattr(Agent, "_is_interactive_session", staticmethod(lambda: terminal))
+    backend = Host() if name == "host" else resolve_approval_backend(name, non_interactive=True)
+    call = ("write_file", {"filepath": "o.txt", "content": "x"})
+    on_agent = Agent(name="a", instructions="i", approval=backend)
+    assert on_agent._resolve_approval_decision(*call).approved is approved
+    monkeypatch.setattr(get_approval_registry(), "_global_backend", backend)
+    get_approval_registry().clear_approved()
+    assert Agent(name="a", instructions="i")._resolve_approval_decision(*call).approved is approved
+
+
 _ALLOW_ALL, _ASK_CAT, _ALLOW_CAT = {"bash:*": "allow"}, {"bash:cat *": "ask"}, {"bash:cat *": "allow"}
 
 

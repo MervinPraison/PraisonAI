@@ -772,6 +772,8 @@ class CallbackBackend:
 
     def __init__(self, callback):
         self._callback = callback
+        # A host marks its default prompt so; an ``allow`` rule of the user answers it.
+        self.attached_by_default = getattr(callback, "attached_by_default", False) is True
 
     def request_approval_sync(self, request: ApprovalRequest, timeout: Optional[float] = None) -> ApprovalDecision:
         result = self._callback(request.tool_name, request.arguments, request.risk_level)

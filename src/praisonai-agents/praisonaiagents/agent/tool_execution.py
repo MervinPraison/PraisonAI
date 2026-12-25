@@ -2902,18 +2902,20 @@ class ToolExecutionMixin:
         tool_registry = get_tool_registry()
         trust_level = tool_registry.get_trust_level(tool_name)
         
-        # A rule of the user answers the default prompt, not one of a backend that was
-        # configured. A host backend in plan mode decides about allowed calls, too.
+        # A rule of the user answers the default prompt. A backend that was configured,
+        # for this agent or in the registry, still decides about the calls it allows.
         if ((backend is None or getattr(backend, "attached_by_default", False) is True)
-                and not manager_forces_approval and not mcp_risk and self._user_rules_allow(tool_name, tool_args)
-                and getattr(get_approval_registry()._configured_backend(getattr(self, "name", None)),
-                            "permission_mode", None) != PermissionMode.PLAN):
-            decision = ApprovalDecision(approved=True, reason="Allowed by a permission rule")
-            if is_async:
-                async def _allowed():
-                    return decision
-                return _allowed()
-            return decision
+                and not manager_forces_approval and not mcp_risk and self._user_rules_allow(tool_name, tool_args)):
+            configured = get_approval_registry()._configured_backend(getattr(self, "name", None))
+            if configured is not None and getattr(configured, "attached_by_default", False) is not True:
+                backend = None  # the registry asks the configured one
+            else:
+                decision = ApprovalDecision(approved=True, reason="Allowed by a permission rule")
+                if is_async:
+                    async def _allowed():
+                        return decision
+                    return _allowed()
+                return decision
 
         if backend is not None:
             # Also honour approval requirements registered through the public
