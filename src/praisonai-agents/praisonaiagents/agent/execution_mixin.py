@@ -1339,8 +1339,8 @@ Write the complete compiled report:"""
             
             # Check if planning mode is enabled
             if self.planning:
-                result = self._start_with_planning(
-                    prompt, show_progress=self._shows_plan(output_override), **kwargs)
+                kwargs.setdefault("show_progress", self._shows_plan(output_override))
+                result = self._start_with_planning(prompt, **kwargs)
             elif stream_requested:
                 # Return a generator for streaming response
                 if kwargs.get('output_pydantic') or kwargs.get('output_json'):
