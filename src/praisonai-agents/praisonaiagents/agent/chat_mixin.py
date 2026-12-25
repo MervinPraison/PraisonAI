@@ -3108,13 +3108,111 @@ class ChatMixin:
                 return recovered
             raise
 
+    def _custom_llm_reflection(self, llm_kwargs, answer):
+        """Yield the requests of the reflection rounds and return the final answer.
+
+        A generator, so chat() and achat() share the rounds: it is sent the reply
+        to each request, or None when it brought no complete answer, and then keeps
+        the answer it has. ``internal`` marks a request whose reply the engine reads.
+        """
+        if not self.self_reflect or llm_kwargs.get("output_json") or llm_kwargs.get("output_pydantic"):
+            return answer
+        if not self._custom_llm_reply_complete(answer):
+            return answer
+        from ..main import ReflectionOutput
+
+        history = list(llm_kwargs.get("chat_history") or [])
+        asked = llm_kwargs["prompt"]
+        reflecting = {**llm_kwargs, "tools": None, "execute_tool_fn": None, "stream": False,
+                      "verbose": False, "internal": True}
+        for key in ("tool_choice", "steering_drain", "stream_callback"):
+            reflecting.pop(key, None)
+        for count in range(self.max_reflect):
+            history += [{"role": "user", "content": asked}, {"role": "assistant", "content": answer}]
+            asked = f"""Reflect on your previous response.
+{self.reflect_prompt or "Identify any flaws, improvements, or actions."}
+Provide a "satisfactory" status ('yes' or 'no').
+Output MUST be JSON with 'reflection' and 'satisfactory'."""
+            verdict = yield {**reflecting, "prompt": asked, "chat_history": list(history)}
+            try:
+                output = ReflectionOutput(**json.loads(self.clean_json_output(verdict or "")))
+            except (TypeError, ValueError):
+                logger.warning("Agent %s: got no usable reflection; keeping the answer.", self.name)
+                return answer
+            if self.verbose:
+                _get_display_functions()['display_self_reflection'](f"Agent {self.name} self reflection: reflection='{output.reflection}' satisfactory='{output.satisfactory}'", console=self.console)
+            if count >= self.max_reflect - 1 or (output.satisfactory == "yes" and count >= self.min_reflect - 1):
+                return answer
+            history += [{"role": "user", "content": asked}, {"role": "assistant", "content": verdict}]
+            asked = "Now regenerate your response using the reflection you made"
+            improved = yield {**llm_kwargs, "prompt": asked, "chat_history": list(history)}
+            if not improved:
+                return answer
+            answer = improved
+        return answer
+
+    def _custom_llm_reply_complete(self, reply):
+        """Whether ``reply`` is a finished answer, not a refusal, a cut or a hook's block notice."""
+        return (isinstance(reply, str) and bool(reply.strip())
+                and not reply.startswith("[LLM request blocked by hook")
+                and getattr(self.llm_instance, "_last_stop_reason", "completed") == "completed")
+
+    def _custom_llm_reflect_reply(self, reply):
+        """``reply`` to a reflection request, or None if it is not complete.
+
+        The turn keeps the stop reason of the answer it already has.
+        """
+        if self._custom_llm_reply_complete(reply):
+            return reply
+        if hasattr(self.llm_instance, "_last_stop_reason"):
+            self.llm_instance._last_stop_reason = "completed"
+        return None
+
+    def _custom_llm_reflect(self, llm_kwargs, answer):
+        """Reflect on ``answer`` and return the improved one."""
+        rounds, reply = self._custom_llm_reflection(llm_kwargs, answer), None
+        while True:
+            try:
+                request = rounds.send(reply)
+            except StopIteration as done:
+                return done.value
+            try:
+                reply = self._custom_llm_reflect_reply(self._custom_llm_get_response_with_recovery(request))
+            except (ToolExecutionError, BudgetExceededError, InterruptedError):
+                raise
+            except Exception as error:
+                logger.warning("Agent %s: a reflection request failed: %s", self.name, error)
+                reply = self._custom_llm_reflect_reply(None)
+
+    async def _custom_llm_reflect_async(self, llm_kwargs, answer):
+        """Async twin of :meth:`_custom_llm_reflect`."""
+        rounds, reply = self._custom_llm_reflection(llm_kwargs, answer), None
+        while True:
+            try:
+                request = rounds.send(reply)
+            except StopIteration as done:
+                return done.value
+            try:
+                reply = self._custom_llm_reflect_reply(
+                    await self._custom_llm_get_response_with_recovery_async(request))
+            except (ToolExecutionError, BudgetExceededError, InterruptedError):
+                raise
+            except Exception as error:
+                logger.warning("Agent %s: a reflection request failed: %s", self.name, error)
+                reply = self._custom_llm_reflect_reply(None)
+
     def _custom_llm_dispatch(self, llm_kwargs, tally=None):
         """Call ``llm_instance.get_response`` walking ``fallback_models`` on outage."""
+        from ..llm._model_middleware import adopt
         from ..llm.llm import _bind_agent_request_limiter
 
         llm, index, current = self.llm_instance, 0, self.llm
         stream_cb = self.stream_emitter.emit if hasattr(self, 'stream_emitter') else None
         llm_kwargs, tools_ran = self._track_tool_runs(llm_kwargs)
+        internal = llm_kwargs.pop("internal", False)
+        if internal and self._reflection_config and self._reflection_config.llm:
+            current = self._reflection_config.llm
+            llm = self._fallback_llm_for(current)
         limiter = self._rate_limiter
         cancel_token = llm_kwargs.get("cancel_token")
         while True:
@@ -3122,7 +3220,8 @@ class ChatMixin:
                 request_limiter = (
                     limiter if limiter is not None and _uses_builtin_llm_request_limits(llm, asynchronous=False) else None
                 )
-                with self._llm_usage_sink(llm, tally), _bind_agent_request_limiter(llm, request_limiter, cancel_token):
+                with self._llm_usage_sink(llm, tally), _bind_agent_request_limiter(llm, request_limiter, cancel_token), \
+                        adopt(llm, llm) if internal else contextlib.nullcontext():
                     if request_limiter is None:
                         _acquire_slot(limiter, cancel_token)
                     return llm.get_response(**llm_kwargs)
@@ -3139,11 +3238,16 @@ class ChatMixin:
 
     async def _custom_llm_dispatch_async(self, llm_kwargs, tally=None):
         """Async twin of :meth:`_custom_llm_dispatch`."""
+        from ..llm._model_middleware import adopt
         from ..llm.llm import _bind_agent_request_limiter
 
         llm, index, current = self.llm_instance, 0, self.llm
         stream_cb = self.stream_emitter.emit if hasattr(self, 'stream_emitter') else None
         llm_kwargs, tools_ran = self._track_tool_runs(llm_kwargs)
+        internal = llm_kwargs.pop("internal", False)
+        if internal and self._reflection_config and self._reflection_config.llm:
+            current = self._reflection_config.llm
+            llm = self._fallback_llm_for(current)
         limiter = self._rate_limiter
         cancel_token = llm_kwargs.get("cancel_token")
         while True:
@@ -3151,7 +3255,8 @@ class ChatMixin:
                 request_limiter = (
                     limiter if limiter is not None and _uses_builtin_llm_request_limits(llm, asynchronous=True) else None
                 )
-                with self._llm_usage_sink(llm, tally), _bind_agent_request_limiter(llm, request_limiter, cancel_token):
+                with self._llm_usage_sink(llm, tally), _bind_agent_request_limiter(llm, request_limiter, cancel_token), \
+                        adopt(llm, llm) if internal else contextlib.nullcontext():
                     if request_limiter is None:
                         await _aacquire_slot(limiter, cancel_token)
                     return await llm.get_response_async(**llm_kwargs)
@@ -5690,6 +5795,7 @@ class ChatMixin:
                     with _capture_tool_turns(enabled=durable_context is None) as captured:
                         response_text = self._custom_llm_get_response_with_recovery(llm_kwargs)
                     tool_turns = _tool_turns_for_response(captured, response_text) if durable_context is None else None
+                    response_text = self._custom_llm_reflect(llm_kwargs, response_text)
 
                     # Log completion time if in debug mode
                     if get_logger().getEffectiveLevel() == logging.DEBUG:
@@ -6513,6 +6619,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     with _capture_tool_turns(enabled=durable_context is None) as captured:
                         response_text = await self._custom_llm_get_response_with_recovery_async(llm_kwargs)
                     tool_turns = _tool_turns_for_response(captured, response_text) if durable_context is None else None
+                    response_text = await self._custom_llm_reflect_async(llm_kwargs, response_text)
 
                     # Retain native session turns after a declined checkpoint so
                     # a later compaction can still summarize the whole prefix.
