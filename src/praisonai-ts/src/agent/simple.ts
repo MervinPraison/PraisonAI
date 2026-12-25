@@ -73,6 +73,7 @@ import {
   type ResolvedKnowledge,
 } from './features/knowledge-input';
 import type { ConfiguredKnowledge } from './features/knowledge-store';
+import type { EmbeddingOptions } from '../llm/embeddings';
 import { resolveLearnConfig, type LearnConfig } from './features/learn';
 import { resolveModelInput, type AgentModelInput } from './features/model-input';
 import { isAISDKModelObject } from '../llm/providers/ai-sdk/model-object-types';
@@ -1836,7 +1837,14 @@ export class Agent {
   }
 
   private attachKnowledge(knowledge: SimpleAgentConfig['knowledge']): void {
-    const resolved = resolveKnowledgeInput(knowledge);
+    // The texts go to the server this agent talks to, not to another one that the environment has a key for.
+    const resolved = resolveKnowledgeInput(knowledge, {
+      embeddings: (own) => this.embeddingSettings(own),
+      ask: async (prompt, model) => {
+        await this.ensureAuthCredentials();
+        return this.completeOnce([{ role: 'user', content: prompt }], { model });
+      },
+    });
     if (!resolved) return;
     this.knowledge = resolved.store;
     this._knowledgeInput = resolved;
@@ -3428,7 +3436,12 @@ export class Agent {
       return response.content ?? '';
     }
     const { resolveBackend } = await import('../llm/backend-resolver');
-    const resolved = await resolveBackend(model, { attribution: this.attribution ? this.ids() : undefined });
+    // The agent's own key and server serve another model of its own provider as well.
+    const own = !this._modelObject && (this._apiKey !== undefined || this._baseURL) && parsed.providerId === parseModelString(this.llm).providerId;
+    const resolved = await resolveBackend(model, {
+      attribution: this.attribution ? this.ids() : undefined,
+      ...(own && { config: { ...(this._apiKey !== undefined && { apiKey: this._apiKey }), ...(this._baseURL && { baseUrl: this._baseURL }), ...(this._plainFetch && { fetch: this._plainFetch }) } }),
+    });
     const provider = hookedModel(this, model, tracedProvider(this.meteredProvider(this.withoutOwnRetries(resolved.provider), model)));
     if (opts.schema) {
       const structured = await provider.generateObject({
@@ -4862,13 +4875,18 @@ export class Agent {
    * ```
    */
   async embed(text: string | string[], options?: { model?: string }): Promise<number[] | number[][]> {
-    const [{ settingsOfAgent }, { embed, embedMany }] = await Promise.all([import('../embeddings'), import('../llm/embeddings')]);
+    const [settings, { embed, embedMany }] = await Promise.all([this.embeddingSettings({ model: options?.model }), import('../llm/embeddings')]);
+    return Array.isArray(text) ? (await embedMany(text, settings)).embeddings : (await embed(text, settings)).embedding;
+  }
+
+  /** `own`, with this agent's key and server where they fit and nothing else is set. */
+  private async embeddingSettings(own: EmbeddingOptions): Promise<EmbeddingOptions> {
+    const { settingsOfAgent } = await import('../embeddings');
     await this.ensureAuthCredentials();
-    const settings = settingsOfAgent({
+    return settingsOfAgent({
       provider: this._useAISDKBackend ? parseModelString(this.llm).providerId : 'openai',
       apiKey: this._apiKey, baseUrl: this._baseURL, fetch: this._plainFetch,
-    }, { model: options?.model });
-    return Array.isArray(text) ? (await embedMany(text, settings)).embeddings : (await embed(text, settings)).embedding;
+    }, own);
   }
 
   /**

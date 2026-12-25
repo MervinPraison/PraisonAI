@@ -4,7 +4,8 @@
  * is loaded on first use, because an agent must start fast and `praisonai/core`
  * runs where there is no file system.
  */
-import type { KnowledgeBaseConfig } from '../../knowledge/rag';
+import type { EmbeddingProvider, KnowledgeBaseConfig } from '../../knowledge/rag';
+import type { EmbeddingOptions } from '../../llm/embeddings';
 import type { Knowledge, KnowledgeStoreConfig } from '../../knowledge/knowledge';
 import type { SearchResultItem } from '../../knowledge/protocols';
 import type { KnowledgeConfig } from '../../config';
@@ -12,6 +13,25 @@ import type { BaseVectorStore } from '../../integrations/vector/base';
 import { setHidden } from '../../utils/hidden';
 import { loadNodeOnly } from './node-only';
 import { nodeBuiltin } from '../../utils/node-builtin';
+
+/** What an agent lends to its knowledge, so that the texts stay with the server of the agent. */
+export interface KnowledgeModels {
+  /** The settings of an embedding request: `own`, then those of the agent. */
+  embeddings(own: EmbeddingOptions): Promise<EmbeddingOptions>;
+  /** Ask a chat model, by default that of the agent. */
+  ask(prompt: string, model?: string): Promise<string>;
+}
+
+/** An embedding provider that is loaded, and signs in, with the first text. */
+export function lazyEmbedder(options: EmbeddingOptions, models?: KnowledgeModels): EmbeddingProvider {
+  let loaded: Promise<EmbeddingProvider> | undefined;
+  const provider = () => (loaded ??= Promise.all([import('../../llm/embeddings'), models ? models.embeddings(options) : options])
+    .then(([llm, settings]) => llm.createEmbeddingProvider(settings)));
+  return {
+    embed: async (text) => (await provider()).embed(text),
+    embedBatch: async (texts) => (await provider()).embedBatch(texts),
+  };
+}
 
 type Settings = KnowledgeBaseConfig & KnowledgeConfig;
 
@@ -30,16 +50,17 @@ export function isVectorStore(value: unknown): value is BaseVectorStore {
 
 export class ConfiguredKnowledge {
   private settings!: Settings;
+  private models?: KnowledgeModels;
   private opened?: Promise<Knowledge>;
   /** How many texts a search returns (Python `retrieval_k`, default 5). */
   readonly limit: number;
   /** False: only `agent.query()` and `agent.retrieve()` look things up, not every turn. */
   readonly autoRetrieve: boolean;
 
-  constructor(settings: Settings) {
+  constructor(settings: Settings, models?: KnowledgeModels) {
     this.limit = settings.retrievalK ?? settings.topK ?? settings.maxResults ?? 5;
     this.autoRetrieve = settings.autoRetrieve ?? true;
-    setHidden(this, { settings, opened: undefined }); // they can hold keys
+    setHidden(this, { settings, models, opened: undefined }); // they can hold keys
   }
 
   /** The `Knowledge` object itself, for everything an agent does not do: list, update, delete. */
@@ -59,6 +80,7 @@ export class ConfiguredKnowledge {
       rerankerInstance: ranks ? reranker : undefined,
       reranker: { default_rerank: rerank ?? Boolean(ranks || rerankModel), config: { model: rerankModel }, ...(!ranks && reranker) },
       ...this.settings.config,
+      models: this.models,
     };
     if (embedder || embedderConfig) config.embedder = typeof embedder === 'object' ? embedder : { provider: embedder, config: embedderConfig };
     if (vectorStore && (typeof vectorStore === 'string' || isVectorStore(vectorStore) || Object.keys(vectorStore).length > 0)) {

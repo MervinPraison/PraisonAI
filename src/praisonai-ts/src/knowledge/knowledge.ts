@@ -21,7 +21,7 @@ import { chunkingConfigOf } from './chunker-config';
 import { newDocuments } from './new-documents';
 import type { BaseReranker } from './reranker';
 import type { BaseVectorStore } from '../integrations/vector/base';
-import { isVectorStore } from '../agent/features/knowledge-store';
+import { isVectorStore, lazyEmbedder, type KnowledgeModels } from '../agent/features/knowledge-store';
 import type { KnowledgeAdapter } from './adapters';
 import { setHidden } from '../utils/hidden';
 import { embedderOptions } from '../embeddings';
@@ -120,6 +120,8 @@ export interface KnowledgeStoreConfig {
   similarityThreshold?: number;
   /** TS-only: reranker object used when `search({ rerank: true })` (or `reranker.default_rerank`). */
   rerankerInstance?: BaseReranker;
+  /** @internal What the agent that this knowledge belongs to lends to it. */
+  models?: KnowledgeModels;
   [key: string]: any;
 }
 
@@ -299,14 +301,19 @@ export class Knowledge implements KnowledgeStoreProtocol {
       const embedder = this.embedder();
       return openKnowledgeAdapter(this.config.vector_store.provider, {
         settings: this._config?.vector_store?.config ?? {}, config: this.config, embedder,
-        requireEmbedder: () => embedder ?? embedderFrom({}),
+        requireEmbedder: () => embedder ?? this.embedderFrom({}),
       });
     });
     return this._saved;
   }
 
   private embedder(): EmbeddingProvider | undefined {
-    return this._config?.embeddingProvider ?? (this._config?.embedder ? embedderFrom(this._config.embedder) : undefined);
+    return this._config?.embeddingProvider ?? (this._config?.embedder ? this.embedderFrom(this._config.embedder) : undefined);
+  }
+
+  /** The embedding provider that a Python `embedder` block names, over the settings of `setEmbeddingConfig()` and of the agent. */
+  private embedderFrom(embedder: Record<string, any> | string): EmbeddingProvider {
+    return lazyEmbedder(embedderOptions(embedder), this._config?.models);
   }
 
   /** The underlying in-process store (Python `memory` cached_property, knowledge.py:203). */
@@ -506,7 +513,7 @@ export class Knowledge implements KnowledgeStoreProtocol {
 
   private async applyRerank(query: string, items: SearchResultItem[]): Promise<SearchResultItem[]> {
     this._reranker ??= import('./reranker').then(({ createReranker }) =>
-      this._config?.rerankerInstance ?? createReranker(this._config?.reranker));
+      this._config?.rerankerInstance ?? createReranker(this._config?.reranker, this._config?.models?.ask));
     const reranker = await this._reranker;
     const byId = new Map(items.map((i) => [i.id, i]));
     let reranked: Awaited<ReturnType<BaseReranker['rerank']>>;
@@ -929,17 +936,6 @@ function vectorStoreBlock(value: VectorStoreSetting | null | undefined): VectorS
   if (typeof value === 'string' || isVectorStore(value)) return { provider: value };
   const { provider, config, ...flat } = value;
   return { provider, config: config || Object.keys(flat).length > 0 ? { ...flat, ...config } : undefined };
-}
-
-/** The embedding provider that a Python `embedder` block names, over the settings of `setEmbeddingConfig()`. */
-function embedderFrom(embedder: Record<string, any> | string): EmbeddingProvider {
-  const options = embedderOptions(embedder);
-  let loaded: Promise<EmbeddingProvider> | undefined;
-  const provider = () => (loaded ??= import('../llm/embeddings').then((llm) => llm.createEmbeddingProvider(options)));
-  return {
-    embed: async (text) => (await provider()).embed(text),
-    embedBatch: async (texts) => (await provider()).embedBatch(texts),
-  };
 }
 
 function hasSupportedExtension(p: string): boolean {

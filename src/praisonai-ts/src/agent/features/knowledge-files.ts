@@ -52,7 +52,12 @@ export async function loadKnowledgeSources(input: ResolvedKnowledge): Promise<bo
       await add(source, () => readUrlText(source));
       continue;
     }
-    const found = fs.statSync?.(source, { throwIfNoEntry: false });
+    let found: import('fs').Stats | undefined;
+    try {
+      found = fs.statSync?.(source, { throwIfNoEntry: false });
+    } catch {
+      // A text that is too long for the name of a file
+    }
     if (found?.isFile()) {
       await add(source, () => readFileText(source));
     } else if (found) {

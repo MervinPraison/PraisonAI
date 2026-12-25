@@ -5,6 +5,7 @@
 
 import { cosineSimilarity } from '../search/entries';
 import { createKeywordSearch } from '../search/keyword';
+import { connectionOf } from '../llm/openaiClientOptions';
 import { setHidden } from '../utils/hidden';
 
 export interface RerankResult {
@@ -246,9 +247,12 @@ function providerOf(model: string | undefined): string {
 /**
  * The reranker that a Python `reranker` block names: `{ provider: "cohere", config: { model } }`,
  * or "llm" with a model of yours. Without a provider the name of the model says it: "cohere/rerank-v3.5",
- * "gpt-6-luna". Without either: by the words of the query, no service needed.
+ * "gpt-6-luna". Without either: by the words of the query, no service needed. A chat model is asked with
+ * `api_key` and `base_url` of `config`, else through `ask` (an agent passes its own), else as the environment says.
  */
-export function createReranker(settings: { provider?: string; config?: Record<string, any> } = {}): BaseReranker {
+export function createReranker(
+  settings: { provider?: string; config?: Record<string, any> } = {}, ask?: (prompt: string, model?: string) => Promise<string>,
+): BaseReranker {
   const { model: named, api_key: apiKey } = settings.config ?? {};
   const provider = settings.provider ?? providerOf(named);
   const model = named === provider ? undefined : named?.startsWith(`${provider}/`) ? named.slice(provider.length + 1) : named;
@@ -260,9 +264,11 @@ export function createReranker(settings: { provider?: string; config?: Record<st
     case 'llm':
       return new LLMReranker({
         generateFn: async (prompt) => {
+          const { apiKey, baseURL } = connectionOf(settings.config ?? {});
+          if (ask && !apiKey && !baseURL) return ask(prompt, model);
           const { createProvider } = await import('../llm/providers');
           const { resolveDefaultModel } = await import('../llm/default-model');
-          return (await createProvider(model ?? resolveDefaultModel()).generateText({ messages: [{ role: 'user', content: prompt }] })).text;
+          return (await createProvider(model ?? resolveDefaultModel(), { apiKey, baseUrl: baseURL }).generateText({ messages: [{ role: 'user', content: prompt }] })).text;
         },
       });
     default:
