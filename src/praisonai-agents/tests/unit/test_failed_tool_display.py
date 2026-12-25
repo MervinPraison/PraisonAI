@@ -4,6 +4,7 @@ import io
 import pytest
 
 from praisonaiagents import main
+from praisonaiagents.llm._helpers import notify_tool_call
 from praisonaiagents.output import editor, status, trace
 from tests.unit.contract.test_chat_path_contract import MODES, ROUTES, _agent, _turn, stub  # noqa: F401  (fixture)
 
@@ -44,6 +45,25 @@ def test_a_failed_tool_is_marked_as_failed(show, module, mark, output):
 def test_the_status_display_shows_the_error_and_not_the_output_of_a_failed_tool(show):
     text = show(status, '{"stdout": "private rows", "error": "exit code 1"}', False)
     assert "exit code 1" in text and "private rows" not in text
+
+
+@pytest.mark.parametrize("result,shown", [
+    ({"error": "exit code 1", "stdout": "private rows " * 30}, "exit code 1"),
+    ({"stdout": "private rows " * 30, "error": "exit code 1"}, "failed"),
+    ({"rows": [{"error": "private rows"}], "log": "x" * 200, "error": "exit code 1"}, "failed"),
+    ({"stdout": "private rows", "handle": object(), "error": "exit code 1"}, "failed"),
+    ({"error": "card declined " * 30}, "✗ card declined"),
+], ids=["error_first", "output_first", "nested", "not_json", "long_error"])
+def test_a_cut_off_result_does_not_show_hidden_output(monkeypatch, result, shown):
+    """The event carries 200 characters of the result, which often are no valid JSON."""
+    monkeypatch.setattr(main, "sync_display_callbacks", {})
+    out = io.StringIO()
+    status.enable_status_output(file=out, use_color=False, show_tool_output=False)
+    try:
+        notify_tool_call("pay", {"to": "bob"}, result)
+    finally:
+        status.disable_status_output()
+    assert shown in out.getvalue() and "private" not in out.getvalue()
 
 
 @pytest.mark.parametrize("error,failed", [("", False), ("card declined", True)], ids=["empty", "error"])

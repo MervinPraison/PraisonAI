@@ -435,12 +435,18 @@ def enable_status_output(
     
     def _error_of(tool_output):
         """The error alone: the rest of a failed result is output, which may be hidden."""
-        try:
-            result = json.loads(tool_output)
-        except (TypeError, ValueError):
-            result = None
-        error = result.get("error") if isinstance(result, dict) else tool_output
-        return str(error or "failed")[:200]
+        text = str(tool_output or "")
+        if text.startswith("{"):
+            start = '{"error": '
+            try:
+                text = json.loads(text).get("error")
+            except ValueError:  # cut off or not JSON: only an error at the start is known to be one
+                text = text[len(start):] if text.startswith(start) else ""
+                try:
+                    text = json.JSONDecoder().raw_decode(text)[0]
+                except ValueError:
+                    text = text.lstrip('"')  # the error itself is cut off
+        return str(text or "failed")[:200]
 
     def on_tool_call(message: str = None, tool_name: str = None, tool_input: dict = None, tool_output: str = None, success: bool = True, **kwargs):
         """Callback for tool calls."""
