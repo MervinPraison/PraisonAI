@@ -154,6 +154,15 @@ def test_a_stopped_agent_is_not_run_again(route):
     assert (agent.start.call_count, scheduler._failure_count) == (2, 1)
 
 
+def test_a_finished_answer_that_begins_like_the_stop_notice_is_kept():
+    agent = _agent()
+    answer = "Task interrupted: timeout is what the log says."
+    agent.start.side_effect, agent.start.return_value = None, answer
+    agent.last_stop_reason = "completed"
+    assert _run_sync(agent)._failure_count == 0
+    assert agent.start.call_count == 1
+
+
 @pytest.mark.parametrize("reason", ["timeout", "cancelled"])
 def test_an_autonomous_run_that_was_cut_is_one_failed_run(reason):
     """Such a run returns a result with success=False instead of raising."""

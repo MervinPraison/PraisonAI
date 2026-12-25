@@ -34,6 +34,10 @@ _ID_FORMS = {
     "telegram": r"\d+", "discord": r"\d+", "slack": r"\w+",
     **dict.fromkeys(("email", "agentmail"), r"(?!@|\$\{|[A-Za-z]+:).+"),
 }
+# Channels that refuse unknown users under ``unknown_user_policy: pair`` and cannot
+# send them a pairing code, and channels that use neither that setting nor a user list.
+_NO_PAIRING = (*_PHONE_PLATFORMS, "email", "agentmail")
+_NO_USER_POLICY = ("linear", "webhook", "local")
 
 
 def split_ids(value: Any) -> List[str]:
@@ -222,6 +226,36 @@ def warn_if_only_listed_chats(config: Any, platform: str) -> None:
         "%s: allowed_channels is set, so the bot answers only in the chats it lists: %s. "
         "Direct messages get no answer unless their chat id is listed%s.",
         platform, ", ".join(chats), exempt,
+    )
+
+
+def lacks_pairing(platform: str) -> bool:
+    """Whether *platform* is a built-in channel that cannot run the pairing exchange."""
+    return platform in (*_NO_PAIRING, *_NO_USER_POLICY)
+
+
+def pairing_note(config: Any, platform: str, relayed: bool = False) -> str:
+    """Who is answered when *config* asks for ``pair`` where nobody can pair, else ``""``.
+
+    Takes a ``BotConfig`` or a channel block of the config schema. A relayed channel
+    has no pairing exchange either, whatever its platform.
+    """
+    if getattr(config, "unknown_user_policy", None) != "pair":
+        return ""
+    if platform in _NO_USER_POLICY and not relayed:
+        return (
+            "unknown_user_policy is pair, but this channel has no pairing and uses neither "
+            "that setting nor allowed_users, so they keep nobody out."
+        )
+    if not (relayed or platform in _NO_PAIRING) or user_ids(
+            {key: getattr(config, key, None) for key in ("allowed_users", "allowlist")}):
+        return ""
+    owner = "the owner or " if getattr(config, "owner_user_id", None) else ""
+    return (
+        f"unknown_user_policy is pair, but {'a relayed' if relayed else 'this'} channel cannot "
+        "send pairing codes and no allowed_users are listed, so direct messages from new users "
+        f"get no answer. This does not affect {owner}already paired users. To let people "
+        "write, list them in allowed_users."
     )
 
 

@@ -243,28 +243,43 @@ def test_long_message_is_chunked(monkeypatch):
     assert "".join(p["text"] for p in captured) == long_agent
 
 
-def test_discord_thread_id_sets_message_reference(monkeypatch):
+@pytest.mark.parametrize("is_thread", [True, False])
+def test_discord_thread_is_the_channel_and_a_message_gets_a_reply(monkeypatch, is_thread):
     captured: list = []
 
     def fake_post(url, payload, headers=None):
-        captured.append((url, payload))
+        channel = url.split("/channels/")[1].split("/")[0]
+        if channel == "777" and not is_thread:
+            raise ss._HttpSendError(404, "Unknown Channel")
+        captured.append((channel, payload))
 
     monkeypatch.setattr(ss, "_post_json", fake_post)
     monkeypatch.setenv("DISCORD_BOT_TOKEN", "D0KEN")
 
-    ex = _agent_executor(delivery_handler=None)
-    # discord:<channel>:<thread/message id> → message_reference reply.
-    result = _run(ex._execute_one(_job(deliver="discord:999:777")))
+    # discord:<channel>:<thread or message id>
+    result = _run(_agent_executor(delivery_handler=None)._execute_one(_job(deliver="discord:999:777")))
 
     assert result.delivered is True
-    assert captured, "expected a discord send"
-    url, payload = captured[0]
-    assert "/channels/999/messages" in url
-    assert payload["content"] == "echo:hello"
-    ref = payload.get("message_reference")
-    assert ref is not None
-    assert ref["message_id"] == "777"
-    assert ref["channel_id"] == "999"
+    if is_thread:
+        assert captured == [("777", {"content": "echo:hello"})]
+    else:
+        reference = {"message_id": "777", "channel_id": "999", "fail_if_not_exists": False}
+        assert captured == [("999", {"content": "echo:hello", "message_reference": reference})]
+
+
+def test_discord_thread_the_bot_may_not_post_in_is_a_failure(monkeypatch):
+    """The parent channel can have other readers, so it is no replacement."""
+    urls: list = []
+
+    def fake_post(url, payload, headers=None):
+        urls.append(url)
+        raise ss._HttpSendError(403, "Missing Access")
+
+    monkeypatch.setattr(ss, "_post_json", fake_post)
+    monkeypatch.setenv("DISCORD_BOT_TOKEN", "D0KEN")
+    result = _run(_agent_executor(delivery_handler=None)._execute_one(_job(deliver="discord:999:777")))
+    assert result.delivered is False
+    assert len(urls) == 1 and "/channels/777/" in urls[0]
 
 
 def test_home_channel_registry_fallback(monkeypatch, tmp_path):
