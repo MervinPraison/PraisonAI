@@ -1032,12 +1032,17 @@ class CapabilitiesHandler:
         parser.add_argument("prompt", help="Video description")
         default_model = "vertex_ai/veo-3.1-fast-generate-001"
         parser.add_argument("--model", "-m", help=f"Model to use (default: {default_model}, 4 seconds)")
-        parser.add_argument("--output", "-o", help="Output file path")
+        parser.add_argument("--output", "-o", help="Wait for the video and save it to this file")
         
         try:
             parsed = parser.parse_args(unknown_args)
         except SystemExit:
             return 1
+        if parsed.output:
+            # A named model keeps its provider's own length.
+            return CapabilitiesHandler._save_video(
+                parsed.prompt, parsed.model or default_model, None if parsed.model else "4", parsed.output
+            )
         video_generate = _cap("videos", "video_generate")
         try:
             result = video_generate(
@@ -1050,8 +1055,35 @@ class CapabilitiesHandler:
             print(f"Video ID: {result.id}")
             if result.url:
                 print(f"URL: {result.url}")
+            else:
+                print("No file was saved. Add --output video.mp4 to wait for the video and save it.")
             print(f"Status: {result.status}")
             
+            return 0
+        except Exception as e:
+            print(f"Error: {e}")
+            return 1
+    
+    @staticmethod
+    def _save_video(prompt, model, seconds, output):
+        """Make a video, wait until it is ready and write it to ``output``."""
+        import os
+
+        folder = os.path.dirname(os.path.abspath(output))
+        if os.path.isdir(output) or not os.access(folder, os.W_OK):
+            # Checked first: the provider bills the video before it can be saved.
+            print(f"Error: cannot write to {output}")
+            return 1
+        try:
+            from praisonaiagents import VideoAgent, VideoConfig
+            agent = VideoAgent(llm=model, video=VideoConfig(seconds=seconds), verbose=False)
+            video = agent.generate(prompt)
+            print(f"Video ID: {video.id}")
+            video = agent.wait_for_completion(video.id)
+            if video.status != "completed":
+                print(f"Error: the video ended with status {video.status}: {getattr(video, 'error', None)}")
+                return 1
+            print(f"Video saved to: {agent.download(video.id, output)}")
             return 0
         except Exception as e:
             print(f"Error: {e}")
