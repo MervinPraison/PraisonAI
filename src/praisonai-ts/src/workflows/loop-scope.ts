@@ -31,6 +31,9 @@ interface Fork {
 const forks = new WeakMap<object, Fork>();
 const agentsOfTasks = new WeakMap<object, object>();
 
+/** The agent whose name a step without one goes by, for a step that has a number behind it (`writer_3`), and for its result. */
+const namesakes = new WeakMap<object, string>();
+
 /** What watches the run of a context, and the step at work in it. One context works on one step at a time. */
 const watched = new WeakMap<object, { watch: FlowWatch; step?: WatchedStep }>();
 
@@ -204,9 +207,27 @@ export function mergeIncluded(context: WorkflowContext, included: WorkflowContex
   for (const key of forks.get(included)?.written ?? []) noteWrite(context, key);
 }
 
-/** `context.get(name)`: the output of the step with that name, else the variable with that name. */
+/** `step` is a later step of the agent `name`, so its answer is also found under that name. */
+export function noteNamesake(step: object, name: string): void {
+  namesakes.set(step, name);
+}
+
+export const namesakeOf = (result: StepResult): string | undefined => namesakes.get(result);
+
+/** Keep the result of `step` as the latest one. */
+export function keepResult(context: WorkflowContext, step: object, result: StepResult): void {
+  const name = namesakes.get(step);
+  if (name !== undefined) namesakes.set(result, name);
+  context.stepResults.delete(result.stepName);
+  context.stepResults.set(result.stepName, result);
+}
+
+/** `context.get(name)`: the output of the step with that name, or of the last step of the agent with that name, else the variable. */
 export function valueOf<T>(context: Pick<WorkflowContext, 'stepResults' | 'metadata'>, name: string): T | undefined {
-  const step = context.stepResults.get(name);
+  let step: StepResult | undefined;
+  for (const [key, result] of context.stepResults) {
+    if (key === name || (result.output !== undefined && namesakes.get(result) === name)) step = result.output === undefined && step ? step : result;
+  }
   return (step ? step.output : context.metadata[name]) as T | undefined;
 }
 

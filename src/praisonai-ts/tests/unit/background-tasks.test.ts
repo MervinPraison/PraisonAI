@@ -26,6 +26,16 @@ const makeAgent = (options: object = {}) => new Agent({
   name: 'Worker', instructions: 'x', verbose: false, llm: 'gpt-6-luna', apiKey: 'test', baseURL: server.url, ...options,
 } as any);
 
+it('knows the type of the result, for a function that takes the task and for one that takes arguments', async () => {
+  const runner = new BackgroundRunner();
+  const plain: Promise<number> = runner.submit(async () => 5).wait();
+  const withTask: Promise<number> = runner.submit(async (task) => (task.signal.aborted ? 0 : 5)).wait();
+  const named: Promise<number> = runner.submit(async (task) => (task.signal.aborted ? 0 : 5), { name: 'n' }).wait();
+  const withArgs: Promise<number> = runner.submit((a, b) => a.length + b, { args: ['four', 1] as [string, number] }).wait();
+  const one: Promise<number> = runner.submit((a: number) => a, { args: [5] }).wait();
+  expect(await Promise.all([plain, withTask, named, withArgs, one])).toEqual([5, 5, 5, 5, 5]);
+});
+
 it('runs the example of the docs', async () => {
   server.setScript(() => ({ text: 'the analysis' }));
   const agent = makeAgent();
