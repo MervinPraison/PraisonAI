@@ -79,6 +79,8 @@ else:
 """
 
 CLAUDE = r"""
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -90,24 +92,39 @@ Path(os.environ["CLAUDE_LOG"]).write_text(json.dumps(data))
 assert "GH_TOKEN" not in os.environ
 assert "--restricted" in args and "--strict-mcp-config" in args
 assert args[args.index("--model") + 1] == "claude-opus-5-6"
+assert args[args.index("--effort") + 1] == "high"
+assert os.environ["CLAUDE_CODE_SUBAGENT_MODEL"] == "claude-opus-5-6"
+assert os.environ["CLAUDE_CODE_SUBAGENT_MODEL_FORCE"] == os.environ["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] == "1"
 mode = os.environ["CLAUDE_MODE"]
-if mode == "triage-issue":
-    assert args[args.index("--tools") + 1] == ""
-    assert not Path(".git").exists()
-    print("SDK value: Marginal\nNeeds a reproducible case.")
-elif mode in ("fix-issue", "fix-pr"):
-    assert set(args[args.index("--tools") + 1].split(",")) == {"Read", "Edit", "Write", "Glob", "Grep"}
-    assert not Path(".git").exists()
-    permissions = json.loads(args[args.index("--settings") + 1])["permissions"]
-    assert all(permissions[f"block{operation}OutsideWorkingDirectories"] for operation in ("Reads", "Writes"))
-    if os.environ.get("CLAUDE_NO_CHANGE"):
-        print("Status: NO_CHANGE\nAlready fixed on main.")
+answer = io.StringIO()
+with contextlib.redirect_stdout(answer):
+    if mode == "triage-issue":
+        assert args[args.index("--tools") + 1] == ""
+        assert not Path(".git").exists()
+        print("SDK value: Marginal\nNeeds a reproducible case.")
+    elif mode in ("fix-issue", "fix-pr"):
+        agents = {"Agent"} if mode == "fix-issue" else set()
+        assert set(args[args.index("--tools") + 1].split(",")) == {"Read", "Edit", "Write", "Glob", "Grep"} | agents
+        assert not Path(".git").exists()
+        permissions = json.loads(args[args.index("--settings") + 1])["permissions"]
+        assert all(permissions[f"block{operation}OutsideWorkingDirectories"] for operation in ("Reads", "Writes"))
+        if os.environ.get("CLAUDE_NO_CHANGE"):
+            print("Status: NO_CHANGE\nAlready fixed on main.")
+        else:
+            Path(os.environ.get("FIX_PATH", "app.py")).write_text("fixed\n")
+            title_line = f"Title: {os.environ['CLAUDE_TITLE']}\n" if os.environ.get("CLAUDE_TITLE") else ""
+            print(f"Status: PATCH_READY\n{title_line}Suggested test: pytest tests/unit.")
     else:
-        Path(os.environ.get("FIX_PATH", "app.py")).write_text("fixed\n")
-        title_line = f"Title: {os.environ['CLAUDE_TITLE']}\n" if os.environ.get("CLAUDE_TITLE") else ""
-        print(f"Status: PATCH_READY\n{title_line}Suggested test: pytest tests/unit.")
-else:
-    print(os.environ.get("CLAUDE_RESULT", "SDK value: Strong") + "\nProvides a simpler API.")
+        print(os.environ.get("CLAUDE_RESULT", "SDK value: Strong") + "\nProvides a simpler API.")
+assert args[args.index("--output-format") + 1] == "stream-json" and "--verbose" in args
+print(json.dumps({"type": "assistant", "message": {"content": "::error::model text"}}))
+print(json.dumps({"type": "rate_limit_event", "rate_limit_info": {"unifiedWindows": {"seven_day": {"utilization": 0.35}}}}))
+usage = {"inputTokens": 1, "cacheReadInputTokens": 20, "cacheCreationInputTokens": 300, "outputTokens": 4000}
+print(json.dumps({
+    "type": "result", "result": answer.getvalue().rstrip("\n"), "duration_ms": 125000, "total_cost_usd": 1.239,
+    "modelUsage": {"claude-opus-5-6": usage}, "subagent_stats": {"spawned": 12},
+}))
+raise SystemExit(int(os.environ.get("CLAUDE_EXIT", "0")))
 """
 
 
@@ -245,6 +262,17 @@ class OwnerClaudeTest(unittest.TestCase):
         self.run_handler("fix-issue", "publish-triage", cwd=self.publisher,
                          GH_COMMENT_HISTORY="<!-- claude-no-change:42 -->")
         self.assertFalse(any("POST" in call for call in self.calls()))
+
+    def test_issue_fix_asks_for_ten_agents_and_logs_only_usage_numbers(self):
+        self.run_handler("fix-issue", "prepare")
+        policy, _ = (self.handoff / "prompt").read_text().split("--- Issue context ---")
+        self.assertIn("at least 10 sub-agents", policy)
+        result = self.run_handler("fix-issue", "run")
+        usage = ("Claude run: 12 sub-agents, 2 min, 321 input and 4000 output tokens, "
+                 "$1.24 at list prices, weekly limit 35% used\n")
+        self.assertEqual(result.stdout, usage)
+        self.assertIn(usage, (self.root / "summary").read_text())
+        self.run_handler("fix-issue", "run", expected=1, CLAUDE_EXIT="1")
 
     def test_closed_issue_is_skipped_before_claude_runs(self):
         self.run_handler("triage-issue", "prepare", ISSUE_STATE="closed")
