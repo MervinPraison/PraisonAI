@@ -50,7 +50,6 @@ from praisonaiagents.bots import (
     QuotedRef,
 )
 
-from ._commands import format_status, format_help, handle_stop_command
 from ._failure import failure_reply_text
 from ._session import BotSessionManager
 from ._rate_limit import RateLimiter
@@ -287,44 +286,11 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         self._command_info: Dict[str, Dict[str, Any]] = {}
 
         # Register built-in commands
-        self._register_builtins()
+        self._register_builtins("_session_mgr", with_route=True)
 
     def enable_stt(self, enabled: bool = True) -> None:
         """Enable inbound speech-to-text transcription (Issue #2721)."""
         self._stt_enabled = enabled
-
-    def _register_builtins(self) -> None:
-        """Register built-in /status, /new, /help commands."""
-
-        async def _status(msg):
-            return format_status(self._agent, "whatsapp", self._started_at, self._is_running)
-
-        async def _new(msg):
-            user_id = msg.sender.user_id if msg.sender else "unknown"
-            # The route chat() gets, so a shared per_chat group session resets.
-            self._session_mgr.reset(
-                user_id,
-                account=getattr(self.config, "account", "default"),
-                chat_id=msg.channel.channel_id if msg.channel else "",
-            )
-            return "Session reset. Send a message to start a new conversation."
-
-        async def _help(msg):
-            extra = {
-                name: info.get("description", "")
-                for name, info in self._command_info.items()
-                if name not in ("status", "new", "help", "stop")
-            }
-            return format_help(self._agent, "whatsapp", extra or None)
-
-        async def _stop(msg):
-            user_id = msg.sender.user_id if msg.sender else "unknown"
-            return handle_stop_command(self._session_mgr, user_id)
-
-        self.register_command("status", _status, description="Show bot status and info")
-        self.register_command("new", _new, description="Reset conversation session")
-        self.register_command("help", _help, description="Show this help message")
-        self.register_command("stop", _stop, description="Cancel the current agent run")
 
     # ── Properties ──────────────────────────────────────────────────
 

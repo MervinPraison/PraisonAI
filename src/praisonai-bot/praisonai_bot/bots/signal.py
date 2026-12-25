@@ -48,7 +48,6 @@ from praisonaiagents.bots import (
 from praisonaiagents.bots.protocols import ChannelField, PlatformCapabilities
 
 from ._channel_access import user_ids, warn_if_nobody_matches
-from ._commands import format_status, format_help, handle_stop_command
 from ._failure import failure_reply_text
 from ._rate_limit import RateLimiter
 from ._ack import AckReactor
@@ -158,7 +157,7 @@ class SignalBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mes
 
         self._command_handlers: Dict[str, Callable] = {}
         self._command_info: Dict[str, Dict[str, Any]] = {}
-        self._register_builtins()
+        self._register_builtins("_session", with_route=True)
 
     # ── Capabilities ────────────────────────────────────────────────
 
@@ -177,39 +176,6 @@ class SignalBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mes
             accepts_webhooks=False,
             supports_media=False,
         )
-
-    def _register_builtins(self) -> None:
-        """Register built-in /status, /new, /help, /stop commands."""
-
-        async def _status(msg):
-            return format_status(self._agent, "signal", self._started_at, self._is_running)
-
-        async def _new(msg):
-            user_id = msg.sender.user_id if msg.sender else "unknown"
-            # The route chat() gets, so a shared per_chat group session resets.
-            self._session.reset(
-                user_id,
-                account=getattr(self.config, "account", "default"),
-                chat_id=msg.channel.channel_id if msg.channel else "",
-            )
-            return "Session reset. Send a message to start a new conversation."
-
-        async def _help(msg):
-            extra = {
-                name: info.get("description", "")
-                for name, info in self._command_info.items()
-                if name not in ("status", "new", "help", "stop")
-            }
-            return format_help(self._agent, "signal", extra or None)
-
-        async def _stop(msg):
-            user_id = msg.sender.user_id if msg.sender else "unknown"
-            return handle_stop_command(self._session, user_id)
-
-        self.register_command("status", _status, description="Show bot status and info")
-        self.register_command("new", _new, description="Reset conversation session")
-        self.register_command("help", _help, description="Show this help message")
-        self.register_command("stop", _stop, description="Cancel the current agent run")
 
     # ── Properties ──────────────────────────────────────────────────
 

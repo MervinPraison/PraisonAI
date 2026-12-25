@@ -60,7 +60,6 @@ from praisonaiagents.bots import (
 )
 from praisonaiagents.bots.protocols import ChannelField, PlatformCapabilities
 
-from ._commands import format_status, format_help, handle_stop_command
 from ._failure import failure_reply_text
 
 logger = logging.getLogger(__name__)
@@ -156,7 +155,7 @@ class LocalBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
 
         self._command_handlers: Dict[str, Callable] = {}
         self._command_info: Dict[str, Dict[str, Any]] = {}
-        self._register_builtins()
+        self._register_builtins("_session", user_id=_LOCAL_USER_ID)
 
     # ── Capabilities ────────────────────────────────────────────────
 
@@ -175,32 +174,6 @@ class LocalBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
             accepts_webhooks=False,
             supports_media=False,
         )
-
-    def _register_builtins(self) -> None:
-        """Register built-in /status, /new, /help, /stop commands."""
-
-        async def _status(msg):
-            return format_status(self._agent, "local", self._started_at, self._is_running)
-
-        async def _new(msg):
-            self._session.reset(_LOCAL_USER_ID)
-            return "Session reset. Send a message to start a new conversation."
-
-        async def _help(msg):
-            extra = {
-                name: info.get("description", "")
-                for name, info in self._command_info.items()
-                if name not in ("status", "new", "help", "stop")
-            }
-            return format_help(self._agent, "local", extra or None)
-
-        async def _stop(msg):
-            return handle_stop_command(self._session, _LOCAL_USER_ID)
-
-        self.register_command("status", _status, description="Show bot status and info")
-        self.register_command("new", _new, description="Reset conversation session")
-        self.register_command("help", _help, description="Show this help message")
-        self.register_command("stop", _stop, description="Cancel the current agent run")
 
     # ── Properties ──────────────────────────────────────────────────
 

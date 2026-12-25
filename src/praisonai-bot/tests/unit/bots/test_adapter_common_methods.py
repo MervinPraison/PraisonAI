@@ -69,7 +69,7 @@ def test_builtin_commands(platform, monkeypatch):
     bot = _adapter(platform)
     calls = []
     session = SimpleNamespace(
-        reset=lambda user_id: calls.append(("reset", user_id)),
+        reset=lambda user_id, **route: calls.append(("reset", user_id, route)),
         cancel_run=lambda user_id, _reason: calls.append(("stop", user_id)) or True,
     )
     monkeypatch.setattr(
@@ -79,7 +79,8 @@ def test_builtin_commands(platform, monkeypatch):
     assert list(bot._command_handlers) == names
 
     def run(name, sender=SimpleNamespace(user_id="u1")):
-        return asyncio.run(bot._command_handlers[name](SimpleNamespace(sender=sender)))
+        message = SimpleNamespace(sender=sender, channel=SimpleNamespace(channel_id="c1"))
+        return asyncio.run(bot._command_handlers[name](message))
 
     assert f"Platform: {platform}" in run("status")
     assert "/help" in run("help")
@@ -88,7 +89,10 @@ def test_builtin_commands(platform, monkeypatch):
     user, nobody = ("u1", "unknown")
     if platform == "local":
         user = nobody = "local-operator"
-    assert calls == [("reset", user), ("reset", nobody)]
+    route = {}
+    if platform in ("signal", "whatsapp"):  # a shared group session is reset as a whole
+        route = {"account": "default", "chat_id": "c1"}
+    assert calls == [("reset", user, route), ("reset", nobody, route)]
     if platform != "linear":
         assert run("stop").startswith("✅ Current task cancelled.")
         assert calls[-1] == ("stop", user)

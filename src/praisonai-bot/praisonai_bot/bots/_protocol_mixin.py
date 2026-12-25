@@ -17,7 +17,7 @@ from praisonaiagents.bots import ChatCommandInfo
 
 if TYPE_CHECKING:
     from praisonaiagents import Agent
-    from praisonaiagents.bots import BotUser
+    from praisonaiagents.bots import BotMessage, BotUser
 
 logger = logging.getLogger(__name__)
 _MAX_SENT_MESSAGES = 1_024
@@ -35,18 +35,18 @@ class ChatAdapterMixin:
         return self._is_running
 
     @property
-    def bot_user(self) -> Optional["BotUser"]:
+    def bot_user(self) -> Optional[BotUser]:
         return self._bot_user
 
-    def set_agent(self, agent: "Agent") -> None:
+    def set_agent(self, agent: Agent) -> None:
         """Set the agent that handles messages."""
         self._agent = agent
 
-    def get_agent(self) -> Optional["Agent"]:
+    def get_agent(self) -> Optional[Agent]:
         """Get the current agent."""
         return self._agent
 
-    def on_message(self, handler: Callable) -> Callable:
+    def on_message(self, handler: Callable[[BotMessage], Any]) -> Callable:
         """Register a message handler."""
         self._message_handlers.append(handler)
         return handler
@@ -102,6 +102,58 @@ class ChatCommandMixin:
         )
         if channels:
             self._command_channels[name] = {c.lower() for c in channels}
+
+    def _register_builtins(
+        self,
+        session_attr: str,
+        user_id: Optional[str] = None,
+        with_stop: bool = True,
+        with_route: bool = False,
+    ) -> None:
+        """Register the built-in /status, /new, /help and /stop commands.
+
+        *session_attr* names the attribute that holds the session manager;
+        *user_id* replaces the sender on a single-user channel. *with_route*
+        lets /new reset the session of the chat, as a shared per_chat group has.
+        """
+        from ._commands import format_help, format_status, handle_stop_command
+
+        def _user(msg):
+            return user_id or (msg.sender.user_id if msg.sender else "unknown")
+
+        async def _status(msg):
+            return format_status(self._agent, self.platform, self._started_at, self._is_running)
+
+        async def _new(msg):
+            route = {}
+            if with_route:  # the route chat() gets
+                route = {
+                    "account": getattr(self.config, "account", "default"),
+                    "chat_id": msg.channel.channel_id if msg.channel else "",
+                }
+            getattr(self, session_attr).reset(_user(msg), **route)
+            return "Session reset. Send a message to start a new conversation."
+
+        async def _help(msg):
+            extra = {
+                name: info.get("description", "")
+                for name, info in self._command_info.items()
+                if name not in builtins
+            }
+            return format_help(self._agent, self.platform, extra or None)
+
+        async def _stop(msg):
+            return handle_stop_command(getattr(self, session_attr), _user(msg))
+
+        builtins = {
+            "status": (_status, "Show bot status and info"),
+            "new": (_new, "Reset conversation session"),
+            "help": (_help, "Show this help message"),
+        }
+        if with_stop:
+            builtins["stop"] = (_stop, "Cancel the current agent run")
+        for name, (handler, description) in builtins.items():
+            self.register_command(name, handler, description=description)
 
     def list_commands(self, platform: Optional[str] = None) -> list:
         """List all registered chat commands (ChatCommandProtocol).
