@@ -625,6 +625,7 @@ class PickOAuthTokenTest(unittest.TestCase):
     REPLIES = {
         "good": (0, "OK"),
         "limited": (1, "You've hit your limit \u00b7 resets 1:21pm (UTC)"),
+        "quiet": (0, "You've hit your limit \u00b7 resets 1:21pm (UTC)"),
         "revoked": (1, "Failed to authenticate. API Error: 401 OAuth token has been revoked."),
         "busy": (1, "API Error: 529 Overloaded."),
     }
@@ -657,7 +658,7 @@ class PickOAuthTokenTest(unittest.TestCase):
 
     def test_backup_takes_over_when_the_preferred_token_cannot_run(self):
         self.assertEqual(self.pick("good-a", "good-b"), ("good-a", "primary"))
-        for state in ("limited", "revoked", "busy"):
+        for state in ("limited", "quiet", "revoked", "busy"):
             self.assertEqual(self.pick(f"{state}-a", "good-b"), ("good-b", "secondary"))
         self.assertEqual(self.pick("limited-a", "revoked-b", "good-c"), ("good-c", "tertiary"))
         self.assertEqual(self.pick("good-a", "good-b", active="secondary"), ("good-b", "secondary"))
