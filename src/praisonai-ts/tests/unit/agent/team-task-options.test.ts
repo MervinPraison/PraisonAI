@@ -180,7 +180,7 @@ describe('guardrails', () => {
   it.each([
     ['balanced', 5],
     [['thorough', { maxIter: 3 }], 5],
-    ['fast', 3],
+    ['fast', 2],
     [{ maxIter: 3 }, 3],
     [undefined, 3],
   ] as const)('execution %j gives a checked task %i tries', async (execution, tries) => {

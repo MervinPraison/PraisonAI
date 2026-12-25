@@ -22,10 +22,11 @@
  */
 import { Logger } from '../utils/logger';
 import { forkAgent, isSdkAgent, prepareAgent, sharesMemory } from '../agent/fork';
+import { servedEvents, type Answerer, type ServedEvent } from '../agent/served-events';
+import type { Agent, AgentStreamOptions } from '../agent/simple';
 
-export interface ChatAgent {
-    name?: string;
-    chat: (message: string) => Promise<string>;
+export interface ChatAgent extends Answerer {
+    chat: (message: string, ...rest: any[]) => Promise<string>;
 }
 
 interface SessionEntry {
@@ -40,8 +41,8 @@ interface SessionEntry {
  * agent that was given no name counts as '' and not as its generated name.
  * `:` and `%` in a name are escaped, so two names never produce the same id.
  */
-function savedSessionId(template: any, sessionId: string): string {
-    const name = template.name === template._generatedName ? '' : String(template.name);
+function savedSessionId(template: Agent, sessionId: string): string {
+    const name = template.name === template['_generatedName'] ? '' : String(template.name);
     return `${name.replace(/[%:]/g, encodeURIComponent)}:${sessionId}`;
 }
 
@@ -53,7 +54,7 @@ export class AgentSessions {
     private nextAgentId = 0;
 
     /** @param maxSessions Conversations kept in memory; the least recently used idle one goes first. */
-    constructor(private readonly maxSessions: number) {}
+    constructor(private readonly maxSessions: number, private readonly server = 'AgentOS') {}
 
     /** Conversations currently kept in memory. */
     get size(): number {
@@ -61,27 +62,76 @@ export class AgentSessions {
     }
 
     /** Send one message to `template`'s conversation `sessionId`, or to a one-off copy. */
-    async chat(template: ChatAgent, message: string, sessionId?: string): Promise<string> {
-        if (!isSdkAgent(template)) return template.chat(message);
-        await this.prepare(template);
-        if (sessionId === undefined) return forkAgent(template).chat(message);
+    async chat(template: ChatAgent, message: string, sessionId?: string, signal?: AbortSignal): Promise<string> {
+        return this.run(template, sessionId, (agent) => (signal ? agent.chat(message, undefined, signal) : agent.chat(message)));
+    }
 
-        const key = `${this.agentId(template)}:${sessionId}`;
+    /** Use the copy of `template` that belongs to `sessionId` once its earlier turns are over. */
+    async run<T>(template: ChatAgent, sessionId: string | undefined, use: (agent: ChatAgent) => Promise<T>): Promise<T> {
+        const turn = await this.open(template, sessionId);
+        try {
+            return await use(turn.agent);
+        } finally {
+            turn.close();
+        }
+    }
+
+    /** The same turn while it happens. `history` is what a one-off copy starts with. */
+    async *stream(
+        template: Answerer,
+        message: string,
+        options: AgentStreamOptions & { sessionId?: string; history?: readonly any[] } = {},
+    ): AsyncGenerator<ServedEvent, void> {
+        const { sessionId, history, ...turnOptions } = options;
+        const turn = await this.open(template, sessionId);
+        try {
+            if (history && isSdkAgent(turn.agent)) (turn.agent as any).setHistory(history);
+            yield* servedEvents(turn.agent, message, turnOptions);
+        } finally {
+            turn.close();
+        }
+    }
+
+    /** What was said in a conversation, or `undefined` when there is none. */
+    async history(template: ChatAgent, sessionId: string): Promise<any[] | undefined> {
+        if (!isSdkAgent(template)) return undefined;
+        const open = this.sessions.get(this.key(template, sessionId))?.agent as Agent | undefined;
+        const agent: Agent = open ?? forkAgent(template, savedSessionId(template, sessionId));
+        if (!open) await agent['initDbSession']?.();
+        const messages = agent.getHistory();
+        return messages.length > 0 ? messages : undefined;
+    }
+
+    /** The agent for one turn, once the earlier turns of its session are over. */
+    private async open<T extends Answerer>(template: T, sessionId?: string): Promise<{ agent: T; close(): void }> {
+        if (!isSdkAgent(template)) return { agent: template, close: () => {} };
+        await this.prepare(template);
+        if (sessionId === undefined) return { agent: forkAgent(template), close: () => {} };
+
+        const key = this.key(template, sessionId);
         const entry = this.sessions.get(key)
             ?? { agent: forkAgent(template, savedSessionId(template, sessionId)), tail: Promise.resolve(), pending: 0 };
         this.sessions.delete(key);
         this.sessions.set(key, entry);
         entry.pending++;
         // Turns of one session run in order; other sessions are not held up.
-        const turn = entry.tail.then(() => entry.agent.chat(message));
-        entry.tail = turn.catch(() => undefined);
+        const before = entry.tail;
+        let over!: () => void;
+        entry.tail = new Promise<void>((resolve) => { over = resolve; });
         this.evict();
-        try {
-            return await turn;
-        } finally {
-            entry.pending--;
-            this.evict();
-        }
+        await before;
+        return {
+            agent: entry.agent as unknown as T,
+            close: () => {
+                over();
+                entry.pending--;
+                this.evict();
+            },
+        };
+    }
+
+    private key(template: object, sessionId: string): string {
+        return `${this.agentId(template)}:${sessionId}`;
     }
 
     private agentId(agent: object): number {
@@ -100,7 +150,7 @@ export class AgentSessions {
     }
 
     /** Load credentials, skills, tools and knowledge once instead of once per request. */
-    private prepare(template: any): Promise<void> {
+    private prepare(template: Agent): Promise<void> {
         let ready = this.prepared.get(template);
         if (!ready) {
             ready = this.runPrepareSteps(template);
@@ -110,17 +160,17 @@ export class AgentSessions {
         return ready;
     }
 
-    private async runPrepareSteps(template: any): Promise<void> {
-        if (template._managedBackend) {
+    private async runPrepareSteps(template: Agent): Promise<void> {
+        if (template['_managedBackend'] && !template['_managedBackend'].fork) {
             await Logger.warn(
-                `AgentOS: agent "${template.name}" runs on a managed backend, which keeps its own conversation; ` +
+                `${this.server}: agent "${template.name}" runs on a managed backend, which keeps its own conversation; ` +
                 'its sessions are only as separate as that backend makes them.',
             );
         }
-        if (template._managedBackend || template._runtime) return;
+        if (template['_managedBackend'] || template['_runtime']) return;
         if (sharesMemory(template)) {
             await Logger.warn(
-                `AgentOS: agent "${template.name}" has a memory file or custom memory store, which all sessions share. ` +
+                `${this.server}: agent "${template.name}" has a memory file or custom memory store, which all sessions share. ` +
                 'Use `memory: true` for memory that stays within one session.',
             );
         }

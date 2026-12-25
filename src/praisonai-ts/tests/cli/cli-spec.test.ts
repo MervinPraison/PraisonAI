@@ -21,6 +21,10 @@ describe('CLI Spec', () => {
       }
     });
 
+    it('names every flag that query-rewrite reads', () => {
+      expect(COMMANDS['query-rewrite'].flags?.map((flag) => flag.name)).toEqual(['strategy', 'count', 'model']);
+    });
+
     it('should reject invalid commands', () => {
       expect(validateCommand('invalid')).toBe(false);
       expect(validateCommand('')).toBe(false);

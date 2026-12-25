@@ -7,6 +7,7 @@ import * as pretty from '../output/pretty';
 import { EXIT_CODES } from '../spec/cli-spec';
 import { ERROR_CODES, handleCommandError } from '../output/errors';
 import { randomUUID } from '../../utils/uuid';
+import { redactText } from '../../observability/redact';
 
 export interface DbOptions {
   verbose?: boolean;
@@ -60,7 +61,7 @@ async function connectDb(args: string[], options: DbOptions, outputFormat: strin
   }
 
   if (outputFormat !== 'json') {
-    await pretty.info(`Connecting to: ${dbUrl}`);
+    await pretty.info(`Connecting to: ${redactText(dbUrl)}`);
   }
 
   try {
@@ -78,13 +79,13 @@ async function connectDb(args: string[], options: DbOptions, outputFormat: strin
 
     if (outputFormat === 'json') {
       outputJson(formatSuccess({
-        url: dbUrl,
+        url: redactText(dbUrl),
         connected: true,
         latency_ms: latency
       }));
     } else {
       await pretty.success(`Connected successfully (${latency}ms)`);
-      await pretty.dim(`URL: ${dbUrl}`);
+      await pretty.dim(`URL: ${redactText(dbUrl)}`);
     }
   } catch (error: any) {
     if (outputFormat === 'json') {
@@ -100,7 +101,7 @@ async function testDb(args: string[], options: DbOptions, outputFormat: string):
   const dbUrl = args[0] || 'sqlite::memory:';
 
   if (outputFormat !== 'json') {
-    await pretty.info(`Testing database: ${dbUrl}`);
+    await pretty.info(`Testing database: ${redactText(dbUrl)}`);
   }
 
   try {
@@ -135,7 +136,7 @@ async function testDb(args: string[], options: DbOptions, outputFormat: string):
 
     if (outputFormat === 'json') {
       outputJson(formatSuccess({
-        url: dbUrl,
+        url: redactText(dbUrl),
         status: 'passed',
         operations: ['initialize', 'createSession', 'addMessage', 'getMessages', 'deleteSession'],
         messageCount: messages.length,
@@ -165,8 +166,10 @@ async function showInfo(outputFormat: string): Promise<void> {
     description: 'Database adapters for persistence and session storage',
     supported: [
       { protocol: 'sqlite:', description: 'SQLite database', example: 'sqlite:./data.db' },
-      { protocol: 'postgres:', description: 'PostgreSQL (from code only)', example: 'postgres://user:pass@host:5432/db' },
-      { protocol: 'redis:', description: 'Redis (from code only)', example: 'redis://localhost:6379' }
+      { protocol: 'postgres:', description: 'PostgreSQL, Neon, Supabase (needs pg)', example: 'postgres://user:pass@host:5432/db' },
+      { protocol: 'mysql:', description: 'MySQL, MariaDB (needs mysql2)', example: 'mysql://user:pass@host:3306/db' },
+      { protocol: 'libsql:', description: 'Turso', example: 'libsql://mydb.turso.io' },
+      { protocol: 'redis:', description: 'Redis, Valkey, Upstash (needs redis)', example: 'redis://localhost:6379' }
     ],
     capabilities: [
       'Store conversation history',
@@ -193,8 +196,10 @@ async function showInfo(outputFormat: string): Promise<void> {
 async function listAdapters(outputFormat: string): Promise<void> {
   const adapters = [
     { name: 'sqlite', description: 'SQLite database', available: true },
-    { name: 'postgres', description: 'PostgreSQL (Neon): from code only, not with --db', available: false },
-    { name: 'redis', description: 'Redis (Upstash): from code only, not with --db', available: false }
+    { name: 'postgres', description: 'PostgreSQL, Neon, Supabase: npm install pg', available: true },
+    { name: 'mysql', description: 'MySQL, MariaDB: npm install mysql2', available: true },
+    { name: 'turso', description: 'Turso (libSQL)', available: true },
+    { name: 'redis', description: 'Redis, Valkey, Upstash: npm install redis', available: true }
   ];
 
   if (outputFormat === 'json') {

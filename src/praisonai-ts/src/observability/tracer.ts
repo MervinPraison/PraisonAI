@@ -1,6 +1,7 @@
 /**
  * Turns runs into traces and spans on every tracing target that is switched on:
- * the adapter given to `setObservabilityAdapter`, and OpenTelemetry.
+ * the adapter given to `setObservabilityAdapter`, OpenTelemetry, and the usage
+ * counts of agents with `telemetry: true`.
  *
  * | What runs             | Trace name (when it is the outermost) | Span kind and name       |
  * |-----------------------|---------------------------------------|--------------------------|
@@ -46,6 +47,8 @@ export interface SpanInfo<T = unknown> {
   attribution?: AttributionContext;
   /** What can cancel it. Default: the signal of the span around it. */
   signal?: AbortSignal;
+  /** The agent, for a span that is its run. */
+  agent?: TracedAgent;
   /** What came of it. Default: the result is the output, and it did not fail. */
   outcome?: (result: T) => { output?: unknown; failed?: boolean };
 }
@@ -55,13 +58,19 @@ export interface TracedAgent {
   name: string;
   getRunId(): string;
   getSessionId(): string;
+  /** Its `telemetry` option. */
+  readonly telemetryEnabled?: boolean;
 }
 type ModelNames = Pick<ProviderMetadata, 'provider' | 'model'>;
 export type AgentEventSink = (event: any) => void;
 
+interface SinkOptions extends TraceOptions {
+  /** Record only the runs of these agents, and what belongs to them. */
+  onlyAgents?: (agent: TracedAgent) => boolean;
+}
 interface Sink {
   target: TraceTarget;
-  options: TraceOptions;
+  options: SinkOptions;
 }
 interface OpenTrace {
   context: TraceContext;
@@ -143,7 +152,7 @@ export class Tracer {
     run: (onEvent?: AgentEventSink) => Promise<T>,
   ): Promise<T> {
     const span = this.start('agent', agent.name, {
-      input, signal,
+      input, signal, agent,
       attribution: { agentId: agent.name, runId: agent.getRunId(), sessionId: agent.getSessionId() },
     });
     const starts = (span.toolStarts = new Map<string, number>());
@@ -296,6 +305,8 @@ export class Tracer {
       safely(() => {
         // Work that outlives the run it came from gets a trace of its own.
         const above = parent?.parts.find((part) => part.sink === sink && !part.trace.ended);
+        const { onlyAgents } = sink.options;
+        if (onlyAgents && (info.agent ? !onlyAgents(info.agent) : !above)) return;
         const trace = above?.trace ?? {
           context: sink.target.startTrace(
             `${TRACE_PREFIX[kind] ?? ''}${name}`,
@@ -343,7 +354,7 @@ export class Tracer {
     const { name, message, code, status, stack } = (error ?? {}) as Record<string, any>;
     // `Error` says nothing; the classes of the OpenAI client leave it like that.
     const type = String((name && name !== 'Error' ? name : (error as object | undefined)?.constructor?.name) ?? 'Error');
-    if (span.signal?.aborted || type === 'AbortError' || type === 'APIUserAbortError' || code === 'CANCELLED') return this.close(span, 'cancelled');
+    if (code !== 'TIME_LIMIT' && (span.signal?.aborted || type === 'AbortError' || type === 'APIUserAbortError' || code === 'CANCELLED')) return this.close(span, 'cancelled');
     this.close(span, 'failed', ({ sink, span: context }) => {
       const detailed = sink.options.recordOutputs;
       const shown = new Error(detailed ? redactText(String(message ?? error)) : `${type}${status ? ` (${status})` : ''}`);
@@ -370,7 +381,7 @@ const tracer = new Tracer();
 const sinks = new Map<string, Sink>();
 
 /** Switch one kind of target on, or off with `null`. The hook is live while any is on. */
-export function setTraceTarget(slot: 'adapter' | 'opentelemetry', target: TraceTarget | null, options: TraceOptions = {}): void {
+export function setTraceTarget(slot: 'adapter' | 'opentelemetry' | 'usage', target: TraceTarget | null, options: SinkOptions = {}): void {
   if (target) sinks.set(slot, { target, options });
   else sinks.delete(slot);
   tracer.setSinks([...sinks.values()]);

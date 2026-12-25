@@ -58,7 +58,9 @@ export async function executeRun(args: string[], options: AgentsOptions): Promis
   try {
     // Create agents from definitions or use defaults
     // Pretty output shows the answers as they stream; a quiet agent prints nothing.
-    const verbose = config.verbose || outputFormat === 'pretty';
+    // Those of agents at work at the same time would be mixed up, so they are shown at the end.
+    const live = outputFormat === 'pretty' && options.process !== 'parallel';
+    const verbose = config.verbose || live;
     let agentList: Agent[];
     
     if (options.agents) {
@@ -104,7 +106,14 @@ export async function executeRun(args: string[], options: AgentsOptions): Promis
         ? agentList.map(() => prompt)
         : [prompt, 'Summarize and write a clear report based on the research provided.'],
       process: options.process || 'sequential',
-      verbose: config.verbose
+      verbose: config.verbose,
+      ...(live && {
+        hooks: {
+          onTaskStart: ({ agent }: { agent?: string }) => pretty.info(`${agent}:`),
+          // A streamed answer does not end its line.
+          onTaskComplete: () => console.log('\n'),
+        },
+      }),
     });
 
     const results = await agents.start();
@@ -122,13 +131,14 @@ export async function executeRun(args: string[], options: AgentsOptions): Promis
           model: config.model
         }
       ));
-    } else if (outputFormat === 'text') {
-      results.forEach((result, i) => {
-        console.log(`\n--- Agent ${i + 1} ---\n${result}`);
-      });
     } else {
-      // Pretty output
-      console.log();
+      if (!live) {
+        results.forEach((result, i) => {
+          console.log(`\n--- Agent ${i + 1} ---\n${result}`);
+        });
+      }
+      if (outputFormat === 'text') return;
+      if (!live) console.log();
       await pretty.success(`Completed ${agentList.length} agents in ${duration}ms`);
     }
 

@@ -55,20 +55,7 @@ export async function execute(args: string[], options: HooksOptions): Promise<vo
 }
 
 async function listHooks(outputFormat: string): Promise<void> {
-    const { HooksManager } = await import('../../hooks');
-    const manager = new HooksManager({ logging: false });
-
-    const hookEvents = [
-        'pre_read_code', 'post_read_code',
-        'pre_write_code', 'post_write_code',
-        'pre_run_command', 'post_run_command',
-        'pre_user_prompt', 'post_user_prompt',
-        'pre_mcp_tool_use', 'post_mcp_tool_use',
-        'pre_llm_call', 'post_llm_call',
-        'pre_tool_call', 'post_tool_call',
-        'agent_start', 'agent_complete',
-        'run_started', 'run_completed'
-    ];
+    const { HOOK_EVENTS: hookEvents } = await import('../../hooks');
 
     if (outputFormat === 'json') {
         outputJson(formatSuccess({ events: hookEvents, count: hookEvents.length }));
@@ -137,12 +124,12 @@ async function clearHooks(
 }
 
 async function showStats(outputFormat: string): Promise<void> {
-    const { getRegisteredDisplayTypes, hasApprovalCallback } = await import('../../hooks');
+    const { getRegisteredDisplayTypes, hasApprovalCallback, HOOK_EVENTS } = await import('../../hooks');
 
     const stats = {
         displayTypes: getRegisteredDisplayTypes().length,
         hasApprovalCallback: hasApprovalCallback(),
-        hookEvents: 20  // Total available hook events
+        hookEvents: HOOK_EVENTS.length // Total available hook events
     };
 
     if (outputFormat === 'json') {

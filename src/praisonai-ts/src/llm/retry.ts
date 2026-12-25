@@ -65,10 +65,17 @@ export function isTransientError(error: unknown): boolean {
   return errors.some((each) => NETWORK_CODES.has(String(each.code)) || NETWORK_MESSAGE.test(String(each.message)));
 }
 
-/** The same, but a server that says whether to try again (`x-should-retry`) decides. */
+/** Whether the request was sent and the wait for its answer ran out. The provider may still finish it, and charge for it. */
+function gaveUpWaiting(error: unknown): boolean {
+  const errors = chain(error);
+  return !errors.some((each) => each.code === 'UND_ERR_CONNECT_TIMEOUT')
+    && errors.some((each) => each.code === 'TIMEOUT' || each.code === 'UND_ERR_HEADERS_TIMEOUT' || /^request timed out/i.test(String(each.message)));
+}
+
+/** The same, but not after a time-out; and a server that says whether to try again (`x-should-retry`) decides. */
 function worthRetrying(error: unknown): boolean {
   const advice = header(error, 'x-should-retry');
-  return advice === 'true' || (advice !== 'false' && isTransientError(error));
+  return advice === 'true' || (advice !== 'false' && isTransientError(error) && !gaveUpWaiting(error));
 }
 
 /** The wait that the server asked for with the failure, when it asked for less than a minute. */
@@ -98,7 +105,7 @@ export function wait(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-/** Run `send`, and again after each transient failure. Aborting `signal` ends the wait too. */
+/** Run `send`, and again after each transient failure that is not a time-out. Aborting `signal` ends the wait too. */
 export async function withRetries<T>(
   send: () => Promise<T>,
   { maxRetries = DEFAULT_MAX_RETRIES, signal }: { maxRetries?: number; signal?: AbortSignal } = {}

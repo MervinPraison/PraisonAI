@@ -14,6 +14,7 @@ import {
 } from './types';
 import { getEnv } from '../../openaiClientOptions';
 import { isLocalServerProvider, resolveLocalServer } from '../../local-server';
+import { inferProviderFromModel } from '../../model-string';
 import { withFinishReasons } from '../../sse';
 import { getAISDKVersion } from './version';
 import { createNvidiaNimProvider, toNvidiaNimModelId } from './nvidia-nim';
@@ -95,62 +96,6 @@ export function resolveProviderAlias(providerId: string): string {
 }
 
 /**
- * Infer provider from model name prefix
- */
-function inferProviderFromModel(model: string): string | null {
-  const lowerModel = model.toLowerCase();
-  
-  // OpenAI models
-  if (lowerModel.startsWith('gpt-') || 
-      lowerModel.startsWith('o1') || 
-      lowerModel.startsWith('o3') ||
-      lowerModel.startsWith('o4') ||
-      lowerModel.startsWith('text-') ||
-      lowerModel.startsWith('davinci') ||
-      lowerModel.startsWith('curie') ||
-      lowerModel.startsWith('babbage') ||
-      lowerModel.startsWith('ada')) {
-    return 'openai';
-  }
-  
-  // Anthropic models
-  if (lowerModel.startsWith('claude-')) {
-    return 'anthropic';
-  }
-  
-  // Google models
-  if (lowerModel.startsWith('gemini-') || 
-      lowerModel.startsWith('palm-') ||
-      lowerModel.startsWith('bison')) {
-    return 'google';
-  }
-  
-  // Mistral models
-  if (lowerModel.startsWith('mistral-') || 
-      lowerModel.startsWith('mixtral-') ||
-      lowerModel.startsWith('codestral')) {
-    return 'mistral';
-  }
-  
-  // Cohere models
-  if (lowerModel.startsWith('command-')) {
-    return 'cohere';
-  }
-  
-  // DeepSeek models
-  if (lowerModel.startsWith('deepseek-')) {
-    return 'deepseek';
-  }
-  
-  // Groq models (llama, mixtral via groq)
-  if (lowerModel.startsWith('llama-') || lowerModel.includes('groq')) {
-    return 'groq';
-  }
-  
-  return null;
-}
-
-/**
  * Check if a provider is supported
  */
 export function isProviderSupported(providerId: string): boolean {
@@ -172,6 +117,18 @@ export function getProviderPackage(providerId: string): string | null {
 export function getProviderEnvKey(providerId: string): string | null {
   const resolved = resolveProviderAlias(providerId);
   return AISDK_PROVIDERS[resolved]?.envKey || null;
+}
+
+/**
+ * The variables that can hold a provider's key, the one to recommend first.
+ * Empty for a server on your own machine: it needs none.
+ */
+export function getProviderKeyVariables(providerId: string): string[] {
+  const resolved = resolveProviderAlias(providerId);
+  const envKey = AISDK_PROVIDERS[resolved]?.envKey;
+  if (!envKey || isLocalServerProvider(resolved)) return [];
+  const others = resolved === 'nvidia-nim' ? ['NVIDIA_NIM_API_KEY'] : API_KEY_ENV[resolved] ?? [];
+  return [...new Set([envKey, ...others])];
 }
 
 /**

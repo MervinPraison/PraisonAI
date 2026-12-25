@@ -53,6 +53,29 @@ export function runScopeOf(options: object | undefined): RunScope | undefined {
   return options && scopes.get(options);
 }
 
+/** One turn of a run that takes several (`autonomous-run.ts`, `planned-run.ts`). It is kept in the conversation. */
+export interface RunStep {
+  /** The run has its plan already: `planning` does not make another. */
+  planned?: boolean;
+  /** Not the final answer: an output schema does not apply to it. */
+  draft?: boolean;
+  /** Receives the tool calls and results of the turn. */
+  toolRounds: any[];
+}
+
+const steps = new WeakMap<object, RunStep>();
+
+/** A copy of `options` that marks a turn as `step`. */
+export function withRunStep<T extends object>(options: T | undefined, step: RunStep): T {
+  const marked = { ...options } as T;
+  steps.set(marked, step);
+  return marked;
+}
+
+export function runStepOf(options: object | undefined): RunStep | undefined {
+  return options && steps.get(options);
+}
+
 /**
  * Run one piece of work on an agent without adding it to the agent's
  * conversation. Anything that is not an `Agent` gets a plain `start()`.
@@ -152,6 +175,7 @@ export function withTurnSeed<R>(agent: object, seed: number | undefined, fn: () 
 }
 
 export function currentTurnSeed(agent: object): number | undefined {
+  agent = seedOwners.get(agent) ?? agent;
   const current = seeds?.getStore();
   if (seeds) return current?.agent === agent ? current.seed : undefined;
   return fallbackSeeds.get(agent);

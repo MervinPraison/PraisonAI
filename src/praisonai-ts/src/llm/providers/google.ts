@@ -4,6 +4,7 @@
 
 import { BaseProvider, CHAT_SO_FAR } from './base';
 import { convertContent } from './image-parts';
+import { geminiThinking } from './reasoning';
 import type {
   ProviderConfig,
   GenerateTextOptions,
@@ -172,11 +173,7 @@ export class GoogleProvider extends BaseProvider {
       const response = await this.send('generateContent', {
         systemInstruction: { parts: [{ text: instruction }] },
         contents,
-        generationConfig: {
-          temperature: options.temperature ?? 0.7,
-          maxOutputTokens: options.maxTokens ?? this.config.maxTokens,
-          responseMimeType: 'application/json',
-        },
+        generationConfig: { ...this.generationConfig(options), responseMimeType: 'application/json' },
       }, options.signal);
 
       const data = await response.json();
@@ -204,16 +201,22 @@ export class GoogleProvider extends BaseProvider {
     return {
       systemInstruction: systemInstruction ? { parts: [{ text: systemInstruction }] } : undefined,
       contents,
-      generationConfig: {
-        temperature: options.temperature ?? 0.7,
-        maxOutputTokens: options.maxTokens ?? this.config.maxTokens,
-        topP: options.topP,
-        frequencyPenalty: options.frequencyPenalty,
-        presencePenalty: options.presencePenalty,
-        stopSequences: options.stop,
-      },
+      generationConfig: this.generationConfig(options),
       tools: options.tools ? this.formatTools(options.tools) : undefined,
       toolConfig: options.tools?.length ? this.formatToolChoice(options.toolChoice) : undefined,
+    };
+  }
+
+  private generationConfig(options: GenerateTextOptions | GenerateObjectOptions) {
+    return {
+      temperature: options.temperature ?? 0.7,
+      maxOutputTokens: options.maxTokens ?? this.config.maxTokens,
+      topP: options.topP,
+      frequencyPenalty: options.frequencyPenalty,
+      presencePenalty: options.presencePenalty,
+      stopSequences: options.stop,
+      seed: options.seed,
+      thinkingConfig: geminiThinking(this.modelId, options.reasoningEffort),
     };
   }
 

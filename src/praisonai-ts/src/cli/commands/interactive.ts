@@ -6,32 +6,44 @@
 import type { Agent as AgentClass } from '../../agent/simple';
 import { createInteractiveTUI, type InteractiveTUI } from '../features/interactive-tui';
 import { resolveConfig } from '../config/resolve';
+import { openExtras, type AgentExtras } from '../runtime/agent-extras';
+import { openConversation, type Conversation } from '../runtime/conversation';
 
 /** Answers with an agent, and follows what /model, /clear and /undo change. */
-function createAnswerer(tui: () => InteractiveTUI) {
+function createAnswerer(tui: () => InteractiveTUI, conversation: Conversation, extras?: AgentExtras) {
   let agent: AgentClass | undefined;
   let model: string | undefined;
   /** How many messages the agent had before each question. */
-  const before: number[] = [];
+  const before = conversation.history.flatMap(({ role }, index) => (role === 'user' ? [index] : []));
+  /** What was said, as it is saved: a question and its answer for each entry of `before`. */
+  let said = [...conversation.history];
+  const starts = [...before];
 
-  return async (question: string, signal: AbortSignal): Promise<string> => {
+  /** Forget here, and in the saved conversation, what /undo or /clear removed. */
+  const sync = async () => {
+    const questions = tui().getContext().history!;
+    if (questions.length >= before.length) return;
+    agent?.setHistory(agent.getHistory().slice(0, before[questions.length]));
+    said = said.slice(0, starts[questions.length]);
+    before.length = starts.length = questions.length;
+    await conversation.replace(said);
+  };
+
+  const answer = async (question: string, signal: AbortSignal): Promise<string> => {
     const context = tui().getContext();
     const questions = context.history!;
     if (!agent || context.model !== model) {
       const { Agent } = await import('../../agent/simple');
       const messages = agent?.getHistory();
       model = context.model;
-      agent = new Agent({ name: 'Assistant', instructions: 'You are a helpful AI assistant.', llm: model, verbose: false });
+      agent = new Agent({ name: 'Assistant', instructions: 'You are a helpful AI assistant.', llm: model, verbose: false, ...extras?.config });
       agent['_budget'].onUsage = (used, input, output) => {
         const usage = tui().getCostTracker().addUsage(used, input, output);
         tui().updateContext({ tokenCount: (tui().getContext().tokenCount ?? 0) + usage.usage.totalTokens });
       };
-      if (messages) agent.setHistory(messages);
+      agent.setHistory(messages ?? said);
     }
-    if (questions.length < before.length) {
-      agent.setHistory(agent.getHistory().slice(0, before[questions.length]));
-      before.length = questions.length;
-    }
+    await sync();
 
     const count = agent.getHistory().length;
     let shown = false;
@@ -40,11 +52,15 @@ function createAnswerer(tui: () => InteractiveTUI) {
       process.stdout.write(token);
     }, signal);
     before.push(count);
+    starts.push(said.length);
+    said.push({ role: 'user', content: question }, { role: 'assistant', content: answer });
     questions.push(question);
+    await conversation.save(question, answer);
     if (!shown) return answer;
     process.stdout.write('\n');
     return '';
   };
+  return { answer, sync };
 }
 
 export async function execute(args: string[], options: Record<string, unknown>): Promise<void> {
@@ -65,10 +81,21 @@ export async function execute(args: string[], options: Record<string, unknown>):
     model: options.model as string | undefined,
   });
 
+  let extras: AgentExtras | undefined;
+  let conversation: Conversation;
+  try {
+    extras = await openExtras(options);
+    conversation = await openConversation(options);
+  } catch (error) {
+    await extras?.close();
+    console.error(`Error: ${(error as Error).message}`);
+    process.exit(1);
+  }
+
   console.log('Starting interactive mode...');
   console.log('Type /help for available commands, /exit to quit.\n');
 
-  const answer = createAnswerer(() => tui);
+  const { answer, sync } = createAnswerer(() => tui, conversation, extras);
   const tui: InteractiveTUI = createInteractiveTUI({
     prompt: options.prompt as string || '> ',
     historyFile,
@@ -85,17 +112,29 @@ Type /help for commands, /exit to quit.`,
       }
     },
     onExit: () => {
-      console.log('\nGoodbye!');
+      // /exit has said it already.
+      if (!left) console.log('\nGoodbye!');
     }
   });
 
-  tui.updateContext({ model });
+  let left = false;
+  tui.updateContext({
+    model,
+    onOutput: (text) => {
+      left = text === 'Goodbye!';
+      console.log(text);
+    },
+    history: conversation.history.flatMap(({ role, content }) => (role === 'user' ? [content] : [])),
+  });
 
   try {
     await tui.start();
+    await sync();
   } catch (error: any) {
     console.error(`Error: ${error.message}`);
-    process.exit(1);
+    process.exitCode = 1;
+  } finally {
+    await extras?.close();
   }
 }
 
@@ -109,6 +148,11 @@ Options:
   --model, -m     Model to use
   --prompt        Custom prompt string (default: "> ")
   --history       Path to history file
+  --session <id>  Continue and save this conversation (/undo and /clear change it too)
+  --tools <list>  Comma-separated tools
+  --memory        Use what was saved with "memory add" (--user-id: whose)
+  --knowledge     Use what was saved with "knowledge add"
+  --mcp <names>   Use the tools of these MCP servers (names from "mcp add", or all)
 
 Slash Commands (in interactive mode):
   /help           Show available commands

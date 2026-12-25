@@ -14,7 +14,14 @@ export interface AccuracyEvalConfig {
   input: string;
   expectedOutput: string;
   actualOutput: string;
+  /** The score (0 to 1) it takes to pass. Default: 0.8, or 0.7 with `model`. */
   threshold?: number;
+  /**
+   * Let this model judge whether the output means the same as expected, as
+   * the Python SDK does. Without it the words of both texts are compared, which costs
+   * nothing but takes "2+2 equals 4" for a poor match of "4".
+   */
+  model?: string;
 }
 
 export interface PerformanceEvalConfig {
@@ -34,6 +41,8 @@ export interface PerformanceResult extends EvalResult {
 export interface ReliabilityEvalConfig {
   expectedToolCalls: string[];
   actualToolCalls: string[];
+  /** Tools that must not be called. */
+  forbiddenToolCalls?: string[];
 }
 
 /**
@@ -41,6 +50,20 @@ export interface ReliabilityEvalConfig {
  */
 export async function accuracyEval(config: AccuracyEvalConfig): Promise<EvalResult> {
   const start = Date.now();
+  if (config.model) {
+    const { AccuracyJudge } = await import('./judge');
+    const threshold = config.threshold ?? 0.7;
+    const { input, expectedOutput: expected, actualOutput: actual, model } = config;
+    const verdict = await new AccuracyJudge({ model, threshold: threshold * 10 }).run({ input, expected, output: actual });
+    if (verdict.metadata?.error) throw new Error(`The output could not be judged: ${verdict.metadata.error}`);
+    return {
+      passed: verdict.passed,
+      score: verdict.score / 10,
+      message: verdict.reasoning,
+      details: { expected, actual, threshold, suggestions: verdict.suggestions },
+      duration: Date.now() - start
+    };
+  }
   const threshold = config.threshold ?? 0.8;
 
   const similarity = calculateSimilarity(config.expectedOutput, config.actualOutput);
@@ -121,18 +144,26 @@ export async function reliabilityEval(config: ReliabilityEvalConfig): Promise<Ev
   const matched = [...expected].filter(t => actual.has(t));
   const missing = [...expected].filter(t => !actual.has(t));
   const extra = [...actual].filter(t => !expected.has(t));
+  const forbidden = [...new Set(config.forbiddenToolCalls)];
+  const forbiddenCalled = forbidden.filter(t => actual.has(t));
 
-  const score = expected.size > 0 ? matched.length / expected.size : 1;
-  const passed = missing.length === 0;
+  const checks = expected.size + forbidden.length;
+  const score = checks > 0 ? (matched.length + forbidden.length - forbiddenCalled.length) / checks : 1;
+  const passed = missing.length === 0 && forbiddenCalled.length === 0;
+  const problems = [
+    ...(missing.length > 0 ? [`Missing tool calls: ${missing.join(', ')}`] : []),
+    ...(forbiddenCalled.length > 0 ? [`Forbidden tool calls: ${forbiddenCalled.join(', ')}`] : [])
+  ];
 
   return {
     passed,
     score,
-    message: passed ? 'All expected tool calls made' : `Missing tool calls: ${missing.join(', ')}`,
+    message: passed ? 'All expected tool calls made' : problems.join('. '),
     details: {
       matched,
       missing,
       extra,
+      ...(forbidden.length > 0 ? { forbiddenCalled } : {}),
       expected: config.expectedToolCalls,
       actual: config.actualToolCalls
     },

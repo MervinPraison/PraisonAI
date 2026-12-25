@@ -246,6 +246,7 @@ test("a withdrawn answer does not end the turn, and only the new one is saved", 
 
 for (const [reason, text, says] of [
   ["length_truncated", "half an answer", /token limit/],
+  ["timeout", "half an answer", /time limit/],
   ["content_filtered", "", /content filter/],
 ] as const) {
   test(`an answer that ended as ${reason} is an error that says why`, async () => {

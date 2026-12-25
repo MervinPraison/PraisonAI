@@ -7,6 +7,8 @@
   // must run this. `tests/live` stays out, as it does in jest.config.ts.
   "extends": "./tsconfig.json",
   "compilerOptions": {
+    // As in tsconfig.jest.json and in tools that compile file by file.
+    "isolatedModules": true,
     "noEmit": true,
     "rootDir": "."
   },

@@ -36,6 +36,8 @@ import { toAISDKPrompt, toAISDKSchema, toAISDKTools, fromAISDKResult, fromAISDKS
 import { getAISDKVersion } from './version';
 import { importAISDK } from './import-ai';
 import { anthropicRejectsSamplingParams } from '../anthropic';
+import { aiSdkReasoning } from '../reasoning';
+import { KeptReasoning } from '../../kept-reasoning';
 import { isOpenAIHost } from '../../openaiClientOptions';
 import { checkModelRequest } from '../../../model-harness/guard';
 import {
@@ -46,7 +48,7 @@ import {
   ModelAnswerError,
   withPartialText,
 } from '../../answer-outcome';
-import { createStandardMiddleware, createAttributionMiddleware, composeMiddleware, type AISDKMiddleware } from './middleware';
+import { attributionHeaders } from '../../attribution';
 
 /**
  * Lazy-loaded AI SDK modules
@@ -78,9 +80,10 @@ let promptMajor: Promise<number> | undefined;
 async function applyAISDKPrompt(
   call: Record<string, unknown>,
   messages: Message[],
-  ai: { defaultInstructionsMiddleware?: unknown }
+  ai: { defaultInstructionsMiddleware?: unknown },
+  reasoning?: KeptReasoning
 ): Promise<void> {
-  const prompt = toAISDKPrompt(messages);
+  const prompt = toAISDKPrompt(messages, reasoning && ((message) => reasoning.of(message)));
   if (typeof ai.defaultInstructionsMiddleware === 'function') {
     // ai 7 takes a picture as a file part, and warns about the form that ai 4 needs.
     for (const message of prompt as any[]) {
@@ -176,6 +179,8 @@ export class AISDKBackend implements LLMProvider {
   private readonly attribution?: AttributionContext;
   private provider: unknown | null = null;
   private model: unknown | null = null;
+  /** Only for vendors that want plain reasoning text back; the others sign it, or take none. */
+  private readonly reasoning?: KeptReasoning;
   
   constructor(
     modelString: string,
@@ -186,7 +191,10 @@ export class AISDKBackend implements LLMProvider {
     this.modelId = parsed.modelId;
     
     // Merge with safe defaults
-    setHidden(this, { config: { ...SAFE_DEFAULTS, ...config } });
+    setHidden(this, {
+      config: { ...SAFE_DEFAULTS, ...config },
+      reasoning: /^(deepseek|moonshot|nvidia-nim|openai-compatible|ollama|lm-studio)/.test(this.providerId) ? new KeptReasoning() : undefined,
+    });
     
     this.attribution = config.attribution;
   }
@@ -265,9 +273,11 @@ export class AISDKBackend implements LLMProvider {
       frequencyPenalty: options.frequencyPenalty,
       presencePenalty: options.presencePenalty,
       stopSequences: options.stop,
+      seed: options.seed,
       maxRetries: 0, // We handle retries ourselves
+      ...(this.attribution ? { headers: attributionHeaders(this.attribution) } : {}),
     };
-    await applyAISDKPrompt(callOptions, options.messages, ai);
+    await applyAISDKPrompt(callOptions, options.messages, ai, this.reasoning);
 
     if (tools && Object.keys(tools).length > 0) {
       callOptions.tools = tools;
@@ -275,6 +285,7 @@ export class AISDKBackend implements LLMProvider {
     }
 
     applyModelCompatCallOptions(callOptions, this.modelId);
+    this.applyReasoning(callOptions, options);
     
     // Add telemetry settings if configured
     if (this.config.telemetry) {
@@ -294,7 +305,7 @@ export class AISDKBackend implements LLMProvider {
         const result = await ai.generateText(callOptions as any);
         if (result.finishReason === 'error') throw failedAnswerError(result.text);
 
-        return fromAISDKResult({
+        const answer = fromAISDKResult({
           text: result.text,
           toolCalls: result.toolCalls?.map((tc: any) => ({
             toolCallId: tc.toolCallId,
@@ -305,6 +316,8 @@ export class AISDKBackend implements LLMProvider {
           usage: result.usage,
           finishReason: result.finishReason
         });
+        this.reasoning?.keep({ content: answer.text, tool_calls: answer.toolCalls }, result.reasoningText);
+        return answer;
       } catch (error) {
         throw options.signal?.aborted ? cancelledError(error) : classifyError(error);
       } finally {
@@ -338,9 +351,11 @@ export class AISDKBackend implements LLMProvider {
       frequencyPenalty: options.frequencyPenalty,
       presencePenalty: options.presencePenalty,
       stopSequences: options.stop,
+      seed: options.seed,
       maxRetries: 0, // We handle retries ourselves
+      ...(this.attribution ? { headers: attributionHeaders(this.attribution) } : {}),
     };
-    await applyAISDKPrompt(callOptions, options.messages, ai);
+    await applyAISDKPrompt(callOptions, options.messages, ai, this.reasoning);
 
     if (tools && Object.keys(tools).length > 0) {
       callOptions.tools = tools;
@@ -348,6 +363,7 @@ export class AISDKBackend implements LLMProvider {
     }
 
     applyModelCompatCallOptions(callOptions, this.modelId);
+    this.applyReasoning(callOptions, options);
     
     // Add telemetry settings if configured
     if (this.config.telemetry) {
@@ -433,6 +449,11 @@ export class AISDKBackend implements LLMProvider {
             }
           }
           
+          self.reasoning?.keep(
+            { content: accumulatedText, tool_calls: finalToolCalls?.map((tc) => ({ id: tc.toolCallId })) },
+            await finalResult.reasoningText
+          );
+          
           // Yield final chunk with usage
           // In AI SDK v5+ these are promises on the stream result.
           yield {
@@ -468,11 +489,18 @@ export class AISDKBackend implements LLMProvider {
       maxOutputTokens: options.maxTokens || this.config.maxOutputTokens,
       maxTokens: options.maxTokens || this.config.maxOutputTokens,
       temperature: options.temperature,
+      topP: options.topP,
+      frequencyPenalty: options.frequencyPenalty,
+      presencePenalty: options.presencePenalty,
+      stopSequences: options.stop,
+      seed: options.seed,
       maxRetries: 0, // We handle retries ourselves
+      ...(this.attribution ? { headers: attributionHeaders(this.attribution) } : {}),
     };
-    await applyAISDKPrompt(callOptions, options.messages, ai);
+    await applyAISDKPrompt(callOptions, options.messages, ai, this.reasoning);
 
     applyModelCompatCallOptions(callOptions, this.modelId);
+    this.applyReasoning(callOptions, options);
     
     // Add telemetry settings if configured
     if (this.config.telemetry) {
@@ -516,6 +544,21 @@ export class AISDKBackend implements LLMProvider {
     }
   }
   
+  private applyReasoning(callOptions: Record<string, unknown>, options: GenerateTextOptions | GenerateObjectOptions): void {
+    // The model's thinking is not kept between tool rounds here.
+    const choice = (options as GenerateTextOptions).toolChoice;
+    const plain = choice === 'required' || typeof choice === 'object' || options.messages[options.messages.length - 1]?.role === 'tool';
+    const { maxOutputTokens } = this.config;
+    const given = options.maxTokens || (maxOutputTokens === SAFE_DEFAULTS.maxOutputTokens ? undefined : maxOutputTokens);
+    const { providerOptions, maxTokens, thinks } = aiSdkReasoning(this.providerId, this.modelId, options.reasoningEffort, given, plain);
+    if (maxTokens !== undefined) callOptions.maxTokens = callOptions.maxOutputTokens = maxTokens;
+    if (thinks) delete callOptions.temperature, delete callOptions.topP;
+    const known = (callOptions.providerOptions ?? {}) as Record<string, object>;
+    for (const [name, value] of Object.entries(providerOptions ?? {})) {
+      callOptions.providerOptions = { ...(callOptions.providerOptions as object | undefined), [name]: { ...known[name], ...value } };
+    }
+  }
+
   /** This client, for a caller that does its own retries. */
   withMaxRetries(maxRetries: number): this {
     return setHidden(Object.create(this), { config: { ...this.config, maxRetries } });

@@ -423,7 +423,7 @@ export class RunOutcome {
    * Python parity: praisonaiagents/agent/run_outcome.py:86-117 (`RunOutcome.from_exception`)
    */
   static fromException(exc: unknown, output?: string): RunOutcome {
-    if (nameMatches(exc, HARD_TIMEOUT_NEEDLES)) {
+    if ((exc as { code?: unknown } | null | undefined)?.code === 'TIME_LIMIT' || nameMatches(exc, HARD_TIMEOUT_NEEDLES)) {
       return new RunOutcome({ reason: 'hard_timeout', output });
     }
     if (nameMatches(exc, ['aborterror']) || nameMatches(exc, CANCELLED_NEEDLES)) {

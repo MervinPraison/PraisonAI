@@ -15,9 +15,10 @@ import { VisionAgent } from '../../../src/agent/vision';
 jest.unmock('openai');
 
 const IMAGE_URL = 'https://example.com/photo.jpg';
+const PICTURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10, 0, 1, 2]);
 const SPEECH = Buffer.from([0xff, 0xfb, 0x90, 0x44, 1, 2, 3, 4, 5]);
 
-interface Seen { url: string; type: string; body: Buffer }
+interface Seen { url: string; type: string; body: Buffer; auth?: string }
 const requests: Seen[] = [];
 let server: http.Server;
 let dir: string;
@@ -30,7 +31,7 @@ beforeAll(async () => {
     const chunks: Buffer[] = [];
     req.on('data', c => chunks.push(c));
     req.on('end', () => {
-      requests.push({ url: req.url!, type: String(req.headers['content-type']), body: Buffer.concat(chunks) });
+      requests.push({ url: req.url!, type: String(req.headers['content-type']), body: Buffer.concat(chunks), auth: req.headers.authorization });
       if (req.url!.endsWith('/audio/speech')) {
         res.writeHead(200, { 'content-type': 'audio/mpeg' });
         return res.end(SPEECH);
@@ -45,7 +46,15 @@ beforeAll(async () => {
             : {}),
         }));
       }
-      const text = 'a cat, a mat';
+      if (req.url!.includes('/images/')) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ created: 1, data: [{ b64_json: PICTURE.toString('base64') }, { b64_json: PICTURE.toString('base64') }] }));
+      }
+      if (req.url === '/photo.png') {
+        res.writeHead(200, { 'content-type': 'image/png' });
+        return res.end(PICTURE);
+      }
+      const text = String(Buffer.concat(chunks)).includes('lined.jpg') ? '1. a cat\n2. a mat' : 'a cat, a mat';
       const base = { id: 'c1', created: 1, model: 'gpt-4o' };
       if (JSON.parse(String(Buffer.concat(chunks))).stream) {
         res.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -88,6 +97,10 @@ const imageUrls = (index = 0) => userParts(index).filter(p => p.type === 'image_
 describe('VisionAgent', () => {
   const vision = () => new VisionAgent({ llm: 'gpt-4o', verbose: false });
 
+  it('reads a list of objects with one on each line', async () => {
+    expect(await vision().detectObjects('https://example.com/lined.jpg')).toEqual(['a cat', 'a mat']);
+  });
+
   it('sends the picture with every method', async () => {
     const agent = vision();
     expect((await agent.analyze(IMAGE_URL)).description).toBe('a cat, a mat');
@@ -119,7 +132,161 @@ describe('VisionAgent', () => {
   });
 });
 
+describe('VisionAgent options', () => {
+  const picture = (index = 0) => userParts(index).filter(p => p.type === 'image_url').map(p => p.image_url);
+
+  it('sends the detail level of the agent, and that of one call', async () => {
+    const agent = new VisionAgent({ llm: 'gpt-4o', verbose: false, vision: { detail: 'low' } });
+    await agent.analyze(IMAGE_URL);
+    await agent.ask('How many?', IMAGE_URL, { detail: 'high' });
+    const plain = new VisionAgent({ llm: 'gpt-4o', verbose: false });
+    await plain.extractText(IMAGE_URL);
+    await plain.describe(IMAGE_URL);
+    expect([0, 1, 2, 3].map(i => picture(i)[0].detail)).toEqual(['low', 'high', 'high', undefined]);
+  });
+
+  it('compares pictures in one request, and needs two', async () => {
+    const agent = new VisionAgent({ llm: 'gpt-4o', verbose: false });
+    expect(await agent.compare([IMAGE_URL, 'data:image/png;base64,AAAA'], { prompt: 'What changed?' })).toBe('a cat, a mat');
+    expect(requests).toHaveLength(1);
+    expect(imageUrls()).toEqual([IMAGE_URL, 'data:image/png;base64,AAAA']);
+    expect(userParts()[0].text).toContain('What changed?');
+    await expect(agent.compare([IMAGE_URL])).rejects.toThrow(/at least 2 images/i);
+  });
+
+  it('answers each question by itself, without the pictures before it', async () => {
+    const agent = new VisionAgent({ llm: 'gpt-4o', verbose: false });
+    await agent.ask('First?', IMAGE_URL);
+    await agent.ask('Second?', IMAGE_URL);
+    expect(String(requests[1].body)).not.toContain('First?');
+  });
+
+  it('uses its own key, address, model and answer length', async () => {
+    const address = process.env.OPENAI_BASE_URL!;
+    process.env.OPENAI_BASE_URL = 'http://127.0.0.1:9/v1';
+    try {
+      const agent = new VisionAgent({ model: 'gpt-4o', verbose: false, apiKey: 'own-key', baseURL: address, vision: { maxTokens: 77 } });
+      await agent.analyze(IMAGE_URL, { prompt: 'What does this chart show?', model: 'gpt-4o-mini' });
+      expect(JSON.stringify(agent)).not.toContain('own-key');
+    } finally {
+      process.env.OPENAI_BASE_URL = address;
+    }
+    expect(requests[0].auth).toBe('Bearer own-key');
+    expect(JSON.parse(String(requests[0].body))).toMatchObject({ model: 'gpt-4o-mini', max_tokens: 77 });
+    expect(userParts()[0].text).toContain('What does this chart show?');
+  });
+
+  it('stops waiting after `timeout` seconds', async () => {
+    const silent = http.createServer(() => {});
+    await new Promise<void>(resolve => silent.listen(0, '127.0.0.1', resolve));
+    const agent = new VisionAgent({
+      llm: 'gpt-4o', verbose: false, apiKey: 'k', baseURL: `http://127.0.0.1:${(silent.address() as AddressInfo).port}/v1`, vision: { timeout: 0.1 },
+    });
+    try {
+      await expect(agent.analyze(IMAGE_URL)).rejects.toThrow();
+    } finally {
+      silent.closeAllConnections();
+      silent.close();
+    }
+  });
+});
+
 describe('ImageAgent', () => {
+  it('asks for a paid image once when the answer does not come in time', async () => {
+    const gaveUp = Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('Headers Timeout Error'), { code: 'UND_ERR_HEADERS_TIMEOUT' }) });
+    const fetch = jest.spyOn(globalThis, 'fetch').mockRejectedValue(gaveUp);
+    try {
+      await expect(new ImageAgent({ verbose: false }).generate({ prompt: 'a cat' })).rejects.toThrow(/timed out/);
+      expect(fetch).toHaveBeenCalledTimes(1);
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
+  const file = (name: string) => {
+    const at = path.join(dir, name);
+    fs.writeFileSync(at, PICTURE);
+    return at;
+  };
+  const form = (index = 0) => new Response(new Uint8Array(requests[index].body), { headers: { 'content-type': requests[index].type } }).formData();
+
+  it('generate saves the pictures when asked, one file for each', async () => {
+    const output = path.join(dir, 'made.png');
+    const images = await new ImageAgent().generate({ prompt: 'a fox', n: 2, output });
+    expect(images).toHaveLength(2);
+    expect(fs.readFileSync(output)).toEqual(PICTURE);
+    expect(fs.readFileSync(path.join(dir, 'made-2.png'))).toEqual(PICTURE);
+    expect(JSON.parse(String(requests[0].body))).not.toHaveProperty('output');
+  });
+
+  it('edit sends the pictures, the mask and the prompt', async () => {
+    const images = await new ImageAgent().edit({ image: file('a.png'), mask: file('m.png'), prompt: 'Add a sunset', size: '1024x1024' });
+    expect(images[0]).toBe(`data:image/png;base64,${PICTURE.toString('base64')}`);
+    expect(requests[0].url).toBe('/v1/images/edits');
+    const sent = await form();
+    expect([sent.get('model'), sent.get('prompt'), sent.get('size')]).toEqual(['gpt-image-2.5-flare', 'Add a sunset', '1024x1024']);
+    for (const field of ['image', 'mask']) {
+      expect(Buffer.from(await (sent.get(field) as File).arrayBuffer())).toEqual(PICTURE);
+    }
+    expect((sent.get('image') as File).type).toBe('image/png');
+  });
+
+  it('edit takes links and several pictures', async () => {
+    const link = process.env.OPENAI_BASE_URL!.replace('/v1', '/photo.png');
+    await new ImageAgent().edit({ image: [link, `data:image/png;base64,${PICTURE.toString('base64')}`], prompt: 'Join them' });
+    const sent = (await form(1)).getAll('image[]') as File[];
+    expect(await Promise.all(sent.map(async part => Buffer.from(await part.arrayBuffer())))).toEqual([PICTURE, PICTURE]);
+  });
+
+  it('variation works with the models of today, and with dall-e-2 where a server has it', async () => {
+    await new ImageAgent().variation({ image: file('a.png'), n: 2 });
+    await new ImageAgent({ imageModel: 'dall-e-2' }).variation({ image: file('a.png') });
+    expect(requests.map(r => r.url)).toEqual(['/v1/images/edits', '/v1/images/variations']);
+    expect((await form(0)).get('prompt')).toMatch(/variation/i);
+  });
+
+  it("generate uses Google's image models through the AI SDK", async () => {
+    const real = globalThis.fetch;
+    const asked: Array<{ url: string; body: any }> = [];
+    const spy = jest.spyOn(globalThis, 'fetch').mockImplementation(async (url: any, init?: any) => {
+      if (!String(url).includes('generativelanguage')) return real(url, init);
+      asked.push({ url: String(url), body: JSON.parse(init.body) });
+      return Response.json({ candidates: [{ content: { parts: [{ inlineData: { mimeType: 'image/png', data: PICTURE.toString('base64') } }] }, finishReason: 'STOP' }] });
+    });
+    process.env.GOOGLE_GENERATIVE_AI_API_KEY = 'g';
+    try {
+      const images = await new ImageAgent({ imageModel: 'google/gemini-nano-banana-3' }).generate({ prompt: 'a fox', size: '1536x1024' });
+      expect(images).toEqual([`data:image/png;base64,${PICTURE.toString('base64')}`]);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(asked[0].url).toContain('/models/gemini-nano-banana-3:generateContent');
+    expect(asked[0].body.generationConfig.imageConfig).toEqual({ aspectRatio: '3:2' });
+  });
+
+  it('names every variable that can hold the Google key', async () => {
+    const names = ['GOOGLE_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY'];
+    names.forEach((name) => { delete process.env[name]; });
+    const imageModel = 'google/gemini-nano-banana-3';
+    for (const agent of [new ImageAgent({ imageModel }), new ImageAgent({ imageModel, apiKey: 'k' })]) {
+      await expect(agent.generate({ prompt: 'a fox' })).rejects.toThrow('Set GOOGLE_API_KEY, GEMINI_API_KEY or GOOGLE_GENERATIVE_AI_API_KEY');
+    }
+  });
+
+  it('uses its own key and address for pictures and for answers', async () => {
+    const address = process.env.OPENAI_BASE_URL!;
+    process.env.OPENAI_BASE_URL = 'http://127.0.0.1:9/v1';
+    try {
+      const agent = new ImageAgent({ apiKey: 'own-key', baseURL: address });
+      await agent.generate({ prompt: 'a fox' });
+      await agent.analyze({ imageUrl: IMAGE_URL });
+      expect(JSON.stringify(agent)).not.toContain('own-key');
+    } finally {
+      process.env.OPENAI_BASE_URL = address;
+    }
+    expect(requests.map(r => r.auth)).toEqual(['Bearer own-key', 'Bearer own-key']);
+  });
+
   it('analyze and chat send the picture and the detail level', async () => {
     const agent = new ImageAgent();
     expect(await agent.analyze({ imageUrl: IMAGE_URL, prompt: 'What is it?', detail: 'high' })).toBe('a cat, a mat');
@@ -199,8 +366,9 @@ describe('VideoAgent', () => {
     fs.writeFileSync(path.join(bin, 'ffmpeg'), `#!/bin/sh
 for last; do :; done
 case "$last" in
+  *sound.mp3) printf "ID3sound" > "$last";;
   *.jpg) echo "$@" > "${dir}/args"; out=$(dirname "$last"); for n in 1 2 3; do printf "frame$n" > "$out/frame-0000$n.jpg"; done;;
-  *) echo "  Duration: 00:01:00.00, start: 0" >&2; exit 1;;
+  *) echo "  Duration: 00:01:00.00, start: 0" >&2; echo "  Stream #0:1: Audio: aac" >&2; exit 1;;
 esac
 `, { mode: 0o755 });
     process.env.PATH = `${bin}${path.delimiter}${saved.PATH}`;
@@ -212,5 +380,12 @@ esac
     );
     expect(userParts()[0].text).toContain('0s, 20s, 40s');
     expect(fs.readFileSync(path.join(dir, 'args'), 'utf8')).toContain('-i file:/videos/v.mp4');
+    expect(result).not.toHaveProperty('transcript');
+
+    requests.length = 0;
+    const heard = await new VideoAgent({ llm: 'gpt-4o', verbose: false, video: { transcribeAudio: true } }).analyze('/videos/v.mp4');
+    expect(heard.transcript).toBe('hello world');
+    expect(String(requests[0].body)).toContain('ID3sound');
+    expect(userParts(1)[0].text).toContain('hello world');
   });
 });
