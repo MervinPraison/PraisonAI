@@ -550,6 +550,11 @@ class _TurnCancelToken:
         return getattr(self._source, "reason", None)
 
     @property
+    def counts_cut_request(self) -> bool:
+        """Whether a request cut by the end of the turn may still be answered, to count its cost."""
+        return any(getattr(stop, "counts_cut_request", False) for stop in self._stops)
+
+    @property
     def notice(self) -> Optional[str]:
         """What LiteLLM replies for this turn once it is stopped, else None."""
         return f"Task interrupted: {self._reason or 'user'}" if self._observed else None

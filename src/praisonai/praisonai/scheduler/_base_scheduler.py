@@ -8,6 +8,7 @@ import json
 import logging
 import tempfile
 import threading
+from collections import deque
 from enum import Enum
 from datetime import datetime
 from typing import Any, Callable, Dict, Optional, Sequence, Tuple, Type
@@ -347,6 +348,25 @@ def build_from_blueprint(
     return scheduler
 
 
+class _BlueprintCost:
+    """What a blueprint spent. Each run has a new agent; a call cut by a timeout is counted late."""
+
+    def __init__(self):
+        self._settled, self._recent, self._cost_lock = 0.0, deque(), threading.Lock()
+
+    def _watch(self, agent: Any) -> Any:
+        with self._cost_lock:
+            self._recent.append(agent)
+            if len(self._recent) > 8:
+                self._settled += self._recent.popleft().total_cost
+        return agent
+
+    @property
+    def total_cost(self) -> float:
+        with self._cost_lock:
+            return self._settled + sum(agent.total_cost for agent in self._recent)
+
+
 class _BaseAgentScheduler:
     """Shared, lock-agnostic scheduler logic — used by both sync and async variants."""
 
@@ -394,6 +414,7 @@ class _BaseAgentScheduler:
 
         stop = threading.Event()
         stop.ends_with_scope = True  # work it handed to the background goes on
+        stop.counts_cut_request = True  # the provider bills it, so ``max_cost`` counts it
         with stop_scope(stop), record_turns() as turns:
             try:
                 yield turns

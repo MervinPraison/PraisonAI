@@ -16,6 +16,7 @@ from .base import ScheduleParser, PraisonAgentExecutor
 from .shared import ScheduleTicker, backoff_delay
 from ._base_scheduler import (
     _BaseAgentScheduler,
+    _BlueprintCost,
     build_from_blueprint,
     build_from_recipe,
     build_from_yaml,
@@ -36,23 +37,20 @@ class RecipeExecutorAgent:
         return execute_resolved_recipe(self.resolved)
 
 
-class BlueprintAgent:
+class BlueprintAgent(_BlueprintCost):
     """Wrapper that lets a blueprint prompt drive the sync scheduler."""
 
     def __init__(self, prompt_text: str, blueprint_name: str):
+        super().__init__()
         self.prompt_text = prompt_text
         self.name = f"Blueprint:{blueprint_name}"
-        self.total_cost = 0.0
 
     def start(self, task: str) -> Any:
         from praisonaiagents import Agent
         from praisonai._async_bridge import run_sync
         from praisonai.scheduler._dispatch import adispatch_agent
-        agent = Agent(instructions=self.prompt_text)
-        try:
-            return run_sync(adispatch_agent(agent, self.prompt_text))
-        finally:
-            self.total_cost += agent.total_cost
+        agent = self._watch(Agent(instructions=self.prompt_text))
+        return run_sync(adispatch_agent(agent, self.prompt_text))
 
 
 class AgentScheduler(_BaseAgentScheduler):

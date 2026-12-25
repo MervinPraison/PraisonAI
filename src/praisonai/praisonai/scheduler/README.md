@@ -27,6 +27,7 @@ Supports multiple schedule formats:
 - ✅ Success/failure callbacks
 - ✅ Execution statistics tracking
 - ✅ Graceful shutdown with timeout
+- ✅ `max_cost` also counts a model call cut by `timeout`, once the provider has answered it
 - ✅ `run_immediately` option
 - ✅ Thread-safe operation
 
