@@ -299,6 +299,18 @@ class WorkflowStepError(Exception):
         self.cause = cause
         self.errors = errors or []
 
+def _stopped() -> bool:
+    """Whether the caller of this run has gone, e.g. a cancelled ``astart()``."""
+    from ..agent.chat_mixin import _run_stops
+    return any(stop.is_set() for stop in _run_stops.get())
+
+
+def _raise_if_stopped() -> None:
+    """Called before each step: a worker thread cannot be ended from outside."""
+    if _stopped():
+        raise InterruptedError("Workflow cancelled")
+
+
 def _step_chat(agent: Any, action: Any, **kwargs: Any) -> Any:
     """``agent.chat(...)`` for a step; a turn cut by the agent's time limit fails the step."""
     from ..agent.chat_mixin import _chat_or_raise_if_cut
@@ -1976,9 +1988,11 @@ class AgentFlow:
                             self._active_shared_compute = None
                 if _run is not None and isinstance(result, dict) and result.get("status") == "failed":
                     _run["status"] = "failed"
+                if self.status == "failed" and _stopped():  # the stop cut a step short
+                    self.status = result["status"] = "cancelled"
                 return result
         except Exception:
-            self.status = "failed"
+            self.status = "cancelled" if _stopped() else "failed"
             raise
         finally:
             # Restore the generation the caller's context carried before this
@@ -2252,6 +2266,7 @@ class AgentFlow:
         # Process steps (may include Route, Parallel, Loop, Repeat)
         i = 0
         while i < len(self.steps):
+            _raise_if_stopped()
             step = self.steps[i]
             
             # Handle special pattern types
@@ -2894,13 +2909,15 @@ class AgentFlow:
         
         # Run the synchronous version in a thread pool
         # Use copy_context_to_callable to propagate contextvars (needed for trace emission)
+        from ..agent.chat_mixin import _stop_scope
         from ..trace.context_events import copy_context_to_callable
         loop = asyncio.get_event_loop()
-        result = await loop.run_in_executor(
-            None,
-            copy_context_to_callable(lambda: self.run(input, llm, verbose))
-        )
-        return result
+        # The thread outlives a cancelled await; the stop scope tells it to end.
+        with _stop_scope():
+            return await loop.run_in_executor(
+                None,
+                copy_context_to_callable(lambda: self.run(input, llm, verbose))
+            )
     
     async def arun(
         self,
@@ -3050,6 +3067,7 @@ class AgentFlow:
                         print(f"🛑 Workflow stopped at: {step_name}")
                     break
                 
+                _raise_if_stopped()  # before the manager's own model call
                 # Check if step has tools assigned
                 step_has_tools = bool(getattr(step, 'tools', None) or (hasattr(step, 'agent') and getattr(step.agent, 'tools', None)))
                 
@@ -3554,6 +3572,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
 
         ``position``: see :meth:`_normalize_single_step`.
         """
+        _raise_if_stopped()
         # Patterns are control flow, not deterministic leaf results. Re-enter
         # them on every run so their conditions and nested Task gates execute;
         # their individual leaves can still reuse cached results.
@@ -3933,6 +3952,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
         if verbose:
             print(f"🔄 {step.name} failed (attempt {retry_count}/{max_retries}), retrying in {backoff_seconds}s: {redact_outbound(str(error))}")
         time.sleep(backoff_seconds)
+        _raise_if_stopped()
 
     def _notify_step_error(self, step, error):
         """Call the ``on_step_error`` hook; a failing hook is logged."""
