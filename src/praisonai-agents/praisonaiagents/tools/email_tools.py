@@ -348,13 +348,17 @@ def _get_imap_config():
     imap_port = int(os.environ.get("EMAIL_IMAP_PORT", str(default_imap[1])))
     return email_addr, password, imap_server, imap_port
 
-def _imap_connect(readonly: bool = True):
-    """Connect to IMAP and select INBOX. Returns (mail, email_addr)."""
+def _imap_connect(readonly: bool = True, folder: str = "INBOX"):
+    """Connect to IMAP and select ``folder``. Returns (mail, email_addr)."""
     import imaplib
     email_addr, password, imap_server, imap_port = _get_imap_config()
     mail = imaplib.IMAP4_SSL(imap_server, imap_port)
     mail.login(email_addr, password)
-    mail.select("INBOX", readonly=readonly)
+    # imaplib sends the name as is: quote it so "Sent Items" stays one argument.
+    status, _ = mail.select(_imap_quote(folder), readonly=readonly)
+    if status != "OK":
+        mail.logout()
+        raise ValueError(f"Could not open mailbox folder: {folder}")
     return mail, email_addr
 
 def _decode_header_value(raw_value: str) -> str:
@@ -423,10 +427,10 @@ def _smtp_send_email(to: str, subject: str, body: str, cc: Optional[Union[str, L
         logger.error(f"Failed to send SMTP email to {to}: {e}")
         return f"Failed to send email: {e}"
 
-def _smtp_list_emails(limit: int = 10) -> str:
+def _smtp_list_emails(limit: int = 10, folder: str = "INBOX") -> str:
     import email as email_lib
     try:
-        mail, _ = _imap_connect(readonly=True)
+        mail, _ = _imap_connect(readonly=True, folder=folder)
         status, data = mail.search(None, "ALL")
         if status != "OK" or not data[0]:
             mail.logout()
@@ -946,7 +950,7 @@ def smtp_read_inbox(limit: int = 10, folder: str = "INBOX") -> str:
     Returns:
         Summary of recent emails with sender, subject, and preview
     """
-    return _smtp_list_emails(limit)
+    return _smtp_list_emails(limit, folder)
 
 def smtp_search_inbox(
     query: Optional[str] = None,
