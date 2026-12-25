@@ -6,6 +6,8 @@ No heavy imports - only stdlib.
 """
 
 import hashlib
+import inspect
+import logging
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple, Union
 
 from .budget import _truncate_to_tokens, estimate_tokens as _budget_estimate_tokens
@@ -13,6 +15,8 @@ from .budget import _truncate_to_tokens, estimate_tokens as _budget_estimate_tok
 if TYPE_CHECKING:
     from ..knowledge.models import SearchResultItem
 
+
+logger = logging.getLogger(__name__)
 
 ResultItem = Union[Dict[str, Any], "SearchResultItem"]
 
@@ -167,6 +171,50 @@ def truncate_context(
     return truncated + suffix
 
 
+_warned_searches: Set[type] = set()
+
+
+def _search_visible(knowledge: Any, query: str, visible_to: str, options: Dict[str, Any]) -> Any:
+    """Search without the entries of agents other than ``visible_to``.
+
+    An override of ``Knowledge.search()`` written before ``visible_to`` does not
+    take it. ``Knowledge.search()`` then still applies it when the override calls
+    it, and what the override returns is checked as well.
+    """
+    from ..knowledge.knowledge import SEARCH_VISIBILITY, Knowledge, visible_rows
+
+    if not isinstance(knowledge, Knowledge) or "visible_to" in inspect.signature(knowledge.search).parameters:
+        return knowledge.search(query=query, visible_to=visible_to, **options)
+    visibility = {"visible_to": visible_to, "applied": False}
+    token = SEARCH_VISIBILITY.set(visibility)
+    try:
+        results = _result_list(knowledge.search(query=query, **options))
+    finally:
+        SEARCH_VISIBILITY.reset(token)
+    visible = visible_rows(results, visible_to)
+    cls = type(knowledge)
+    if (not visibility["applied"] or len(visible) < len(results)) and cls not in _warned_searches:
+        _warned_searches.add(cls)
+        logger.warning(
+            "%s.search() has no visible_to parameter. Results that carry the agent_id of another agent are "
+            "left out; those that carry none are used. Add the parameter to select the entries there.",
+            cls.__qualname__,
+        )
+    return visible
+
+
+def _result_list(results: Any) -> List[ResultItem]:
+    if isinstance(results, dict):
+        results = results.get("results")
+    elif isinstance(getattr(results, "results", None), list):
+        results = results.results
+    if not results:
+        return []
+    if not isinstance(results, (list, tuple)):
+        results = [{"text": str(results), "metadata": {}}]
+    return results
+
+
 def search_knowledge(
     knowledge: Any,
     query: str,
@@ -192,9 +240,13 @@ def search_knowledge(
         List of search results (dicts or SearchResultItem objects)
     """
     options = {"limit": top_k, **{k: v for k, v in scope.items() if v is not None}}
+    visible_to = options.pop("visible_to", None)
     while True:
         try:
-            results = knowledge.search(query=query, **options)
+            if visible_to is None:
+                results = knowledge.search(query=query, **options)
+            else:
+                results = _search_visible(knowledge, query, visible_to, options)
             break
         except TypeError as e:
             # A custom store may lack these; the scope ids are never dropped here.
@@ -202,14 +254,7 @@ def search_knowledge(
             if not extra:
                 raise
             del options[extra[0]]
-    if isinstance(results, dict):
-        results = results.get("results")
-    elif isinstance(getattr(results, "results", None), list):
-        results = results.results
-    if not results:
-        return []
-    if not isinstance(results, (list, tuple)):
-        results = [{"text": str(results), "metadata": {}}]
+    results = _result_list(results)
     if min_score > 0:
         results = [r for r in results if (_extract_value(r, "score") or 0) >= min_score]
     return list(results[:top_k])

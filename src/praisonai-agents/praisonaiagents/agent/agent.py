@@ -5666,7 +5666,7 @@ Summary:"""
                 return  # A concurrent caller ingested them while we waited, or has just failed to
             # Initialize Knowledge with config from retrieval_config
             from praisonaiagents.knowledge import Knowledge
-            from praisonaiagents.knowledge.indexing import partition_key, stored_entries
+            from praisonaiagents.knowledge.indexing import partition_entries, partition_key
             
             knowledge_config = None
             if self._retrieval_config is not None:
@@ -5685,7 +5685,8 @@ Summary:"""
             self.knowledge._agent_partitions = {self.agent_id: self._knowledge_partition}
 
             # Process all knowledge sources
-            stored = stored_entries(self.knowledge, self._knowledge_partition)
+            stored = partition_entries(
+                self.knowledge, self._knowledge_partition, self._knowledge_agent_id or self.agent_id)
             if stored is None:
                 # Storing now could duplicate every source; a later use tries again
                 self._knowledge_retry_at = time.monotonic() + self._KNOWLEDGE_RETRY_SECONDS

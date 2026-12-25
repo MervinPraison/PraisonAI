@@ -659,3 +659,43 @@ def _delete_entries(knowledge: Any, entries: Optional[list]) -> bool:
     if failed:
         logger.warning("Could not delete outdated knowledge entries %s", failed)
     return not failed
+
+
+class _Listing:
+    """The ``knowledge`` that ``stored_entries`` reads, noting whether its store can list at all.
+
+    A lost connection, a timeout or a locked SQLite file passes; any other error
+    of ``get_all`` is taken as the store having no listing.
+    """
+
+    supported = True
+
+    def __init__(self, knowledge: Any):
+        self._knowledge, self.memory = knowledge, self
+
+    def get_all(self, **kwargs: Any) -> Any:
+        import sqlite3
+        store = self._knowledge.memory  # An error on opening the store says nothing about its listing
+        try:
+            return store.get_all(**kwargs)
+        except (OSError, sqlite3.OperationalError):
+            raise
+        except Exception as e:
+            self.supported = False
+            if not isinstance(e, (AttributeError, TypeError, NotImplementedError)):
+                logger.warning("The knowledge store cannot list its entries, so each start indexes again: %s", e)
+            raise NotImplementedError(str(e)) from e
+
+
+def partition_entries(knowledge: Any, partition: Dict[str, Any], agent_id: str) -> Optional[Dict[str, Optional[list]]]:
+    """``stored_entries`` of an agent's own ``partition``.
+
+    In a store that cannot list, the copies of earlier starts are neither skipped
+    nor replaced. ``partition`` then moves to ``agent_id``, which is new for every
+    ``Agent``, so that a search does not return them all.
+    """
+    listing = _Listing(knowledge)
+    stored = stored_entries(listing, partition)
+    if not listing.supported:
+        partition["agent_id"] = agent_id
+    return stored
