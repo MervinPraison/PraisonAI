@@ -485,6 +485,12 @@ class TestVideoAgentConnection:
         agent.status(self._video_id("azure"))
         assert agent._litellm_video["video_status"].call_args.kwargs["api_key"] == "agent-key"
 
+    def test_a_model_without_a_known_provider_still_works(self):
+        agent = self._agent(llm="my-own-video-model", api_key="agent-key")
+        agent.status("video_1", custom_llm_provider="openai")
+        assert agent._litellm_video["video_status"].call_args.kwargs == {
+            "video_id": "video_1", "custom_llm_provider": "openai"}
+
     def test_a_connection_named_in_the_call_wins(self):
         agent = self._agent(api_key="agent-key")
         agent.content("video_1", api_key="call-key")

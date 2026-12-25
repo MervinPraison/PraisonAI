@@ -393,7 +393,10 @@ class VideoAgent:
         from litellm import get_llm_provider
         from litellm.types.videos.utils import decode_video_id_with_provider
 
-        own = get_llm_provider(model=self.llm, api_base=connection.get("api_base"))[1]
+        try:
+            own = get_llm_provider(model=self.llm, api_base=connection.get("api_base"))[1]
+        except Exception:  # a model LiteLLM cannot place: the caller names the provider
+            return kwargs
         target = kwargs.get("custom_llm_provider")
         if not target and video_id:
             target = decode_video_id_with_provider(video_id).get("custom_llm_provider")
