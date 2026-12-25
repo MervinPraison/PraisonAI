@@ -368,6 +368,16 @@ class TestLSPClientListQueries:
             assert ask() == []
         assert sent == [(method, params)] * 5
 
+    @pytest.mark.parametrize("query, args", [("get_document_symbols", ("m.py",)), ("prepare_call_hierarchy", ("m.py", 1, 2))])
+    def test_a_client_that_is_not_started_does_not_resolve_the_path(self, query, args, tmp_path, monkeypatch):
+        import asyncio
+
+        gone = tmp_path / "gone"
+        gone.mkdir()
+        monkeypatch.chdir(gone)
+        gone.rmdir()  # a relative path has no absolute form now
+        assert asyncio.run(getattr(LSPClient(language="python"), query)(*args)) == []
+
 
 # =============================================================================
 # Auto-detection / availability helper tests

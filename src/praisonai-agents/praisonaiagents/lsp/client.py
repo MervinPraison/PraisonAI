@@ -457,6 +457,9 @@ class LSPClient:
             List of symbol dicts (name, kind, location/range) as returned by
             the language server, or an empty list when unavailable.
         """
+        if not self._initialized:
+            return []
+
         return await self._request_list("textDocument/documentSymbol", {
             "textDocument": {"uri": path_to_uri(file_path)}
         }, raise_errors=True)
@@ -538,6 +541,9 @@ class LSPClient:
         Returns:
             List of ``CallHierarchyItem`` dicts as returned by the server.
         """
+        if not self._initialized:
+            return []
+
         return await self._request_list("textDocument/prepareCallHierarchy", {
             "textDocument": {"uri": path_to_uri(file_path)},
             "position": {"line": line, "character": character}
