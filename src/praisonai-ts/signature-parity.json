@@ -3909,7 +3909,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/handoff.py:581",
+        "location": "src/praisonai-agents/praisonaiagents/agent/handoff.py:598",
         "resolved_class": "Handoff"
       },
       "ts_only": [

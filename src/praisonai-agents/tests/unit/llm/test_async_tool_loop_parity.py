@@ -239,6 +239,34 @@ async def test_followup_replays_each_tool_exchange_once(monkeypatch, tmp_path, e
     assert "".join(msg["content"] or "" for msg in stored if msg["role"] == "assistant") == reply
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("entry", "stream"), [
+    ("chat", False), ("chat", True), ("achat", False), ("achat", True), ("iter_stream", True),
+])
+async def test_resumed_session_keeps_its_turns_and_tool_exchanges(monkeypatch, tmp_path, entry, stream):
+    from praisonaiagents.config import MemoryConfig
+
+    async def ask(agent, prompt):
+        if entry == "iter_stream":
+            return _collect(agent.iter_stream(prompt))
+        if entry == "achat":
+            return _collect(await agent.achat(prompt, stream=stream))
+        return _collect(agent.chat(prompt, stream=stream))
+
+    memory = MemoryConfig(history=True, session_id="tool-history")
+    replies = iter([r for n in range(4) for r in (("", [_tool_call("step_a", f"call_{n}")]), (f"a{n}", []))])
+    agent, _, _ = _agent_with_history(monkeypatch, tmp_path, replies, memory=memory)
+    for n in range(4):
+        assert await ask(agent, f"q{n}") == f"a{n}"
+
+    resumed, requests, _ = _agent_with_history(monkeypatch, tmp_path, iter([("ok", [])]), memory=memory)
+    assert await ask(resumed, "now") == "ok"
+    sent = [m for m in requests[0] if m["role"] != "system"]
+    assert [m["role"] for m in sent] == ["user", "assistant", "tool", "assistant"] * 4 + ["user"]
+    assert [m["content"] for m in sent if m["role"] == "user"] == ["q0", "q1", "q2", "q3", "now"]
+    assert [m["tool_call_id"] for m in sent if m["role"] == "tool"] == [f"call_{n}" for n in range(4)]
+
+
 def test_history_does_not_point_to_an_image_it_dropped(monkeypatch, tmp_path):
     image = {"type": "image", "data": "aGk=", "mime_type": "image/png"}
     agent, requests, _ = _agent_with_history(monkeypatch, tmp_path, a_results=iter([image]))
