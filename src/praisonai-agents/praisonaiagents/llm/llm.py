@@ -502,6 +502,40 @@ def _bind_agent_request_limiter(llm, limiter, cancel_token=None):
         _agent_request_limiter.reset(token)
 
 
+class _AnyToken:
+    """Several cancel tokens as one: set once any of them is."""
+
+    def __init__(self, *tokens):
+        self._tokens = tokens
+        limits = [d for d in (getattr(t, "deadline", None) for t in tokens) if isinstance(d, (int, float))]
+        self.deadline = min(limits, default=None)
+
+    def _first_set(self):
+        return next((t for t in self._tokens if getattr(t, "is_set", lambda: False)()), None)
+
+    def is_set(self):
+        return self._first_set() is not None
+
+    @property
+    def reason(self):
+        return getattr(self._first_set(), "reason", None)
+
+
+def _obey_passed_token(stream_method):
+    """Let a stream obey the ``cancel_token`` passed to it, and that of the Agent turn it runs in, if any."""
+    @wraps(stream_method)
+    def stream(self, *args, **kwargs):
+        chunks, token = stream_method(self, *args, **kwargs), kwargs.get("cancel_token")
+        bound = self._bound_cancel_token()
+        if token is not None and token is not bound:
+            from ..utils.turn_limit import yield_bound
+            token = token if bound is None else _AnyToken(bound, token)
+            chunks = yield_bound(partial(
+                _bind_agent_request_limiter, self, self._additional_request_limiter(), token), chunks)
+        yield from chunks
+    return stream
+
+
 class _AgentRequestCancelled(InterruptedError, PraisonAIError):
     """An Agent turn stopped while waiting to submit a provider request."""
 
@@ -5547,6 +5581,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             total_time = time.time() - start_time
             logger.debug(f"get_response completed in {total_time:.2f} seconds")
 
+    @_obey_passed_token
     def get_response_stream(
         self,
         prompt: Union[str, List[Dict]],

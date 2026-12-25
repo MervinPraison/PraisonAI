@@ -27,10 +27,11 @@ from ..llm._helpers import (
 from ..llm.model_providers import DEFAULT_MODEL
 from ..utils.turn_limit import (
     LimitedStream, acall as arun_limited, call as run_limited, request_timeout, run_deadline as _run_deadline, time_left,
+    yield_bound as _yield_bound,
 )
 from .tool_execution import _active_turn_cancel
 from .interrupt import protect_turn
-from .turn_lock import serial_aturn, serial_stream_turn, serial_turn
+from .turn_lock import _turn, awaited, serial_aturn, serial_stream_turn, serial_turn
 
 # Shared lazy display helpers (cached, thread-safe; avoid circular imports)
 from ._lazy_display import _get_console, _get_live, _get_display_functions
@@ -207,25 +208,43 @@ def _run_in_turn(agent, cancel_token, fn, *args, **kwargs):
         _active_turn_cancel.reset(turn)
 
 
-def _yield_bound(bind, stream):
-    """Yield from ``stream``, entering ``bind()`` around each step and leaving it before the yield.
+def _custom_stream_in_turn(start, cancel_token):
+    """Yield from the stream a custom LLM's ``start()`` returns; end with a notice once the turn must stop.
 
-    A consumer may drive each step in another context or between steps of another stream,
-    so a generator cannot keep context variables set while it is paused.
+    A silent backend cannot hold the turn: a reader thread waits for it. All its steps share
+    one context, so it may keep context variables set from one chunk to the next.
     """
-    try:
-        while True:
-            with bind():
-                try:
-                    chunk = next(stream)
-                except StopIteration as stop:
-                    return stop.value
-            yield chunk
-    finally:
-        close = getattr(stream, "close", None)
-        if callable(close):
-            with bind():
-                close()
+    context, end, stream = contextvars.copy_context(), object(), None
+
+    def step(turn):
+        nonlocal stream
+        _turn.set(turn)  # each step may be another one
+        if stream is None:
+            stream = iter(start())
+        return next(stream, end)
+
+    def read():
+        try:
+            while (chunk := advance()) is not end:
+                yield chunk
+        finally:
+            close = getattr(stream, "close", None)
+            if callable(close):
+                context.run(close)
+
+    with contextlib.closing(LimitedStream(partial(_check_chat_cancelled, cancel_token), read())) as chunks:
+        try:
+            while True:
+                # The turn waits for this step: agents it calls must see that, or they could wait for each other.
+                advance = awaited(partial(context.run, step, _turn.get()))
+                chunk = next(chunks, end)
+                if chunk is end:
+                    return
+                yield chunk
+        except InterruptedError:
+            if not cancel_token.is_set():
+                raise
+            yield f"Task interrupted: {getattr(cancel_token, 'reason', None) or 'user'}"
 
 
 # Cancel token of the request being sent in this context, for ``_obey_turn``.
@@ -7253,8 +7272,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
         # Use the internal streaming generator (guardrail-bypass warning is
         # emitted inside _start_stream so it covers start(stream=True) too).
-        for chunk in self._start_stream(prompt, **kwargs):
-            yield chunk
+        # ``yield from``: closing this generator ends the turn at once, also while
+        # the caller keeps a reference to it (a ``for`` leaves that to its deletion).
+        yield from self._start_stream(prompt, **kwargs)
         
         # Auto-save session if enabled
         self._auto_save_session()
@@ -7274,8 +7294,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         if _trace_emitter._enabled:
             _trace_emitter.agent_start(self.name, {"role": self.role, "goal": self.goal})
         try:
-            # _start_stream_turn returns "failed" when a guardrail or hook blocks
-            # the turn, matching chat(), which records a blocked turn as failed.
+            # _start_stream_turn returns "failed" when a guardrail or hook blocks the turn
+            # and "cancelled" when a cancel or time limit cut it, matching chat().
             status = (yield from self._start_stream_turn(prompt, **kwargs)) or status
             if status == "failed" and self._last_stop_reason == "completed":
                 self._last_stop_reason = "error"
@@ -7576,7 +7596,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                     # Every model call this stream makes (the streamed one and
                     # any tool follow-ups) is recorded on the agent (F-08).
-                    from ..llm.llm import _bind_agent_request_limiter
+                    from ..llm.llm import LLM, _bind_agent_request_limiter
                     _bind_turn = self._llm_turn_binding(self.llm_instance, _custom_llm_tally, live=True)
 
                     @contextlib.contextmanager
@@ -7584,8 +7604,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         with _bind_turn(), _bind_agent_request_limiter(self.llm_instance, None, _stream_cancel_token):
                             yield
 
-                    with contextlib.closing(_yield_bound(
-                            _bind_step, iter(self.llm_instance.get_response_stream(**stream_llm_kwargs)))) as chunks:
+                    _start_custom = partial(self.llm_instance.get_response_stream, **stream_llm_kwargs)
+                    if (_stream_cancel_token is None
+                            or getattr(_start_custom.func, "__func__", None) is LLM.get_response_stream):
+                        _custom_chunks = iter(_start_custom())  # LLM's own requests end with the turn
+                    else:
+                        _custom_chunks = _custom_stream_in_turn(_start_custom, _stream_cancel_token)
+                    with contextlib.closing(_yield_bound(_bind_step, _custom_chunks)) as chunks:
                         for chunk in chunks:
                             if (response_content and chunk.startswith("Task interrupted: ")
                                     and _stream_cancel_token is not None and _stream_cancel_token.is_set()):
@@ -8459,6 +8484,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # after-turn pipeline; only a completed stream sets _finished_text.
         if _finished_text is not None:
             self._finish_stream_turn(prompt, _finished_text, _turn_started)
+        if getattr(_stream_cancel_token, "_observed", False):
+            return "cancelled"  # recorded as chat() records it, though a notice ended the stream
 
     def _stream_fallback_chat(self, prompt: str, kwargs: Dict[str, Any], streaming_error: BaseException,
                               prompt_stored: bool = False) -> Optional[str]:
