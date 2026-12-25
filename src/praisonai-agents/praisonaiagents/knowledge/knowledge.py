@@ -587,7 +587,7 @@ class Knowledge:
             first_error = None
             for path in file_path:
                 try:
-                    result = self._process_single_input(path, user_id, agent_id, run_id, metadata)
+                    result = self._process_single_input(path, user_id, agent_id, run_id, metadata and dict(metadata))
                 except Exception as e:  # logged; one bad source does not cost the ones after it
                     first_error = first_error or e
                     continue

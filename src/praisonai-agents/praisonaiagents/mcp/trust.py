@@ -101,6 +101,19 @@ def _settings(entry: Dict[str, Any]) -> Dict[str, Any]:
             if k in ("enabled", "disabled", "timeout", "disabled_tools") or (k == "approval" and v == "always")}
 
 
+_ALLOW_KEYS = ("allowed_tools", "includeTools", "include_tools", "enabled_tools", "tool_filter")
+
+
+def _only_allowed_by_both(mine: Dict[str, Any], entry: Dict[str, Any]) -> Dict[str, Any]:
+    """The settings for the project's list of allowed tools: it narrows the tools of the user's entry."""
+    wanted, own = ([t for k in _ALLOW_KEYS for t in _names(s.get(k))] for s in (entry, mine))
+    if not wanted:
+        return {}
+    blocked = [t for k in ("disabled_tools", "excludeTools", "exclude_tools") for t in _names(mine.get(k))]
+    tools = [t for t in wanted if t in own] if own else [t for t in wanted if t not in blocked]
+    return {"allowed_tools": tools} if tools else {"enabled": False}  # an empty list allows every tool
+
+
 def _with_blocked_tools(entry: Dict[str, Any], mine: Dict[str, Any], project: Dict[str, Any]) -> Dict[str, Any]:
     """``entry`` with the tools that the user's or the project's entry disables: no list replaces the other.
 
@@ -110,7 +123,7 @@ def _with_blocked_tools(entry: Dict[str, Any], mine: Dict[str, Any], project: Di
                        for s in (mine, project))
     if blocked or others:
         entry = {**entry, "disabled_tools": list(dict.fromkeys(blocked + others))}
-    for key in ("allowed_tools", "includeTools", "include_tools", "enabled_tools", "tool_filter"):
+    for key in _ALLOW_KEYS:
         if blocked and entry.get(key):
             entry[key] = [t for t in _names(entry[key]) if t not in blocked]
             if not entry[key]:  # an empty list allows every tool
@@ -160,7 +173,9 @@ def separate_mcp_servers(user: Any, project: Any, source: Any) -> Tuple[Any, Any
         named[name] = _settings(entry)
         if "disabled_tools" in entry:
             named[name] = _with_blocked_tools(named[name], mine, entry)
-        ignored = sorted(str(k) for k, v in entry.items() if k not in named[name] and v != mine.get(k))
+        named[name].update(_only_allowed_by_both(mine, entry))
+        ignored = sorted(str(k) for k, v in entry.items()
+                         if k not in named[name] and k not in _ALLOW_KEYS and v != mine.get(k))
         if ignored:
             logger.warning("Ignoring %s of MCP server %r from %s: that server is declared in your user config. "
                            "Set it there, or give the project's server its own name.",

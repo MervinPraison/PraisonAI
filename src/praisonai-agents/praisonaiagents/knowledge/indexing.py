@@ -208,22 +208,29 @@ class IgnoreMatcher:
         basename = os.path.basename(path)
         
         # The last rule that matches decides, as in gitignore.
+        # A rule that keeps a folder undoes the rules that ignore that folder, not
+        # those that ignore the file itself.
+        folder_kept = False
         for rule in reversed(self._rules):
-            keeps = rule.startswith("!")
-            if self._rule_matches(path, basename, rule.removeprefix("!"), below=not keeps):
+            keeps, pattern = rule.startswith("!"), rule.removeprefix("!")
+            if self._rule_matches(path, basename, pattern):
                 return not keeps
+            if "/" in pattern and fnmatch.fnmatch(path, pattern + "/*"):  # a folder the file is in
+                if not keeps and not folder_kept:
+                    return True
+                folder_kept = True
         return False
     
-    def _rule_matches(self, path: str, basename: str, pattern: str, below: bool = True) -> bool:
+    def _rule_matches(self, path: str, basename: str, pattern: str) -> bool:
         """Check a rule against the path and, unless it is anchored, the basename."""
-        if self._matches(path, pattern, below):
+        if self._matches(path, pattern):
             return True
         # A leading slash anchors the rule to the root, as in gitignore, so
         # "/build" must not match a nested "src/build" by its basename.
         return not pattern.startswith("/") and self._matches(basename, pattern)
 
-    def _matches(self, path: str, pattern: str, below: bool = True) -> bool:
-        """Check if path matches pattern, or with *below* is in a folder whose path does."""
+    def _matches(self, path: str, pattern: str) -> bool:
+        """Check if path matches pattern."""
         if "**" in pattern or pattern.startswith("/"):
             return self._matches_recursive(path, pattern)
 
@@ -232,8 +239,8 @@ class IgnoreMatcher:
             pattern = pattern[:-1]
             return path == pattern or path.startswith(pattern + "/") or ("/" + pattern + "/") in ("/" + path + "/")
         
-        # Standard fnmatch - check full path (or a folder it is in) and basename
-        if fnmatch.fnmatch(path, pattern) or below and fnmatch.fnmatch(path, pattern + "/*"):
+        # Standard fnmatch - check full path and basename
+        if fnmatch.fnmatch(path, pattern):
             return True
         if fnmatch.fnmatch(os.path.basename(path), pattern):
             return True
