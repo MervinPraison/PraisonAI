@@ -46,6 +46,7 @@ DEFAULT_DANGEROUS_TOOLS: Dict[str, str] = {
     "acp_create_file": "high",
     "acp_edit_file": "high",
     "acp_delete_file": "high",
+    "multiedit": "high",
     "execute_query": "high",
     "github_create_branch": "high",
     "github_commit_and_push": "high",
@@ -69,6 +70,10 @@ DEFAULT_DANGEROUS_TOOLS: Dict[str, str] = {
     "schedule_remove": "low",
     "schedule_pause": "low",
     "schedule_resume": "low",
+    # The dispatcher starts an agent for a kanban task that is ready. A link makes a
+    # waiting task ready once its parents are done.
+    "kanban_create": "medium",
+    "kanban_link": "medium",
     "execute_code_with_tools": "critical",
     # Computer control acts directly on the operator's desktop.
     "computer_click": "critical",
