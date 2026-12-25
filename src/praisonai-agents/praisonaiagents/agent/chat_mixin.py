@@ -2253,7 +2253,8 @@ class ChatMixin:
         """``tools`` for a request through ``llm_instance``, without denied ones.
 
         That route formats tools in the LLM class, which does not know the agent's
-        permissions. Without any permission rule the tools are passed on as given.
+        permissions. The rest are passed on as given: for Ollama that class checks
+        a call's arguments against the function itself.
         """
         if not tools or not (
             getattr(self, "_perm_deny", None)
@@ -2261,10 +2262,15 @@ class ChatMixin:
             or getattr(self, "_permission_manager", None) is not None
         ):
             return tools
-        if not isinstance(tools, (list, tuple)):
-            tools = [tools]
-        formatter = getattr(self.llm_instance, "_format_tools_for_litellm", self._format_tools_for_completion)
-        return self._prune_denied_tools(formatter(tools)) or []
+        permitted = []
+        for tool in tools if isinstance(tools, (list, tuple)) else [tools]:
+            if hasattr(tool, "to_openai_tool") and not callable(tool):
+                tool = tool.to_openai_tool()  # an MCP server stands for several tools
+            if isinstance(tool, (dict, list)):
+                permitted.extend(self._prune_denied_tools(tool if isinstance(tool, list) else [tool]))
+            elif self._tool_name_allowed(tool if isinstance(tool, str) else self._get_tool_display_name(tool)):
+                permitted.append(tool)
+        return permitted
 
     def _tool_name_allowed(self, name):
         """Return ``True`` if ``name`` is callable under the agent's permissions.

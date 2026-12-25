@@ -109,3 +109,37 @@ def test_without_rules_the_tools_are_passed_on_as_given():
     agent = _agent()
     tools = [read_note, write_note]
     assert agent._permitted_llm_tools(tools) is tools
+
+
+@pytest.mark.parametrize("run", [_chat, _achat, _stream])
+def test_ollama_still_checks_arguments_against_the_function(monkeypatch, tmp_path, run):
+    """The LLM class needs the function itself to drop and convert what Ollama models send."""
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    got = []
+
+    def add(a: int, b: int) -> int:
+        """Add two numbers."""
+        got.append((a, b))
+        return a + b
+
+    call = {"id": "c1", "index": 0, "type": "function",
+            "function": {"name": "add", "arguments": '{"a": "2", "b": 3, "other": "x"}'}}
+    requests = []
+
+    def reply(**kwargs):
+        requests.append(kwargs)
+        message = {"role": "assistant", "content": "done"}
+        if len(requests) == 1:
+            message = {"role": "assistant", "content": "Adding.", "tool_calls": [call]}
+        return litellm.ModelResponse(choices=[{"index": 0, "finish_reason": "stop", "message": message}])
+
+    async def areply(**kwargs):
+        return reply(**kwargs)
+
+    monkeypatch.setattr(litellm, "completion", reply)
+    monkeypatch.setattr(litellm, "acompletion", areply)
+    agent = Agent(name="t", instructions="x", llm="ollama/llama3")
+    agent._perm_deny = frozenset({"write_note"})
+    run(agent, [add, write_note])
+    assert got == [(2, 3)]
+    assert [t["function"]["name"] for t in requests[0]["tools"]] == ["add"]
