@@ -152,8 +152,7 @@ export class A2ARpc {
       case 'CancelTask': {
         const task = this.find(params);
         if (isOver(task)) throw new RpcError(-32002, `Task cannot be canceled: it is ${task.state}`, 'TASK_NOT_CANCELABLE');
-        this.setState(task, 'canceled');
-        task.stop.abort();
+        this.cancel(task);
         return taskOnWire(task, version);
       }
       case 'ListTasks':
@@ -246,6 +245,16 @@ export class A2ARpc {
     if (isOver(task)) return;
     Object.assign(task, { state, reason, timestamp: new Date().toISOString() });
     this.tell(task, { type: 'status' });
+  }
+
+  private cancel(task: Task): void {
+    this.setState(task, 'canceled');
+    task.stop.abort();
+  }
+
+  /** Cancel every task that has not ended. */
+  cancelAll(): void {
+    for (const task of this.tasks.values()) if (!isOver(task)) this.cancel(task);
   }
 
   private tell(task: Task, update: Update): void {

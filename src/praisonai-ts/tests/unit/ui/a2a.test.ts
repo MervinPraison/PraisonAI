@@ -201,6 +201,26 @@ describe('tasks', () => {
     expect((await call('CancelTask', { id: task.id })).error).toMatchObject({ code: -32002, data: [{ reason: 'TASK_NOT_CANCELABLE' }] });
   });
 
+  it('are cancelled by stop(), also in a server of your own', async () => {
+    for (const mounted of [false, true]) {
+      await serve();
+      model.setScript([{ hang: true }]);
+      const before = [model.requests.length, model.aborted];
+      const { result: { task } } = mounted
+        ? await (await a2a!.handle(new Request('http://localhost/a2a', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'SendMessage', params: { ...v1('x'), configuration: { returnImmediately: true } } }),
+        }))).json() as any
+        : await call('SendMessage', { ...v1('x'), configuration: { returnImmediately: true } });
+      await model.waitForRequests(before[0] + 1);
+      await a2a!.stop();
+      await model.waitForAborts(before[1] + 1);
+      await a2a!.serve({ port: 0 });
+      expect((await call('GetTask', { id: task.id })).result.status.state).toBe('TASK_STATE_CANCELED');
+      await a2a!.stop();
+    }
+  });
+
   it('are forgotten, oldest first, when they hold too much', async () => {
     await serve({ agent: { name: 'Helper', chat: async () => 'ok' } });
     const ids: string[] = [];

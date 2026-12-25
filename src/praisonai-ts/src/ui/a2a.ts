@@ -98,6 +98,12 @@ export class A2A extends AgentEndpoint {
     return [{ id: 'chat', name: this.name, description: this.description, tags: ['agent'] }];
   }
 
+  /** Stop the server that `serve()` started, and cancel the tasks that are still running. */
+  async stop(): Promise<void> {
+    await super.stop();
+    (await this.rpc?.catch(() => undefined))?.cancelAll();
+  }
+
   protected started(origin: string): void {
     this.address = `${origin}${this.prefix}/a2a`;
   }
