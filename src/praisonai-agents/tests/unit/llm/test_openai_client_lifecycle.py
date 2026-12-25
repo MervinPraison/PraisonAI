@@ -374,6 +374,7 @@ def test_a_thread_never_gets_the_sync_client_of_other_settings(client):
     returned = []
     first = threading.Thread(target=lambda: returned.append(held.sync_client))
     held = Held(api_key="k", base_url=client.base_url)
+    held.timeout = 60
     first.start()
     assert stored.wait(10)
     held.timeout = 3.5
@@ -412,13 +413,26 @@ def test_aclose_reads_and_drops_the_client_in_one_step(client):
     old, new = Mine(), Mine()
     client._async_client = old
 
+    class Lock:
+        """The client's lock, which reports that somebody asks for it."""
+        real, asked = client._async_client_lock, threading.Event()
+
+        def __enter__(self):
+            self.asked.set()
+            return self.real.__enter__()
+
+        def __exit__(self, *exc):
+            return self.real.__exit__(*exc)
+
+    client._async_client_lock = Lock()
+
     async def swapped_meanwhile():
         locked = threading.Event()
 
         def swap():
-            with client._async_client_lock:
+            with Lock.real:
                 locked.set()
-                time.sleep(0.5)  # aclose() runs into the lock
+                Lock.asked.wait(10)  # aclose() runs into the lock
                 client._async_client = new
 
         thread = threading.Thread(target=swap)
@@ -519,7 +533,8 @@ def test_close_lets_a_sync_request_of_another_thread_end(any_client, monkeypatch
 
 
 @_CLOSES
-def test_a_sync_client_made_here_is_freed_and_disconnected_after_close(client, close):
+def test_a_sync_client_made_here_is_freed_and_disconnected_after_close(client, close, monkeypatch):
+    monkeypatch.delenv("PRAISONAI_NATIVE", raising=False)  # it looks into the SDK's client
     old = client.sync_client
     assert _ask_sync(client) == "hi"
     http, ref = old._client, weakref.ref(old)

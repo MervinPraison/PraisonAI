@@ -1295,6 +1295,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         self._last_real_task_id = None
         self._task_id_lock = threading.Lock()  # Thread-safe task ID assignment
         self._team_stopped = False
+        self._stop_error: Optional[BaseException] = None  # why, if it was a task's error
         self._graceful_after_stop: set[int] = set()
         self._state_lock = threading.Lock()  # Thread-safe state mutations
         self.verbose = _verbose
@@ -2355,6 +2356,8 @@ class AgentTeam(SpawnAnnounceProtocol):
             getattr(task, "on_error", "stop") == "stop"
             and not getattr(task, "skip_on_failure", False)
         ):
+            if not self._team_stopped:  # the first task that stops the team is the reason
+                self._stop_error = getattr(task, "_last_error", None)
             self._team_stopped = True
             self._graceful_after_stop.update(self._graceful_dependents(task))
             if self._graceful_after_stop:
@@ -3463,8 +3466,7 @@ class AgentTeam(SpawnAnnounceProtocol):
     def _raise_if_stopped(self):
         """Raise why a failed task stopped the last run; ``start()`` itself returns normally."""
         if self._team_stopped:
-            errors = [t._last_error for t in self.tasks.values() if t.status == "failed" and t._last_error]
-            raise errors[0] if errors else RuntimeError("A failed task stopped the team.")
+            raise self._stop_error or RuntimeError("A failed task stopped the team.")
 
     def _build_batch_result(self, batch_id, items):
         """Aggregate per-item results into a batch summary dict.

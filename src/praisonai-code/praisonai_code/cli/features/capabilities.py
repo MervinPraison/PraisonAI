@@ -1030,7 +1030,8 @@ class CapabilitiesHandler:
         """Handle video generation."""
         parser = argparse.ArgumentParser(prog="praisonai videos")
         parser.add_argument("prompt", help="Video description")
-        parser.add_argument("--model", "-m", default="openai/sora-2", help="Model to use")
+        default_model = "vertex_ai/veo-3.1-fast-generate-001"
+        parser.add_argument("--model", "-m", help=f"Model to use (default: {default_model}, 4 seconds)")
         parser.add_argument("--output", "-o", help="Output file path")
         
         try:
@@ -1041,7 +1042,9 @@ class CapabilitiesHandler:
         try:
             result = video_generate(
                 prompt=parsed.prompt,
-                model=parsed.model,
+                model=parsed.model or default_model,
+                # A named model keeps its provider's own length.
+                duration=None if parsed.model else 4,
             )
             
             print(f"Video ID: {result.id}")

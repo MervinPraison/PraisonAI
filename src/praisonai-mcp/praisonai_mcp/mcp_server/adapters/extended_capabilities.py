@@ -45,16 +45,17 @@ def register_extended_capability_tools() -> None:
     @register_tool("praisonai.videos.generate")
     def videos_generate(
         prompt: str,
-        model: str = "openai/sora-2",
+        model: str = "vertex_ai/veo-3.1-fast-generate-001",
         duration: int = 4,
     ) -> str:
         """Generate video from text prompt."""
         try:
             video_generate = _cap("video_generate")
-            result = video_generate(prompt=prompt, model=model, duration=duration)
-            return str(result)
         except ImportError:
             return "Error: Video generation not available"
+        try:
+            result = video_generate(prompt=prompt, model=model, duration=duration)
+            return str(result)
         except Exception as e:
             return f"Error: {e}"
     

@@ -13,6 +13,7 @@ import os
 import time
 import logging
 from praisonaiagents._logging import get_logger
+from praisonaiagents.errors import PraisonAIError
 import asyncio
 import warnings
 from dataclasses import dataclass, field
@@ -35,7 +36,7 @@ class VideoConfig:
     
     Usage:
         # Simple string (model name)
-        VideoAgent(llm="openai/sora-2")
+        VideoAgent(llm="vertex_ai/veo-3.1-fast-generate-001")
         
         # Bool (enable/disable - uses default model)
         VideoAgent(video=True)  # Uses default model
@@ -79,6 +80,26 @@ class VideoConfig:
             "api_version": self.api_version,
         }
 
+
+class VideoProviderSetupError(ImportError, PraisonAIError):
+    """The chosen video provider needs a package that is not installed."""
+
+
+def google_setup_error(error: Exception) -> Optional[VideoProviderSetupError]:
+    """The error to raise when LiteLLM cannot sign in to Vertex AI, else None.
+
+    LiteLLM reports the missing package only as "No module named 'google'".
+    """
+    text = str(error)
+    if "No module named 'google'" not in text and "No module named 'google.auth" not in text:
+        return None
+    return VideoProviderSetupError(
+        "Vertex AI models need Google's sign-in package: pip install google-auth. "
+        "Then set GOOGLE_APPLICATION_CREDENTIALS and VERTEXAI_PROJECT, or name "
+        "another video model."
+    )
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # VideoAgent Class - Agent-centric video generation
 # ─────────────────────────────────────────────────────────────────────────────
@@ -88,19 +109,14 @@ class VideoAgent:
     A specialized agent for generating videos using AI models.
     
     This agent provides a simple, agent-centric interface for video generation
-    with support for multiple providers (OpenAI Sora, Azure, Gemini Veo, Vertex AI, RunwayML).
+    with support for multiple providers (Google Veo on Vertex AI, Azure, RunwayML, OpenRouter).
     
     Supported Providers:
-        - OpenAI: openai/sora-2, openai/sora-2-pro
         - Azure: azure/sora-2, azure/sora-2-pro
-        - Gemini Veo 3.1 (paid API, uses GOOGLE_API_KEY / GEMINI_API_KEY):
-            - gemini/veo-3.1-generate-preview       # Standard / cinematic quality
-            - gemini/veo-3.1-fast-generate-preview  # Fast
-            - gemini/veo-3.1-lite-generate-preview  # Lite (cheapest iteration)
-        - Vertex AI Veo 3.1 (uses GOOGLE_APPLICATION_CREDENTIALS or VERTEXAI_PROJECT/VERTEXAI_LOCATION):
+        - Vertex AI Veo 3.1 (uses GOOGLE_APPLICATION_CREDENTIALS and VERTEXAI_PROJECT/VERTEXAI_LOCATION):
             - vertex_ai/veo-3.1-generate-001        # GA Standard
-            - vertex_ai/veo-3.1-fast-generate-001   # GA Fast
-            - vertex_ai/veo-3.1-lite-generate-001   # Lite
+            - vertex_ai/veo-3.1-fast-generate-001   # GA Fast (default)
+            - vertex_ai/veo-3.1-lite-generate-001   # Lite (preview)
         - RunwayML: runwayml/gen4_turbo (requires input_reference)
         - OpenRouter (uses OPENROUTER_API_KEY, requires the openrouter/ prefix):
             - openrouter/google/veo-3.1, openrouter/kling/kling-3.0-std,
@@ -112,7 +128,9 @@ class VideoAgent:
             - HTTP-Referer / X-Title attribution headers are added automatically
               (override via OPENROUTER_REFERER / OPENROUTER_APP_TITLE env vars).
 
-    Deprecated (do NOT recommend; kept working only if LiteLLM still routes them):
+    Switched off by the provider (naming one still sends the request, which fails):
+        - openai/sora-2, openai/sora-2-pro (September 24, 2026)
+        - gemini/veo-3.1-*-preview (October 22, 2026)
         - gemini/veo-2.0-generate-001 (Gemini API shutdown 30 Jun 2026)
         - gemini/veo-3.0-generate-preview, gemini/veo-3.0-fast-generate-preview
         - vertex_ai/veo-3.0-* (migrate to the veo-3.1 IDs above)
@@ -126,7 +144,7 @@ class VideoAgent:
         from praisonaiagents import VideoAgent
         
         # Simple usage
-        agent = VideoAgent(llm="openai/sora-2")
+        agent = VideoAgent(llm="vertex_ai/veo-3.1-fast-generate-001")
         video = agent.generate(prompt="A cat playing with yarn")
         
         # Wait for completion
@@ -138,14 +156,14 @@ class VideoAgent:
         
         # With config
         agent = VideoAgent(
-            llm="gemini/veo-3.1-generate-preview",
+            llm="vertex_ai/veo-3.1-generate-001",
             video=VideoConfig(seconds="8", size="1280x720")
         )
         ```
     """
     
     # Default model when none specified
-    DEFAULT_MODEL = "openai/sora-2"
+    DEFAULT_MODEL = "vertex_ai/veo-3.1-fast-generate-001"
     
     def __init__(
         self,
@@ -170,7 +188,7 @@ class VideoAgent:
         Args:
             name: Agent name for identification
             instructions: Optional instructions (unused for video generation)
-            llm: Model name string (e.g., "openai/sora-2", "gemini/veo-3.1-generate-preview")
+            llm: Model name string (e.g., "vertex_ai/veo-3.1-fast-generate-001", "azure/sora-2")
             model: Alias for llm= parameter
             base_url: Custom API endpoint URL
             api_key: API key for the provider
@@ -311,8 +329,7 @@ class VideoAgent:
     # Models with a working LiteLLM video backend, surfaced in the error
     # message when a provider has no video route (e.g. xai/grok-imagine-video-*).
     SUPPORTED_MODEL_HINTS = (
-        "openai/sora-2",
-        "gemini/veo-3.1-generate-preview",
+        "vertex_ai/veo-3.1-fast-generate-001",
         "runwayml/gen4_turbo",
     )
 
@@ -329,6 +346,9 @@ class VideoAgent:
         # ("video generation is not supported for <provider>") so a working
         # backend rejecting a bad request (e.g. "video size is not supported")
         # is NOT misclassified as a missing backend and left to propagate.
+        setup_error = google_setup_error(error)
+        if setup_error:
+            raise setup_error from error
         message = str(error).lower()
         if "video generation is not supported" in message:
             supported = ", ".join(self.SUPPORTED_MODEL_HINTS)
@@ -394,7 +414,7 @@ class VideoAgent:
             print(f"Status: {video.status}")
 
             # Veo 3.1 first + last frame interpolation (via kwargs passthrough)
-            veo = VideoAgent(llm="gemini/veo-3.1-generate-preview")
+            veo = VideoAgent(llm="vertex_ai/veo-3.1-generate-001")
             veo.generate(
                 prompt="Sunrise timelapse",
                 input_reference=start_image,  # first frame
