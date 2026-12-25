@@ -1871,9 +1871,12 @@ class WebSocketGateway:
             return
         
         # Preflight port collision check
-        from .port_utils import check_port_available, GatewayPIDLock, format_collision_error
+        from .port_utils import (
+            GatewayPIDLock, check_port_available, format_collision_error, tls_files,
+        )
         
         pid_lock = GatewayPIDLock(host=self._host, port=self._port)
+        pid_lock.ssl_cert = tls_files(getattr(self, "config", None))[0] or ""
         
         # Check if port is available
         port_available, pid_using_port = check_port_available(self._host, self._port)
@@ -1913,9 +1916,12 @@ class WebSocketGateway:
         """
         if self._state_lock is not None:
             return
-        from .port_utils import state_lock, resolve_state_dir, format_state_collision_error
+        from .port_utils import (
+            format_state_collision_error, resolve_state_dir, state_lock, tls_files,
+        )
         state_dir = resolve_state_dir()
         st_lock = state_lock(state_dir, host=self._host, port=self._port)
+        st_lock.ssl_cert = tls_files(getattr(self, "config", None))[0] or ""
         if not st_lock.acquire_lock(self._host, self._port):
             logger.error("Gateway startup failed - another instance owns the shared state")
             raise RuntimeError(format_state_collision_error(state_dir, st_lock.get_lock_info()))
@@ -3344,6 +3350,9 @@ class WebSocketGateway:
             middleware=[Middleware(limit_request_body, max_bytes=body_cap)],
         )
         
+        from .port_utils import tls_files
+
+        ssl_cert, ssl_key = tls_files(self.config)
         config = uvicorn.Config(
             app,
             host=self._host,
@@ -3353,6 +3362,8 @@ class WebSocketGateway:
             # handled by the gateway's own ``trusted_proxies`` attribution;
             # uvicorn's rewrite would let a caller forge the peer (#6428).
             proxy_headers=False,
+            ssl_certfile=ssl_cert,
+            ssl_keyfile=ssl_key,
         )
         self._server = server = uvicorn.Server(config)
 
@@ -3421,7 +3432,7 @@ class WebSocketGateway:
         except Exception:
             logger.exception("Failed to recover orphaned runs on boot")
 
-        logger.info(f"Gateway started on ws://{self._host}:{self._port}")
+        logger.info(f"Gateway started on {'wss' if ssl_cert else 'ws'}://{self._host}:{self._port}")
 
         # Issue #3410: arm the opt-in event-loop liveness watchdog around the
         # serving loop. It runs on a dedicated OS thread, so it keeps probing
@@ -14492,6 +14503,12 @@ class WebSocketGateway:
             self._host = gw_cfg["host"]
         if gw_cfg.get("port"):
             self._port = int(gw_cfg["port"])
+        for key in ("ssl_cert", "ssl_key"):
+            if gw_cfg.get(key) is not None:
+                setattr(self.config, key, gw_cfg[key])
+        if gw_cfg.get("ssl_cert") == "" == gw_cfg.get("ssl_key"):
+            logger.warning("gateway: ssl_cert and ssl_key are set but empty (is an "
+                           "environment variable unset?), so HTTPS is off")
         # Issue #5312: resolve the operator-declared trusted-proxy set. CLI
         # ``--trusted-proxy`` (``_trusted_proxies_override``) wins over the YAML
         # ``gateway.trusted_proxies``. Stamp the resolved set onto ``self.config``

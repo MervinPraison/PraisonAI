@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 from praisonai_bot.bots._config_compose import load_composed_yaml
+from praisonai_bot.gateway.port_utils import local_endpoint
 
 
 @dataclass
@@ -423,9 +424,10 @@ def check_gateway_running(config_path: str, timeout: float = 5.0) -> Tuple[bool,
     import urllib.request
 
     host, port = resolve_gateway_endpoint(config_path)
-    url = f"http://{host}:{port}/info"
+    scheme, tls = local_endpoint(host, port)
+    url = f"{scheme}://{host}:{port}/info"
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:
+        with urllib.request.urlopen(url, timeout=timeout, **tls) as resp:
             if resp.status == 200:
                 return True, f"Gateway reachable at {url}"
             return False, f"Gateway returned HTTP {resp.status} at {url}"
@@ -604,11 +606,12 @@ def _http_get_json(
     import urllib.error
     import urllib.request
 
-    url = f"http://{host}:{port}{path}"
-    headers = _gateway_auth_headers(host, scheme="http") if auth else {}
+    scheme, tls = local_endpoint(host, port)
+    url = f"{scheme}://{host}:{port}{path}"
+    headers = _gateway_auth_headers(host, scheme=scheme) if auth else {}
     req = urllib.request.Request(url, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout, **tls) as resp:
             body = json.loads(resp.read().decode())
             ok = 200 <= resp.status < 300
             if path == "/ready" and isinstance(body, dict):
@@ -727,11 +730,12 @@ def _scrape_metrics_counter(
     import urllib.error
     import urllib.request
 
-    url = f"http://{host}:{port}/metrics"
-    headers = _gateway_auth_headers(host)
+    scheme, tls = local_endpoint(host, port)
+    url = f"{scheme}://{host}:{port}/metrics"
+    headers = _gateway_auth_headers(host, scheme=scheme)
     req = urllib.request.Request(url, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout, **tls) as resp:
             text = resp.read().decode()
     except Exception:
         return None
