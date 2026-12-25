@@ -6271,9 +6271,21 @@ Answer:"""
 
     def _validate_with_guardrail(self, response_text):
         """Validate response with guardrail. Returns (success, result, error)."""
-        if not self._guardrail_fn:
+        from .tool_execution import _active_turn_cancel
+        turn = _active_turn_cancel.get()
+        if turn is not None and turn[0] is not self:
+            turn = None
+        outcome = turn[2] if turn and len(turn) > 2 else {}
+        notice = getattr(turn[1], "notice", None) if turn else None
+        if notice is not None and response_text == notice:
+            # The notice of a stopped turn is no answer: rewritten, it would pass for one.
+            outcome["notice"] = notice
             return True, response_text, None
-            
+
+        if not self._guardrail_fn:
+            outcome["answered"] = bool(response_text)
+            return True, response_text, None
+
         from ..main import TaskOutput
         
         task_output = TaskOutput(
@@ -6288,11 +6300,16 @@ Answer:"""
         if guardrail_result.success:
             # Return the potentially modified result
             if guardrail_result.result and hasattr(guardrail_result.result, 'raw'):
-                return True, guardrail_result.result.raw, None
-            elif guardrail_result.result:
-                return True, str(guardrail_result.result), None
+                approved = guardrail_result.result.raw
+            elif guardrail_result.result is not None:
+                approved = str(guardrail_result.result)
             else:
-                return True, response_text, None
+                approved = response_text
+            outcome["answered"] = bool(response_text)
+            if approved == "" and response_text:
+                # A task tells this answer from a model that returned nothing.
+                outcome["emptied"] = True
+            return True, approved, None
         else:
             return False, None, guardrail_result.error
 

@@ -80,24 +80,30 @@ def _last_turn(turns, agent=None):
     return own[-1] if own else None
 
 
+def _emptied(turn, reply):
+    """Whether ``reply`` is an answer that the guardrail of its ``turn`` emptied, not missing output."""
+    return bool(turn and turn["emptied"]) and reply == ""
+
+
 def _cut_by_limit(turns, agent, outcome):
     """Whether its time limit, not an answer or a cancel, ended ``agent``'s last turn.
 
     ``outcome`` is the reply or the error. The OpenAI-native route raises; LiteLLM
-    replies with a notice. A turn that answered just in time keeps its answer.
+    replies with a notice. A turn that answered just in time keeps its answer,
+    also one that its guardrail emptied.
     """
     turn = _last_turn(turns, agent)
     return bool(turn and turn["timed_out"]) and (
-        isinstance(outcome, InterruptedError) or not outcome
-        or str(outcome).startswith("Task interrupted: timeout"))
+        isinstance(outcome, InterruptedError) or not (outcome or _emptied(turn, outcome))
+        or turn["notice"] is not None)
 
 
 def _raise_if_cut(turns, agent, reply):
     """Return ``reply``, or raise ``InterruptedError`` if a limit or a cancel cut ``agent``'s turn."""
     turn = _last_turn(turns, agent)
-    cancelled = turn and turn["cancelled"] and str(reply).startswith("Task interrupted: ")
-    if cancelled or _cut_by_limit(turns, agent, reply):
-        raise InterruptedError(str(reply or "Task interrupted: timeout"))
+    notice = turn and turn["notice"]
+    if notice or _cut_by_limit(turns, agent, reply):
+        raise InterruptedError(notice or str(reply or "Task interrupted: timeout"))
     return reply
 
 
@@ -276,6 +282,17 @@ async def _asend_natively(create, cancel_token, params):
     return LimitedStream(check, result) if params.get("stream") else result
 
 
+def _stopped_unanswered(cancel_token):
+    """Whether the turn bound here was stopped before it had an approved answer.
+
+    An answer kept although the turn was stopped while it was checked is a completed run.
+    """
+    if cancel_token is None or not cancel_token.was_cancelled():
+        return False
+    turn = _active_turn_cancel.get()
+    return not (turn and len(turn) > 2 and turn[2]["answered"])
+
+
 def _note_stopped_turn(agent, cancel_token):
     """Keep why the turn stopped, if one of its checks saw it cancelled or out of time."""
     if getattr(cancel_token, "timed_out", False):
@@ -291,7 +308,10 @@ def _enter_turn(agent, cancel):
     outer = _active_turn_cancel.get()
     deadline = getattr(cancel, "deadline", None)
     limit = _run_deadline.set(deadline) if isinstance(deadline, (int, float)) else None
-    counters = {"tools": 0, "error": None, "timed_out": False, "cancelled": False, "agent": agent,
+    counters = {"tools": 0, "error": None, "timed_out": False, "emptied": False,
+                "answered": False,  # an answer of the model was approved
+                "notice": None,  # LiteLLM's reply for a stopped turn, once it gave one
+                "agent": agent,
                 "outer": outer[2] if outer and len(outer) > 2 else None}
     for turns in _turn_counters.get():
         turns.append(counters)
@@ -307,7 +327,6 @@ def _exit_turn(agent, ctx_token):
     turn = _active_turn_cancel.get()
     if turn and len(turn) > 2:
         turn[2]["timed_out"] = bool(getattr(turn[1], "timed_out", False))
-        turn[2]["cancelled"] = getattr(turn[1], "_observed", False) is True
     cancel_token, guard_token, limit = ctx_token
     bound = [(_active_turn_cancel, cancel_token), (_turn_loop_guard, guard_token)]
     if limit is not None:
@@ -444,31 +463,43 @@ class _TurnCancelToken:
         self.deadline = deadline
         self._stops = _run_stops.get()
         self.timed_out = False
-        self.stopped = False
+        self._reason = None
+
+    def _observe(self, reason, timed_out=False) -> None:
+        """Keep what stopped the turn first: a cancel stays one when its time runs out too."""
+        with _turns_lock:
+            if not self._observed:
+                self._reason, self.timed_out, self._observed = reason, timed_out, True
 
     def is_set(self) -> bool:
         if self.deadline is not None and time.monotonic() >= self.deadline:
-            self.timed_out = self._observed = True
+            self._observe("timeout", timed_out=True)
             return True
         if any(stop.is_set() for stop in self._stops):
-            self.stopped = self._observed = True
+            reasons = (getattr(s, "reason", None) for s in self._stops if s.is_set())
+            self._observe(next(filter(None, reasons), "run abandoned by caller"))
             return True
         turn_checker = getattr(self._source, "_turn_is_cancelled", None)
         if self._turn_id is not None and callable(turn_checker):
             is_set = bool(turn_checker(self._turn_id))
         else:
             is_set = bool(getattr(self._source, "is_set", lambda: False)())
-        self._observed = self._observed or is_set
+        if is_set:
+            self._observe(getattr(self._source, "reason", None), getattr(self._source, "timed_out", False) is True)
         return is_set
 
     @property
     def reason(self):
-        if self.timed_out or (self.deadline is not None and time.monotonic() >= self.deadline):
+        if self._observed:
+            return self._reason
+        if self.deadline is not None and time.monotonic() >= self.deadline:
             return "timeout"
-        if self.stopped:
-            reasons = (getattr(s, "reason", None) for s in self._stops if s.is_set())
-            return next(filter(None, reasons), "run abandoned by caller")
         return getattr(self._source, "reason", None)
+
+    @property
+    def notice(self) -> Optional[str]:
+        """What LiteLLM replies for this turn once it is stopped, else None."""
+        return f"Task interrupted: {self._reason or 'user'}" if self._observed else None
 
     def check(self) -> None:
         if self.is_set():
@@ -5335,15 +5366,10 @@ class ChatMixin:
             db_output = str(result) if result is not None else None
             # A guardrail-blocked turn returns a non-None refusal string; it must
             # be recorded as "error", not "completed" (the answer was rejected).
-            db_status = "cancelled" if _cancel is not None and _cancel.was_cancelled() else (
-                "error" if result is None else "completed"
-            )
+            stopped = _stopped_unanswered(_cancel)
+            db_status = "cancelled" if stopped else ("error" if result is None else "completed")
             if durable_context is not None:
-                outcome = (
-                    "cancelled"
-                    if _cancel is not None and _cancel.was_cancelled()
-                    else ("failed" if result is None else "succeeded")
-                )
+                outcome = "cancelled" if stopped else ("failed" if result is None else "succeeded")
                 durable_context.finalize(outcome)
                 self.execution.resume_run_id = None
             return result
@@ -6105,15 +6131,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             db_output = str(result) if result is not None else None
             # A guardrail-blocked turn returns a non-None refusal string; record
             # it as "error", not "completed" (see sync chat()).
-            db_status = "cancelled" if _cancel is not None and _cancel.was_cancelled() else (
-                "error" if result is None else "completed"
-            )
+            stopped = _stopped_unanswered(_cancel)
+            db_status = "cancelled" if stopped else ("error" if result is None else "completed")
             if durable_context is not None:
-                outcome = (
-                    "cancelled"
-                    if _cancel is not None and _cancel.was_cancelled()
-                    else ("failed" if result is None else "succeeded")
-                )
+                outcome = "cancelled" if stopped else ("failed" if result is None else "succeeded")
                 await durable_context.afinalize(outcome)
                 self.execution.resume_run_id = None
             return result
