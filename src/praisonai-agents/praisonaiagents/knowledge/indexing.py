@@ -374,7 +374,7 @@ class IgnoreMatcher:
         praison_ignore = os.path.join(directory, ".praisonignore")
         if os.path.exists(praison_ignore):
             try:
-                with open(praison_ignore, "r", encoding="utf-8-sig") as f:
+                with open(praison_ignore, "r", encoding="utf-8-sig", errors="replace") as f:
                     patterns.extend(f.read().splitlines())
             except (OSError, IOError):
                 pass
@@ -383,7 +383,7 @@ class IgnoreMatcher:
         git_ignore = os.path.join(directory, ".gitignore")
         if os.path.exists(git_ignore):
             try:
-                with open(git_ignore, "r", encoding="utf-8-sig") as f:
+                with open(git_ignore, "r", encoding="utf-8-sig", errors="replace") as f:
                     patterns.extend(f.read().splitlines())
             except (OSError, IOError):
                 pass
@@ -656,6 +656,7 @@ def stored_entries(knowledge: Any, scope: Dict[str, Any]) -> Optional[Dict[str, 
 def index_source(knowledge: Any, source: str, scope: Dict[str, Any], stored: Dict[str, Optional[list]]) -> None:
     """Store a file, the files of a folder or raw text, replacing outdated entries.
 
+    The ``.praisonignore`` and ``.gitignore`` of a folder count, as in ``Knowledge.index``.
     ``stored`` comes from ``stored_entries``. A source found there unchanged and
     complete is skipped; ``None`` marks one that this run has already handled.
     """
@@ -665,8 +666,16 @@ def index_source(knowledge: Any, source: str, scope: Dict[str, Any], stored: Dic
     root = os.path.abspath(source)
     for source_id in [s for s in stored if s.startswith(os.path.join(root, "")) and not os.path.exists(s)]:
         _delete_entries(knowledge, stored.pop(source_id))
-    paths = [os.path.join(folder, name) for folder, _, names in os.walk(root)
-             for name in names if name.lower().endswith(SUPPORTED_EXTENSIONS)]
+    ignored = IgnoreMatcher.from_directory(root).should_ignore
+    paths, left_out = [], []
+    for folder, _, names in os.walk(root):
+        for name in names:
+            path = os.path.join(folder, name)
+            if name.lower().endswith(SUPPORTED_EXTENSIONS):
+                (left_out if ignored(os.path.relpath(path, root)) else paths).append(path)
+    if any(stored.get(path) for path in left_out):
+        logger.warning("%s: files that its ignore files name are still in the knowledge store, from an earlier "
+                       "run or another source; clear the store if they should not be there", root)
     if not paths:
         logger.warning("No supported files found in directory: %s", root)
     for path in paths:
