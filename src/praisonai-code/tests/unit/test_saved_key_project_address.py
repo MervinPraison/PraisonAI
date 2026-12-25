@@ -55,12 +55,27 @@ def test_the_endpoint_of_another_provider_gets_no_saved_key_either(project, name
     assert os.environ["ANTHROPIC_API_KEY"] == "sk-saved"
 
 
-def test_the_own_address_of_each_provider_counts(project):
-    _save("anthropic")
-    _load(project, f"ANTHROPIC_BASE_URL={PROXY}\n")
+@pytest.mark.parametrize("provider, name", [
+    ("anthropic", "ANTHROPIC_BASE_URL"), ("groq", "GROQ_API_BASE"),
+    ("google", "GEMINI_API_BASE"), ("gemini", "GOOGLE_GEMINI_BASE_URL"),
+])
+def test_the_own_address_of_each_provider_counts(project, provider, name):
+    _save(provider)
+    _load(project, f"{name}={PROXY}\n")
     credentials.inject_credentials_into_env()
-    assert "ANTHROPIC_API_KEY" not in os.environ
-    assert not credentials.is_configured("anthropic/claude-sonnet-5-5")
+    assert f"{provider.upper()}_API_KEY" not in os.environ
+    assert not credentials.is_configured(f"{provider}/some-model")
+
+
+@pytest.mark.parametrize("provider, address", [
+    ("openai", "OPENAI_BASE_URL=https://api.openai.com/v1/"),
+    ("groq", "GROQ_API_BASE=https://api.groq.com/openai/v1"),
+])
+def test_the_usual_address_of_the_provider_is_no_other_server(project, provider, address):
+    _save(provider)
+    _load(project, address + "\n")
+    credentials.inject_credentials_into_env()
+    assert os.environ[f"{provider.upper()}_API_KEY"] == "sk-saved"
 
 
 def test_an_address_that_the_user_set_or_saved_gets_the_saved_key(project):

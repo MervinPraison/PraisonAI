@@ -12,6 +12,8 @@ from praisonai_code.llm.env import (
     DEFAULT_FALLBACK_MODEL,
     LLMEndpoint,
     _BASE_URL_VARS,
+    _DEFAULT_BASE,
+    _PROVIDER_MAP,
     _first_configured_provider,
     default_model_for_available_provider,  # noqa: F401 - kept for existing imports
     resolve_llm_endpoint,
@@ -27,8 +29,12 @@ def _project_address(credential, shared: tuple = ()) -> Optional[str]:
     import os
     from praisonai_code.cli.legacy.env_security import project_addresses
 
-    own = f"{credential.provider.upper().replace('-', '_')}_"
-    saved_for = (credential.base_url or "").rstrip("/")
+    if credential is None:
+        return None
+    provider = credential.provider.lower()
+    own = ("GOOGLE_", "GEMINI_") if provider in ("google", "gemini") else f"{provider.upper().replace('-', '_')}_"
+    default = _DEFAULT_BASE if provider == "openai" else _PROVIDER_MAP.get(f"{provider}/", ("", ""))[1]
+    saved_for = (credential.base_url or default).rstrip("/")
     for name, value in project_addresses.items():
         if (name.startswith(own) or name in shared) and os.environ.get(name) == value and (
                 value.rstrip("/") != saved_for):
@@ -43,11 +49,11 @@ def _project_address_hint(model: Optional[str] = None) -> Optional[str]:
         store = CredentialStore()
         for provider in store.list_providers():
             credential = store.get_credential(provider)
-            name = credential and (not wanted or provider.lower() in wanted) and _project_address(credential)
+            name = (not wanted or provider.lower() in wanted) and _project_address(credential)
             if name:
                 return (
                     f"The saved {provider} key is not used here, because this project's .env sets {name}. "
-                    f"Add the key for that server to the .env, or set {name} in your shell."
+                    f"Add the key for that server to the .env (any value if it needs none), or set {name} in your shell."
                 )
     except Exception:
         pass
