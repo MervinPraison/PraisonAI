@@ -436,8 +436,8 @@ def docs_stats(
         praisonai docs stats
         praisonai docs stats --group models --group tools
     """
-    from collections import Counter
     from praisonai.suite_runner import DocsSource
+    from praisonai.suite_runner.summary import print_stats
     
     docs = docs_path or _get_default_docs_path()
     
@@ -455,38 +455,7 @@ def docs_stats(
     
     items = source.discover()
     
-    # Calculate stats
-    group_counts = Counter(item.group for item in items)
-    runnable_by_group = Counter(item.group for item in items if item.runnable)
-    
-    # Agent-centric stats
-    agent_count = sum(1 for item in items if item.uses_agent)
-    agents_count = sum(1 for item in items if item.uses_agents)
-    workflow_count = sum(1 for item in items if item.uses_workflow)
-    
-    agent_by_group = Counter(item.group for item in items if item.uses_agent)
-    agents_by_group = Counter(item.group for item in items if item.uses_agents)
-    workflow_by_group = Counter(item.group for item in items if item.uses_workflow)
-    
-    typer.echo("\n📊 Documentation Code Block Statistics")
-    typer.echo(f"Path: {docs}")
-    typer.echo("=" * 80)
-    
-    typer.echo(f"\n{'Group':<20} {'Total':>8} {'Runnable':>10} {'Agent':>8} {'Agents':>8} {'Workflow':>10}")
-    typer.echo("-" * 80)
-    
-    for g in sorted(group_counts.keys()):
-        typer.echo(
-            f"{g:<20} {group_counts[g]:>8} {runnable_by_group[g]:>10} "
-            f"{agent_by_group[g]:>8} {agents_by_group[g]:>8} {workflow_by_group[g]:>10}"
-        )
-    
-    typer.echo("-" * 80)
-    typer.echo(
-        f"{'TOTAL':<20} {len(items):>8} {sum(1 for i in items if i.runnable):>10} "
-        f"{agent_count:>8} {agents_count:>8} {workflow_count:>10}"
-    )
-    typer.echo()
+    print_stats("Documentation Code Block Statistics", docs, items)
 
 
 @app.command("run-all")
