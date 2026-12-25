@@ -31,7 +31,7 @@ jest.mock('@ai-sdk/mistral', () => mockPackage('createMistral', 'mistral'), { vi
 // A package with a ready-made instance and no create function.
 jest.mock('@ai-sdk/cerebras', () => ({ cerebras: () => ({}) }), { virtual: true });
 jest.mock('@ai-sdk/amazon-bedrock', () => ({ createAmazonBedrock: (options: object) => Object.assign(() => ({}), { options }) }), { virtual: true });
-jest.mock('@aws-sdk/credential-providers', () => ({ fromNodeProviderChain: () => 'aws-sign-in' }), { virtual: true });
+jest.mock('@aws-sdk/credential-providers', () => ({ fromNodeProviderChain: () => 'aws-sign-in' }));
 jest.mock('@ai-sdk/google-vertex', () => mockPackage('createVertex', 'vertex'), { virtual: true });
 jest.mock('ai/package.json', () => ({
   get version() { return mockAIVersion ?? jest.requireActual('ai/package.json').version; },
@@ -362,7 +362,7 @@ describe('Amazon Bedrock', () => {
   it('names the package that a profile needs', async () => {
     process.env.AWS_PROFILE = 'work';
     jest.resetModules();
-    jest.doMock('@aws-sdk/credential-providers', () => { throw new Error("Cannot find module '@aws-sdk/credential-providers'"); }, { virtual: true });
+    jest.doMock('@aws-sdk/credential-providers', () => { throw new Error("Cannot find module '@aws-sdk/credential-providers'"); });
     const { createAISDKProvider: create } = await import('../../../src/llm/providers/ai-sdk/provider-map');
     await expect(create('bedrock')).rejects.toThrow('npm install @aws-sdk/credential-providers');
   });
