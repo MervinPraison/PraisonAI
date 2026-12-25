@@ -91,7 +91,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Vector Store | 9 | 2 | 577 |
 | ✅ Video | 4 | 1 | 157 |
 | ✅ Vision | 4 | 1 | 155 |
-| ✅ Voice | 1 | 2 | 523 |
+| ✅ Voice | 1 | 2 | 531 |
 | ✅ Web | 6 | 1 | 154 |
 | ✅ Workflows | 8 | 3 | 1009 |
 

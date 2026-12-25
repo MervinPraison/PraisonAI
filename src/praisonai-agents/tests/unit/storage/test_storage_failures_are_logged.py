@@ -12,7 +12,7 @@ from ..test_silent_except_ratchet import _silent_handlers
 
 
 def test_storage_has_no_silent_broad_handlers():
-    assert [h for h in _silent_handlers() if h.startswith("storage/")] == []
+    assert [h for h in _silent_handlers("storage") if h.startswith("storage/")] == []
 
 
 class _Conn:
