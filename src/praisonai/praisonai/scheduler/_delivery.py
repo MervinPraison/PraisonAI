@@ -12,6 +12,10 @@ without standing up the full gateway. It reuses:
   ``SqliteIdempotencyStore`` the gateway uses (issue #4541), so a job re-fired
   after a crash/restart is deduplicated across processes — not just in-process.
 
+The send itself uses the bot package's standalone senders, which need only the
+platform's credentials. A ``Bot`` can send only once it runs, which is the
+gateway's job.
+
 So a scheduled result is delivered with the same guarantees as the gateway's
 ``_deliver_scheduled_result``, but reachable from a few lines of Python / YAML /
 CLI. If the optional ``praisonai-bot`` package is not installed the helper logs
@@ -22,7 +26,10 @@ scheduled run itself is unaffected.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import logging
+import time
+from dataclasses import replace
 from typing import Any, Dict, Optional
 
 logger = logging.getLogger(__name__)
@@ -52,6 +59,25 @@ class _SingleChannelBotOS:
             if name.lower() == platform.lower():
                 return candidate
         return None
+
+
+class _DirectSender:
+    """What the router calls as the platform's bot: one standalone sender."""
+
+    def __init__(self, sender: Any, target: Any) -> None:
+        self._sender = sender
+        self._target = target
+
+    async def send_message(self, channel_id: str, text: str, **_: Any) -> bool:
+        # The target already names its chat, thread and account; the router
+        # only adds the home chat of a bare platform.
+        target = self._target
+        if not target.channel_id:
+            target = replace(target, channel_id=channel_id)
+        result = self._sender(target, text)
+        if inspect.isawaitable(result):  # plugin senders may be sync
+            result = await result
+        return result is not False
 
 
 def _text_digest(text: str) -> str:
@@ -90,6 +116,7 @@ class SchedulerDelivery:
         self._router: Any = None
         self._bot: Any = None
         self._unavailable = False
+        self._sent: set = set()
         # Resolved once; the target grammar does not change across runs. A
         # symbolic ``"origin"`` token is rewritten to the persisted concrete
         # origin target here so the rest of the path treats it like any other
@@ -184,9 +211,21 @@ class SchedulerDelivery:
         )
 
     def _needs_gateway_account(self) -> bool:
-        """Whether the target names an account other than the platform's default."""
+        """Whether the target names an account that only the gateway can send from."""
         account = (getattr(self._target, "account", None) or "").strip().lower()
-        return bool(account) and account != (self._target.channel or "").strip().lower()
+        if not account or account == (self._target.channel or "").strip().lower():
+            return False
+        return not self._sends_directly()
+
+    def _sends_directly(self) -> bool:
+        """Whether this process has a sender for the target and its credentials."""
+        try:
+            from praisonai_bot.scheduler._standalone_sender import can_send_directly
+        except ImportError:
+            return False
+        return can_send_directly(
+            self._target.channel or "", account=getattr(self._target, "account", None)
+        )
 
     @property
     def preview(self) -> str:
@@ -316,7 +355,7 @@ class SchedulerDelivery:
             return None
 
     def _ensure_router(self) -> bool:
-        """Lazily build the platform bot + router. Returns True on success."""
+        """Lazily build the direct sender + router. Returns True on success."""
         if self._router is not None:
             return True
         if self._unavailable or self._target is None:
@@ -367,8 +406,8 @@ class SchedulerDelivery:
             return False
 
         try:
-            from praisonai_bot.bots.bot import Bot
             from praisonai_bot.bots.delivery import DeliveryRouter
+            from praisonai_bot.scheduler._standalone_sender import resolve_standalone_sender
         except Exception as e:
             logger.warning(
                 "Scheduler delivery configured (deliver=%r) but 'praisonai-bot' "
@@ -381,7 +420,12 @@ class SchedulerDelivery:
             return False
 
         try:
-            self._bot = Bot(channel, enable_supervision=False)
+            sender = resolve_standalone_sender(
+                channel, account=getattr(self._target, "account", None)
+            )
+            if sender is None:
+                raise RuntimeError("only a running gateway can send to this platform")
+            self._bot = _DirectSender(sender, self._target)
             botos = _SingleChannelBotOS({channel: self._bot})
             self._router = DeliveryRouter(
                 botos, idempotency_store=self._build_idempotency_store()
@@ -404,12 +448,9 @@ class SchedulerDelivery:
         """
         try:
             from praisonai_bot.scheduler._handoff import hand_over
-            from praisonai_bot.scheduler._standalone_sender import can_send_directly
         except ImportError:
             return None
-        channel = self._target.channel or ""
-        account = getattr(self._target, "account", None)
-        if not channel or can_send_directly(channel, account=account):
+        if not self._target.channel or self._sends_directly():
             return None
         from praisonai._async_bridge import run_sync
 
@@ -422,7 +463,7 @@ class SchedulerDelivery:
     def deliver(self, text: str) -> bool:
         """Deliver ``text`` to the configured target.
 
-        Returns ``True`` if the router accepted the send, ``False`` otherwise
+        Returns ``True`` if the platform accepted the send, ``False`` otherwise
         (no target, package missing, resolution or send failure). Never raises:
         a delivery problem must not tear down the scheduler.
         """
@@ -437,6 +478,13 @@ class SchedulerDelivery:
         channel = self._target.channel or ""
         channel_id = self._target.channel_id or ""
         thread_id = self._target.thread_id or ""
+        if not channel_id:
+            # A platform's home chat, looked up as the standalone senders do.
+            from praisonai_bot.scheduler._standalone_sender import _resolve_chat_id
+
+            channel_id = _resolve_chat_id(
+                self._target, channel.lower(), f"{channel.upper()}_HOME_CHANNEL"
+            )
         # Prefer an explicit "platform:channel_id[:thread_id]" target; fall back
         # to the bare platform token so the router resolves its home channel.
         # The router now preserves the thread segment end-to-end, so a thread
@@ -450,10 +498,12 @@ class SchedulerDelivery:
         # Fold the thread into the dedup key so two threads in the same chat do
         # not collapse to one idempotency entry (which would drop the second
         # thread's message as a duplicate).
-        idem = (
-            f"sched:{self._job_id}:{channel}:{channel_id}:{thread_id}:"
-            f"{_text_digest(text)}"
-        )
+        digest = _text_digest(text)
+        idem = f"sched:{self._job_id}:{channel}:{channel_id}:{thread_id}:{digest}"
+        # The key stops a restarted scheduler from repeating what it sent before.
+        # A later run of this one that has the same answer is a new message.
+        if digest in self._sent:
+            idem = f"{idem}:{time.time()}"
 
         try:
             from praisonai._async_bridge import run_sync
@@ -468,6 +518,7 @@ class SchedulerDelivery:
             return False
 
         if delivered:
+            self._sent.add(digest)
             logger.info("Scheduler delivered result to %s", route)
         else:
             logger.error("Scheduler failed to deliver result to %s", route)
