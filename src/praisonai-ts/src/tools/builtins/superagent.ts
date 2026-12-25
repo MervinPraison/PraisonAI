@@ -7,6 +7,8 @@
 
 import type { ToolMetadata, PraisonTool, ToolExecutionContext } from '../registry/types';
 import { MissingDependencyError, MissingEnvVarError } from '../registry/types';
+import { isMissingPackage } from '../../utils/optional-import';
+import { resolveDefaultModel } from '../../llm/default-model';
 
 export const SUPERAGENT_METADATA: ToolMetadata = {
   id: 'superagent',
@@ -49,6 +51,14 @@ export interface GuardResult {
 // Redact types
 export interface RedactConfig {
   entities?: string[];
+  /**
+   * The model that finds what to remove, as `provider/model`. The text goes to that
+   * provider, with the key in its environment variable. Default: the model an Agent
+   * without `llm` uses.
+   */
+  model?: string;
+  /** `true` writes the sentence anew instead of putting marks in it. */
+  rewrite?: boolean;
 }
 
 export interface RedactInput {
@@ -57,10 +67,11 @@ export interface RedactInput {
 
 export interface RedactResult {
   redactedText: string;
+  /** What was removed: `type` is a short description, such as "Email address redacted". */
   entities: Array<{
     type: string;
-    original: string;
-    replacement: string;
+    original?: string;
+    replacement?: string;
   }>;
 }
 
@@ -76,6 +87,7 @@ export interface VerifyInput {
 
 export interface VerifyResult {
   verified: boolean;
+  /** The share of the statements in the claim that the sources support, 0 to 1. */
   confidence: number;
   evidence: string[];
 }
@@ -92,7 +104,8 @@ async function loadSuperagentPackage() {
   try {
     // @ts-ignore - Optional dependency
     return await import('@superagent-ai/ai-sdk');
-  } catch {
+  } catch (error) {
+    if (!isMissingPackage(error, SUPERAGENT_METADATA.packageName)) throw error;
     throw new MissingDependencyError(
       SUPERAGENT_METADATA.id,
       SUPERAGENT_METADATA.packageName,
@@ -101,6 +114,22 @@ async function loadSuperagentPackage() {
       SUPERAGENT_METADATA.docsSlug
     );
   }
+}
+
+/** What a tool of the package answers, or an error when this version of it has no such tool. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function callPackage(name: 'redact' | 'verify', config: object, input: object): Promise<any> {
+  const make = (await loadSuperagentPackage() as Record<string, unknown>)[name];
+  if (typeof make !== 'function') {
+    throw new Error(`The installed ${SUPERAGENT_METADATA.packageName} has no "${name}" function, so tools.${name}() cannot work with it.`);
+  }
+  return make(config).execute(input, { toolCallId: name, messages: [] });
+}
+
+/** `openai/gpt-...`: the package wants the provider in front, and knows Gemini as `google`. */
+function redactModel(): string {
+  const model = resolveDefaultModel();
+  return model.includes('/') ? model.replace(/^gemini\//, 'google/') : `openai/${model}`;
 }
 
 /**
@@ -153,24 +182,18 @@ export function superagentRedact(config?: RedactConfig): PraisonTool<RedactInput
       },
       required: ['text'],
     },
-    execute: async (input: RedactInput, context?: ToolExecutionContext): Promise<RedactResult> => {
-      const pkg = await loadSuperagentPackage();
-      const redactFn = (pkg as Record<string, unknown>).redact;
-      
-      if (redactFn && typeof redactFn === 'function') {
-        const tool = redactFn(config);
-        if (tool && typeof tool.execute === 'function') {
-          return await tool.execute(input);
-        }
-      }
-      
-      return { redactedText: input.text, entities: [] };
+    execute: async ({ text }: RedactInput): Promise<RedactResult> => {
+      const answer = await callPackage('redact', { ...config, model: config?.model ?? redactModel() }, { text });
+      const redactedText = answer?.redacted ?? answer?.choices?.[0]?.message?.content; // the second in 0.0.1 and 0.0.2
+      if (typeof redactedText !== 'string') throw new Error('Superagent answered without the redacted text');
+      return { redactedText, entities: (answer.findings ?? []).map((type: string) => ({ type })) };
     },
   };
 }
 
 /**
- * Create a Superagent Verify tool
+ * Create a Superagent Verify tool. It needs version 0.0.1 or 0.0.2 of the package:
+ * 0.0.3 has no `verify`, and the tool then fails with an error that says so.
  */
 export function superagentVerify(config?: VerifyConfig): PraisonTool<VerifyInput, VerifyResult> {
   return {
@@ -191,18 +214,19 @@ export function superagentVerify(config?: VerifyConfig): PraisonTool<VerifyInput
       },
       required: ['claim', 'sources'],
     },
-    execute: async (input: VerifyInput, context?: ToolExecutionContext): Promise<VerifyResult> => {
-      const pkg = await loadSuperagentPackage();
-      const verifyFn = (pkg as Record<string, unknown>).verify;
-      
-      if (verifyFn && typeof verifyFn === 'function') {
-        const tool = verifyFn(config);
-        if (tool && typeof tool.execute === 'function') {
-          return await tool.execute(input);
-        }
-      }
-      
-      return { verified: false, confidence: 0, evidence: [] };
+    execute: async ({ claim, sources }: VerifyInput): Promise<VerifyResult> => {
+      const answer = await callPackage('verify', config ?? {}, {
+        text: claim,
+        sources: sources.map((content, index) => ({ name: `Source ${index + 1}`, content })),
+      });
+      const claims: Array<{ verdict: boolean; evidence: string }> | undefined = answer?.choices?.[0]?.message?.content?.claims;
+      if (!Array.isArray(claims)) throw new Error('Superagent answered without a verdict');
+      const supported = claims.filter(({ verdict }) => verdict).length;
+      return {
+        verified: claims.length > 0 && supported === claims.length,
+        confidence: claims.length > 0 ? supported / claims.length : 0,
+        evidence: claims.map(({ evidence }) => evidence),
+      };
     },
   };
 }

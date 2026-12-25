@@ -387,13 +387,17 @@ def _coerce_value(value, annotation, *, strict_model=False):
                 if not strict_model:
                     return original
                 raise _ToolArgumentError(f"Invalid {container.__name__} argument: {e}") from e
-        if container is dict and isinstance(value, dict) and len(args) == 2 and args[0] is str:
+        if isinstance(value, dict) and len(args) == 2 and args[0] is str and container in (
+                dict, cabc.Mapping, cabc.MutableMapping):
             # JSON object keys are already strings. Apply the same recursive
             # conversion and model validation as for list elements.
-            return {
+            items = {
                 key: _coerce_value(item, args[1], strict_model=strict_model)
                 for key, item in value.items()
             }
+            if container is not dict and all(items[key] is value[key] for key in value):
+                return value  # unchanged, so another union member may still convert it
+            return items
         if isinstance(value, dict) and dataclasses.is_dataclass(container):
             hints = typing.get_type_hints(container)
             return container(**{k: _coerce_value(v, hints[k], strict_model=strict_model) if k in hints else v
@@ -409,6 +413,11 @@ def _coerce_value(value, annotation, *, strict_model=False):
                 return container(items)
             if container is list and args:
                 return [_coerce_value(v, args[0], strict_model=strict_model) for v in value]
+            # The tool schema gives these the same item type as ``list``.
+            if args and isinstance(value, list) and container in (
+                    cabc.Sequence, cabc.MutableSequence, cabc.Collection, cabc.Iterable):
+                items = [_coerce_value(v, args[0], strict_model=strict_model) for v in value]
+                return value if all(a is b for a, b in zip(items, value)) else items
         # Keep parsed JSON only if it matches the container (e.g. bare ``list``).
         return value if isinstance(value, container) else original
     except _ToolArgumentError:
@@ -717,6 +726,11 @@ def format_tool_result_messages(
     return [tool_message, followup_message]
 
 
+# The text of a media-only tool reply: while the media is attached, and in later turns.
+MEDIA_ATTACHED_NOTE = "[tool returned media; see attached content]"
+MEDIA_DROPPED_NOTE = "[tool returned media; not kept in history]"
+
+
 def build_tool_result_message_pair(
     result: Any,
     tool_call_id: str,
@@ -767,7 +781,7 @@ def build_tool_result_message_pair(
         return None
 
     text_summary = "\n".join(c for c in text_summary_chunks if c).strip()
-    tool_text = text_fallback or text_summary or "[tool returned media; see attached content]"
+    tool_text = text_fallback or text_summary or MEDIA_ATTACHED_NOTE
 
     tool_message = {
         "role": "tool",
@@ -891,15 +905,15 @@ class ToolExecutionMixin:
 
     def _resolve_tool_names(self, tool_names):
         """Resolve tool names via the canonical resolver chain."""
-        from ..tools.resolver import resolve_tool_names
+        from ..tools import resolver  # the package first: see _lazy._import_module
 
-        return resolve_tool_names(tool_names)
+        return resolver.resolve_tool_names(tool_names)
 
     def _resolve_tools_list(self, tools):
         """Resolve any tool-name strings inside a mixed ``tools=`` list."""
-        from ..tools.resolver import resolve_tools_list
+        from ..tools import resolver
 
-        return resolve_tools_list(tools)
+        return resolver.resolve_tools_list(tools)
 
     @staticmethod
     def _tool_name_for_plugin_merge(tool):
@@ -1872,17 +1886,14 @@ class ToolExecutionMixin:
 
         blocked_result = None
         try:
-            # Check for steering messages before tool execution
+            # A high-priority steering note stops the call and is answered as its result
             _refusal = None
-            if hasattr(self, '_check_steering_messages'):
+            if hasattr(self, '_take_interrupting_note'):
                 try:
-                    steering_msg = self._check_steering_messages()
+                    steering_msg = self._take_interrupting_note()
                     if steering_msg:
-                        # Check if steering message indicates interruption priority
-                        # (SteeringMixin formats HIGH/URGENT as "[URGENT USER GUIDANCE]" and INTERRUPT as "[INTERRUPT USER GUIDANCE]")
-                        if "[URGENT USER GUIDANCE]" in steering_msg or "[INTERRUPT USER GUIDANCE]" in steering_msg:
-                            logger.info(f"Tool {function_name} execution interrupted by high-priority steering")
-                            _refusal = f"Tool execution interrupted by user guidance: {steering_msg}"
+                        logger.info(f"Tool {function_name} execution interrupted by high-priority steering")
+                        _refusal = f"Tool execution interrupted by user guidance: {steering_msg}"
                 except Exception as e:
                     logger.warning(f"Steering check failed, continuing with tool execution: {e}")
             if _refusal is not None:

@@ -5,6 +5,7 @@
 
 import { CostTracker, createCostTracker, MODEL_PRICING, formatCost, type SessionStats } from '../features/cost-tracker';
 import { cliPath, readJson, updateJson } from '../runtime/local-store';
+import { fail } from '../output/errors';
 import { printPlainHelp } from '../output/help';
 import { FALLBACK_DEFAULT_MODEL } from '../../llm/default-model';
 
@@ -64,8 +65,7 @@ async function handleAdd(args: string[], options: Record<string, unknown>, isJso
   const outputTokens = parseInt(args[2] || '0');
 
   if (isNaN(inputTokens) || isNaN(outputTokens)) {
-    console.error('Error: Invalid token counts');
-    process.exit(1);
+    fail('Invalid token counts', isJson);
   }
 
   const request = await updateJson<{ stats?: SessionStats }, ReturnType<CostTracker['addUsage']>>(file(), {}, (saved) => {
@@ -99,11 +99,12 @@ async function handlePricing(args: string[], isJson: boolean): Promise<void> {
   const model = args[0];
 
   if (model) {
-    const pricing = MODEL_PRICING[model] || MODEL_PRICING['default'];
+    const known = Object.prototype.hasOwnProperty.call(MODEL_PRICING, model);
+    const pricing = known ? MODEL_PRICING[model] : MODEL_PRICING['default'];
     if (isJson) {
-      console.log(JSON.stringify({ success: true, model, pricing }, null, 2));
+      console.log(JSON.stringify({ success: true, model, known, pricing }, null, 2));
     } else {
-      console.log(`Pricing for ${model}:`);
+      console.log(known ? `Pricing for ${model}:` : `${model} is not in the price list. This price is used instead:`);
       console.log(`  Input: $${pricing.inputCostPer1k}/1K tokens`);
       console.log(`  Output: $${pricing.outputCostPer1k}/1K tokens`);
     }

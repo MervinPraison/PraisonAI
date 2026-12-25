@@ -5,10 +5,11 @@
  * PRAISONAI_HOME); with `--db` or PRAISONAI_DB conversations and lists go to that
  * database. Every function here either has written its data when it returns, or throws.
  */
-import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import type { DbAdapter, DbMessage, DbSession } from '../../db/types';
+import { SessionFileStore } from '../../session/file-store';
+import { redactText } from '../../observability/redact';
 import { getDataDir } from '../../utils/data-dir';
 import { randomUUID } from '../../utils/uuid';
 import { ENV_VARS } from '../spec/cli-spec';
@@ -26,86 +27,8 @@ export function cliPath(...names: string[]): string {
 export type CliStore = Pick<DbAdapter,
   'createSession' | 'getSession' | 'listSessions' | 'deleteSession' | 'saveMessage' | 'getMessages'>;
 
-/**
- * One file per conversation: a line for the session, then a line per message.
- * Adding is a single append, so commands that run at the same time keep each
- * other's lines.
- */
-export class FileStore implements CliStore {
-  constructor(private readonly dir: string = cliPath('sessions')) {}
-
-  private fileOf(id: string): string {
-    if (!id) throw new Error('A session needs an id.');
-    return path.join(this.dir, `${encodeURIComponent(id).replace(/\*/g, '%2A')}.jsonl`);
-  }
-
-  private read(file: string): { session: DbSession; messages: DbMessage[] } | null {
-    let text: string;
-    try {
-      text = fs.readFileSync(file, 'utf8');
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
-      throw error;
-    }
-    let session: DbSession | undefined;
-    const messages: DbMessage[] = [];
-    text.split('\n').forEach((line, index) => {
-      if (!line.trim()) return;
-      let entry: { session?: DbSession; message?: DbMessage };
-      try {
-        entry = JSON.parse(line);
-      } catch {
-        throw new Error(`${file}, line ${index + 1} is not valid JSON. Repair or remove that line.`);
-      }
-      if (entry.session) session = entry.session;
-      if (entry.message) messages.push(entry.message);
-    });
-    if (!session) return null;
-    return { session: { ...session, updatedAt: messages[messages.length - 1]?.createdAt ?? session.updatedAt }, messages };
-  }
-
-  private append(id: string, entry: { session: DbSession } | { message: DbMessage }): void {
-    fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 });
-    fs.appendFileSync(this.fileOf(id), `${JSON.stringify(entry)}\n`, { mode: 0o600 });
-  }
-
-  async createSession(session: DbSession): Promise<void> {
-    this.append(session.id, { session });
-  }
-
-  async getSession(id: string): Promise<DbSession | null> {
-    return this.read(this.fileOf(id))?.session ?? null;
-  }
-
-  async listSessions(limit = 100, offset = 0): Promise<DbSession[]> {
-    let names: string[];
-    try {
-      names = fs.readdirSync(this.dir);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
-      throw error;
-    }
-    return names
-      .filter((name) => name.endsWith('.jsonl'))
-      .map((name) => this.read(path.join(this.dir, name))?.session)
-      .filter((session): session is DbSession => session !== undefined)
-      .sort((a, b) => a.createdAt - b.createdAt)
-      .slice(offset, offset + limit);
-  }
-
-  async deleteSession(id: string): Promise<void> {
-    fs.rmSync(this.fileOf(id), { force: true });
-  }
-
-  async saveMessage(message: DbMessage): Promise<void> {
-    this.append(message.sessionId, { message });
-  }
-
-  async getMessages(id: string, limit?: number): Promise<DbMessage[]> {
-    const messages = this.read(this.fileOf(id))?.messages ?? [];
-    return limit ? messages.slice(-limit) : messages;
-  }
-}
+/** The conversations in the CLI's own folder, which agents with a `sessionId` and no `db` use as well. */
+export class FileStore extends SessionFileStore implements CliStore {}
 
 export interface OpenStore {
   store: CliStore;
@@ -125,7 +48,7 @@ export async function openStore(options: { db?: unknown }): Promise<OpenStore> {
   if (/^:?memory:?$|:memory:/.test(url) || url === 'sqlite:') {
     throw new Error(`${url} is lost when this command ends. Use sqlite:./data.db, or leave out --db.`);
   }
-  return { store: db(url), place: url };
+  return { store: db(url), place: redactText(url) };
 }
 
 export type ListType = 'memory' | 'knowledge' | 'vector';

@@ -3,10 +3,10 @@
  * Persistent memory using JSONL files with lockfile support for concurrent access
  */
 
-import { MemoryEntry, MemoryConfig, SearchResult, EmbeddingProvider } from './memory';
+import { embedOnce, MemoryEntry, MemoryConfig, SearchResult, EmbeddingProvider } from './memory';
 import type { EntrySearch } from '../search/entries';
 
-export interface FileMemoryConfig extends MemoryConfig {
+export interface FileMemoryConfig extends Omit<MemoryConfig, 'hooks'> {
   filePath: string;
   compactionThreshold?: number;
   autoCompact?: boolean;
@@ -33,6 +33,7 @@ export class FileMemory {
   private initPromise?: Promise<void>;
   private writeQueue: Promise<void> = Promise.resolve();
   private appendNeedsSeparator: boolean = false;
+  private folderMade: boolean = false;
 
   constructor(config: FileMemoryConfig) {
     this.filePath = config.filePath;
@@ -129,9 +130,8 @@ export class FileMemory {
       metadata
     };
 
-    if (this.embeddingProvider) {
-      entry.embedding = await this.embeddingProvider.embed(content);
-    }
+    const provider = this.embeddingProvider;
+    if (provider) entry.embedding = await embedOnce(provider, (text) => provider.embed(text), content);
 
     this.entries.set(id, entry);
     const evicted = this.evictOldest();
@@ -209,6 +209,7 @@ export class FileMemory {
     await this.initialize();
 
     const fs = await import('fs/promises');
+    await this.makeFolder();
     await fs.writeFile(this.filePath, '');
     this.entries.clear();
   }
@@ -283,12 +284,21 @@ export class FileMemory {
       // A failed append may have left an unfinished JSONL line.
       const separator = this.appendNeedsSeparator ? '\n' : '';
       this.appendNeedsSeparator = true;
+      await this.makeFolder();
       await fs.appendFile(this.filePath, separator + lines);
       this.appendNeedsSeparator = false;
     });
     // Report this write's error to its caller without blocking later writes.
     this.writeQueue = write.catch(() => {});
     await write;
+  }
+
+  /** A path in a folder that is not there yet is fine, as for a database file. */
+  private async makeFolder(): Promise<void> {
+    if (this.folderMade) return;
+    const [fs, path] = await Promise.all([import('fs/promises'), import('path')]);
+    await fs.mkdir(path.dirname(this.filePath), { recursive: true });
+    this.folderMade = true;
   }
 
   private generateId(): string {

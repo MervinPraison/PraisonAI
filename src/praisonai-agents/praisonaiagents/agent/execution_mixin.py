@@ -6,7 +6,6 @@ and server endpoints. Extracted from agent.py for maintainability.
 """
 
 import time
-import json
 from praisonaiagents._logging import get_logger
 import inspect
 from functools import partial
@@ -1208,11 +1207,10 @@ Write the complete compiled report:"""
                 
                 # chat() has no timeout param: enforce it via cooperative
                 # cancellation (cancel_token), unless the caller supplied one.
+                from .chat_mixin import _cut_by_limit, _emptied, _last_turn, _record_turns, _TurnCancelToken
                 timeout = kwargs.pop('timeout', None)
                 cancel = None
                 if timeout is not None and timeout > 0 and kwargs.get('cancel_token') is None:
-                    from .chat_mixin import _TurnCancelToken
-
                     # Still honour stop requests on the agent's own controller
                     inner = self._turn_cancel_token(
                         getattr(self, "interrupt_controller", None), explicit=False
@@ -1222,7 +1220,8 @@ Write the complete compiled report:"""
 
                 # Use chat() — all tools, approval, doom-loop per-tool work
                 try:
-                    response = self.chat(prompt, **kwargs)
+                    with _record_turns() as turns:
+                        response = self.chat(prompt, **kwargs)
                 except InterruptedError:
                     if cancel is None or cancel.reason != "timeout":
                         raise
@@ -1231,13 +1230,18 @@ Write the complete compiled report:"""
                     if cancel is not None and inner is not None:
                         inner.close()
                 response_str = str(response) if response else ""
+                turn = _last_turn(turns, self)
                 # The LLM tool loop returns this text (LiteLLM) or nothing
                 # (native) when the timeout stops it, so the run did not finish.
+                # An answer that the guardrail emptied is still an answer.
                 if (
                     cancel is not None
                     and cancel.is_set()
                     and cancel.reason == "timeout"
-                    and (not response_str or response_str.startswith("Task interrupted: timeout"))
+                    and not _emptied(turn, response)
+                    and (not response_str or (
+                        _cut_by_limit(turns, self, response) if turn
+                        else response_str.startswith("Task interrupted: timeout")))
                 ):
                     return self._caller_mode_timeout_result(start_time, started_at)
                 
@@ -1849,9 +1853,9 @@ Write the complete compiled report:"""
                     _loop_detection.record_tool_outcome(
                         _ld_history, function_name, arguments, _result, _ld_config
                     )
-            # Sync parity: a successful tool is progress, not a doom loop.
+            # A successful tool is progress, not a doom loop, also when it returns None.
             tracker = getattr(self, '_doom_loop_tracker', None)
-            if tracker is not None and _result is not None and not (
+            if tracker is not None and not (
                 isinstance(_result, dict) and _result.get("error")
             ):
                 tracker.mark_progress(f"tool:{function_name}")
@@ -2802,21 +2806,9 @@ Write the complete compiled report:"""
                         return _swap_in_model_facing(
                             result, {"override": _model_facing_override, "annotations": _model_facing_annotations})
 
-                # Ensure result is JSON serializable
+                # Raw, as on the sync path: each loop encodes it once for the model.
                 logger.debug("Raw result from tool: %s", result)
-                if result is None:
-                    return {"result": None}
-                from ..tools.call_executor import DeferredToolResult
-                if isinstance(result, DeferredToolResult):
-                    return result  # the loop registers it; as on the sync path (F-12)
-                if _normalize_multimodal_result(result) is not None:
-                    return result  # the message builder reads its parts
-                try:
-                    json.dumps(result)  # Test serialization
-                    return result
-                except TypeError:
-                    logger.warning(f"Result not JSON serializable, converting to string: {result}")
-                    return {"result": str(result)}
+                return result
 
             except Exception as e:
                 logger.error(f"Error executing {function_name}: {str(e)}", exc_info=True)

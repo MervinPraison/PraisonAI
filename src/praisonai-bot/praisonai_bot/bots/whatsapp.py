@@ -55,7 +55,7 @@ from ._ack import AckReactor
 from ._outbound_resilience import OutboundResilienceMixin
 from ._channel_access import user_key, warn_if_nobody_matches
 from ._unknown_user import is_open_channel_sender_allowed, is_web_sender_allowed
-from ._whatsapp_web_adapter import jid_text
+from ._whatsapp_web_adapter import jid_text, undump_jid
 
 logger = logging.getLogger(__name__)
 
@@ -156,6 +156,8 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
     """
 
     _outbound_platform = "whatsapp"
+    #: Reads a chat id that an older version stored (see the gateway's scheduled delivery).
+    read_stored_channel_id = staticmethod(undump_jid)
 
     def __init__(
         self,
@@ -220,7 +222,9 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         from ._session import build_session_manager
         self._session_mgr = build_session_manager(
             self.config,
-            platform="whatsapp"
+            platform="whatsapp",
+            opened=self._mode == "web" and bool(
+                respond_to_all or self._allowed_numbers or self._allowed_groups),
         )
         self._message_handlers: List[Callable] = []
         self._runner: Any = None

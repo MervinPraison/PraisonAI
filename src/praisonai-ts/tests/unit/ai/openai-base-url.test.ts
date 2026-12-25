@@ -61,6 +61,17 @@ describe('OPENAI_BASE_URL', () => {
     await expect(generateSpeech({ model: 'tts-1', text: 'hi' })).rejects.toThrow('OPENAI_API_KEY');
   });
 
+  it('is not used by generateImage() for the models of another provider', async () => {
+    jest.doMock('@ai-sdk/fal', () => ({
+      createFal: (settings: object) => jest.requireActual('@ai-sdk/openai-compatible')
+        .createOpenAICompatible({ name: 'fal', apiKey: 'fal-key', baseURL: url.replace('/v1', '/fal'), ...settings }),
+    }), { virtual: true });
+    await generateImage({ model: 'fal/fal-ai/flux/dev', prompt: 'a fox', maxRetries: 0 }).catch(() => { /* The answer holds no picture. */ });
+    expect(requests).toEqual([expect.objectContaining({ path: '/fal/images/generations', key: 'Bearer fal-key' })]);
+    expect(JSON.parse(String(requests[0].body))).toMatchObject({ model: 'fal-ai/flux/dev', prompt: 'a fox' });
+    jest.dontMock('@ai-sdk/fal');
+  });
+
   /** `@ai-sdk/openai` for ai 4: its ready-made provider only knows api.openai.com. */
   function asInAI4() {
     jest.resetModules();

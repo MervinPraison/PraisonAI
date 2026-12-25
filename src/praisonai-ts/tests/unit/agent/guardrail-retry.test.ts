@@ -3,9 +3,8 @@
  *
  * Before this, a blocking guardrail simply threw: TypeScript had no way to hand
  * the rejection back to the model. Now the reason is appended to the same
- * conversation and the turn is re-run, bounded by `maxGuardrailRetries`, which
- * defaults to 0 so existing behaviour -- including the exact error text -- is
- * unchanged unless a caller asks for retries.
+ * conversation and the turn is re-run, bounded by `maxGuardrailRetries`: 3 by
+ * default, as in Python. 0 throws on the first rejection, with the same error text.
  *
  * These tests observe the retry through the guardrail itself: counting its
  * calls proves that the turn ran again.
@@ -78,9 +77,9 @@ describe('guardrail retry', () => {
     expect(seen.length).toBe(3);
   });
 
-  it('control: the default is no retry, and the error text is unchanged', async () => {
+  it('control: 0 means no retry, and the error text is unchanged', async () => {
     const seen: string[] = [];
-    const agent = new Agent({ instructions: 'x', guardrails: rejectFirst(99, seen) });
+    const agent = new Agent({ instructions: 'x', guardrails: rejectFirst(99, seen), maxGuardrailRetries: 0 });
 
     await expect(agent.chat('q')).rejects.toThrow(/guardrail .* blocked the response: needs a postcode/);
     expect(seen.length).toBe(1);

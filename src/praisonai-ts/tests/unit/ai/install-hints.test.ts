@@ -1,11 +1,13 @@
 /** Install commands name only packages we know, never what the caller typed. */
 import { getModel } from '../../../src/ai/models';
+import { generateImage } from '../../../src/ai/generate-image';
 import { generateText } from '../../../src/ai/generate-text';
 import { AudioAgent } from '../../../src/agent/audio';
 import { execute } from '../../../src/cli/commands/llm';
 
 jest.mock('@ai-sdk/openai', () => { throw new Error("Cannot find module '@ai-sdk/openai'"); });
 jest.mock('@ai-sdk/anthropic', () => { throw new Error("Cannot find module '@ai-sdk/anthropic'"); });
+jest.mock('@ai-sdk/cohere', () => ({ createCohere: () => () => ({}) }), { virtual: true });
 
 const messageOf = (call: Promise<unknown>) => call.then(() => 'no error', (error: Error) => error.message);
 
@@ -22,12 +24,20 @@ describe('install hints', () => {
     expect(unknown).not.toContain('npm install');
   });
 
+  it('generateImage', async () => {
+    const draw = (model: string) => messageOf(generateImage({ model, prompt: 'a fox' }));
+    expect(await draw('fal/fal-ai/flux/dev')).toMatch(/'fal'.*npm install .*@ai-sdk\/fal/);
+    expect(await draw('not-a-provider/x')).toContain("Provider 'not-a-provider' is not supported");
+    expect(await draw('cohere/x')).toContain("'cohere': it offers no image models");
+  });
+
   it('AudioAgent', async () => {
-    // gpt-audio-1.5, the default, speaks without the AI SDK.
-    const speak = (provider: string) => messageOf(new AudioAgent({ provider: provider as any, model: 'tts-1' }).speak('hi'));
+    // OpenAI needs no AI SDK.
+    const speak = (provider: string) => messageOf(new AudioAgent({ provider: provider as any }).speak('hi'));
     const transcribe = (provider: string) => messageOf(new AudioAgent({ provider: provider as any }).transcribe(Buffer.from('x')));
-    expect(await speak('openai')).toContain('Install it with: npm install ai @ai-sdk/openai');
-    expect(await transcribe('openai')).toContain('Install it with: npm install ai @ai-sdk/openai');
+    expect(await speak('deepgram')).toContain('Install it with: npm install ai @ai-sdk/deepgram');
+    expect(await transcribe('groq')).toContain('Install it with: npm install ai @ai-sdk/groq');
+    expect(await transcribe('not-a-provider')).not.toContain('npm install');
   });
 
   it('llm validate offers no command for a package that is not on npm', async () => {

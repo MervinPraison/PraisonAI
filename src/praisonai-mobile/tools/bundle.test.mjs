@@ -26,6 +26,7 @@ import {
   classifyBareImports,
   FORBIDDEN_BUILTINS,
   SHELL_BUDGET_BYTES,
+  ENGINE_BUDGET_BYTES,
   LAZY_BUDGET_BYTES,
   isShippable,
 } from "./bundle.mjs";
@@ -172,8 +173,9 @@ test("a chunk behind an import() is charged to the LAZY budget, not the shell", 
   // larger than the shell is allowed to be, and that is fine because nobody
   // pays for it before first paint. One budget could not say this.
   const { runSplit } = await fixture({
-    "main.js": "export const load = () => import('./big.js');\n",
-    "big.js": blob((SHELL_BUDGET_BYTES + LAZY_BUDGET_BYTES) / 2),
+    "main.js": "export const load = () => import('./big.js');\nexport const more = () => import('./other.js');\n",
+    "big.js": blob(SHELL_BUDGET_BYTES / 2 + 50 * 1024),
+    "other.js": blob(SHELL_BUDGET_BYTES / 2 + 50 * 1024),
   });
   const report = await runSplit();
   assert.ok(report.shellBytes < SHELL_BUDGET_BYTES, `shell is ${report.shellBytes}`);
@@ -194,6 +196,30 @@ test("the same chunk imported STATICALLY lands in the shell and fails", async ()
   assert.ok(report.shellBytes > SHELL_BUDGET_BYTES);
   assert.equal(report.lazyBytes, 0, "nothing is lazy when nothing is behind an import()");
   assert.ok(report.problems.some((p) => /shell budget/.test(p)), report.problems.join("\n"));
+});
+
+test("one import() that fetches more than the ENGINE budget fails, also through its static imports", async () => {
+  const { runSplit } = await fixture({
+    "main.js": "export const load = () => import('./engine.js');\nexport const also = () => import('./part.js');\n",
+    "engine.js": `import { blob as part } from './part.js';\n${blob(ENGINE_BUDGET_BYTES / 2 + 1024)}export const both = part;\n`,
+    "part.js": blob(ENGINE_BUDGET_BYTES / 2 + 1024),
+  });
+  const report = await runSplit();
+  assert.ok(report.engineBytes > ENGINE_BUDGET_BYTES);
+  assert.ok(report.lazyBytes < LAZY_BUDGET_BYTES, "the sum is fine");
+  assert.ok(report.problems.some((p) => /engine budget/.test(p)), report.problems.join("\n"));
+});
+
+test("what a lazy chunk imports lazily is not part of the wait", async () => {
+  const { runSplit } = await fixture({
+    "main.js": "export const load = () => import('./engine.js');\n",
+    "engine.js": `${blob(ENGINE_BUDGET_BYTES / 2)}export const more = () => import('./feature.js');\n`,
+    "feature.js": blob(ENGINE_BUDGET_BYTES / 2 + 1024),
+  });
+  const report = await runSplit();
+  assert.ok(report.engineBytes < ENGINE_BUDGET_BYTES);
+  assert.ok(report.lazyBytes > ENGINE_BUDGET_BYTES);
+  assert.deepEqual(report.problems, [], report.problems.join("\n"));
 });
 
 test("lazy chunks over the LAZY allowance fail the build", async () => {

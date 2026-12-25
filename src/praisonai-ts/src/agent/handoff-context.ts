@@ -16,7 +16,7 @@
  *                                 -> `currentHandoffChain` / `runWithHandoffChain`
  */
 
-import { estimateMessageTokens } from '../context/policy';
+import { estimateMessageTokens } from '../context/token-estimate';
 import { createAsyncStore, type AsyncStore } from './run-scope';
 
 // ============================================================================
