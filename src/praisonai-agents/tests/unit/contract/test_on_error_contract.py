@@ -3,6 +3,8 @@
 It gets the turn's error, with the provider's error already set as the cause.
 """
 
+from functools import partial
+
 import pytest
 
 from praisonaiagents.agent.retry_utils import RetryBackoffConfig
@@ -52,3 +54,20 @@ def test_on_error_is_called_once_when_the_request_after_a_tool_fails(server, mon
     seen = _calls(agent)
     faults._turn(agent, mode, faults._after_tool(faults._status(503)), "go")
     assert seen == [(agent._last_error, 503)]
+
+
+@pytest.mark.parametrize("fault", [faults._always(faults._status(500)), faults._after_tool(faults._status(503))],
+                         ids=["first_request", "after_a_tool"])
+@pytest.mark.parametrize("retry", [POLICY, False], ids=["retry", "no_retry"])
+@pytest.mark.parametrize("route", ["native_chat", "native_responses"])
+def test_on_error_is_called_once_for_achat_with_stream(server, monkeypatch, route, retry, fault):  # noqa: F811
+    """The streaming client only logs the provider's error, so there may be no cause here."""
+    def lookup(query: str) -> str:
+        """Look something up."""
+        return "found it"
+
+    agent = faults._agent(route, server, monkeypatch, fallbacks=False, retry=retry, tools=[lookup])
+    monkeypatch.setattr(agent, "achat", partial(agent.achat, stream=True))
+    seen = _calls(agent)
+    faults._turn(agent, "achat", fault, "go")
+    assert [error for error, _ in seen] == [agent._last_error] != [None]
