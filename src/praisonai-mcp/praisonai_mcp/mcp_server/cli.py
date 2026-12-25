@@ -14,14 +14,13 @@ import shutil
 import sys
 from typing import List
 
+from .recipe_cli import RecipeMCPCLI
+
 logger = logging.getLogger(__name__)
 
 
-class MCPServerCLI:
-    """CLI handler for MCP server commands."""
-    
-    EXIT_SUCCESS = 0
-    EXIT_ERROR = 1
+class MCPServerCLI(RecipeMCPCLI):
+    """CLI handler for MCP server commands; the recipe, auth and tasks commands are inherited."""
     
     def __init__(self):
         """Initialize CLI handler."""
@@ -157,53 +156,6 @@ Run PraisonAI as an MCP server for Claude Desktop, Cursor, Windsurf, and other M
   praisonai mcp config-generate-recipe support-reply --client claude-desktop
 """
         self._print_rich(help_text)
-    
-    def _supports_unicode(self) -> bool:
-        """Return True when stdout can encode status symbols.
-
-        On Windows consoles using a legacy code page (e.g. cp1252) writing
-        Unicode symbols like the U+2713 check mark raises UnicodeEncodeError.
-        Detect that up front so callers can fall back to ASCII markers.
-        """
-        encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
-        if encoding.lower().replace("-", "") in ("utf8", "utf16", "utf32"):
-            return True
-        for symbol in ("\u2713", "\u2717", "\u25cb"):
-            try:
-                symbol.encode(encoding, errors="strict")
-            except (UnicodeEncodeError, LookupError):
-                return False
-        return True
-
-    def _print_rich(self, text: str) -> None:
-        """Print with rich formatting if available."""
-        try:
-            from rich import print as rprint
-            rprint(text)
-        except ImportError:
-            import re
-            plain = re.sub(r'\[/?[^\]]+\]', '', text)
-            print(plain)
-    
-    def _print_error(self, message: str) -> None:
-        """Print error message."""
-        try:
-            from rich import print as rprint
-            rprint(f"[red]Error: {message}[/red]")
-        except ImportError:
-            print(f"Error: {message}", file=sys.stderr)
-    
-    def _print_success(self, message: str) -> None:
-        """Print success message."""
-        mark = "\u2713" if self._supports_unicode() else "[OK]"
-        try:
-            from rich import print as rprint
-            from rich.markup import escape
-            # Escape the marker so Rich renders "[OK]" literally instead of
-            # trying to parse it as a (invalid) markup tag.
-            rprint(f"[green]{escape(mark)} {escape(message)}[/green]")
-        except ImportError:
-            print(f"{mark} {message}")
     
     _COMPUTER_MODE_MAP = {
         "dry-run": "dry-run",
@@ -1015,49 +967,6 @@ Run PraisonAI as an MCP server for Claude Desktop, Cursor, Windsurf, and other M
             else:
                 self._print_error(str(e))
             return self.EXIT_ERROR
-
-
-    def cmd_serve_recipe(self, args: List[str]) -> int:
-        """Serve a recipe as MCP server."""
-        from .recipe_cli import RecipeMCPCLI
-        cli = RecipeMCPCLI()
-        return cli.cmd_serve_recipe(args)
-    
-    def cmd_list_recipes(self, args: List[str]) -> int:
-        """List available recipes."""
-        from .recipe_cli import RecipeMCPCLI
-        cli = RecipeMCPCLI()
-        return cli.cmd_list_recipes(args)
-    
-    def cmd_validate_recipe(self, args: List[str]) -> int:
-        """Validate recipe MCP compatibility."""
-        from .recipe_cli import RecipeMCPCLI
-        cli = RecipeMCPCLI()
-        return cli.cmd_validate_recipe(args)
-    
-    def cmd_inspect_recipe(self, args: List[str]) -> int:
-        """Inspect recipe MCP schema."""
-        from .recipe_cli import RecipeMCPCLI
-        cli = RecipeMCPCLI()
-        return cli.cmd_inspect_recipe(args)
-    
-    def cmd_config_generate_recipe(self, args: List[str]) -> int:
-        """Generate client config for recipe server."""
-        from .recipe_cli import RecipeMCPCLI
-        cli = RecipeMCPCLI()
-        return cli.cmd_config_generate_recipe(args)
-    
-    def cmd_auth(self, args: List[str]) -> int:
-        """Handle auth subcommands."""
-        from .recipe_cli import RecipeMCPCLI
-        cli = RecipeMCPCLI()
-        return cli.cmd_auth(args)
-    
-    def cmd_tasks(self, args: List[str]) -> int:
-        """Handle tasks subcommands."""
-        from .recipe_cli import RecipeMCPCLI
-        cli = RecipeMCPCLI()
-        return cli.cmd_tasks(args)
 
 
 def handle_mcp_command(args: List[str]) -> int:

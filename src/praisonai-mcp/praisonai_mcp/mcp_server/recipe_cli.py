@@ -129,6 +129,23 @@ Serve PraisonAI recipes as MCP servers for Claude Desktop, Cursor, Windsurf, and
 """
         self._print_rich(help_text)
     
+    def _supports_unicode(self) -> bool:
+        """Return True when stdout can encode status symbols.
+
+        On Windows consoles using a legacy code page (e.g. cp1252) writing
+        Unicode symbols like the U+2713 check mark raises UnicodeEncodeError.
+        Detect that up front so callers can fall back to ASCII markers.
+        """
+        encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+        if encoding.lower().replace("-", "") in ("utf8", "utf16", "utf32"):
+            return True
+        for symbol in ("\u2713", "\u2717", "\u25cb"):
+            try:
+                symbol.encode(encoding, errors="strict")
+            except (UnicodeEncodeError, LookupError):
+                return False
+        return True
+
     def _print_rich(self, text: str) -> None:
         """Print with rich formatting if available."""
         try:
@@ -149,11 +166,15 @@ Serve PraisonAI recipes as MCP servers for Claude Desktop, Cursor, Windsurf, and
     
     def _print_success(self, message: str) -> None:
         """Print success message."""
+        mark = "\u2713" if self._supports_unicode() else "[OK]"
         try:
             from rich import print as rprint
-            rprint(f"[green]✓ {message}[/green]")
+            from rich.markup import escape
+            # Escape the marker so Rich renders "[OK]" literally instead of
+            # trying to parse it as a (invalid) markup tag.
+            rprint(f"[green]{escape(mark)} {escape(message)}[/green]")
         except ImportError:
-            print(f"✓ {message}")
+            print(f"{mark} {message}")
     
     def _print_json(self, data: dict) -> None:
         """Print JSON output."""
