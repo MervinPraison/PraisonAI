@@ -468,12 +468,15 @@ def _run_yaml_for_real(monkeypatch, tmp_path, options):
     ["-f", "praisonai"],
     ["-fpraisonai"],
     ["-f", "praisonai", "--profile"],
+    ["--plan"],
 ])
 def test_run_yaml_options_survive_the_legacy_parser(monkeypatch, tmp_path, options):
     result, seen, _ = _run_yaml_for_real(monkeypatch, tmp_path, options)
 
     assert result.exit_code == 0, result.output
     assert seen["framework"] == "praisonai"
+    if "--plan" in options:
+        assert seen["cli_config"]["approval"] == "plan"
 
 
 @pytest.mark.parametrize("options", [[], ["--profile"]])

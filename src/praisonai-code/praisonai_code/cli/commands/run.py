@@ -1417,7 +1417,8 @@ def _maybe_autostart_runtime(output_mode: Optional[str], *, json_stdout: bool = 
 
 # Options of ``run`` that the legacy parser spells the same but reads as something
 # else: it accepts three ``--output`` values only, ``-f`` is ``--file`` and ``-s``
-# is ``--save``.
+# is ``--save``. ``--plan`` takes no value and stops it as an ambiguous short form
+# of ``--planning`` and others.
 _LEGACY_ARGV_COLLISIONS = ("--output", "-f", "-s")
 
 
@@ -1438,7 +1439,8 @@ def _legacy_argv():
         elif token in _LEGACY_ARGV_COLLISIONS:
             next(tokens, None)
         elif not (
-            token.startswith("--output=")
+            token == "--plan"
+            or token.startswith("--output=")
             or (token[:2] in ("-f", "-s") and len(token) > 2)
         ):
             kept.append(token)
