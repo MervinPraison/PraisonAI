@@ -298,7 +298,8 @@ describe('what must not wait for ever', () => {
   });
 
   it('stops, and says why, when another client continues the session', async () => {
-    const connections = await plain({}, () => new Promise<string>(() => {}));
+    let end = (_answer: string) => {}; // An answer that never came would leave the gateway's async store on for later files.
+    const connections = await plain({}, () => new Promise<string>((resolve) => { end = resolve; }));
     const paused: unknown[] = [];
     const first = await connect({ sessionId: 'shared', onReconnectPaused: (...reason: unknown[]) => paused.push(reason) });
     const answer = first.send('hello');
@@ -311,6 +312,7 @@ describe('what must not wait for ever', () => {
     await first.connect(); // Asked for, so it takes the session back.
     await until(() => !second.isConnected);
     expect(first.isConnected).toBe(true);
+    end('late');
   });
 
   it('gives a client that takes a session over no pieces of the answer that was running', async () => {
