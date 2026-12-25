@@ -635,8 +635,8 @@ NOW GENERATE THE RECIPE FOR: "{goal}"
             import yaml
             data = yaml.safe_load(yaml_content)
             agents = (data.get("agents") or data.get("roles")) if isinstance(data, dict) else None
-            agents = list(agents.values()) if isinstance(agents, dict) else agents
-            if not agents or not isinstance(agents, list) or not all(isinstance(a, dict) for a in agents):
+            # 'recipe run' reads them only as a mapping of names
+            if not agents or not isinstance(agents, dict) or not all(isinstance(a, dict) for a in agents.values()):
                 raise ValueError("the answer is not a recipe")
 
             return yaml_content

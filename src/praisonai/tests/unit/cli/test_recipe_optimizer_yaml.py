@@ -411,9 +411,15 @@ ROLE_TASKS = {"roles": {"a": {**A, **TASK}, "b": B}}
     ({**TWO, "topic": "t"}, {**TWO, "topic": None}),
     ({**TWO, "variables": {"x": 1}}, {**TWO, "variables": {"x": None}}),
     ({**TWO, "process": "workflow"}, TWO),
+    ({**TWO, "planning": False}, TWO),
+    (_recipe({"if": {"condition": "1", "then": [STEP_A]}}), _recipe({"if": {"then": [STEP_A]}})),
+    (_recipe({"loop": LOOP, "steps": [STEP_A]}), _recipe({"loop": {"parallel": True}, "steps": [STEP_A]})),
+    (_recipe({"loop": {"from_csv": "x.csv"}, **STEP_A}), _recipe({"loop": {"var_name": "row"}, **STEP_A})),
+    (_recipe({"repeat": {"until": "ok"}, **STEP_A}), _recipe({"repeat": {"max_iterations": 3}, **STEP_A})),
 ], ids=["role-tasks-hidden-by-empty-steps", "role-tasks-hidden-by-steps", "include-duplicated", "includes-duplicated",
         "route-renamed", "description-in-then", "description-in-a-loop", "loop-removed", "else-merged",
-        "repeat-removed", "agent-beside-loop-steps", "steps-beside-an-agent", "emptied-text", "emptied-variable", "process"])
+        "repeat-removed", "agent-beside-loop-steps", "steps-beside-an-agent", "emptied-text", "emptied-variable", "process",
+        "false-setting", "condition", "loop-list", "loop-file", "until"])
 def test_work_that_would_no_longer_run_keeps_the_recipe(tmp_path, monkeypatch, before, after):
     original = yaml.dump(before)
     applied, written = _apply(tmp_path, monkeypatch, original, yaml.dump(after))
@@ -428,8 +434,10 @@ def test_work_that_would_no_longer_run_keeps_the_recipe(tmp_path, monkeypatch, b
     ([STEP_A], [STEP_A, {"if": {"condition": "1", "then": [{"agent": "b"}]}}]),
     ([STEP_A], [STEP_A, {"loop": LOOP, "include": "other"}]),
     ([STEP_A], [STEP_A, {"repeat": {"until": "ok"}, "agent": "b"}]),
+    ([{"repeat": {"until": "ok"}, **STEP_A}], [{"repeat": {"until": "approved"}, **STEP_A}]),
+    ([{"loop": LOOP, **STEP_A}], [{"loop": {"from_csv": "items.csv"}, **STEP_A}]),
 ], ids=["ungrouped", "loop-agent", "loop-step", "ignored-agent-removed", "then-without-action",
-        "loop-include", "repeat"])
+        "loop-include", "repeat", "other-until", "other-loop-source"])
 def test_the_same_work_in_another_form_is_applied(tmp_path, monkeypatch, before, after):
     applied, written = _apply(tmp_path, monkeypatch, yaml.dump(_recipe(*before)), yaml.dump(_recipe(*after)))
     assert applied is True
@@ -451,6 +459,33 @@ def test_a_new_step_that_cannot_run_keeps_the_recipe(tmp_path, monkeypatch, capl
     applied, written = _apply(tmp_path, monkeypatch, original, yaml.dump(_recipe(STEP_A, step)))
     assert (applied, written) == (False, original)
     assert "Step 2" in caplog.text
+
+
+@pytest.mark.parametrize("step", [
+    STEP_A, GROUP, ROUTE, {"include": "x"}, {"include": {"recipe": "x"}},
+    {"if": {"condition": "1", "then": [STEP_A], "else": [{"agent": "b"}]}},
+    {"loop": LOOP, **STEP_A}, {"loop": LOOP, "steps": [STEP_A, GROUP]}, {"loop": {**LOOP, "steps": [STEP_A]}},
+    {"loop": {**LOOP, "step": "a"}}, {"loop": LOOP, "step": {"agent": "a"}}, {"loop": LOOP, "include": "x"},
+    {"repeat": {"until": "ok"}, **STEP_A},
+], ids=lambda step: "-".join(step))
+def test_the_workflow_parser_builds_every_accepted_step(step):
+    """The rules are written twice: here a form that the parser gives up shows."""
+    from praisonaiagents.workflows.yaml_parser import YAMLWorkflowParser
+
+    recipe = yaml.dump(_recipe(step))
+    assert RecipeOptimizer()._validate_yaml_structure(recipe) == (True, [])
+    assert len(YAMLWorkflowParser().parse_string(recipe).steps) == 1
+
+
+@pytest.mark.parametrize("step", [{"repeat": {"steps": [STEP_A]}}, {"loop": LOOP}, {"route": None}, {"if": None}],
+                         ids=lambda step: "-".join(step))
+def test_the_workflow_parser_refuses_what_the_check_refuses(step):
+    from praisonaiagents.workflows.yaml_parser import YAMLWorkflowParser
+
+    recipe = yaml.dump(_recipe(step))
+    assert not RecipeOptimizer()._validate_yaml_structure(recipe)[0]
+    with pytest.raises((ValueError, AttributeError, TypeError)):
+        YAMLWorkflowParser().parse_string(recipe)
 
 
 def test_a_recipe_that_is_a_number_takes_a_complete_answer(tmp_path, monkeypatch):

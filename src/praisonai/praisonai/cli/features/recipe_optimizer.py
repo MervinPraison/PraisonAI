@@ -61,6 +61,9 @@ def _work_in(steps: Any, owner: Any = None, described: bool = False) -> Iterator
         form = next((key for key in ("route", "parallel", "loop", "repeat", "include", "if") if key in step), None)
         config = step.get(form)
         inside = config if isinstance(config, dict) else {}
+        control = {"if": ("condition",), "loop": ("over", "from_csv", "from_file"), "repeat": ("until",)}.get(form, ())
+        if any(inside.get(key) for key in control):  # without it the parser runs the steps differently
+            yield f"{' or '.join(control)} of '{form}'", None
         if form == "route":
             for name, agents in inside.items():
                 yield f"route '{name}'", None
@@ -768,7 +771,7 @@ IMPORTANT: The AFTER value must be the EXACT text to use in the YAML file.
             known[text] -= 1
         for key, before in old.items():
             after = new.get(key)
-            if not before or key == "manager_llm" or (key, before) == ("process", "hierarchical"):
+            if before in (None, "", [], {}) or key == "manager_llm" or (key, before) == ("process", "hierarchical"):
                 continue  # apply_improvements restores these two
             if after is None or after == "" or (isinstance(before, (dict, list)) and type(after) is not type(before)):
                 problems.append(f"'{key}' is missing or has another shape")

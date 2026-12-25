@@ -100,7 +100,8 @@ agents:
 
     @pytest.mark.parametrize("refusal", ["I am sorry, I cannot help with that request.",
                                          "agents: I cannot help with that request.", "agents: {}",
-                                         "agents: [I cannot help]", "agents: {helper: null}"])
+                                         "agents: [I cannot help]", "agents: {helper: null}",
+                                         "agents: [{name: Writer}]", "roles: [{role: Writer}]"])
     @patch('praisonai.cli.features.recipe_creator.RecipeCreator._get_litellm')
     def test_a_refusal_gives_the_fallback_recipe(self, mock_get_litellm, refusal):
         """A plain sentence is valid YAML, but it must not become agents.yaml."""
