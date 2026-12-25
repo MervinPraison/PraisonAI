@@ -11,6 +11,8 @@ MCP server and where its command comes from.
 import ast
 import json
 import os
+import re
+import unicodedata
 from pathlib import Path
 
 import pytest
@@ -152,6 +154,7 @@ SPAWN_SITES = {
     "praisonai/praisonai/endpoints/providers/mcp.py": "constructor arguments from code",
 }
 _SPAWN_CALLS = {"MCP", "StdioServerParameters", "stdio_client", "build_mcp"}
+_SPAWN_NAME = re.compile(rf"\b(?:{'|'.join(sorted(_SPAWN_CALLS))})\b")
 
 
 def _spawn_sites(src: Path):
@@ -164,7 +167,15 @@ def _spawn_sites(src: Path):
                     continue
                 path = Path(directory) / filename
                 try:
-                    tree = ast.parse(path.read_text(encoding="utf-8"))
+                    source = path.read_text(encoding="utf-8")
+                    # Parsing all of src takes many seconds, and a file that never
+                    # writes one of the names cannot call it. Python reads
+                    # identifiers in NFKC form, so search that form.
+                    if "mcp" not in filename and not _SPAWN_NAME.search(
+                        unicodedata.normalize("NFKC", source)
+                    ):
+                        continue
+                    tree = ast.parse(source)
                 except (SyntaxError, UnicodeDecodeError):
                     continue
                 for node in ast.walk(tree):

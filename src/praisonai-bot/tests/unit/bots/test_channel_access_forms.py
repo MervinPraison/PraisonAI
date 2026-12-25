@@ -11,7 +11,7 @@ from test_group_policy_uniform import _slack_handlers
 
 
 @pytest.fixture(autouse=True)
-def _isolated_home(monkeypatch, tmp_path):
+def _isolated_home(monkeypatch, tmp_path, model_catalogue_cache):
     from praisonai_bot.bots import _channel_access
     from praisonai_bot.gateway import pairing
 

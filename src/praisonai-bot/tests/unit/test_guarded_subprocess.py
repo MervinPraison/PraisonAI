@@ -246,11 +246,12 @@ class TestDescendantTermination:
         # sleeps, on any platform.
         assert elapsed < 20, f"took {elapsed:.1f}s; descendant blocked the reap"
 
-    def test_grandchild_is_actually_killed(self, tmp_path):
+    def test_grandchild_is_actually_killed(self, tmp_path, is_gone):
         marker = tmp_path / "grandchild-survived.txt"
+        pid_file = tmp_path / "grandchild.pid"
         grandchild = (
-            f"import time; time.sleep(4); "
-            f"open({str(marker)!r}, 'w').write('alive')"
+            f"import os, time; open({str(pid_file)!r}, 'w').write(str(os.getpid())); "
+            f"time.sleep(4); open({str(marker)!r}, 'w').write('alive')"
         )
         script = (
             "import subprocess, sys, time; "
@@ -262,9 +263,13 @@ class TestDescendantTermination:
 
         # Outlive the grandchild's sleep. If the group kill worked it never
         # gets to write; if only the direct child died, the marker appears.
+        # A process that no longer exists cannot write, so stop there.
         import time
 
-        time.sleep(6)
+        pid = int(pid_file.read_text() or 0) if pid_file.exists() else 0
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline and not (pid and is_gone(pid)):
+            time.sleep(0.02)
         assert not marker.exists(), "grandchild survived the group kill"
 
 
