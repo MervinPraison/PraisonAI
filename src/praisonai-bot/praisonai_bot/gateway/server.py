@@ -13855,6 +13855,7 @@ class WebSocketGateway:
         try:
             new_cfg = self.load_gateway_config(config_path)
             operator_policy = self._yaml_operator_policy(new_cfg.get("gateway"))
+            self._check_reloaded_auth_token(new_cfg.get("gateway"))
         except (FileNotFoundError, ValueError) as e:
             logger.error(f"Reload failed — config invalid: {e}")
             # Issue #3049: record the failure so the operator sees the edit was
@@ -14181,6 +14182,34 @@ class WebSocketGateway:
         logger.info("Gateway operator policy reloaded; closed %d session(s)", len(stale))
         return len(stale)
 
+    def _yaml_auth_token(self, gw_cfg: Dict[str, Any]) -> Optional[str]:
+        """The ``auth_token`` of a YAML ``gateway:`` block, with ``${VAR}`` resolved."""
+        raw_token = gw_cfg.get("auth_token")
+        # YAML without quotes (e.g. ``auth_token: 12345``) parses as int/other;
+        # coerce to str so env substitution and the ``os.environ`` assignment
+        # never raise ``TypeError`` and leave the reload partially applied.
+        if isinstance(raw_token, str):
+            return self._substitute_env_vars(raw_token)
+        return None if raw_token is None else str(raw_token)
+
+    def _check_reloaded_auth_token(self, gw_cfg: Any) -> None:
+        """The token rule of :func:`assert_external_bind_safe`, for a reload.
+
+        Raises ``ValueError`` when a gateway on an external interface would
+        adopt a placeholder token. An empty one keeps the running token.
+        """
+        from .auth import is_loopback, is_weak_secret
+
+        token = self._yaml_auth_token(gw_cfg) if isinstance(gw_cfg, dict) else None
+        if (
+            token and token != self.config.auth_token and is_weak_secret(token)
+            and not is_loopback(getattr(self.config, "bind_host", None) or self._host)
+        ):
+            raise ValueError(
+                "gateway.auth_token is a known placeholder value; the gateway listens on an "
+                "external interface and needs a strong one (openssl rand -hex 16)"
+            )
+
     async def _apply_auth_secret_rotation(self, new_cfg: Dict[str, Any]) -> int:
         """Adopt a rotated shared secret and revoke stale live sessions.
 
@@ -14208,16 +14237,7 @@ class WebSocketGateway:
             # (and every live session) untouched.
             return 0
 
-        raw_token = gateway_cfg.get("auth_token")
-        # YAML without quotes (e.g. ``auth_token: 12345``) parses as int/other;
-        # coerce to str so env substitution and ``os.environ`` assignment below
-        # never raise ``TypeError`` and leave the reload partially applied.
-        if isinstance(raw_token, str):
-            new_token = self._substitute_env_vars(raw_token)
-        elif raw_token is None:
-            new_token = raw_token
-        else:
-            new_token = str(raw_token)
+        new_token = self._yaml_auth_token(gateway_cfg)
         current_token = getattr(self.config, "auth_token", None)
         if not new_token:
             # ``auth_token`` was declared but resolves to empty (e.g. unquoted
