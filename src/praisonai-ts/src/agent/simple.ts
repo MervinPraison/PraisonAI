@@ -3043,7 +3043,7 @@ export class Agent {
    * Work on a task until an independent judge finds `goal` met (Python's
    * `run_goal_async`), at most `maxTurns` turns. Called again for the same goal,
    * a run that stopped earlier goes on; with `db` and a `sessionId` also in
-   * another process.
+   * another process, unless `autoPersist` is false.
    *
    * @example
    * const result = await agent.runGoal('Write the release notes', 'notes.md covers every change', {
@@ -3053,7 +3053,7 @@ export class Agent {
   async runGoal(task: string, goal: string, options: RunGoalOptions = {}): Promise<AutonomyResult> {
     const { memoryGoalStore, runGoalLoop, sessionGoalStore } = await import('../goal/loop');
     await this.openSessionFiles();
-    this._goalStore ??= this.dbAdapter ? sessionGoalStore(this.dbAdapter, this.sessionId) : memoryGoalStore();
+    this._goalStore ??= this.dbAdapter && this.autoPersist ? sessionGoalStore(this.dbAdapter, this.sessionId) : memoryGoalStore();
     return Logger.duringRun(this.outputOf().logs, () => runGoalLoop(this.runHost(), task, goal, options, { ...this.runInternals(), store: this._goalStore }));
   }
 
