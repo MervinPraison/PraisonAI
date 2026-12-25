@@ -816,9 +816,19 @@ class ChatMixin:
             return execute
         return execute_tool_fn
 
+    def _memory_recall_config(self) -> Any:
+        """The config for turn-start recall; a store passed as ``memory=`` gets the defaults and its own user."""
+        config = getattr(self, "_memory_config", None)
+        memory = getattr(self, "_memory_instance", None)
+        if config is None and memory is not None and getattr(self, "memory", None) is memory:
+            from ..config.feature_configs import MemoryConfig
+            user_id = getattr(memory, "_default_user_id", None)
+            return MemoryConfig(user_id=user_id if isinstance(user_id, str) else None)
+        return config
+
     def _memory_prefetch_scope(self) -> Dict[str, Any]:
         """Return explicit identity filters for a shared memory backend."""
-        config = getattr(self, "_memory_config", None)
+        config = getattr(self, "_memory_config", None) or self._memory_recall_config()
         scope: Dict[str, Any] = {}
         from ..memory.scope import get_memory_user_id
 
@@ -974,7 +984,7 @@ class ChatMixin:
         """Best-effort synchronous turn-start retrieval."""
         if not self.use_system_prompt:
             return ""
-        config = getattr(self, "_memory_config", None)
+        config = self._memory_recall_config()
         memory = getattr(self, "_memory_instance", None)
         if not self._memory_prefetch_enabled(config, memory):
             return ""
@@ -1046,7 +1056,7 @@ class ChatMixin:
         """Best-effort asynchronous turn-start retrieval."""
         if not self.use_system_prompt:
             return ""
-        config = getattr(self, "_memory_config", None)
+        config = self._memory_recall_config()
         memory = getattr(self, "_memory_instance", None)
         if not self._memory_prefetch_enabled(config, memory):
             return ""
@@ -1059,10 +1069,12 @@ class ChatMixin:
             budget = max(0, int(getattr(config, "prefetch_token_budget", 512)))
             if not limit or not budget:
                 return ""
+            # asearch_memory() adds the ids of the agent's own config itself.
+            scope = {} if getattr(self, "_memory_config", None) else self._memory_prefetch_scope()
             results: List[Any] = []
             for term in self._memory_prefetch_search_queries(query):
                 batch = await self.asearch_memory(
-                    term, memory_type="long_term", limit=limit
+                    term, memory_type="long_term", limit=limit, **scope
                 )
                 if batch:
                     results = list(batch)
