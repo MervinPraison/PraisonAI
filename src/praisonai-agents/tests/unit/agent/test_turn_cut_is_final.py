@@ -849,6 +849,25 @@ def test_a_batch_item_out_of_time_is_a_failed_item(server, script, route, run):
         batch(on_error="fail_fast")
 
 
+@pytest.mark.parametrize("run", ["start_for_each", "astart_for_each"])
+def test_a_batch_reports_the_error_of_the_task_that_stopped_the_team(run):
+    from praisonaiagents import AgentTeam, Task
+
+    def fail(message):
+        def handler(context):
+            raise ValueError(message)
+        return handler
+
+    team = AgentTeam(agents=[], output="silent", tasks=[
+        Task(name="optional", description="d", handler=fail("may fail"), on_error="continue", max_retries=0),
+        Task(name="needed", description="d", handler=fail("the reason"), max_retries=0),
+    ])
+    result = getattr(team, run)([{"n": 1}])
+    if run == "astart_for_each":
+        result = asyncio.run(result)
+    assert "the reason" in result["items"][0]["error"]
+
+
 def test_a_stopped_batch_item_does_not_stop_the_next_one():
     from praisonaiagents import AgentTeam, Task
     agent = Agent(name="t", instructions="x", output="silent")

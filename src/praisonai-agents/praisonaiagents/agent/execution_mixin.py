@@ -255,9 +255,11 @@ class ExecutionMixin:
                 started_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
                 # achat() has no timeout param: enforce it as a run budget here
+                from .chat_mixin import _record_turns
                 timeout = kwargs.pop('timeout', None)
                 if timeout is not None and timeout > 0:
-                    task = asyncio.ensure_future(self.achat(prompt, **kwargs))
+                    with _record_turns() as turns:  # the task copies this context
+                        task = asyncio.ensure_future(self.achat(prompt, **kwargs))
                     try:
                         done, _ = await asyncio.wait({task}, timeout=timeout)
                     except asyncio.CancelledError:
@@ -269,11 +271,12 @@ class ExecutionMixin:
                         for exc in await asyncio.gather(task, return_exceptions=True):
                             if isinstance(exc, Exception):
                                 logger.debug("achat() cleanup after timeout failed: %s", exc)
+                        self._last_stop_reason = "timeout"  # a cancelled achat() cannot know why
                         return self._caller_mode_timeout_result(start_time, started_at)
                     response = task.result()
                 else:
-                    response = await self.achat(prompt, **kwargs)
-                response_str = str(response) if response else ""
+                    with _record_turns() as turns:
+                        response = await self.achat(prompt, **kwargs)
                 
                 # Auto-save session after chat. Offloaded to a worker thread so
                 # the synchronous FileLock/JSON read-modify-write never stalls
@@ -282,18 +285,7 @@ class ExecutionMixin:
                 # async agent task on the same loop).
                 await asyncio.to_thread(self._auto_save_session)
                 
-                # Wrap in AutonomyResult for consistent API
-                from .autonomy import AutonomyResult
-                return AutonomyResult(
-                    success=True,
-                    output=response_str,
-                    completion_reason="caller_mode",
-                    iterations=1,
-                    stage="direct",
-                    actions=[],
-                    duration_seconds=time_module.time() - start_time,
-                    started_at=started_at,
-                )
+                return self._caller_mode_result(response, turns, start_time, started_at)
         
         # Determine streaming behavior (same logic as start())
         stream_requested = kwargs.get('stream')
@@ -380,6 +372,29 @@ class ExecutionMixin:
             return await self._astart_with_planning(prompt, **kwargs)
         return await self.achat(prompt, **kwargs)
 
+    def _caller_mode_result(self, response, turns, start_time, started_at):
+        """AutonomyResult for a caller-mode run; as in iterative mode, only an answer is a success."""
+        from .autonomy import AutonomyResult
+        from .chat_mixin import _last_turn
+        turn = _last_turn(turns, self) or {}
+        reason, output, error = "caller_mode", str(response) if response else "", None
+        if response is None:
+            reason = "error"
+            output = error = str(turn.get("error") or "the turn produced no response")
+        elif turn.get("notice"):  # LiteLLM's reply for a turn that a limit or a cancel cut
+            reason = "timeout" if turn["timed_out"] else "interrupted"
+        return AutonomyResult(
+            success=reason == "caller_mode",
+            output=output,
+            completion_reason=reason,
+            iterations=1,
+            stage="direct",
+            actions=[],
+            duration_seconds=time.time() - start_time,
+            error=error,
+            started_at=started_at,
+        )
+
     @staticmethod
     def _caller_mode_timeout_result(start_time, started_at):
         """AutonomyResult for a caller-mode run that exceeded ``timeout``."""
@@ -435,6 +450,7 @@ class ExecutionMixin:
                 if task not in done:
                     # Our budget expired first: authoritative, sticky hard_timeout.
                     task.cancel()
+                    self._last_stop_reason = "timeout"
                     return RunOutcome(reason="hard_timeout")
                 result = task.result()
             else:
@@ -1257,18 +1273,7 @@ Write the complete compiled report:"""
                 # Auto-save session after chat
                 self._auto_save_session()
                 
-                # Wrap in AutonomyResult for consistent API
-                from .autonomy import AutonomyResult
-                return AutonomyResult(
-                    success=True,
-                    output=response_str,
-                    completion_reason="caller_mode",
-                    iterations=1,
-                    stage="direct",
-                    actions=[],
-                    duration_seconds=time_module.time() - start_time,
-                    started_at=started_at,
-                )
+                return self._caller_mode_result(response, turns, start_time, started_at)
         
         # Load history from past sessions
         self._load_history_context()
