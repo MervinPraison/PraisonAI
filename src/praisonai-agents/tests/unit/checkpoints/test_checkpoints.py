@@ -55,6 +55,18 @@ class TestCheckpointConfig:
         assert config.workspace_dir == os.path.abspath("project")
         assert config.storage_dir == os.path.abspath("store")
 
+    def test_an_existing_absolute_path_keeps_its_checkpoint_directory(self, tmp_path):
+        """An upgrade must retain the disk key for an already absolute path."""
+        import hashlib
+
+        workspace = str(tmp_path / "project") + os.sep
+        storage = str(tmp_path / "store")
+        existing_key = hashlib.sha256(workspace.encode()).hexdigest()[:12]
+
+        config = CheckpointConfig(workspace_dir=workspace, storage_dir=storage)
+
+        assert config.get_checkpoint_dir() == os.path.join(storage, existing_key)
+
     def test_dot_is_a_different_workspace_in_each_folder(self, tmp_path, monkeypatch):
         """Two projects opened as "." must not share one checkpoint store."""
         stores = set()
