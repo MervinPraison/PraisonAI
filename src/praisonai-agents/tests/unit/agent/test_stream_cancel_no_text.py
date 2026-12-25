@@ -227,7 +227,6 @@ def test_custom_llm_stream_may_keep_a_context_variable_between_chunks():
     chunks = agent.iter_stream("hi again", cancel_token=Token())
     assert next(chunks) == "a"
     chunks.close()
-    del chunks
     assert seen == ["open", "closed", "closed"]
 
 
@@ -354,3 +353,27 @@ def test_built_in_llm_stream_is_read_by_one_thread(monkeypatch):
     agent = _custom_agent(LLM(model="openai/local-model"))
     assert "".join(agent.iter_stream("hi", cancel_token=Token())) == "ab"
     assert len(made) == 1
+
+
+def test_closing_a_stream_ends_its_turn_while_the_caller_still_holds_it():
+    closed, answers = threading.Event(), []
+
+    def stream(**kwargs):
+        try:
+            yield "a"
+            yield "b"
+        finally:
+            closed.set()
+
+    agent = _custom_agent(_ScriptedLLM(stream))
+    chunks = agent.iter_stream("hi")
+    assert next(chunks) == "a"
+    chunks.close()
+    assert closed.is_set()
+
+    turn = threading.Thread(
+        target=lambda: answers.append("".join(agent.iter_stream("again"))), daemon=True
+    )
+    turn.start()
+    turn.join(20)
+    assert answers == ["ab"]

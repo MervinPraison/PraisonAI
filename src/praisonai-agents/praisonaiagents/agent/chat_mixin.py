@@ -7240,8 +7240,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
         # Use the internal streaming generator (guardrail-bypass warning is
         # emitted inside _start_stream so it covers start(stream=True) too).
-        for chunk in self._start_stream(prompt, **kwargs):
-            yield chunk
+        # ``yield from``: closing this generator ends the turn at once, also while
+        # the caller keeps a reference to it (a ``for`` leaves that to its deletion).
+        yield from self._start_stream(prompt, **kwargs)
         
         # Auto-save session if enabled
         self._auto_save_session()
