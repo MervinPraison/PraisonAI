@@ -142,7 +142,7 @@ def test_no_server_is_left_when_the_program_exits_after_a_startup_timeout(tmp_pa
     program = f"""
 from praisonaiagents.mcp import MCP
 try:
-    MCP("/bin/sh", args=["-c", "echo $$ > {pid_file}; exec sleep 120"], timeout=3)
+    MCP("/bin/sh", args=["-c", "echo $$ > '{pid_file}'; exec sleep 120"], timeout=3)
 except TimeoutError:
     print("timed out")
 """

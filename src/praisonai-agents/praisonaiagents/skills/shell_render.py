@@ -17,6 +17,8 @@ import re
 import subprocess
 from typing import Optional
 
+from .._process import run_command
+
 _INLINE_RE = re.compile(r"!`([^`\n]+)`")
 _FENCED_RE = re.compile(r"```!\s*\n(.*?)\n```", re.DOTALL)
 
@@ -26,14 +28,7 @@ _DISABLED_MARKER = "[shell execution disabled]"
 def _run(cmd: str, shell: str, timeout: int, cwd: Optional[str]) -> str:
     try:
         shell_exe = ["bash", "-lc"] if shell != "powershell" else ["pwsh", "-Command"]
-        proc = subprocess.run(
-            [*shell_exe, cmd],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            cwd=cwd,
-            check=False,
-        )
+        proc = run_command([*shell_exe, cmd], timeout=timeout, cwd=cwd)
         out = proc.stdout.strip()
         if proc.returncode != 0 and proc.stderr:
             out = f"{out}\n[stderr] {proc.stderr.strip()}".strip()
