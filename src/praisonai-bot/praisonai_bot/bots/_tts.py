@@ -32,6 +32,8 @@ import re
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Iterable, Iterator, Optional
 
+from ._stt import _coerce_bool
+
 logger = logging.getLogger(__name__)
 
 # Delivery modes (parallel to the STT on/off switch, but with the intuitive
@@ -77,24 +79,6 @@ class TtsConfig:
     format: str = "ogg"
     max_chars: int = 4000
     stream: bool = False
-
-
-# String tokens treated as booleans for text-backed config (YAML/env).
-_TRUE_TOKENS = {"true", "1", "yes", "on"}
-_FALSE_TOKENS = {"false", "0", "no", "off"}
-
-
-def _coerce_bool(value: Any, default: bool) -> bool:
-    """Coerce ``value`` to a bool without ``bool("false") is True`` surprises."""
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str):
-        token = value.strip().lower()
-        if token in _TRUE_TOKENS:
-            return True
-        if token in _FALSE_TOKENS:
-            return False
-    return default
 
 
 def _coerce_mode(value: Any, default: str) -> str:

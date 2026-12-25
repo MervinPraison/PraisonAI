@@ -32,7 +32,6 @@ from praisonaiagents.bots import (
     MessageType,
 )
 
-from ._commands import format_status, format_help
 from ._rate_limit import RateLimiter
 from ._ack import AckReactor
 from ._outbound_resilience import OutboundResilienceMixin
@@ -116,30 +115,7 @@ class LinearBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         self._command_info: Dict[str, Dict[str, Any]] = {}
 
         # Register built-in commands
-        self._register_builtins()
-
-    def _register_builtins(self) -> None:
-        """Register built-in /status, /new, /help commands."""
-
-        async def _status(msg):
-            return format_status(self._agent, "linear", self._started_at, self._is_running)
-
-        async def _new(msg):
-            user_id = msg.sender.user_id if msg.sender else "unknown"
-            self._session_mgr.reset(user_id)
-            return "Session reset. Send a message to start a new conversation."
-
-        async def _help(msg):
-            extra = {
-                name: info.get("description", "")
-                for name, info in self._command_info.items()
-                if name not in ("status", "new", "help")
-            }
-            return format_help(self._agent, "linear", extra or None)
-
-        self.register_command("status", _status, description="Show bot status and info")
-        self.register_command("new", _new, description="Reset conversation session")
-        self.register_command("help", _help, description="Show this help message")
+        self._register_builtins("_session_mgr", with_stop=False)
 
     # ── Properties ──────────────────────────────────────────────────
 

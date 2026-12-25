@@ -40,7 +40,7 @@ if TYPE_CHECKING:
         PresentationLimits,
     )
 
-from praisonai_bot.bots._protocol_mixin import ChatCommandMixin, MessageHookMixin
+from praisonai_bot.bots._protocol_mixin import ChatAdapterMixin, ChatCommandMixin, MessageHookMixin
 from praisonaiagents.bots import (
     BotConfig,
     BotMessage,
@@ -50,7 +50,6 @@ from praisonaiagents.bots import (
     QuotedRef,
 )
 
-from ._commands import format_status, format_help, handle_stop_command
 from ._failure import failure_reply_text
 from ._session import BotSessionManager
 from ._rate_limit import RateLimiter
@@ -163,7 +162,7 @@ class WhatsAppIdentityCanonicalizer:
         return f"{phone_bare}@{_PHONE_DOMAIN}"
 
 
-class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
+class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
     """WhatsApp bot runtime for PraisonAI agents.
 
     Connects an agent to WhatsApp via the Cloud API, handling messages,
@@ -287,50 +286,13 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         self._command_info: Dict[str, Dict[str, Any]] = {}
 
         # Register built-in commands
-        self._register_builtins()
+        self._register_builtins("_session_mgr", with_route=True)
 
     def enable_stt(self, enabled: bool = True) -> None:
         """Enable inbound speech-to-text transcription (Issue #2721)."""
         self._stt_enabled = enabled
 
-    def _register_builtins(self) -> None:
-        """Register built-in /status, /new, /help commands."""
-
-        async def _status(msg):
-            return format_status(self._agent, "whatsapp", self._started_at, self._is_running)
-
-        async def _new(msg):
-            user_id = msg.sender.user_id if msg.sender else "unknown"
-            # The route chat() gets, so a shared per_chat group session resets.
-            self._session_mgr.reset(
-                user_id,
-                account=getattr(self.config, "account", "default"),
-                chat_id=msg.channel.channel_id if msg.channel else "",
-            )
-            return "Session reset. Send a message to start a new conversation."
-
-        async def _help(msg):
-            extra = {
-                name: info.get("description", "")
-                for name, info in self._command_info.items()
-                if name not in ("status", "new", "help", "stop")
-            }
-            return format_help(self._agent, "whatsapp", extra or None)
-
-        async def _stop(msg):
-            user_id = msg.sender.user_id if msg.sender else "unknown"
-            return handle_stop_command(self._session_mgr, user_id)
-
-        self.register_command("status", _status, description="Show bot status and info")
-        self.register_command("new", _new, description="Reset conversation session")
-        self.register_command("help", _help, description="Show this help message")
-        self.register_command("stop", _stop, description="Cancel the current agent run")
-
     # ── Properties ──────────────────────────────────────────────────
-
-    @property
-    def is_running(self) -> bool:
-        return self._is_running
 
     @property
     def platform(self) -> str:
@@ -341,10 +303,6 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         """Connection mode: 'cloud' (Meta Cloud API) or 'web' (neonize)."""
         return self._mode
 
-    @property
-    def bot_user(self) -> Optional[BotUser]:
-        return self._bot_user
-    
     @property
     def capabilities(self) -> Dict[str, Any]:
         """WhatsApp has limited capabilities."""
@@ -357,20 +315,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             "reaction_rate_limit": 0,
         }
 
-    # ── Agent management ────────────────────────────────────────────
-
-    def set_agent(self, agent: "Agent") -> None:
-        self._agent = agent
-
-    def get_agent(self) -> Optional["Agent"]:
-        return self._agent
-
     # ── Message handlers ────────────────────────────────────────────
-
-    def on_message(self, handler: Callable) -> Callable:
-        """Register a message handler."""
-        self._message_handlers.append(handler)
-        return handler
 
     def on_command(self, command: str) -> Callable:
         """Decorator to register a command handler."""
