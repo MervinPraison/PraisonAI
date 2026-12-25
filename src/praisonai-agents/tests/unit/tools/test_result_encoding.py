@@ -12,8 +12,8 @@ from enum import Enum
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
-from pydantic import (VERSION, BaseModel, ConfigDict, Field, PrivateAttr, RootModel, computed_field, field_serializer,
-                      model_serializer)
+from pydantic import (VERSION, BaseModel, ConfigDict, Field, PrivateAttr, RootModel, SecretStr, computed_field,
+                      field_serializer, model_serializer)
 
 from praisonaiagents import Agent, BaseTool
 from praisonaiagents.tools.result_encoding import EMPTY_TOOL_RESULT, serialize_tool_result
@@ -382,6 +382,122 @@ class TestSerializeToolResult:
 
         assert json.loads(serialize_tool_result(Outer())) == {"account": {"name": "a"}, "boss": {"name": "b"}}
 
+    @pytest.mark.skipif(PYDANTIC_VERSION < (2, 11), reason="serialize_by_alias is new in Pydantic 2.11")
+    def test_a_visible_field_may_have_the_name_of_a_hidden_one_as_its_alias(self):
+        class Card(BaseModel):
+            model_config = ConfigDict(serialize_by_alias=True)
+            token: str = Field(default="t0k", repr=False, serialization_alias="secret")
+            label: str = Field(default="x", serialization_alias="token")
+
+        assert json.loads(serialize_tool_result([Card()])) == [{"token": "x"}]
+
+    @pytest.mark.parametrize("arrange", [
+        lambda v: dict(reversed(v.items())),
+        lambda v: dict(sorted(v.items(), key=lambda kv: kv[0] != "note")),
+        lambda v: {"all": [*reversed(v.values())]},
+    ], ids=["reversed", "sorted", "moved"])
+    def test_a_serializer_may_reorder_or_move_entries(self, arrange):
+        class Outer(BaseModel):
+            items: dict = {"login": Account("a"), "badge": Badge("b"), "note": {"token": "shown"}, "n": 1}
+
+            @field_serializer("items")
+            def dump(self, value):
+                return arrange(value)
+
+        expected = {"login": {"name": "a"}, "badge": "Badge(b)", "note": {"token": "shown"}, "n": 1}
+        assert json.loads(serialize_tool_result(Outer())) == {"items": arrange(expected)}
+
+    def test_a_visible_field_with_the_key_and_value_of_a_hidden_one_is_kept(self):
+        class User(BaseModel):
+            id: int = Field(default=1, repr=False)
+            name: str = "a"
+
+        class Order(BaseModel):
+            id: int = 1
+            user: User = User()
+            link: dict = {"id": 1}
+
+        assert json.loads(serialize_tool_result(Order())) == {"id": 1, "user": {"name": "a"}, "link": {"id": 1}}
+
+    @pytest.mark.parametrize("secret", [
+        "x" * 100_000, {"a": [1]}, [{1: 2}], {"b", "a"}, Color.RED, datetime.date(2026, 1, 2),
+        float("nan"), None, Account("b"), pytest.param(SecretStr("s"), marks=pytest.mark.skipif(
+            PYDANTIC_VERSION < (2, 11), reason="2.10 cannot write one it finds in an untyped place"))],
+        ids=lambda v: type(v).__name__)
+    def test_a_hidden_value_of_any_type_is_found_in_a_dict_no_class_writes(self, secret):
+        class User(BaseModel):
+            name: str = "a"
+            token: object = Field(default=None, repr=False)
+
+        class Staff(User):
+            password: str = "pw"
+
+        class Outer(BaseModel):
+            user: User  # written with the keys of ``User``
+            short: object
+
+            @field_serializer("short")
+            def dump(self, value):
+                return {"id": 1, "token": value.token}
+
+        staff = Staff(token=secret)
+        assert json.loads(serialize_tool_result(Outer(user=staff, short=staff))) == {
+            "user": {"name": "a"}, "short": {"id": 1}}
+
+    def test_a_hidden_value_that_reads_differently_each_time_is_left_out(self):
+        class Once(BaseModel):
+            name: str = "a"
+            rows: object = Field(default_factory=lambda: iter([1, 2]), repr=False)
+
+        class Outer(BaseModel):
+            once: Once = Field(default_factory=Once)
+
+        assert json.loads(serialize_tool_result(Outer())) == {"once": {"name": "a"}}
+
+    def test_what_a_model_serializer_adds_is_kept(self):
+        class Card(BaseModel):
+            role: str = "admin"
+            login: str = Field(default="admin", repr=False)
+
+            @model_serializer(mode="wrap")
+            def dump(self, handler):
+                return {**handler(self), "type": "card"}
+
+        assert json.loads(serialize_tool_result([Card()])) == [{"role": "admin", "type": "card"}]
+
+    def test_own_text_belongs_to_its_object(self):
+        class Job(BaseModel):
+            name: str = "j"
+            _id: int = PrivateAttr(0)
+
+            def __repr__(self):
+                return f"Job {self._id}"
+
+        class Pin(RootModel[int]):
+            def __repr__(self):
+                return "***"
+
+        class Money(RootModel[int]):
+            def __str__(self):
+                return f"{self.root} USD"
+
+        class Tags(RootModel[list]):
+            def __str__(self):
+                return ", ".join(self.root)
+
+        class Outer(BaseModel):
+            tags: Tags = Tags([])
+            rows: list = []
+            jobs: list[Job] = [Job(), Job()]
+            pin: Pin = Pin(4321)
+            price: Money = Money(5)
+            count: int = 5  # equals the price, and is not one
+
+        value = Outer()
+        value.jobs[0]._id, value.jobs[1]._id = 1, 2
+        assert json.loads(serialize_tool_result(value)) == {
+            "tags": [], "rows": [], "jobs": ["Job 1", "Job 2"], "pin": "***", "price": 5, "count": 5}
+
     def test_serializers_without_hidden_fields_are_used_as_written(self):
         class Price(BaseModel):
             amount: int = 5
@@ -594,10 +710,17 @@ def test_a_durable_run_returns_the_result_as_the_tool_gave_it(tmp_path):
 
     journal = RunJournal(str(tmp_path / "journal.db"))
     journal.open_run("run", task="go")
-    execute = DurableRunContext(journal, "run", replaying=False).wrap_sync(lambda *a, **k: Color.NONE)
-    assert execute("fetch", {}, tool_call_id="c1") is Color.NONE
-    assert execute("fetch", {}, tool_call_id="c1") is Color.NONE
+    value = NotFound(key="k")
+    execute = DurableRunContext(journal, "run", replaying=False).wrap_sync(lambda *a, **k: value)
+    assert execute("fetch", {}, tool_call_id="c1") is value
+    assert execute("fetch", {}, tool_call_id="c1") is value
     journal.close()
+
+
+@pytest.mark.parametrize("make, expected", [
+    (Feed, '{"rows": [1, 2]}'), (lambda: Color.NONE, EMPTY_TOOL_RESULT)], ids=["read_once", "null"])
+def test_a_durable_run_and_its_resume_send_the_same_content(tmp_path, make, expected):
+    test_resumed_durable_run_restores_what_the_model_read(tmp_path, make(), expected)
 
 
 @pytest.mark.parametrize("value, expected", VALUES.values(), ids=VALUES.keys())

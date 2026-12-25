@@ -374,12 +374,16 @@ class DurableRunContext:
                     )
                 )
                 self._recorded_iterations.add(global_iteration)
+            # As the tool gave it, so the loop treats it as on any other run, unless it now reads
+            # differently from the journal: a value that can be read once, or one written as null.
+            if serialize_tool_result(result) != serialize_tool_result(safe_result):
+                result = safe_result
             self._results_by_tool_call_id[tool_call_id] = result
             self._replay[(seq, KIND_TOOL_RESULT)] = {
                 "tool_call_id": tool_call_id,
                 "result": safe_result,
             }
-        return result  # as the tool gave it: the loop treats it as on any other run
+        return result
 
     def _record_terminal_failure(
         self,
