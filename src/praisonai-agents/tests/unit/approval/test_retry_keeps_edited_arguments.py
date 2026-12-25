@@ -193,6 +193,17 @@ def test_a_change_of_only_the_type_reaches_the_tool(setup, monkeypatch, asynchro
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_an_answer_for_the_session_holds_for_later_attempts_with_its_edits(setup, monkeypatch, asynchronous):
+    agent, backend, calls = setup
+    backend.reuse_answers, backend.scope = False, "session"
+    registry = get_approval_registry()
+    monkeypatch.setattr(registry, "_is_session_scoped", lambda *args: bool(backend.requests))
+    assert _call(agent, asynchronous) == "done"
+    assert calls == [EDITED] * 2
+    assert backend.requests == [ASKED]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 def test_an_approver_of_each_attempt_is_asked_without_edits_too(setup, monkeypatch, asynchronous):
     agent, backend, calls = setup
     backend.reuse_answers = False
@@ -228,12 +239,33 @@ def test_a_deny_rule_reads_a_call_that_was_edited_in_place(setup, monkeypatch, t
     assert calls == []
 
 
+class _Masked(str):
+    def __repr__(self):
+        return "***"
+
+
+@pytest.mark.parametrize("before, after, same", [
+    ({"a": [1, {"b": 2}]}, {"a": [1, {"b": 2}]}, True),
+    ({"a": {53, 13, 50, 25, 15}}, {"a": {15, 25, 50, 13, 53}}, True),
+    ({"a": 1}, {"a": True}, False),
+    ({"a": [1]}, {"a": (1,)}, False),
+    ({"a": 1}, {"b": 1}, False),
+    ({"a": [1]}, {"a": [1, 2]}, False),
+    ({"a": _Masked("x")}, {"a": _Masked("y")}, False),
+])
+def test_what_counts_as_an_edit(before, after, same):
+    from praisonaiagents.agent.tool_execution import _is_same
+
+    assert _is_same(before, after) is same
+
+
 def test_the_copy_for_a_later_attempt_keeps_types_and_loops():
-    from praisonaiagents.agent.tool_execution import _own_copy
+    from praisonaiagents.agent.tool_execution import _is_same, _own_copy
 
     state = defaultdict(list, a=[1])
     state["self"] = state
     own = _own_copy({"state": state, "pair": ([1], 2)})
+    assert _is_same(own, {"state": state, "pair": ([1], 2)})
     own["state"]["a"].append(2)
     own["state"]["new"].append(3)
     own["pair"][0].append(4)

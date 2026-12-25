@@ -311,9 +311,9 @@ _loop_tool_pools_lock = threading.Lock()
 # How many tool middleware chains the current task runs inside of.
 _hook_depth: "contextvars.ContextVar[int]" = contextvars.ContextVar("_hook_depth", default=0)
 
+_ASKED_BACKEND = object()  # with the tool name, the key of the backend that is asked
 # Arguments an approver chose for the running tool call, by tool name. Approval runs on
 # each attempt, so a retry starts from these. A dict, as attempts may run in worker threads.
-_ASKED_BACKEND = object()  # with the tool name, the key of the backend that is asked
 _approved_call: "contextvars.ContextVar[Optional[dict]]" = contextvars.ContextVar("_approved_call", default=None)
 
 
@@ -350,17 +350,23 @@ def _own_copy(value, seen=None):
     return own
 
 
-def _was_edited(shown, arguments):
-    """Whether an approver changed the copy of *arguments* that it was shown.
-
-    Compares texts, as ``1 == True`` and ``{} == defaultdict()``. A change inside
-    another object, which the copy shares, is not seen.
-    """
-    try:
-        return {key: repr(value) for key, value in shown.items()} != {
-            key: repr(value) for key, value in arguments.items()}
-    except Exception:  # noqa: BLE001 - a value without a text
+def _is_same(one, other, seen=()):
+    """Whether two values have the same types and contents, so ``1`` is not ``True``."""
+    if one is other or id(one) in seen:  # a value may contain itself
         return True
+    if type(one) is not type(other):
+        return False
+    if isinstance(one, (dict, list, tuple)):
+        seen = (*seen, id(one))
+        if len(one) != len(other):
+            return False
+        if isinstance(one, dict):
+            return all(key in other and _is_same(item, other[key], seen) for key, item in one.items())
+        return all(_is_same(a, b, seen) for a, b in zip(one, other))
+    try:
+        return bool(one == other)
+    except Exception:  # noqa: BLE001 - not comparable, such as two arrays
+        return False
 
 
 class _LoopOpen:
@@ -4242,7 +4248,7 @@ class ToolExecutionMixin:
         except Exception:  # noqa: BLE001
             return False
 
-    def _record_approved_call(self, function_name, arguments, edited):
+    def _record_approved_call(self, function_name, arguments, decision, edited):
         """Remember that this call may run; arguments the approver edited also hold for its later attempts."""
         from ..approval import get_approval_registry
         registry, name = get_approval_registry(), getattr(self, "name", None)
@@ -4252,8 +4258,10 @@ class ToolExecutionMixin:
         attempts = _approved_call.get()
         if not edited or attempts is None:
             return
-        # A backend that is asked on each attempt edits what the model asked for.
-        if registry._reuses_answers(attempts.get((_ASKED_BACKEND, function_name)), name):
+        # A backend that is asked on each attempt edits what the model asked for. After an
+        # answer for the session it is not asked again.
+        if (getattr(decision, "scope", "once") != "once"
+                or registry._reuses_answers(attempts.get((_ASKED_BACKEND, function_name)), name)):
             attempts[function_name] = _own_copy(arguments)
 
     def _edited_call_denial(self, function_name, arguments):
@@ -4298,7 +4306,7 @@ class ToolExecutionMixin:
                 )
             return {"error": error_msg, "approval_denied": True}
         
-        edited = bool(decision.modified_args) or _was_edited(shown, arguments or {})
+        edited = bool(decision.modified_args) or not _is_same(shown, arguments or {})
         if edited:
             arguments = self._clean_tool_arguments(function_name, decision.modified_args or shown)
             logger.info(f"Using modified arguments: {arguments}")
@@ -4317,7 +4325,7 @@ class ToolExecutionMixin:
             if loop_denial is not None:
                 return loop_denial
 
-        self._record_approved_call(function_name, arguments, edited)
+        self._record_approved_call(function_name, arguments, decision, edited)
         return None, arguments
 
     async def _check_tool_approval_async(self, function_name, arguments):
@@ -4351,7 +4359,7 @@ class ToolExecutionMixin:
                 )
             return {"error": error_msg, "approval_denied": True}
         
-        edited = bool(decision.modified_args) or _was_edited(shown, arguments or {})
+        edited = bool(decision.modified_args) or not _is_same(shown, arguments or {})
         if edited:
             arguments = self._clean_tool_arguments(function_name, decision.modified_args or shown)
             logger.info(f"Using modified arguments: {arguments}")
@@ -4368,7 +4376,7 @@ class ToolExecutionMixin:
             if loop_denial is not None:
                 return loop_denial
 
-        self._record_approved_call(function_name, arguments, edited)
+        self._record_approved_call(function_name, arguments, decision, edited)
         return None, arguments
 
     def _execute_tool_with_circuit_breaker(self, function_name, arguments):
