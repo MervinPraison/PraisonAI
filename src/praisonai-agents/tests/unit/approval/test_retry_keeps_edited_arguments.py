@@ -486,3 +486,31 @@ def test_the_mode_of_the_agent_counts_for_the_edited_call(setup, monkeypatch, as
     monkeypatch.setattr(agent, "_resolve_permission_mode_decision", mode)
     assert "blocked by permission policy: mode" in str(_call(agent, asynchronous)), "the refusal says why"
     assert calls == []
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_a_retry_runs_without_arguments_when_all_were_removed(setup, monkeypatch, asynchronous):
+    agent, backend, _ = setup
+    agent._tool_timeout = 30
+    calls = []
+
+    async def remove(request):
+        backend.requests.append(dict(request.arguments))
+        return ApprovalDecision(approved=True, removed_args=["url"])
+
+    monkeypatch.setattr(backend, "request_approval", remove)
+
+    def fetch_page(url: str = "home") -> str:
+        """Fetch a page."""
+        calls.append(url)
+        if len(calls) < 3:
+            raise ConnectionError("reset")
+        return "done"
+
+    agent.tools = [fetch_page]
+    if asynchronous:
+        asyncio.run(agent.execute_tool_async("fetch_page", {"url": "a"}))
+    else:
+        agent.execute_tool("fetch_page", {"url": "a"})
+    assert calls == ["home"] * 3
+    assert backend.requests == [{"url": "a"}]

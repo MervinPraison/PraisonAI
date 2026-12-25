@@ -3637,7 +3637,7 @@ Summary:"""
         policy_hook = None
         if code_tools and code_execution_mode in _tool_capable:
             from ..approval import is_approval_required
-            from ..approval.utils import read_tool_paths
+            from ..approval.utils import approved_arguments, read_tool_paths
             from ..permissions import PermissionAction
             from ..tools.path_safety import read_filter
 
@@ -3657,8 +3657,9 @@ Summary:"""
                     if decision.approved is not True:
                         return (decision.reason or "approval denied") \
                             + self._read_refusal_hint(name, arguments), arguments
-                    if decision.modified_args:
-                        arguments = self._clean_tool_arguments(name, decision.modified_args)
+                    final_args = approved_arguments(decision, arguments, name)
+                    if final_args is not arguments:
+                        arguments = self._clean_tool_arguments(name, final_args)
                         deny = self._check_permission_manager_deny(name, arguments)
                         if isinstance(deny, dict):
                             return deny.get("error"), arguments

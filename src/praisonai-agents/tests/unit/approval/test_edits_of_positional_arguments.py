@@ -146,6 +146,10 @@ def test_code_mode_keeps_an_option_with_the_name_of_the_extra_arguments(monkeypa
     assert _code(monkeypatch, _echo, (0,), {"rest": [9]}, edits, policy) == result
 
 
+def test_code_mode_changes_an_option_beside_extra_arguments_of_that_name(monkeypatch):
+    assert _code(monkeypatch, _echo, (1, 2, 3), {"rest": [9]}, {"rest": [8]}, None) == (1, 2, (3,), {"rest": [8]})
+
+
 @pytest.mark.parametrize("editor", ["approver", "policy"])
 def test_code_mode_adds_extra_arguments_to_a_tool_without_options(monkeypatch, editor):
     def policy(name, arguments):
@@ -166,4 +170,4 @@ def test_code_mode_follows_a_policy_that_changes_only_a_type(monkeypatch, edits)
 @pytest.mark.parametrize("args,kwargs,call", [((), {"a": 1}, ((), {"a": 2})), ((7,), {"a": 1}, ((7,), {"a": 2}))])
 def test_a_tool_without_a_signature_gets_the_change_by_name(args, kwargs, call):
     decision = ApprovalDecision(approved=True, modified_args={"a": 2})
-    assert _call_with_edits(dict, args, kwargs, decision) == call
+    assert _call_with_edits(dict, args, kwargs, decision, "dict") == call
