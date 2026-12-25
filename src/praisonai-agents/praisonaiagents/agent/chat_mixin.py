@@ -282,6 +282,17 @@ async def _asend_natively(create, cancel_token, params):
     return LimitedStream(check, result) if params.get("stream") else result
 
 
+def _stopped_unanswered(cancel_token):
+    """Whether the turn bound here was stopped before it had an approved answer.
+
+    An answer kept although the turn was stopped while it was checked is a completed run.
+    """
+    if cancel_token is None or not cancel_token.was_cancelled():
+        return False
+    turn = _active_turn_cancel.get()
+    return not (turn and len(turn) > 2 and turn[2]["answered"])
+
+
 def _note_stopped_turn(agent, cancel_token):
     """Keep why the turn stopped, if one of its checks saw it cancelled or out of time."""
     if getattr(cancel_token, "timed_out", False):
@@ -298,6 +309,7 @@ def _enter_turn(agent, cancel):
     deadline = getattr(cancel, "deadline", None)
     limit = _run_deadline.set(deadline) if isinstance(deadline, (int, float)) else None
     counters = {"tools": 0, "error": None, "timed_out": False, "emptied": False,
+                "answered": False,  # an answer of the model was approved
                 "notice": None,  # LiteLLM's reply for a stopped turn, once it gave one
                 "agent": agent,
                 "outer": outer[2] if outer and len(outer) > 2 else None}
@@ -5354,15 +5366,10 @@ class ChatMixin:
             db_output = str(result) if result is not None else None
             # A guardrail-blocked turn returns a non-None refusal string; it must
             # be recorded as "error", not "completed" (the answer was rejected).
-            db_status = "cancelled" if _cancel is not None and _cancel.was_cancelled() else (
-                "error" if result is None else "completed"
-            )
+            stopped = _stopped_unanswered(_cancel)
+            db_status = "cancelled" if stopped else ("error" if result is None else "completed")
             if durable_context is not None:
-                outcome = (
-                    "cancelled"
-                    if _cancel is not None and _cancel.was_cancelled()
-                    else ("failed" if result is None else "succeeded")
-                )
+                outcome = "cancelled" if stopped else ("failed" if result is None else "succeeded")
                 durable_context.finalize(outcome)
                 self.execution.resume_run_id = None
             return result
@@ -6124,15 +6131,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             db_output = str(result) if result is not None else None
             # A guardrail-blocked turn returns a non-None refusal string; record
             # it as "error", not "completed" (see sync chat()).
-            db_status = "cancelled" if _cancel is not None and _cancel.was_cancelled() else (
-                "error" if result is None else "completed"
-            )
+            stopped = _stopped_unanswered(_cancel)
+            db_status = "cancelled" if stopped else ("error" if result is None else "completed")
             if durable_context is not None:
-                outcome = (
-                    "cancelled"
-                    if _cancel is not None and _cancel.was_cancelled()
-                    else ("failed" if result is None else "succeeded")
-                )
+                outcome = "cancelled" if stopped else ("failed" if result is None else "succeeded")
                 await durable_context.afinalize(outcome)
                 self.execution.resume_run_id = None
             return result

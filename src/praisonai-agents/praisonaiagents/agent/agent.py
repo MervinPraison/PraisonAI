@@ -6275,14 +6275,15 @@ Answer:"""
         turn = _active_turn_cancel.get()
         if turn is not None and turn[0] is not self:
             turn = None
+        outcome = turn[2] if turn and len(turn) > 2 else {}
         notice = getattr(turn[1], "notice", None) if turn else None
         if notice is not None and response_text == notice:
             # The notice of a stopped turn is no answer: rewritten, it would pass for one.
-            if len(turn) > 2:
-                turn[2]["notice"] = notice
+            outcome["notice"] = notice
             return True, response_text, None
 
         if not self._guardrail_fn:
+            outcome["answered"] = bool(response_text)
             return True, response_text, None
 
         from ..main import TaskOutput
@@ -6304,10 +6305,10 @@ Answer:"""
                 approved = str(guardrail_result.result)
             else:
                 approved = response_text
+            outcome["answered"] = bool(response_text)
             if approved == "" and response_text:
                 # A task tells this answer from a model that returned nothing.
-                if turn and len(turn) > 2:
-                    turn[2]["emptied"] = True
+                outcome["emptied"] = True
             return True, approved, None
         else:
             return False, None, guardrail_result.error
