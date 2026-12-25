@@ -39,7 +39,11 @@ pub(crate) fn provider_of(vendor: &str, config: LlmConfig) -> Option<Arc<dyn Llm
 
 /// Whether the provider for `config` accepts a temperature that somebody set.
 pub(crate) fn takes_temperature(config: &LlmConfig) -> bool {
-    Api::of_model(config, from_env) != Api::Anthropic
+    match Api::of_model(config, from_env) {
+        Api::Anthropic => false,
+        Api::Gemini => true,
+        Api::Responses | Api::ChatCompletions => super::openai::takes_temperature(config),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

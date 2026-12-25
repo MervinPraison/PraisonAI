@@ -234,6 +234,10 @@ async fn a_prompt_that_fails_exits_with_1() {
     let output = finish(cli(&["hello"]).spawn().unwrap()).await;
     assert_eq!(output.status.code(), Some(1));
     assert!(err(&output).contains("OPENAI_API_KEY"));
+    // The words before `prompt` would be lost.
+    let output = model.run(&["explain", "-v", "prompt", "bye"]).await;
+    assert_eq!(output.status.code(), Some(2));
+    assert!(err(&output).contains("before the subcommand"));
     let output = model.run(&["--modle", "x", "hello"]).await;
     assert_eq!(output.status.code(), Some(2));
     assert_eq!(model.requests().len(), 1);

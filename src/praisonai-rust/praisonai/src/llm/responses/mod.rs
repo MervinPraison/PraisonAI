@@ -17,6 +17,7 @@ use serde_json::Value;
 use super::driver::{Driver, Fallback, Wire};
 use super::endpoint::Endpoint;
 use super::http::{Service, OPENAI};
+use super::openai::warn_if_temperature_is_ignored;
 use super::{text_of, LlmConfig, LlmEventStream, LlmProvider, LlmRequest, LlmResponse, Message};
 use crate::error::{self, LlmFailure};
 use crate::tools::ToolDefinition;
@@ -65,6 +66,7 @@ pub struct OpenAiResponsesProvider(Driver<Responses>);
 impl OpenAiResponsesProvider {
     /// Create a new provider
     pub fn new(config: LlmConfig) -> Self {
+        warn_if_temperature_is_ignored(&config);
         Self(Driver::new(config))
     }
 }

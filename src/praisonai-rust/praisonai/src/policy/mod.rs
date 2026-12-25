@@ -425,11 +425,21 @@ impl PolicyEngine {
         self.enabled = false;
     }
 
-    /// Add a rule. A rule that cannot be evaluated is kept and blocks
+    /// Add a rule. One without a pattern and keywords matches nothing; a warning
+    /// is logged unless it is disabled or allows. A rule that cannot be evaluated is kept and blocks
     /// everything; [`try_add_rule`](Self::try_add_rule) rejects it instead.
     pub fn add_rule(&mut self, rule: PolicyRule) {
         if let Err(error) = rule.validate() {
             tracing::error!(%error, "invalid policy rule; it will block all content");
+        } else if rule.enabled
+            && rule.action != PolicyAction::Allow
+            && rule.pattern.is_none()
+            && rule.keywords.is_empty()
+        {
+            tracing::warn!(
+                rule = %rule.name,
+                "a policy rule matches nothing without a pattern or keywords"
+            );
         }
         self.rules.push(Entry {
             rule,

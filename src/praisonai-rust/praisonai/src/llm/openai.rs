@@ -51,7 +51,7 @@ const FALLBACKS: &[Fallback] = &[
 ];
 
 /// Claude 4.7 and later, and OpenAI's reasoning models. A temperature that the
-/// caller chose is never dropped silently.
+/// caller chose is never dropped silently: see [`warn_if_temperature_is_ignored`].
 pub(super) const NO_TEMPERATURE: Fallback = Fallback {
     signs: &["temperature"],
     change: |config, body| !config.has_custom_temperature() && body.remove("temperature").is_some(),
@@ -175,6 +175,7 @@ fn add_instruction(body: &mut Map<String, Value>, text: &str) {
 impl OpenAiProvider {
     /// Create a new OpenAI provider
     pub fn new(config: LlmConfig) -> Self {
+        warn_if_temperature_is_ignored(&config);
         Self(Driver::new(config))
     }
 
@@ -187,7 +188,7 @@ impl OpenAiProvider {
     ///
     /// Reasoning models (the `gpt-5`, `gpt-6`, `o1`, `o3` and `o4` families, but not
     /// `gpt-5-chat`) use `max_completion_tokens` instead of `max_tokens` and reject
-    /// `temperature` unless `gpt-6-luna` is run with `reasoning_effort = "none"`.
+    /// `temperature`, except from GPT-5.1 on with `reasoning_effort = "none"`.
     pub fn build_request_body(
         &self,
         messages: &[Message],
@@ -201,6 +202,8 @@ impl OpenAiProvider {
 struct Family {
     is_luna: bool,
     is_reasoning: bool,
+    /// Whether it accepts the effort "none", which turns reasoning off.
+    can_stop_reasoning: bool,
     /// Known not to reason. For an unknown model both are false.
     never_reasons: bool,
 }
@@ -216,6 +219,8 @@ impl Family {
         Self {
             is_luna: in_family(bare, "gpt-6-luna"),
             is_reasoning: is_one_of(&["gpt-5", "gpt-6", "o1", "o3", "o4"]) && !never_reasons,
+            // Not `gpt-5` itself, `gpt-5-mini` and so on.
+            can_stop_reasoning: bare.starts_with("gpt-5.") || in_family(bare, "gpt-6"),
             never_reasons,
         }
     }
@@ -226,8 +231,30 @@ pub(super) fn never_reasons(model: &str) -> bool {
     Family::of(model).never_reasons
 }
 
-/// The effort and the temperature to send. Reasoning models take no temperature,
-/// except for `gpt-6-luna` when it does not reason.
+/// Whether OpenAI's `config.model` accepts a temperature that somebody sets.
+/// Reasoning models take one only with the effort "none", which GPT-5.1 and later
+/// know. `gpt-6-luna` gets it by itself for a temperature, unless an effort is set.
+pub(super) fn takes_temperature(config: &LlmConfig) -> bool {
+    let family = Family::of(&config.model);
+    match config.reasoning_effort.as_deref() {
+        Some("none") => !family.is_reasoning || family.can_stop_reasoning,
+        None => !family.is_reasoning || family.is_luna,
+        Some(_) => !family.is_reasoning,
+    }
+}
+
+/// Say once per provider that the temperature of the caller has no effect.
+pub(super) fn warn_if_temperature_is_ignored(config: &LlmConfig) {
+    if config.has_custom_temperature() && !takes_temperature(config) {
+        tracing::warn!(
+            model = config.model,
+            "the temperature {} has no effect, because this model takes none while it reasons",
+            config.temperature
+        );
+    }
+}
+
+/// The effort and the temperature to send, see [`takes_temperature`].
 ///
 /// `must_not_reason`: the API would refuse the rest of this request otherwise.
 pub(super) fn effort_and_temperature(
@@ -238,9 +265,9 @@ pub(super) fn effort_and_temperature(
     let custom = config.has_custom_temperature();
     let effort = config.reasoning_effort.as_deref();
     let effort = effort.or((family.is_luna && (must_not_reason || custom)).then_some("none"));
-    let takes_temperature =
-        !family.is_reasoning || (family.is_luna && custom && effort == Some("none"));
-    (effort, takes_temperature.then_some(config.temperature))
+    // The default temperature is only for models that do not reason.
+    let sends_temperature = takes_temperature(config) && (custom || !family.is_reasoning);
+    (effort, sends_temperature.then_some(config.temperature))
 }
 
 /// The name of the model for whoever gets the request. OpenAI itself wants it
