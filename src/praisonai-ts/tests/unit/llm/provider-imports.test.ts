@@ -84,6 +84,6 @@ it('praisonai/core needs only the error classes of the `openai` package, now or 
     bundle: true, write: false, metafile: true, treeShaking: true, platform: 'node', format: 'esm', packages: 'external', outdir: 'unused',
     tsconfigRaw: {},
   });
-  const imported = Object.values(metafile.outputs).flatMap((output) => output.imports).map((each) => each.path);
-  expect(imported.filter((name) => name.startsWith('openai'))).toEqual(['openai/core/error']);
+  const imported = new Set(Object.values(metafile.outputs).flatMap((output) => output.imports).map((each) => each.path));
+  expect([...imported].filter((name) => name.startsWith('openai'))).toEqual(['openai/core/error']);
 });

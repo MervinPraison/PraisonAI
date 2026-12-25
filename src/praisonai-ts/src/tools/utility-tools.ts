@@ -5,7 +5,6 @@
  */
 
 import { randomUUID } from '../utils/uuid';
-import { buildChildEnv } from '../utils/child-env';
 
 /**
  * Tool result
@@ -271,31 +270,20 @@ export async function shell(command: string): Promise<ToolResult<string>> {
         return { success: false, error: `Command not allowed: ${cmd}` };
     }
 
+    // These options of find run another program, delete or write.
+    if (cmd === 'find' && parts.some((part) => /^-(exec|execdir|ok|okdir|delete|fls|fprint0?|fprintf)$/.test(part))) {
+        return { success: false, error: 'find may only search here' };
+    }
+
     try {
-        const { spawn } = await import('child_process');
+        const { runProcess } = await import('./local/run-process');
 
-        const result = await new Promise<{ stdout: string; stderr: string; code: number }>((resolve, reject) => {
-            const proc = spawn(cmd, parts.slice(1), {
-                shell: false,
-                timeout: 5000,
-                env: buildChildEnv(),
-            });
-
-            let stdout = '';
-            let stderr = '';
-
-            proc.stdout?.on('data', (data) => { stdout += data.toString(); });
-            proc.stderr?.on('data', (data) => { stderr += data.toString(); });
-
-            proc.on('close', (code) => {
-                resolve({ stdout, stderr, code: code ?? 1 });
-            });
-
-            proc.on('error', reject);
-        });
-
-        if (result.code !== 0) {
-            return { success: false, error: result.stderr || `Exit code ${result.code}` };
+        const result = await runProcess(cmd, parts.slice(1), { timeoutMs: 5000, maxOutput: 1024 * 1024 });
+        if (result.stopped) {
+            return { success: false, error: 'Stopped after 5 seconds' };
+        }
+        if (result.exitCode !== 0) {
+            return { success: false, error: result.stderr || `Exit code ${result.exitCode}` };
         }
 
         return { success: true, data: result.stdout || result.stderr };

@@ -484,6 +484,8 @@ def resolve_agent_knowledge(knowledge: Any, user_retrieval_config: Any
                 retrieval_config.setdefault('embedder_provider', _knowledge_config.embedder)
             if _knowledge_config.embedder_config:
                 retrieval_config.setdefault('embedder_config', _knowledge_config.embedder_config)
+            if _knowledge_config.agent_id:
+                retrieval_config['agent_id'] = _knowledge_config.agent_id
             # `config=` is an escape hatch for keys the dataclass does not
             # model. It now overrides the resolved values instead of
             # replacing the whole dict, which silently reset retrieval_k.
@@ -729,7 +731,9 @@ def resolve_agent_approval(approval: Any, is_interactive: Any, default_deny: Any
     ``is_interactive()`` and ``default_deny()`` are the agent's own hooks, called
     only on the paths that need them.
     """
-    from ..approval.protocols import ApprovalConfig
+    # The package first, not one of its modules: a thread that holds a module's import lock
+    # while another one imports the package makes both wait for each other.
+    from ..approval import PERMISSION_PRESETS, ApprovalConfig
     perm_deny = frozenset()  # Permission tier deny set (empty = no denials)
     # Optional Claude-Code-parity PermissionMode (bypass/plan/dont_ask/…).
     # None = normal rule flow. Consulted at tool-call approval time.
@@ -742,7 +746,6 @@ def resolve_agent_approval(approval: Any, is_interactive: Any, default_deny: Any
         # Deny-set presets are matched first so their exact behaviour is
         # unchanged; anything else falls through to the canonical
         # PermissionMode resolver, so all spellings share one model.
-        from ..approval.registry import PERMISSION_PRESETS
         # Normalise -/_ too so "read-only" hits the deny-set preset instead
         # of falling through to PermissionMode.resolve (which returns None
         # for deny-set names), which would silently produce an EMPTY deny
@@ -783,7 +786,6 @@ def resolve_agent_approval(approval: Any, is_interactive: Any, default_deny: Any
         _safety_env = (_raw_safety_env or "").strip().lower()
         _bypass_safety = _safety_env in ("off", "full", "none", "0", "false")
         if not _bypass_safety:
-            from ..approval.registry import PERMISSION_PRESETS
             _resolved_safety_env = _safety_env or "default"
             _preset_deny = PERMISSION_PRESETS.get(_resolved_safety_env)
             if _preset_deny is None and _safety_env:
@@ -922,7 +924,7 @@ def resolve_agent_model(
             auth = llm_config_obj.auth
         auth_profiles = llm_config_obj.auth_profiles
     elif llm is not None and model is None:
-        from ..utils.deprecation import warn_deprecated_param
+        from ..utils import warn_deprecated_param
         warn_deprecated_param(
             "llm",
             since="1.0.0",
@@ -1200,7 +1202,7 @@ def resolve_agent_tools(
     if toolsets:
         # Bound before the try: if the toolsets import fails, the except
         # clauses below must still be able to name ToolResolutionError.
-        from ..tools.resolver import ToolResolutionError
+        from ..tools import ToolResolutionError
         try:
             from ..toolsets import resolve_toolsets_for_model
             # Advertise the model-family's preferred edit primitive first

@@ -6,6 +6,7 @@ from contextvars import ContextVar
 import pytest
 
 from praisonaiagents.model_harness.scripted import ScriptedModel
+from praisonaiagents.llm import llm as llm_module
 from praisonaiagents.llm.llm import _dispatch_async_tool
 
 
@@ -84,6 +85,17 @@ async def test_cancelled_dispatch_does_not_start_a_queued_sync_callback(monkeypa
         await asyncio.wait_for(drained.wait(), timeout=1)
 
     assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_refused_call_is_marked_as_without_a_result(monkeypatch):
+    def refuse(*args):
+        raise llm_module.ToolCapacityError("too many timed-out tool workers")
+
+    monkeypatch.setattr(llm_module, "_run_with_timeout", refuse)
+    skipped = set()
+    result = await _dispatch_async_tool(lambda *a, **k: "ok", "lookup", {}, "id", 0, 1000, skipped)
+    assert (result, skipped) == ({"error": "capacity", "tool": "lookup"}, {"id"})
 
 
 @pytest.mark.asyncio

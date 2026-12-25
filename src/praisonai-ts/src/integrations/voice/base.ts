@@ -3,19 +3,23 @@
  * Matches mastra's MastraVoice pattern
  */
 
-import { chatAudioBytes, chatAudioRequest, defaultSpeechModel } from '../../ai/chat-audio';
-import { transcriptionLanguageField } from '../../ai/speech';
+import { speechModelName } from '../../ai/chat-audio';
+import { speakWithElevenLabs, speakWithOpenAI, transcribeWithOpenAI } from '../../ai/speech';
 import { setHidden } from '../../utils/hidden';
 
 export interface VoiceConfig {
   apiKey?: string;
+  /** Speech model */
   model?: string;
   voice?: string;
+  /** Address of the API (default for OpenAI: `OPENAI_BASE_URL`) */
+  baseURL?: string;
 }
 
 export interface SpeakOptions {
   voice?: string;
   speed?: number;
+  /** For your own provider: OpenAI and ElevenLabs have no pitch setting */
   pitch?: number;
   format?: 'mp3' | 'wav' | 'ogg' | 'opus';
 }
@@ -67,17 +71,25 @@ export abstract class BaseVoiceProvider {
   abstract isAvailable(): Promise<boolean>;
 }
 
+/** What the ready-made providers send. */
+function speechOptions(provider: string, text: string, { speed, pitch, format }: SpeakOptions = {}) {
+  if (pitch !== undefined) console.warn(`${provider} has no pitch setting, so it is left out.`);
+  return { text, speed, format: format === 'ogg' ? 'opus' as const : format };
+}
+
 /**
- * OpenAI Voice Provider (TTS and Whisper)
+ * OpenAI Voice Provider (speech and transcription)
  */
 export class OpenAIVoiceProvider extends BaseVoiceProvider {
-  private baseUrl: string;
+  private readonly model?: string;
+  private readonly baseURL?: string;
 
   constructor(config: VoiceConfig = {}) {
     super({ ...config, name: 'OpenAIVoice' });
     this.apiKey = config.apiKey || process.env.OPENAI_API_KEY;
+    this.model = config.model;
+    this.baseURL = config.baseURL;
     this.defaultVoice = config.voice || 'alloy';
-    this.baseUrl = 'https://api.openai.com/v1';
   }
 
   async speak(text: string, options?: SpeakOptions): Promise<Buffer> {
@@ -85,60 +97,24 @@ export class OpenAIVoiceProvider extends BaseVoiceProvider {
       throw new Error('OpenAI API key required for TTS');
     }
 
-    const response = await fetch(`${this.baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${this.apiKey}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify(chatAudioRequest(defaultSpeechModel(this.baseUrl), text, {
-        ...options,
-        voice: options?.voice || this.defaultVoice
-      }))
-    });
+    const model = speechModelName(this.model ?? '', this.baseURL);
+    return toBuffer((await speakWithOpenAI(model, this.request(text, options))).audio);
+  }
 
-    if (!response.ok) {
-      const error = await response.text();
-      throw new Error(`OpenAI TTS error: ${response.status} - ${error}`);
-    }
-
-    return Buffer.from(chatAudioBytes(await response.json(), text));
+  private request(text: string, options?: SpeakOptions) {
+    const { apiKey, baseURL } = this;
+    return { ...speechOptions(this.name, text, options), voice: options?.voice || this.defaultVoice, apiKey, baseURL };
   }
 
   async listen(audio: Buffer | ReadableStream, options?: ListenOptions): Promise<string> {
     if (!this.apiKey) {
-      throw new Error('OpenAI API key required for Whisper');
+      throw new Error('OpenAI API key required for transcription');
     }
 
-    const formData = new FormData();
-    
-    // Convert Buffer to Blob
-    const audioBlob = audio instanceof Buffer 
-      ? new Blob([new Uint8Array(audio)], { type: 'audio/mp3' })
-      : audio;
-    
-    formData.append('file', audioBlob as Blob, 'audio.mp3');
-    const model = options?.model || 'gpt-transcribe';
-    formData.append('model', model);
-    if (options?.language) {
-      formData.append(transcriptionLanguageField(model), options.language);
-    }
-
-    const response = await fetch(`${this.baseUrl}/audio/transcriptions`, {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${this.apiKey}`
-      },
-      body: formData
-    });
-
-    if (!response.ok) {
-      const error = await response.text();
-      throw new Error(`OpenAI Whisper error: ${response.status} - ${error}`);
-    }
-
-    const result = await response.json();
-    return result.text;
+    const { apiKey, baseURL } = this;
+    const { audioBytes } = await import('../../ai/audio-input');
+    const { text } = await transcribeWithOpenAI(options?.model ?? '', await audioBytes(audio), { language: options?.language, apiKey, baseURL });
+    return text;
   }
 
   async getSpeakers(): Promise<Speaker[]> {
@@ -161,12 +137,14 @@ export class OpenAIVoiceProvider extends BaseVoiceProvider {
  * ElevenLabs Voice Provider
  */
 export class ElevenLabsVoiceProvider extends BaseVoiceProvider {
-  private baseUrl: string;
+  private readonly model?: string;
+  private readonly baseURL?: string;
 
   constructor(config: VoiceConfig = {}) {
     super({ ...config, name: 'ElevenLabsVoice' });
     this.apiKey = config.apiKey || process.env.ELEVENLABS_API_KEY;
-    this.baseUrl = 'https://api.elevenlabs.io/v1';
+    this.model = config.model;
+    this.baseURL = config.baseURL;
   }
 
   async speak(text: string, options?: SpeakOptions): Promise<Buffer> {
@@ -174,35 +152,16 @@ export class ElevenLabsVoiceProvider extends BaseVoiceProvider {
       throw new Error('ElevenLabs API key required');
     }
 
-    const voiceId = options?.voice || this.defaultVoice || '21m00Tcm4TlvDq8ikWAM'; // Rachel
+    return toBuffer((await speakWithElevenLabs(this.model ?? '', this.request(text, options))).audio);
+  }
 
-    const response = await fetch(`${this.baseUrl}/text-to-speech/${voiceId}`, {
-      method: 'POST',
-      headers: {
-        'xi-api-key': this.apiKey,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        text,
-        model_id: 'eleven_monolingual_v1',
-        voice_settings: {
-          stability: 0.5,
-          similarity_boost: 0.5
-        }
-      })
-    });
-
-    if (!response.ok) {
-      const error = await response.text();
-      throw new Error(`ElevenLabs error: ${response.status} - ${error}`);
-    }
-
-    const arrayBuffer = await response.arrayBuffer();
-    return Buffer.from(arrayBuffer);
+  private request(text: string, options?: SpeakOptions) {
+    const { apiKey, baseURL } = this;
+    return { ...speechOptions(this.name, text, options), voice: options?.voice || this.defaultVoice, apiKey, baseURL };
   }
 
   async listen(_audio: Buffer | ReadableStream, _options?: ListenOptions): Promise<string> {
-    throw new Error('ElevenLabs does not support speech-to-text');
+    throw new Error("ElevenLabsVoiceProvider only speaks. For speech-to-text, use new AudioAgent({ provider: 'elevenlabs' }).transcribe(audio).");
   }
 
   async getSpeakers(): Promise<Speaker[]> {
@@ -210,7 +169,8 @@ export class ElevenLabsVoiceProvider extends BaseVoiceProvider {
       return [];
     }
 
-    const response = await fetch(`${this.baseUrl}/voices`, {
+    const baseURL = (this.baseURL || 'https://api.elevenlabs.io').replace(/\/+$/, '').replace(/\/v1$/, '');
+    const response = await fetch(`${baseURL}/v1/voices`, {
       headers: {
         'xi-api-key': this.apiKey
       }
@@ -232,6 +192,8 @@ export class ElevenLabsVoiceProvider extends BaseVoiceProvider {
     return !!this.apiKey;
   }
 }
+
+const toBuffer = (bytes: Uint8Array): Buffer => Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 
 // Factory functions
 export function createOpenAIVoice(config?: VoiceConfig): OpenAIVoiceProvider {

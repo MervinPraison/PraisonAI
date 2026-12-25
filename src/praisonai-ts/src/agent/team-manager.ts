@@ -12,8 +12,12 @@
  * the per-task re-selection cap the manager can re-delegate it forever.
  */
 
+import { jsonIn } from '../schema/json-in-text';
 import { Logger } from '../utils/logger';
+import type { CoordinatorModel } from './team-model';
+import type { Agent } from './simple';
 import type { TeamTaskStatus } from './team-options';
+import type { AgentUsageDetails } from './features/budget';
 
 /** MAX invalid selections before the loop gives up (Python: MAX_INVALID_SELECTIONS). */
 const MAX_INVALID_SELECTIONS = 3;
@@ -50,8 +54,8 @@ export const MANAGER_INSTRUCTIONS_SCHEMA = {
 
 /** Everything the loop needs from the team, so this module never touches team state directly. */
 export interface HierarchicalOptions {
-  /** Model the Manager agent runs on. Python parity: manager_llm. */
-  managerLlm: string;
+  /** Model the Manager agent runs on, and how it signs in. Python parity: manager_llm. */
+  manager: CoordinatorModel;
   /** Iteration ceiling. Python parity: max_iter. */
   maxIter: number;
   verbose: boolean;
@@ -66,10 +70,12 @@ export interface HierarchicalOptions {
   /** Run one task and leave its status updated. */
   runTask: (taskId: number) => Promise<void>;
   /**
-   * Ask the manager. Defaults to a "Manager" Agent on `managerLlm`; injectable
+   * Ask the manager. Defaults to a "Manager" Agent on `manager`; injectable
    * so a caller (or a test) can supply the decision without a model.
    */
   ask?: (prompt: string) => Promise<string>;
+  /** Told what the Manager agent has used, when the run ends. */
+  onManagerUsage?: (name: string, usage: AgentUsageDetails) => void;
 }
 
 /** Why the loop stopped. Useful to callers and to tests. */
@@ -81,7 +87,9 @@ function managerFailed(reason: string, cause?: unknown): Error {
 }
 
 /** Build the Manager agent Python creates for a hierarchical run. */
-async function createManagerAsk(managerLlm: string, verbose: boolean, signal?: AbortSignal): Promise<(prompt: string) => Promise<string>> {
+async function createManagerAsk(
+  { manager: model, verbose, signal }: HierarchicalOptions,
+): Promise<{ ask: (prompt: string) => Promise<string>; manager: Agent }> {
   const { Agent } = await import('./simple');
   const manager = new Agent({
     name: 'Manager',
@@ -89,37 +97,25 @@ async function createManagerAsk(managerLlm: string, verbose: boolean, signal?: A
     goal: 'Manage the entire flow of tasks and delegate them to the right agent',
     backstory: 'Expert project manager to coordinate tasks among agents',
     instructions: 'Decide the order of tasks and which agent executes them',
-    llm: managerLlm,
+    ...model,
     verbose,
     markdown: true,
     stream: false,
   });
-  return (prompt: string) => manager.chat(prompt, undefined, signal, { outputJson: MANAGER_INSTRUCTIONS_SCHEMA as unknown as Record<string, any> })
+  const ask = (prompt: string) => manager.chat(prompt, undefined, signal, { outputJson: MANAGER_INSTRUCTIONS_SCHEMA as unknown as Record<string, any> })
     // parseManagerInstructions() also reads a reply that only comes close to the schema.
     .catch((error) => { if (error?.code === 'INVALID_OUTPUT') return error.partialText; throw error; });
+  return { ask, manager };
 }
 
 /** Pull the manager's JSON out of a reply that may be fenced or padded with prose. */
 export function parseManagerInstructions(reply: string): ManagerInstructions | null {
-  const unfenced = reply.replace(/```(?:json)?/gi, '').trim();
-  const candidates = [unfenced];
-  const firstBrace = unfenced.indexOf('{');
-  const lastBrace = unfenced.lastIndexOf('}');
-  if (firstBrace >= 0 && lastBrace > firstBrace) candidates.push(unfenced.slice(firstBrace, lastBrace + 1));
-  for (const candidate of candidates) {
-    try {
-      const parsed = JSON.parse(candidate);
-      if (!parsed || typeof parsed !== 'object') continue;
-      const taskId = Number((parsed as any).task_id ?? (parsed as any).taskId);
-      const action = String((parsed as any).action ?? 'execute');
-      const agentName = String((parsed as any).agent_name ?? (parsed as any).agentName ?? '');
-      if (!Number.isFinite(taskId) && action.toLowerCase() !== 'stop') continue;
-      return { task_id: taskId, agent_name: agentName, action };
-    } catch {
-      // try the next candidate
-    }
-  }
-  return null;
+  const parsed = jsonIn(reply)?.value;
+  if (!parsed || typeof parsed !== 'object') return null;
+  const taskId = Number(parsed.task_id ?? parsed.taskId);
+  const action = String(parsed.action ?? 'execute');
+  if (!Number.isFinite(taskId) && action.toLowerCase() !== 'stop') return null;
+  return { task_id: taskId, agent_name: String(parsed.agent_name ?? parsed.agentName ?? ''), action };
 }
 
 /**
@@ -129,8 +125,16 @@ export function parseManagerInstructions(reply: string): ManagerInstructions | n
  * @throws when the manager's model call fails, or it keeps giving answers that cannot be used.
  */
 export async function runHierarchical(options: HierarchicalOptions): Promise<HierarchicalOutcome> {
-  const ask = options.ask ?? (await createManagerAsk(options.managerLlm, options.verbose, options.signal));
+  if (options.ask) return superviseTasks(options, options.ask);
+  const { ask, manager } = await createManagerAsk(options);
+  try {
+    return await superviseTasks(options, ask);
+  } finally {
+    options.onManagerUsage?.(manager.name, manager.usageDetails);
+  }
+}
 
+async function superviseTasks(options: HierarchicalOptions, ask: (prompt: string) => Promise<string>): Promise<HierarchicalOutcome> {
   const excluded = new Set<number>();
   const counted = new Set<number>();
   const failedReselects = new Map<number, number>();

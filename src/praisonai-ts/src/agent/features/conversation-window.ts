@@ -4,10 +4,13 @@
  * The agent keeps every message. What is sent is bounded by the `context` option,
  * and by the size the provider accepted after it refused a request as too long.
  * Whole turns are left out, oldest first, so a tool call and its result are never
- * parted. An agent without `context` that never met a limit does none of this.
+ * parted. With the strategy "summarize" the model's summary of them is sent
+ * instead (`conversation-summary.ts`). An agent without `context` that never met
+ * a limit does none of this.
  */
 import type { ContextManager } from '../../context/manager';
 import type { DbMessage } from '../../db/types';
+import type { AskForSummary } from './conversation-summary';
 import type { Message, TurnTranscript } from './turn-transcript';
 
 // ------------------------------------------------------------- earlier messages
@@ -39,6 +42,7 @@ export function replayedMessages(history: readonly any[], from = 0): any[] {
   const lead = leadingSystem(history);
   for (let i = 0; i < history.length; i++) {
     if (i === lead && i < from) i = from;
+    if (i >= history.length) break;
     const msg = history[i];
     if (!isSent(msg)) continue;
     const replay: any = { role: msg.role, content: msg.content };
@@ -102,7 +106,7 @@ const DENSE = 1.3;
 
 const NOT_ASCII = /[^\x00-\x7f]/;
 
-function textTokens(text: string, charsPerToken: number): number {
+export function textTokens(text: string, charsPerToken: number): number {
   if (!NOT_ASCII.test(text)) return text.length / charsPerToken;
   let dense = 0;
   for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) > 127) dense++;
@@ -131,6 +135,12 @@ const sum = (sizes: readonly number[], from = 0, to = sizes.length): number => {
 
 // ----------------------------------------------------------------------- window
 
+/** Loaded with the first summary, and kept. */
+let writer: typeof import('./conversation-summary') | undefined;
+
+/** Python `max_summary_tokens`, or less in a small window. */
+const summaryTokens = (usable: number): number => Math.min(500, Math.floor(usable / 8));
+
 /** Python `_CONTEXT_OVERFLOW_SHRINK_STEPS`. */
 const MAX_SHRINKS = 3;
 
@@ -152,8 +162,8 @@ export function isContextOverflow(error: any): boolean {
 }
 
 export class ConversationWindow {
-  /** Where the sent part of a conversation begins. A replaced conversation is a new array. */
-  private starts = new WeakMap<readonly unknown[], number>();
+  /** Where the sent part of a conversation begins, and the summary of what is before it. A replaced conversation is a new array. */
+  private starts = new WeakMap<readonly unknown[], { from: number; summary?: string }>();
   /** Estimated size of the request the provider took after it refused a longer one. */
   private ceiling?: number;
   private toolSizes = new WeakMap<object, number>();
@@ -165,9 +175,11 @@ export class ConversationWindow {
     manager.useModelWindow(getModelLimit(model), OUTPUT_RESERVE);
   }
 
-  /** The index in `history` from which this turn sends it. */
-  startOf(history: readonly unknown[]): number {
-    return this.starts.get(history) ?? 0;
+  /** Send the conversation from where earlier turns did, with their summary of what is before it. */
+  resume(transcript: TurnTranscript): void {
+    const earlier = this.starts.get(transcript.history ?? []);
+    transcript.sentFrom = earlier?.from ?? 0;
+    transcript.summary = earlier?.summary;
   }
 
   /**
@@ -181,6 +193,7 @@ export class ConversationWindow {
     const limits = manager?.requestLimits();
     const charsPerToken = limits?.charsPerToken ?? 4;
     const messages = transcript.sent;
+    if (transcript.summary && !transcript.unsummarized) transcript.summarize(transcript.summary, leadingSystem(messages));
     const schemas = this.toolTokens(tools, charsPerToken);
     const usable = Math.min(limits?.usable ?? Infinity, (this.ceiling ?? Infinity) + schemas);
     const trigger = Math.min((limits?.trigger ?? 1) * (limits?.usable ?? Infinity), usable);
@@ -204,11 +217,37 @@ export class ConversationWindow {
     const fixed = schemas + sum(sizes, 0, first);
 
     const room = Math.max(0, usable - fixed);
-    const target = Math.min((limits?.target ?? 0.75) * usable, room * 0.75);
+    let target = Math.min((limits?.target ?? 0.75) * usable, room * 0.75);
+    if (limits?.summarize && !transcript.summary) target = Math.max(0, target - summaryTokens(usable));
     if (limits?.toolsFirst) dropToolRounds(transcript, sizes, first, target, limits.keepRecent);
     dropTurns(transcript, sizes, first, target, limits?.keepRecent ?? 0);
     if (sum(sizes, first) > room) dropTurns(transcript, sizes, first, room, 0);
     if (sum(sizes, first) > room) transcript.shortenResults(room);
+  }
+
+  /**
+   * With the strategy "summarize": have the model add the turns that were just
+   * left out to the summary, and send that. Later turns go on with it, also when
+   * this one fails. Without a summary the turns stay left out.
+   */
+  summarize(transcript: TurnTranscript, manager: ContextManager | undefined, ask: AskForSummary, signal?: AbortSignal): Promise<void> | undefined {
+    const limits = transcript.omitted.length ? manager?.requestLimits() : undefined;
+    if (!limits?.summarize) return undefined;
+    const usable = Math.min(limits.usable, this.ceiling ?? Infinity, transcript.accepted ?? Infinity);
+    const { charsPerToken } = limits;
+    return (async () => {
+      writer ??= await import('./conversation-summary');
+      const omitted = transcript.omitted.splice(0);
+      const summary = await writer.writeSummary(omitted, transcript.summary, {
+        room: usable, length: summaryTokens(usable), tokens: (text) => textTokens(text, charsPerToken),
+      }, ask, signal);
+      if (summary === undefined) return;
+      if (transcript.accepted !== undefined) {
+        transcript.accepted += textTokens(summary, charsPerToken) - textTokens(transcript.summary ?? '', charsPerToken);
+      }
+      transcript.summarize(summary, leadingSystem(transcript.sent));
+      this.advance(transcript);
+    })();
   }
 
   /**
@@ -236,14 +275,18 @@ export class ConversationWindow {
 
   /** The turn is kept: later turns start where this one did, and stay under the size that was accepted. */
   commit(transcript: TurnTranscript): void {
-    const history = transcript.history ?? [];
     if (transcript.accepted !== undefined) this.ceiling = Math.min(this.ceiling ?? Infinity, transcript.accepted);
+    this.advance(transcript);
+  }
+
+  private advance(transcript: TurnTranscript): void {
+    const history = transcript.history ?? [];
     let start = Math.max(transcript.sentFrom, leadingSystem(history));
     const kept = start;
     for (let left = transcript.dropped; left > 0 && start < history.length; start++) if (isSent(history[start])) left--;
     // Only whole turns are left out, also when tool rounds between them were left out before.
     while (start > kept && start < history.length && history[start].role !== 'user') start--;
-    if (start > kept && start > this.startOf(history)) this.starts.set(history, start);
+    if (start > kept && start > (this.starts.get(history)?.from ?? 0)) this.starts.set(history, { from: start, summary: transcript.summary });
   }
 
   private toolTokens(tools: readonly any[] | undefined, charsPerToken: number): number {

@@ -6,6 +6,7 @@
  */
 
 import type { AttributionContext, AISDKBackendConfig } from './types';
+import { attributionHeaders } from '../../attribution';
 import { timerDelay } from '../../../utils/timers';
 
 /**
@@ -45,30 +46,8 @@ export function createAttributionMiddleware(ctx: AttributionContext): AISDKMiddl
   return {
     transformParams: async ({ params }) => {
       // Build attribution headers
-      const attributionHeaders: Record<string, string> = {};
-      
-      if (ctx.agentId) {
-        attributionHeaders['X-Agent-Id'] = ctx.agentId;
-      }
-      if (ctx.runId) {
-        attributionHeaders['X-Run-Id'] = ctx.runId;
-      }
-      if (ctx.traceId) {
-        attributionHeaders['X-Trace-Id'] = ctx.traceId;
-      }
-      if (ctx.sessionId) {
-        attributionHeaders['X-Session-Id'] = ctx.sessionId;
-      }
-      if (ctx.parentSpanId) {
-        attributionHeaders['X-Parent-Span-Id'] = ctx.parentSpanId;
-      }
-      
-      // Merge with existing headers
       const existingHeaders = (params.headers as Record<string, string>) || {};
-      const mergedHeaders = {
-        ...existingHeaders,
-        ...attributionHeaders
-      };
+      const mergedHeaders = { ...existingHeaders, ...attributionHeaders(ctx) };
       
       // Build provider options metadata
       const attributionMetadata: Record<string, string> = {};

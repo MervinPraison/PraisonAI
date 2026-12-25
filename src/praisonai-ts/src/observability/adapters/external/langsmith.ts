@@ -29,6 +29,7 @@ import type {
 } from '../../types';
 import { MemoryObservabilityAdapter } from '../memory';
 import { setHidden } from '../../../utils/hidden';
+import { isLoopbackEndpoint } from '../../otlp/endpoint';
 
 const DEFAULT_ENDPOINT = 'https://api.smith.langchain.com';
 
@@ -111,17 +112,6 @@ function pad(n: number): string {
   return (n % 1000).toString().padStart(3, '0');
 }
 
-/** True for http://localhost, 127.0.0.0/8 and ::1 — the only safe plaintext hosts. */
-function isLoopbackEndpoint(url: string): boolean {
-  let host: string;
-  try {
-    host = new URL(url).hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  } catch {
-    return false;
-  }
-  return host === 'localhost' || host === '::1' || /^127\.\d+\.\d+\.\d+$/.test(host);
-}
-
 /**
  * LangSmith orders sibling runs by a "dotted_order" string built from the run
  * start time and id. We keep a monotonic sequence per trace so ordering is
@@ -163,6 +153,8 @@ export class LangSmithObservabilityAdapter implements ObservabilityAdapter {
   private waiting = 0;
   private queue: Promise<void> = Promise.resolve();
   private deliveryErrors = 0;
+  /** Run updates that did not arrive, so far. */
+  failedDeliveries = 0;
 
   constructor(config?: ObservabilityToolConfig) {
     setHidden(this, { config: config || { name: 'langsmith' } });
@@ -427,6 +419,7 @@ export class LangSmithObservabilityAdapter implements ObservabilityAdapter {
       // delivered everything (bad key, network, 4xx/5xx). Surface it rather than
       // letting flush() imply a clean delivery.
       const failed = this.deliveryErrors;
+      this.failedDeliveries += failed;
       this.deliveryErrors = 0;
       console.warn(
         `[OBSERVABILITY] flush() on the "langsmith" adapter completed with ${failed} failed ` +

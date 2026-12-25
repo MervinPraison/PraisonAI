@@ -3,7 +3,7 @@
  * files, and the built-in ones.
  */
 import * as path from 'path';
-import type { PraisonTool } from '../../tools/registry/types';
+import type { PraisonTool, ToolMetadata } from '../../tools/registry/types';
 import { cliPath, readJson, updateJson } from './local-store';
 
 export interface SavedTool {
@@ -36,6 +36,30 @@ export async function addTool(packageOrPath: string): Promise<SavedTool> {
 /** The registry id that a saved tool gets when it is loaded. */
 export const registryId = ({ source }: SavedTool) => `${isPath(source) ? 'local' : 'npm'}:${source}`;
 
+/** Every built-in tool, under the id that `--tools` takes. */
+export async function builtinTools(): Promise<ToolMetadata[]> {
+  const { registerBuiltinTools } = await import('../../tools/tools');
+  const { getToolsRegistry } = await import('../../tools/registry/registry');
+  registerBuiltinTools();
+  return getToolsRegistry().list();
+}
+
+/** Such as `firecrawl`: a service, not a tool. Its tools have ids of their own. */
+export async function serviceOf(name: string): Promise<{ metadata: ToolMetadata; tools: string[] } | undefined> {
+  const { getAllBuiltinMetadata } = await import('../../tools/builtins');
+  const metadata = (await getAllBuiltinMetadata()).find(({ id }) => id === name);
+  if (!metadata) return undefined;
+  const tools = (await builtinTools()).filter(({ displayName }) => displayName === metadata.displayName).map(({ id }) => id);
+  return { metadata, tools };
+}
+
+export async function toolNotFound(name: string): Promise<string> {
+  const service = await serviceOf(name);
+  return service
+    ? `${name} is a service with several tools. Name one of them: ${service.tools.join(', ')}`
+    : `Tool not found: ${name}. "praisonai-ts tools list" shows the tools; "praisonai-ts tools add ./file.js" adds one.`;
+}
+
 async function loadSource(source: string): Promise<PraisonTool<unknown, unknown>> {
   const { registerLocalTool, registerNpmTool } = await import('../../tools/builtins/custom');
   return isPath(source) ? registerLocalTool(source) : registerNpmTool(source);
@@ -52,11 +76,18 @@ export async function loadTools(list: string | undefined): Promise<Array<Praison
       tools.push(await loadSource(known ? known.source : path.resolve(name)));
       continue;
     }
-    const { registerBuiltinTools } = await import('../../tools/tools');
+    if (name.startsWith('schedule_')) {
+      const { scheduleTools } = await import('../../scheduler/tools');
+      const tool = Object.values(scheduleTools()).find((candidate) => candidate.name === name);
+      if (tool) {
+        tools.push(tool as never);
+        continue;
+      }
+    }
+    await builtinTools();
     const { getToolsRegistry } = await import('../../tools/registry/registry');
-    registerBuiltinTools();
     const builtin = getToolsRegistry().tryCreate(name);
-    if (!builtin) throw new Error(`Tool not found: ${name}. "praisonai-ts tools list" shows the tools; "praisonai-ts tools add ./file.js" adds one.`);
+    if (!builtin) throw new Error(await toolNotFound(name));
     tools.push(builtin);
   }
   return tools;

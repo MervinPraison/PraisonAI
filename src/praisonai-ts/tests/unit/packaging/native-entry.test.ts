@@ -1,0 +1,74 @@
+/** `praisonai/mobile` for React Native: the file that Metro gets, run with no more than React Native has. */
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import * as vm from 'vm';
+import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
+
+const { buildNativeEntry } = require('../../../scripts/native-entry.js');
+const ROOT = path.resolve(__dirname, '..', '..', '..');
+
+let dir: string;
+let code: string;
+let model: ModelServer;
+
+beforeAll(async () => {
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'praison-native-'));
+  const file = path.join(dir, 'mobile.native.js');
+  await buildNativeEntry(file, path.join(ROOT, 'src', 'mobile.ts'));
+  code = fs.readFileSync(file, 'utf8');
+  model = await startModelServer((request) => (/weather/.test(request.messages[request.messages.length - 1].content)
+    ? { tools: [{ name: 'weather', args: { city: 'Rome' } }] }
+    : { text: 'one two' }));
+}, 60_000);
+afterAll(async () => {
+  await model.close();
+  fs.rmSync(dir, { recursive: true });
+});
+
+/** React Native's fetch: the whole answer at once, without a body to read from. */
+const nativeFetch = async (url: string, init: RequestInit) => {
+  const response = await fetch(url, init);
+  const text = await response.text();
+  return { ok: response.ok, status: response.status, headers: response.headers, text: async () => text, json: async () => JSON.parse(text) };
+};
+
+function load(): any {
+  const module = { exports: {} as any };
+  const globals: Record<string, unknown> = {
+    module, exports: module.exports, console: { ...console, log() {}, warn() {}, error() {} },
+    // Metro finds these two by name; anything else would have failed the build.
+    require: (name: string) => {
+      if (!/^openai(\/|$)/.test(name)) throw new Error(`Metro could not resolve ${name}`);
+      return require(name);
+    },
+    setTimeout, clearTimeout, setInterval, clearInterval, setImmediate, queueMicrotask, TextEncoder,
+    AbortController, Headers, URL, URLSearchParams, process: { env: {} }, navigator: { product: 'ReactNative' }, fetch: nativeFetch,
+  };
+  globals.global = globals.window = globals.self = globals;
+  vm.runInNewContext(code, globals);
+  return module.exports;
+}
+
+it('names nothing that Metro cannot find or work out', () => {
+  const named = [...code.matchAll(/(?<![.\w])require\(([^)]*)\)/g)].map((match) => match[1]);
+  expect(named.filter((name) => !/^"openai(\/[\w/]+)?"$/.test(name))).toEqual([]);
+  expect(code.replace(/\/\/.*|\/\*[\s\S]*?\*\//g, '')).not.toMatch(/(?<![.\w])import\(/);
+});
+
+it('runs an agent with tools in React Native', async () => {
+  const { Agent } = load();
+  const weather = { name: 'weather', description: 'w', parameters: { type: 'object', properties: { city: { type: 'string' } } }, execute: async ({ city }: any) => `${city} sunny` };
+  const agent = () => new Agent({ instructions: 'x', llm: 'gpt-4o-mini', apiKey: 'k', baseURL: model.url, tools: [weather] });
+  expect(await agent().start('hi')).toBe('one two');
+  const seen: string[] = [];
+  for await (const event of agent().streamEvents('weather')) seen.push(event.output ?? event.type);
+  expect([seen[0], seen[1], seen[seen.length - 1]]).toEqual(['tool_call', 'Rome sunny', 'finish']);
+});
+
+it('is what package.json gives React Native', () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+  const [first] = Object.keys(pkg.exports['./mobile']);
+  expect(first).toBe('react-native');
+  expect(pkg.exports['./mobile'][first].default).toBe('./dist/mobile.native.js');
+});

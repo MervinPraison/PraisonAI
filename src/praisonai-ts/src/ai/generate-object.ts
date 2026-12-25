@@ -5,8 +5,9 @@
  */
 
 import type { Message } from './types';
-import { loadOpenAIProvider, requireAISDK } from './load-ai-sdk';
+import { loadGoogleProvider, loadOpenAIProvider, requireAISDK } from './load-ai-sdk';
 import { checkModelRequest } from '../model-harness/guard';
+import { Logger } from '../utils/logger';
 
 export interface GenerateObjectOptions<T = unknown> {
   /** Model to use */
@@ -57,7 +58,7 @@ export interface GenerateObjectResult<T = unknown> {
 }
 
 export interface StreamObjectOptions<T = unknown> extends GenerateObjectOptions<T> {
-  /** Callback for partial object updates */
+  /** Called with the object as far as it has arrived. The answer is then read for you: `await result.object` is enough. */
   onPartialObject?: (partial: Partial<T>) => void | Promise<void>;
 }
 
@@ -104,8 +105,7 @@ async function resolveModel(modelString: string) {
         providerModule = await import('@ai-sdk/anthropic');
         return providerModule.anthropic(modelId);
       case 'google':
-        providerModule = await import('@ai-sdk/google');
-        return providerModule.google(modelId);
+        return (await loadGoogleProvider())(modelId);
       default:
         return (await loadOpenAIProvider())(modelId);
     }
@@ -230,5 +230,26 @@ export async function streamObject<T = unknown>(
     onFinish: options.onFinish,
   });
 
+  if (options.onPartialObject) {
+    // Nothing arrives until somebody reads. The caller can still read partialObjectStream too.
+    const [ours, theirs] = result.partialObjectStream.tee();
+    Object.defineProperty(result, 'partialObjectStream', { value: theirs });
+    void report(ours, options.onPartialObject);
+  }
+
   return result as StreamObjectResult<T>;
+}
+
+async function report(partials: AsyncIterable<any>, tell: (partial: any) => unknown): Promise<void> {
+  try {
+    for await (const partial of partials) {
+      try {
+        await tell(partial);
+      } catch (error) {
+        await Logger.warnAlways(`onPartialObject failed: ${(error as Error)?.message ?? error}`);
+      }
+    }
+  } catch {
+    // `result.object` says what went wrong.
+  }
 }
