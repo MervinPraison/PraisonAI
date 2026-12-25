@@ -311,6 +311,33 @@ def _raise_if_stopped() -> None:
         raise InterruptedError("Workflow cancelled")
 
 
+def _names_a_file(value: Any) -> bool:
+    """Whether ``value`` is a file, a URL, a content part, or a path that ends like a file's."""
+    if isinstance(value, dict):
+        return "type" in value
+    if not isinstance(value, (str, os.PathLike)):
+        return False
+    import mimetypes
+    path = os.fspath(value)
+    return path.startswith(("http://", "https://", "data:")) or os.path.isfile(path) or bool(
+        mimetypes.guess_type(path)[0])
+
+
+def _variable_images(variables: Dict[str, Any]) -> Optional[list]:
+    """The images that a workflow variable names for a step without images of its own.
+
+    ``image`` can also be a word of the task, such as a container image or a
+    record. Such a value stays text for the prompt.
+    """
+    for name in ("image_path", "image_url", "image"):
+        value = variables.get(name)
+        if value:
+            images = list(value) if isinstance(value, (list, tuple)) else [value]
+            if all(_names_a_file(image) for image in images):
+                return images
+    return None
+
+
 def _step_chat(agent: Any, action: Any, **kwargs: Any) -> Any:
     """``agent.chat(...)`` for a step; a turn cut by the agent's time limit fails the step."""
     from ..agent.chat_mixin import _chat_or_raise_if_cut
@@ -3406,10 +3433,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
         # Default: standard Agent with chat() method
         else:
             chat_kwargs = {"stream": stream, **self._step_output_kwargs(step)}
-            # The step's own images, else an image named by a workflow variable
-            attachments = getattr(step, 'images', None) or next(
-                (variables[k] for k in ('image_path', 'image_url', 'image') if variables.get(k)), None
-            )
+            attachments = getattr(step, 'images', None) or _variable_images(variables)
             if attachments:
                 chat_kwargs["attachments"] = [attachments] if isinstance(attachments, str) else attachments
             # tool_choice from YAML (auto, required, none): 'required' forces a tool call
