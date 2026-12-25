@@ -549,6 +549,8 @@ from ..tools.hosted import is_hosted_tool  # noqa: E402
 _usage_sink = contextvars.ContextVar("praisonai_llm_usage_sink", default=None)
 _agent_request_limiter = contextvars.ContextVar("praisonai_llm_agent_request_limiter", default=None)
 _deferred_history_sink = contextvars.ContextVar("praisonai_llm_deferred_history_sink", default=None)
+# ``(llm, notify, anotify, backoff)``: the owning Agent's ``ON_RETRY`` hooks and the waits of its ``retry=``.
+_retry_hook_sink = contextvars.ContextVar("praisonai_llm_retry_hook_sink", default=None)
 
 
 @contextmanager
@@ -1122,6 +1124,7 @@ Respond with ONLY a valid JSON tool call in this format:
         # Rate limiting and retry settings
         self._rate_limiter = extra_settings.get('rate_limiter', None)
         self._max_retries = extra_settings.get('max_retries', 3)
+        self._max_retries_explicit = 'max_retries' in extra_settings
         # Fixed delay applies only when explicitly configured; otherwise use jitter.
         self._retry_delay = extra_settings.get('retry_delay', 60)
         self._retry_delay_explicit = 'retry_delay' in extra_settings
@@ -1999,7 +2002,9 @@ Respond with ONLY a valid JSON tool call in this format:
         # no tools (pure completion) has no external side effects, so replaying a
         # post-dispatch failure is safe (at most re-bills the completion, which
         # the provider already dedupes far less than a double tool action).
-        side_effecting = bool(kwargs.get("tools"))
+        # With a retry policy the loop also makes the repeats of the SDK, which
+        # never had this limit: without them one timeout would end the turn.
+        side_effecting = bool(kwargs.get("tools")) and not self._retries_for_sdk(kwargs)
 
         from .error_classifier import _refuses_to_stream
         # Use new typed failover decision instead of old classification
@@ -2019,6 +2024,9 @@ Respond with ONLY a valid JSON tool call in this format:
         category = decision.reason
         can_retry = decision.is_retryable
         retry_delay = decision.backoff_ms / 1000.0  # Convert ms to seconds
+        hooks = self._retry_hooks()
+        if hooks is not None and hooks[2] and decision.action == "retry" and not self._retry_delay_explicit:
+            retry_delay = hooks[2](e, attempt)  # as retry= says; a switch of profile below does not wait
 
         # Apply refreshed subscription credentials (refresh I/O is done by the
         # caller so the async loop can offload it off the event loop).
@@ -2108,6 +2116,15 @@ Respond with ONLY a valid JSON tool call in this format:
             return None
         state["n"] = state.get("n", 0) + 1
         return min(2.0 * 2 ** (state["n"] - 1), 30.0, deadline - now)
+
+    def _retries_for_sdk(self, params):
+        """Whether the retry loop makes the configured retries, and the SDK inside LiteLLM none on top."""
+        return self._max_retries_explicit and "max_retries" in params
+
+    def _retry_hooks(self):
+        """``(notify, anotify, backoff)`` of the owning Agent, when a retry policy was set explicitly."""
+        sink = _retry_hook_sink.get()
+        return sink[1:] if sink is not None and sink[0] is self and self._max_retries_explicit else None
 
     def _additional_request_limiter(self):
         binding = _agent_request_limiter.get()
@@ -2235,6 +2252,8 @@ Respond with ONLY a valid JSON tool call in this format:
         # configured, pick the next profile in the tier so a shared instance
         # actually rotates instead of pinning its construction-time profile.
         active_profile, kwargs = self._select_active_profile(kwargs)
+        if self._retries_for_sdk(kwargs):
+            kwargs["max_retries"] = 0
 
         network_state: Dict[str, float] = {}
         attempt = 0
@@ -2319,6 +2338,9 @@ Respond with ONLY a valid JSON tool call in this format:
                     except ImportError:
                         pass
 
+                    hooks = self._retry_hooks()
+                    if hooks is not None:
+                        hooks[0](e, attempt, retry_delay, self._max_retries)
                     if self._rate_limiter is not None:
                         self._in_turn(self._rate_limiter.wait_for_retry, retry_delay)
                     else:
@@ -2351,6 +2373,8 @@ Respond with ONLY a valid JSON tool call in this format:
         # configured, pick the next profile in the tier so a shared instance
         # actually rotates instead of pinning its construction-time profile.
         active_profile, kwargs = self._select_active_profile(kwargs)
+        if self._retries_for_sdk(kwargs):
+            kwargs["max_retries"] = 0
 
         network_state: Dict[str, float] = {}
         attempt = 0
@@ -2441,6 +2465,9 @@ Respond with ONLY a valid JSON tool call in this format:
                     except ImportError:
                         pass
 
+                    hooks = self._retry_hooks()
+                    if hooks is not None:
+                        await hooks[1](e, attempt, retry_delay, self._max_retries)
                     if self._rate_limiter is not None:
                         await self._ain_turn(self._rate_limiter.wait_for_retry_async(retry_delay))
                     else:

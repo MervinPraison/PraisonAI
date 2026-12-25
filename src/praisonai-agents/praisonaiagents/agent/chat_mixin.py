@@ -3842,27 +3842,49 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         if (cfg is None or not classification.is_retryable or classification.should_compress_context
                 or retry_depth >= cfg.max_retries):
             return None
+        return self._policy_backoff(exc, retry_depth)
+
+    def _policy_backoff(self, exc, retry_depth):
+        """Seconds the ``retry=`` policy waits before a retry, raised to the server's ``Retry-After``."""
         from .retry_utils import jittered_backoff
         from ..llm.error_classifier import extract_retry_after
+        cfg = self._retry_config
         delay = jittered_backoff(retry_depth, base_delay=cfg.base_delay, max_delay=cfg.max_delay,
                                  jitter_ratio=cfg.jitter_ratio)
         return max(delay, extract_retry_after(exc, cap_seconds=cfg.max_delay) or 0.0)
 
-    def _retry_hook_input(self, exc, retry_depth, delay, operation):
-        """``ON_RETRY`` hook input for a retry chosen by ``_retry_delay``."""
+    def _retry_hook_input(self, exc, retry_depth, delay, operation, max_retries=None):
+        """``ON_RETRY`` hook input for a retry chosen by ``_retry_delay``, or by an LLM with ``max_retries``."""
         from ..hooks import HookEvent, OnRetryInput
         return OnRetryInput(
             session_id=getattr(self, '_session_id', 'default'), cwd=os.getcwd(),
             event_name=HookEvent.ON_RETRY, timestamp=str(time.time()), agent_name=self.name,
-            retry_count=retry_depth + 1, max_retries=self._retry_config.max_retries,
+            retry_count=retry_depth + 1,
+            max_retries=self._retry_config.max_retries if max_retries is None else max_retries,
             error_message=str(exc), operation=operation, delay_seconds=delay, attempt=retry_depth,
         )
+
+    def _notify_llm_retry(self, error, attempt, delay, max_retries):
+        """Fire ``ON_RETRY`` for a retry the custom LLM makes itself."""
+        from ..hooks import HookEvent
+        self._hook_runner.execute_sync(
+            HookEvent.ON_RETRY, self._retry_hook_input(error, attempt, delay, "llm_request", max_retries))
+
+    async def _anotify_llm_retry(self, error, attempt, delay, max_retries):
+        """Async twin of :meth:`_notify_llm_retry`."""
+        from ..hooks import HookEvent
+        await self._hook_runner.execute_async(
+            HookEvent.ON_RETRY, self._retry_hook_input(error, attempt, delay, "llm_request", max_retries))
+
+    def _explicit_retries(self):
+        """``max_retries`` of the ``retry=`` the user set; None when none was set (or just ``True``)."""
+        return getattr(self, "_llm_option_kwargs", {}).get("max_retries")
 
     def _native_endpoint_retries(self):
         """Use the configured budget on explicit native endpoints and zero on any native route with retries off."""
         if getattr(self, "_using_custom_llm", False):
             return None
-        retries = getattr(self, "_llm_option_kwargs", {}).get("max_retries")
+        retries = self._explicit_retries()
         # retry=False also covers the default and environment-only routes.
         return retries if retries == 0 or getattr(self, "_openai_base_url", None) else None
 
@@ -4061,7 +4083,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                     used=current_cost,
                     agent_id=self.name
                 )
-        from ..llm.llm import LLM, _bind_deferred_tool_history, _usage_sink
+        from ..llm.llm import LLM, _bind_deferred_tool_history, _retry_hook_sink, _usage_sink
         from ..utils.cost_utils import _lookup_model_pricing
 
         llm = llm if llm is not None else self.llm_instance
@@ -4092,10 +4114,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         @contextlib.contextmanager
         def bind():
             token = _usage_sink.set((llm, record))
+            retry_token = _retry_hook_sink.set((llm, self._notify_llm_retry, self._anotify_llm_retry,
+                                                self._policy_backoff if self._explicit_retries() else None))
             try:
                 with bind_middleware(llm, middleware), _bind_deferred_tool_history(llm, self._deferred_result_sink()):
                     yield
             finally:
+                _retry_hook_sink.reset(retry_token)
                 _usage_sink.reset(token)
         return bind
 

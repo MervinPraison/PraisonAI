@@ -2755,8 +2755,8 @@ Your Role: {self.role}
             # Tool configuration - use consolidated config when available  
             'tool_config': getattr(self, '_tool_config', None),
             
-            # Retry configuration
-            'retry': getattr(self, '_retry_config', None),
+            # Only what the user set: the default must not become an explicit policy
+            'retry': None if self._explicit_retries() is None else self._retry_config or False,
             
             # CLI backend
             'cli_backend': getattr(self, '_cli_backend', None),
