@@ -50,3 +50,28 @@ def test_each_run_adds_its_turn_to_the_saved_session(tmp_path, monkeypatch, entr
         assert saved() == [
             text for n in range(1, number + 1) for text in (f"question {n}", "answer")
         ]
+
+
+@pytest.mark.parametrize("history", [False, True])
+def test_overlapping_runs_save_each_message_once(tmp_path, monkeypatch, history):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:9/v1")  # chat completions, never reached
+    monkeypatch.setattr(AsyncCompletions, "create", _areply)
+    monkeypatch.chdir(tmp_path)
+    store = DefaultSessionStore(session_dir=str(tmp_path / "sessions"))
+    agent = Agent(
+        name="a", instructions="x", model="gpt-4o-mini", output="silent",
+        memory=MemoryConfig(history=history, auto_save="s1", user_id="u1"),
+    )
+    if history:
+        agent._session_store = store
+
+    async def overlap():
+        await asyncio.gather(*(agent.arun(f"question {n}") for n in range(8)))
+
+    asyncio.run(overlap())
+    if history:
+        saved = [m.content for m in store.get_session("s1").messages]
+    else:
+        saved = [m["content"] for m in agent._memory_instance.resume_session("s1")["conversation_history"]]
+    assert sorted(saved) == sorted([f"question {n}" for n in range(8)] + ["answer"] * 8)

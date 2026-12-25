@@ -359,6 +359,18 @@ class ExecutionMixin:
         return result
 
     async def _aexecute_run_prompt(self, prompt, **kwargs):
+        if self.auto_save:
+            return await self._aexecute_and_save(prompt, **kwargs)
+        return await self._aexecute_prompt(prompt, **kwargs)
+
+    @serial_aturn
+    async def _aexecute_and_save(self, prompt, **kwargs):
+        """One turn and its save. The next turn waits: its unsaved messages must not be saved here."""
+        result = await self._aexecute_prompt(prompt, **kwargs)
+        await asyncio.to_thread(self._auto_save_session)  # file work stays off the loop
+        return result
+
+    async def _aexecute_prompt(self, prompt, **kwargs):
         # Initial async parity covers planning with the Agent's native model.
         if (
             self.planning
@@ -369,12 +381,8 @@ class ExecutionMixin:
             and not self.planning_tools
             and getattr(self._planning_config, "llm", None) in (None, "", self.llm)
         ):
-            result = await self._astart_with_planning(prompt, **kwargs)
-        else:
-            result = await self.achat(prompt, **kwargs)
-        if self.auto_save:
-            await asyncio.to_thread(self._auto_save_session)  # file work stays off the loop
-        return result
+            return await self._astart_with_planning(prompt, **kwargs)
+        return await self.achat(prompt, **kwargs)
 
     def _caller_mode_result(self, response, turns, start_time, started_at):
         """AutonomyResult for a caller-mode run; as in iterative mode, only an answer is a success."""
