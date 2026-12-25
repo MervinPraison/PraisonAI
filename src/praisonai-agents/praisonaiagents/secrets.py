@@ -551,13 +551,20 @@ def mask_credential_items(text: str, is_name=is_credential_name, mask=None) -> s
 def _mask_item(raw: str, name: str) -> str:
     """Judge ``raw`` as the value of ``"name": raw`` is judged; ``auth`` as ``token``.
 
-    A short number, such as an id, and a scope below ``auth``, such as ``write:pets``, stay.
+    A short number, such as an id, stays, and below ``auth`` also a scope, such as
+    ``write:pets``, and a phrase without digits, such as ``Sign in to continue``.
     """
     import re
 
     key = re.search(_CREDENTIAL_NAME_PATTERN, name)["key"].lower()
-    if re.fullmatch(r"\d{1,3}", raw) or key == "auth" and re.fullmatch(r"""\W*[a-z_.-]+:[a-z_.:*-]+\W*""", raw):
+    if re.fullmatch(r"\d{1,3}", raw):
         return raw
+    if key == "auth":
+        text = raw.strip("\\\"' ")
+        if re.fullmatch(r"[a-z_.-]+:[a-z_.:*-]+", text):
+            return raw
+        if not re.search(r"\d", text) and re.match(r"(?!(?i:bearer|basic|digest|token|apikey)\s)\S+\s+\S", text):
+            return raw
     prefix = f'"{"token" if key == "auth" else key}": '
     return _mask_assignments(prefix + raw)[len(prefix):]
 

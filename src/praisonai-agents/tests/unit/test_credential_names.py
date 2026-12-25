@@ -55,6 +55,7 @@ def test_data_is_masked(held, mask):
     '{"tokens": ["the", " cat"], "max_tokens": [12345678]}',
     '{"tokens": {"prompt": 1200, "completion": 300}}',
     '{"petstore_auth": ["write:pets", "read:pets"]}',
+    """{"auth": {"title": "Sign in to continue.", "noAccount": "Don't have an account?"}}""",
     '{"author": ["Jane Smith 1234567"], "keys": ["a1b2c3d4e5"]}',
     '{"name": "color", "value": "a1b2c3d4e5"}',
 ])
@@ -79,3 +80,15 @@ def test_long_text_is_read_in_linear_time(text):
     redact_outbound(text, assignments=True)
     redact_string(text)
     assert time.process_time() - start < 10  # generous; well under a second
+
+
+@pytest.mark.parametrize("value", ["Bearer abcdefghijklm", "Basic abcdefghijklm", "pass word 12"])
+def test_a_scheme_or_a_digit_below_auth_is_masked(value):
+    assert redact_outbound(json.dumps({"auth": [value]}), assignments=True) == '{"auth": ["[REDACTED]"]}'
+
+
+def test_the_time_for_a_value_below_auth_grows_with_its_length():
+    start = time.perf_counter()
+    for unit in (".:", ".", "a ", " a"):
+        redact_outbound('{"auth": ["' + unit * 1500 + '9"]}', assignments=True)
+    assert time.perf_counter() - start < 2
