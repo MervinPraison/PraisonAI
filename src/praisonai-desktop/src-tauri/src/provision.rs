@@ -697,11 +697,11 @@ pub fn needs_reprovision(existing_stamp: Option<&str>, packages: &[&str]) -> boo
 // workflow surface (AgentsGenerator, AgentTeam, AgentFlow). Without it the
 // app's venv has no `praisonai` binary, so that entire surface is unreachable
 // from inside the bundle even though the docs point users straight at it.
-// Computer-use live voice, multimodal tool results, VLM planner, and image
-// processing ship in praisonaiagents>=1.9.11, praisonai>=4.9.11, and pillow>=10.0.0.
+// 1.10.0 / 4.10.0 are the first releases whose default speech and chat models
+// outlive January 2027, when OpenAI switches off `tts-1` and `gpt-4o`. Pillow is for images.
 pub const ENGINE_PACKAGES: &[&str] = &[
-    "praisonaiagents>=1.9.11",
-    "praisonai>=4.9.11",
+    "praisonaiagents>=1.10.0",
+    "praisonai>=4.10.0",
     "pillow>=10.0.0",
 ];
 
@@ -1300,8 +1300,8 @@ mod tests {
             "deps_step must pass --upgrade so existing venvs pull newer releases: {:?}",
             step.args
         );
-        assert!(ENGINE_PACKAGES.contains(&"praisonaiagents>=1.9.11"));
-        assert!(ENGINE_PACKAGES.contains(&"praisonai>=4.9.11"));
+        assert!(ENGINE_PACKAGES.contains(&"praisonaiagents>=1.10.0"));
+        assert!(ENGINE_PACKAGES.contains(&"praisonai>=4.10.0"));
         assert!(ENGINE_PACKAGES.contains(&"pillow>=10.0.0"));
     }
 
@@ -1524,15 +1524,16 @@ mod tests {
         assert!(step.program.ends_with("python.exe"), "{}", step.program);
         assert!(step.args.iter().any(|a| a == "pip"));
         assert!(step.args.iter().any(|a| a == "--upgrade"));
-        assert!(step.args.iter().any(|a| a == "praisonai>=4.9.11"));
+        assert!(step.args.iter().any(|a| a == "praisonai>=4.10.0"));
     }
 
     #[test]
     fn leftover_4_9_7_engine_is_below_the_current_floors() {
         assert!(installed_below_engine_floors(Some("4.9.7"), Some("1.9.8")));
-        assert!(installed_below_engine_floors(Some("4.9.11"), Some("1.9.10")));
-        assert!(!installed_below_engine_floors(Some("4.9.11"), Some("1.9.11")));
-        assert!(installed_below_engine_floors(None, Some("1.9.11")));
+        assert!(installed_below_engine_floors(Some("4.9.11"), Some("1.9.11")));
+        assert!(installed_below_engine_floors(Some("4.10.0"), Some("1.9.11")));
+        assert!(!installed_below_engine_floors(Some("4.10.0"), Some("1.10.0")));
+        assert!(installed_below_engine_floors(None, Some("1.10.0")));
     }
 
     #[test]
