@@ -10,8 +10,30 @@ REST) service. It reuses the official GHCR image — no new build pipeline is re
 kubectl create secret generic praisonai-gateway-auth \
   --from-literal=GATEWAY_AUTH_TOKEN="$(openssl rand -hex 16)"
 
-# 2. Install from a local checkout
+# 2. Write values.yaml: the gateway does not start without a config
+cat > values.yaml <<'EOF'
+config:
+  agents:
+    assistant:
+      instructions: You are a helpful assistant.
+  channels:
+    telegram:
+      token: ${TELEGRAM_BOT_TOKEN}
+      allowed_users: ["123456789"]
+  gateway:
+    allowed_origins: ["https://agents.example.com"]
+env:
+  - name: TELEGRAM_BOT_TOKEN
+    valueFrom:
+      secretKeyRef: { name: praisonai-telegram, key: TELEGRAM_BOT_TOKEN }
+  - name: OPENAI_API_KEY
+    valueFrom:
+      secretKeyRef: { name: praisonai-llm, key: OPENAI_API_KEY }
+EOF
+
+# 3. Install from a local checkout
 helm install praisonai ./src/praisonai-bot/infra/helm/praisonai-gateway \
+  -f values.yaml \
   --set auth.existingSecret=praisonai-gateway-auth \
   --set image.tag=latest
 ```
@@ -30,6 +52,7 @@ curl http://127.0.0.1:8765/health
 | `replicaCount` | `1` | Gateway replicas. See WebSocket note below before scaling. |
 | `image.repository` | `ghcr.io/mervinpraison/praisonai` | Official GHCR image. |
 | `image.tag` | `""` (Chart `appVersion`) | Pin a released tag in production. |
+| `config` | `{}` | Contents of `gateway.yaml`, mounted from a ConfigMap. Required unless the image contains a config. Keep secrets in `env` as `${NAME}`. |
 | `command` | `["praisonai","gateway","start","--host","0.0.0.0"]` | Container entrypoint. |
 | `auth.enabled` | `true` | Inject `GATEWAY_AUTH_TOKEN` into the pod. |
 | `auth.existingSecret` | `""` | Reference a pre-created Secret (preferred / GitOps-friendly). |
@@ -56,8 +79,9 @@ To run without a token (e.g. local testing behind trusted networking) set
 ## WebSocket ingress
 
 The gateway is stateful per connection. The default NGINX annotations set long
-read/send timeouts. For multiple replicas, enable **sticky sessions** (or a shared
-session backend) — otherwise reconnecting clients may land on a different pod:
+read/send timeouts. For multiple replicas, set `config.gateway.turn_lock` to
+`{ backend: redis, url: "${REDIS_URL}" }` so two pods never run one session at the
+same time, and enable **sticky sessions**, because each pod keeps its own sessions:
 
 ```yaml
 ingress:
