@@ -1,0 +1,125 @@
+"""The error text of a failed step is not handed on as that step's output."""
+
+import pytest
+
+from praisonaiagents import Agent, AgentFlow, Task
+from praisonaiagents.workflows import include, loop, repeat
+from praisonaiagents.workflows.workflow_configs import WorkflowHooksConfig
+
+NO_OUTPUT = "There is no output from an earlier step."
+
+
+class Fake(Agent):
+    """Answers with the next reply; an exception among them is raised."""
+
+    def chat(self, prompt, *args, **kwargs):
+        self.prompts.append(prompt)
+        reply = self.replies.pop(0) if self.replies else "ok"
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+
+def fake(name, *replies):
+    made = Fake(name=name, instructions="x", output="silent")
+    made.replies, made.prompts = list(replies), []
+    return made
+
+
+def failing(kind, **kwargs):
+    options = {"name": "bad", "on_error": "continue", "max_retries": 0, **kwargs}
+    if kind == "handler":
+        def handler(ctx):
+            raise ValueError("kaboom")
+        return Task(handler=handler, **options)
+    return Task(description="do it", agent=fake("bad", ValueError("kaboom")), **options)
+
+
+def run(*steps, **kwargs):
+    return AgentFlow(steps=list(steps), output="silent", variables={"xs": ["1"]}, **kwargs).start("go")
+
+
+@pytest.mark.parametrize("kind", ["agent", "handler"])
+@pytest.mark.parametrize("wrap", [lambda s: s, lambda s: [loop(steps=s, over="xs")]], ids=["top", "loop"])
+def test_next_step_variable_and_file_do_not_get_the_error_text(kind, wrap, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    report = tmp_path / "report.txt"
+    report.write_text("yesterday's report")
+    after, named = fake("after"), fake("named")
+
+    result = run(*wrap([
+        failing(kind, output_file="report.txt"), after,
+        Task(name="named", description="Report: [{{bad_output}}]", agent=named),
+    ]))
+
+    assert after.prompts == [NO_OUTPUT]
+    assert named.prompts[0].startswith("Report: []")
+    assert report.read_text() == "yesterday's report"
+    assert result["variables"].get("bad_output") is None
+    assert (result["status"], result["output"]) == ("failed", None)
+    assert "kaboom" in result["error"]
+
+
+@pytest.mark.parametrize("on_error", ["continue", "stop"])
+def test_step_record_keeps_the_error_and_has_no_output(on_error):
+    record = run(failing("handler", on_error=on_error))["steps"][0]
+
+    assert (record["status"], record["output"], record["error"]) == ("failed", None, "kaboom")
+
+
+def test_value_of_an_earlier_pass_does_not_stand_for_a_failed_one():
+    bad = Task(name="bad", description="do it", on_error="continue", max_retries=0,
+               agent=fake("bad", "first pass", ValueError("kaboom")))
+    named = fake("named")
+
+    run(repeat([bad], max_iterations=2),
+        Task(name="named", description="Report: [{{bad_output}}]", agent=named))
+
+    assert named.prompts[0].startswith("Report: []")
+
+
+@pytest.mark.parametrize("wrap", [lambda s: s, lambda s: loop(s, over="xs")], ids=["top", "loop"])
+def test_answer_refused_before_the_error_is_not_handed_on(wrap, monkeypatch):
+    monkeypatch.setattr("praisonaiagents.workflows.workflows.time.sleep", lambda seconds: None)
+    bad = Task(name="bad", description="do it", on_error="continue", max_retries=1,
+               agent=fake("bad", "refused draft", ValueError("kaboom")),
+               guardrails=lambda output: (False, "not good enough"))
+    after = fake("after")
+
+    run(wrap(bad), after)
+
+    assert after.prompts == [NO_OUTPUT]
+
+
+def test_error_hook_is_called_for_an_error_that_is_not_retried():
+    class Final(ValueError):
+        is_retryable = False
+
+    def handler(ctx):
+        raise Final("no second try")
+
+    errors, completed = [], []
+    run(Task(name="bad", handler=handler), hooks=WorkflowHooksConfig(
+        on_step_error=lambda name, error: errors.append((name, str(error))),
+        on_step_complete=lambda name, result: completed.append((name, result.output)),
+    ))
+
+    assert errors == [("bad", "no second try")]
+    assert completed == [("bad", "")]
+
+
+def test_verbose_run_shows_the_failure_and_no_missing_output_warning(capsys):
+    AgentFlow(steps=[failing("handler")], output="verbose").start("go")
+
+    printed = capsys.readouterr().out
+    assert "⚠️ bad failed: kaboom" in printed
+    assert "✅ bad" not in printed
+    assert "output is None" not in printed
+
+
+def test_included_flow_reports_its_error_and_not_the_last_good_answer():
+    sub = AgentFlow(name="sub", steps=[failing("handler"), fake("after", "a good answer")], output="silent")
+
+    result = run(include(workflow=sub))
+
+    assert result["error"] == "include:sub: Included sub failed: bad: kaboom"

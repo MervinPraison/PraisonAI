@@ -2626,16 +2626,15 @@ class AgentFlow:
                         
                 except Exception as e:
                     step_error = e
-                    output = f"Error: {e}"
-                    
+                    output = None  # the error text is no output for the next step
+
                     # Gap 3b fix: Check if error is retryable and implement exponential backoff
                     is_retryable = getattr(e, 'is_retryable', not isinstance(e, InterruptedError))  # Default to retryable
                     if not is_retryable:
                         # Non-retryable error - break out of retry loop immediately
                         if verbose:
                             print(f"❌ {step.name} failed with non-retryable error: {redact_outbound(str(e))}")
-                        if isinstance(e, InterruptedError):
-                            self._notify_step_error(step, e)
+                        self._notify_step_error(step, e)
                         break
                     
                     retry_count += 1
@@ -2689,8 +2688,8 @@ class AgentFlow:
             # Honor the step's on_error flow-control setting. When a step
             # exhausts its retries (error or unresolved guardrail) and
             # on_error == "stop" (the Task default), abort the workflow and mark
-            # it failed instead of feeding the error string forward into the next
-            # step and falsely reporting overall success.
+            # it failed instead of running the next step without this one's output
+            # and falsely reporting overall success.
             if step_failed and getattr(step, 'on_error', 'stop') == 'stop':
                 self.status = "failed"
                 results.append({
@@ -2773,8 +2772,10 @@ class AgentFlow:
                     logger.warning("Could not cache workflow step '%s'", step.name)
             
             if verbose:
-                shown = redact_outbound(str(output)) if step_failed else str(output)
-                print(f"✅ {step.name}: {shown}")
+                if step_failed:
+                    print(f"⚠️ {step.name} failed: {redact_outbound(str(failure_reason))}")
+                else:
+                    print(f"✅ {step.name}: {output}")
             
             # Handle early stop
             if stop:
@@ -2787,7 +2788,9 @@ class AgentFlow:
             all_variables[var_name] = output
             
             # Validate output and warn about issues
-            if output is None:
+            if step_error:
+                pass  # reported above; there is no output to look at
+            elif output is None:
                 logger.warning(f"⚠️  Step '{step.name}': Output is None. Agent may not have returned expected format.")
                 if verbose:
                     print(f"⚠️  WARNING: Step '{step.name}' output is None!")
@@ -3164,8 +3167,9 @@ Respond with JSON: {{"approved": true/false, "reason": "Brief explanation"}}
                 
                 step_result = {
                     "step": step_name,
-                    "output": f"Error: {error_msg}",
-                    "status": "failed"
+                    "output": None,
+                    "status": "failed",
+                    "error": error_msg,
                 }
                 results.append(step_result)
                 
@@ -3892,7 +3896,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
             if isinstance(all_variables, _WriteTrackingDict):
                 all_variables.failed = True
             error_text = str(step_error) or type(step_error).__name__
-            if produced_nothing:
+            if produced_nothing or (output is None and var_name in all_variables):
                 # As at the top level; an earlier item's value must not remain.
                 all_variables[var_name] = None
             if hasattr(normalized, 'status'):
@@ -4003,6 +4007,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                 output = run_body(validation_feedback)
             except Exception as e:
                 step_error = e
+                output = None  # not the answer that a guardrail refused earlier
                 is_retryable = getattr(e, 'is_retryable', not isinstance(e, InterruptedError))
                 if not is_retryable:
                     break
@@ -5659,7 +5664,7 @@ CONCISE SUMMARY:"""
             return fail(f"Included {recipe_name} returned no result")
         if result.get("status") == "failed":
             steps = result.get("steps") or [{}]
-            detail = result.get("output") or (steps[-1] or {}).get("output") or result.get("error", "")
+            detail = result.get("error") or result.get("output") or (steps[-1] or {}).get("output") or ""
             return fail(f"Included {recipe_name} failed: {detail}")
         if verbose:
             print(f"✅ Included recipe {recipe_name} completed")
