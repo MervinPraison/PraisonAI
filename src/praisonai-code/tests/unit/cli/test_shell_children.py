@@ -107,6 +107,19 @@ def test_shell_exec_reports_the_timeout_of_a_command_with_binary_output(child, w
     assert child.is_gone()
 
 
+@pytest.mark.parametrize("step", [{"run": "sh step.sh"}, {"python": "step.py"}, {"action": "own"}])
+def test_job_workflow_step_that_times_out_ends_its_children(child, when_up, tmp_path, monkeypatch, step):
+    from praisonai_code.cli.features.job_workflow import JobWorkflowExecutor
+    (tmp_path / "step.sh").write_text(child.command())
+    (tmp_path / "step.py").write_text(f"import subprocess; subprocess.run({child.command()!r}, shell=True)")
+    workflow = {"actions": {"own": {"run": "sh step.sh"}}, "steps": [{**step, "timeout": 1234}]}
+    monkeypatch.setenv("PRAISONAI_ALLOW_JOB_WORKFLOWS", "true")
+    when_up(interrupt=False)
+    result = JobWorkflowExecutor(workflow, str(tmp_path / "job.yaml")).run([])
+    assert not result["ok"] and "timed out" in result["results"][0]["error"]
+    assert child.is_gone()
+
+
 @pytest.mark.parametrize("interrupt", [False, True])
 def test_template_command_ends_its_children(child, monkeypatch, interrupt):
     def sleep(_seconds):
