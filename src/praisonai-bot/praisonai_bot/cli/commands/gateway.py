@@ -1844,7 +1844,7 @@ def _channel_control(
     import json
     import sys
     import urllib.request
-    from urllib.parse import urlsplit
+    from urllib.parse import quote, urlsplit
 
     from praisonai_bot.gateway.port_utils import local_endpoint
 
@@ -1852,7 +1852,8 @@ def _channel_control(
     try:
         at = urlsplit(rest_url)
         tls = {} if url else local_endpoint(at.hostname, at.port)[1]
-        request = urllib.request.Request(f"{rest_url}api/channels/{name}/{action}", method="POST")
+        request = urllib.request.Request(
+            f"{rest_url}api/channels/{quote(name)}/{action}", method="POST")
         with urllib.request.urlopen(request, timeout=10, **tls) as response:
             result = json.loads(response.read())
         if result.get("success"):
