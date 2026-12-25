@@ -676,6 +676,49 @@ class TestVideoDefaultModelParity:
         assert generate.call_args.kwargs["duration"] == duration
 
     @pytest.mark.parametrize("options, seconds", [
+        ([], "4"),
+        (["-m", "azure/sora-2"], None),
+    ])
+    def test_videos_command_output_saves_the_finished_video(self, options, seconds, tmp_path, capsys):
+        """``--output`` was read and never used: the video was billed and lost."""
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from praisonai_code.cli.features.capabilities import CapabilitiesHandler
+        output = tmp_path / "cat.mp4"
+        job = SimpleNamespace(id="video_1", status="queued")
+        done = SimpleNamespace(id="video_1", status="completed")
+        with patch("litellm.videos.video_generation", return_value=job) as generate, \
+             patch("litellm.videos.video_status", return_value=done), \
+             patch("litellm.videos.video_content", return_value=b"mp4"):
+            assert CapabilitiesHandler.handle_videos(None, ["a cat", *options, "-o", str(output)]) == 0
+        assert output.read_bytes() == b"mp4"
+        assert generate.call_args.kwargs.get("seconds") == seconds
+        assert "video_1" in capsys.readouterr().out
+
+    def test_videos_command_checks_the_output_before_the_video_is_billed(self, tmp_path):
+        from unittest.mock import patch
+        from praisonai_code.cli.features.capabilities import CapabilitiesHandler
+        with patch("litellm.videos.video_generation") as generate:
+            assert CapabilitiesHandler.handle_videos(None, ["a cat", "-o", str(tmp_path / "no" / "cat.mp4")]) == 1
+            protected = tmp_path / "cat.mp4"
+            protected.write_bytes(b"old")
+            with patch("os.access", side_effect=lambda path, mode: str(path) != str(protected)):
+                assert CapabilitiesHandler.handle_videos(None, ["a cat", "-o", str(protected)]) == 1
+        generate.assert_not_called()
+
+    def test_videos_command_reports_a_failed_video(self, tmp_path, capsys):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from praisonai_code.cli.features.capabilities import CapabilitiesHandler
+        output = tmp_path / "cat.mp4"
+        failed = SimpleNamespace(id="video_1", status="failed", error="blocked by the provider")
+        with patch("litellm.videos.video_generation", return_value=failed), \
+             patch("litellm.videos.video_status", return_value=failed):
+            assert CapabilitiesHandler.handle_videos(None, ["a cat", "-o", str(output)]) == 1
+        assert "blocked by the provider" in capsys.readouterr().out
+        assert not output.exists()
+
+    @pytest.mark.parametrize("options, seconds", [
         ({}, "4"),
         ({"duration": 6}, "6"),
         ({"seconds": "8"}, "8"),

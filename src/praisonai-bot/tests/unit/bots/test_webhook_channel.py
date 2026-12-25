@@ -465,3 +465,15 @@ def test_start_single_channel_remounts_shared_webhook(monkeypatch):
     gw._maybe_mount_shared_webhook("billing", replacement)
     assert gw._webhook_channels["billing"] is replacement
     assert replacement._shared_mounted is True
+
+
+@pytest.mark.asyncio
+async def test_an_event_during_a_restart_is_sent_again_by_the_sender(monkeypatch):
+    from praisonai_bot.bots._session import RESTART_NOTICE
+
+    monkeypatch.setenv("PRAISONAI_INSECURE_WEBHOOKS", "true")
+    bot = _make_bot(monkeypatch)
+    bot._session_mgr.chat.return_value = RESTART_NOTICE
+
+    response = await bot._handle_webhook(_FakeRequest(json.dumps(_event()["payload"]).encode(), {}))
+    assert response.status == 500

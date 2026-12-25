@@ -17,7 +17,8 @@ esac
 
 # Print ok, auth (rejected), limit or error. Asks through Claude Code with the
 # model the jobs use, because the API answers a direct call with HTTP 429 for
-# every OAuth token. An empty directory keeps repository settings out.
+# every OAuth token. An empty directory keeps repository settings out. Some
+# Claude Code versions exit 0 on an API error, so read the answer too.
 probe_token() {
   local dir
   dir=$(mktemp -d)
@@ -28,7 +29,7 @@ probe_token() {
     timeout -k 5 60 claude -p --model claude-opus-5-6 --effort low --tools "" \
       --system-prompt "Reply with OK." --setting-sources "" --strict-mcp-config \
       --no-session-persistence --disable-slash-commands OK < /dev/null
-  ) > "$dir/out" 2>&1; then
+  ) > "$dir/out" 2>&1 && ! grep -qiE 'api error|hit your .*limit' "$dir/out"; then
     echo ok
   elif grep -qiE '\b401\b|authentication|oauth token|revoked|expired|/login|not logged in|subscription' "$dir/out"; then
     echo auth

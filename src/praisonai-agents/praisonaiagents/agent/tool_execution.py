@@ -136,6 +136,21 @@ def _checking_tools(agent, tools):
         _checked_tools.reset(token)
 
 
+def _reported_by_tool(agent, function_name, attribute):
+    """Return *attribute* of the tool that a call of *agent* runs, or ``None``.
+
+    A tool with a workspace of its own says there which folder it works in.
+    """
+    owner, tools = _checked_tools.get() or (None, None)
+    if tools is None or owner is not agent:
+        find = getattr(agent, "_dispatch_tools", None)
+        tools = find() if find else ()
+    for tool in tools if isinstance(tools, (list, tuple)) else [tools]:
+        if function_name in (getattr(tool, "name", None), getattr(tool, "__name__", None)):
+            return getattr(tool, attribute, None)
+    return None
+
+
 # Exceptions a tool body raises about its *input* (bad value, missing key or
 # path). They are terminal for the same arguments and say nothing about the
 # tool's health, so they are never retried and never count toward the per-tool
@@ -3430,23 +3445,17 @@ class ToolExecutionMixin:
         if method is None:
             return None
         from ..approval.utils import build_call_target, read_tool_paths
-        root = None
-        agent, tools = _checked_tools.get() or (None, None)
-        if tools is None or agent is not self:
-            tools = self._dispatch_tools()
-        for tool in tools if isinstance(tools, (list, tuple)) else [tools]:
-            if function_name in (getattr(tool, "name", None), getattr(tool, "__name__", None)):
-                # A tool with a workspace of its own reports it here.
-                root = getattr(tool, "read_root", None)
-                break
-        paths = read_tool_paths(function_name, arguments, root() if callable(root) else root)
+        root = _reported_by_tool(self, function_name, "read_root")
+        root = root() if callable(root) else root
+        paths = read_tool_paths(function_name, arguments, root)
         if paths is None:
             return None
+        workspace = getattr(getattr(self, "_workspace", None), "root", None) or os.environ.get("PRAISONAI_WORKSPACE")
         return method, paths, {
             "call_targets": (function_name, f"tool:{function_name}",
                              build_call_target(function_name, arguments)),
-            "root": getattr(getattr(self, "_workspace", None), "root", None)
-            or os.environ.get("PRAISONAI_WORKSPACE"),
+            # Rules may be written relative to either folder.
+            "root": (root, workspace) if root and workspace and str(root) != str(workspace) else workspace or root,
         }
 
     def _read_filter_for(self, function_name, arguments):
@@ -3689,6 +3698,7 @@ class ToolExecutionMixin:
         agent_name = getattr(self, "name", None)
         targets = [function_name]
         run = {}
+        files = []
         if arguments:
             try:
                 from ..approval.utils import build_call_target, build_permission_target, named_targets
@@ -3710,7 +3720,12 @@ class ToolExecutionMixin:
                     scoped_target = build_call_target(function_name, normalized_args)
                 if scoped_target and scoped_target != function_name:
                     targets.append(scoped_target)
-                targets += [t for t in named_targets(function_name, arguments) if t not in targets]
+                named = named_targets(function_name, arguments)
+                targets += [t for t in named if t not in targets]
+                if named and function_name != "execute_command":
+                    root = _reported_by_tool(self, function_name, "read_root")
+                    root = root() if callable(root) else root
+                    files = [(t, str(root)) for t in named] if root else []
                 if function_name == "execute_command" and isinstance(arguments, dict):
                     # Judge the call ``ShellTools.execute_command`` will run:
                     # names are cleaned and fold case in one pass over the raw
@@ -3741,6 +3756,9 @@ class ToolExecutionMixin:
                         run["also"] = [f"bash:{command}"]
                         if "~" in command and env.get("HOME"):
                             run["also"].append(f"bash:{expand_nested_home(command, env['HOME'])}")
+                    folder = _reported_by_tool(self, function_name, "command_folder")
+                    if callable(folder):  # it starts there, not in the current directory
+                        cwd = folder(cwd, env)
                     if cwd and isinstance(cwd, str):
                         cwd = shell_tools._resolve_cwd(cwd, shell_tools._build_subprocess_env(env))
                         # Follow symlinks before ``..``, as the OS does.
@@ -3765,6 +3783,8 @@ class ToolExecutionMixin:
             refused = judge(targets, agent_name, **run) if judge else any(
                 manager.is_denied(t, agent_name) for t in targets
             )
+            judge = getattr(manager, "is_file_denied", None)
+            refused = refused or bool(judge) and any(judge(t, root, agent_name) for t, root in files)
         except Exception as e:  # noqa: BLE001
             logger.warning("Permission check failed for %s, refusing it: %s", function_name, e)
             refused = True

@@ -23,6 +23,7 @@ from .exceptions import (
     RecipeError,
     RecipeNotFoundError,
     RecipeDependencyError,
+    RecipeExecutionError,
     RecipePolicyError,
     RecipeTimeoutError,
 )
@@ -403,6 +404,7 @@ def _run_impl(
             recipe=name,
             version="unknown",
             status=RecipeStatus.FAILED,
+            output=e.details.get("output") if isinstance(e, RecipeExecutionError) else None,
             error=str(e),
             metrics={"duration_sec": time.time() - start_time},
             trace=trace,
@@ -582,8 +584,17 @@ def run_stream(
             },
         )
         
+    except RecipePolicyError as e:
+        _record(e.recipe or name, "unknown", RecipeStatus.POLICY_DENIED, error=str(e))
+        yield RecipeEvent(
+            event_type="error",
+            data={"code": "policy_denied", "message": str(e)},
+        )
     except Exception as e:
-        _record(name, "unknown", RecipeStatus.FAILED, error=str(e))
+        output = e.details.get("output") if isinstance(e, RecipeExecutionError) else None
+        _record(name, "unknown", RecipeStatus.FAILED, error=str(e), output=output)
+        if output is not None:  # what was done before the failure
+            yield RecipeEvent(event_type="output", data={"output": output})
         yield RecipeEvent(
             event_type="error",
             data={"code": "execution_error", "message": str(e)},
@@ -935,8 +946,9 @@ def _collect_workflow_declared_tools(recipe_config: RecipeConfig) -> set:
     workflow_raw = recipe_config.raw.get("workflow", "workflow.yaml")
     agents_raw = recipe_config.raw.get("agents", "agents.yaml")
     workflow_file = workflow_raw if isinstance(workflow_raw, str) else "workflow.yaml"
-    for fname in (workflow_file, "agents.yaml", "workflow.yaml"):
-        data = _load_yaml_file(base / fname)
+    inline = workflow_raw if isinstance(workflow_raw, dict) else None
+    files = (_load_yaml_file(base / f) for f in (workflow_file, "agents.yaml", "workflow.yaml"))
+    for data in (inline, *files):
         if not data:
             continue
         approve = data.get("approve", [])
@@ -944,28 +956,48 @@ def _collect_workflow_declared_tools(recipe_config: RecipeConfig) -> set:
             tools.add(approve)
         elif isinstance(approve, list):
             tools.update(str(t) for t in approve)
-        # Agents may be a mapping, a list, or the classic ``roles:`` mapping;
-        # the policy check must see the tools of every layout.
-        for group in (data.get("agents"), data.get("roles")):
-            cfgs = group.values() if isinstance(group, dict) else group if isinstance(group, list) else []
-            for agent_cfg in cfgs:
-                if isinstance(agent_cfg, dict):
-                    agent_tools = agent_cfg.get("tools", [])
-                    if isinstance(agent_tools, str):
-                        agent_tools = [agent_tools]
-                    if isinstance(agent_tools, list):
-                        tools.update(str(t) for t in agent_tools)
+        tools |= _agent_tool_names(data)
     return tools
 
 
-def _check_tool_policy(recipe_config: RecipeConfig, options: Optional[Dict[str, Any]] = None) -> Optional[str]:
-    """Check if recipe uses denied tools. Returns error message or None."""
+def _agent_tool_names(data: Dict[str, Any]) -> set:
+    """Tool names listed by the agents of a workflow config.
+
+    Agents may be a mapping, a list, or the classic ``roles:`` mapping; the
+    policy check must see the tools of every layout.
+    """
+    tools: set = set()
+    for group in (data.get("agents"), data.get("roles")):
+        cfgs = group.values() if isinstance(group, dict) else group if isinstance(group, list) else []
+        for agent_cfg in cfgs:
+            if isinstance(agent_cfg, dict):
+                agent_tools = agent_cfg.get("tools", [])
+                if isinstance(agent_tools, str):
+                    agent_tools = [agent_tools]
+                if isinstance(agent_tools, list):
+                    tools.update(str(t) for t in agent_tools)
+    return tools
+
+
+def _check_tool_policy(
+    recipe_config: RecipeConfig,
+    options: Optional[Dict[str, Any]] = None,
+    workflow_config: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    """Check if recipe uses denied tools. Returns error message or None.
+
+    With ``workflow_config``, the loaded workflow with its variables filled in,
+    the tools of its agents are checked instead of those in the recipe's files.
+    """
     options = options or {}
     if options.get("allow_dangerous_tools", False):
         return None
     allowed = set(recipe_config.get_allowed_tools())
     denied = set(recipe_config.get_denied_tools())
-    declared = _collect_workflow_declared_tools(recipe_config)
+    if workflow_config is None:
+        declared = _collect_workflow_declared_tools(recipe_config)
+    else:
+        declared = _agent_tool_names(workflow_config)
     
     for tool in declared:
         if tool in DEFAULT_DENIED_TOOLS and tool not in allowed:
@@ -1030,6 +1062,9 @@ def _execute_recipe(
         )
         
         workflow_config = loader.load_workflow_config(loader_config)
+        policy_error = _check_tool_policy(recipe_config, options, workflow_config)
+        if policy_error:
+            raise RecipePolicyError(policy_error, recipe=recipe_config.name)
         
         # Build tool registry
         tool_registry = create_tool_registry_with_overrides(
@@ -1055,10 +1090,22 @@ def _execute_recipe(
                 workflow_config, merged_config, tool_registry, options
             )
             
+    except (RecipeExecutionError, RecipePolicyError):
+        raise
     except ImportError as e:
         raise RecipeError(f"Missing dependency for recipe execution: {e}")
     except Exception as e:
         raise RecipeError(f"Recipe execution failed: {e}")
+
+
+def _checked(output: Any, error: Optional[str]) -> Any:
+    """Return ``output``, or raise when the run failed, so it is not reported
+    as a success. The error keeps the output for the ``RecipeResult``."""
+    if error:
+        raise RecipeExecutionError(
+            f"Recipe execution failed: {error}", details={"output": output}
+        )
+    return output
 
 
 def _execute_praisonai_workflow(
@@ -1069,6 +1116,7 @@ def _execute_praisonai_workflow(
 ) -> Any:
     """Execute a PraisonAI agents/tasks workflow."""
     from praisonaiagents import Agent, Task, AgentTeam
+    from praisonai.framework_adapters.praisonai_adapter import PraisonAIAdapter
     from praisonai.templates.tool_override import resolve_tools
     
     agents = []
@@ -1116,7 +1164,7 @@ def _execute_praisonai_workflow(
         description = task_cfg.get("description", "")
         try:
             description = description.format(**config)
-        except KeyError:
+        except (KeyError, IndexError, ValueError):  # other braces, such as JSON
             pass
         
         task = Task(
@@ -1138,7 +1186,23 @@ def _execute_praisonai_workflow(
         process=workflow_config.get("process", "sequential"),
     )
     
-    return praison.start()
+    output = praison.start()
+    error = PraisonAIAdapter._run_failure(output, tasks, ())
+    if error and isinstance(output, dict):
+        if output.get("task_errors"):
+            error += f" ({'; '.join(output['task_errors'].values())})"
+        # As text: the history, the server and a stream write the output as JSON.
+        results = output.get("task_results") or {}
+        output = {**output, "task_results": {
+            i: getattr(result, "raw", result) for i, result in results.items()
+        }}
+    return _checked(output, error)
+
+
+def _input_text(variables: Dict[str, Any]) -> str:
+    """The run's input as text: ``--var`` values are, defaults and API values may not be."""
+    value = variables.get("input")
+    return "" if value is None else str(value)
 
 
 def _execute_steps_workflow(
@@ -1171,7 +1235,10 @@ def _execute_steps_workflow(
         parser = YAMLWorkflowParser(tool_registry=tool_registry)
         workflow = parser.parse_file(workflow_file, extra_vars=extra_vars)
         workflow.allow_dangerous_tools = options.get("allow_dangerous_tools", False)
-        return workflow.start()
+        # The input goes in as the run's input: start() sets ``{{input}}`` from
+        # its argument, over a variable of that name.
+        output = workflow.start(_input_text(workflow.variables))
+        return _checked(output, _workflow_failure(output))
     
     # Fallback: Create workflow from config dict using parser
     from praisonaiagents import Workflow
@@ -1185,7 +1252,15 @@ def _execute_steps_workflow(
         steps=workflow_config.get("steps", []),
         variables=merged_vars,
     )
-    return workflow.start()
+    output = workflow.start(_input_text(merged_vars))
+    return _checked(output, _workflow_failure(output))
+
+
+def _workflow_failure(output: Any) -> Optional[str]:
+    """Why a steps workflow failed, or ``None`` when it did not."""
+    if isinstance(output, dict) and output.get("status") == "failed":
+        return output.get("error") or "the workflow failed"
+    return None
 
 
 
@@ -1213,6 +1288,7 @@ def _execute_simple_agent(
     
     prompt = config.get("input", config.get("prompt", ""))
     if prompt:
-        return agent.chat(prompt)
+        output = agent.chat(prompt)
+        return _checked(output, "the agent gave no answer" if output is None else None)
     
     return {"message": "Recipe executed", "config": config}

@@ -25,7 +25,7 @@ from ..output.console import get_output_controller
 app = typer.Typer(help="Attach to a live session on the warm runtime")
 
 
-@app.callback(invoke_without_command=True)
+@app.callback(invoke_without_command=True, context_settings={"allow_interspersed_args": True})
 def attach_main(
     ctx: typer.Context,
     session_id: str = typer.Argument(..., help="Session id to attach to"),
