@@ -1171,7 +1171,9 @@ def _execute_steps_workflow(
         parser = YAMLWorkflowParser(tool_registry=tool_registry)
         workflow = parser.parse_file(workflow_file, extra_vars=extra_vars)
         workflow.allow_dangerous_tools = options.get("allow_dangerous_tools", False)
-        return workflow.start()
+        # The input goes in as the run's input: start() sets ``{{input}}`` from
+        # its argument, over a variable of that name.
+        return workflow.start(workflow.variables.get("input", ""))
     
     # Fallback: Create workflow from config dict using parser
     from praisonaiagents import Workflow
@@ -1185,7 +1187,7 @@ def _execute_steps_workflow(
         steps=workflow_config.get("steps", []),
         variables=merged_vars,
     )
-    return workflow.start()
+    return workflow.start(merged_vars.get("input", ""))
 
 
 
