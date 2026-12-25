@@ -200,6 +200,7 @@ it('Redis: the connection keeps the program running until it is closed', async (
     expect(heldAt).toEqual({ command: true, quit: true });
   } finally {
     jest.dontMock('redis');
+    jest.resetModules(); // the next test has a `redis` of its own
   }
 });
 
@@ -228,6 +229,7 @@ describe('a database URL', () => {
       await expect(db('redis://127.0.0.1:1').getMessages('s')).rejects.toThrow(/version 4\.6 or later.*npm install redis@latest/);
     } finally {
       jest.dontMock('redis');
+      jest.resetModules(); // the next test has a `redis` of its own
     }
   });
 
