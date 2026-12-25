@@ -131,7 +131,6 @@ def chain_guardrail_objects(value: Any) -> Optional[GuardrailChain]:
     if bad:
         raise TypeError(
             f"guardrails=[...] may not mix guardrail objects with {bad}. Every item must implement "
-            "validate_input/validate_output/validate_tool_call, or wrap the "
-            "list yourself with GuardrailChain([...])."
+            "validate_input/validate_output/validate_tool_call."
         )
     return GuardrailChain(list(value))
