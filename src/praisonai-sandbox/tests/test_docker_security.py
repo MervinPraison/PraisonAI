@@ -222,3 +222,21 @@ class TestExecuteAndNetworkPolicy:
         offline = [argv[argv.index("--network") + 1] if "--network" in argv else None for argv in started]
         assert offline == [None if allow_network and network_enabled else "none"] * 2
         assert ("allow_network" in caplog.text) == (network_enabled and not allow_network)
+
+    @pytest.mark.asyncio
+    async def test_limits_decide_the_network_when_no_policy_is_given(self, monkeypatch, tmp_path, caplog):
+        from praisonaiagents.sandbox import ResourceLimits
+
+        _, started = self._started(monkeypatch, tmp_path)
+        generous = SandboxConfig(sandbox_type="docker", resource_limits=ResourceLimits.generous())
+        for config in (generous, SandboxConfig.docker()):
+            sandbox = DockerSandbox(config=config)
+            sandbox._is_running, sandbox._temp_dir = True, str(tmp_path)
+            await sandbox.execute("print(1)")
+            await sandbox.run_command("ls")
+        assert ["--network" in argv for argv in started] == [False, False, True, True]
+        assert "allow_network" not in caplog.text
+
+        # A policy that is set later is the user's own.
+        generous.security_policy = SecurityPolicy()
+        assert DockerSandbox(config=generous)._network_args(generous.resource_limits) == ["--network", "none"]

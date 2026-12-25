@@ -148,8 +148,14 @@ class DockerSandbox:
         return None
 
     def _network_args(self, limits: ResourceLimits) -> List[str]:
-        """Network needs both the limits and the policy, as in SandlockSandbox."""
-        if limits.network_enabled and self.config.security_policy.allow_network:
+        """Network needs the limits and, when the user wrote a policy, that too.
+
+        Without one, network_enabled decides alone: ResourceLimits.generous()
+        promises a network, and nobody chose the default policy's False.
+        """
+        policy = self.config.security_policy
+        no_policy_given = policy is getattr(self.config, "_default_policy", None)
+        if limits.network_enabled and (policy.allow_network or no_policy_given):
             return []
         if limits.network_enabled:
             logger.warning(
