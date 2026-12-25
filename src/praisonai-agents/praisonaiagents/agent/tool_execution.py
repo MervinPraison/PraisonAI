@@ -491,8 +491,8 @@ def _coerce_value(value, annotation, *, strict_model=False):
 class _CallableGuardrailAdapter:
     """Expose a plain callable guardrail as a chainable guardrail object.
 
-    A user ``guardrail`` may be a bare callable returning ``(bool, output)``
-    (the Agent's final-output contract). To let it run *inside* a
+    A user ``guardrail`` may be a bare callable, sync or async, returning any
+    form the Agent accepts for its final output. To let it run *inside* a
     ``GuardrailChain`` alongside a plugin guardrail — so composing the two never
     silently drops either — this wraps the callable with a ``validate_output``
     (and passthrough ``validate_input``) the chain understands. Any
@@ -506,19 +506,8 @@ class _CallableGuardrailAdapter:
         self._fn = fn
 
     def validate_output(self, content, **kwargs):
-        result = self._fn(content)
-        if isinstance(result, tuple) and len(result) == 2:
-            is_valid, processed = result
-            if is_valid:
-                # Normalise the passthrough value to a string so the chain can
-                # keep threading ``content`` through subsequent guardrails.
-                if isinstance(processed, str):
-                    return True, processed
-                return True, content
-            return False, processed if isinstance(processed, str) else str(processed)
-        # A callable that does not follow the (bool, output) contract is treated
-        # as a no-op passthrough rather than blocking.
-        return True, content
+        from ..guardrails.chain import run_output_function
+        return run_output_function(self._fn, content)
 
     def validate_input(self, content, **kwargs):
         inner = getattr(self._fn, "validate_input", None)

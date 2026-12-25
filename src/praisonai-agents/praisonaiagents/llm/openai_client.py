@@ -142,7 +142,7 @@ def _handle_native_deferred_result(
             append({
                 "role": "tool",
                 "tool_call_id": tool_call_id,
-                "content": f"[deferred:{function_name}] {value}",
+                "content": tool_result.late_message(function_name, value),
             })
 
         resolver.register_if_absent(tool_result.handle_id, _reinject)

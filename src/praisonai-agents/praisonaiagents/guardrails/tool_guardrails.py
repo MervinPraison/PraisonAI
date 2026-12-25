@@ -60,7 +60,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, List, Optional, Tuple
 
-from .chain import GuardrailChain
+from .chain import GuardrailChain, is_plain_function
 from .guardrail_result import GuardrailResult
 
 logger = logging.getLogger(__name__)
@@ -267,8 +267,9 @@ def build_tool_guardrails(spec: Any, direction: str) -> Optional[ToolGuardrailCh
         return spec
     if isinstance(spec, GuardrailChain):
         # Reuse the chain's contents and its fail_open posture; only the
-        # reason-reporting behaviour differs.
-        return ToolGuardrailChain(list(spec.guardrails), fail_open=spec.fail_open,
+        # reason-reporting behaviour differs. A plain function is adapted, as in a list.
+        members = [_coerce_one(g, direction) if is_plain_function(g) else g for g in spec.guardrails]
+        return ToolGuardrailChain(members, fail_open=spec.fail_open,
                                   direction=direction)
     if isinstance(spec, (str, bytes)) or not isinstance(spec, (list, tuple, set)):
         spec = [spec]
