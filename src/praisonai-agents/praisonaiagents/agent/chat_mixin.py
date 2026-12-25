@@ -255,7 +255,41 @@ def _custom_stream_in_turn(start, cancel_token):
         except InterruptedError:
             if not cancel_token.is_set():
                 raise
-            yield f"Task interrupted: {getattr(cancel_token, 'reason', None) or 'user'}"
+            yield _stop_notice(cancel_token)
+
+
+def _stop_notice(cancel_token):
+    """What a custom LLM's turn answers once it was stopped, as LiteLLM's does."""
+    return f"Task interrupted: {getattr(cancel_token, 'reason', None) or 'user'}"
+
+
+def _ask_custom_llm(llm, llm_kwargs, cancel_token):
+    """``llm.get_response()``; the wait for a backend of the user's own ends with the turn."""
+    if cancel_token is None or _uses_builtin_llm_request_limits(llm, asynchronous=False):
+        return llm.get_response(**llm_kwargs)  # LLM's own requests end with the turn
+    try:
+        return run_limited(partial(_check_chat_cancelled, cancel_token),
+                           awaited(partial(llm.get_response, **llm_kwargs)))
+    except InterruptedError:
+        if not cancel_token.is_set():
+            raise
+        return _stop_notice(cancel_token)
+
+
+async def _aask_custom_llm(llm, llm_kwargs, cancel_token):
+    """Async twin of :func:`_ask_custom_llm`; a stopped ``get_response_async()`` is cancelled."""
+    if cancel_token is None or _uses_builtin_llm_request_limits(llm, asynchronous=True):
+        return await llm.get_response_async(**llm_kwargs)
+
+    async def ask():
+        return await llm.get_response_async(**llm_kwargs)
+
+    try:
+        return await arun_limited(partial(_check_chat_cancelled, cancel_token), awaited(ask()))
+    except InterruptedError:
+        if not cancel_token.is_set():
+            raise
+        return _stop_notice(cancel_token)
 
 
 # Cancel token of the request being sent in this context, for ``_obey_turn``.
@@ -3138,7 +3172,7 @@ class ChatMixin:
                 with self._llm_usage_sink(llm, tally), _bind_agent_request_limiter(llm, request_limiter, cancel_token):
                     if request_limiter is None:
                         _acquire_slot(limiter, cancel_token)
-                    return llm.get_response(**llm_kwargs)
+                    return _ask_custom_llm(llm, llm_kwargs, cancel_token)
             except (ToolExecutionError, BudgetExceededError, InterruptedError):
                 raise
             except Exception as e:
@@ -3167,7 +3201,7 @@ class ChatMixin:
                 with self._llm_usage_sink(llm, tally), _bind_agent_request_limiter(llm, request_limiter, cancel_token):
                     if request_limiter is None:
                         await _aacquire_slot(limiter, cancel_token)
-                    return await llm.get_response_async(**llm_kwargs)
+                    return await _aask_custom_llm(llm, llm_kwargs, cancel_token)
             except (ToolExecutionError, BudgetExceededError, InterruptedError):
                 raise
             except Exception as e:
