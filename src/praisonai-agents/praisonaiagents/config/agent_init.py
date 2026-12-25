@@ -957,9 +957,9 @@ def resolve_agent_llm_options(
     """``retry=`` / ``reasoning_effort=`` -> the option kwargs every LLM construction forwards.
 
     *options* plus ``max_retries`` for a ``RetryBackoffConfig``, a dict
-    (validated through ``RetryBackoffConfig``) or ``False`` (0), plus
-    ``reasoning_effort`` only when given. Explicit ``False`` also disables
-    the separate pre-network retry budget on the custom-LLM path.
+    (validated through ``RetryBackoffConfig``) or ``False`` (0), so the
+    custom-LLM path honours ``retry=`` instead of LLM's own default, plus
+    ``reasoning_effort`` only when given.
     """
     from ..agent.retry_utils import RetryBackoffConfig
 
@@ -969,7 +969,7 @@ def resolve_agent_llm_options(
     elif isinstance(retry, dict):
         retry_init_params = {'max_retries': RetryBackoffConfig(**retry).max_retries}
     elif retry is False:
-        retry_init_params = {'max_retries': 0, 'network_retry_budget': 0}
+        retry_init_params = {'max_retries': 0}
 
     option_kwargs = {**options, **retry_init_params}
     if reasoning_effort is not None:
@@ -1094,7 +1094,7 @@ def resolve_agent_llm_init_params(
     The routes differ on purpose: a dict is forwarded with only ``metrics`` and
     ``max_iter`` added; with ``base_url=`` an explicit ``api_key`` replaces the
     dict's own, without it the dict's own wins; ``retry=`` never overrides a
-    dict's explicit retry settings. *default_model* is called only when no model is named.
+    dict's ``max_retries``. *default_model* is called only when no model is named.
     *has_failover* keeps profile rotation on the LLM route for explicit endpoints.
     """
     retry = {'max_retries': options['max_retries']} if 'max_retries' in options else {}
@@ -1104,8 +1104,6 @@ def resolve_agent_llm_init_params(
         config['max_iter'] = options['max_iter']
         if retry and 'max_retries' not in config:
             config.update(retry)
-        if 'network_retry_budget' in options:
-            config.setdefault('network_retry_budget', options['network_retry_budget'])
         return config
 
     if base_url:
