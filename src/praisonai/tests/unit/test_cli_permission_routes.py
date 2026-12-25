@@ -1,6 +1,7 @@
 """Every CLI route that builds an agent applies the user's permission rules."""
 
-import importlib
+import contextlib
+import importlib.util
 import io
 import os
 import sys
@@ -1075,3 +1076,66 @@ def test_a_disabled_approval_block_of_a_file_changes_no_rule():
     attach_file_permissions(agent, {}, {"permissions": {"write:*": "ask"}})
     apply_file_approval(agent, {"backend": "auto", "enabled": False})
     assert agent._file_permissions == {"write:*": "ask"}
+
+
+def _load_script(monkeypatch, name):
+    """Load ``src/praisonai/<name>.py``, which is not in the package, without a web framework."""
+    from pathlib import Path
+    from unittest.mock import MagicMock
+
+    for module in ("flask", "flask_cors", "markdown"):
+        monkeypatch.setitem(sys.modules, module, MagicMock())
+    spec = importlib.util.spec_from_file_location(f"_{name}_script", Path(__file__).parents[2] / f"{name}.py")
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    return script
+
+
+@pytest.mark.parametrize("server", ["api", "api_server", "app", "--serve"])
+def test_a_server_is_marked_before_it_builds_an_agent(built, tmp_path, monkeypatch, server):
+    """A denial of the file then stays above an allow of the user."""
+    from praisonai import PraisonAI
+    from praisonaiagents import Agent, AgentTeam
+    from praisonaiagents.permissions.user_rules import user_rules_approve
+
+    seen, init = [], Agent.__init__
+    monkeypatch.setattr(Agent, "__init__", lambda self, *a, **k: seen.append(user_rules_approve()) or init(self, *a, **k))
+    monkeypatch.setattr("uvicorn.run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(AgentTeam, "launch", lambda self, **kwargs: sys.exit())
+    text = {"app": "agents:\n  - {name: A, instructions: i}\n", "--serve": WORKFLOW}.get(server, AGENTS)
+    (tmp_path / "work/agents.yaml").write_text(text)
+    monkeypatch.setattr(sys, "argv", ["praisonai", "agents.yaml", "--serve"] if server == "--serve" else ["server"])
+    if server == "app":
+        _invoke(monkeypatch, ["app", "--config", "agents.yaml"])
+    elif server == "--serve":
+        monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)  # else the legacy parser ignores argv
+        with contextlib.suppress(SystemExit):
+            PraisonAI().main()
+    else:
+        script = _load_script(monkeypatch, server)
+        script.basic() if server == "api" else PraisonAI(agent_file="agents.yaml").run()
+    assert seen and not any(seen)
+
+
+@pytest.mark.parametrize("place", ["top", "agent", "inline"])
+def test_a_narrower_denial_holds_behind_an_allow_of_the_same_block(built, tmp_path, monkeypatch, place):
+    rules = '{"bash:*": allow, "bash:rm *": deny}'
+    block = {"top": "", "agent": f"permissions: {rules}", "inline": f"approval: {{permissions: {rules}}}"}[place]
+    agent = _run_agent_block(built, tmp_path, monkeypatch, block, top=f"permissions: {rules}\n" if place == "top" else "")
+    assert _allows(agent, "execute_command", command="echo hi")
+    assert not _allows(agent, "execute_command", command="rm x")
+
+
+@pytest.mark.parametrize("rule, wider, tool, refused, runs", [
+    ("execute_command:echo *", "bash:*", "execute_command", {"command": "echo hi"}, {"command": "ls"}),
+    ("write_file:a.txt", "write:*", "write_file", {"filepath": "a.txt", "content": "x"}, {"filepath": "b.txt", "content": "x"}),
+], ids=["command", "file"])
+@pytest.mark.parametrize("argv", [
+    ["chat", "go"], ["code", "-p", "go"], ["loop", "-n", "1", "go"], ["workflow", "run", "w.yaml"]], ids=" ".join)
+def test_a_denial_by_tool_name_and_argument_holds(built, files, monkeypatch, argv, rule, wider, tool, refused, runs):
+    (files / "home/.praisonai/config.yaml").write_text(f'permissions:\n  "{rule}": deny\n  "{wider}": allow\n')
+    result = _invoke(monkeypatch, argv)
+    assert built, result.output
+    monkeypatch.setattr("sys.stdin", io.StringIO())
+    assert _allows(built[0], tool, **runs)
+    assert built[0]._check_permission_manager_deny(tool, refused) or not _allows(built[0], tool, **refused)

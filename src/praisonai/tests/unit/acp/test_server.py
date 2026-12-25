@@ -557,6 +557,7 @@ def test_an_allow_rule_of_the_user_answers_the_editors_question(registry, tmp_pa
     from praisonaiagents.permissions.manager import set_user_permissions
 
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("praisonaiagents.permissions.user_rules._approve", True)
     previous = set_user_permissions(rules)
     try:
         agent = Agent(name="A", instructions="i", approval=False)

@@ -329,9 +329,12 @@ def test_plain_injected_cache_keys_on_function_not_bound_method():
     assert LookupTool.__dict__["_run"] in inj._plain_injected_cache
 
 
-def test_a_turn_list_names_the_tools_it_holds():
+def test_a_turn_list_names_the_tools_it_holds(monkeypatch):
     """``run`` in a turn's list is that function, not the agent's own tool of another name."""
     from praisonaiagents import Agent, tool
+    from praisonaiagents.tools import registry
+
+    monkeypatch.setattr(registry, "_global_registry", registry.ToolRegistry())  # ``@tool`` registers there
 
     @tool(name="deploy")
     def run():

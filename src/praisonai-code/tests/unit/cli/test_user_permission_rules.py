@@ -1195,3 +1195,93 @@ def test_a_pattern_of_user_and_file_keeps_its_place_in_the_file(tmp_path, other)
 def test_a_rule_on_a_file_that_a_patch_names_counts(tmp_path, rules, approved):
     patch = "*** Update File: ./a.md\n@@\n" + "a" * 100 + "\n===\nb"
     assert _decide(_backend(tmp_path, rules), "apply_patch", patch=patch).approved is approved
+
+
+@pytest.mark.parametrize("path, approved", [
+    ("private/x.txt", False), ("./private/x.txt", False), ("sub/../private/x.txt", False), ("alias.txt", False),
+    ("notes.txt", True)])
+@pytest.mark.parametrize("tool, name, wider", [
+    ("read_file", "filepath", "read:*"), ("read_file", "filepath", "*"), ("grep", "path", "*")])
+def test_a_question_about_a_folder_counts_for_every_way_to_name_a_file(tmp_path, path, approved, tool, name, wider):
+    work = tmp_path / "work"
+    for folder in ("private", "sub"):
+        (work / folder).mkdir()
+    (work / "private/x.txt").write_text("x")
+    (work / "notes.txt").write_text("x")
+    try:
+        (work / "alias.txt").symlink_to(work / "private/x.txt")
+    except OSError:
+        pytest.skip("no symlinks here")
+    backend = _backend(tmp_path, {"read:private/*": "ask", wider: "allow"})
+    assert _decide(backend, tool, **{name: path}).approved is approved
+
+
+@pytest.mark.parametrize("fields, kept, noted", [
+    ("action: allow, enabled: false", {}, None),
+    ("action: deny, enabled: false", {}, None),
+    ("action: allow, enabled: true", {"write:*": "allow"}, None),
+    ("action: allow, agent_name: other", {}, "agent_name"),
+    ("action: deny, agent_name: other", {"write:*": "deny"}, None),
+    ("action: allow, is_regex: true", {}, "is_regex"),
+    ("action: deny, is_regex: true", {"write:*": "deny"}, "is_regex"),
+])
+def test_a_rule_in_the_list_counts_only_as_a_pattern_for_all_agents(tmp_path, caplog, fields, kept, noted):
+    from praisonai_code.cli.commands import run
+
+    run._warn_unread_field.cache_clear()
+    _config(tmp_path, "home", f'  "read:x": deny\n  rules: [{{pattern: "write:*", {fields}}}]\n')
+    apply_user_permissions()
+    assert get_user_permissions() == {"read:x": "deny", **kept}
+    assert [r.getMessage().split("'")[3] for r in caplog.records if "is not supported there" in r.getMessage()] \
+        == ([noted] if noted else [])
+
+
+READS = 'permissions: {"read:*": deny}\n'
+
+
+@pytest.mark.parametrize("home, managed, env, expected", [
+    (READS, "", {"CONTENT": "agent: [1]"}, {"read:*": "deny"}),
+    (READS, 'permissions: {"bash:*": deny}\n', {"CONTENT": "agent: [1]"}, {"bash:*": "deny"}),
+    (READS, 'permissions: {"bash:*": deny}\n', {"": b"a: \xff"}, {"bash:*": "deny"}),
+    ("agent: [1]\n", "agent: [1]\n", {"CONTENT": READS}, {"read:*": "deny"}),
+    ("managed: {dir: MANAGED}\n" + READS, "agent: [1]\n", {}, {"read:*": "deny"}),
+    ('managed: {dir: MANAGED, url: "ftp://x", timeout: abc}\n' + READS, "", {}, {"read:*": "deny"}),
+    ('managed: {dir: MANAGED, url: "ftp://x", timeout: abc}\n', 'permissions: {"bash:*": deny}\n', {}, {"bash:*": "deny"}),
+], ids=["env text", "env text, managed", "env file, managed", "user and managed", "managed", "timeout", "timeout, managed"])
+def test_a_source_that_cannot_be_loaded_leaves_the_rules_of_the_others(
+        tmp_path, monkeypatch, home, managed, env, expected):
+    """A managed file replaces the rules of the user."""
+    (tmp_path / "managed").mkdir()
+    (tmp_path / "managed/config.yaml").write_text(managed)
+    if "MANAGED" not in home:
+        monkeypatch.setenv("PRAISONAI_MANAGED_CONFIG_DIR", str(tmp_path / "managed"))
+    (tmp_path / "home/.praisonai/config.yaml").write_text(home.replace("MANAGED", str(tmp_path / "managed")))
+    if "CONTENT" in env:
+        monkeypatch.setenv("PRAISONAI_CONFIG_CONTENT", env["CONTENT"])
+    elif env:
+        (tmp_path / "own.yaml").write_bytes(env[""])
+        monkeypatch.setenv("PRAISONAI_CONFIG", str(tmp_path / "own.yaml"))
+    apply_user_permissions()
+    assert get_user_permissions() == expected
+
+
+@pytest.mark.parametrize("policy", ["execute_command", "bash:git *"])
+@pytest.mark.parametrize("pattern, action", [
+    ("bash:git *", "allow"), ("bash:git *", "allow "), ("bash:git *", {"action": " Allow"}),
+    ("^bash:git", {"action": "allow", "is_regex": True}), ("(bash):git .*", {"action": "allow ", "is_regex": True}),
+], ids=str)
+def test_a_rule_of_a_permissions_file_leaves_the_question_of_a_managed_policy(
+        tmp_path, monkeypatch, policy, pattern, action):
+    import json
+
+    from praisonai_code.cli.commands.run import _parse_permissions
+    from praisonaiagents import Agent
+
+    (tmp_path / "managed").mkdir()
+    (tmp_path / "managed/config.yaml").write_text(f"enforce: true\npermissions: {{'{policy}': ask}}\n")
+    monkeypatch.setenv("PRAISONAI_MANAGED_CONFIG_DIR", str(tmp_path / "managed"))
+    (tmp_path / "rules.json").write_text(json.dumps({pattern: action, "write:*": "allow"}))
+    apply_user_permissions(_parse_permissions(None, None, str(tmp_path / "rules.json"), None))
+    agent = Agent(name="a", instructions="i")
+    assert not agent._user_rules_allow("execute_command", {"command": "git log x"})
+    assert agent._user_rules_allow("write_file", {"filepath": "a.md", "content": "x"})

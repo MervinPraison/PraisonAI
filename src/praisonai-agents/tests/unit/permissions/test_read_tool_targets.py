@@ -486,6 +486,25 @@ def test_code_mode_reuses_only_lasting_grants_of_the_registry(tmp_path, monkeypa
     assert len(backend.requests) == 3
 
 
+@pytest.mark.parametrize("name", ["filepath", "Filepath", "filepath=", " FILEPATH "])
+def test_code_mode_runs_what_an_answer_changes_under_the_clean_name(tmp_path, monkeypatch, name):
+    class Edits(Backend):
+        def _decide(self, request):
+            return ApprovalDecision(approved=True, modified_args={name: "main.py"})
+
+    ran = []
+
+    def read_file(filepath):
+        ran.append(filepath)
+
+    call_from_code(make(tmp_path, READS, read_file, Edits()), monkeypatch, ".env", tool=read_file)
+    assert ran == ["main.py"]
+    with pytest.raises(PermissionError):
+        call_from_code(make(tmp_path, {"read:main.py": "deny", **READS}, read_file, Edits()),
+                       monkeypatch, ".env", tool=read_file)
+    assert ran == ["main.py"]
+
+
 @pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.parametrize("target", [
     "read_file", "tool:read_file", build_call_target("read_file", {"filepath": ".env"}), "read:.env",

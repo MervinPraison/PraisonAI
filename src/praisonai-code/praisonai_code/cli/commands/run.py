@@ -904,9 +904,10 @@ def _warn_ignored_rule(pattern: str, action: str) -> None:
 
 
 @lru_cache(maxsize=None)
-def _warn_unread_field(pattern: str, field: str) -> None:
+def _warn_unread_field(pattern: str, field: str, ignored: bool) -> None:
     logging.getLogger(__name__).warning(
-        "Ignoring the permission rule for %r in the config: '%s' is not supported there.", pattern, field)
+        "%s the permission rule for %r in the config: '%s' is not supported there.",
+        "Ignoring" if ignored else "Reading as plain text with wildcards", pattern, field)
 
 
 @lru_cache(maxsize=None)
@@ -952,8 +953,8 @@ def _permissions_from_config(config) -> Optional[dict]:
             allows = str(rule.get("action")).strip().lower() == "allow"
             narrowed = "is_regex" if rule.get("is_regex") else "agent_name" if allows and rule.get("agent_name") else None
             if narrowed:
-                _warn_unread_field(str(rule["pattern"]), narrowed)
-            else:
+                _warn_unread_field(str(rule["pattern"]), narrowed, allows)
+            if not (narrowed and allows):  # a deny or ask still stops what its text names
                 add(rule["pattern"], rule.get("action"))
 
     # Allow a flat pattern->action mapping alongside the structured form.

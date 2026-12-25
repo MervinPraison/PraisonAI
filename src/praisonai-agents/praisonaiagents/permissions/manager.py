@@ -299,11 +299,17 @@ class _RunDirs:
 
 
 def _argument_pattern(rule: PermissionRule) -> Optional[str]:
-    """``bash:git *`` for ``execute_command:git *``: the target that names the same calls everywhere."""
+    """``bash:git *`` for ``execute_command:git *``: the target that names the same calls everywhere.
+
+    ``None`` for a read tool, as ``read:`` is about all of them, and for an allow of an ``acp_``
+    tool, which must not cover the tool that works without its limits.
+    """
     from ..approval.utils import target_prefixes
 
     tool, colon, text = rule.pattern.partition(":")
     kinds = () if rule.is_regex or not colon or tool == "tool" else target_prefixes(tool)
+    if "read:" in kinds or tool.startswith("acp_") and rule.action == PermissionAction.ALLOW:
+        return None
     return f"{kinds[0]}{text.strip()}" if kinds and not rule.pattern.startswith(kinds) else None
 
 
@@ -350,6 +356,9 @@ def _covers(pattern: str, rule: Any, narrower: str) -> bool:
     """Whether *pattern* matches all that *narrower* does. In doubt it does not."""
     if isinstance(rule, dict) and rule.get("is_regex"):
         return PermissionRule(pattern, is_regex=True).matches(narrower)
+    if (one := _anchored(pattern)) != (two := _anchored(narrower)) and (one, two) != (pattern, narrower) \
+            and _covers(one, None, two):
+        return True
     # Text for the wildcards of *narrower*: a ``*`` may stand for nothing or for a lot.
     pattern = pattern.replace("[!", "[!\0")  # and any other character may be the one left out
     return all(fnmatch.fnmatch(_WILDCARD_RE.sub(lambda m: star if m[0] == "*" else "\0", narrower), pattern)
@@ -361,10 +370,23 @@ def _anchored(pattern: str) -> str:
     kind, _, path = pattern.partition(":")
     glob = _GLOB_RE.search(path)
     cut = path.rfind("/", 0, glob.start()) + 1 if glob else len(path)
-    if not cut or f"{kind}:" not in (*PermissionManager._CHANGE_PREFIXES, *PermissionManager._READ_PREFIXES):
+    if not path or glob and not glob.start() \
+            or f"{kind}:" not in (*PermissionManager._CHANGE_PREFIXES, *PermissionManager._READ_PREFIXES):
         return pattern
     start = posixpath.normpath(os.path.join(working_folder(), os.path.expanduser(path[:cut])))
     return f"{kind}:{start}" + (("" if start == "/" else "/") + path[cut:] if glob else "")
+
+
+def _is_exception(pattern: str, deny: Any, narrower: str, rule: Any) -> bool:
+    """Whether *rule* for *narrower* is an exception to a ``deny`` of *pattern*: all its calls match that too."""
+    if isinstance(rule, dict) and rule.get("is_regex"):
+        # ``^bash:(ls|cat) `` matches part of ``bash:*``: compare the text before its first special character.
+        outer = re.sub(r"\\.|\[\^?\]?[^\]]*\]", "", narrower)
+        while (inner := re.sub(r"\([^()]*\)", "", outer)) != outer:
+            outer = inner
+        start = "" if "|" in outer else re.match(r"\^?((?:[\w\s:/=,@-]|\\\W)*)(?![*?{])|", narrower)[1] or ""
+        narrower = _glob_escape(re.sub(r"\\(\W)", r"\1", start)) + "*"
+    return _covers(pattern, deny, narrower)
 
 
 def _may_overlap(one: str, rule_one: Any, two: str, rule_two: Any) -> bool:
@@ -387,7 +409,7 @@ def _place_deny(rules: Dict[str, Any], nearer: set, pattern: str, deny: Any) -> 
     """
     keys = list(rules)
     action = {k: _action_of(rules[k]) for k in keys}
-    narrower = [k for k in keys if action[k] and _covers(pattern, deny, k)]
+    narrower = [k for k in keys if action[k] and _is_exception(pattern, deny, k, rules[k])]
     wider = [k for k in keys if k in nearer and k not in narrower and action[k] in ("allow", "ask")
              and _may_overlap(k, rules[k], pattern, deny)]
     # An ask yields as well, unless a narrower allow would then have to ask for all its calls.
@@ -505,6 +527,7 @@ def attach_file_permissions(agent: Any, agent_config: Any, file_config: Any) -> 
                  or (r.pattern, r.agent_name, r.is_regex) not in keys] + mine,
                 key=lambda r: r.priority, reverse=True)
             backend._declared_ids |= {r.id for r in mine}
+            backend._host_ids |= {r.id for r in mine}  # they stay in the file, also after ``save_rules``
     agent._file_permissions = declared  # for ``clone_for_channel``
 
 
@@ -789,9 +812,9 @@ class PermissionManager:
         with self._lock:
             if self._rules_unavailable:
                 return False
-            for i, rule in enumerate(self._rules):
+            for rule in self._rules:
                 if rule.id == rule_id:
-                    self._rules.pop(i)
+                    self._rules = [r for r in self._rules if r.id not in (rule_id, f"arguments:{rule.id}")]
                     self._save_rules()
                     return True
         return False
@@ -1214,9 +1237,7 @@ class PermissionManager:
                 continue
             if found is None or rule.priority == found.priority and not rule.is_regex \
                     and _strictness(rule.action) > _strictness(found.action) \
-                    and not _covers(rule.pattern, None, found.pattern) \
-                    and not ((one := _anchored(rule.pattern)) != (two := _anchored(found.pattern))
-                             and _covers(one, None, two)):
+                    and not _covers(rule.pattern, None, found.pattern):
                 found = rule
         return found
 
@@ -2419,7 +2440,7 @@ class PermissionManager:
             return
         
         with self._lock:
-            incoming_rules = []
+            incoming_rules, twins = [], []
             
             for pattern, config in permissions_config.items():
                 try:
@@ -2468,7 +2489,16 @@ class PermissionManager:
                 incoming_rules.append(rule)
                 same = None if persist else _argument_pattern(rule)
                 if same and same not in permissions_config:
-                    incoming_rules.append(replace(rule, pattern=same, id=PermissionRule(pattern=same).id))
+                    twins.append(replace(rule, pattern=same, id=f"arguments:{rule.id}"))
+                    incoming_rules.append(twins[-1])
+            for twin in reversed([t for t in twins if t.action == PermissionAction.ALLOW]):
+                # ``bash:*`` for ``execute_command:*`` comes after a narrower denial such as ``bash:rm *``.
+                at = next(i for i, r in enumerate(incoming_rules) if r is twin)
+                last = max((i for i, r in enumerate(incoming_rules) if i > at and r.action != PermissionAction.ALLOW
+                            and not any(r is t for t in twins)
+                            and _may_overlap(twin.pattern, None, r.pattern, {"is_regex": r.is_regex})
+                            and (r.is_regex or not _covers(r.pattern, None, twin.pattern))), default=at)
+                incoming_rules.insert(last, incoming_rules.pop(at))
             
             # Remove existing rules with same pattern to avoid duplicates
             # (pattern, agent_name, is_regex) uniquely identifies a rule for matching

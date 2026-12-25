@@ -1264,3 +1264,157 @@ def test_an_allow_needs_a_rule_for_the_variables_a_command_sets(tmp_path, comman
     manager.load_rules_from_config({"bash:git *": "deny"}, priority_base=90)
     if "git" in command.split():  # a deny still matches the command itself
         assert manager.check_call(*call).action == PermissionAction.DENY
+
+
+@pytest.mark.parametrize("action", ["allow", "ask", "deny"])
+def test_what_the_user_exempts_gets_the_action_of_the_file_in_an_agent_for_others(action):
+    set_user_permissions({"bash:git *": "allow", "bash:*": "deny"})
+    let_user_rules_approve(False)
+    agent = Agent(name="a", instructions="x")
+    attach_file_permissions(agent, {"permissions": {"bash:*": action}}, {})
+    assert _outcome(agent, STATUS) == (None if action == "allow" else action)
+    assert _outcome(agent, ("execute_command", {"command": "ls"})) == "deny"
+
+
+@pytest.mark.parametrize("kind", ["write", "edit", "delete", "read"])
+@pytest.mark.parametrize("narrow", ["notes*", "notes.txt", "./notes.txt", "{ws}/notes.txt"])
+@pytest.mark.parametrize("broad", ["*", "./*", "{ws}/*"])
+def test_a_narrower_allow_comes_before_a_folder_spelled_another_way(tmp_path, kind, narrow, broad):
+    ws = os.path.realpath(tmp_path)
+    set_user_permissions({f"{kind}:{narrow.format(ws=ws)}": "allow", f"{kind}:{broad.format(ws=ws)}": "deny"})
+    manager = PermissionManager(storage_dir=str(tmp_path / "store"), workspace_root=ws)
+    for path, action in (("notes.txt", "allow"), ("other.txt", "deny")):
+        found = manager.resolve_read_action([path]) if kind == "read" else manager.check(f"{kind}:{path}").action
+        assert found.value == action
+
+
+@pytest.mark.parametrize("asks", ["user", "file"])
+@pytest.mark.parametrize("path, expected", [("out.txt", "ask"), ("other.txt", "deny")])
+def test_a_question_about_the_name_keeps_the_order_of_the_file(asks, path, expected):
+    ask = {"write_file": "ask"}
+    set_user_permissions(ask if asks == "user" else {"write:out*": "allow"})
+    agent = Agent(name="a", instructions="x")
+    attach_file_permissions(agent, {"permissions": {
+        **(ask if asks == "file" else {}), "write:out*": "allow", "write:*": "deny"}}, {})
+    arguments = {"filepath": path, "content": "x"}
+    assert _outcome(agent, ("write_file", arguments)) == expected
+    assert agent._permission_manager.check_call("write_file", f"write:{path}", None, arguments).action.value == expected
+
+
+@pytest.mark.parametrize("source", ["user", "agent"])
+@pytest.mark.parametrize("name", ["{}", "tool:{}", "*"])
+@pytest.mark.parametrize("tool, rule, arguments, expected", [
+    ("write_file", "write:secret*", {"path": "secret.txt", "file_path": "a"}, "ask"),
+    ("write_file", "write:secret*", {"path": "a", "file_path": "secret.txt"}, "ask"),
+    ("write_file", "write:secret*", {"path": "a", "file_path": "b"}, None),
+    ("execute_command", "bash:rm *", {"command": "rm x", "cmd": "ls"}, "ask"),
+    ("execute_command", "bash:rm *", {"command": "ls", "cmd": "rm x"}, "ask"),
+    ("execute_command", "bash:rm *", {"command": "ls", "cmd": "pwd"}, None),
+])
+def test_each_path_or_command_of_a_call_meets_the_rules(source, name, tool, rule, arguments, expected):
+    agent = _agent(source, {rule: "ask", name.format(tool): "allow"})
+    assert _outcome(agent, (tool, arguments)) == expected
+
+
+@pytest.mark.parametrize("rules, call, expected", [
+    ({"bash:*": "allow", "bash:rm *": "deny"}, "bash:rm x", "deny"),
+    ({"bash:*": "allow", "bash:rm *": "deny"}, "bash:ls", "allow"),
+    ({"write:*": "allow", "write:a/*": "deny", "write:a/b": "allow"}, "write:a/b", "deny"),
+    ({"bash:rm *": "allow", "bash:*": "deny"}, "bash:rm x", "allow"),
+    ({"bash:*": "ask", "bash:rm *": "deny"}, "bash:rm x", "deny"),
+])
+def test_a_narrower_deny_counts_after_an_allow_of_its_own_block(tmp_path, rules, call, expected):
+    from praisonaiagents.permissions.manager import combine_file_permissions
+
+    for blocks in ((rules,), (rules, {}), ({}, rules)):
+        assert _manager(tmp_path, combine_file_permissions(*blocks)).check(call).action.value == expected
+
+
+@pytest.mark.parametrize("kind", ["write", "read"])
+@pytest.mark.parametrize("narrow", ["docs*", "docs/*", "./docs/*", "docs/a", "{ws}/docs/*"])
+@pytest.mark.parametrize("broad", ["*", "./*", "{ws}/*"])
+def test_a_narrower_allow_of_a_file_comes_before_its_folder_in_any_spelling(tmp_path, kind, narrow, broad):
+    from praisonaiagents.permissions.manager import combine_file_permissions
+
+    ws = os.path.realpath(tmp_path)
+    agent = Agent(name="a", instructions="x")
+    attach_file_permissions(agent, {"permissions": combine_file_permissions(
+        {f"{kind}:{narrow.format(ws=ws)}": "allow", f"{kind}:{broad.format(ws=ws)}": "deny"})}, {})
+    outcomes = [_outcome(agent, (f"{kind}_file", {"filepath": p, "content": "x"})) for p in ("docs/a", "b")]
+    assert outcomes == [None, "deny"]
+
+
+def _saved(tmp_path):
+    return sorted((r.pattern, r.action.value) for r in _manager(tmp_path).get_rules())
+
+
+def test_rules_loaded_in_code_are_saved_on_request(tmp_path):
+    set_user_permissions({"bash:ls": "allow"})
+    agent = Agent(name="a", instructions="x")
+    manager = agent._permission_manager = _manager(tmp_path, {"bash:rm *": "deny"})
+    attach_file_permissions(agent, {"permissions": {"web:*": "ask"}}, {})
+    assert _saved(tmp_path) == []
+    manager.save_rules()
+    assert _saved(tmp_path) == [("bash:rm *", "deny")]
+    assert manager.check("web:x").action == PermissionAction.ASK
+
+
+def test_a_failed_save_changes_nothing(tmp_path, monkeypatch):
+    _manager(tmp_path).add_rule(PermissionRule(pattern="bash:rm *", action=PermissionAction.DENY))
+    manager = _manager(tmp_path, {"bash:rm *": "ask", "bash:ls": "allow"})
+    before = manager._declared_ids, manager._replaced_rules
+
+    def fail(*args, **kwargs):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("praisonaiagents.utils.atomic_io.atomic_write_json", fail)
+        manager.save_rules()
+    assert (manager._declared_ids, manager._replaced_rules) == before
+    assert _saved(tmp_path) == [("bash:rm *", "deny")]
+    manager.save_rules()
+    assert _saved(tmp_path) == [("bash:ls", "allow"), ("bash:rm *", "ask")]
+
+
+@pytest.mark.parametrize("source", ["user", "agent"])
+@pytest.mark.parametrize("pattern, call, other", [
+    ("execute_command:echo *", ("execute_command", {"command": "echo hi"}), STATUS),
+    ("write_file:a.txt", ("write_file", {"filepath": "a.txt", "content": "x"}), WRITE),
+])
+@pytest.mark.parametrize("action, broad, others", [
+    ("deny", "*", None), ("deny", "name", None), ("ask", "*", None), ("ask", "name", None),
+    (None, "*", "deny"), (None, "*", "ask"),
+])
+def test_a_rule_may_name_the_tool_and_its_argument(source, pattern, call, other, action, broad, others):
+    broad = call[0] if broad == "name" else broad
+    agent = _agent(source, {pattern: action or "allow", broad: others or "allow"})
+    assert (_outcome(agent, call), _outcome(agent, other)) == (action, others)
+
+
+@pytest.mark.parametrize("rules, call, expected", [
+    ({"execute_command:*": "allow", "bash:rm *": "deny"}, ("execute_command", {"command": "rm x"}), "deny"),
+    ({"write_file:*": "allow", "write:a.txt": "deny"}, ("write_file", {"filepath": "a.txt", "content": "x"}), "deny"),
+    ({"list_files:*": "deny", "grep:*": "deny"}, ("read_file", {"filepath": "a.txt"}), None),
+    ({"list_files:*": "allow", "read:secret*": "deny"}, ("read_file", {"filepath": "secret.txt"}), "deny"),
+], ids=["command", "file", "other tool", "read"])
+def test_a_rule_on_a_tool_and_its_argument_is_about_that_tool(tmp_path, monkeypatch, rules, call, expected):
+    monkeypatch.chdir(tmp_path)
+    agent = Agent(name="a", instructions="x")
+    attach_file_permissions(agent, {"permissions": rules}, {})
+    assert _outcome(agent, call) == expected
+
+
+def test_a_removed_rule_leaves_no_other_form_behind(tmp_path):
+    manager = _manager(tmp_path, {"execute_command:echo *": "deny"})
+    assert manager.check("bash:echo hi").action == PermissionAction.DENY
+    manager.remove_rule(next(r.id for r in manager.get_rules() if r.pattern == "execute_command:echo *"))
+    assert manager.check("bash:echo hi").action == PermissionAction.ASK
+
+
+def test_a_regex_exception_before_a_wider_deny_counts(tmp_path):
+    from praisonaiagents.permissions.manager import combine_file_permissions
+
+    manager = _manager(tmp_path, combine_file_permissions(
+        {"^bash:(ls|cat) ": {"action": "allow", "is_regex": True}, "bash:*": "deny"}))
+    assert manager.check("bash:ls docs").action == PermissionAction.ALLOW
+    assert manager.check("bash:rm docs").action == PermissionAction.DENY

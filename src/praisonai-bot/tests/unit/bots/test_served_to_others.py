@@ -65,3 +65,17 @@ def test_a_turn_keeps_the_default_approval_of_every_agent(turn, wire, monkeypatc
     assert not user_rules_approve()
     assert not child._resolve_approval_decision(*WRITE).approved
     assert not parent._resolve_approval_decision(*WRITE).approved
+
+
+def test_a_job_that_is_due_before_the_first_bot_is_up_keeps_the_default_approval(monkeypatch):
+    from praisonai_bot.bots import Bot, BotOS
+
+    seen = []
+
+    async def _loop(self, *args):
+        seen.append(user_rules_approve())
+
+    monkeypatch.setattr(BotOS, "_run_schedule_loop", _loop)
+    monkeypatch.setattr(BotOS, "_run_bot", _loop)
+    asyncio.run(BotOS(bots=[Bot("telegram", agent=_agent(), token="1:x")]).start())
+    assert seen == [False, False]
