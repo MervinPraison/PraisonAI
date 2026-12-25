@@ -5,7 +5,7 @@
  * Compatible with AI SDK v6's UIMessage format for seamless integration.
  */
 
-import { redactText } from '../observability/redact';
+import { redactError, redactText } from '../observability/redact';
 import { randomUUID } from '../utils/uuid';
 
 // ============================================================================
@@ -459,7 +459,7 @@ export interface UIMessageStreamErrorOptions {
 
 function defaultErrorText(error: unknown): string {
   const { code, name } = (error ?? {}) as { code?: unknown; name?: unknown };
-  if (code !== 'CANCELLED' && name !== 'AbortError') console.error('Chat stream error:', error);
+  if (code !== 'CANCELLED' && name !== 'AbortError') console.error('Chat stream error:', redactError(error));
   return 'An error occurred.';
 }
 

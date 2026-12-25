@@ -153,6 +153,19 @@ describe('an agent with a sessionId and no db', () => {
     expect(fs.readFileSync(path.join(sessions(), name), 'utf8')).toBe(saved);
   });
 
+  it('says once when the chat cannot be read, not with every turn', async () => {
+    fs.mkdirSync(path.join(sessions(), 's.jsonl'), { recursive: true }); // reading a folder fails for every user
+    const warn = jest.spyOn(Logger, 'warnAlways').mockResolvedValue(undefined as never);
+    try {
+      const one = agent({ sessionId: 's' });
+      for (const text of ['One.', 'Two.', 'Three.']) expect(await one.chat(text)).toBe('Noted.');
+      expect(texts(server.requests[2])).toEqual(['One.', 'Noted.', 'Two.', 'Noted.', 'Three.']);
+      expect(warn.mock.calls.filter(([text]) => /could not be read/.test(String(text)))).toHaveLength(1);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it('says once when the folder cannot be written, and still answers', async () => {
     fs.writeFileSync(path.join(home, 'cli'), 'a file where the folder should be');
     const warn = jest.spyOn(Logger, 'warnAlways').mockResolvedValue(undefined as never);

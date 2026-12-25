@@ -9,6 +9,7 @@
 import { randomUUID } from 'crypto';
 import { isSdkAgent } from '../agent/fork';
 import type { Answerer } from '../agent/served-events';
+import { redactError } from '../observability/redact';
 import { AgentSessions } from '../os/agent-sessions';
 import type { A2AAgentCard } from '../protocols';
 import { streamRun } from '../utils/event-stream';
@@ -102,7 +103,7 @@ export class A2ARpc {
     const envelope = (content: object) => ({ jsonrpc: '2.0', id, ...content });
     const failure = (error: unknown) => {
       if (error instanceof UnreadablePartError) error = new RpcError(-32005, error.message, 'CONTENT_TYPE_NOT_SUPPORTED');
-      if (!(error instanceof RpcError)) console.error('A2A error:', error);
+      if (!(error instanceof RpcError)) console.error('A2A error:', redactError(error));
       const { code, message, reason } = error instanceof RpcError ? error : new RpcError(-32603, 'Internal error');
       const data = reason && [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason, domain: 'a2a-protocol.org' }];
       return envelope({ error: { code, message, ...(data && { data }) } });
@@ -292,7 +293,7 @@ export class A2ARpc {
       this.setState(task, 'completed');
     } catch (error: any) {
       if (isOver(task)) return;
-      console.error('A2A task failed:', error);
+      console.error('A2A task failed:', redactError(error));
       this.setState(task, 'failed', errorText(error, 'The agent failed'));
     } finally {
       task.watchers.clear();

@@ -127,6 +127,15 @@ describe('one round of tool calls', () => {
     expect(seen.log[0]).toBe(`+${first[0]}`);
   });
 
+  it('a tool that rejects with a text, or with nothing, is a failed call and not a failed run', async () => {
+    for (const [thrown, told] of [[undefined, 'Error: Unknown error'], [null, 'Error: Unknown error'], ['disk full', 'Error: disk full'], [new Error('no'), 'Error: no']]) {
+      server.setScript([{ tools: [{ name: 'save', args: {} }] }, { text: 'done' }]);
+      const bot = new Agent({ instructions: 'x', llm: 'gpt-4o-mini', apiKey: 'k', baseURL: server.url, verbose: false, tools: [function save() { return Promise.reject(thrown); }] } as any);
+      await expect(bot.chat('q')).resolves.toBe('done');
+      expect(server.requests[server.requests.length - 1].toolMessages.map((m) => m.content)).toEqual([told]);
+    }
+  });
+
   it('one failing tool leaves the others alone', async () => {
     const agent = agentWith({
       tools: [named('good', async () => { await sleep(10); return 'fine'; }), named('bad', () => { throw new Error('kaput'); })],

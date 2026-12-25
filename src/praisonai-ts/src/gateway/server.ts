@@ -23,7 +23,7 @@ import type { BotAgent } from '../bots/chat-bot';
 import { answerNodeRequest, readRawBody } from '../bots/http';
 import type { PairingStore } from '../bots/pairing';
 import { AgentSessions, type ChatAgent } from '../os/agent-sessions';
-import { redactText } from '../observability/redact';
+import { redactError, redactText } from '../observability/redact';
 import { isLoopbackHost, requireBindToken } from '../utils/bind-guard';
 import { setHidden } from '../utils/hidden';
 import { Logger } from '../utils/logger';
@@ -388,7 +388,7 @@ export class WebSocketGateway {
       if (needed) return await this.onPairing(pathname.slice('/api/pairing/'.length), req, send);
       send(404, { error: 'not found' });
     } catch (error) {
-      void Logger.error('Gateway: a request failed:', error);
+      void Logger.error('Gateway: a request failed:', redactError(error));
       if (!res.headersSent) send(500, { error: 'internal error' });
     }
   }
@@ -690,7 +690,7 @@ export class WebSocketGateway {
     } catch (error) {
       if (!signal.aborted) {
         // The reason can hold internal detail, so it goes to the log only.
-        void Logger.error(`Gateway: agent '${session.agentId}' failed:`, error);
+        void Logger.error(`Gateway: agent '${session.agentId}' failed:`, redactError(error));
         this.stream(session, T.STREAM_ERROR, { error: 'The agent failed.' });
         return { status: 'error', content: 'The agent could not answer. Please try again.' };
       }

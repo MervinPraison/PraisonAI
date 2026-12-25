@@ -3,7 +3,7 @@
  * responses, with an adapter for Node servers (`http`, Express, Next.js pages).
  */
 import type { IncomingMessage, ServerResponse } from 'http';
-import { redactText } from '../observability/redact';
+import { redactError, redactText } from '../observability/redact';
 
 /** Longest accepted request body. */
 export const MAX_BODY_BYTES = 10 * 1024 * 1024;
@@ -107,7 +107,7 @@ export async function* textEvents(textStream: AsyncIterable<string>, signal: Abo
     yield 'data: [DONE]\n\n';
   } catch (error: any) {
     if (signal.aborted) return;
-    console.error('Error while streaming an answer:', error);
+    console.error('Error while streaming an answer:', redactError(error));
     yield sseEvent({ error: errorText(error) });
   }
 }

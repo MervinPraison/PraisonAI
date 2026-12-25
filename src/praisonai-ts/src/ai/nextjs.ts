@@ -5,6 +5,7 @@
  */
 
 import type { RouteAgentSource } from './request-agent';
+import { redactError } from '../observability/redact';
 import { corsHeaders, errorText, HttpError, sendResponse, sseEvent, streamResponse, textEvents } from '../utils/web-server';
 
 export interface RouteHandlerConfig {
@@ -122,7 +123,7 @@ export function createRouteHandler(config: RouteHandlerConfig) {
       });
     } catch (error: any) {
       const badRequest = error.name === 'BadRequestError';
-      if (!badRequest && !visitor.signal.aborted) console.error('Route handler error:', error);
+      if (!badRequest && !visitor.signal.aborted) console.error('Route handler error:', redactError(error));
       return new Response(
         JSON.stringify({ error: errorText(error) }),
         {
@@ -205,7 +206,7 @@ export function createPagesHandler(config: RouteHandlerConfig) {
     } catch (error: any) {
       if (visitor.signal.aborted) return;
       const badRequest = error.name === 'BadRequestError';
-      if (!badRequest) console.error('Pages handler error:', error);
+      if (!badRequest) console.error('Pages handler error:', redactError(error));
       res.status(badRequest ? 400 : error instanceof HttpError ? error.status : 500).json({ error: errorText(error) });
     }
   };
@@ -291,7 +292,7 @@ async function* sseEvents(
     yield sseEvent({ type: 'done' });
   } catch (error: any) {
     if (signal.aborted) return;
-    if (error?.code !== 'CANCELLED') console.error('Route handler error:', error);
+    if (error?.code !== 'CANCELLED') console.error('Route handler error:', redactError(error));
     yield sseEvent({ type: 'error', error: errorText(error) });
   }
 }

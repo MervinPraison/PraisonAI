@@ -1,7 +1,8 @@
 /** The A2A server over real HTTP, with a model on a local socket. Wire forms as @a2a-js/sdk 1.3 and 0.3 read them. */
 import http from 'http';
+import { inspect } from 'util';
 import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
-import { A2A, Agent, AgentTeam, AGUI, sendA2uiMessages, type A2AOptions } from '../../../src';
+import { A2A, Agent, AgentTeam, AGUI, createRouteHandler, sendA2uiMessages, type A2AOptions } from '../../../src';
 
 let model: ModelServer;
 let a2a: A2A | undefined;
@@ -309,4 +310,24 @@ it('mounts in an Express app and in a server that speaks web requests', async ()
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+it('leaves a key that the provider repeats out of the answer and of the log', async () => {
+  const lines: string[] = [];
+  for (const level of ['error', 'warn', 'log'] as const) jest.spyOn(console, level).mockImplementation((...args) => { lines.push(inspect(args, { depth: 9 })); });
+  model.setScript(() => ({ status: 401, error: { message: 'Bad key sk-abcdefghijklmnop1234567890' } }));
+  const post = (path: string, body: object) => new Request(`http://localhost${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const agent = () => newAgent({ verbose: true });
+  const responses = [
+    await new A2A({ agent: agent() }).handle(post('/a2a', { jsonrpc: '2.0', id: 1, method: 'message/send', params: v03('hi') })),
+    await new AGUI({ agent: agent() }).handle(post('/agui', {
+      threadId: 't', runId: 'r', messages: [{ id: '1', role: 'user', content: 'hi' }], tools: [], context: [], state: {}, forwardedProps: {},
+    })),
+    await createRouteHandler({ agent: agent() })(post('/api', { message: 'hi' })),
+  ];
+  const answers = await Promise.all(responses.map((response) => response.text()));
+  for (const answer of answers.slice(0, 2)) expect(answer).toContain('Bad key [REDACTED]');
+  const log = lines.join('\n');
+  for (const part of ['A2A task failed', 'AG-UI run failed', 'Route handler error', 'Error in chat', '401 Bad key [REDACTED]', ' at ']) expect(log).toContain(part);
+  expect(answers.join() + log).not.toContain('abcdefgh');
 });

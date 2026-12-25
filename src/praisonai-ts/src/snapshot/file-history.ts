@@ -1,6 +1,7 @@
 /**
- * The files of a project before each run of an agent, so that `agent.undo()`
- * can bring them back (Python parity: `praisonaiagents/snapshot`).
+ * The files of a project before and after each run of an agent, so that
+ * `agent.undo()` can bring back what the run changed, and only that
+ * (Python parity: `praisonaiagents/snapshot`, which puts every file back).
  *
  * Node only. Git does the work, in a private repository outside the project:
  * the project's own `.git`, its index, hooks and settings are never touched,
@@ -8,11 +9,13 @@
  * names is neither saved nor changed.
  */
 import { spawn } from 'child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'fs';
-import { mkdir } from 'fs/promises';
-import { tmpdir } from 'os';
+import { createHash } from 'crypto';
+import { lstatSync, mkdtempSync, readlinkSync, rmSync, writeFileSync } from 'fs';
+import { mkdir, readdir, rm } from 'fs/promises';
+import { hostname, tmpdir } from 'os';
 import { join, relative, isAbsolute, resolve, sep } from 'path';
 import { buildChildEnv } from '../utils/child-env';
+import { Logger } from '../utils/logger';
 
 /** What happened to one file (Python `FileDiff`). */
 export interface FileDiff {
@@ -26,6 +29,43 @@ export interface FileDiff {
 
 const TIMEOUT_MS = 60_000;
 const NEVER_SAVED = ['__pycache__', '*.pyc', '.DS_Store', 'node_modules', '.env', 'venv', '.venv'];
+
+/** One run: the files before it and, once it ended, after it. */
+export interface SavedRun {
+  before: string;
+  after?: string;
+  /** What the last undo or redo moved; the next one moves no more than that. Unset: all that the run changed. */
+  paths?: Set<string>;
+}
+
+/** A file in two trees: mode and content id in each, or undefined where there is none. */
+interface Change { from?: string; to?: string }
+const isRepository = (entry?: string) => entry?.startsWith('160000 ') ?? false;
+const isInside = (path: string, folder: string) => path.startsWith(`${folder}/`);
+
+/**
+ * The start of the names of this process's repositories: where the process id
+ * is valid, and that id. A signal ends a process without its 'exit' event, so
+ * the next one to come along removes what is left.
+ */
+function namePrefix(): { place: string; name: string } {
+  let place = hostname();
+  try { place += readlinkSync('/proc/self/ns/pid'); } catch { /* not Linux */ }
+  place = `praisonai-snapshot-${createHash('sha256').update(place).digest('hex').slice(0, 8)}-`;
+  return { place, name: `${place}${process.pid}-` };
+}
+
+async function removeLeftovers(parent: string, place: string): Promise<void> {
+  for (const name of await readdir(parent)) {
+    const pid = name.startsWith(place) ? parseInt(name.slice(place.length), 10) : 0;
+    if (!pid) continue;
+    try {
+      process.kill(pid, 0); // signal 0 only asks whether the process is there
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ESRCH') await rm(join(parent, name), { recursive: true, force: true }).catch(() => { /* not ours */ });
+    }
+  }
+}
 
 /** Repositories of this process, removed when it ends. */
 const repositories = new Set<string>();
@@ -42,8 +82,9 @@ export class FileHistory {
   private repository?: string;
   /** Paths that git ignored when a run began. They stay out, also when the run edits `.gitignore`. */
   private readonly ignored = new Set<string>();
-  private undoable: string[] = [];
-  private redoable: string[] = [];
+  private undoable: SavedRun[] = [];
+  private redoable: SavedRun[] = [];
+  private readonly running = new Set<SavedRun>();
   private queue: Promise<unknown> = Promise.resolve();
 
   /** @param snapshotDir - Where the private repository goes (default: the system's folder for temporary files). */
@@ -52,36 +93,45 @@ export class FileHistory {
     this.parent = resolve(snapshotDir ?? tmpdir());
   }
 
-  /** Save the files as they are: the state the next `undo()` returns to. */
-  begin(): Promise<void> {
+  /** Save the files as they are: the state the next `undo()` returns to. Give the result to {@link end}. */
+  begin(): Promise<SavedRun> {
     return this.inTurn(async () => {
-      try {
-        const tree = await this.save(true);
-        this.undoable.push(tree);
-        this.redoable = [];
-      } catch (error) {
-        // An undo must not skip a run and take back two of them.
-        this.undoable = [];
-        this.redoable = [];
-        throw error;
-      }
+      const before = await this.saveOrForget(true);
+      // While runs overlap nobody can tell their changes apart: the earlier one's end here.
+      const last = this.undoable[this.undoable.length - 1];
+      if (last && this.undoable.some((one) => this.running.has(one))) last.after = before;
+      const run: SavedRun = { before };
+      this.undoable.push(run);
+      this.running.add(run);
+      this.redoable = [];
+      return run;
     });
   }
 
-  /** Take back the last run. False when there is none. */
+  /** The run is over: what changes from now on is not its work, and `undo()` leaves it alone. */
+  end(run: SavedRun): Promise<void> {
+    return this.inTurn(async () => {
+      this.running.delete(run);
+      if (!this.undoable.includes(run)) return; // undone meanwhile
+      const after = await this.saveOrForget();
+      this.undoable[this.undoable.length - 1].after = after;
+    });
+  }
+
+  /** Take back what the last run changed. False when there is no run, or nothing of it could be taken back. */
   undo(): Promise<boolean> {
-    return this.inTurn(() => this.move(this.undoable, this.redoable));
+    return this.inTurn(() => this.move('undo'));
   }
 
   /** Bring back what the last `undo()` took away. */
   redo(): Promise<boolean> {
-    return this.inTurn(() => this.move(this.redoable, this.undoable));
+    return this.inTurn(() => this.move('redo'));
   }
 
   /** What changed since before the first run that can still be undone. */
   diff(): Promise<FileDiff[]> {
     return this.inTurn(async () => {
-      const [from] = this.undoable;
+      const from = this.undoable[0]?.before;
       if (!from) return [];
       const range = ['-r', '--no-renames', from, await this.save()];
       const [statuses, counts, patches] = await Promise.all([
@@ -108,14 +158,94 @@ export class FileHistory {
     });
   }
 
-  private async move(from: string[], to: string[]): Promise<boolean> {
-    const target = from[from.length - 1];
-    if (!target) return false;
+  /**
+   * Put the files that a run changed into their state before it (`undo`) or after it (`redo`).
+   * One that is no longer as the run, or the undo, left it was changed by somebody else, and stays.
+   */
+  private async move(what: 'undo' | 'redo'): Promise<boolean> {
+    const [source, other] = what === 'undo' ? [this.undoable, this.redoable] : [this.redoable, this.undoable];
+    const run = source[source.length - 1];
+    if (!run) return false;
     const now = await this.save();
-    await this.git(['read-tree', '--reset', '-u', target]);
-    from.pop();
-    to.push(now);
+    const after = this.running.has(run) ? now : run.after!;
+    const [from, to] = what === 'undo' ? [after, run.before] : [run.before, after];
+    const changes = await this.compare(from, to);
+    const since = await this.compare(from, now);
+    const inTheWay = [...since].filter(([, change]) => change.to).map(([path]) => path);
+    for (const [path, change] of changes) {
+      // A repository inside the folder is left alone.
+      if (isRepository(change.from)) inTheWay.push(path);
+      if (isRepository(change.from) || isRepository(change.to) || (run.paths && !run.paths.has(path))) changes.delete(path);
+    }
+
+    const moved = new Map<string, Change>();
+    const kept: string[] = [];
+    for (const [path, change] of changes) {
+      const later = since.get(path);
+      if (later && later.to === change.to) continue; // it is so already
+      const hasRoom = !change.to
+        || (!inTheWay.some((one) => isInside(one, path) || isInside(path, one)) && !(await this.isTaken(path, changes)));
+      if (!later && hasRoom) moved.set(path, change);
+      else kept.push(path);
+    }
+    if (moved.size > 0) await this.apply(now, moved);
+    source.pop();
+    if (kept.length > 0) {
+      const names = kept.slice(0, 10).join(', ') + (kept.length > 10 ? ` and ${kept.length - 10} more` : '');
+      await Logger.warnAlways(`${what}() left these files as they are, because they were changed after the ${what === 'undo' ? 'run' : 'undo'}: ${names}`);
+      if (moved.size === 0) return false;
+    }
+    other.push({ before: run.before, after, paths: new Set(moved.keys()) });
     return true;
+  }
+
+  /** The files that differ between two trees. */
+  private async compare(from: string, to: string): Promise<Map<string, Change>> {
+    const parts = (await this.git(['diff-tree', '-r', '-z', '--raw', '--no-renames', '--no-abbrev', from, to])).split('\0');
+    const changes = new Map<string, Change>();
+    for (let i = 0; i + 1 < parts.length; i += 2) {
+      const [oldMode, newMode, oldId, newId] = parts[i].slice(1).split(' ');
+      changes.set(parts[i + 1], {
+        from: oldMode === '000000' ? undefined : `${oldMode} ${oldId}`,
+        to: newMode === '000000' ? undefined : `${newMode} ${newId}`,
+      });
+    }
+    return changes;
+  }
+
+  /** Whether something that git does not save, an ignored file for one, is where `path` has to go. */
+  private async isTaken(path: string, changes: Map<string, Change>): Promise<boolean> {
+    if (changes.get(path)!.from) return false; // the run's own file
+    const parts = path.split('/');
+    for (let i = 1; i <= parts.length; i++) {
+      const place = parts.slice(0, i).join('/');
+      const there = lstatSync(join(this.root, place), { throwIfNoEntry: false });
+      if (!there) return false;
+      if (there.isDirectory() && i < parts.length) continue;
+      if (!there.isDirectory()) return !changes.get(place)?.from;
+    }
+    return (await this.git(['ls-files', '-z', '--others', '--', path])) !== '';
+  }
+
+  /** Change these files, in the folder and in the index, or none of them. */
+  private async apply(now: string, changes: Map<string, Change>): Promise<void> {
+    const index = join(this.repository!, 'index-of-move');
+    await this.git(['read-tree', now], '', undefined, index);
+    const lines = [...changes].map(([path, { to }]) => `${to ?? `0 ${'0'.repeat(40)}`}\t${path}\0`);
+    await this.git(['update-index', '-z', '--index-info'], lines.join(''), undefined, index);
+    const goal = (await this.git(['write-tree'], '', undefined, index)).trim();
+    await this.git(['read-tree', '-m', '-u', now, goal]);
+  }
+
+  /** {@link save}, or forget every run when it fails: an undo must not skip one and take back two of them. */
+  private async saveOrForget(beforeRun = false): Promise<string> {
+    try {
+      return await this.save(beforeRun);
+    } catch (error) {
+      this.undoable = [];
+      this.redoable = [];
+      throw error;
+    }
   }
 
   /** The files as a git tree. */
@@ -144,7 +274,9 @@ export class FileHistory {
 
   private async create(): Promise<void> {
     await mkdir(this.parent, { recursive: true });
-    const repository = mkdtempSync(join(this.parent, 'praisonai-snapshot-')); // readable by this user only
+    const { place, name } = namePrefix();
+    await removeLeftovers(this.parent, place).catch(() => { /* a folder that cannot be listed */ });
+    const repository = mkdtempSync(join(this.parent, name)); // readable by this user only
     removeAtExit(repository);
     await this.git(['init', '-q', '--template='], undefined, repository);
     const inside = relative(this.root, repository);
@@ -156,11 +288,12 @@ export class FileHistory {
     this.repository = repository;
   }
 
-  private git(args: string[], input = '', repository = this.repository!): Promise<string> {
+  private git(args: string[], input = '', repository = this.repository!, index?: string): Promise<string> {
     // Built from a few named variables: a GIT_* of the caller must not reach this git.
     const own = {
       GIT_DIR: repository,
       GIT_WORK_TREE: this.root,
+      ...(index && { GIT_INDEX_FILE: index }),
       GIT_CONFIG_NOSYSTEM: '1',
       GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
       GIT_LITERAL_PATHSPECS: '1',
