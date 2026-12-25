@@ -132,3 +132,23 @@ def test_http_register_is_not_a_silent_success(monkeypatch):
         "/api/v1/agents/foo/register", headers={"Authorization": "Bearer t"}
     )
     assert resp.status_code == 501
+
+
+def test_a2a_1_0_client_finds_the_agent_and_gets_an_answer(agents_file, fake_arun):
+    client = TestClient(ServeHandler()._create_a2a_app(
+        {"host": "127.0.0.1", "port": 8082, "file": agents_file}
+    ))
+    card = client.get("/.well-known/agent-card.json").json()
+    assert card == client.get("/.well-known/agent.json").json()
+    assert card["supportedInterfaces"] == [
+        {"url": "http://127.0.0.1:8082/a2a", "protocolBinding": "JSONRPC", "protocolVersion": "1.0"},
+    ]
+    assert card["skills"] and card["defaultInputModes"]
+    assert card["capabilities"]["streaming"] is False  # POST /a2a answers in one piece
+
+    message = client.post("/a2a", headers={"A2A-Version": "1.0"}, json={
+        "jsonrpc": "2.0", "id": 1, "method": "SendMessage",
+        "params": {"message": {"messageId": "m1", "role": "ROLE_USER", "parts": [{"text": "hi"}]}},
+    }).json()["result"]["message"]
+    assert message["role"] == "ROLE_AGENT" and message["messageId"]
+    assert message["parts"] == [{"text": "agent says: hi"}]
