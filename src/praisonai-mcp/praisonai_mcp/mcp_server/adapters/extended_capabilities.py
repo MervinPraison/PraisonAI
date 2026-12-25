@@ -45,7 +45,7 @@ def register_extended_capability_tools() -> None:
     @register_tool("praisonai.videos.generate")
     def videos_generate(
         prompt: str,
-        model: str = "openai/sora-2",
+        model: str = "vertex_ai/veo-3.1-fast-generate-001",
         duration: int = 4,
     ) -> str:
         """Generate video from text prompt."""

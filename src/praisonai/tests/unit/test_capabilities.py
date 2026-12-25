@@ -630,17 +630,17 @@ class TestVideoDefaultModelParity:
 
     Guards against cross-surface default drift (issue #5172): the wrapper
     ``video_generate`` / ``avideo_generate`` defaults must match the canonical
-    ``VideoAgent.DEFAULT_MODEL`` (``openai/sora-2``).
+    ``VideoAgent.DEFAULT_MODEL`` (``vertex_ai/veo-3.1-fast-generate-001``).
     """
 
     def _default_of(self, func, param="model"):
         import inspect
         return inspect.signature(func).parameters[param].default
 
-    def test_canonical_default_is_sora2(self):
+    def test_canonical_default_is_a_model_still_served(self):
         """VideoAgent.DEFAULT_MODEL is the single source of truth."""
         from praisonaiagents.agent.video_agent import VideoAgent
-        assert VideoAgent.DEFAULT_MODEL == "openai/sora-2"
+        assert VideoAgent.DEFAULT_MODEL == "vertex_ai/veo-3.1-fast-generate-001"
 
     def test_video_generate_default_matches_canonical(self):
         """Sync wrapper default matches VideoAgent.DEFAULT_MODEL."""
@@ -653,6 +653,24 @@ class TestVideoDefaultModelParity:
         from praisonaiagents.agent.video_agent import VideoAgent
         from praisonai.capabilities.videos import avideo_generate
         assert self._default_of(avideo_generate) == VideoAgent.DEFAULT_MODEL
+
+    def test_videos_command_default_matches_canonical(self):
+        """``praisonai videos`` sends VideoAgent.DEFAULT_MODEL when no model is named."""
+        from unittest.mock import MagicMock, patch
+        from praisonaiagents.agent.video_agent import VideoAgent
+        from praisonai_code.cli.features import capabilities
+        generate = MagicMock()
+        with patch.object(capabilities, "_cap", return_value=generate):
+            assert capabilities.CapabilitiesHandler.handle_videos(None, ["a cat"]) == 0
+        assert generate.call_args.kwargs["model"] == VideoAgent.DEFAULT_MODEL
+
+    def test_missing_google_package_names_the_install(self):
+        """The Vertex AI default needs google-auth; say so instead of "No module"."""
+        from unittest.mock import patch
+        from praisonai.capabilities.videos import video_generate
+        with patch("litellm.video_generation", side_effect=RuntimeError("No module named 'google'")):
+            with pytest.raises(ImportError, match="pip install google-auth"):
+                video_generate("a cat")
 
     def test_sync_and_async_defaults_agree(self):
         """Sync and async wrapper defaults must not drift apart."""

@@ -46,9 +46,20 @@ def _build_call_kwargs(
     return call_kwargs
 
 
+def _raise_if_google_auth_missing(error: Exception) -> None:
+    try:
+        from praisonaiagents.agent.video_agent import google_auth_hint
+    except ImportError:  # praisonaiagents 1.10.0 and older
+        return
+
+    hint = google_auth_hint(error)
+    if hint:
+        raise ImportError(hint) from error
+
+
 def video_generate(
     prompt: str,
-    model: str = "openai/sora-2",
+    model: str = "vertex_ai/veo-3.1-fast-generate-001",
     duration: Optional[int] = None,
     aspect_ratio: Optional[str] = None,
     timeout: float = 600.0,
@@ -62,7 +73,7 @@ def video_generate(
     
     Args:
         prompt: Text description of the video to generate
-        model: Model name (e.g., "openai/sora-2")
+        model: Model name (e.g., "vertex_ai/veo-3.1-fast-generate-001")
         duration: Video duration in seconds. Sent as ``seconds`` (the OpenAI
             Videos API field) unless ``seconds`` is passed explicitly.
             Omitted when None, so the provider default applies.
@@ -109,11 +120,14 @@ def video_generate(
             "Video generation is not yet fully supported. "
             "Please check LiteLLM documentation for available video models."
         )
+    except Exception as error:
+        _raise_if_google_auth_missing(error)
+        raise
 
 
 async def avideo_generate(
     prompt: str,
-    model: str = "openai/sora-2",
+    model: str = "vertex_ai/veo-3.1-fast-generate-001",
     duration: Optional[int] = None,
     aspect_ratio: Optional[str] = None,
     timeout: float = 600.0,
@@ -154,3 +168,6 @@ async def avideo_generate(
             "Video generation is not yet fully supported. "
             "Please check LiteLLM documentation for available video models."
         )
+    except Exception as error:
+        _raise_if_google_auth_missing(error)
+        raise

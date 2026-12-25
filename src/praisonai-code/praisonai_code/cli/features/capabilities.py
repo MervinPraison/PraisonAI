@@ -1030,7 +1030,7 @@ class CapabilitiesHandler:
         """Handle video generation."""
         parser = argparse.ArgumentParser(prog="praisonai videos")
         parser.add_argument("prompt", help="Video description")
-        parser.add_argument("--model", "-m", default="openai/sora-2", help="Model to use")
+        parser.add_argument("--model", "-m", default="vertex_ai/veo-3.1-fast-generate-001", help="Model to use")
         parser.add_argument("--output", "-o", help="Output file path")
         
         try:
