@@ -11,7 +11,7 @@ import time
 import asyncio
 import inspect
 from praisonaiagents._logging import get_logger
-from praisonaiagents._process import end_async_process
+from praisonaiagents._process import end_async_process, ends_with_program
 import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -348,10 +348,11 @@ class HookRunner:
             
             # Send input as JSON
             try:
-                stdout, stderr = await asyncio.wait_for(
-                    process.communicate(input=input_json),
-                    timeout=timeout
-                )
+                with ends_with_program(process):
+                    stdout, stderr = await asyncio.wait_for(
+                        process.communicate(input=input_json),
+                        timeout=timeout
+                    )
             except asyncio.CancelledError:
                 # Caller cancelled (e.g. a shutdown deadline): don't orphan the child.
                 await end_async_process(process)
