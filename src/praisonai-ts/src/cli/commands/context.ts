@@ -5,6 +5,7 @@
 import { outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
 import { exitMissingArg, exitWithError, handleCommandError } from '../output/errors';
+import { printCommandHelp } from '../output/help';
 import { cliPath, readJson, updateJson } from '../runtime/local-store';
 import { resolveConfig } from '../config/resolve';
 import { randomUUID } from '../../utils/uuid';
@@ -247,14 +248,5 @@ async function showHelp(outputFormat: string): Promise<void> {
     ]
   };
 
-  if (outputFormat === 'json') {
-    outputJson(formatSuccess(help));
-  } else {
-    await pretty.heading('Context Command');
-    await pretty.plain('Manage Agent context windows\n');
-    await pretty.plain('Subcommands:');
-    for (const cmd of help.subcommands) {
-      await pretty.plain(`  ${cmd.name.padEnd(25)} ${cmd.description}`);
-    }
-  }
+  await printCommandHelp(outputFormat, help, { heading: 'Context Command', description: 'Manage Agent context windows\n' });
 }

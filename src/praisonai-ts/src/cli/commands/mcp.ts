@@ -7,6 +7,7 @@ import { isRunning, runInForeground, stopRunning } from '../runtime/foreground';
 import { outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
 import { ERROR_CODES, exitMissingArg, exitWithError, handleCommandError } from '../output/errors';
+import { printCommandHelp } from '../output/help';
 import { EXIT_CODES } from '../spec/cli-spec';
 
 export interface MCPOptions {
@@ -318,17 +319,13 @@ async function showHelp(outputFormat: string): Promise<void> {
     ]
   };
 
-  if (outputFormat === 'json') {
-    outputJson(formatSuccess(help));
-  } else {
-    await pretty.heading('MCP Command');
-    await pretty.plain('Model Context Protocol server management\n');
-    await pretty.plain('Subcommands:');
-    for (const cmd of help.subcommands) {
-      await pretty.plain(`  ${cmd.name.padEnd(25)} ${cmd.description}`);
-    }
-    await pretty.newline();
-    await pretty.plain('list, run, resources, prompts and test also take a server that is not saved:');
-    await pretty.plain('  --command "npx -y @modelcontextprotocol/server-filesystem ."   or   --url https://example.com/mcp');
-  }
+  await printCommandHelp(outputFormat, help, {
+    heading: 'MCP Command',
+    description: 'Model Context Protocol server management\n',
+    note: [
+      'list, run, resources, prompts and test also take a server that is not saved:',
+      '  --command "npx -y @modelcontextprotocol/server-filesystem ."   or   --url https://example.com/mcp',
+    ],
+    plain: true,
+  });
 }

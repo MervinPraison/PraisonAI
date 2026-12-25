@@ -136,7 +136,7 @@ def generate_agent_card(
         description=description,
         capabilities=capabilities,
         skills=skills if skills else None,
-        provider={"name": "PraisonAI"},
+        provider={"name": "PraisonAI", "organization": "PraisonAI", "url": "https://praison.ai"},
         security_schemes=security_schemes,
         security=security,
     )

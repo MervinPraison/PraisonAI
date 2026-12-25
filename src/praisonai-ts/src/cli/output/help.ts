@@ -46,17 +46,23 @@ export interface PrettyHelpLayout {
   heading: string;
   /** Literal description line; when omitted, `help.description` is printed followed by a blank line. */
   description?: string;
+  /** Column width of the subcommand names; 25 when left out. */
+  width?: number;
+  /** Lines printed dim below the tables. */
+  note?: string[];
   /** Example lines printed dim under a dim "Examples:" heading. */
   examples?: string[];
+  /** Print the note and the examples plain instead of dim. */
+  plain?: boolean;
 }
 
 /**
  * Print a command's help in JSON mode or with the pretty output layer
- * (heading, description, subcommands at width 25, flags at width 20, examples).
+ * (heading, description, subcommands, flags or options at width 20, note, examples).
  */
 export async function printCommandHelp(
   outputFormat: string,
-  help: { description?: string; subcommands: HelpEntry[]; flags?: HelpEntry[] },
+  help: { description?: string; subcommands: HelpEntry[]; flags?: HelpEntry[]; options?: HelpEntry[] },
   layout: PrettyHelpLayout
 ): Promise<void> {
   if (outputFormat === 'json') {
@@ -72,20 +78,46 @@ export async function printCommandHelp(
   }
   await pretty.plain('Subcommands:');
   for (const cmd of help.subcommands) {
-    await pretty.plain(`  ${cmd.name.padEnd(25)} ${cmd.description}`);
+    await pretty.plain(`  ${cmd.name.padEnd(layout.width ?? 25)} ${cmd.description}`);
   }
-  if (help.flags && help.flags.length > 0) {
+  for (const [label, entries] of [['Flags:', help.flags], ['Options:', help.options]] as const) {
+    if (!entries?.length) continue;
     await pretty.newline();
-    await pretty.plain('Flags:');
-    for (const flag of help.flags) {
-      await pretty.plain(`  ${flag.name.padEnd(20)} ${flag.description}`);
+    await pretty.plain(label);
+    for (const entry of entries) {
+      await pretty.plain(`  ${entry.name.padEnd(20)} ${entry.description}`);
     }
+  }
+  const print = layout.plain ? pretty.plain : pretty.dim;
+  if (layout.note) {
+    await pretty.newline();
+    for (const line of layout.note) await print(line);
   }
   if (layout.examples) {
     await pretty.newline();
-    await pretty.dim('Examples:');
-    for (const example of layout.examples) {
-      await pretty.dim(`  ${example}`);
-    }
+    await print('Examples:');
+    for (const example of layout.examples) await print(`  ${example}`);
+  }
+}
+
+/** Print what a feature offers, in JSON mode or as a heading, its description and bulleted lists. */
+export async function printInfo(
+  outputFormat: string,
+  info: { description: string; providers?: HelpEntry[]; capabilities?: string[] },
+  heading: string,
+  providersLabel = 'Providers:'
+): Promise<void> {
+  if (outputFormat === 'json') {
+    outputJson(formatSuccess(info));
+    return;
+  }
+  await pretty.heading(heading);
+  await pretty.plain(info.description);
+  const providers = info.providers?.map(({ name, description }) => `${name}: ${description}`);
+  for (const [label, items] of [[providersLabel, providers], ['Capabilities:', info.capabilities]] as const) {
+    if (!items) continue;
+    await pretty.newline();
+    await pretty.plain(label);
+    for (const item of items) await pretty.plain(`  • ${item}`);
   }
 }
