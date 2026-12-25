@@ -3290,8 +3290,8 @@ Respond with ONLY a valid JSON tool call in this format:
             if isinstance(tool, dict):  # definitions that a hook rewrote
                 definition = tool.get("function") or {}
                 accepted = (definition.get("parameters") or {}).get("properties")
-                extras = (definition.get("parameters") or {}).get("additionalProperties")
-                if definition.get("name") == function_name and accepted and not extras:
+                extras = (definition.get("parameters") or {}).get("additionalProperties", False)
+                if definition.get("name") == function_name and accepted and extras is False:
                     return {name: value for name, value in arguments.items() if name in accepted}
                 continue
             tool_name = getattr(tool, '__name__', str(tool))

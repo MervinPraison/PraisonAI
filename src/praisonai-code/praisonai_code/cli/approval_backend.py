@@ -372,18 +372,24 @@ class InteractiveCLIApprovalBackend:
                 approver="permission_mode"
             )
         
-        # PLAN mode: unconditional deny for write/edit/shell operations
-        if self.permission_mode == PermissionMode.PLAN:
-            if request.tool_name in ["write", "edit", "delete", "bash", "shell"]:
+        # PLAN mode: unconditional deny for every tool that may change something
+        if self._plan_forbids(request):
+            from praisonaiagents.approval import utils
+
+            if request.tool_name not in getattr(utils, "READ_APPROVAL_TOOLS", ()):  # these are asked about
                 return ApprovalDecision(
                     approved=False,
                     reason="Blocked by plan mode",
                     approver="permission_mode"
                 )
         
-        # ACCEPT_EDITS mode: unconditional allow for edit/write operations
+        # ACCEPT_EDITS mode: unconditional allow for the file tools
         if self.permission_mode == PermissionMode.ACCEPT_EDITS:
-            if "edit" in request.tool_name.lower() or "write" in request.tool_name.lower():
+            from praisonaiagents.approval import utils
+
+            # Older cores have no such list.
+            if request.tool_name.lower() in getattr(
+                    utils, "FILE_EDIT_TOOLS", ("edit", "write", "edit_file", "write_file")):
                 return ApprovalDecision(
                     approved=True,
                     reason="Auto-approved edit by permission mode",

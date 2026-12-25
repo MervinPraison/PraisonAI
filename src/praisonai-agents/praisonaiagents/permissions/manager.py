@@ -756,8 +756,8 @@ class PermissionManager:
                 with open(path, "r") as f:
                     data = json.load(f)
                 approvals = [PersistentApproval.from_dict(a) for a in data]
-                # Filter out expired approvals
-                self._approvals = [a for a in approvals if a.is_valid()]
+                # Filter out expired approvals, and session ones of an earlier release
+                self._approvals = [a for a in approvals if a.is_valid() and a.scope == "always"]
             except (OSError, ValueError, TypeError, AttributeError, RecursionError) as e:
                 logger.warning(f"Failed to load approvals: {e}")
     
@@ -766,27 +766,35 @@ class PermissionManager:
         from ..utils.atomic_io import atomic_write_json
         path = self._get_approvals_path()
         try:
-            # Filter out expired and one-time approvals
-            persistent = [
-                a for a in self._approvals
-                if a.is_valid() and a.scope in ("session", "always")
-            ]
+            # One-time and session approvals end with this process
+            persistent = [a for a in self._approvals if a.is_valid() and a.scope == "always"]
             atomic_write_json(path, [a.to_dict() for a in persistent], indent=2)
         except (OSError, TypeError, ValueError) as e:
             logger.error(f"Failed to save approvals: {e}")
     
-    def add_rule(self, rule: PermissionRule) -> str:
+    def add_rule(self, rule: PermissionRule, persist: bool = True) -> str:
         """
         Add a permission rule.
         
         Args:
             rule: The rule to add
+            persist: Whether to save it to disk. Otherwise it lasts as long as this manager.
             
         Returns:
             The rule ID
         """
         with self._lock:
+            if not persist:
+                if any(r.id == rule.id for r in self._rules):  # a copy of a saved rule, which stays saved
+                    rule = replace(rule, id=f"declared:{rule.id}")
+                self._declared_ids.add(rule.id)
+                self._rules.append(rule)
+                self._rules.sort(key=lambda r: r.priority, reverse=True)
+                return rule.id
             self._drop_replaced({(rule.pattern, rule.agent_name, rule.is_regex)})
+            if rule.id in self._declared_ids:  # added for this manager alone before
+                self._declared_ids.remove(rule.id)
+                self._rules = [r for r in self._rules if r.id != rule.id]
             self._rules.append(rule)
             # Sort by priority (higher first)
             self._rules.sort(key=lambda r: r.priority, reverse=True)
@@ -2319,7 +2327,8 @@ class PermissionManager:
         Args:
             target: The target that was approved/denied
             approved: Whether it was approved
-            scope: Scope of approval (once, session, always)
+            scope: Scope of approval: once, session (until this process ends)
+                or always (saved to disk)
             agent_name: Optional agent name
             reusable_scope: When True and scope is session/always, derive a
                 reusable command-prefix pattern from ``target`` (e.g.
@@ -2358,7 +2367,7 @@ class PermissionManager:
         
         with self._lock:
             self._approvals.append(approval)
-            if scope in ("session", "always"):
+            if scope == "always":
                 self._save_approvals()
         
         return approval

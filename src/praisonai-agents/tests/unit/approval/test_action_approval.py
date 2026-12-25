@@ -261,3 +261,48 @@ def test_the_action_that_runs_is_the_one_that_is_checked():
         return action
 
     assert _bind_kwargs(mail, ("send",), {"action": "list", "to": "a"}) == {"action": "send", "to": "a"}
+
+
+def test_a_backend_in_plan_mode_refuses_the_action():
+    mail, backend = MailTool(), Backend(approved=True)
+    backend.permission_mode = PermissionMode.PLAN
+    agent = _agent([mail], backend)
+    assert "did list" in str(agent.execute_tool("mail", {"action": "list"}))
+    assert agent.execute_tool("mail", {"action": "send"})["approval_denied"]
+    assert mail.ran == ["list"] and not backend.requests
+    backend.permission_mode = PermissionMode.DEFAULT
+    assert "did send" in str(agent.execute_tool("mail", {"action": "send"}))
+
+
+def test_a_backend_in_plan_mode_is_asked_about_a_tool_that_reads_a_skill():
+    def read_skill_file(path: str) -> str:
+        """Read."""
+        return "text of the skill"
+
+    backend = Backend(approved=True)
+    backend.permission_mode = PermissionMode.PLAN
+    agent = _agent([read_skill_file], backend)
+    assert "text of the skill" in str(agent.execute_tool("read_skill_file", {"path": "a.md"}))
+    assert not agent._backend_plan_refuses("read_skill_file")
+
+
+@pytest.mark.parametrize("call_mode", ["sync", "async"])
+@pytest.mark.parametrize("source_mode", ["plan", "dont_ask", "plan backend"])
+def test_a_mode_that_never_asks_holds_for_the_action_after_a_handoff(source_mode, call_mode):
+    from praisonaiagents.agent.handoff import Handoff
+
+    mail, answering = MailTool(), Backend(approved=True)
+    source, target = _agent([mail], answering), Agent(
+        name="target", instructions="x", llm="gpt-4o-mini", tools=[mail], approval=True)
+    if source_mode == "plan backend":
+        answering.permission_mode = PermissionMode.PLAN
+    else:
+        source._permission_mode = PermissionMode(source_mode)
+    scope = target._enter_turn_tool_scope(Handoff(agent=target)._compute_effective_tools(source))
+    try:
+        assert "did list" in str(_call(target, call_mode, "mail", {"action": "list"}))
+        assert _call(target, call_mode, "mail", {"action": "send"})["permission_denied"]
+    finally:
+        target._exit_turn_tool_scope(scope)
+    assert "did send" in str(_call(target, call_mode, "mail", {"action": "send"}))  # outside the handoff
+    assert mail.ran == ["list", "send"] and not answering.requests

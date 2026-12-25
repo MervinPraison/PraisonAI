@@ -2136,7 +2136,7 @@ Your Role: {self.role}
                     elif isinstance(self._approval_permissions, (list, tuple)):
                         for _rule in self._approval_permissions:
                             if isinstance(_rule, PermissionRule):
-                                _mgr.add_rule(_rule)
+                                _mgr.add_rule(_rule, persist=False)  # for this agent only
                 self._permission_manager = _mgr
             except Exception as _e:
                 if get_user_permissions():

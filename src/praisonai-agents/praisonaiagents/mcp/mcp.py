@@ -1741,7 +1741,7 @@ class _LimitedMCP(MCP):
     def __init__(self, server: MCP, keep: Callable[[Any], bool]):
         self._tools = [tool for tool in server if keep(tool)]
         self._own_names = {getattr(t, "__original_name__", getattr(t, "__name__", None)) for t in self._tools}
-        self._limited_from = server.__dict__.get("_limited_from", server)
+        self._limited_from = server
 
     def __getattr__(self, name):
         if "_limited_from" not in self.__dict__:
@@ -1749,7 +1749,8 @@ class _LimitedMCP(MCP):
         return getattr(self._limited_from, name)
 
     def _tool_permitted(self, name: str) -> bool:
-        return name in self._own_names and self._limited_from._tool_permitted(name)
+        # ``super()``: filters applied to this view itself.
+        return name in self._own_names and super()._tool_permitted(name) and self._limited_from._tool_permitted(name)
 
     def _live_stdio_runner(self, fallback=None):
         return self._limited_from._live_stdio_runner(fallback)
