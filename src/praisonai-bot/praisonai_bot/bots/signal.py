@@ -25,6 +25,7 @@ Usage:
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import os
 import time
@@ -410,6 +411,7 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
 
         # Issue #5929: transcribe only after the allowlist gate so rejected
         # senders trigger no download or STT work.
+        inbound_was_voice = not content
         if not content:
             content = await self._transcribe_audio(data_msg)
             if not content:
@@ -482,12 +484,42 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                     send_result = self.fire_message_sending(chat_id, str(response))
                     if not send_result["cancel"]:
                         await self.send_message(chat_id, send_result["content"], group=is_group)
+                        await self._maybe_send_voice_reply(
+                            chat_id, send_result["content"], inbound_was_voice=inbound_was_voice,
+                        )
                         self.fire_message_sent(chat_id, send_result["content"])
             except Exception as e:  # noqa: BLE001
                 logger.error("Signal agent chat error: %s", e)
                 await self.send_message(chat_id, failure_reply_text(e), group=is_group)
 
     # ── Sending ─────────────────────────────────────────────────────
+
+    async def _maybe_send_voice_reply(self, to: str, text: str, *, inbound_was_voice: bool = False) -> None:
+        """Send ``text`` as an audio attachment per the ``voice`` policy."""
+        from ._tts import audio_mime_type, deliver_voice_reply
+        from .media import split_media_from_output
+
+        async def _send(path: str) -> None:
+            import aiohttp
+
+            with open(path, "rb") as clip:
+                data = base64.b64encode(clip.read()).decode()
+            name = os.path.basename(path)
+            await self._rate_limiter.acquire(to)
+            async with self._http_session.post(
+                f"{self._bridge_url}/v2/send",
+                json={
+                    "number": self._account, "recipients": [to], "message": "",
+                    "base64_attachments": [f"data:{audio_mime_type(path)};filename={name};base64,{data}"],
+                },
+                timeout=aiohttp.ClientTimeout(total=30),
+            ) as resp:
+                if resp.status >= 400:
+                    raise RuntimeError(f"Signal send error: HTTP {resp.status}")
+
+        await deliver_voice_reply(
+            split_media_from_output(text)["text"], self.config, _send, inbound_was_voice=inbound_was_voice,
+        )
 
     async def send_message(
         self,

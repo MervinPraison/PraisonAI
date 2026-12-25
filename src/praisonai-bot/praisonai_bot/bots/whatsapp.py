@@ -975,6 +975,9 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                     send_result = self.fire_message_sending(sender_id, str(response))
                     if not send_result["cancel"]:
                         await self.send_message(sender_id, send_result["content"])
+                        await self._maybe_send_voice_reply(
+                            sender_id, send_result["content"], inbound_was_voice=msg_type == "audio",
+                        )
                         self.fire_message_sent(sender_id, send_result["content"])
                         # Done reaction - show completion
                         if ack_ctx:
@@ -992,6 +995,39 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                         pass
 
     # ── Sending messages ────────────────────────────────────────────
+
+    async def _maybe_send_voice_reply(self, to: str, text: str, *, inbound_was_voice: bool = False) -> None:
+        """Send ``text`` as a WhatsApp voice message per the ``voice`` policy (Cloud API)."""
+        from ._tts import audio_mime_type, deliver_voice_reply
+        from .media import split_media_from_output
+
+        async def _send(path: str) -> None:
+            import aiohttp
+
+            async def _post(endpoint: str, **body: Any) -> dict:
+                async with self._http_session.post(
+                    f"{GRAPH_API_BASE}/{self._phone_number_id}/{endpoint}",
+                    headers={"Authorization": f"Bearer {self._token}"},
+                    timeout=aiohttp.ClientTimeout(total=30), **body,
+                ) as resp:
+                    result = await resp.json()
+                    if "error" in result:
+                        raise RuntimeError(f"WhatsApp voice reply error: {result['error']}")
+                    return result
+
+            with open(path, "rb") as clip:
+                form = aiohttp.FormData({"messaging_product": "whatsapp"})
+                form.add_field("file", clip.read(), filename=os.path.basename(path),
+                               content_type=audio_mime_type(path))
+            media = await _post("media", data=form)
+            await self._rate_limiter.acquire(to)
+            await _post("messages", json={
+                "messaging_product": "whatsapp", "to": to, "type": "audio", "audio": {"id": media["id"]},
+            })
+
+        await deliver_voice_reply(
+            split_media_from_output(text)["text"], self.config, _send, inbound_was_voice=inbound_was_voice,
+        )
 
     async def send_message(
         self,
