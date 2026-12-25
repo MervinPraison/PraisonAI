@@ -81,6 +81,6 @@ praisonaiagents → praisonai-code + praisonai-bot + praisonai-train → praison
 ## Gates
 
 - `src/praisonai/tests/unit/test_c10_train_backward_compat.py` — module/class identity, lazy imports, routing
-- `scripts/check_c10_train_imports.sh` — import-direction gate
+- `scripts/check_c10_c14_imports.sh train` — import-direction gate
 - `src/praisonai-train/tests/unit/train/` — unit tests (run standalone with `PYTHONPATH=../praisonai-agents`)
 - Standalone smoke in `.github/workflows/test-optimized.yml` (venv: agents + train only)
