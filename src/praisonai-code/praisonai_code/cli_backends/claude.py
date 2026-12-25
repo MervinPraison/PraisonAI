@@ -9,12 +9,13 @@ Implementation of CliBackendProtocol for Claude Code CLI following OpenClaw patt
 import os
 import json
 import asyncio
+import contextlib
 import subprocess
 import copy
 import logging
 from typing import Optional, List, Dict, Any, AsyncIterator
 
-from ._process import communicate, end_async_process, running
+from ._process import communicate, end_async_process, ends_with_program, running
 
 logger = logging.getLogger(__name__)
 
@@ -198,6 +199,7 @@ class ClaudeCodeBackend:
         """Stream response deltas from Claude CLI."""
         cmd = self._build_command(prompt, output_format="stream-json", **kwargs)
         process = None
+        guard = contextlib.ExitStack()
         finished = False
         
         try:
@@ -210,6 +212,7 @@ class ClaudeCodeBackend:
                 start_new_session=True,
             )
             running.add(process)
+            guard.enter_context(ends_with_program(process))
             loop = asyncio.get_running_loop()
             deadline = loop.time() + self.config.timeout_ms / 1000
             
@@ -275,6 +278,7 @@ class ClaudeCodeBackend:
         finally:
             # An error, a cancellation, or a caller that stopped reading. The CLI may
             # have ended by itself, with a child that still holds its output.
+            guard.close()
             if process and not finished:
                 await end_async_process(process)
     

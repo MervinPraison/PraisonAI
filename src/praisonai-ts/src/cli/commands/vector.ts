@@ -6,7 +6,7 @@ import { SavedList, openStore } from '../runtime/local-store';
 import { outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
 import { exitMissingArg, handleCommandError } from '../output/errors';
-import { printCommandHelp } from '../output/help';
+import { printCommandHelp, printInfo } from '../output/help';
 
 export interface VectorOptions {
   verbose?: boolean;
@@ -183,17 +183,7 @@ async function showInfo(outputFormat: string): Promise<void> {
     ]
   };
 
-  if (outputFormat === 'json') {
-    outputJson(formatSuccess(info));
-  } else {
-    await pretty.heading('Vector Stores');
-    await pretty.plain(info.description);
-    await pretty.newline();
-    await pretty.plain('Available Providers:');
-    for (const p of info.providers) {
-      await pretty.plain(`  • ${p.name}: ${p.description}`);
-    }
-  }
+  await printInfo(outputFormat, info, 'Vector Stores', 'Available Providers:');
 }
 
 async function listProviders(outputFormat: string): Promise<void> {

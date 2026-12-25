@@ -331,6 +331,78 @@ class TestHistoryLimitPreservesToolExchanges:
         assert history[0]["role"] != "tool"
 
 
+def _shape(history):
+    """One letter per message: user, assistant, system, Call, Tool result."""
+    return "".join("C" if m.get("tool_calls") else "T" if m["role"] == "tool" else m["role"][0] for m in history)
+
+
+def _rows(*turns):
+    """Turns of ``(tool rounds, calls per round)`` as session messages."""
+    rows = []
+    for t, (rounds, calls) in enumerate(turns):
+        rows.append({"role": "user", "content": f"q{t}"})
+        for r in range(rounds):
+            ids = [f"c{t}.{r}.{n}" for n in range(calls)]
+            rows.append({"role": "assistant", "content": "", "tool_calls": [{**TOOL_CALLS[0], "id": i} for i in ids]})
+            rows += [{"role": "tool", "content": "x", "tool_call_id": i} for i in ids]
+        rows.append({"role": "assistant", "content": f"a{t}"})
+    return rows
+
+
+class TestResumeLimitCountsTheConversation:
+    """Tool calls must not push the user's messages out of a resumed session."""
+
+    @pytest.mark.parametrize("index", range(4), ids=["json", "hierarchy", "sqlite-index", "sqlite"])
+    def test_every_store_keeps_the_turns(self, tmp_path, index):
+        store = list(_stores(tmp_path))[index]
+        store.set_chat_history("s", _rows(*[(1, 1)] * 6))
+
+        history = store.get_working_history("s", max_messages=10)
+
+        assert _shape(history) == "uCTa" * 5
+        assert history == _rows(*[(1, 1)] * 6)[4:]
+        # Reading a transcript still returns at most the number asked for.
+        assert len(store.get_chat_history("s", max_messages=10)) <= 10
+
+    @pytest.mark.parametrize("turns, limit, shape", [
+        ([(1, 1)] * 3 + [(9, 1)], 10, "uauaua" + "u" + "CT" * 5 + "a"),  # many rounds in one turn
+        ([(1, 1)] * 3 + [(1, 9)], 10, "uauaua" + "uC" + "T" * 9 + "a"),
+        ([(1, 1)] * 3 + [(1, 12)], 10, "uauauaua"),  # no part of an exchange that does not fit
+        ([(1, 1)] * 6, 5, "uCTauCTa"),  # odd: no reply without its question
+        ([(3, 1)], 2, "uCTa"),
+        ([(1, 1)] * 2, 1, "a"),
+        ([(1, 1)] * 2, 8, "uCTa" * 2),
+    ])
+    def test_tool_messages_are_bounded_and_whole(self, temp_store, turns, limit, shape):
+        temp_store.set_chat_history("s", _rows(*turns))
+        history = temp_store.get_working_history("s", max_messages=limit)
+        assert _shape(history) == shape
+
+    def test_a_session_that_opens_with_a_greeting_keeps_it(self, temp_store):
+        temp_store.set_chat_history("s", [{"role": "assistant", "content": "Hi!"}, *_rows((1, 2), (1, 2))])
+        assert _shape(temp_store.get_working_history("s", max_messages=5)) == "auauCTTa"
+
+    def test_turns_after_a_compaction_summary(self, temp_store):
+        temp_store.set_chat_history("s", _rows((1, 1)))
+        temp_store.append_compaction_checkpoint("s", "Summary")
+        for row in _rows(*[(2, 1)] * 6):
+            temp_store.add_message("s", **row)
+        # The summary takes one place, so the cut falls between a question and its reply.
+        history = temp_store.get_working_history("s", max_messages=10)
+        assert history[0]["content"] == "Summary"
+        assert _shape(history) == "s" + "uaua" + "uCTCTa" * 2
+
+    def test_a_view_without_old_tool_calls_cannot_become_a_checkpoint(self, temp_store):
+        from praisonaiagents.session.store import CompactionCheckpoint
+
+        temp_store.set_chat_history("s", _rows((3, 1), (3, 1)))
+        history, view = temp_store._working_history_view("s", max_messages=6)
+        assert _shape(history) == "uauCTCTCTa"
+        assert not temp_store._write_compaction_checkpoint(
+            "s", CompactionCheckpoint(summary="S"), history[:2], view, None)
+        assert temp_store.get_session("s").last_compaction is None
+
+
 class TestResumeFromAStoreThatLosesToolFields:
     """A resumed request must stay valid when the store could not keep an exchange."""
 
