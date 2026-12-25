@@ -2148,6 +2148,10 @@ class ChatMixin:
                 if isinstance(openai_tools, list):
                     formatted_tools.extend(openai_tools)
                 elif openai_tools is not None:
+                    if isinstance(getattr(tool, "__original_name__", None), str):
+                        # One tool of a server with a prefix: offered as it is in the server's own list
+                        openai_tools = {
+                            **openai_tools, "function": {**openai_tools["function"], "name": tool.__name__}}
                     formatted_tools.append(openai_tools)
             # Handle foreign tool objects; a BaseTool describes itself (callable branch below)
             elif getattr(tool, "name", None) and hasattr(tool, "run") and not hasattr(tool, "get_schema"):

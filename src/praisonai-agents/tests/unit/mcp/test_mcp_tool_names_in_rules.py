@@ -226,6 +226,14 @@ def test_unpacked_tools_follow_the_same_rules(transport):
         assert "srv ran look" in str(_call(agent, "srv_look"))
 
 
+@pytest.mark.parametrize("shape", [lambda server: server, list], ids=["lone", "unpacked"])
+def test_every_way_to_pass_a_server_offers_the_same_names(transport, shape):
+    server = _server(transport, "wipe", "look")
+    agent = Agent(name="shapes", instructions="x", llm="gpt-4o-mini", tools=shape(server),
+                  approval={"backend": _Backend(), "permissions": {"srv_wipe": "deny"}})
+    assert _offered(agent) == ["srv_look"]
+
+
 @pytest.mark.parametrize("prefix", [None, "srv"])
 def test_a_destructive_hint_asks_on_every_transport(transport, prefix):
     backend = _Backend(approved=False)
