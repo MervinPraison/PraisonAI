@@ -7,6 +7,8 @@ Tests cover:
 - LSPClient initialization
 """
 
+import sys
+
 import pytest
 from praisonaiagents.lsp.types import (
     Position, Range, Location, Diagnostic, DiagnosticSeverity,
@@ -368,6 +370,7 @@ class TestLSPClientListQueries:
             assert ask() == []
         assert sent == [(method, params)] * 5
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="Windows does not remove the current directory")
     @pytest.mark.parametrize("query, args", [("get_document_symbols", ("m.py",)), ("prepare_call_hierarchy", ("m.py", 1, 2))])
     def test_a_client_that_is_not_started_does_not_resolve_the_path(self, query, args, tmp_path, monkeypatch):
         import asyncio
