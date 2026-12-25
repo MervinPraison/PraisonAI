@@ -497,6 +497,72 @@ def test_whatsapp_web_start_line_names_who_is_answered(channel, line, tmp_path, 
     assert f"Filtering: {line}\n" in capsys.readouterr().out
 
 
+def _pair_notes(caplog, platform):
+    return [r.getMessage() for r in caplog.records if r.levelname == "WARNING"
+            and r.getMessage().startswith(f"{platform}: unknown_user_policy is pair")]
+
+
+def _start(start, platform, settings, tmp_path, monkeypatch):
+    import test_channel_access_settings as routes
+
+    monkeypatch.setenv("SIGNAL_ACCOUNT", "+15550000")
+    monkeypatch.setenv("WHATSAPP_PHONE_NUMBER_ID", "1")
+    monkeypatch.setenv("SLACK_APP_TOKEN", "xapp-t")
+    begin = {"cli": routes._started_by_cli, "gateway": routes._started_by_gateway, "botos": routes._started_by_botos,
+             "bot": routes._started_by_bot_class, "relay": routes._started_as_relay}[start]
+    bot = begin(platform, {"token": "t", "unknown_user_policy": "pair", **settings}, tmp_path, monkeypatch)
+    if start == "relay":
+        bot._ensure_session()  # a relay builds its session when it starts
+    return bot
+
+
+@pytest.mark.parametrize("platform", ["whatsapp", "signal", "email", "agentmail"])
+@pytest.mark.parametrize("start", ["cli", "gateway", "botos", "bot", "relay"])
+def test_pair_without_a_pairing_prompt_is_reported_once(start, platform, tmp_path, monkeypatch, caplog):
+    _start(start, platform, {}, tmp_path, monkeypatch)
+    (note,) = _pair_notes(caplog, platform)
+    assert "direct messages from new users get no answer. This does not affect already paired users." in note
+    assert note.endswith("To let people write, list them in allowed_users.")
+    assert f"Channel '{platform}' has no allowed_users" not in caplog.text  # no pairing flow announced
+
+
+@pytest.mark.parametrize("start, platform, settings", [
+    ("gateway", "signal", {"allowed_users": ["+1 555-0001"]}),
+    ("cli", "whatsapp", {"allowlist": ["+1 555-0001"]}),
+    ("gateway", "email", {"unknown_user_policy": "deny"}),
+    ("gateway", "signal", {"unknown_user_policy": "allow"}),
+    ("gateway", "telegram", {}), ("gateway", "slack", {}), ("bot", "discord", {}),
+    ("bot", "whatsapp", {"mode": "web", "allowed_numbers": ["+1 555-0001"]}),
+    ("bot", "whatsapp", {"mode": "web", "respond_to_all": True}),
+])
+def test_no_pairing_report_when_someone_can_write(start, platform, settings, tmp_path, monkeypatch, caplog):
+    _start(start, platform, settings, tmp_path, monkeypatch)
+    assert not _pair_notes(caplog, platform)
+    if start == "gateway" and platform in ("telegram", "slack"):
+        assert "routed through the pairing flow" in caplog.text
+
+
+def test_pairing_report_names_the_owner_and_a_relay(tmp_path, monkeypatch, caplog):
+    _start("bot", "signal", {"owner_user_id": "+1 555-0001"}, tmp_path, monkeypatch)
+    _start("relay", "telegram", {}, tmp_path, monkeypatch)
+    assert "This does not affect the owner or already paired users." in _pair_notes(caplog, "signal")[0]
+    assert "a relayed channel cannot send pairing codes" in _pair_notes(caplog, "telegram")[0]
+
+
+@pytest.mark.parametrize("platform", ["linear", "webhook", "local"])
+def test_channels_without_a_user_policy_say_so(platform, tmp_path, monkeypatch, caplog):
+    _start("gateway", platform, {"allowed_users": ["1"]}, tmp_path, monkeypatch)
+    (note,) = _pair_notes(caplog, platform)
+    assert note.endswith("nor allowed_users, so they keep nobody out.")
+
+
+@pytest.mark.parametrize("platform, offered", [("telegram", True), ("signal", False), ("email", False)])
+def test_gateway_suggests_pairing_only_where_it_works(platform, offered, tmp_path, monkeypatch, caplog):
+    _start("gateway", platform, {"unknown_user_policy": "deny"}, tmp_path, monkeypatch)
+    (line,) = [r.getMessage() for r in caplog.records if r.getMessage().startswith(f"Channel '{platform}' has no")]
+    assert ("configure pairing (unknown_user_policy: pair)" in line) is offered
+
+
 # ── one administrator comparison ───────────────────────────────────────────
 
 @pytest.mark.parametrize("platform, admin, user, is_admin", [
