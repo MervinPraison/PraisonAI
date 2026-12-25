@@ -6,7 +6,7 @@
  */
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports
-const { transformEsm, transformCjs, stripComments, isOptionalPackage } = require('../../../scripts/esm-shim.js');
+const { transformEsm, transformCjs, shareHelpers, stripComments, isOptionalPackage } = require('../../../scripts/esm-shim.js');
 
 const esm = (code: string, file = '/x/dist/esm/a.js'): string => transformEsm(code, file);
 const cjs = (code: string): string => transformCjs(code, '/x/dist/a.js');
@@ -121,9 +121,9 @@ function f(a /* what */, b) { // why
 `)).toBe(`#!/usr/bin/env node
 "use strict";
 function f(a , b) {
-    const url = 'http://x/*y*/'; const re = /\\/\\/[/*]/g;
-    return
- \`// \${a } /* not a comment */\`;
+const url = 'http://x/*y*/'; const re = /\\/\\/[/*]/g;
+return
+\`// \${a } /* not a comment */\`;
 }
 `);
   });
@@ -135,4 +135,14 @@ function f(a , b) {
   ])('stay where a bundler or a license reads them: %s', (code) => {
     expect(strip(code)).toBe(`${code}\n`);
   });
+});
+
+it('the helpers of tsc come from one file', () => {
+  const star = 'var __importStar = (this && this.__importStar) || (function () { return (m) => m; })();';
+  const helpers = new Map();
+  const root = require('path').join(__dirname, '..', '..', '..', 'dist');
+  expect(shareHelpers(`"use strict";\n${star}\nconst fs = __importStar(require("fs"));\n`, `${root}/a/b.js`, helpers))
+    .toBe(`"use strict";\nconst { __importStar } = require('../utils/cjs-helpers.js');\nconst fs = __importStar(require("fs"));\n`);
+  expect([...helpers]).toEqual([['__importStar', star]]);
+  expect(shareHelpers('"use strict";\nf();\n', `${root}/c.js`, helpers)).toBe('"use strict";\nf();\n');
 });

@@ -8,7 +8,7 @@
  * turn ends on time all the same, and nothing it does later counts.
  */
 import { cancelledOr, ModelAnswerError } from '../../llm/answer-outcome';
-import { linkAbortSignal } from '../../utils/abort-link';
+import { linkAbortSignal, type AbortLink } from '../../utils/abort-link';
 import { expectAbort } from '../../utils/log-once';
 import { timerDelay } from '../../utils/timers';
 
@@ -29,11 +29,14 @@ export function ranOutOfTime(error: unknown): boolean {
   return (error as { code?: unknown } | null | undefined)?.code === 'TIME_LIMIT';
 }
 
-const keeps = new WeakMap<AbortSignal, () => void>();
+const keeps = new WeakMap<AbortSignal, () => AbortSignal>();
 
-/** From here on the turn counts: neither its caller nor its time limit can end it any more. */
-export function keepTurn(signal: AbortSignal | undefined): void {
-  if (signal) keeps.get(signal)?.();
+/**
+ * From here on the turn counts: neither its caller nor its time limit can end it any more.
+ * They still end what is asked beside its answer, which gets the signal that this returns.
+ */
+export function keepTurn(signal: AbortSignal | undefined): AbortSignal | undefined {
+  return signal && keeps.get(signal)?.();
 }
 
 /** `turn`, or the reason to end it as soon as `signal` aborts, whatever the turn is waiting for. */
@@ -66,14 +69,17 @@ export async function runTurnUntil<T>(
   if (!source && seconds === undefined) return traced(undefined, (turn) => turn());
   const link = linkAbortSignal(source);
   const { signal } = link;
+  let beside: AbortLink | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   if (seconds !== undefined) {
-    timer = setTimeout(() => link.abort(new ModelAnswerError(
+    timer = setTimeout(() => (beside ?? link).abort(new ModelAnswerError(
       'TIME_LIMIT', `Agent ${agent} reached its time limit of ${seconds} s (maxExecutionTime).`,
     )), timerDelay(seconds * 1000));
   }
-  const keep = () => { clearTimeout(timer); link.unlink(); };
-  keeps.set(signal, keep);
+  keeps.set(signal, () => {
+    link.unlink();
+    return (beside ??= linkAbortSignal(source)).signal;
+  });
   try {
     return await traced(signal, async (turn) => {
       try {
@@ -87,6 +93,8 @@ export async function runTurnUntil<T>(
       }
     });
   } finally {
-    keep();
+    clearTimeout(timer);
+    link.unlink();
+    beside?.unlink();
   }
 }

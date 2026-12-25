@@ -1,8 +1,10 @@
 /**
- * `reasoningEffort` in the words of Claude, Gemini and AI SDK models (Python:
+ * What a model can take, by its name, and `reasoningEffort` in the words of Claude, Gemini and AI SDK models (Python:
  * `thinking/effort.py`). OpenAI's own field is set in `agent/features/model-settings.ts`.
  */
-import { notYetHonoured } from '../../utils/parity-notice';
+import { hasNoEffect, notYetHonoured } from '../../utils/parity-notice';
+import { openaiEffort } from '../openai-settings';
+import type { GenerateTextOptions } from './types';
 
 /** Tokens a model may think, for the models that take a number. The same as in Python. */
 const BUDGETS: Record<string, number> = { minimal: 2000, low: 4000, medium: 8000, high: 16000, xhigh: 24000, max: 32000 };
@@ -18,6 +20,37 @@ const CLAUDE_VERSION_RE = /claude-(?:[a-z]+-)?(\d+)(?:[.-](\d{1,2})(?!\d))?/i;
 export function claudeVersion(model: string): [major: number, minor: number] | undefined {
   const [, major, minor = '0'] = CLAUDE_VERSION_RE.exec(model) ?? [];
   return major === undefined ? undefined : [Number(major), Number(minor)];
+}
+
+/**
+ * Claude models from 4.7 on, of every family (e.g. `claude-opus-4-8`,
+ * `claude-haiku-5-5`), reject sampling parameters (`temperature`, `top_p`, `top_k`).
+ */
+export function anthropicRejectsSamplingParams(model: string): boolean {
+  const [major, minor] = claudeVersion(model) ?? [0, 0];
+  return major > 4 || (major === 4 && minor >= 7);
+}
+
+/**
+ * Claude 5.1 and later refuse a request that forces a tool call; Haiku takes it. See
+ * https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools#forcing-tool-use
+ */
+function anthropicRejectsForcedTools(model: string): boolean {
+  const [major, minor] = claudeVersion(model) ?? [0, 0];
+  return !/haiku/i.test(model) && (major > 5 || (major === 5 && minor >= 1));
+}
+
+/** Whether `model` refuses its own thinking when something before it has changed: see `thinking-prefix.ts`. */
+export function claudeChecksThinking(model: string): boolean {
+  // An unknown name is taken for a new model.
+  const [major, minor] = claudeVersion(model) ?? [Infinity, 0];
+  return major > 5 || (major === 5 && minor >= 1);
+}
+
+/** What to tell such a model instead, with the instructions; '' where a call can be forced, or none is. */
+export function forcedToolText(model: string, choice: GenerateTextOptions['toolChoice']): string {
+  if (!choice || choice === 'auto' || choice === 'none' || !anthropicRejectsForcedTools(model)) return '';
+  return `Call ${typeof choice === 'object' ? `the \`${choice.function.name}\` tool` : 'at least one of your tools'} before you answer.`;
 }
 
 export interface ClaudeReasoning {
@@ -116,8 +149,18 @@ export function aiSdkReasoning(
     const thinkingConfig = geminiThinking(model, effort);
     return thinkingConfig ? { providerOptions: { google: { thinkingConfig }, vertex: { thinkingConfig } } } : {};
   }
-  if (effort === 'off') return {};
+  const isOpenAI = /^(openai|azure)$/.test(vendor);
+  const level = isOpenAI ? openaiEffort(model, effort) : effort === 'off' ? undefined : effort;
+  if (!level) return {};
   // Packages for OpenAI-compatible servers read a common name too.
-  const options = { reasoningEffort: effort };
-  return { providerOptions: { [vendor]: options, [/^(openai|azure)$/.test(vendor) ? 'openai' : 'openaiCompatible']: options } };
+  const options = { reasoningEffort: level };
+  return { providerOptions: { [vendor]: options, [isOpenAI ? 'openai' : 'openaiCompatible']: options } };
+}
+
+/** `promptCaching` for a model of the AI SDK. OpenAI, Gemini and most others cache by themselves. */
+export function aiSdkCaching(provider: string, model: string): { anthropic: { cacheControl: { type: 'ephemeral' } } } | undefined {
+  if (!/claude/i.test(model)) return undefined;
+  if (/anthropic|vertex/i.test(provider) && !/bedrock/i.test(provider)) return { anthropic: { cacheControl: { type: 'ephemeral' } } };
+  hasNoEffect('Agent', 'llm.promptCaching', `It does not reach Claude through ${provider}: mark the prompts there yourself.`);
+  return undefined;
 }

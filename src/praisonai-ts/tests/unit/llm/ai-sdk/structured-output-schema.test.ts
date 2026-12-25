@@ -7,6 +7,7 @@
 import { z } from 'zod';
 import { AISDKBackend } from '../../../../src/llm/providers/ai-sdk/backend';
 import { Agent } from '../../../../src/agent/simple';
+import { responseFormat } from '../../../../src/agent/loop/model-port';
 
 const plain = { type: 'object', properties: { city: { type: 'string' } }, required: ['city'] };
 
@@ -43,7 +44,7 @@ describe('structured output schemas', () => {
 
   it('sends JSON Schema to OpenAI when outputSchema is a zod schema', () => {
     const agent = new Agent({ instructions: 'x', apiKey: 'k', outputSchema: z.object({ city: z.string() }) as any });
-    expect((agent as any).getResponseFormat((agent as any).outputSchema).json_schema.schema).toMatchObject(plain);
+    expect(responseFormat((agent as any).outputSchema, 'answer')).toMatchObject({ json_schema: { schema: plain } });
   });
 
   it('asks for the object after the tool results, not after an answer of its own', async () => {

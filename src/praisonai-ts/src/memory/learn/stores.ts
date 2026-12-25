@@ -32,6 +32,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { keepDamaged } from '../../cli/runtime/json-file';
 import { getDataDir } from '../../utils/data-dir';
 import { Logger } from '../../utils/logger';
 import { nodeRequire } from '../../utils/node-require';
@@ -379,6 +380,7 @@ class JSONStore {
   readonly storagePath: string;
   private readonly _backend: LearnStorageBackend | null;
   private readonly _key: string;
+  private _damaged = false;
 
   constructor(storagePath: string, backend: LearnStorageBackend | null = null) {
     this.storagePath = storagePath;
@@ -389,17 +391,28 @@ class JSONStore {
     }
   }
 
-  load(): Record<string, any> {
+  /** `null` for a damaged file, which the next save keeps under another name. Throws when there is a file that cannot be read. */
+  load(): Record<string, any> | null {
+    this._damaged = false;
     if (this._backend) {
       return this._backend.load(this._key) ?? {};
     }
-    if (!fs.existsSync(this.storagePath)) return {};
+    let text: string;
     try {
-      const parsed = JSON.parse(fs.readFileSync(this.storagePath, 'utf-8'));
-      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
-    } catch {
-      return {};
+      text = fs.readFileSync(this.storagePath, 'utf-8');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return {};
+      throw err;
     }
+    if (!text.trim()) return {};
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+    } catch {
+      /* said below */
+    }
+    this._damaged = true;
+    return null;
   }
 
   /** Run `work`, which loads and then saves, while no other program does. It waits without a promise, as the stores do. */
@@ -439,6 +452,10 @@ class JSONStore {
     fs.mkdirSync(path.dirname(this.storagePath), { recursive: true });
     const tmp = `${this.storagePath}.${process.pid}.${Date.now()}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf-8');
+    if (this._damaged) {
+      void Logger.warnAlways(`The damaged learning file ${this.storagePath} is now ${keepDamaged(this.storagePath)}, and a new one was started.`);
+      this._damaged = false;
+    }
     fs.renameSync(tmp, this.storagePath);
     return true;
   }
@@ -504,7 +521,12 @@ export abstract class BaseStore implements LearnProtocol {
       this._backend = null;
       this._store = new JSONStore(this.storePath, null);
     }
-    this._load();
+    try {
+      this._load();
+    } catch (err) {
+      // As in Python: it starts empty, and a change is refused as long as the file cannot be read.
+      void Logger.warnAlways(`What was learned could not be read from ${this.storePath}: ${(err as Error)?.message ?? err}`);
+    }
   }
 
   /** Name of the store, used for file naming (stores.py:106-110). */
@@ -535,6 +557,7 @@ export abstract class BaseStore implements LearnProtocol {
   /** stores.py:128-133 */
   protected _load(): void {
     const data = this._store.load();
+    if (!data) return; // damaged: what is known here is all there is
     this._entries = new Map(Object.entries(data).map(([k, v]) => [k, LearnEntry.fromDict(v as Record<string, any>)]));
     this._see(data);
   }
@@ -547,6 +570,7 @@ export abstract class BaseStore implements LearnProtocol {
   private _edit<R>(change: () => R): R {
     return this._store.exclusive(() => {
       const data = this._store.load();
+      if (!data) return change(); // damaged: what is known here is all there is
       for (const id of this._seen.keys()) if (!(id in data)) this._entries.delete(id);
       for (const [id, saved] of Object.entries(data)) {
         if (JSON.stringify(saved) === this._seen.get(id)) continue;
@@ -608,14 +632,19 @@ export abstract class BaseStore implements LearnProtocol {
   protected _touch(entries: LearnEntry[]): void {
     if (entries.length === 0) return;
     const now = utcNow();
-    this._edit(() => {
-      for (const entry of entries) {
-        entry.useCount += 1;
-        entry.lastUsed = now;
-      }
-      this._save();
-    });
-    this._wasUpdated = true;
+    try {
+      this._edit(() => {
+        for (const entry of entries) {
+          entry.useCount += 1;
+          entry.lastUsed = now;
+        }
+        this._save();
+      });
+      this._wasUpdated = true;
+    } catch (err) {
+      // What is known can still be used (Python: "using read-only cached entries").
+      void Logger.warn(`Learning store ${this.storePath}: the use of entries was not saved. ${(err as Error)?.message ?? err}`);
+    }
   }
 
   /** stores.py:192-194 */

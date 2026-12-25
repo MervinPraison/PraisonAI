@@ -2,7 +2,7 @@
  * Run an agent's tools on a compute provider.
  *
  * `toolsRunOn` was already wired end to end -- resolvePlacement picks a place,
- * Agent.invokeTool routes through it -- but the registry `registerToolPlace`
+ * `invokeTool` (agent/loop/tool-calls.ts) routes through it -- but the registry `registerToolPlace`
  * fills was EMPTY. The mechanism existed and nothing populated it, which is why
  * the option sat in the behaviour ledger as unhonoured.
  *

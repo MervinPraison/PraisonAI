@@ -4,6 +4,7 @@
  * Python parity with praisonaiagents/tools/decorator.py `tool()`.
  */
 
+import { askWhenNeeded } from '../agent/features/approval-gate';
 import { approvedArguments } from '../ai/tool-approval';
 import { timerDelay } from '../utils/timers';
 import {
@@ -18,7 +19,7 @@ import { ToolValidationError } from './base';
 import { toToolParameters } from '../schema/to-json-schema';
 import { checkArguments } from '../schema/check-arguments';
 import { describeFunction } from './from-function';
-import type { ArgsOf, InputOf, NotASchema, SchemaLike, Written } from './infer';
+import type { Infer, InputOf, NotASchema, Schema, Written } from './infer';
 
 export interface ToolParameters {
   type: 'object';
@@ -577,8 +578,8 @@ export class FunctionTool<TParams = any, TResult = any> {
  * });
  * ```
  */
-export function tool<TSchema extends SchemaLike, TResult = any>(
-  config: ToolConfig<ArgsOf<TSchema>, TResult> & { parameters: TSchema }
+export function tool<TSchema extends Schema, TResult = any>(
+  config: ToolConfig<Infer<TSchema>, TResult> & { parameters: TSchema }
 ): FunctionTool<InputOf<TSchema>, TResult>;
 export function tool<TParams = any, TResult = any>(
   config: ToolConfig<TParams, TResult> & NotASchema
@@ -687,7 +688,7 @@ export function coerceToFunctionTool(tool: RegisterableTool, name?: string): Fun
         parameters: typeof candidate.toOpenAITool === 'function'
           ? candidate.toOpenAITool().function?.parameters
           : candidate.parameters ?? candidate.inputSchema,
-        execute: (params: any, context?: ToolContext) => impl.call(candidate, params, context),
+        execute: async (params: any, context?: ToolContext) => impl.call(candidate, await askWhenNeeded(resolved, candidate, params, context), context),
       });
     }
   }

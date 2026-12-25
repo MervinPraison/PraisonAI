@@ -11,6 +11,8 @@
  * is added to the public option types and nothing can be sent to a backend.
  */
 import { completeToolRounds } from './features/conversation-window';
+import type { RunLog, TurnNotes } from './loop/record';
+import type { SavedTurn } from './loop/saved-turn';
 
 /** How one run differs from an ordinary turn. An empty scope means "do not keep this turn". */
 export interface RunScope {
@@ -61,6 +63,10 @@ export interface RunStep {
   draft?: boolean;
   /** Receives the tool calls and results of the turn. */
   toolRounds: any[];
+  /** Receives what the model wrote, of which an output schema keeps only the JSON. */
+  said?: string;
+  /** Gives, once, the saved run that this turn goes on with. */
+  saved?(): SavedTurn | undefined;
 }
 
 const steps = new WeakMap<object, RunStep>();
@@ -74,6 +80,30 @@ export function withRunStep<T extends object>(options: T | undefined, step: RunS
 
 export function runStepOf(options: object | undefined): RunStep | undefined {
   return options && steps.get(options);
+}
+
+/** What `agent.run()` and `returnOutcome` ask of a run. */
+export interface RunMark {
+  /** Prints nothing, whatever the agent's `output` is. */
+  silent?: boolean;
+  /** Receives what the run does. */
+  log?: RunLog;
+  /** Receives what is noted about each turn, also without a `log`. */
+  turns?: TurnNotes[];
+}
+
+// Under a symbol, so that it stays on the copies that a run makes of its options. JSON leaves it out.
+const MARK = Symbol('praisonai.run');
+
+/** A copy of `options` with `mark` added. */
+export function withRunMark<T extends object>(options: T | undefined, mark: RunMark): T {
+  const marked = { ...options, [MARK]: { ...runMarkOf(options), ...mark } } as unknown as T;
+  const scope = runScopeOf(options);
+  return scope ? withRunScope(marked, scope) : marked;
+}
+
+export function runMarkOf(options: object | undefined): RunMark | undefined {
+  return (options as { [MARK]?: RunMark } | undefined)?.[MARK];
 }
 
 /**

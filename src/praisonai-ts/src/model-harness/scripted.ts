@@ -26,6 +26,7 @@
  * drift from the real client, because it *is* the real client with its network
  * boundary swapped out.
  */
+import { readObject } from '../llm/answer-outcome';
 import { BaseLLM, type LLMConfig, type LLMResponse, type LLMGenerateOptions } from '../llm';
 import type {
   LLMProvider,
@@ -291,8 +292,8 @@ export class ScriptedModel extends BaseLLM implements LLMProvider {
   }
 
   async generateObject<T = any>(options: GenerateObjectOptions<T>): Promise<GenerateObjectResult<T>> {
-    const { text, usage } = await this.next({ ...options });
-    return { object: JSON.parse(text) as T, usage: fullUsage(usage) };
+    const { text, usage, finishReason } = await this.next({ ...options });
+    return { object: readObject<T>(text, finishReason === 'length'), usage: fullUsage(usage) };
   }
 }
 

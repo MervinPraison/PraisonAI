@@ -1,0 +1,163 @@
+[
+  {
+    "name": "a check that passes",
+    "agent": {"mustSay": "please"},
+    "ask": ["go"],
+    "server": [{"text": "Yes please."}],
+    "expect": {"results": ["Yes please."], "stopReasons": ["completed"], "order": ["request"], "requests": [{"messages": ["user: go"]}]}
+  },
+  {
+    "name": "a check that fails once",
+    "agent": {"mustSay": "please"},
+    "ask": ["go", "next"],
+    "server": [{"text": "No."}, {"text": "Yes please."}, {"text": "Fine, please."}],
+    "expect": {
+      "results": ["Yes please.", "Fine, please."],
+      "stopReasons": ["completed", "completed"],
+      "order": ["request", "request", "request"],
+      "requests": [
+        {"messages": ["user: go"]},
+        {"messages": ["user: go", "assistant: No.", "user: …say please…"]},
+        {"messages": ["user: go", "assistant: Yes please.", "user: next"]}
+      ]
+    },
+    "wording": "Each language words this message in its own way."
+  },
+  {
+    "name": "a check that never passes",
+    "agent": {"mustSay": "please", "maxGuardrailRetries": 1},
+    "ask": ["go"],
+    "server": [{"text": "No."}, {"text": "Never."}, {"text": "x"}],
+    "expect": {
+      "results": [{"failed": "…say please…"}],
+      "stopReasons": ["error"],
+      "order": ["request", "request"],
+      "requests": [{"messages": ["user: go"]}, {"messages": ["user: go", "assistant: No.", "user: …say please…"]}]
+    },
+    "wording": "Each language words this message in its own way.",
+    "differs": {
+      "python": {
+        "why": "Python answers with a fixed sentence in place of the refused text; JavaScript fails.",
+        "expect": {"results": ["I'm sorry, but I can't share that response…"], "stopReasons": ["completed"]}
+      }
+    }
+  },
+  {
+    "name": "a check with a tool",
+    "agent": {"mustSay": "please", "tools": ["weather"]},
+    "ask": ["go"],
+    "server": [{"tools": [{"name": "weather", "args": {"city": "Rome"}}]}, {"text": "Sunny."}, {"text": "Sunny, please."}],
+    "expect": {
+      "results": ["Sunny, please."],
+      "stopReasons": ["completed"],
+      "order": ["request", "weather Rome", "request", "request"],
+      "requests": [
+        {"messages": ["user: go"], "tools": ["weather"]},
+        {"messages": ["user: go", "calls weather {\"city\":\"Rome\"}", "tool: sunny in Rome"], "tools": ["weather"]},
+        {
+          "messages": ["user: go", "calls weather {\"city\":\"Rome\"}", "tool: sunny in Rome", "assistant: Sunny.", "user: …say please…"],
+          "tools": ["weather"]
+        }
+      ]
+    },
+    "wording": "Each language words this message in its own way."
+  },
+  {
+    "name": "an answer the agent is happy with",
+    "agent": {"reflection": {"maxIterations": 2}},
+    "ask": ["go"],
+    "server": [{"text": "Draft."}, {"text": "{\"reflection\":\"good\",\"satisfactory\":\"yes\"}"}, {"text": "x"}],
+    "expect": {
+      "results": ["Draft."],
+      "stopReasons": ["completed"],
+      "order": ["request", "request"],
+      "requests": [
+        {"messages": ["user: go"]},
+        {"messages": ["user: go", "assistant: Draft.", "user: …Reflect on your previous response: 'Draft.'…"], "response_format": "json_schema"}
+      ]
+    },
+    "wording": "The full text is long, and the same in both.",
+    "differs": {
+      "python": {
+        "why": "Python leaves its own first answer out of this request; the text to judge is only in the question.",
+        "expect": {
+          "requests": [
+            {"messages": ["user: go"]},
+            {"messages": ["user: go", "user: …Reflect on your previous response: 'Draft.'…"], "response_format": "json_schema"}
+          ]
+        }
+      }
+    }
+  },
+  {
+    "name": "an answer the agent improves",
+    "agent": {"reflection": {"maxIterations": 2}},
+    "ask": ["go"],
+    "server": [
+      {"when": "go", "text": "Draft."},
+      {"when": "Reflect on", "text": "{\"reflection\":\"too short\",\"satisfactory\":\"no\"}"},
+      {"when": "Now regenerate", "text": "Better."},
+      {"when": "Reflect on", "text": "{\"reflection\":\"good\",\"satisfactory\":\"yes\"}"}
+    ],
+    "expect": {
+      "results": ["Better."],
+      "stopReasons": ["completed"],
+      "order": ["request", "request", "request", "request"],
+      "requests": [
+        {"messages": ["user: go"]},
+        {"messages": ["user: go", "assistant: Draft.", "user: …Reflect on your previous response: 'Draft.'…"], "response_format": "json_schema"},
+        {
+          "messages": [
+            "user: go",
+            "assistant: Draft.",
+            "user: …Reflect on your previous response: 'Draft.'…",
+            "assistant: Self Reflection: too short Satisfactory?: no",
+            "user: Now regenerate your response using the reflection you made"
+          ]
+        },
+        {
+          "messages": [
+            "user: go",
+            "assistant: Draft.",
+            "user: …Reflect on your previous response: 'Draft.'…",
+            "assistant: Self Reflection: too short Satisfactory?: no",
+            "user: Now regenerate your response using the reflection you made",
+            "assistant: Better.",
+            "user: …Reflect on your previous response: 'Better.'…"
+          ],
+          "response_format": "json_schema"
+        }
+      ]
+    },
+    "wording": "The full text is long, and the same in both.",
+    "differs": {
+      "python": {
+        "why": "Python leaves its own answers out of these requests. The question after them quotes the answer.",
+        "expect": {
+          "requests": [
+            {"messages": ["user: go"]},
+            {"messages": ["user: go", "user: …Reflect on your previous response: 'Draft.'…"], "response_format": "json_schema"},
+            {
+              "messages": [
+                "user: go",
+                "user: …Reflect on your previous response: 'Draft.'…",
+                "assistant: Self Reflection: too short Satisfactory?: no",
+                "user: Now regenerate your response using the reflection you made"
+              ]
+            },
+            {
+              "messages": [
+                "user: go",
+                "user: …Reflect on your previous response: 'Draft.'…",
+                "assistant: Self Reflection: too short Satisfactory?: no",
+                "user: Now regenerate your response using the reflection you made",
+                "user: …Reflect on your previous response: 'Better.'…"
+              ],
+              "response_format": "json_schema"
+            }
+          ]
+        }
+      }
+    }
+  }
+]

@@ -1,7 +1,8 @@
 /**
  * What `Agent({ llm })` / `Agent({ model })` may be: a model name, an
  * `LLMConfig` settings object, or a model object that answers by itself (an AI
- * SDK model, or any `LLMProvider`, such as `ScriptedModel`). Anything else is refused here: a
+ * SDK model, or any `LLMProvider`, such as `ScriptedModel`), alone or as the `model` of
+ * the settings. Anything else is refused here: a
  * model object mistaken for settings meant the agent silently called the
  * default provider instead.
  */
@@ -10,15 +11,18 @@ import type { LLMProvider } from '../../llm/providers/types';
 import { isAISDKModelObject, type AISDKModelObject, type ModelObjectSettings } from '../../llm/providers/ai-sdk/model-object-types';
 import { warnUnknownFields } from '../../utils/parity-notice';
 
+/** Settings for a model named in them, for a model object, or for the `model` beside `llm`. */
+export type AgentModelSettings = Omit<LLMConfig, 'model'> & { model?: string | LLMProvider | AISDKModelObject };
+
 /** Accepted by the `llm` and `model` options of an Agent. */
-export type AgentModelInput = string | LLMConfig | LLMProvider | AISDKModelObject;
+export type AgentModelInput = string | LLMConfig | AgentModelSettings | LLMProvider | AISDKModelObject;
 
 export interface ResolvedModelInput {
   name?: string;
   config?: LLMConfig;
   provider?: LLMProvider;
-  /** The model object has its own temperature, so the Agent's default is not sent. */
-  ownTemperature?: boolean;
+  /** The model object that `provider` stands for, as it was given. */
+  object?: LLMProvider | AISDKModelObject;
 }
 
 const LLM_CONFIG_KEYS: ReadonlyArray<string> = [
@@ -84,7 +88,7 @@ export function resolveModelInput(
   if (typeof value === 'object') {
     if (isModelObject(value)) {
       const id = value.modelId || 'model';
-      return { name: id.includes('/') ? id : `${value.providerId || 'custom'}/${id}`, provider: value };
+      return { name: id.includes('/') ? id : `${value.providerId || 'custom'}/${id}`, provider: value, object: value };
     }
     if (isAISDKModelObject(value)) {
       if (!/^v[1-4]$/.test(value.specificationVersion)) {
@@ -96,7 +100,12 @@ export function resolveModelInput(
       const id = value.modelId || 'model';
       // `openai.responses` and `google.generative-ai` name the vendor first.
       const vendor = value.provider?.split('.')[0] || 'custom';
-      return { name: id.includes('/') ? id : `${vendor}/${id}`, provider: fromAISDKModel(value, settings?.()), ownTemperature: true };
+      return { name: id.includes('/') ? id : `${vendor}/${id}`, provider: fromAISDKModel(value, settings?.()), object: value };
+    }
+    const { model } = value as { model?: unknown };
+    if (typeof model === 'object' && model !== null) {
+      const own = resolveModelInput(option, model, settings);
+      if (own.object) return { ...own, config: toLLMConfig(option, { ...value, model: own.name }) };
     }
     const config = toLLMConfig(option, value);
     if (config) return { name: config.model || undefined, config };
@@ -104,6 +113,7 @@ export function resolveModelInput(
   throw new TypeError(
     `Agent ${option}: unsupported value. Pass a model name such as "gpt-6-luna" or "anthropic/claude-sonnet-5-5", ` +
     'an LLMConfig object ({ model, temperature, maxTokens, apiKey, baseURL }), an AI SDK model object such as ' +
-    'openai("gpt-6-luna"), or a model object with generateText() and streamText() (an LLMProvider, such as ScriptedModel).'
+    'openai("gpt-6-luna"), or a model object with generateText() and streamText() (an LLMProvider, such as ScriptedModel). ' +
+    'Settings go beside the model object: { model: anthropic("claude-sonnet-5-5"), promptCaching: true }.'
   );
 }

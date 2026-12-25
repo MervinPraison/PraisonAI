@@ -182,7 +182,7 @@ describe('Agent maxBudget', () => {
   it('refuses planning once the budget is spent', async () => {
     const a = agent({ maxBudget: 0.0005, planning: true });
     (a as any)._budget.totalCost = 1;
-    await expect((a as any).applyPlanning('task')).rejects.toBeInstanceOf(BudgetExceededError);
+    await expect(a.chat('task')).rejects.toBeInstanceOf(BudgetExceededError);
     expect(bodies).toHaveLength(0);
   });
 

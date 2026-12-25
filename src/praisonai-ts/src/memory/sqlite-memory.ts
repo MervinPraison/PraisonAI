@@ -2,7 +2,7 @@
  * Short and long term memory in SQLite files, with Python's tables
  * (`memory/adapters/sqlite_adapter.py`), so either SDK reads what the other wrote.
  */
-import type { SqliteConnection } from '../db/sqlite-adapter';
+import type { SqliteConnection } from '../db/sqlite-driver';
 import { createKeywordSearch } from '../search/keyword';
 import type { AdapterKwargs } from '../utils/adapter-registry';
 import { pick, userOf, type ManagedMemory, type MemoryRecord } from './adapters';
@@ -53,7 +53,7 @@ export class SqliteMemoryAdapter implements ManagedMemory {
       const [fs, path] = await Promise.all([import('fs/promises'), import('path')]);
       await fs.mkdir(path.dirname(path.resolve(file)), { recursive: true });
     }
-    const { openWithAnyDriver } = await import('../db/sqlite-adapter');
+    const { openWithAnyDriver } = await import('../db/sqlite-driver');
     const { connection } = await openWithAnyDriver(file);
     connection.exec(`CREATE TABLE IF NOT EXISTS ${tier}_term_memory (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
