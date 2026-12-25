@@ -16,7 +16,7 @@ def test_capabilities_audio_transcribe_defaults_to_gpt_transcribe():
     assert mock_transcribe.call_args.kwargs["model"] == "gpt-transcribe"
 
 
-def test_capabilities_audio_speech_keeps_tts_1():
+def test_capabilities_audio_speech_leaves_the_default_to_the_capability():
     from praisonai_code.cli.features import capabilities
 
     mock_speech = MagicMock(return_value=MagicMock())
@@ -25,7 +25,13 @@ def test_capabilities_audio_speech_keeps_tts_1():
         rc = capabilities.CapabilitiesHandler._handle_audio_speech(None, ["hello", "-o", "/tmp/out.mp3"])
 
     assert rc == 0
-    assert mock_speech.call_args.kwargs["model"] == "tts-1"
+    assert "model" not in mock_speech.call_args.kwargs
+
+    with patch.object(capabilities, "_cap", return_value=mock_speech):
+        capabilities.CapabilitiesHandler._handle_audio_speech(
+            None, ["hello", "-m", "gemini/gemini-3.8-flash-tts", "-o", "/tmp/out.mp3"]
+        )
+    assert mock_speech.call_args.kwargs["model"] == "gemini/gemini-3.8-flash-tts"
 
 
 def test_capabilities_completions_defaults_to_gpt6_luna():

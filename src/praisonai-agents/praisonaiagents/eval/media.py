@@ -168,7 +168,7 @@ class MediaEvaluator(BaseEvaluator):
         if self.expected_text:
             try:
                 from ..agent.audio_agent import AudioAgent
-                transcriber = AudioAgent(llm="openai/whisper-1")
+                transcriber = AudioAgent()
                 transcription = transcriber.transcribe(audio_path)
                 
                 # Compare transcription to expected text

@@ -3,8 +3,49 @@
  * Interactive TUI mode with slash commands
  */
 
-import { InteractiveTUI, createInteractiveTUI } from '../features/interactive-tui';
-import { createCostTracker } from '../features/cost-tracker';
+import type { Agent as AgentClass } from '../../agent/simple';
+import { createInteractiveTUI, type InteractiveTUI } from '../features/interactive-tui';
+import { resolveConfig } from '../config/resolve';
+
+/** Answers with an agent, and follows what /model, /clear and /undo change. */
+function createAnswerer(tui: () => InteractiveTUI) {
+  let agent: AgentClass | undefined;
+  let model: string | undefined;
+  /** How many messages the agent had before each question. */
+  const before: number[] = [];
+
+  return async (question: string, signal: AbortSignal): Promise<string> => {
+    const context = tui().getContext();
+    const questions = context.history!;
+    if (!agent || context.model !== model) {
+      const { Agent } = await import('../../agent/simple');
+      const messages = agent?.getHistory();
+      model = context.model;
+      agent = new Agent({ name: 'Assistant', instructions: 'You are a helpful AI assistant.', llm: model, verbose: false });
+      agent['_budget'].onUsage = (used, input, output) => {
+        const usage = tui().getCostTracker().addUsage(used, input, output);
+        tui().updateContext({ tokenCount: (tui().getContext().tokenCount ?? 0) + usage.usage.totalTokens });
+      };
+      if (messages) agent.setHistory(messages);
+    }
+    if (questions.length < before.length) {
+      agent.setHistory(agent.getHistory().slice(0, before[questions.length]));
+      before.length = questions.length;
+    }
+
+    const count = agent.getHistory().length;
+    let shown = false;
+    const answer = await agent.start(question, undefined, (token) => {
+      shown = true;
+      process.stdout.write(token);
+    }, signal);
+    before.push(count);
+    questions.push(question);
+    if (!shown) return answer;
+    process.stdout.write('\n');
+    return '';
+  };
+}
 
 export async function execute(args: string[], options: Record<string, unknown>): Promise<void> {
   const isJson = Boolean(options.output === 'json' || options.json);
@@ -18,30 +59,37 @@ export async function execute(args: string[], options: Record<string, unknown>):
   }
 
   const historyFile = options.history as string | undefined;
-  const model = options.model as string | undefined;
+  const { model } = resolveConfig({
+    configPath: options.config as string | undefined,
+    profile: options.profile as string | undefined,
+    model: options.model as string | undefined,
+  });
 
   console.log('Starting interactive mode...');
   console.log('Type /help for available commands, /exit to quit.\n');
 
-  const tui = createInteractiveTUI({
+  const answer = createAnswerer(() => tui);
+  const tui: InteractiveTUI = createInteractiveTUI({
     prompt: options.prompt as string || '> ',
     historyFile,
     welcomeMessage: `PraisonAI Interactive Mode
-Model: ${model || 'default'}
+Model: ${model}
 Type /help for commands, /exit to quit.`,
-    onMessage: async (message) => {
-      // Simple echo for now - in real usage this would call the agent
-      return `You said: ${message}`;
+    onMessage: async (message, signal) => {
+      try {
+        return await answer(message, signal);
+      } catch (error) {
+        // A script that pipes its questions in has to see the failure.
+        if (!process.stdin.isTTY) process.exitCode = 1;
+        throw error;
+      }
     },
     onExit: () => {
       console.log('\nGoodbye!');
     }
   });
 
-  // Update context with model if provided
-  if (model) {
-    tui.updateContext({ model });
-  }
+  tui.updateContext({ model });
 
   try {
     await tui.start();
@@ -69,16 +117,16 @@ Slash Commands (in interactive mode):
   /model [name]   Show or change model
   /tokens         Show token count
   /plan           Manage task plan
-  /undo           Undo last action
+  /undo           Forget the last question and answer
   /diff           Show pending changes
-  /commit         Commit pending changes
+  /commit [text]  Commit the staged changes
   /settings       Show or modify settings
   /map            Show repository map
   /exit           Exit interactive mode
 
 Examples:
   praisonai-ts interactive
-  praisonai-ts interactive --model gpt-4o
+  praisonai-ts interactive --model gpt-6-luna
   praisonai-ts interactive --history ~/.praisonai_history
 `);
 }

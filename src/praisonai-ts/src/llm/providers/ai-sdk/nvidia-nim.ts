@@ -53,7 +53,7 @@ export async function createNvidiaNimProvider(
     }
     apiKey = 'not-used';
   }
-  const { createOpenAICompatible } = await import(packageName);
+  const { createOpenAICompatible } = await import(/* webpackIgnore: true */ /* turbopackIgnore: true */ /* @vite-ignore */ packageName);
   return createOpenAICompatible({
     name: 'nvidia-nim',
     baseURL,

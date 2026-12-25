@@ -22,7 +22,7 @@
 //!
 //! // Track usage
 //! let mut tracker = ThinkingTracker::new();
-//! let usage = tracker.start_session(8000, None, 0.5);
+//! let session = tracker.start_session(8000, None, 0.5); // its index
 //! ```
 
 use serde::{Deserialize, Serialize};

@@ -21,7 +21,7 @@ def example_auto_routing():
         role="Adaptive Research Assistant",
         goal="Research topics using the most appropriate AI model",
         backstory="I analyze task complexity and route to the best model",
-        models=["gpt-4o-mini", "gpt-4o-mini", "claude-3-5-sonnet-20241022"],
+        models=["gpt-6-luna", "claude-3-5-sonnet-20241022"],
         routing_strategy="auto"  # Automatic model selection
     )
     
@@ -79,7 +79,7 @@ def example_cost_optimized_workflow():
         goal="Analyze data efficiently while minimizing costs",
         models={
             "gemini/gemini-1.5-flash": {},
-            "gpt-4o-mini": {},
+            "gpt-6-luna": {},
             "deepseek-chat": {}
         },
         model_router=cost_router,
@@ -91,7 +91,7 @@ def example_cost_optimized_workflow():
         goal="Create high-quality content",
         models={
             "claude-3-5-sonnet-20241022": {},
-            "gpt-4o-mini": {}
+            "gpt-6-luna": {}
         },
         routing_strategy="performance-optimized"  # Prefer better models
     )
@@ -138,7 +138,7 @@ def example_auto_agents_multi_provider():
     auto_agents = AutoAgents(
         instructions="Create a market research report on electric vehicles. Include data analysis, competitor analysis, and future projections.",
         max_agents=3,
-        llm="gpt-4o-mini",  # Default model for agent generation
+        llm="gpt-6-luna",  # Default model for agent generation
         output="verbose"
     )
     
@@ -152,7 +152,7 @@ def example_auto_agents_multi_provider():
             goal=agent.goal,
             backstory=agent.backstory,
             tools=agent.tools,
-            models=["gpt-4o-mini", "gemini/gemini-1.5-flash", "claude-3-haiku-20240307", "gpt-4o-mini"],
+            models=["gpt-6-luna", "gemini/gemini-1.5-flash", "claude-3-haiku-20240307"],
             routing_strategy="auto")
         multi_model_agents.append(multi_agent)
     
@@ -184,13 +184,13 @@ def example_custom_routing():
     # Create custom model profiles for specific use cases
     custom_models = [
         ModelProfile(
-            name="gpt-4o-mini",
+            name="gpt-6-luna",
             provider="openai",
             complexity_range=(TaskComplexity.SIMPLE, TaskComplexity.VERY_COMPLEX),
-            cost_per_1k_tokens=0.0075,
+            cost_per_1k_tokens=0.0003,
             strengths=["code-generation", "debugging"],
             capabilities=["text", "function-calling"],
-            context_window=128000
+            context_window=1000000
         ),
         ModelProfile(
             name="deepseek-chat",

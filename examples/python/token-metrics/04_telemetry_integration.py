@@ -100,7 +100,7 @@ def main():
         role="Data Processing Specialist",
         goal="Process and analyze data efficiently",
         backstory="You specialize in data processing with focus on accuracy and efficiency.",
-        model="gpt-4o-mini"
+        model="gpt-6-luna"
     )
     
     monitor_agent = Agent(
@@ -108,7 +108,7 @@ def main():
         role="System Performance Analyst",
         goal="Monitor and optimize system performance",
         backstory="You analyze system metrics and provide optimization recommendations.",
-        model="gpt-4o-mini"
+        model="gpt-6-luna"
     )
     
     # Create tasks that generate trackable metrics

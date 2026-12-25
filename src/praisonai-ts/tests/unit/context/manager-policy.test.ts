@@ -242,3 +242,36 @@ describe('applyCompactionPolicy (ContextConfig bridge)', () => {
     expect(cfg.strategy).toBe(OptimizerStrategy.SMART);
   });
 });
+
+describe('ContextManager in a long conversation', () => {
+  it('does not count the earlier messages again for every new one', () => {
+    const m = new ContextManager({ maxTokens: 1_000_000 });
+    let counted = 0;
+    for (let i = 0; i < 2_000; i++) {
+      const item = m.addUser(`message ${i}`);
+      const { tokens } = item;
+      Object.defineProperty(item, 'tokens', { get: () => { counted++; return tokens; } });
+    }
+    expect(counted).toBeLessThan(2_000);
+  });
+
+  it('knows what is used after items were added, removed, compacted and dropped at the limit', () => {
+    const m = makeManager();
+    const used = () => m.getBudget().usedTokens;
+    const sum = () => m.getAll().reduce((total, item) => total + item.tokens, 0);
+    const first = m.addUser(chars(300));
+    m.addAssistant(chars(200));
+    m.remove(first.id);
+    expect([used(), sum()]).toEqual([200, 200]);
+    m.addUser(chars(900));
+    expect([used(), sum()]).toEqual([900, 900]);
+    m.compress();
+    expect(used()).toBe(sum());
+    m.clear();
+    expect(m.getStats().totalTokens).toBe(0);
+
+    const tight = makeManager({ policy: BALANCED_POLICY });
+    for (let i = 0; i < 40; i++) tight.addUser(chars(70));
+    expect(tight.getBudget().usedTokens).toBe(tight.getAll().length * 70);
+  });
+});

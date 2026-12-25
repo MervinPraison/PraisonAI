@@ -151,8 +151,8 @@ export class EmbeddingAgent {
   async embed(text: string): Promise<EmbeddingResult> {
     this.log(`Generating embedding for text (${text.length} chars)...`);
 
-    // Delegates to the real network-backed embedder (AI SDK preferred, native
-    // OpenAI fallback). This previously returned `Math.random()` vectors tagged
+    // Delegates to the real network-backed embedder (OpenAI models: built-in
+    // client, others: AI SDK). This previously returned `Math.random()` vectors tagged
     // with the configured model name, so every similarity score computed from
     // them was noise that looked like a successful result. There is no random
     // fallback: if the provider cannot be reached the error propagates.

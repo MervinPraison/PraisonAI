@@ -98,6 +98,22 @@ def cleanup_async_resources():
     # generations without rescanning the entire suite's live heap per test.
     gc.collect(0)
 
+
+@pytest.fixture(autouse=True)
+def _keep_registered_secrets_per_test():
+    """Forget the secrets a test registered, or they mask later tests' output.
+
+    The registry is process-wide: a key such as ``test`` would mask that
+    word in every log that follows.
+    """
+    def registry():
+        return getattr(sys.modules.get("praisonaiagents.secrets"), "redaction_values", set())
+
+    before = set(registry())
+    yield
+    registry().intersection_update(before)
+
+
 # Correct paths for src/praisonai/tests/conftest.py
 # Go up 3 levels to reach root (tests -> praisonai -> src -> root)
 _agents_path = os.path.join(os.path.dirname(__file__), '..', '..', '..', 'praisonai-agents')

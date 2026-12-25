@@ -21,6 +21,8 @@
  *   `execute()` (`execution_mixin.py::_delegate_to_backend`). So does this.
  */
 
+import { pictureOf } from '../../llm/providers/image-parts';
+
 /** A text part of a multimodal prompt (OpenAI `content` array). */
 export interface PromptTextPart {
   type: 'text';
@@ -30,10 +32,47 @@ export interface PromptTextPart {
 /** An image part of a multimodal prompt (OpenAI `content` array). */
 export interface PromptImagePart {
   type: 'image_url';
-  image_url: { url: string };
+  image_url: { url: string; detail?: string };
 }
 
 export type PromptPart = PromptTextPart | PromptImagePart;
+
+/**
+ * A prompt with pictures: content parts such as `{ type: 'text', text }` and
+ * `createImagePart(...)`, or a message that holds them, such as the one from
+ * `createMultimodalMessage(...)`.
+ */
+export type AgentPromptParts = readonly object[] | { content: string | readonly object[] };
+
+/**
+ * Split a prompt given as content parts into its text and, as `attachments`,
+ * its pictures. The conversation then keeps the text only, as it does for
+ * `attachments`. A plain prompt and its options pass through untouched.
+ */
+export function readPromptParts<T extends object>(
+  prompt: string | AgentPromptParts,
+  options: T | undefined
+): [prompt: string, options: T | undefined] {
+  if (typeof prompt !== 'object' || prompt === null) return [prompt, options];
+  const content = 'content' in prompt ? prompt.content : prompt;
+  if (typeof content === 'string') return [content, options];
+  if (!Array.isArray(content)) return [prompt as unknown as string, options];
+  const texts: string[] = [];
+  const pictures: PromptImagePart[] = [];
+  for (const part of content) {
+    if (typeof part === 'string' || part?.type === 'text') {
+      texts.push(typeof part === 'string' ? part : part.text);
+      continue;
+    }
+    const picture = pictureOf(part);
+    if (!picture) {
+      throw new TypeError(`An Agent prompt cannot hold a part of type '${String(part?.type)}'. Use text and image parts.`);
+    }
+    pictures.push({ type: 'image_url', image_url: picture });
+  }
+  const attachments = [...((options as { attachments?: unknown[] } | undefined)?.attachments ?? []), ...pictures];
+  return [texts.join('\n'), { ...options, attachments } as unknown as T];
+}
 
 /**
  * Task metadata for one turn (Python's `task_name` / `task_description` /
@@ -99,7 +138,7 @@ export function withTaskContext<T extends Record<string, unknown>>(
  */
 export async function buildMultimodalPrompt(
   prompt: string,
-  attachments: readonly string[] | undefined,
+  attachments: ReadonlyArray<string | PromptImagePart> | undefined,
   options: {
     onWarning?: (message: string) => void;
     readFile?: (file: string) => Buffer | null | Promise<Buffer | null>;
@@ -112,6 +151,10 @@ export async function buildMultimodalPrompt(
   const content: PromptPart[] = [{ type: 'text', text: prompt }];
 
   for (const attachment of attachments) {
+    if (typeof attachment === 'object' && attachment?.type === 'image_url') {
+      content.push(attachment);
+      continue;
+    }
     if (typeof attachment !== 'string' || attachment.length === 0) {
       warn(`Ignoring an attachment that is not a path, URL or data URI: ${String(attachment)}`);
       continue;

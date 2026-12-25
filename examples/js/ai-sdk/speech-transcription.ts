@@ -34,7 +34,7 @@ async function main() {
 // Generate speech from text
 const result = await generateSpeech({
   text: 'Hello, this is a test of speech synthesis.',
-  model: 'openai/tts-1',
+  model: 'openai/gpt-audio-1.5',
   voice: 'alloy',
 });
 
@@ -49,7 +49,7 @@ console.log('Audio saved to output.mp3');
 // Transcribe audio file
 const result = await transcribe({
   audio: await fs.readFile('audio.mp3'),
-  model: 'openai/whisper-1',
+  model: 'openai/gpt-transcribe',
 });
 
 console.log('Transcription:', result.text);
@@ -70,7 +70,7 @@ if (result.segments) {
     try {
       const result = await generateSpeech({
         text: 'Hello from PraisonAI!',
-        model: 'openai/tts-1',
+        model: 'openai/gpt-audio-1.5',
         voice: 'alloy',
       });
       console.log(`   ✅ Generated ${result.audio.length} bytes of audio`);

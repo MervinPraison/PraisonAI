@@ -2,6 +2,7 @@
 
 import ast
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -62,3 +63,18 @@ def isolated_config_env(monkeypatch):
     """
     for name in CONFIG_ENV_VARS + CONFIG_USER_ENV_VARS:
         monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _keep_registered_secrets_per_test():
+    """Forget the secrets a test registered, or they mask later tests' output.
+
+    The registry is process-wide: a key such as ``test`` would mask that
+    word in every log that follows.
+    """
+    def registry():
+        return getattr(sys.modules.get("praisonaiagents.secrets"), "redaction_values", set())
+
+    before = set(registry())
+    yield
+    registry().intersection_update(before)

@@ -1,10 +1,8 @@
 /**
- * Agent Handoff Tests - TDD for agent handoff support
- * These tests define the expected behavior for agent-to-agent handoff
- * Python parity: handoff.py error types and ContextPolicy
+ * Agent handoff: error types, targets and filters (Python parity: handoff.py).
+ * Context, limits, safety and overlapping runs: the other handoff-*.test.ts files.
  */
 
-import { describe, it, expect, beforeEach, jest } from '@jest/globals';
 import {
   HandoffError,
   HandoffCycleError,
@@ -12,13 +10,12 @@ import {
   HandoffTimeoutError,
   ContextPolicy,
   HandoffInputData,
-  Handoff,
   handoff,
+  type HandoffContext,
   handoffFilters,
 } from '../../../src/agent/handoff';
-
-// These imports will fail initially - TDD approach
-// import { Agent, handoff, Handoff } from '../../../src/agent';
+import { Agent } from '../../../src/agent';
+import { mockModel, toolCall, expectToolCalled } from '../../../src/testing';
 
 describe('Handoff Error Types (Python Parity)', () => {
   describe('HandoffError', () => {
@@ -103,99 +100,50 @@ describe('HandoffInputData (Python Parity)', () => {
 });
 
 describe('Agent Handoff', () => {
-  describe('Handoff Creation', () => {
-    it.skip('should create handoff to another agent', () => {
-      // const targetAgent = new Agent({ name: 'specialist', instructions: 'You are a specialist' });
-      // const h = handoff({ agent: targetAgent, description: 'Transfer to specialist' });
-      // expect(h.targetAgent).toBe(targetAgent);
-      // expect(h.description).toBe('Transfer to specialist');
-    });
+  const specialist = (name: string, answer: string) =>
+    new Agent({ name, instructions: `You are ${name}.`, llm: mockModel(answer), verbose: false });
 
-    it.skip('should support conditional handoff', () => {
-      // const targetAgent = new Agent({ name: 'specialist', instructions: 'You are a specialist' });
-      // const h = handoff({
-      //   agent: targetAgent,
-      //   condition: (context) => context.topic === 'technical',
-      // });
-      // expect(h.condition).toBeDefined();
-    });
+  it('names its target and describes itself to the model', () => {
+    const tech = specialist('tech', '');
+    const transfer = handoff({ agent: tech, description: 'Transfer to tech' });
+    expect(transfer.targetAgent).toBe(tech);
+    expect(transfer.getToolDefinition()).toMatchObject({ name: 'transfer_to_tech', description: 'Transfer to tech' });
   });
 
-  describe('Handoff Execution', () => {
-    it.skip('should transfer conversation to target agent', async () => {
-      // const mainAgent = new Agent({ name: 'main', instructions: 'You are main' });
-      // const specialistAgent = new Agent({ name: 'specialist', instructions: 'You are specialist' });
-      // mainAgent.addHandoff(handoff({ agent: specialistAgent }));
-      // const result = await mainAgent.chat('I need specialist help');
-      // expect(result.handedOffTo).toBe('specialist');
+  it('offers every target as a tool, and the model picks one', async () => {
+    const model = mockModel([toolCall('sales_inquiry', { reason: 'price' }), 'Sales says: 5 EUR.']);
+    const main = new Agent({
+      name: 'main', instructions: 'Route.', llm: model, verbose: false,
+      handoffs: [
+        handoff({ agent: specialist('tech', 'Reboot.'), name: 'tech_support' }),
+        handoff({ agent: specialist('sales', '5 EUR.'), name: 'sales_inquiry' }),
+      ],
     });
-
-    it.skip('should pass conversation history to target agent', async () => {
-      // const mainAgent = new Agent({ name: 'main', instructions: 'You are main' });
-      // const specialistAgent = new Agent({ name: 'specialist', instructions: 'You are specialist' });
-      // mainAgent.addHandoff(handoff({ agent: specialistAgent }));
-      // await mainAgent.chat('Context message 1');
-      // await mainAgent.chat('Context message 2');
-      // await mainAgent.chat('Transfer to specialist');
-      // // Specialist should have access to previous messages
-    });
-
-    it.skip('should support handoff with context transformation', async () => {
-      // const mainAgent = new Agent({ name: 'main', instructions: 'You are main' });
-      // const specialistAgent = new Agent({ name: 'specialist', instructions: 'You are specialist' });
-      // mainAgent.addHandoff(handoff({
-      //   agent: specialistAgent,
-      //   transformContext: (messages) => messages.slice(-5), // Only last 5 messages
-      // }));
-    });
-  });
-
-  describe('Handoff as Tool', () => {
-    it.skip('should expose handoff as tool for LLM', () => {
-      // const mainAgent = new Agent({ name: 'main', instructions: 'You are main' });
-      // const specialistAgent = new Agent({ name: 'specialist', instructions: 'You are specialist' });
-      // mainAgent.addHandoff(handoff({ agent: specialistAgent, name: 'transfer_to_specialist' }));
-      // const tools = mainAgent.getTools();
-      // expect(tools.find(t => t.name === 'transfer_to_specialist')).toBeDefined();
-    });
-  });
-
-  describe('Multi-Agent Handoff', () => {
-    it.skip('should support multiple handoff targets', () => {
-      // const mainAgent = new Agent({ name: 'main', instructions: 'You are main' });
-      // const techAgent = new Agent({ name: 'tech', instructions: 'You are tech support' });
-      // const salesAgent = new Agent({ name: 'sales', instructions: 'You are sales' });
-      // mainAgent.addHandoff(handoff({ agent: techAgent, name: 'tech_support' }));
-      // mainAgent.addHandoff(handoff({ agent: salesAgent, name: 'sales_inquiry' }));
-      // expect(mainAgent.handoffs.length).toBe(2);
-    });
-
-    it.skip('should support circular handoff prevention', async () => {
-      // const agent1 = new Agent({ name: 'agent1', instructions: 'You are agent1' });
-      // const agent2 = new Agent({ name: 'agent2', instructions: 'You are agent2' });
-      // agent1.addHandoff(handoff({ agent: agent2 }));
-      // agent2.addHandoff(handoff({ agent: agent1 }));
-      // // Should detect and prevent infinite loops
-    });
+    expect(await main.chat('What does it cost?')).toBe('Sales says: 5 EUR.');
+    expect(model.requests[0].toolNames).toEqual(['tech_support', 'sales_inquiry']);
+    expect(expectToolCalled(model, 'sales_inquiry').result).toContain('5 EUR.');
+    model.assertComplete();
   });
 });
 
 describe('Handoff Filters', () => {
-  it.skip('should filter handoffs based on context', () => {
-    // const mainAgent = new Agent({ name: 'main', instructions: 'You are main' });
-    // const techAgent = new Agent({ name: 'tech', instructions: 'You are tech' });
-    // mainAgent.addHandoff(handoff({
-    //   agent: techAgent,
-    //   filter: handoffFilters.topic('technical'),
-    // }));
+  const said = (lastMessage: string, metadata?: Record<string, unknown>): HandoffContext => ({ messages: [], lastMessage, metadata });
+  const technical = handoffFilters.topic(['technical', 'Error']);
+  const vip = handoffFilters.metadata('userTier', 'vip');
+
+  it('match a topic, metadata, or a combination', () => {
+    expect([technical(said('An ERROR came up')), technical(said('Hello'))]).toEqual([true, false]);
+    expect([vip(said('', { userTier: 'vip' })), vip(said('', { userTier: 'free' })), vip(said(''))]).toEqual([true, false, false]);
+    const both = said('technical', { userTier: 'vip' });
+    const one = said('technical');
+    expect([both, one].map(handoffFilters.and(technical, vip))).toEqual([true, false]);
+    expect([one, said('hi')].map(handoffFilters.or(technical, vip))).toEqual([true, false]);
+    expect([handoffFilters.always()(), handoffFilters.never()()]).toEqual([true, false]);
   });
 
-  it.skip('should support custom filter functions', () => {
-    // const mainAgent = new Agent({ name: 'main', instructions: 'You are main' });
-    // const vipAgent = new Agent({ name: 'vip', instructions: 'You handle VIP' });
-    // mainAgent.addHandoff(handoff({
-    //   agent: vipAgent,
-    //   filter: (context) => context.metadata?.userTier === 'vip',
-    // }));
+  it('decide whether a handoff applies', () => {
+    const transfer = handoff({ agent: new Agent({ name: 'tech', instructions: 'x', llm: mockModel() }), condition: technical });
+    expect(transfer.shouldTrigger(said('a technical question'))).toBe(true);
+    expect(transfer.shouldTrigger(said('hello'))).toBe(false);
   });
 });

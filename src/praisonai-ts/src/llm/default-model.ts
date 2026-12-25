@@ -19,16 +19,16 @@ import { getEnv } from './openaiClientOptions';
  * existing OpenAI users keep their default; any other single configured
  * provider yields a matching default instead of a failing OpenAI one.
  *
- * Byte-identical to Python's `Agent._PROVIDER_DEFAULT_MODELS`, so the two SDKs
- * pick the same model from the same environment.
+ * Same order as Python's `Agent._PROVIDER_DEFAULT_MODELS`. Groq and Cohere
+ * retired the models that Python names, so those two rows are newer here.
  */
 export const PROVIDER_DEFAULT_MODELS: ReadonlyArray<readonly [string, string]> = [
   ['OPENAI_API_KEY', 'gpt-6-luna'],
   ['ANTHROPIC_API_KEY', 'anthropic/claude-sonnet-5-5'],
   ['GEMINI_API_KEY', 'gemini/gemini-3.8-flash'],
   ['GOOGLE_API_KEY', 'google/gemini-3.8-flash'],
-  ['GROQ_API_KEY', 'groq/llama-3.3-70b-versatile'],
-  ['COHERE_API_KEY', 'cohere/command-r'],
+  ['GROQ_API_KEY', 'groq/openai/gpt-oss-120b'],
+  ['COHERE_API_KEY', 'cohere/command-a-03-2025'],
   ['OLLAMA_HOST', 'ollama/llama3.2'],
 ] as const;
 

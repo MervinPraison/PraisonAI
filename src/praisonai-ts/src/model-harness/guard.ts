@@ -69,18 +69,34 @@ export async function noModelRequests<T>(fn: () => T | Promise<T>): Promise<T> {
 
 /** Best-effort caller location, skipping this package's own frames. */
 function describeCallSite(): string | undefined {
+  // The caller sits below several of this package's frames, past V8's default of 10.
+  const limit = Error.stackTraceLimit;
+  Error.stackTraceLimit = 50;
   const stack = new Error().stack;
+  Error.stackTraceLimit = limit;
   if (!stack) return undefined;
-  for (const line of stack.split('\n').slice(1)) {
-    if (line.includes('/model-harness/') || line.includes('node:internal')) continue;
-    const trimmed = line.trim();
-    if (trimmed.startsWith('at ')) return trimmed.slice(3);
-  }
-  return undefined;
+  const frames = stack.split('\n').map((line) => line.trim()).filter((line) => line.startsWith('at '));
+  // This file's own frame gives the folder this package is loaded from.
+  const root = /^at (?:.*\()?(.*[\\/])model-harness[\\/]guard\.[cm]?[jt]s/.exec(frames[0] ?? '')?.[1];
+  const caller = frames.find(
+    (line) => !line.includes('node:internal') && !line.includes('<anonymous>') &&
+      !(root ? line.includes(root) : /[\\/]model-harness[\\/]/.test(line))
+  );
+  return caller?.slice(3);
 }
 
 /** Throw if requests are blocked. Called at the provider boundary. */
 export function checkModelRequest(model?: string): void {
   if (modelRequestsAllowed()) return;
   throw new ModelRequestBlocked(model, describeCallSite());
+}
+
+/**
+ * The same check for an AI SDK model object. A mock passes: the ones from
+ * `ai/test` report the provider `mock-provider`, and a hand-written one may
+ * leave `provider` out or start it with mock, fake, test or scripted.
+ */
+export function checkModelObject(model: { provider?: string; modelId?: string }): void {
+  if (!model?.provider || /^(mock|fake|test|scripted)/i.test(model.provider)) return;
+  checkModelRequest(`${model.provider}/${model.modelId ?? 'unknown'}`);
 }

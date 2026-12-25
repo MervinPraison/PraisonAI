@@ -109,6 +109,7 @@ def embedding(text, model="text-embedding-3-small", **kwargs):
         )
     
     try:
+        import praisonaiagents.agent  # noqa: F401  (applies the project .env rule before litellm loads a .env)
         import litellm
     except ImportError:
         raise ImportError(

@@ -189,7 +189,7 @@ progress_tracker = Agent(
     goal="Monitor workflow progress using state",
     backstory="A meticulous tracker who monitors every task",
     tools=[track_progress, generate_report],
-    model="gpt-4o-mini")
+    model="gpt-6-luna")
 
 data_processor = Agent(
     name="DataProcessor",
@@ -197,7 +197,7 @@ data_processor = Agent(
     goal="Efficiently process all data batches",
     backstory="A data processing specialist",
     tools=[process_data_batch],
-    model="gpt-4o-mini")
+    model="gpt-6-luna")
 
 error_handler = Agent(
     name="ErrorHandler",
@@ -205,7 +205,7 @@ error_handler = Agent(
     goal="Track all errors and maintain error logs",
     backstory="An error handling expert",
     tools=[log_error],
-    model="gpt-4o-mini")
+    model="gpt-6-luna")
 
 config_manager = Agent(
     name="ConfigManager",
@@ -213,7 +213,7 @@ config_manager = Agent(
     goal="Update and track configuration changes",
     backstory="A configuration management specialist",
     tools=[update_configuration],
-    model="gpt-4o-mini")
+    model="gpt-6-luna")
 
 # Create tasks
 task1 = Task(

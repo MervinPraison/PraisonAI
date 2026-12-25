@@ -90,7 +90,7 @@ export interface KnowledgeStoreConfig {
   chunker?: { type?: string; chunk_size?: number; chunk_overlap?: number; [key: string]: any };
   /** TS-only: embedding provider enabling semantic search in the in-process store. */
   embeddingProvider?: EmbeddingProvider;
-  /** TS-only: minimum cosine similarity for embedding search (default 0.7 via KnowledgeBase). */
+  /** TS-only: minimum cosine similarity for embedding search (default: none, the best results are returned). */
   similarityThreshold?: number;
   /** TS-only: reranker used when `search({ rerank: true })` (or `reranker.default_rerank`). */
   rerankerInstance?: BaseReranker;
@@ -458,6 +458,8 @@ export class Knowledge implements KnowledgeStoreProtocol {
    *
    * @param filePath - A local file path, a directory, a URL, or an array of those
    *   (Python `file_path`). A bare string without a supported extension is stored as text.
+   *   A URL on a private or internal address is refused, as in Python, unless the
+   *   environment variable `ALLOW_LOCAL_CRAWL` is `true`.
    * @param options - `userId`, `agentId`, `runId`, `metadata`
    * @returns AddResult whose `metadata.results` lists `{id, memory, event}` per stored
    *   chunk (Python's `{'results': [...], 'relations': []}`); `id` is the first stored id.
@@ -552,12 +554,12 @@ export class Knowledge implements KnowledgeStoreProtocol {
     scope: KnowledgeScope,
     metadata: Record<string, any> | null,
   ): Promise<KnowledgeAddEntry[]> {
-    const response = await fetch(url);
-    if (!response.ok) {
-      throw new Error(`No content could be extracted from URL: ${url} (HTTP ${response.status})`);
+    const { safeFetchText } = await import('../utils/url-safety');
+    const { status, contentType, text } = await safeFetchText(url);
+    if (status < 200 || status >= 300) {
+      throw new Error(`No content could be extracted from URL: ${url} (HTTP ${status})`);
     }
-    let content = await response.text();
-    const contentType = response.headers.get('content-type') ?? '';
+    let content = text;
     if (contentType.includes('html')) {
       content = new HTMLReader().parse(content, url).content;
     }

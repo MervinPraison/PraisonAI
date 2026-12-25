@@ -12,7 +12,7 @@ def ship_main(
     message: Optional[str] = typer.Option(None, "--message", "-m", help="Commit message (generated if not given)"),
     dry_run: bool = typer.Option(False, "--dry-run", help="Show the plan and change nothing"),
     effort: str = typer.Option("high", "--effort", help="Self-review effort: low|medium|high|xhigh|max (or quick|standard|deep)"),
-    model: Optional[str] = typer.Option(None, "--model", help="Model name (e.g. gpt-4o-mini, ollama/llama3.2)"),
+    model: Optional[str] = typer.Option(None, "--model", help="Model name (e.g. gpt-6-luna, ollama/llama3.2)"),
     github: bool = typer.Option(False, "--github", help="With `ship init`, sync detected LLM key & model to GitHub Actions"),
     review: bool = typer.Option(True, "--review/--no-review", help="Run self-review after opening the PR"),
     post_review: bool = typer.Option(False, "--post-review", help="Post self-review findings as a PR comment"),

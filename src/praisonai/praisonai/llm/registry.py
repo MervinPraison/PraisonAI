@@ -274,6 +274,7 @@ def _get_builtin_provider_loaders() -> Dict[str, Callable[[], ProviderType]]:
         def _resolve_model_and_kwargs(self, prompt: str, **kwargs):
             """Helper to resolve model and kwargs for both sync and async methods."""
             try:
+                import praisonaiagents.agent  # noqa: F401  (applies the project .env rule before litellm loads a .env)
                 import litellm  # lazy
             except ImportError as err:
                 raise ImportError(

@@ -56,7 +56,7 @@ gbr = Agent(
         "Use GBR tools only to diagnose or attach the local Bot API "
         "at 127.0.0.1:8788. Do not request mailbox keys."
     ),
-    llm="gpt-4o-mini",
+    llm="gpt-6-luna",
     tools=MCP(
         "node",
         args=["GrokBuildRemote-Agents/mcp/gbr-mcp/bin/gbr-mcp.js"],

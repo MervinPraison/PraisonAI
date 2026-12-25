@@ -187,11 +187,12 @@ def schedule_add(
             from ..scheduler.due import localize_wall_clock
 
             try:
-                localize_wall_clock(datetime.fromisoformat(until), tz or None)
+                end = datetime.fromisoformat(until)
             except ValueError as exc:
                 raise ValueError(
                     f"Invalid ISO 8601 timestamp for 'until': {until!r}"
                 ) from exc
+            localize_wall_clock(end, tz or None)  # names an unknown timezone itself
 
         delivery = None
         origin = None
@@ -200,12 +201,25 @@ def schedule_add(
             # Special handling for "origin" token - validate we have context
             if deliver == "origin":
                 if channel and channel_id:
+                    origin_account = None
+                    try:
+                        from ..session.context import get_session_context
+
+                        _ctx = get_session_context()
+                        if (
+                            getattr(_ctx, "account", "")
+                            and (not _ctx.platform or _ctx.platform.lower() == channel.lower())
+                        ):
+                            origin_account = _ctx.account
+                    except Exception:
+                        origin_account = None
                     # Store the current channel context as origin
                     origin = DeliveryTarget(
                         channel=channel,
                         channel_id=channel_id,
                         session_id=session_id or None,
                         continuable=continuable,
+                        account=origin_account,
                     )
                 else:
                     return (

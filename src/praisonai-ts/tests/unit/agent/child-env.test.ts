@@ -85,8 +85,11 @@ describe('child process environment', () => {
       'cli/features/sandbox-executor.ts',
       'cli/features/git-integration.ts',
       'compute/local.ts',
+      // Starts Node to time the import of this SDK.
+      'cli/commands/benchmark.ts',
     ]);
-    const modelRun = ['agent/features/sandbox.ts', 'agent/code.ts', 'tools/utility-tools.ts'];
+    // `mcp start` is run by the operator, but the server it starts is third-party code.
+    const modelRun = ['cli/runtime/foreground.ts', 'agent/features/sandbox.ts', 'agent/features/video-frames.ts', 'agent/code.ts', 'tools/utility-tools.ts'];
     const walk = (dir: string): string[] =>
       fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
         e.isDirectory() ? walk(path.join(dir, e.name)) : e.name.endsWith('.ts') ? [path.join(dir, e.name)] : []);
@@ -98,7 +101,7 @@ describe('child process environment', () => {
     for (const rel of modelRun) {
       const text = fs.readFileSync(path.join(src, rel), 'utf8');
       expect({ rel, spreadsHostEnv: /\.\.\.process\.env/.test(text) }).toEqual({ rel, spreadsHostEnv: false });
-      const spawns = (text.match(/\bspawn(Sync)?\(/g) ?? []).length;
+      const spawns = (text.match(/\b(spawn(Sync)?|execFile)\(/g) ?? []).length;
       const built = (text.match(/env: buildChildEnv\(/g) ?? []).length;
       expect({ rel, spawns, built }).toEqual({ rel, spawns, built: spawns });
     }
