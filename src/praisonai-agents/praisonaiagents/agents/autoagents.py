@@ -7,7 +7,7 @@ It automatically handles agent creation, task setup, and execution flow.
 
 from .agents import AgentManager
 from ..agent.agent import Agent
-from ..llm.model_providers import DEFAULT_MODEL
+from ..llm.model_providers import DEFAULT_MODEL, resolve_provider
 from ..task.task import Task
 from typing import List, Any, Optional, Dict, Tuple, Union
 from praisonaiagents._logging import get_logger
@@ -289,6 +289,28 @@ Tools: {', '.join(agent_tools)}"""
         
         return True, ""
 
+    def _plans_on_openai_client(self) -> bool:
+        """Whether the built-in OpenAI client sends the planning request; ``LLM`` sends the rest."""
+        from ..llm import supports_structured_outputs
+        if not self.llm or not supports_structured_outputs(self.llm):
+            return False
+        routed = "/" in self.llm
+        if not routed and resolve_provider(self.llm) in (None, "openai"):
+            return True
+        # Another provider's model, with the key or URL of that provider.
+        if self.base_url or (routed and self.api_key):
+            return False
+        # Else only an OpenAI-compatible server set in the environment takes such a name.
+        from ..llm.openai_client import _env_base_url, _is_openai_url
+        return not _is_openai_url(_env_base_url())
+
+    def _planning_llm(self):
+        """The ``LLM`` for a planning request that the built-in client does not send."""
+        model = self.llm
+        if self.api_key and "/" not in model and resolve_provider(model) == "google":
+            model = f"gemini/{model}"  # LiteLLM sends a bare Gemini name to Vertex AI, which takes no key
+        return sys.modules[__name__].LLM(model=model, base_url=self.base_url, api_key=self.api_key)
+
     def _generate_config(self) -> AutoAgentsConfig:
         """Generate the configuration for agents and tasks with retry logic"""
         base_prompt = f"""
@@ -377,9 +399,7 @@ DO NOT use strings for tasks. Each task MUST be a complete object with all four 
             # they stay lazily loaded yet remain patchable in tests (see module __getattr__).
             _module = sys.modules[__name__]
             try:
-                # Check if we have OpenAI API and the model supports structured output
-                from ..llm import supports_structured_outputs
-                if self.llm and supports_structured_outputs(self.llm):
+                if self._plans_on_openai_client():
                     if self.base_url or self.api_key:
                         # Private client: honour the configured endpoint without
                         # replacing the process-wide client.
@@ -406,12 +426,8 @@ DO NOT use strings for tasks. Each task MUST be a complete object with all four 
                     last_response = json.dumps(config.model_dump(), indent=2)
                 else:
                     # Use LLM class for all other providers (Gemini, Anthropic, etc.)
-                    llm_instance = _module.LLM(
-                        model=self.llm,
-                        base_url=self.base_url,
-                        api_key=self.api_key
-                    )
-                    
+                    llm_instance = self._planning_llm()
+
                     response_text = llm_instance.get_response(
                         prompt=prompt,
                         system_prompt="You are a helpful assistant designed to generate AI agent configurations.",

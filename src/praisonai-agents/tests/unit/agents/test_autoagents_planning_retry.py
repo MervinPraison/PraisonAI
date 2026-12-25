@@ -82,3 +82,46 @@ def test_structured_route_uses_configured_endpoint():
     cls.assert_called_once_with(api_key="custom-key", base_url="http://127.0.0.1:9/v1")
     shared.assert_not_called()
     private.parse_structured_output.assert_called_once()
+
+
+KEY, URL, ENV_URL = "provider-key", "https://own.example/v1", "https://compatible.example/v1"
+
+
+@pytest.mark.parametrize("model,own,env_url,route,sent_model", [
+    # Another provider's model goes to that provider with its key.
+    ("anthropic/claude-sonnet-4-5", {"api_key": KEY}, None, "llm", None),
+    ("claude-sonnet-4-5", {"api_key": KEY}, None, "llm", None),
+    ("gemini/gemini-2.5-flash", {"api_key": KEY}, None, "llm", None),
+    ("gemini-2.5-flash", {"api_key": KEY}, None, "llm", "gemini/gemini-2.5-flash"),
+    ("azure/gpt-4o", {"api_key": KEY, "base_url": URL}, None, "llm", None),
+    ("openrouter/anthropic/claude-sonnet-4.5", {"api_key": KEY}, ENV_URL, "llm", None),
+    ("claude-sonnet-4-5", {"base_url": URL}, None, "llm", None),
+    ("anthropic/claude-sonnet-4-5", {}, None, "llm", None),
+    # OpenAI's own names, and bare names on a compatible server from the environment.
+    ("gpt-4o", {"api_key": KEY}, None, "private", None),
+    ("my-model", {"api_key": KEY, "base_url": URL}, None, "private", None),
+    ("claude-sonnet-4-5", {"api_key": KEY}, ENV_URL, "private", None),
+    ("gpt-4o", {}, None, "shared", None),
+    ("anthropic/claude-sonnet-4-5", {}, ENV_URL, "shared", None),
+])
+def test_planning_request_goes_to_the_provider_of_the_model(monkeypatch, model, own, env_url, route, sent_model):
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    if env_url:
+        monkeypatch.setenv("OPENAI_BASE_URL", env_url)
+    client = MagicMock()
+    client.parse_structured_output.return_value = AutoAgentsConfig(**VALID)
+    module = "praisonaiagents.agents.autoagents"
+    with patch("praisonaiagents.llm.supports_structured_outputs", return_value=True), \
+         patch(f"{module}.LLM") as llm, \
+         patch(f"{module}.OpenAIClient", return_value=client) as private, \
+         patch(f"{module}.get_openai_client", return_value=client) as shared:
+        llm.return_value.get_response.return_value = json.dumps(VALID)
+        _build(llm=model, **own)
+    calls = {"llm": llm, "private": private, "shared": shared}
+    assert [name for name, mock in calls.items() if mock.called] == [route]
+    settings = {"api_key": own.get("api_key"), "base_url": own.get("base_url")}
+    if route == "llm":
+        llm.assert_called_once_with(model=sent_model or model, **settings)
+    elif route == "private":
+        private.assert_called_once_with(**settings)
