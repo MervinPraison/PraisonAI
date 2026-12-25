@@ -58,10 +58,24 @@ def test_pair_policy_passes(monkeypatch, tmp_path):
     ("signal", {}), ("email", {}), ("support", {"platform": "WhatsApp", "blocklist": ["1"]}),
 ])
 def test_pair_without_pairing_support_names_the_missing_user_list(monkeypatch, tmp_path, name, settings):
+    pytest.importorskip("praisonai_bot")
     result = _run(monkeypatch, tmp_path, "pair", name, **settings)
     assert result.status == CheckStatus.WARN
     assert f"{name}: unknown_user_policy is pair" in result.details
     assert "list them in allowed_users" in result.details
+
+
+@pytest.mark.parametrize("mode, setting, status", [
+    ("web", {"allowed_numbers": ["+1 555-0001"]}, CheckStatus.PASS),
+    ("web", {"allowed_groups": ["g@g.us"]}, CheckStatus.PASS),
+    ("web", {"respond_to_all": True}, CheckStatus.PASS),
+    ("web", {}, CheckStatus.WARN),
+    ("cloud", {"allowed_numbers": ["+1 555-0001"]}, CheckStatus.WARN),
+])
+def test_pair_on_whatsapp_web_counts_its_own_lists(monkeypatch, tmp_path, mode, setting, status):
+    pytest.importorskip("praisonai_bot")
+    result = _run(monkeypatch, tmp_path, "pair", "whatsapp", whatsapp_mode=mode, **setting)
+    assert result.status == status
 
 
 @pytest.mark.parametrize("key", ["allowed_users", "allowlist"])

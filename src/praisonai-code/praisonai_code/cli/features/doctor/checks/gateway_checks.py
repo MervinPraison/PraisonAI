@@ -171,7 +171,9 @@ def check_gateway_security(config: DoctorConfig) -> CheckResult:
                 
             # ``pair`` on a channel that cannot run the pairing exchange.
             platform = str(getattr(channel, "platform", None) or channel_name).lower()
-            if pairing_note and (note := pairing_note(channel, platform)):
+            opened = platform == "whatsapp" and getattr(channel, "whatsapp_mode", None) == "web" and any(
+                getattr(channel, key, None) for key in ("allowed_numbers", "allowed_groups", "respond_to_all"))
+            if pairing_note and not opened and (note := pairing_note(channel, platform)):
                 warnings.append(f"{channel_name}: {note}")
 
             # Check for overly permissive group policies (WARNING)
