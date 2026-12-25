@@ -122,10 +122,16 @@ async function providerOf(target: MCPTarget): Promise<MCPTarget['authProvider']>
 export async function finishMCPAuth(
   serverUrl: string, code: string, auth: MCPOAuthOptions | SDKOAuthClientProvider = {},
 ): Promise<void> {
-  const [sdk, { MCPOAuthProvider }] = await Promise.all([
-    import('@modelcontextprotocol/sdk/client/auth.js'), import('./oauth'),
-  ]);
-  const provider = 'tokens' in auth ? auth : new MCPOAuthProvider(serverUrl, auth);
+  const sdk = await import('@modelcontextprotocol/sdk/client/auth.js');
+  let provider: SDKOAuthClientProvider;
+  if ('tokens' in auth) {
+    provider = auth;
+  } else if (process.env.NEXT_RUNTIME === 'edge') {
+    throw new Error('The `oauth` settings need the Node.js runtime. Pass your `authProvider` here.');
+  } else {
+    // In an `else`, as in providerOf(): webpack ends the build of an edge route that can reach `http`.
+    provider = new (await import('./oauth')).MCPOAuthProvider(serverUrl, auth);
+  }
   await sdk.auth(provider, { serverUrl, authorizationCode: code });
 }
 

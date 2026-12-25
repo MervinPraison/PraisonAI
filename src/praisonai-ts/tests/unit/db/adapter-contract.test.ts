@@ -178,6 +178,15 @@ describe('a database URL', () => {
     expect(() => db({ type: 'redis' })).toThrow(/connectionString or a host/);
   });
 
+  it('says that the installed redis package is too old', async () => {
+    jest.doMock('redis', () => ({ RedisClient: class {}, createClient: () => ({ on() {} }) }), { virtual: true }); // redis 3
+    try {
+      await expect(db('redis://127.0.0.1:1').getMessages('s')).rejects.toThrow(/version 4\.6 or later.*npm install redis@latest/);
+    } finally {
+      jest.dontMock('redis');
+    }
+  });
+
   it('that is not known names those that are, without its password', () => {
     expect(() => db('oracle://u:hunter2@h/x')).toThrow(/postgres:\/\/[\s\S]*mysql:\/\/[\s\S]*libsql:\/\//);
     expect(() => db('oracle://u:hunter2@h/x')).not.toThrow(/hunter2/);

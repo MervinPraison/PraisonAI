@@ -222,8 +222,9 @@ export async function createAISDKProvider(
         return createOpenAICompatible({ ...settings, name: resolved });
       } catch (error) {
         // Earlier releases used this package (AI SDK 4 only, Ollama's own protocol).
-        // A variable, so bundlers do not try to resolve it.
-        const legacyPackage = 'ollama-ai-provider';
+        // Put together, so that no bundler resolves it: Vite's dev server read a plain
+        // constant, and then loaded no provider at all.
+        const legacyPackage = ['ollama', 'ai', 'provider'].join('-');
         const legacy = resolved === 'ollama' ? await import(/* webpackIgnore: true */ /* turbopackIgnore: true */ /* @vite-ignore */ legacyPackage).catch(() => null) : null;
         if (!legacy) throw error;
         return legacy.createOllama({ ...settings, baseURL: settings.baseURL.replace(/\/v\d+$/, '/api') });
@@ -345,7 +346,7 @@ function findProviderFactory(providerModule: any, providerId: string): ProviderF
 
 /** AWS profiles, SSO and roles, as the AWS SDK finds them. The provider package knows only keys. */
 async function awsSignIn(): Promise<unknown> {
-  const packageName = '@aws-sdk/credential-providers';
+  const packageName = ['@aws-sdk', 'credential-providers'].join('/'); // Not for a bundler to resolve.
   try {
     const aws = await import(/* webpackIgnore: true */ /* turbopackIgnore: true */ /* @vite-ignore */ packageName);
     return aws.fromNodeProviderChain();
