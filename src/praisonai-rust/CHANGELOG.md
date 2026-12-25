@@ -2,6 +2,11 @@
 
 For the crates `praisonai`, `praisonai-derive` and `praisonai-cli`.
 
+## Unreleased
+
+- `ToolSchema`, `ParityToolDefinition` and `ToolDefinition` are one type now, and so are `LLMMessage` and `LlmMessage`. They had the same fields. `Debug` prints the name `ToolDefinition` or `LlmMessage` for all of them. If you implemented a trait of yours for two of these names, keep one of the implementations.
+- `{:>12}` and other widths work for the enums that print their name, such as `Role` and `HookEvent`. Before, they were ignored.
+
 ## 0.5.1
 
 Fixed:

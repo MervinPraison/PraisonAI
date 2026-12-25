@@ -332,16 +332,8 @@ pub struct TokenUsage {
     pub total_tokens: u32,
 }
 
-/// Tool schema for LLM.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ToolSchema {
-    /// Tool name
-    pub name: String,
-    /// Tool description
-    pub description: String,
-    /// Parameter schema
-    pub parameters: serde_json::Value,
-}
+#[doc(inline)]
+pub use crate::tools::ToolDefinition as ToolSchema;
 
 async fn chat_with(
     provider: &dyn LlmProvider,
@@ -392,15 +384,7 @@ impl LlmProtocol for Arc<dyn LlmProvider> {
         messages: &[LlmMessage],
         tools: &[ToolSchema],
     ) -> Result<LlmResponse> {
-        let tools: Vec<_> = tools
-            .iter()
-            .map(|tool| ToolDefinition {
-                name: tool.name.clone(),
-                description: tool.description.clone(),
-                parameters: tool.parameters.clone(),
-            })
-            .collect();
-        chat_with(&**self, messages, Some(&tools)).await
+        chat_with(&**self, messages, Some(tools)).await
     }
 }
 
