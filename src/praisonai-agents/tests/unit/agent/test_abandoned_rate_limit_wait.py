@@ -8,7 +8,7 @@ pytest.importorskip("litellm")
 
 from praisonaiagents.llm import RateLimiter  # noqa: E402
 from praisonaiagents.utils import turn_limit  # noqa: E402
-from tests.unit.agent.test_turn_time_limit import IGNORED, LIMIT, ROUTES, make, run, server  # noqa: E402,F401  (fixture)
+from tests.unit.agent.test_turn_time_limit import IGNORED, LIMIT, ROUTES, _own_home, make, run, server  # noqa: E402,F401  (fixtures)
 
 
 class Limiter(RateLimiter):

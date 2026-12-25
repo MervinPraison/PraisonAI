@@ -774,8 +774,8 @@ class ChatMixin:
         return _TurnCancelToken(source, turn_id=begin_turn(), deadline=deadline)
 
     @contextlib.contextmanager
-    def _before_backend(self, cancel_token):
-        """What a turn waits for before its managed backend starts, with the turn's cancel token."""
+    def _backend_turn(self, cancel_token):
+        """A turn of a managed backend, with its cancel token. A stop during the run is this turn's."""
         self._last_stop_reason = "completed"
         cancel = cancel_token if cancel_token is not None else getattr(self, "interrupt_controller", None)
         turn_token = self._turn_cancel_token(cancel, explicit=cancel_token is not None)
@@ -5342,8 +5342,6 @@ class ChatMixin:
             # handing off to the managed backend, so backend requests obey the
             # same request limits and cancel token as direct-LLM calls instead
             # of bypassing both guards (parity with the async achat() path).
-            with self._before_backend(cancel_token) as _cancel:
-                _acquire_slot(self._rate_limiter, _cancel)
             # Extract kwargs for delegation, excluding 'self' and function locals
             delegation_kwargs = {
                 'temperature': temperature,
@@ -5361,7 +5359,9 @@ class ChatMixin:
                 'attachments': attachments,
                 'tool_choice': tool_choice
             }
-            return self._delegate_to_backend(prompt, **delegation_kwargs)
+            with self._backend_turn(cancel_token) as _cancel:
+                _acquire_slot(self._rate_limiter, _cancel)
+                return self._delegate_to_backend(prompt, **delegation_kwargs)
 
         # Emit context trace event (zero overhead when not set)
         from ..trace.context_events import get_context_emitter
@@ -6097,8 +6097,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             # handing off to the managed backend, so backend requests obey the
             # same request limits and cancel token as direct-LLM calls instead
             # of bypassing both guards.
-            with self._before_backend(cancel_token) as _cancel:
-                await _aacquire_slot(self._rate_limiter, _cancel)
             delegation_kwargs = {
                 'temperature': temperature,
                 'tools': tools,
@@ -6115,7 +6113,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 'attachments': attachments,
                 'tool_choice': tool_choice,
             }
-            return await self._adelegate_to_backend(prompt, **delegation_kwargs)
+            with self._backend_turn(cancel_token) as _cancel:
+                await _aacquire_slot(self._rate_limiter, _cancel)
+                return await self._adelegate_to_backend(prompt, **delegation_kwargs)
 
         # Emit context trace event (zero overhead when not set)
         from ..trace.context_events import get_context_emitter

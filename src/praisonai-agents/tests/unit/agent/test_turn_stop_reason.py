@@ -14,7 +14,7 @@ from praisonaiagents.agent.retry_utils import RetryBackoffConfig  # noqa: E402
 from praisonaiagents.llm.llm import LLM  # noqa: E402
 from praisonaiagents.llm.rate_limiter import RateLimiter  # noqa: E402
 
-from .test_turn_time_limit import IGNORED, LIMIT, MODES, ROUTES, Token, make, run, server  # noqa: E402,F401
+from .test_turn_time_limit import IGNORED, LIMIT, MODES, ROUTES, Token, _own_home, make, run, server  # noqa: E402,F401
 from .test_turn_stop_outcomes import answer_with  # noqa: E402
 
 
@@ -131,6 +131,21 @@ def test_a_stop_during_a_managed_backends_wait_ends_that_turn_only(server):
     assert agent.last_stop_reason == "completed"
 
 
+@pytest.mark.parametrize("mode", ["chat", "achat"])
+def test_a_stop_while_a_managed_backend_runs_belongs_to_that_turn(server, mode):
+    class Backend:
+        async def execute(self, prompt, **kwargs):
+            controller.request("user")
+            return "from the backend"
+
+    controller = InterruptController()
+    agent = make(server, "native", interrupt_controller=controller)
+    agent.backend = Backend()
+    for _ in range(2):  # the backend goes on to its end; the next turn is not stopped before it starts
+        assert run(agent, mode)[0] == "from the backend"
+        assert agent.last_stop_reason == "completed"
+
+
 @pytest.mark.parametrize("route", ["native", "litellm"])
 def test_a_stop_asked_for_after_a_stream_ends_the_next_turn_only(server, route):
     controller = InterruptController()
@@ -147,10 +162,11 @@ def test_a_streams_retry_waits_for_a_slot_within_the_turn(server, monkeypatch):
 
     agent = make(server, "native", tools=[first, first], retry=RetryBackoffConfig(max_retries=1))
     answer_with(server, ["tools", "error"])
-    agent._rate_limiter = RateLimiter(requests_per_minute=60 / IGNORED)
+    agent._rate_limiter = RateLimiter(requests_per_minute=60 / IGNORED, burst=2)
     monkeypatch.setattr(agent, "_followup_delay", lambda error, attempt: 0)
     out, elapsed = run(agent, "stream", cancel_token=Token().later())
     assert isinstance(out, InterruptedError) and elapsed < IGNORED / 2
+    assert server.requests == 2  # the retry itself waits
     assert agent.last_stop_reason == "cancelled"
 
 
