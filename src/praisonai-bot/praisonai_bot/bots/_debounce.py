@@ -183,3 +183,46 @@ class InboundDebouncer:
             # Resolve futures with whatever is buffered
             self._flush(user_id)
         return count
+
+
+class ArrivalOrder:
+    """Runs concurrent handlers one at a time, in the order they joined.
+
+    A lock is first come, first served by whoever is ready, so a text would
+    overtake a voice note that is still being transcribed. Join before the
+    first ``await``; slow preparation may then overlap::
+
+        with order.join() as place:
+            text = await transcribe(message)
+            await place.reached()
+            await run_turn(text)
+    """
+
+    def __init__(self) -> None:
+        self._last: Optional[asyncio.Future] = None
+
+    def join(self) -> "_Place":
+        place = _Place(self._last)
+        self._last = place.left
+        return place
+
+
+class _Place:
+    def __init__(self, before: Optional[asyncio.Future]) -> None:
+        self._before = before
+        self.left: asyncio.Future = asyncio.get_running_loop().create_future()
+
+    async def reached(self) -> None:
+        """Wait until every handler that joined earlier has left."""
+        if self._before is not None:
+            await asyncio.shield(self._before)
+
+    def __enter__(self) -> "_Place":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        # One that leaves early does not let the next one past those before it.
+        if self._before is None or self._before.done():
+            self.left.set_result(None)
+        else:
+            self._before.add_done_callback(lambda _: self.left.set_result(None))
