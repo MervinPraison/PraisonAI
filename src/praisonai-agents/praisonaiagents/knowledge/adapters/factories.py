@@ -39,6 +39,24 @@ def _default_chroma_path() -> str:
         return str(os.path.join(os.getcwd(), ".praisonai", "knowledge", "chroma"))
 
 
+def _default_sqlite_path() -> str:
+    """Absolute default database file for the SQLite knowledge store.
+
+    Earlier versions wrote ``knowledge.db`` to the current folder. Such a file
+    stays in use until the project has one under ``.praisonai/knowledge``.
+    """
+    from ...paths import get_project_knowledge_dir
+
+    path = get_project_knowledge_dir() / "knowledge.db"
+    if path.is_file():
+        return str(path)
+    legacy = os.path.abspath("knowledge.db")
+    if os.path.isfile(legacy):
+        return legacy
+    path.parent.mkdir(parents=True, exist_ok=True)  # sqlite3 does not create folders
+    return str(path)
+
+
 def create_mem0_knowledge_adapter(**kwargs) -> KnowledgeStoreProtocol:
     """
     Factory function to create Mem0 knowledge adapter.
@@ -511,7 +529,9 @@ class SQLiteKnowledgeAdapter:
         configured_path = None
         if vector_store.get("provider") == "sqlite":
             configured_path = (vector_store.get("config") or {}).get("db_path")
-        self.db_path = kwargs.get("db_path", configured_path or "knowledge.db")
+        self.db_path = kwargs.get("db_path")
+        if self.db_path is None:
+            self.db_path = configured_path or _default_sqlite_path()
         self._local = threading.local()
         self._lock = threading.Lock()
         

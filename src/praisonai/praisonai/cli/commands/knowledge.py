@@ -51,7 +51,7 @@ def _warn_without_chroma(console, knowledge_config: dict) -> None:
     missing = [name for name in ("chromadb", "markitdown") if find_spec(name) is None]
     if missing:
         console.print(f"[yellow]Warning:[/yellow] Chroma needs {' and '.join(missing)}. Until installed, "
-                      "a keyword store (./knowledge.db) is used, which Chroma does not read later.")
+                      "a keyword store (.praisonai/knowledge/knowledge.db) is used, which Chroma does not read later.")
         console.print("Install with: pip install 'praisonaiagents\\[knowledge]'")
 
 
