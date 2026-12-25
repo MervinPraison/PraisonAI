@@ -29,6 +29,11 @@ NAMED_DENY = '---\nname: r\npermission:\n  "read:*.txt": deny\n---\nread'
 DENY = ["--deny", "read:*.txt"]
 
 
+@pytest.fixture(autouse=True)
+def _saved_rules(tmp_path, monkeypatch):
+    monkeypatch.setattr("praisonaiagents.permissions.manager.DEFAULT_PERMISSIONS_DIR", str(tmp_path / "saved"))
+
+
 @pytest.fixture
 def built(tmp_path, monkeypatch):
     """Run in clean folders with a stubbed model; collect the agents that ran."""
@@ -36,7 +41,8 @@ def built(tmp_path, monkeypatch):
     from praisonaiagents.permissions.manager import set_user_permissions
 
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    monkeypatch.delenv("PRAISONAI_HOME", raising=False)
+    for name in ("PRAISONAI_HOME", "PRAISONAI_CONFIG", "PRAISONAI_CONFIG_CONTENT"):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     monkeypatch.setenv("PRAISON_APPROVAL_MODE", "prompt")  # ``chat`` sets it for good
     monkeypatch.delenv("PRAISON_APPROVAL_MODE")
@@ -535,6 +541,30 @@ def test_scheduled_yaml_permissions_apply(tmp_path, monkeypatch):
     (tmp_path / "s.yaml").write_text("agents:\n  - {name: A, role: R, goal: g, instructions: i}\ntask: go\n" + RULE)
     config, _ = load_agent_yaml_with_schedule(str(tmp_path / "s.yaml"))
     assert _all_deny([create_agent_from_config(config)])
+
+
+def test_scheduled_yaml_permissions_must_be_a_mapping(tmp_path, monkeypatch):
+    from praisonai.scheduler.yaml_loader import create_agent_from_config, load_agent_yaml_with_schedule
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "s.yaml").write_text("agents:\n  - {name: A, role: R, goal: g, instructions: i}\ntask: go\npermissions: []\n")
+    config, _ = load_agent_yaml_with_schedule(str(tmp_path / "s.yaml"))
+    with pytest.raises(ValueError, match="must map patterns"):
+        create_agent_from_config(config)
+
+
+@pytest.mark.parametrize("block", [
+    "approval: {permission_mode: plan}\n    permissions: {'*': allow}",
+    "approval: {permission_mode: plan, permissions: {'*': allow}}",
+])
+def test_a_permission_mode_holds_next_to_permissions(built, tmp_path, monkeypatch, block):
+    from praisonaiagents.tools import write_file
+
+    (tmp_path / "work/agents.yaml").write_text(AGENTS.replace("    role: A\n", f"    role: A\n    {block}\n"))
+    result = _invoke(monkeypatch, ["run", "agents.yaml"])
+    assert result.exit_code == 0, result.output
+    built[0].tools = [write_file]
+    assert "not read-only" in str(built[0].execute_tool("write_file", {"filepath": "a", "content": "x"}))
 
 
 def test_recipe_agents_permissions_apply(built):

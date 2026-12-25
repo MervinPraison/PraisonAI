@@ -9,6 +9,7 @@ and direct integration with PraisonAI's features.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import os
 from typing import Any, Dict, List, Optional
@@ -325,6 +326,8 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
                     if not approval_config.get('backend'):
                         approval.backend.ready_answers_only = True
                         approval.backend.implied_by_rules = chosen_by_user
+                    if approval_config.get('permission_mode'):
+                        approval = dataclasses.replace(approval, permission_mode=approval_config['permission_mode'])
                     return approval
                 # Otherwise map the wrapper approval dict onto the core
                 # ApprovalConfig fields. The wrapper spec carries extra keys

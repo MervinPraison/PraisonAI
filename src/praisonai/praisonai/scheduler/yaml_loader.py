@@ -82,7 +82,7 @@ def load_agent_yaml_with_schedule(yaml_path: str) -> Tuple[Dict[str, Any], Dict[
             task = first_task.get('description', '')
     
     agent_config['task'] = task
-    if config.get('permissions'):
+    if config.get('permissions') is not None:
         agent_config['file_permissions'] = config['permissions']
     
     # Get framework (registry is the single source of truth for the default)
