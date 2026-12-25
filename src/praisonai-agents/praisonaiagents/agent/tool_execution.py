@@ -208,6 +208,9 @@ def _server_name_risk(agent, tool_name):
     from ..approval import get_approval_registry
     from ..approval.registry import DEFAULT_DANGEROUS_TOOLS
     registry, name = get_approval_registry(), getattr(agent, "name", None)
+    parts = tool_name.split("_")  # ``srv_pay``: most calls end here, without a look at every tool
+    if not any(registry.is_required("_".join(parts[i:]), name) for i in range(1, len(parts))):
+        return None
     for own in _server_names(agent, tool_name):
         # The built-in names count for remote servers only, as they always did.
         if registry.is_required(own, name) and (
@@ -3929,8 +3932,8 @@ class ToolExecutionMixin:
                 return True
             if self._permission_manager_restriction(function_name, arguments, consume=False):
                 return True
-            if (self._mcp_tool_approval_risk(function_name) or _server_name_risk(self, function_name)
-                    or self._action_approval_risk(function_name, arguments)):
+            if (self._mcp_tool_approval_risk(function_name) or self._action_approval_risk(function_name, arguments)
+                    or _server_name_risk(self, function_name)):
                 return True
             from ..approval import get_approval_registry
             if get_approval_registry().is_required(

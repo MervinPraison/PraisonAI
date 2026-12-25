@@ -392,3 +392,13 @@ def test_a_function_runs_itself_next_to_the_unpacked_tools_of_a_server(transport
     agent.tools = [refusing, *tools]
     agent.policy = PolicyEngine()
     assert "srv ran wipe" in str(_call(agent, "srv_wipe", is_async))
+
+
+def test_a_name_without_a_required_ending_is_settled_without_a_look_at_the_tools(monkeypatch):
+    from praisonaiagents.agent import tool_execution
+
+    looked, look = [], tool_execution._server_names
+    monkeypatch.setattr(tool_execution, "_server_names", lambda *a, **k: looked.append(a[1]) or look(*a, **k))
+    agent = _agent(_server("sse", "look", "write_file"))
+    assert tool_execution._server_name_risk(agent, "srv_look") is None and looked == []
+    assert tool_execution._server_name_risk(agent, "srv_write_file") == "high" and looked
