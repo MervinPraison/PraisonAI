@@ -1017,8 +1017,9 @@ class Handoff:
                     response = await _achat_or_raise_if_cut(self.agent, prompt, tools=effective_tools)
             else:
                 def chat():
-                    with reports_begin(started or threading.Event()):  # not while it waits for a free worker
-                        return self.agent.chat(prompt, tools=effective_tools)
+                    if started is not None:
+                        started.set()  # from here on nothing can call it off, also while it queues for the agent
+                    return self.agent.chat(prompt, tools=effective_tools)
 
                 response = await asyncio.get_running_loop().run_in_executor(None, chat)
             return self._raise_if_target_failed(response)

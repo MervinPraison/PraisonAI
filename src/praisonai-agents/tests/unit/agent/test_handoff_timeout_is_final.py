@@ -337,6 +337,40 @@ def test_a_sync_target_that_waits_for_a_free_worker_has_not_begun(release):
     asyncio.run(main())
 
 
+def test_a_sync_target_that_queues_for_its_turn_is_not_run_again(release):
+    """Its thread cannot be called off: the abandoned attempt runs as soon as the agent is free."""
+    busy, charged = threading.Event(), []
+
+    def own_turn(request):
+        busy.set()
+        release.wait(10)
+        return "own"
+
+    def charge(request):
+        charged.append(1)
+        return "charged"
+
+    target = Agent(name="target", instructions="x", llm=ScriptedModel([own_turn, charge, charge]))
+    target.achat = None
+    source = Agent(name="source", instructions="x", llm=ScriptedModel(["unused"]))
+    edge = Handoff(target, config=HandoffConfig(timeout_seconds=LIMIT))
+
+    async def main():
+        own = asyncio.get_running_loop().run_in_executor(None, target.chat, "own")
+        while not busy.is_set():
+            await asyncio.sleep(0.01)
+        try:
+            with pytest.raises(HandoffTimeoutError) as error:
+                await edge.execute_async(source, "go")
+            assert not charged and error.value.target_started
+        finally:
+            release.set()
+        assert await own == "own"
+
+    asyncio.run(main())  # waits for the abandoned thread
+    assert charged == [1]
+
+
 def test_a_second_cancel_does_not_reach_the_targets_cleanup(monkeypatch):
     """Python 3.10 and 3.11 run the target in a task, whose cleanup gives its locks back."""
     monkeypatch.setattr("praisonaiagents.agent.handoff.sys", SimpleNamespace(version_info=(3, 11)))
