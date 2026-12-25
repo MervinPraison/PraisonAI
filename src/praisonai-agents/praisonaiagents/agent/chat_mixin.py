@@ -65,6 +65,9 @@ def _record_turns():
         _turn_counters.reset(token)
 
 
+record_turns = _record_turns  # public name for other PraisonAI packages (G-22); the private name stays
+
+
 def _turn_error(turns, agent):
     """Why the last of ``agent``'s own ``turns`` failed, or None.
 
@@ -327,7 +330,8 @@ def _enter_turn(agent, cancel):
     outer = _active_turn_cancel.get()
     deadline = getattr(cancel, "deadline", None)
     limit = _run_deadline.set(deadline) if isinstance(deadline, (int, float)) else None
-    counters = {"tools": 0, "error": None, "timed_out": False, "emptied": False,
+    counters = {"tools": 0, "given": (),  # tools started, and the turn's own ``tools=`` once one did
+                "error": None, "timed_out": False, "emptied": False,
                 "answered": False,  # an answer of the model was approved
                 "notice": None,  # LiteLLM's reply for a stopped turn, once it gave one
                 "agent": agent,
@@ -452,6 +456,9 @@ def _stop_scope(stop=None):
         if owned:
             stop.set()
         _run_stops.reset(token)
+
+
+stop_scope = _stop_scope  # public name for other PraisonAI packages (G-22); the private name stays
 
 
 def _run_is_over():

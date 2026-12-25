@@ -8,7 +8,7 @@ from typing import Any
 
 
 def _finished(agent: Any, result: Any) -> Any:
-    """Return ``result``, or raise if the agent reports a run that a limit or a cancel ended."""
+    """Return the result, or raise for a reported stop or autonomy error."""
     reason = getattr(result, "completion_reason", None)
     ended = getattr(result, "success", None) is False
     output = getattr(result, "output", result)  # caller-mode autonomy wraps the answer
@@ -16,6 +16,11 @@ def _finished(agent: Any, result: Any) -> Any:
         reason, ended = getattr(agent, "last_stop_reason", None), True
     if ended and reason in ("timeout", "cancelled", "interrupted"):
         raise InterruptedError(f"Agent run ended early: {reason}")
+    if ended and reason == "error":
+        from praisonaiagents.agent.autonomy import AutonomyResult
+
+        if isinstance(result, AutonomyResult):
+            raise RuntimeError(result.error or "Autonomous run failed")
     return result
 
 
