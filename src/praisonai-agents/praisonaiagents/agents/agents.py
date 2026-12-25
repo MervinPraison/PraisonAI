@@ -437,10 +437,11 @@ def _execute_task_handler(agents_instance, task_id):
     through this synchronous path.
     """
     import asyncio
+    from ..agent.chat_mixin import _start_handler
 
     task = agents_instance.tasks[task_id]
     context = _build_handler_context(agents_instance, task)
-    result = task.handler(context)
+    result = _start_handler(task.handler, context)
     if asyncio.iscoroutine(result):
         result = _resolve_coroutine_sync(result)
     return _finalize_task_handler_result(agents_instance, task, result)
@@ -453,10 +454,11 @@ async def _aexecute_task_handler(agents_instance, task_id):
     coroutine so an ``async def`` handler runs instead of being stringified.
     """
     import asyncio
+    from ..agent.chat_mixin import _start_handler
 
     task = agents_instance.tasks[task_id]
     context = _build_handler_context(agents_instance, task)
-    result = task.handler(context)
+    result = _start_handler(task.handler, context)
     if asyncio.iscoroutine(result):
         result = await result
     return _finalize_task_handler_result(agents_instance, task, result)

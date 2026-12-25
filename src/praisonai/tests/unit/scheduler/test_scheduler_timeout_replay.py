@@ -330,6 +330,69 @@ def test_overlapping_runs_keep_their_own_record_of_tools(schedule, world):
     assert (scheduler._failure_count, scheduler._success_count) == (1, 1)
 
 
+def _failing_team(w, *tasks):
+    """A team whose ``start()`` and ``astart()`` lose their result after the last task."""
+    team = AgentTeam(agents=[w.agent()], output="silent", tasks=list(tasks))
+    team.agents[0].tools = []
+    real = {"start": team.start, "astart": team.astart}
+
+    def start(*args, **kwargs):
+        real["start"](*args, **kwargs)
+        raise RuntimeError("no network")
+
+    async def astart(*args, **kwargs):
+        await real["astart"](*args, **kwargs)
+        raise RuntimeError("no network")
+
+    team.start, team.astart = start, astart
+    return team
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("mark, runs", [(None, 1), (False, 1), (True, 3)])
+def test_a_handler_that_started_counts_as_a_tool(schedule, world, mark, runs, is_async):
+    handled = []
+
+    def book(context):
+        handled.append(1)
+        return "booked"
+
+    async def abook(context):
+        return book(context)
+
+    handler = abook if is_async else book
+    if mark is not None:
+        handler.restart_safe = mark
+    scheduler = schedule(_failing_team(world, Task(name="book", description="b", handler=handler)), timeout=None)
+    assert len(handled) == runs
+    assert scheduler._failure_count == 1
+
+
+def test_a_handler_that_did_not_start_does_not_stop_the_next_attempt(schedule, world):
+    handled, tried = [], []
+    team = _failing_team(
+        world, Task(name="book", description="b", handler=handled.append, should_run=lambda context: tried.append(1)))
+    schedule(team, timeout=None)
+    assert (len(tried), handled) == (3, [])
+
+
+def test_an_abandoned_run_starts_no_handler(world):
+    """Its thread is still at the first handler when the time runs out. It must not go on to the next."""
+    handled = []
+
+    def look(context):
+        world.over.set()
+        world.release.wait(10)
+        return "seen"
+
+    team = AgentTeam(agents=[world.agent()], output="silent", tasks=[
+        Task(name="look", description="l", handler=look),
+        Task(name="book", description="b", handler=handled.append)])
+    scheduler = _run_sync(world, team, TIMEOUT)  # waits for the thread
+    assert not handled
+    assert (scheduler._failure_count, scheduler._success_count) == (1, 0)
+
+
 def test_a_structured_answer_with_a_success_field_is_an_answer(schedule):
     """Its field tells about the subject of the answer, not about the run."""
     class Report(BaseModel):
