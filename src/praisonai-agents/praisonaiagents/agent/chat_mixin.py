@@ -2352,7 +2352,8 @@ class ChatMixin:
 
         Mirrors the execution-time enforcement in ``tool_execution.py``
         (``_perm_deny`` / ``_perm_allow``): a tool is denied if it is in the
-        deny set or, when an allow set is configured, absent from it.
+        deny set (unless a rule of the user allows some of its calls) or, when an
+        allow set is configured, absent from it.
         ``ask``/``allow`` tools remain callable (approval happens at execution
         time). No-op (always allowed) when no permission shaping is configured.
         """
@@ -2360,7 +2361,7 @@ class ChatMixin:
             return True
         perm_deny = getattr(self, "_perm_deny", None)
         perm_allow = getattr(self, "_perm_allow", None)
-        if perm_deny and name in perm_deny:
+        if perm_deny and name in perm_deny and self._denied_by_tier(name, None, every_call=True):
             return False
         if perm_allow is not None and name not in perm_allow:
             return False

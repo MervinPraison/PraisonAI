@@ -31,6 +31,7 @@ policy are unchanged. Unset → today's file-discovery behaviour is preserved.
 """
 
 import os
+import copy
 import json
 import difflib
 import hashlib
@@ -73,6 +74,12 @@ _MANAGED_CACHE_DIRNAME = "state"
 # safe default; plain ``http`` is permitted solely so an operator can point at an
 # explicit loopback dev server (validated separately below).
 _MANAGED_ALLOWED_SCHEMES = ("https", "http")
+
+
+# Data and warnings of each managed URL fetched in this process, so that a command
+# that resolves its config several times fetches it once. The third item names the
+# command that a failed or empty fetch is remembered for; the next one fetches again.
+_managed_fetches: Dict[str, tuple] = {}
 
 
 def _is_safe_managed_url(url: str) -> bool:
@@ -166,6 +173,14 @@ KNOWN_PLUGINS_KEYS = {"enabled", "auto_discover", "directories"}
 KNOWN_OUTPUT_KEYS = {"format", "color", "verbose", "quiet"}
 
 
+def _parse_problem(error: Exception) -> str:
+    """What stopped a file from being read, without quoting its text."""
+    mark = getattr(error, "problem_mark", None)
+    if mark is not None:
+        return f"line {mark.line + 1}: {getattr(error, 'problem', None) or 'invalid YAML'}"
+    return getattr(error, "strerror", None) or str(error)
+
+
 def _strict_mode_enabled() -> bool:
     """Whether strict config validation is enabled via environment."""
     return os.environ.get("PRAISONAI_STRICT_CONFIG", "").lower() in ("1", "true", "yes")
@@ -250,6 +265,8 @@ def validate_config_data(
             "output": KNOWN_OUTPUT_KEYS,
         }.get(key)
         if section_fields is not None:
+            if value is None:
+                continue  # a section without values
             if not isinstance(value, dict):
                 location = f" in {source}" if source else ""
                 _record(f"Configuration section '{key}'{location} must be a mapping.")
@@ -351,6 +368,8 @@ class ResolvedConfig:
     
     # Permission policy declared in project config (single source of truth)
     permissions: Dict[str, Any] = field(default_factory=dict)
+    # Whether they are a managed policy, which command-line flags do not replace
+    permissions_enforced: bool = False
     
     # Model allow-list (enforceable policy key; may be set by a managed source)
     model_allowlist: List[str] = field(default_factory=list)
@@ -393,9 +412,9 @@ class ResolvedConfig:
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "ResolvedConfig":
         """Create from dictionary."""
-        agent_data = data.get("agent", {})
-        rag_data = data.get("rag", {})
-        output_data = data.get("output", {})
+        agent_data = data.get("agent") or {}
+        rag_data = data.get("rag") or {}
+        output_data = data.get("output") or {}
         
         # Extract known top-level fields
         known_keys = {"agent", "rag", "output", "telemetry", "mcp", "permissions",
@@ -419,6 +438,21 @@ class ResolvedConfig:
         )
 
 
+def _keep_restrictions(user: Dict[str, Any], merged: Dict[str, Any]) -> Dict[str, Any]:
+    """``merged`` permissions, in which a project left no ``deny`` or ``ask`` of ``user`` weaker.
+
+    The user's rules come first, in their order: a catch-all counts for less behind a narrower rule.
+    """
+    from ..commands.run import _permissions_from_config
+
+    strength = {"ask": 1, "deny": 2}
+    rules = _permissions_from_config(ResolvedConfig(permissions=user)) or {}
+    for pattern, action in (_permissions_from_config(ResolvedConfig(permissions=merged)) or {}).items():
+        if pattern not in rules or strength.get(action, 0) > strength.get(rules[pattern], 0):
+            rules[pattern] = action
+    return rules
+
+
 class ConfigResolver:
     """
     Unified configuration resolver with project-aware hierarchy.
@@ -439,7 +473,7 @@ class ConfigResolver:
         "praison.yml",
     ]
     
-    def __init__(self, cwd: Optional[Path] = None, strict: Optional[bool] = None):
+    def __init__(self, cwd: Optional[Path] = None, strict: Optional[bool] = None, skip: tuple = ()):
         """
         Initialize the resolver.
         
@@ -447,10 +481,14 @@ class ConfigResolver:
             cwd: Current working directory to start discovery from
             strict: Force strict validation (unknown keys raise). Defaults to
                 the ``PRAISONAI_STRICT_CONFIG`` environment setting.
+            skip: Config sources to leave out: ``"env"``, ``"project"``, ``"global"``, ``"managed"``.
         """
+        self._skip = skip
         self.cwd = Path(cwd) if cwd else Path.cwd()
         self.strict = strict
         self._cache: Optional[ResolvedConfig] = None
+        self._managed_fetch_failed = False  # the last fetch served no data or the last good copy
+        self.unread: Dict[str, str] = {}  # config files left out because they could not be read: why
 
     def _validate(self, data: Dict[str, Any], source: Optional[str] = None) -> None:
         """Validate a loaded config dict; warn (or raise in strict mode)."""
@@ -479,6 +517,8 @@ class ConfigResolver:
         # Load the optional managed source once and split it into a
         # (non-policy defaults, enforced policy) pair. When no managed source is
         # configured both are empty and precedence is unchanged.
+        if force_refresh:
+            _managed_fetches.clear()
         managed = self._load_managed_config()
         managed_source = managed.get("_source") if managed else None
         managed_defaults, managed_policy = self._split_managed_config(managed)
@@ -510,9 +550,12 @@ class ConfigResolver:
                 config.sources.append(f"global:{global_config['_source']}")
 
             # Layer 4: Project config (with walk-up discovery)
-            project_config = self._load_project_config()
+            project_config = None if "project" in self._skip else self._load_project_config()
             if project_config:
+                user_permissions = config.permissions
                 config = self._merge_configs(config, project_config)
+                if user_permissions and "permissions" in project_config:
+                    config.permissions = _keep_restrictions(user_permissions, config.permissions)
                 config.sources.append(f"project:{project_config['_source']}")
         
         # Layer 5: Environment variables
@@ -552,7 +595,8 @@ class ConfigResolver:
         """
         try:
             data = yaml.safe_load(raw)
-        except yaml.YAMLError:
+        except yaml.YAMLError as e:
+            self.unread[CONFIG_CONTENT_ENV] = _parse_problem(e)
             warnings.warn(
                 f"Ignoring {CONFIG_CONTENT_ENV}: value is not valid JSON/YAML.",
                 UserWarning,
@@ -561,6 +605,7 @@ class ConfigResolver:
             return None
         if not isinstance(data, dict):
             if data is not None:
+                self.unread[CONFIG_CONTENT_ENV] = "not a mapping"
                 warnings.warn(
                     f"Ignoring {CONFIG_CONTENT_ENV}: value must be a mapping.",
                     UserWarning,
@@ -578,6 +623,8 @@ class ConfigResolver:
         an explicit path. Returns ``None`` when neither is set, so file discovery
         (global then project) runs exactly as before.
         """
+        if "env" in self._skip:
+            return None
         raw = os.environ.get(CONFIG_CONTENT_ENV)
         if raw:
             data = self._parse_config_blob(raw)
@@ -601,6 +648,7 @@ class ConfigResolver:
                 data["_source"] = str(config_path)
                 self._validate(data, str(config_path))
                 return data
+            self.unread.setdefault(str(config_path), "not a mapping")
             warnings.warn(
                 f"{CONFIG_PATH_ENV} points at '{config_path}', which could not "
                 "be read as a config mapping; falling back to file discovery.",
@@ -612,6 +660,8 @@ class ConfigResolver:
 
     def _load_global_config(self) -> Optional[Dict[str, Any]]:
         """Load global user configuration."""
+        if "global" in self._skip:
+            return None
         configs = []
         
         # Check ~/.praisonai/config.yaml (preferred)
@@ -748,6 +798,7 @@ class ConfigResolver:
         failure falls back to the last good on-disk cache, else ``None`` so the
         managed layer is simply skipped (offline == local-only behaviour).
         """
+        self._managed_fetch_failed = False
         cache_path = self._managed_cache_path(url)
         data: Optional[Dict[str, Any]] = None
 
@@ -784,6 +835,7 @@ class ConfigResolver:
             return data
 
         # Fetch failed: fall back to the cached last-good copy if present.
+        self._managed_fetch_failed = True
         if cache_path.exists():
             try:
                 cached = json.loads(cache_path.read_text(encoding="utf-8"))
@@ -816,7 +868,7 @@ class ConfigResolver:
         ``None`` when no managed source is configured or nothing could be
         loaded. Backward-compatible: absent configuration is a no-op.
         """
-        spec = self._managed_source_spec()
+        spec = None if "managed" in self._skip else self._managed_source_spec()
         if not spec:
             return None
 
@@ -835,8 +887,24 @@ class ConfigResolver:
         # Remote URL (fail-soft, cached) layered on top of the managed dir.
         url = spec.get("url")
         if url:
-            timeout = float(spec.get("timeout", 3.0))
-            url_data = self._fetch_managed_url(str(url), timeout)
+            try:
+                timeout = float(spec.get("timeout", 3.0))
+            except (TypeError, ValueError):
+                timeout = 3.0
+            from ..features._approval_bridge import running_command
+            command = running_command()
+            known = _managed_fetches.get(str(url))
+            if known is None or known[2] not in (None, command):
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    fetched = self._fetch_managed_url(str(url), timeout)
+                failed = not fetched or self._managed_fetch_failed
+                only_for = (command or object()) if failed else None
+                known = fetched, [str(w.message) for w in caught], only_for
+                _managed_fetches[str(url)] = known
+            url_data, messages = copy.deepcopy(known[:2])
+            for message in messages:
+                warnings.warn(message, UserWarning, stacklevel=2)
             if url_data:
                 merged = self._deep_merge(merged, url_data)
                 sources.append(str(url))
@@ -1087,6 +1155,7 @@ class ConfigResolver:
                     try:
                         data = toml.loads(content)
                     except toml.TomlDecodeError:
+                        self.unread[str(path)] = "neither YAML nor TOML"
                         return None
 
             if isinstance(data, dict):
@@ -1095,7 +1164,8 @@ class ConfigResolver:
                     data = drop_project_trust_keys(data, path)
                 data = interpolate(data, base_dir=path.parent)
             return data
-        except (OSError, json.JSONDecodeError, toml.TomlDecodeError, yaml.YAMLError):
+        except (OSError, json.JSONDecodeError, toml.TomlDecodeError, yaml.YAMLError) as e:
+            self.unread[str(path)] = _parse_problem(e)
             return None
     
     def _read_env_file(self, path: Path) -> Dict[str, Any]:
@@ -1180,6 +1250,7 @@ class ConfigResolver:
 
         result = ResolvedConfig.from_dict(base_dict)
         result.sources = base.sources
+        result.permissions_enforced = "permissions" in policy
         return result
 
     def _merge_configs(
@@ -1222,8 +1293,8 @@ class ConfigResolver:
         result = base.copy()
         
         for key, value in overlay.items():
-            if key == "_source":
-                continue  # Skip internal metadata
+            if key == "_source" or value is None and isinstance(result.get(key), dict):
+                continue  # Skip internal metadata, and a section without values
                 
             if key in result:
                 if isinstance(result[key], dict) and isinstance(value, dict):

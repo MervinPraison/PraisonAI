@@ -3284,6 +3284,13 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
             logger.error(f"Planning failed: {e}")
             return None
     
+    def _attach_file_permissions(self, agent: Any) -> None:
+        """Apply the ``permissions`` of the workflow's YAML file to ``agent``."""
+        from ..permissions.manager import attach_file_permissions
+        attach_file_permissions(agent, {}, {"permissions": getattr(self, "_file_permissions", None)})
+        if getattr(self, "_prepare_step_agent", None):  # set by the host, for its approval backend
+            self._prepare_step_agent(agent)
+
     def _step_output_kwargs(self, step: 'Task') -> Dict[str, Any]:
         output_json, output_pydantic = _step_output_schema(step)
         if isinstance(output_pydantic, str):
@@ -3464,6 +3471,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
             caching=self.caching,  # Propagate caching config
             hooks=self.hooks,  # Propagate hooks/callbacks
         )
+        self._attach_file_permissions(agent)
         # Built after the run's initial attach(). Bind it to the shared sandbox
         # too, so its shell/file tools land in the same instance as every other
         # step instead of running locally.
@@ -5582,11 +5590,15 @@ CONCISE SUMMARY:"""
             # Parse and execute the included workflow
             from .yaml_parser import YAMLWorkflowParser
             parser = YAMLWorkflowParser(tool_registry=tool_registry)
+            parser._including_permissions = getattr(self, "_file_permissions", None)
             # Match parse_file's decoding policy, but read only once: the cache
             # namespace must describe the same snapshot that the parser saw.
             with open(recipe_yaml, 'r') as recipe_file:
                 recipe_content = recipe_file.read()
             included_workflow = parser.parse_string(recipe_content)
+            host_setup = getattr(self, "_host_setup", None)
+            if host_setup is not None:
+                host_setup(included_workflow)
             parent_cache = getattr(self, "_step_cache", None)
             if parent_cache is not None:
                 from .step_cache import _ScopedStepCache

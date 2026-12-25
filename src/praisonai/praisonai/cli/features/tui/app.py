@@ -289,6 +289,7 @@ if TEXTUAL_AVAILABLE:
                             "model": self.model,
                             "verbose": False,
                             "session_id": self.session_id,  # Pass to agent for history
+                            **{k: self.agent_config[k] for k in ("permissions", "approval") if k in self.agent_config},
                         }
                     }
                 )
