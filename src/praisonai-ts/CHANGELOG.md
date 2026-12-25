@@ -18,18 +18,20 @@ The features that Python had and JavaScript did not. Read
 - `maxExecutionTime` limits the seconds of a run. `llm: { model, fallbackModels }`
   asks another model when one is overloaded or gone.
 - `reasoningEffort` and settings such as `topP` and `stopPhrases` reach the providers that
-  have them. A model that takes no `topP`, such as Claude 5, does not get it, and
-  `reasoningEffort` does not work on Amazon Bedrock yet. `maxBudget` knows the prices of
-  current models.
+  have them. A warning names a setting that a model does not take, such as `topP` on
+  Claude 5 or `reasoningEffort` on Amazon Bedrock. `maxBudget` knows the prices of current
+  models.
 - `context: 'summarize'` puts a summary, written by the agent's model, in the place of
   old turns that no longer fit.
 - `rules: { instructionFiles: true }` gives the agent the `AGENTS.md`, `CLAUDE.md` and
   other instruction files of the project.
 - New methods: `asTool()`, `switchModel()`, `onToolCall()`, and `undo()`, `redo()` and
-  `diff()` with `autonomy: { snapshot: true }`.
+  `diff()` with `autonomy: { snapshot: true }`. `undo()` takes back only what the run
+  changed. A file that somebody changed again after the run stays, and a warning names it.
 - All 18 hook events fire, and a hook can change or block what follows. Scripts named
-  in `.praisonai/hooks.json` run after `HooksManager.loadConfig()`. Plugins work, and
-  can give tools.
+  in `.praisonai/hooks.json` run after `HooksManager.loadConfig()`. With
+  `blockOnFailure: true` in the list form of `hooks`, a check that throws refuses instead of
+  being skipped. Plugins work, and can give tools.
 - An approval can change the arguments, tell the model what to do instead, and be
   remembered until the program ends. Nothing is saved for the next start.
 - Agents with tools work on GPT-6 Astra and GPT-6.1 to 6.3, over OpenAI's Responses API
@@ -56,15 +58,17 @@ The features that Python had and JavaScript did not. Read
 - Workflow files in Python's format run with `YAMLWorkflowParser` and `praisonai-ts
   workflow`, with `route`, `parallel`, `loop`, conditions, schemas, limits and text over
   several lines. A step's `timeout`, in seconds, stops its request, and `condition: false`
-  skips the step. Steps that name only an agent run. The older `loadWorkflowFromFile()`
-  keeps its own format, with `timeout` in milliseconds.
+  skips the step. Steps that name only an agent run. `yes`, `no`, `on` and `off` work for
+  settings that are on or off. The older `loadWorkflowFromFile()` keeps its own format, with
+  `timeout` in milliseconds, and reports the steps that it cannot read.
 - `AgentTeam({ context: 'summarize' })` summarizes earlier answers near the limit.
 - `BackgroundRunner` runs functions and agents in the background, with a limit,
   progress, time limits and cancelling.
 
 ### Memory, chats and knowledge
 
-- An agent with a `sessionId` and no `db` remembers its conversation after a restart.
+- An agent with a `sessionId` and no `db` remembers its conversation after a restart. The
+  id may be a number.
 - `db()` also takes `postgres://`, `mysql://`, `libsql://` (Turso) and `redis://`, and
   records runs, tokens and tool calls.
 - `memory` takes `sqlite`, `chroma`, `mongodb`, `redis`, `postgres` and `learn`, and
@@ -89,7 +93,9 @@ The features that Python had and JavaScript did not. Read
 - Agents open skills when they need them. They can run the scripts of a skill, after
   approval, when the skill lists `run_skill_script` in `allowed-tools` or
   `PRAISONAI_ENABLE_SKILL_TOOLS=1` is set.
-- `sandbox` and `toolsRunOn` take `docker`, `daytona`, `e2b` and `modal`.
+- `sandbox` and `toolsRunOn` take `docker`, `daytona`, `e2b` and `modal`. The built-in
+  `execute_command` runs there too; the file tools and `execute_code` run on this machine, and
+  a warning says so.
 - `tools: mcp` takes an `MCP` object as it is.
 - A tool file may export a plain function.
 - Firecrawl and fastCRW take `apiKey` and return `rawHtml` and `screenshot`.
@@ -118,10 +124,12 @@ The features that Python had and JavaScript did not. Read
 - Bots: `routes` picks another agent for direct messages or groups.
 - AgentOS streams, runs teams and workflows, and serves `/openapi.json` and `/docs`.
 - `A2A` and `AGUI` serve an agent over those protocols.
-- The handlers for Express, Hono, Fastify, Nest and Node stream a result that has a
-  `textStream`, and hand the handler a `signal` that ends when the client leaves: pass it
-  to the model. The Next.js handler of an agent sends one JSON answer unless you set
-  `streaming: true`.
+- The handlers for Express, Hono, Fastify, Nest and Node stream the answer of
+  `streamText()`, as the Next.js handler does, and stop the model when the client leaves. An
+  answer that fails ends with `data: {"error": "..."}`. A handler can return
+  `agent.stream(prompt, { signal })` directly. A Next.js handler made with `agent` sends one
+  JSON answer unless you set `streaming: true` or `'ui-message'`.
+- Bots split a long answer at a space, and never inside an emoji.
 - `praisonai/mobile` works in React Native 0.79 and later.
 
 ### Tracing and evaluation
@@ -134,7 +142,7 @@ The features that Python had and JavaScript did not. Read
 ### Command line
 
 - `chat`, `run` and `interactive` take `--tools`, `--memory`, `--knowledge`, `--mcp` and
-  `--session`. `run --agent file.yaml` runs the agent of a file.
+  `--session`. `run --agent` runs the agent of a YAML or JSON file.
 - `praisonai/scheduler` and `scheduler create` keep schedules such as
   "every monday 9am". Several workers can share one job queue.
 - `llm json "<prompt>"` answers in JSON. `benchmark --real` fails when a request fails.
@@ -143,7 +151,9 @@ The features that Python had and JavaScript did not. Read
 - `providers test` and `llm test` take `--base-url`. `openai-compatible/<model>` reads
   `OPENAI_COMPATIBLE_BASE_URL` and needs no key, but the packages `ai` and
   `@ai-sdk/openai-compatible`.
-- `--json` prints only JSON, also with `--verbose`.
+- `--json` prints only JSON, also with `--verbose` or `LOGLEVEL=debug`: log lines go to
+  stderr.
+- `git log` shows the whole subject of a commit that has a `|` in it.
 - `chat`, `run`, `agent` and `agents` use the whole question when it has no quotes.
 - `chat`, `run` and the other commands with an agent read the instruction files of the project.
   `PRAISONAI_INSTRUCTION_FILES=false` turns that off.
@@ -155,10 +165,22 @@ The features that Python had and JavaScript did not. Read
 - A model request that timed out was sent up to three times. It is sent once.
 - Models other than OpenAI's had one minute to answer. Every model has ten.
 - Agents with tools work with DeepSeek and Kimi models that think.
-- A plain name that starts with `mistral-`, `mixtral-`, `codestral`, `command-`,
-  `deepseek-` or `llama-` (Groq) goes to its own provider, not to OpenAI, unless you set an
-  address. Write other models with their provider, such as `xai/grok-4`. `aiGenerateText`, `aiGenerateObject`, `aiGenerateImage`,
-  `aiEmbed`, `getModel()` and `createModel()` ask the provider that the model names.
+- A model name without a provider goes to the provider of its family, not to OpenAI:
+  `mistral-`, `mixtral-` and `codestral` to Mistral, `command-` to Cohere, `deepseek-` to
+  DeepSeek, `grok-` to xAI, `llama-` and names with `groq` to Groq. Claude and Gemini names
+  did so before. Other names, such as `kimi-k2` or `llama3.2`, go to OpenAI: write the
+  provider before them, as in `ollama/llama3.2`. With an address of your own, plain names
+  stay there; with only `OPENAI_BASE_URL`, Claude and Gemini names do not.
+- A model name with a slash of its own, such as `meta-llama/Llama-3.3-70B`, works with
+  `baseURL`. Where the name begins like a provider, write `openai/` before it.
+- `aiGenerateText`, `aiGenerateObject`, `aiGenerateImage`, `aiEmbed`, `getModel()` and
+  `createModel()` ask the provider that the model names. `aiGenerateObject` and
+  `aiStreamObject` take a plain JSON Schema, and `aiEmbed` and `aiEmbedMany` need no other
+  package for OpenAI models.
+- `baseURL` beside a model object, such as `llm: openai('gpt-6-luna')`, has no effect, and a
+  warning says so. Give it to the model: `openai('gpt-6-luna', { baseURL })`.
+- Amazon Bedrock with AWS keys takes `maxTokens`.
+- A tool that throws a text, or nothing, is a failed call and no longer ends the run.
 - `google-vertex` works with `GOOGLE_VERTEX_API_KEY` or a Google Cloud sign-in, and Amazon
   Bedrock with `AWS_BEARER_TOKEN_BEDROCK`, `AWS_PROFILE` or a role.
 - Rules given as a regular expression with the `g` flag match every time.
@@ -173,13 +195,15 @@ The features that Python had and JavaScript did not. Read
 - YAML: `\xE9` and `\u0BA4` in double quotes are read as letters, and whole numbers beyond
   JavaScript's safe range stay text.
 - Error answers of the web handlers, A2A, AG-UI and AgentOS leave out keys, header
-  values and passwords in addresses.
+  values and passwords in addresses. So do the logs of provider errors.
 - The file tools delete or move a link itself, not the file it points to.
 - Firecrawl 4, Superagent and Bedrock AgentCore tools work with the current packages.
 - `valyuCompanyResearch` asks about the company in the question. It takes `company` and
   `sections`, returns `{ company, report, sections, sources, missing }`, and throws when no
   section has an answer.
 - Turns under one `runId` are one run in the database.
+- Several programs can start at the same time on an empty database, and programs that learn
+  under the same name keep each other's entries.
 - `maxDuration` of the Next.js handlers ends an answer that takes longer, and
   `AgentOSConfig.logLevel` works.
 - Next.js and other bundles can use the sandbox and other Node features on the server.
@@ -210,7 +234,10 @@ The features that Python had and JavaScript did not. Read
 - A `vector_store` of `Knowledge`, or of an agent's `knowledge`, that was ignored is now used. Await `aget()`,
   `agetAll()` and `adelete()` with it. The same text is kept once.
 - An `embedder` of `Knowledge`, or of an agent's `knowledge`, that was ignored is now used:
-  the texts go to that provider, and each costs an embedding request.
+  the texts go to that provider, which costs embedding requests.
+- The `knowledge` of an agent uses the agent's own server and key for embeddings and for a
+  chat model in `rerankModel`. For another server set
+  `embedderConfig: { baseUrl, apiKey }`.
 - `rerankModel` turns reranking on, also without `rerank: true`. A chat model there gets
   one paid request for each text.
 - `context: { strategy: 'summarize' }` makes an extra request each time it shortens.
@@ -226,9 +253,8 @@ The features that Python had and JavaScript did not. Read
   `postgres` uses `DATABASE_URL`; `mongodb` and `chroma` use their servers. Without a
   `userId` every new agent starts a store of its own, but agents with `mongodb` share one.
   `backend: 'in_memory'` saves nothing.
-- An `AgentTeam` whose `memory` has a `backend` and no `userId` saves under the name
-  `praison`, as in Python: teams in the same folder, and later runs, share it. Give each
-  customer a `userId`.
+- An `AgentTeam` whose `memory` has a `backend` follows the same rules. Python uses the name
+  `praison` when there is no `userId`: pass `userId: 'praison'` to share a store with it.
 - `praisonai-ts image generate` saves the picture in the current folder when the model
   sends the image itself. It printed it as text. `--file` names the file.
 
@@ -243,14 +269,23 @@ The features that Python had and JavaScript did not. Read
 - Tools that an MCP server marks as destructive ask for approval with the `MCP` class,
   and a failed tool of that class throws. `allowedTools: []` gives no tools.
 - The answers "session" and "always" to an approval are remembered until the program ends:
-  for the same place or command, and for other tools for every call of the tool.
+  for the same place or command, and for other tools for every call of the tool. An approval
+  that changed the arguments covers only calls with those arguments.
 - A hook for `pre_llm_call`, `pre_user_prompt` or `run_started` that returns `null` stops
   the run with an error. It had no effect. More hooks fire than before, and Python's names,
   such as `before_tool`, work too.
 - The toolsets `research` and `safe` hold the same tools as in Python: `research` also has
-  the file tools and `safe` has `read_file`, for the working folder. Reading does not ask,
-  writing and deleting do. `research` and `scraping` read pages with `scrape_page` and
+  the file tools and `safe` has `read_file`, for the working folder. Writing and deleting
+  ask for approval, and so does reading `.env` files, private keys and credential files.
+  Other files are read without asking. `research` and `scraping` read pages with `scrape_page` and
   `crawl` of the SDK, not with Firecrawl.
+- A guardrail `check` may answer with `true` or `false`, `[passed, message]` or an object,
+  in every place. An answer that cannot be read counts as failed; it passed.
+- A folder given as `knowledge` leaves out `.env` files, private keys and credential files,
+  with a warning. Name such a file by its own path to include it.
+- `Knowledge.add()` keeps capital letters. It saved texts in lower case.
+- `createSimpleRAGPipeline()` finds texts by their words, so a question without a matching
+  word finds nothing, and `retrieve()` keeps to its `filter`.
 - `Chunking` with the strategy `sentence` or `paragraph` and a `chunkSize` puts neighbours
   together up to that size. Leave `chunkSize` out for one chunk each.
 - A named `auth` provider that returns no key is an error, as is an unknown name for
@@ -260,6 +295,12 @@ The features that Python had and JavaScript did not. Read
 - Settings that did nothing before now work or give a warning that names them.
 - A refusal of the model gives its words, or an error with the code `REFUSED`. It was
   an empty text. `lastStopReason` is then `error`; it was `content_filtered`.
+- Claude models before 4.7 get `temperature` or `topP`, not both: with both set, the
+  `temperature` is sent, and a warning says so.
+- Plain names that begin with `mistral-`, `command-`, `deepseek-`, `grok-` and so on need the
+  package and the key of their provider, such as `@ai-sdk/xai` and `XAI_API_KEY`.
+- With `baseURL` or `OPENAI_BASE_URL`, a name whose first part is no known provider, such as
+  `antropic/claude-sonnet-5-5`, is sent whole to that server. It was an error.
 - `VisionAgent`, `VideoAgent` and `CodeAgent` no longer remember earlier questions.
 - `readOnly` of the Postgres client lets only reading statements through.
 - Types: `SecurityPolicy.id`, and `original` and `replacement` in the answer of
@@ -280,13 +321,22 @@ The features that Python had and JavaScript did not. Read
 - `AutoAgents` makes at most 3 agents unless `maxAgents` says otherwise.
 - A task that a workflow reaches again runs again, up to `execution.maxIter` plus one step
   for each task. A loop over an unknown variable throws.
-- Workflow files: an agent with several steps without a `name` gives the later ones a
-  number, such as `writer_3`, as in Python. Read the last answer under that name, or name
-  the step. `writer` alone is the first answer.
+- Workflow files: the later steps of an agent without a `name` are called `writer_2`,
+  `writer_3` and so on in the results, as in Python. `get('writer')` and `{{writer}}` still
+  give the last answer of the agent; `{{writer_output}}` is the one of the first step.
 - Workflow files: a step whose `action` does not say `{{previous_output}}` gets the answer
-  before it added to its prompt. An agent that a route chose gets the request as well.
+  before it added to its prompt, and `expected_output` is added too. An agent that a route
+  chose gets the request as well. `planning: no`, `verbose: no` and `output_json: no` turn
+  the setting off; the word turned it on.
+- A condition with `and`, `or`, `not` or brackets around a comparison is false, and a
+  warning says that it cannot be read. Some of them were true. Put quotes around a text that
+  has such a word: `"{{first}} and {{second}}" in {{text}}`.
+- `praisonai-ts workflow --parallel` waits for the steps in `depends_on` and for those that a
+  task or condition names, and hands on their answers. A step does not run when one of its
+  `depends_on` failed.
 - When one of the agents of a `Parallel` fails, the flow goes on with the other answers. It
-  ended without output.
+  ended without output. A function or a `Task` that fails still ends it, unless it has
+  `onError: 'skip'`.
 
 **Servers**
 
@@ -296,9 +346,14 @@ The features that Python had and JavaScript did not. Read
 - The Slack bot needs no `@slack/bolt`. With `agent`, unknown users are refused unless
   you allow them.
 - A2A refuses wrong parameters before the agent runs.
-- `createHttpHandler`, `createExpressHandler` and the others answer a result with a
-  `textStream` as server-sent events. It was JSON: `streaming: false` for that. A body that
-  is not JSON gets status 400, not 500, and so does a message to AgentOS that is not text.
+- `createHttpHandler`, `createExpressHandler`, `createHonoHandler`, `createFastifyHandler`
+  and `createNestHandler` answer a `streamText()` result as server-sent events. It was JSON:
+  `streaming: false` for that. A stream that fails ends with an error event and without
+  `[DONE]`, in the Next.js handlers too. A body that is not JSON gets status 400, not 500,
+  and so does a message to AgentOS that is not text.
+- `createMCPSecurity({ apiKeys })` without a policy asks every HTTP request for one of the
+  keys. An `authenticate` policy decides by itself, as before.
+- `A2A.stop()` cancels the tasks that are still running.
 - `MCPServer` checks the arguments of a tool against its schema: `"5"` becomes `5` where a
   number is asked for, and other values are refused. `start()` without a port talks over
   stdio; it did nothing.
@@ -308,7 +363,12 @@ The features that Python had and JavaScript did not. Read
 
 - Failed commands and unknown subcommands end with an exit code above 0. Several ended
   with 0. `eval accuracy` asks a model to judge.
-- `chat` asks for an answer in markdown, as `run` did.
+- `chat` sends a system message, as `run` did. It asks for markdown only when the answer is
+  shown on a terminal.
+- `true` or `false` right after an on/off option is its value: `--stream false` or
+  `--json=true`. It was part of the question. After `--` everything is text.
+- Instruction files cannot include `.env` files, private keys or credential files with
+  `@path`. A warning names them. `rules: { files: [...] }` still reads what you name there.
 - `run --agent` runs the agent of the file, and ends with 1 when it cannot be read. It was
   ignored.
 - Telemetry is off unless `PRAISONAI_TELEMETRY_ENABLED=true` is set. `telemetry status` says
