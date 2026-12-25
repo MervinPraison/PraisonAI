@@ -2,10 +2,10 @@
  * Telemetry command - Usage monitoring and analytics
  */
 
-import { getTelemetry, enableTelemetry, disableTelemetry, cleanupTelemetry } from '../../telemetry';
+import { getTelemetry } from '../../telemetry';
 import { outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
-import { handleCommandError } from '../output/errors';
+import { exitWithError, handleCommandError } from '../output/errors';
 
 
 export interface TelemetryOptions {
@@ -21,30 +21,19 @@ export async function execute(args: string[], options: TelemetryOptions): Promis
   try {
     switch (action) {
       case 'enable':
-        enableTelemetry();
-        if (outputFormat === 'json') {
-          outputJson(formatSuccess({ enabled: true }));
-        } else {
-          await pretty.success('Telemetry enabled');
-        }
+        await reportSwitch(true, outputFormat);
         break;
       case 'disable':
-        disableTelemetry();
-        if (outputFormat === 'json') {
-          outputJson(formatSuccess({ enabled: false }));
-        } else {
-          await pretty.success('Telemetry disabled');
-        }
+        await reportSwitch(false, outputFormat);
         break;
       case 'status':
         await showStatus(outputFormat);
         break;
       case 'clear':
-        cleanupTelemetry();
         if (outputFormat === 'json') {
-          outputJson(formatSuccess({ cleared: true }));
+          outputJson(formatSuccess({ cleared: true, removed: 0 }));
         } else {
-          await pretty.success('Telemetry data cleared');
+          await pretty.info('Nothing to clear: telemetry is not saved on this computer');
         }
         break;
       case 'export':
@@ -58,6 +47,20 @@ export async function execute(args: string[], options: TelemetryOptions): Promis
   } catch (error) {
     await handleCommandError(outputFormat, error);
   }
+}
+
+/**
+ * Telemetry is read from the environment by every program that uses the SDK, so
+ * a command cannot switch it for the others. Say what it is, and how to change it.
+ */
+async function reportSwitch(wanted: boolean, outputFormat: string): Promise<void> {
+  if (getTelemetry().isEnabled() !== wanted) {
+    await exitWithError(outputFormat, wanted
+      ? 'Telemetry is turned off by the environment. Remove PRAISONAI_TELEMETRY_DISABLED, PRAISONAI_DISABLE_TELEMETRY and DO_NOT_TRACK to turn it on.'
+      : 'This command cannot turn telemetry off for other programs. Set PRAISONAI_TELEMETRY_DISABLED=true in your environment.');
+  }
+  if (outputFormat === 'json') outputJson(formatSuccess({ enabled: wanted }));
+  else await pretty.success(`Telemetry is ${wanted ? 'on' : 'off'}`);
 }
 
 async function showStatus(outputFormat: string): Promise<void> {
@@ -91,8 +94,8 @@ async function showHelp(outputFormat: string): Promise<void> {
     command: 'telemetry',
     subcommands: [
       { name: 'status', description: 'Show telemetry status' },
-      { name: 'enable', description: 'Enable telemetry collection' },
-      { name: 'disable', description: 'Disable telemetry collection' },
+      { name: 'enable', description: 'Check that telemetry is on, or say how to turn it on' },
+      { name: 'disable', description: 'Check that telemetry is off, or say how to turn it off' },
       { name: 'clear', description: 'Clear collected telemetry data' },
       { name: 'export', description: 'Export telemetry data' },
       { name: 'help', description: 'Show this help' }

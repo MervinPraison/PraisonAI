@@ -12,7 +12,8 @@ const mockStreamResponse = {
     const chunks = [
       { choices: [{ delta: { content: 'Mock ' } }] },
       { choices: [{ delta: { content: 'stream ' } }] },
-      { choices: [{ delta: { content: 'response' } }] }
+      { choices: [{ delta: { content: 'response' } }] },
+      { choices: [{ delta: {}, finish_reason: 'stop' }] }
     ];
     let index = 0;
     return {

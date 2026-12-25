@@ -607,6 +607,8 @@ def test_litellm_chat_stream_emits_tracked_delta_events(monkeypatch):
 
     fake_litellm = types.SimpleNamespace(set_verbose=False)
     monkeypatch.setitem(sys.modules, "litellm", fake_litellm)
+    # The fake has no model data, and the empty answer would stay cached for later tests.
+    monkeypatch.setattr("praisonaiagents.context.budgeter._bundled_model_cost", dict)
     monkeypatch.setattr(LLM, "_litellm_module", fake_litellm)
     monkeypatch.setattr(LLM, "_litellm_configured", True)
     monkeypatch.setattr(LLM, "_logging_configured", True)

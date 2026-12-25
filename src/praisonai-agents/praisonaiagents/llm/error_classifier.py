@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Dict, Tuple, List, Optional
 
+from ..errors import is_hook_failure, mark_hook_failure  # noqa: F401  (also imported from here)
+
 __all__ = [
     "ErrorCategory",
     "LLMErrorClassification", 
@@ -58,6 +60,12 @@ class LLMErrorClassification:
     user_message: str             # Human-readable hint for the end user
 
 
+def _in_order(*parts: str) -> str:
+    """``first.*second.*...`` as a pattern that finds each part once per line, so long text is read once."""
+    found = "".join(rf"(?=(.*?{part}))\{i}" for i, part in enumerate(parts[:-1], 1))
+    return rf"(?m)^{found}.*{parts[-1]}"
+
+
 # Error patterns for classification (case-insensitive)
 _ERROR_PATTERNS: Dict[ErrorCategory, List[str]] = {
     ErrorCategory.RATE_LIMIT: [
@@ -88,25 +96,25 @@ _ERROR_PATTERNS: Dict[ErrorCategory, List[str]] = {
         r"401", 
         r"403",
         r"invalid.?api.?key",
-        r"api.?key.*invalid",
+        _in_order("api.?key", "invalid"),
         r"permission.?denied", 
         r"access.?denied",
         r"forbidden",
         r"unauthorized",
         r"invalid.?token",
-        r"expired.*token",
+        _in_order("expired", "token"),
     ],
     
     ErrorCategory.INVALID_REQUEST: [
-        r"invalid.*request",
+        _in_order("invalid", "request"),
         r"bad.?request",
         r"400",
         r"malformed",
-        r"invalid.*parameter",
-        r"unsupported.*model",
-        r"model.*not.*found",
-        r"validation.*error",
-        r"schema.*error",
+        _in_order("invalid", "parameter"),
+        _in_order("unsupported", "model"),
+        _in_order("model", "not", "found"),
+        _in_order("validation", "error"),
+        _in_order("schema", "error"),
     ],
     
     ErrorCategory.TRANSIENT: [
@@ -117,9 +125,9 @@ _ERROR_PATTERNS: Dict[ErrorCategory, List[str]] = {
         r"bad.?gateway", 
         r"service.?unavailable",
         r"gateway.?timeout",
-        r"connection.*error",
-        r"network.*error",
-        r"temporary.*unavailable",
+        _in_order("connection", "error"),
+        _in_order("network", "error"),
+        _in_order("temporary", "unavailable"),
         r"server.?overload",
         r"retry.?after",
     ],
@@ -132,28 +140,6 @@ def is_shutdown_error(error: object) -> bool:
     Retrying fails the same way, and it is not a model failure worth a panel.
     """
     return "cannot schedule new futures after" in str(error)
-
-
-def mark_hook_failure(error: BaseException) -> None:
-    """Record that a user's model hook raised ``error``, not the provider.
-
-    Sending the paid request again cannot help, whatever the error's type or text.
-    """
-    try:
-        error._praisonai_hook_failed = True
-    except (AttributeError, TypeError):  # a type that refuses new attributes
-        pass
-
-
-def is_hook_failure(error: Optional[BaseException]) -> bool:
-    """True if ``error``, or an error it replaced, was raised by a model hook."""
-    seen = set()
-    while error is not None and id(error) not in seen:
-        if getattr(error, "_praisonai_hook_failed", False):
-            return True
-        seen.add(id(error))
-        error = error.__cause__ or (None if error.__suppress_context__ else error.__context__)
-    return False
 
 
 def is_unverified_stream_error(exc: BaseException) -> bool:
@@ -907,6 +893,12 @@ def extract_retry_after(
             retry_after = headers.get("retry-after") or headers.get("Retry-After")
         except (AttributeError, TypeError):
             retry_after = None
+        try:
+            seconds = float(headers.get("retry-after-ms")) / 1000  # OpenAI's, and more exact
+            if math.isfinite(seconds) and seconds >= 0:
+                retry_after = seconds
+        except (AttributeError, TypeError, ValueError):
+            pass
         if retry_after is not None:
             try:
                 delay = float(retry_after)

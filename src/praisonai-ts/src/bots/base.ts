@@ -27,6 +27,7 @@
  */
 
 import { PlatformCapabilities } from './protocols';
+import { timerDelay } from '../utils/timers';
 
 // ============================================================================
 // Error taxonomy
@@ -656,6 +657,6 @@ export abstract class BasePlatformAdapter {
 
   /** Wait `seconds` (Python `asyncio.sleep`). Overridable for tests. */
   protected sleep(seconds: number): Promise<void> {
-    return new Promise((resolve) => setTimeout(resolve, seconds * 1000));
+    return new Promise((resolve) => setTimeout(resolve, timerDelay(seconds * 1000)));
   }
 }

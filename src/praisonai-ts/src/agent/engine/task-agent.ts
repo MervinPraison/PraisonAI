@@ -10,6 +10,7 @@
  * this.
  */
 
+import { Agent } from '../simple';
 import type { Task } from '../types';
 
 /** Builds an agent from constructor options; injectable so tests need no LLM. */
@@ -26,11 +27,8 @@ export interface ResolveAgentOptions {
     createAgent?: AgentFactory;
 }
 
-/** The `Agent` constructor, required lazily so this module has no import cycle. */
 function defaultAgentFactory(options: Record<string, unknown>): unknown {
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const { Agent } = require('../simple') as { Agent: new (o: Record<string, unknown>) => unknown };
-    return new Agent(options);
+    return new Agent(options as unknown as ConstructorParameters<typeof Agent>[0]);
 }
 
 /** The constructor options `agentConfig` resolves to, before the agent is built. */

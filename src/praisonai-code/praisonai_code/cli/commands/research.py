@@ -22,7 +22,7 @@ def research_main(
     
     Examples:
         praisonai research "What are the latest AI trends?"
-        praisonai research --model gpt-4o "Analyze market data"
+        praisonai research --model gpt-5.6-sol "Analyze market data"
     """
     from praisonai_code._wrapper_bridge import run_wrapper_command
     

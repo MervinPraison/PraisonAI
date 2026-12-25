@@ -510,7 +510,7 @@ class LearnManager:
         
         Args:
             messages: Conversation messages (list of {"role": ..., "content": ...})
-            llm: Optional LLM model to use for extraction (defaults to gpt-4o-mini)
+            llm: Optional LLM model to use for extraction (defaults to gpt-6-luna)
             
         Returns:
             Dictionary with extracted learnings:

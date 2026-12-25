@@ -1,79 +1,51 @@
 /**
- * Pretty output formatting for CLI
- * Uses optional dependencies (chalk, boxen, ora) with fallbacks
+ * Pretty output formatting for CLI. Colours are plain ANSI codes, so nothing
+ * has to be installed or loaded for them.
  */
 
-import { tryLoadOptional } from '../runtime/lazy';
+const CODES = {
+  green: [32, 39], red: [31, 39], yellow: [33, 39], blue: [34, 39], cyan: [36, 39], gray: [90, 39], bold: [1, 22],
+} as const;
 
-type ChalkInstance = {
-  green: (s: string) => string;
-  red: (s: string) => string;
-  yellow: (s: string) => string;
-  blue: (s: string) => string;
-  cyan: (s: string) => string;
-  gray: (s: string) => string;
-  bold: (s: string) => string;
-};
-
-let chalkInstance: ChalkInstance | null = null;
-let chalkLoaded = false;
-
-async function getChalk(): Promise<ChalkInstance | null> {
-  if (chalkLoaded) return chalkInstance;
-  chalkLoaded = true;
-  
-  try {
-    const chalk = await tryLoadOptional<{ default: ChalkInstance }>('chalk');
-    chalkInstance = chalk?.default || null;
-  } catch {
-    chalkInstance = null;
-  }
-  return chalkInstance;
+/** Colour a terminal, not a file or a pipe. NO_COLOR and FORCE_COLOR decide first. */
+function useColor(stream: { isTTY?: boolean }): boolean {
+  const { NO_COLOR, FORCE_COLOR, TERM } = process.env;
+  if (NO_COLOR) return false;
+  if (FORCE_COLOR !== undefined) return FORCE_COLOR !== '0' && FORCE_COLOR !== 'false';
+  return stream.isTTY === true && TERM !== 'dumb';
 }
 
-// Fallback functions when chalk is not available
-const noColor = (s: string) => s;
+function paint(color: keyof typeof CODES, text: string, stream: { isTTY?: boolean } = process.stdout): string {
+  const [open, close] = CODES[color];
+  return useColor(stream) ? `\x1b[${open}m${text}\x1b[${close}m` : text;
+}
 
 export async function success(message: string): Promise<void> {
-  const chalk = await getChalk();
-  const prefix = chalk ? chalk.green('✓') : '✓';
-  console.log(`${prefix} ${message}`);
+  console.log(`${paint('green', '✓')} ${message}`);
 }
 
 export async function error(message: string): Promise<void> {
-  const chalk = await getChalk();
-  const prefix = chalk ? chalk.red('✗') : '✗';
-  console.error(`${prefix} ${message}`);
+  console.error(`${paint('red', '✗', process.stderr)} ${message}`);
 }
 
 export async function warn(message: string): Promise<void> {
-  const chalk = await getChalk();
-  const prefix = chalk ? chalk.yellow('⚠') : '⚠';
-  console.warn(`${prefix} ${message}`);
+  console.warn(`${paint('yellow', '⚠', process.stderr)} ${message}`);
 }
 
 export async function info(message: string): Promise<void> {
-  const chalk = await getChalk();
-  const prefix = chalk ? chalk.blue('ℹ') : 'ℹ';
-  console.log(`${prefix} ${message}`);
+  console.log(`${paint('blue', 'ℹ')} ${message}`);
 }
 
 export async function heading(message: string): Promise<void> {
-  const chalk = await getChalk();
-  const text = chalk ? chalk.bold(message) : message;
-  console.log(`\n${text}\n`);
+  console.log(`\n${paint('bold', message)}\n`);
 }
 
 export async function dim(message: string): Promise<void> {
-  const chalk = await getChalk();
-  const text = chalk ? chalk.gray(message) : message;
-  console.log(text);
+  console.log(paint('gray', message));
 }
 
 export async function highlight(message: string): Promise<void> {
-  const chalk = await getChalk();
-  const text = chalk ? chalk.cyan(message) : message;
-  console.log(text);
+  console.log(paint('cyan', message));
 }
 
 export function plain(message: string): void {
@@ -85,7 +57,7 @@ export function newline(): void {
 }
 
 /**
- * Print a table (simple ASCII fallback)
+ * Print a table
  */
 export function table(headers: string[], rows: string[][]): void {
   // Calculate column widths
@@ -110,11 +82,9 @@ export function table(headers: string[], rows: string[][]): void {
  * Print a key-value list
  */
 export async function keyValue(items: Record<string, string | number | boolean>): Promise<void> {
-  const chalk = await getChalk();
   const maxKeyLen = Math.max(...Object.keys(items).map(k => k.length));
   
   for (const [key, value] of Object.entries(items)) {
-    const keyStr = chalk ? chalk.cyan(key.padEnd(maxKeyLen)) : key.padEnd(maxKeyLen);
-    console.log(`  ${keyStr}  ${value}`);
+    console.log(`  ${paint('cyan', key.padEnd(maxKeyLen))}  ${value}`);
   }
 }

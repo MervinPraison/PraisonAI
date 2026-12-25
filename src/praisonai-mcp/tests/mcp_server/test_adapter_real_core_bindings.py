@@ -169,7 +169,7 @@ def _bind_ok(module: str, attr: str, **kwargs):
     "attr,kwargs",
     [
         ("transcribe", {"audio": "x", "model": "whisper-1", "language": None}),
-        ("speech", {"text": "hi", "model": "tts-1", "voice": "alloy"}),
+        ("speech", {"text": "hi", "voice": "alloy"}),
         ("apply_guardrail", {"content": "x", "guardrail_name": "default"}),
         ("ocr", {"document": "x", "model": "gpt-4o"}),
         ("a2a_send", {"target_agent": "url", "message": "hi"}),
@@ -182,6 +182,37 @@ def _bind_ok(module: str, attr: str, **kwargs):
 def test_wrapper_capability_kwargs_bind_to_real_callable(attr, kwargs):
     pytest.importorskip("praisonai")
     _bind_ok("praisonai.capabilities", attr, **kwargs)
+
+
+def test_default_models_reach_the_capability(isolated_registry, monkeypatch):
+    """OCR needs an OCR model; the research agent and assistants use the SDK default."""
+    import praisonaiagents
+    from praisonai_mcp.mcp_server.adapters import agents, extended_capabilities
+
+    calls = {}
+    monkeypatch.setattr(
+        extended_capabilities, "_cap",
+        lambda name: lambda **kwargs: calls.setdefault(name, kwargs),
+    )
+
+    class _Agent:
+        def __init__(self, **kwargs):
+            calls["agent"] = kwargs
+
+        def start(self, prompt):
+            return "ok"
+
+    monkeypatch.setattr(praisonaiagents, "Agent", _Agent)
+    extended_capabilities.register_extended_capability_tools()
+    agents.register_agent_tools()
+
+    _tool(isolated_registry, "praisonai.ocr")(image_path="https://example.com/a.png")
+    _tool(isolated_registry, "praisonai.assistants.create")(name="n", instructions="i")
+    assert _tool(isolated_registry, "praisonai.research.run")(topic="t") == "ok"
+
+    assert calls["ocr"]["model"] == "mistral/mistral-ocr-latest"
+    assert calls["assistant_create"]["model"] == "gpt-6-luna"
+    assert calls["agent"]["llm"] == "gpt-6-luna"
 
 
 def test_generators_signatures_accept_adapter_args():

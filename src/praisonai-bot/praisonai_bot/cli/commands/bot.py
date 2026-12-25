@@ -280,7 +280,7 @@ def bot_telegram(
     thinking: Optional[str] = typer.Option(None, "--thinking", help="Thinking mode (off, minimal, low, medium, high)"),
     tts: bool = typer.Option(False, "--tts", help="Enable TTS tool for text-to-speech"),
     tts_voice: str = typer.Option("alloy", "--tts-voice", help="TTS voice (alloy, echo, fable, onyx, nova, shimmer)"),
-    tts_model: Optional[str] = typer.Option(None, "--tts-model", help="TTS model (default: openai/tts-1)"),
+    tts_model: Optional[str] = typer.Option(None, "--tts-model", help="TTS model (default: openai/gpt-audio-1.5)"),
     auto_tts: bool = typer.Option(False, "--auto-tts", help="Auto-convert all responses to speech"),
     stt: bool = typer.Option(False, "--stt", help="Enable STT tool for speech-to-text"),
     stt_model: Optional[str] = typer.Option(None, "--stt-model", help="STT model (default: openai/gpt-transcribe)"),
@@ -361,7 +361,7 @@ def bot_discord(
     thinking: Optional[str] = typer.Option(None, "--thinking", help="Thinking mode (off, minimal, low, medium, high)"),
     tts: bool = typer.Option(False, "--tts", help="Enable TTS tool for text-to-speech"),
     tts_voice: str = typer.Option("alloy", "--tts-voice", help="TTS voice (alloy, echo, fable, onyx, nova, shimmer)"),
-    tts_model: Optional[str] = typer.Option(None, "--tts-model", help="TTS model (default: openai/tts-1)"),
+    tts_model: Optional[str] = typer.Option(None, "--tts-model", help="TTS model (default: openai/gpt-audio-1.5)"),
     auto_tts: bool = typer.Option(False, "--auto-tts", help="Auto-convert all responses to speech"),
     stt: bool = typer.Option(False, "--stt", help="Enable STT tool for speech-to-text"),
     stt_model: Optional[str] = typer.Option(None, "--stt-model", help="STT model (default: openai/gpt-transcribe)"),
@@ -439,7 +439,7 @@ def bot_slack(
     thinking: Optional[str] = typer.Option(None, "--thinking", help="Thinking mode (off, minimal, low, medium, high)"),
     tts: bool = typer.Option(False, "--tts", help="Enable TTS tool for text-to-speech"),
     tts_voice: str = typer.Option("alloy", "--tts-voice", help="TTS voice (alloy, echo, fable, onyx, nova, shimmer)"),
-    tts_model: Optional[str] = typer.Option(None, "--tts-model", help="TTS model (default: openai/tts-1)"),
+    tts_model: Optional[str] = typer.Option(None, "--tts-model", help="TTS model (default: openai/gpt-audio-1.5)"),
     auto_tts: bool = typer.Option(False, "--auto-tts", help="Auto-convert all responses to speech"),
     stt: bool = typer.Option(False, "--stt", help="Enable STT tool for speech-to-text"),
     stt_model: Optional[str] = typer.Option(None, "--stt-model", help="STT model (default: openai/gpt-transcribe)"),
@@ -515,7 +515,7 @@ def bot_whatsapp(
     thinking: Optional[str] = typer.Option(None, "--thinking", help="Thinking mode (off, minimal, low, medium, high)"),
     tts: bool = typer.Option(False, "--tts", help="Enable TTS tool for text-to-speech"),
     tts_voice: str = typer.Option("alloy", "--tts-voice", help="TTS voice (alloy, echo, fable, onyx, nova, shimmer)"),
-    tts_model: Optional[str] = typer.Option(None, "--tts-model", help="TTS model (default: openai/tts-1)"),
+    tts_model: Optional[str] = typer.Option(None, "--tts-model", help="TTS model (default: openai/gpt-audio-1.5)"),
     auto_tts: bool = typer.Option(False, "--auto-tts", help="Auto-convert all responses to speech"),
     stt: bool = typer.Option(False, "--stt", help="Enable STT tool for speech-to-text"),
     stt_model: Optional[str] = typer.Option(None, "--stt-model", help="STT model (default: openai/gpt-transcribe)"),
@@ -955,7 +955,7 @@ Start a bot on any platform with: praisonai bot <platform>
 [bold]Examples:[/bold]
   praisonai bot telegram --token $TELEGRAM_BOT_TOKEN
   praisonai bot slack --agent agents.yaml --browser --web
-  praisonai bot discord --tools DuckDuckGoTool --memory --model gpt-4o
+  praisonai bot discord --tools DuckDuckGoTool --memory --model gpt-6-luna
   praisonai bot whatsapp --token $WHATSAPP_ACCESS_TOKEN --phone-id $WHATSAPP_PHONE_NUMBER_ID
   praisonai bot whatsapp --mode web
   praisonai bot linear --token $LINEAR_OAUTH_TOKEN --signing-secret $LINEAR_WEBHOOK_SECRET

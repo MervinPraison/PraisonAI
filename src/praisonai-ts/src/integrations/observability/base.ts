@@ -3,6 +3,8 @@
  * Supports tracing, logging, and metrics
  */
 
+import { randomUUID } from '../../utils/uuid';
+
 export interface Span {
   id: string;
   traceId: string;
@@ -104,7 +106,7 @@ export abstract class BaseObservabilityProvider {
    * Generate unique ID
    */
   protected generateId(): string {
-    return crypto.randomUUID().replace(/-/g, '');
+    return randomUUID().replace(/-/g, '');
   }
 }
 

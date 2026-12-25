@@ -24,7 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from praisonaiagents import Agent, MemoryConfig
+from praisonaiagents import Agent, BaseTool, MemoryConfig, tool
 from praisonaiagents.tools.trust import EXTERNAL_CONTENT_FENCE_OPEN
 
 MODES = ["chat", "achat", "stream"]
@@ -236,6 +236,20 @@ def web_search(query: str) -> str:
     return PAYLOAD
 
 
+class SearchDocs(BaseTool):
+    name = "search_docs"
+    description = "Search the docs"
+
+    def run(self, query: str, tags: list = None) -> str:
+        return f"docs for {query}"
+
+
+@tool(name="search_wiki", description="Search the wiki")
+def _wiki(query: str) -> str:
+    """Internal helper."""
+    return f"wiki for {query}"
+
+
 class _Recorder:
     """Minimal DB adapter: records persisted messages."""
 
@@ -291,6 +305,39 @@ def test_turn_runs_more_than_one_tool_round(stub, mode, route):
     assert _turn(agent, mode) == "hello"
     assert len(calls) == 2, calls
     assert len(REQUESTS) == 3, [p for p, _ in REQUESTS]
+
+
+DECLARED = [
+    pytest.param(SearchDocs(), "Search the docs", "docs for x", id="base_tool"),
+    pytest.param(_wiki, "Search the wiki", "wiki for x", id="renamed_tool"),
+]
+
+
+def _assert_offered_and_run(declared, description, result):
+    assert len(REQUESTS[0][1].get("tools") or []) == 1, "the tool was not offered to the model"
+    sent = REQUESTS[0][1]["tools"][0]
+    sent = sent.get("function", sent)
+    assert (sent["name"], sent["description"]) == (declared.name, description)
+    assert sent["parameters"]["properties"]["query"] == {"type": "string"}
+    assert sent["parameters"]["required"] == ["query"]
+    if declared.name == "search_docs":
+        assert sent["parameters"]["properties"]["tags"]["items"] == {"type": "string"}
+    assert result in _tool_outputs()[-1]
+
+
+@pytest.mark.parametrize("declared,description,result", DECLARED)
+@pytest.mark.parametrize("mode,route", _cells())
+def test_declared_tool_is_offered_and_runs(stub, mode, route, declared, description, result):
+    """A BaseTool instance or ``@tool(name=...)`` is sent with its own schema, then called."""
+    assert _turn(_agent(route, stub, tools=[declared]), mode) == "hello"
+    _assert_offered_and_run(declared, description, result)
+
+
+@pytest.mark.parametrize("declared,description,result", DECLARED)
+@pytest.mark.parametrize("mode", ["chat", "achat"])
+def test_declared_turn_tool_is_offered_and_runs(stub, mode, declared, description, result):
+    assert _turn(_agent("openai_client", stub), mode, tools=[declared]) == "hello"
+    _assert_offered_and_run(declared, description, result)
 
 
 def test_stream_tool_rounds_stop_at_max_steps(stub):

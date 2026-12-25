@@ -6,6 +6,8 @@
 
 import type { ToolMetadata, PraisonTool, ToolExecutionContext, ToolParameterSchema } from '../registry/types';
 import { getToolsRegistry } from '../registry/registry';
+import { toToolParameters } from '../../schema/to-json-schema';
+import { nodeRequire } from '../../utils/node-require';
 
 export interface CustomToolConfig<TInput = unknown, TOutput = unknown> {
   /** Unique tool identifier */
@@ -14,14 +16,19 @@ export interface CustomToolConfig<TInput = unknown, TOutput = unknown> {
   name: string;
   /** Tool description (used by LLM) */
   description: string;
-  /** Parameter schema */
-  parameters?: ToolParameterSchema;
+  /** Parameter schema: JSON Schema, or a zod schema (zod 3 or 4) */
+  parameters?: ToolParameterSchema | any;
   /** Execute function */
   execute: (input: TInput, context?: ToolExecutionContext) => Promise<TOutput> | TOutput;
   /** Tags for categorization */
   tags?: string[];
   /** Documentation slug */
   docsSlug?: string;
+}
+
+function parametersOf(config: { name: string; parameters?: any }): ToolParameterSchema {
+  if (!config.parameters) return { type: 'object', properties: {} };
+  return toToolParameters(config.parameters, `Tool '${config.name}'`);
 }
 
 /**
@@ -51,7 +58,7 @@ export function registerCustomTool<TInput = unknown, TOutput = unknown>(
   const tool: PraisonTool<TInput, TOutput> = {
     name: config.name,
     description: config.description,
-    parameters: config.parameters || { type: 'object', properties: {} },
+    parameters: parametersOf(config),
     execute: async (input: TInput, context?: ToolExecutionContext): Promise<TOutput> => {
       return config.execute(input, context);
     },
@@ -73,7 +80,7 @@ export function createCustomTool<TInput = unknown, TOutput = unknown>(
   return {
     name: config.name,
     description: config.description,
-    parameters: config.parameters || { type: 'object', properties: {} },
+    parameters: parametersOf(config),
     execute: async (input: TInput, context?: ToolExecutionContext): Promise<TOutput> => {
       return config.execute(input, context);
     },
@@ -146,7 +153,7 @@ export async function registerLocalTool(
 ): Promise<PraisonTool<unknown, unknown>> {
   try {
     // Resolve the path
-    const resolvedPath = require.resolve(filePath, { paths: [process.cwd()] });
+    const resolvedPath = nodeRequire().resolve(filePath, { paths: [process.cwd()] });
     const pkg = await import(resolvedPath);
     
     const toolExport = toolName 

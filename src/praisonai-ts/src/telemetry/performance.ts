@@ -5,6 +5,7 @@
  */
 
 import { randomUUID } from '../utils/uuid';
+import { timerDelay } from '../utils/timers';
 
 /**
  * Metric types
@@ -265,7 +266,8 @@ export class PerformanceMonitor {
         this.intervalHandle = setInterval(() => {
             this.gauge('memory_heap_used', process.memoryUsage?.().heapUsed ?? 0);
             this.gauge('memory_heap_total', process.memoryUsage?.().heapTotal ?? 0);
-        }, this.config.collectInterval);
+        }, timerDelay(this.config.collectInterval));
+        this.intervalHandle.unref?.();
     }
 
     /**

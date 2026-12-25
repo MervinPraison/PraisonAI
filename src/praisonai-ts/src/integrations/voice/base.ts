@@ -3,7 +3,9 @@
  * Matches mastra's MastraVoice pattern
  */
 
+import { chatAudioBytes, chatAudioRequest, defaultSpeechModel } from '../../ai/chat-audio';
 import { transcriptionLanguageField } from '../../ai/speech';
+import { setHidden } from '../../utils/hidden';
 
 export interface VoiceConfig {
   apiKey?: string;
@@ -35,12 +37,12 @@ export interface Speaker {
  */
 export abstract class BaseVoiceProvider {
   readonly name: string;
-  protected apiKey?: string;
+  protected apiKey!: string | undefined;
   protected defaultVoice?: string;
 
   constructor(config: VoiceConfig & { name?: string }) {
     this.name = config.name || 'VoiceProvider';
-    this.apiKey = config.apiKey;
+    setHidden(this, { apiKey: config.apiKey });
     this.defaultVoice = config.voice;
   }
 
@@ -83,19 +85,16 @@ export class OpenAIVoiceProvider extends BaseVoiceProvider {
       throw new Error('OpenAI API key required for TTS');
     }
 
-    const response = await fetch(`${this.baseUrl}/audio/speech`, {
+    const response = await fetch(`${this.baseUrl}/chat/completions`, {
       method: 'POST',
       headers: {
         'Authorization': `Bearer ${this.apiKey}`,
         'Content-Type': 'application/json'
       },
-      body: JSON.stringify({
-        model: 'tts-1',
-        input: text,
-        voice: options?.voice || this.defaultVoice,
-        speed: options?.speed || 1.0,
-        response_format: options?.format || 'mp3'
-      })
+      body: JSON.stringify(chatAudioRequest(defaultSpeechModel(this.baseUrl), text, {
+        ...options,
+        voice: options?.voice || this.defaultVoice
+      }))
     });
 
     if (!response.ok) {
@@ -103,8 +102,7 @@ export class OpenAIVoiceProvider extends BaseVoiceProvider {
       throw new Error(`OpenAI TTS error: ${response.status} - ${error}`);
     }
 
-    const arrayBuffer = await response.arrayBuffer();
-    return Buffer.from(arrayBuffer);
+    return Buffer.from(chatAudioBytes(await response.json(), text));
   }
 
   async listen(audio: Buffer | ReadableStream, options?: ListenOptions): Promise<string> {

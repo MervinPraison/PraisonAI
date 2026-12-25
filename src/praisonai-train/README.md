@@ -540,7 +540,7 @@ Build and quality-check instruction datasets, protocol-driven and YAML-configura
 ```bash
 # Synthesize from a teacher LLM (recipe + diversity axes, JSON mode, dedup, resumable offsets)
 praisonai-train generate --config generate.yaml
-praisonai-train generate -r tamil -d gpt-4o -n 1000 -o data/tamil.jsonl
+praisonai-train generate -r tamil -d gpt-6-luna -n 1000 -o data/tamil.jsonl
 
 # Quality-check / filter (dedup, boilerplate & refusal, script purity, diversity metrics)
 praisonai-train validate data/tamil.jsonl --out data/clean.jsonl

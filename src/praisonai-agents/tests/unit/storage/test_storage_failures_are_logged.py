@@ -2,16 +2,13 @@
 are logged at debug, and best-effort clean-up of files only swallows OSError.
 """
 import logging
-import sys
-from pathlib import Path
 
 import pytest
 
 import praisonaiagents.storage.base as base
 import praisonaiagents.storage.sqlite as sq
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from test_silent_except_ratchet import _silent_handlers  # noqa: E402
+from ..test_silent_except_ratchet import _silent_handlers
 
 
 def test_storage_has_no_silent_broad_handlers():

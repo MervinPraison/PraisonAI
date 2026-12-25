@@ -28,6 +28,7 @@
  */
 
 import { randomUUID } from '../utils/uuid';
+import { timerDelay } from '../utils/timers';
 
 /**
  * Hook event types - matching Python HooksManager + industry standard additions
@@ -236,7 +237,7 @@ export class HooksManager {
             return await Promise.race([
                 promise,
                 new Promise<T>((_, reject) => {
-                    timer = setTimeout(() => reject(new Error(`Hook timeout after ${timeout}ms`)), timeout);
+                    timer = setTimeout(() => reject(new Error(`Hook timeout after ${timeout}ms`)), timerDelay(timeout));
                 }),
             ]);
         } finally {

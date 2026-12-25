@@ -1,13 +1,13 @@
 """
-Basic example of using OpenAI GPT-4 with PraisonAI
+Basic example of using OpenAI GPT-6 Luna with PraisonAI
 """
 
 from praisonaiagents import Agent
 
-# Initialize Agent with OpenAI GPT-4
+# Initialize Agent with OpenAI GPT-6 Luna
 agent = Agent(
     instructions="You are a helpful assistant",
-    model="openai/gpt-4o-mini",
+    model="openai/gpt-6-luna",
 )
 
 # Example conversation

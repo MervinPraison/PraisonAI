@@ -43,6 +43,41 @@ def test_classifier_string_false_is_a_denial(monkeypatch):
     assert result["reason"] == "user declined"  # parsed, not the error fallback
 
 
+@pytest.mark.parametrize(("model", "expected"), [
+    ("gpt-6-luna", {"temperature": 0, "max_completion_tokens": 300, "reasoning_effort": "none"}),
+    ("gpt-5.4", {"max_completion_tokens": 4000}),
+    ("openai/gpt-6.2-sol", {"max_completion_tokens": 4000}),
+    ("gpt-4o-mini", {"temperature": 0, "max_tokens": 300}),
+    ("my-local-model", {"temperature": 0, "max_tokens": 300}),
+])
+def test_classifier_request_fits_the_model(monkeypatch, model, expected):
+    sent = {}
+
+    def create(**kwargs):
+        sent.update(kwargs)
+        message = SimpleNamespace(content='{"approved": true, "reason": "ok"}')
+        return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    monkeypatch.setattr("openai.OpenAI", lambda **kwargs: client)
+    monkeypatch.delenv("APPROVAL_LLM_MODEL", raising=False)
+    monkeypatch.setattr(
+        "praisonai_bot._code_bridge.import_code_module",
+        lambda name: SimpleNamespace(
+            resolve_llm_endpoint=lambda: SimpleNamespace(
+                api_key="test", base_url="http://127.0.0.1", model=model
+            )
+        ),
+    )
+
+    result = asyncio.run(classify_with_llm("yes, but use ~/x", "write_file", {"path": "a"}))
+
+    assert result["approved"] is True
+    assert sent.pop("model") == model
+    sent.pop("messages")
+    assert sent == expected
+
+
 def _load_copy(module, name):
     spec = importlib.util.spec_from_file_location(name, module.__file__)
     copy = importlib.util.module_from_spec(spec)

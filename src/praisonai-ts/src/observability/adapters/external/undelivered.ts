@@ -19,10 +19,12 @@ import type {
   SpanContext,
   SpanKind,
   SpanStatus,
+  TraceData,
   AttributionContext,
   ObservabilityToolConfig
 } from '../../types';
 import { MemoryObservabilityAdapter } from '../memory';
+import { setHidden } from '../../../utils/hidden';
 
 /** Emitted on construction and on flush() so the deception is visible at runtime. */
 export const UNDELIVERED_WARNING_PREFIX = '[OBSERVABILITY]';
@@ -42,12 +44,12 @@ export abstract class UndeliveredObservabilityAdapter implements ObservabilityAd
   readonly delivers: boolean = false;
 
   protected memory = new MemoryObservabilityAdapter();
-  protected config: ObservabilityToolConfig;
+  protected config!: ObservabilityToolConfig;
   private warned = false;
 
   constructor(vendor: string, config?: ObservabilityToolConfig) {
     this.name = vendor;
-    this.config = config || { name: vendor };
+    setHidden(this, { config: config || { name: vendor } });
     this.warnNotDelivered();
   }
 
@@ -85,6 +87,11 @@ export abstract class UndeliveredObservabilityAdapter implements ObservabilityAd
 
   endSpan(spanId: string, status?: SpanStatus, attributes?: Record<string, unknown>): void {
     this.memory.endSpan(spanId, status, attributes);
+  }
+
+  /** The traces recorded so far, to read or send yourself. */
+  getAllTraces(): TraceData[] {
+    return this.memory.getAllTraces();
   }
 
   addEvent(spanId: string, name: string, attributes?: Record<string, unknown>): void {

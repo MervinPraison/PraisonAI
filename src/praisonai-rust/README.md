@@ -36,12 +36,16 @@ The model is `gpt-6-luna` unless set with `.model("...")`.
 ## Features
 
 - **Agents**: tool loop, conversation memory, streaming, typed errors
-- **OpenAI-compatible models**: OpenAI, Ollama or any gateway, through `.base_url(..)` or `OPENAI_BASE_URL`. Only OpenAI itself needs a key. Other APIs: implement `LlmProvider`
+- **Models**: OpenAI (Responses API), and Claude and Gemini through their own APIs, chosen by the model name. Ollama or any gateway (Chat Completions) through `.base_url(..)` or `OPENAI_BASE_URL`, without a key if the server needs none. Other APIs: implement `LlmProvider`
+- **JSON answers**: checked against a schema
 - **Tools**: the `#[tool]` macro, the `Tool` trait, and tools of MCP servers
 - **Reliability**: timeouts and retries for model calls, failover between models, tool timeouts, panics of tools contained
 - **Controls**: hooks, policies, guardrails, approval of tool calls. They deny when they cannot decide
 - **Workflows**: `AgentTeam` and `AgentFlow`, handoffs
 - **Sessions**: conversations saved to disk, in the format of the Python SDK
+
+Upgrading from 0.4? The [changelog](https://github.com/MervinPraison/PraisonAI/blob/main/src/praisonai-rust/CHANGELOG.md)
+lists what changes for you.
 
 Some modules hold only types that mirror the Python SDK. Functions there return
 `Error::Unsupported` instead of an invented result. [PARITY.md](https://github.com/MervinPraison/PraisonAI/blob/main/src/praisonai-rust/PARITY.md)
@@ -88,7 +92,8 @@ transaction to prevent that.
 ## Answers as JSON
 
 `execute_structured` returns the answer as a Rust value. The answer is checked
-against the schema, whether or not the model's API enforces it:
+against the schema, whether or not the model's API enforces it. This example
+also needs the `serde_json` crate:
 
 ```rust,no_run
 use praisonai::{Agent, OutputSchema};
@@ -172,16 +177,40 @@ only HTTP/2 need this too.
 ## Other models, failover and tests
 
 The model name picks the API. `.model("anthropic/claude-opus-5-6")` uses
-Anthropic's with `ANTHROPIC_API_KEY`, `.model("gemini/gemini-3.5-flash")` uses
+Anthropic's with `ANTHROPIC_API_KEY`, `.model("gemini/gemini-3.8-flash")` uses
 Google's with `GOOGLE_API_KEY` or `GEMINI_API_KEY`, and any other name uses
 OpenAI's. With a base URL set, also by `OPENAI_BASE_URL`, every model is asked
 for at that OpenAI-compatible server.
+
+OpenAI's own models use its Responses API, so they can reason and use tools in the
+same request. Each request holds the whole conversation and is sent with
+`store: false`, so OpenAI does not save it for later requests. By default it still
+keeps logs to detect abuse, for up to 30 days. A restricted API key needs write
+permission for Responses (`api.responses.write`).
+
+`gpt-6-luna` reasons beside tools too, at its default effort (`medium`), as in the
+Python SDK. Earlier versions of this crate turned that off, which at OpenAI now
+happens only if you set a temperature. An `OpenAiProvider`, which uses Chat
+Completions, still does so beside tools. Reasoning takes longer and uses more
+tokens, which count towards `max_tokens`: a small limit can be used up before there
+is any text. The run then ends with the finish reason `length` and an empty text.
+`.reasoning_effort("none")` turns reasoning off.
+
+The reasoning that goes back with a tool call is encrypted and can be long. It
+counts towards the limits of a `context_config`, so older messages are dropped
+sooner, and a very small window can be too small.
+
+Other servers get Chat Completions. So do OpenAI's models not known to have that
+API (`gpt-5-search-api`, audio models), and requests with a `max_tokens` below 16.
+`llm::provider_for(config)` applies this rule. To choose the API yourself, give
+the agent an `OpenAiProvider` (Chat Completions) or an `OpenAiResponsesProvider`,
+for example for a gateway that has it.
 
 Any other `LlmProvider` can be injected. `FailoverProvider` moves on to the next
 model when one is down:
 
 ```rust,no_run
-use praisonai::{Agent, FailoverProvider, LlmConfig, OpenAiProvider};
+use praisonai::{llm::provider_for, Agent, FailoverProvider, LlmConfig};
 use std::sync::Arc;
 
 #[tokio::main]
@@ -189,9 +218,9 @@ async fn main() -> praisonai::Result<()> {
     let main = LlmConfig::new("gpt-6-luna").max_retries(0);
     let local = LlmConfig::new("llama3.2").base_url("http://localhost:11434/v1");
     let models = FailoverProvider::new(vec![
-        Arc::new(OpenAiProvider::new(main)),
+        provider_for(main),
         // An empty key: do not send OPENAI_API_KEY to this server.
-        Arc::new(OpenAiProvider::new(local.api_key("").max_retries(0))),
+        provider_for(local.api_key("").max_retries(0)),
     ])?;
     let agent = Agent::new().llm_provider(Arc::new(models)).build()?;
     println!("{}", agent.chat("Hello!").await?);
@@ -363,7 +392,8 @@ praisonai-rust run workflow.yaml     # a workflow
 praisonai-rust --output-schema city.json "The largest city of Japan"  # only JSON that matches
 ```
 
-`-m/--model` and `-v/--verbose` work before and after a subcommand. Answers go to
+`-m/--model` and `-v/--verbose` work before and after a subcommand; the model does
+not count for `jobs`, where the request names it. Answers go to
 stdout as they arrive; everything else goes to stderr. The exit code is 0 on
 success, 1 on failure, 2 for wrong usage and 130 after Ctrl-C. `chat` also reads
 from a pipe, one prompt per line, and then exits with 1 if any line got no answer.

@@ -17,14 +17,19 @@
  * `./handoff-context`.
  */
 
+import { isSchemaObject, toToolParameters } from '../schema/to-json-schema';
 import type { EnhancedAgent } from './enhanced';
+import type { Agent } from './simple';
+import { timerDelay } from '../utils/timers';
 import { ToolRegistry, FunctionTool } from '../tools/decorator';
+import { traced } from '../trace/active';
 import {
   currentHandoffChain,
   runWithHandoffChain,
   selectHandoffMessages,
   withSeededHistory,
 } from './handoff-context';
+import { replayableHistory, supportsRunScope, withRunScope } from './run-scope';
 // Import the base module, not the barrel: see the note at the top of errors-base.ts.
 import { PraisonAIError, type AgentErrorKind, type LegacyErrorCategory } from '../errors-base';
 
@@ -462,15 +467,24 @@ export interface HandoffAgentLike {
   getTools?: () => unknown[];
 }
 
+/** Any agent that can take part in a handoff: an `Agent`, an `EnhancedAgent`, or a look-alike. */
+export type HandoffAgent = Agent | EnhancedAgent | HandoffAgentLike;
+
 /** Read an agent's tools the way Python's `getattr(agent, 'tools', None) or []` does. */
-export function listAgentTools(agent: HandoffAgentLike | null | undefined): unknown[] {
-  if (!agent) return [];
+export function listAgentTools(source: HandoffAgent | null | undefined): unknown[] {
+  if (!source) return [];
+  const agent = source as HandoffAgentLike;
   if (Array.isArray(agent.tools)) return agent.tools;
   if (typeof agent.getTools === 'function') {
     const tools = agent.getTools();
     return Array.isArray(tools) ? tools : [];
   }
   return [];
+}
+
+/** Load what an `Agent` attaches on its first turn (`web`, `toolsets`). */
+async function loadConfiguredTools(agent: unknown): Promise<void> {
+  await (agent as { loadConfiguredTools?(): Promise<void> } | null | undefined)?.loadConfiguredTools?.();
 }
 
 // ============================================================================
@@ -509,7 +523,7 @@ export type HandoffInputType = Record<string, any> | ParseableSchema;
  */
 export interface HandoffConfig {
   /** The target agent to hand off to */
-  agent: EnhancedAgent;
+  agent: HandoffAgent;
   /** Custom tool name (defaults to transfer_to_<agent_name>) */
   name?: string;
   /** Custom tool description */
@@ -543,7 +557,7 @@ export interface HandoffConfig {
   // Execution control
   /** Timeout for handoff execution in seconds */
   timeoutSeconds?: number;
-  /** Maximum concurrent handoffs (0 = unlimited) */
+  /** Maximum concurrent handoffs (0 = unlimited). Default: 5, or no limit for handoffs a model makes. */
   maxConcurrent?: number;
 
   // Safety
@@ -577,7 +591,15 @@ export interface HandoffContext {
    * the `intersect` tool policy: without it the source has no tools, so the
    * intersection is empty and the target runs with no tools at all.
    */
-  sourceAgent?: HandoffAgentLike;
+  sourceAgent?: HandoffAgent;
+  /** Cancels the handoff, and with it the target's turn when the target is an `Agent`. */
+  signal?: AbortSignal;
+  /**
+   * The source agent's model asked for this handoff. The target then keeps all
+   * of its own tools unless the handoff sets a `toolPolicy`; Python applies its
+   * `intersect` default here too.
+   */
+  madeByModel?: boolean;
   /**
    * The agents already traversed to reach this handoff, oldest first
    * (Python's `_handoff_chain_var`). `detectCycles` refuses a target that
@@ -615,52 +637,6 @@ export interface ResolvedHandoffConfig {
 
 function isParseableSchema(value: unknown): value is ParseableSchema {
   return !!value && typeof (value as ParseableSchema).parse === 'function';
-}
-
-function zodFieldToJsonSchema(def: any): any {
-  switch (def?.typeName) {
-    case 'ZodString':
-      return { type: 'string', ...(def.description ? { description: def.description } : {}) };
-    case 'ZodNumber':
-      return { type: 'number', ...(def.description ? { description: def.description } : {}) };
-    case 'ZodBoolean':
-      return { type: 'boolean', ...(def.description ? { description: def.description } : {}) };
-    case 'ZodArray':
-      return { type: 'array', items: zodFieldToJsonSchema(def.type?._def) };
-    case 'ZodEnum':
-      return { type: 'string', enum: def.values };
-    case 'ZodOptional':
-    case 'ZodNullable':
-      return zodFieldToJsonSchema(def.innerType?._def);
-    case 'ZodDefault': {
-      const inner = zodFieldToJsonSchema(def.innerType?._def);
-      inner.default = def.defaultValue();
-      return inner;
-    }
-    default:
-      return { type: 'string' };
-  }
-}
-
-/** Best-effort zod -> JSON schema for the handoff tool definition. */
-function schemaToJsonSchema(schema: HandoffInputType): Record<string, any> {
-  if (isParseableSchema(schema)) {
-    const def = schema._def;
-    if (def?.typeName === 'ZodObject' && typeof def.shape === 'function') {
-      const properties: Record<string, any> = {};
-      const required: string[] = [];
-      for (const [key, value] of Object.entries(def.shape())) {
-        const fieldDef = (value as any)?._def;
-        properties[key] = zodFieldToJsonSchema(fieldDef);
-        if (fieldDef?.typeName !== 'ZodOptional' && fieldDef?.typeName !== 'ZodDefault') {
-          required.push(key);
-        }
-      }
-      return { type: 'object', properties, required };
-    }
-    return { type: 'object', properties: {}, required: [] };
-  }
-  return schema;
 }
 
 /**
@@ -745,7 +721,7 @@ async function withScopedTools<T>(
  * Handoff class - Represents a handoff target
  */
 export class Handoff {
-  readonly targetAgent: EnhancedAgent;
+  readonly targetAgent: HandoffAgent;
   readonly name: string;
   readonly description: string;
   readonly condition?: (context: HandoffContext) => boolean;
@@ -760,6 +736,10 @@ export class Handoff {
    * first impose its `maxConcurrent` on every other.
    */
   private semaphore: Semaphore | null = null;
+  /** Whether the caller chose a tool policy; see {@link HandoffContext.madeByModel}. */
+  private toolPolicyChosen: boolean;
+  /** Whether the caller set `maxConcurrent`; see {@link runWithinConcurrencyLimit}. */
+  private concurrencyChosen: boolean;
 
   constructor(config: HandoffConfig) {
     // Nested `config` values sit beneath the top-level ones: a key given at
@@ -774,6 +754,8 @@ export class Handoff {
     this.condition = pick('condition');
     this.transformContext = pick('transformContext');
     this.inputType = pick('inputType');
+    this.toolPolicyChosen = pick('toolPolicy') !== undefined;
+    this.concurrencyChosen = pick('maxConcurrent') !== undefined;
     this.config = {
       contextPolicy: pick('contextPolicy') ?? HANDOFF_DEFAULTS.contextPolicy,
       maxContextTokens: pick('maxContextTokens') ?? HANDOFF_DEFAULTS.maxContextTokens,
@@ -857,10 +839,10 @@ export class Handoff {
    *   the filtered list, where `[]` means *no tools* — in intersect mode an
    *   empty intersection is the security boundary, not a fallback.
    */
-  computeEffectiveTools(sourceAgent?: HandoffAgentLike | null): unknown[] | null {
+  computeEffectiveTools(sourceAgent?: HandoffAgent | null): unknown[] | null {
     const policy = this.config.toolPolicy;
     const blocked = new Set(policy.blockedTools);
-    const targetTools = listAgentTools(this.targetAgent as unknown as HandoffAgentLike);
+    const targetTools = listAgentTools(this.targetAgent);
 
     if (policy.mode === HandoffToolPolicyMode.PASSTHROUGH) {
       // Legacy behaviour: the target keeps its full tool set, minus blocked tools.
@@ -874,6 +856,30 @@ export class Handoff {
       const name = handoffToolName(tool);
       return sourceNames.has(name) && !blocked.has(name);
     });
+  }
+
+  /**
+   * Run the target's turn with the selected context and tools. An `Agent`
+   * runs it as a conversation of its own, so any number of handoffs to one
+   * agent can overlap; any other target has the context placed on its shared
+   * history for the duration of the call, one handoff at a time.
+   */
+  private runTarget(
+    prompt: string,
+    messages: any[],
+    effectiveTools: unknown[] | null,
+    handoffChain: readonly string[],
+    signal: AbortSignal
+  ): Promise<unknown> {
+    if (!supportsRunScope(this.targetAgent)) {
+      return withSeededHistory(this.targetAgent, messages, () => this.chatWithTools(prompt, effectiveTools));
+    }
+    const options = withRunScope(effectiveTools === null ? undefined : { tools: effectiveTools as any[] }, {
+      history: replayableHistory(messages),
+      handoffChain,
+      ...(effectiveTools === null ? {} : { allowedTools: new Set(effectiveTools.map(handoffToolName)) }),
+    });
+    return (this.targetAgent as Agent).chat(prompt, undefined, signal, options);
   }
 
   /**
@@ -944,10 +950,14 @@ export class Handoff {
    * The wait for a slot is deliberately outside the timeout, matching
    * Python's `async with semaphore: await asyncio.wait_for(...)`: a handoff
    * queued behind five others must not be failed for the queue's length.
+   *
+   * Handoffs a model makes are limited only when `maxConcurrent` was set: one
+   * handoff object serves every conversation on a server, so the default would
+   * make the sixth visitor wait for the first five.
    */
-  private runWithinConcurrencyLimit<T>(fn: () => Promise<T>): Promise<T> {
+  private runWithinConcurrencyLimit<T>(fn: () => Promise<T>, madeByModel = false): Promise<T> {
     const limit = this.config.maxConcurrent;
-    if (!(limit > 0)) return fn();
+    if (!(limit > 0) || (madeByModel && !this.concurrencyChosen)) return fn();
     if (!this.semaphore) this.semaphore = new Semaphore(limit);
     return this.semaphore.run(fn);
   }
@@ -957,38 +967,47 @@ export class Handoff {
    * disables. Python parity with the `asyncio.wait_for` in `execute_async`,
    * including the error: `HandoffTimeoutError`, always retryable.
    *
-   * JavaScript cannot cancel the target's in-flight promise the way
-   * `wait_for` cancels a task, so the abandoned call is left with a no-op
-   * rejection handler: it must not surface later as an unhandled rejection
-   * that takes the process down long after the handoff was reported failed.
+   * `fn` gets a signal that aborts on the timeout, and when `outer` aborts. A
+   * target that cannot be cancelled keeps running, so the abandoned call is
+   * left with a no-op rejection handler: it must not surface later as an
+   * unhandled rejection long after the handoff was reported failed.
    */
-  private async runWithinTimeout<T>(fn: () => Promise<T>, sourceName: string): Promise<T> {
+  private async runWithinTimeout<T>(
+    fn: (signal: AbortSignal) => Promise<T>,
+    sourceName: string,
+    outer?: AbortSignal
+  ): Promise<T> {
     const seconds = this.config.timeoutSeconds;
-    if (!(seconds > 0)) return fn();
+    const controller = new AbortController();
+    const forward = () => controller.abort((outer as any)?.reason);
+    if (outer?.aborted) forward();
+    else outer?.addEventListener('abort', forward, { once: true });
+    if (!(seconds > 0)) return fn(controller.signal).finally(() => outer?.removeEventListener('abort', forward));
 
     const targetName = this.targetAgent.name;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const expiry = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
-        reject(
-          new HandoffTimeoutError(`Handoff to ${targetName} timed out after ${seconds}s`, {
-            timeoutSeconds: seconds,
-            sourceAgent: sourceName,
-            targetAgent: targetName,
-            agentId: sourceName,
-          })
-        );
-      }, seconds * 1000);
+        const error = new HandoffTimeoutError(`Handoff to ${targetName} timed out after ${seconds}s`, {
+          timeoutSeconds: seconds,
+          sourceAgent: sourceName,
+          targetAgent: targetName,
+          agentId: sourceName,
+        });
+        reject(error);
+        controller.abort(error);
+      }, timerDelay(seconds * 1000));
       // A pending handoff timer must not keep a Node process alive on its own.
       (timer as unknown as { unref?: () => void }).unref?.();
     });
 
-    const work = fn();
+    const work = fn(controller.signal);
     work.catch(() => { /* the race already reported the timeout */ });
     try {
       return await Promise.race([work, expiry]);
     } finally {
       clearTimeout(timer);
+      outer?.removeEventListener('abort', forward);
     }
   }
 
@@ -1016,6 +1035,14 @@ export class Handoff {
    * @throws {HandoffTimeoutError} the target exceeded `timeoutSeconds`.
    */
   async execute(context: HandoffContext): Promise<HandoffResult> {
+    return traced('handoff', this.targetAgent.name, () => ({
+      attributes: { fromAgent: context.sourceAgent?.name ?? 'unknown', toAgent: this.targetAgent.name },
+      input: context.lastMessage,
+      outcome: ({ response }) => ({ output: response }),
+    }), () => this.transfer(context));
+  }
+
+  private async transfer(context: HandoffContext): Promise<HandoffResult> {
     const sourceName = context.sourceAgent?.name ?? 'unknown';
     const chain = [...(context.handoffChain ?? currentHandoffChain())];
 
@@ -1038,18 +1065,27 @@ export class Handoff {
       // The chain the target runs under: this handoff's source, pushed on top
       // of what was already there (Python's `_push_handoff(source.name)`).
       const nextChain = [...chain, sourceName];
-      const effectiveTools = this.computeEffectiveTools(context.sourceAgent);
+      let effectiveTools: unknown[] | null = null;
+      if (!context.madeByModel || this.toolPolicyChosen) {
+        // The policy compares tool lists, so tools that load on first use must be there.
+        await loadConfiguredTools(this.targetAgent);
+        await loadConfiguredTools(context.sourceAgent);
+        effectiveTools = this.computeEffectiveTools(context.sourceAgent);
+      }
+      // Python folds the typed input into the target's prompt the same way.
+      const prompt = this.inputType && input !== undefined
+        ? `[Handoff from ${sourceName}] Context: ${JSON.stringify(input)} ${context.lastMessage}`
+        : context.lastMessage;
 
       const reply = await this.runWithinConcurrencyLimit(() =>
         runWithHandoffChain(nextChain, () =>
           this.runWithinTimeout(
-            () =>
-              withSeededHistory(this.targetAgent, messages, () =>
-                this.chatWithTools(context.lastMessage, effectiveTools)
-              ),
-            sourceName
+            signal => this.runTarget(prompt, messages, effectiveTools, nextChain, signal),
+            sourceName,
+            context.signal
           )
-        )
+        ),
+        context.madeByModel
       );
 
       const result: HandoffResult = {
@@ -1080,8 +1116,10 @@ export class Handoff {
    * tool signature); otherwise a free-text `reason` is offered.
    */
   getToolDefinition(): { name: string; description: string; parameters: any } {
+    // An object with only a `parse` function cannot say what it accepts; `validateInput()` still applies it.
+    const described = isParseableSchema(this.inputType) && !isSchemaObject(this.inputType) ? undefined : this.inputType;
     const parameters = this.inputType
-      ? schemaToJsonSchema(this.inputType)
+      ? toToolParameters(described, `Handoff '${this.name}'`)
       : {
           type: 'object',
           properties: {
@@ -1205,8 +1243,8 @@ class Semaphore {
 
 /** One fan-out target: Python's `(agent, prompt)` tuple, or the same as an object. */
 export type ParallelHandoffTarget =
-  | [agent: EnhancedAgent | HandoffAgentLike, prompt: string]
-  | { agent: EnhancedAgent | HandoffAgentLike; prompt: string };
+  | [agent: HandoffAgent, prompt: string]
+  | { agent: HandoffAgent; prompt: string };
 
 /** Options for `parallelHandoffs`; Python's keyword parameters under camelCase. */
 export interface ParallelHandoffsOptions {
@@ -1276,7 +1314,7 @@ function normaliseTarget(entry: ParallelHandoffTarget, index: number): { agent: 
  *   `config` is given without `allowParallel: true`.
  */
 export async function parallelHandoffs(
-  source: EnhancedAgent | HandoffAgentLike,
+  source: HandoffAgent,
   targets: ParallelHandoffTarget[],
   options: ParallelHandoffsOptions = {}
 ): Promise<ParallelHandoffResult[]> {
@@ -1308,7 +1346,7 @@ export async function parallelHandoffs(
     const context: HandoffContext = { messages, lastMessage: prompt, sourceAgent: sourceLike, handoffChain: [...parentChain] };
     const startedAt = Date.now();
     try {
-      const h = new Handoff({ ...(config as Partial<HandoffConfig>), agent: agent as unknown as EnhancedAgent });
+      const h = new Handoff({ ...(config as Partial<HandoffConfig>), agent });
       const result = await h.execute(context);
       return { ...result, success: true, sourceAgent: sourceName, durationSeconds: (Date.now() - startedAt) / 1000 };
     } catch (error) {
