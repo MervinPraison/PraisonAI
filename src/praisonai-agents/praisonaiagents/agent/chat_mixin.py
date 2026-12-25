@@ -9298,6 +9298,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         fast path.
         """
         hooks = getattr(self, '_hooks', None)
+        shared = self._registry_model_hooks()
+        if shared:  # last, so that they see what this agent's own hooks add
+            from ..hooks import MiddlewareManager
+            return MiddlewareManager([*(hooks or []), *shared])
         if not hooks:
             return None
         manager = getattr(self, '_middleware_manager', None)
@@ -9306,6 +9310,20 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             manager = MiddlewareManager(hooks)
             self._middleware_manager = manager
         return manager if manager.has_model_hooks else None
+
+    def _registry_model_hooks(self):
+        """The ``every_request`` twins of registered BEFORE_LLM hooks, e.g. ``enable_pii_redaction()``.
+
+        BEFORE_LLM runs once per chat() turn; these ``before_model`` functions run for each request.
+        """
+        registry = getattr(getattr(self, '_hook_runner', None), 'registry', None)
+        if registry is None:
+            return ()
+        from ..hooks import HookEvent
+        if not registry.has_hooks(HookEvent.BEFORE_LLM):
+            return ()
+        funcs = [getattr(hook, 'func', None) for hook in registry.get_hooks(HookEvent.BEFORE_LLM)]
+        return [func.every_request for func in funcs if hasattr(func, 'every_request')]
 
     def _model_middleware(self, **options):
         """This turn's model hooks for the request loops, or ``None`` without any."""

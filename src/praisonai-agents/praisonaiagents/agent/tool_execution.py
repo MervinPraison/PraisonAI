@@ -2424,8 +2424,10 @@ class ToolExecutionMixin:
             # result before any middleware/trust-wrapping/hooks so a guardrail
             # can inspect or redact unsafe tool output (a leaked secret, a
             # prompt-injection payload) before it re-enters the LLM context.
-            # Fail-closed. Zero overhead when unset.
-            result = self._apply_tool_result_guardrails(function_name, result)
+            # Fail-closed. Zero overhead when unset. These steps go by the tool that
+            # ran, as in execute_tool_async(): ``WebSearch`` runs ``web_search``.
+            ran_name = self._canonical_tool_name(function_name)
+            result = self._apply_tool_result_guardrails(ran_name, result)
 
             # Apply runtime-scoped middleware normalization BEFORE hooks fire
             # Plugin harnesses can register middleware to normalize vendor-specific results
@@ -2479,16 +2481,14 @@ class ToolExecutionMixin:
             # the model is built, so downstream consumers keep the full payload.
             _model_facing_override = None
             if not _is_multimodal_result:
-                _model_facing_override = self._resolve_model_facing_result(
-                    function_name, result
-                )
+                _model_facing_override = self._resolve_model_facing_result(ran_name, result)
 
             # Apply prompt injection protection for external tools
             # Zero-cost for trusted tools, wraps external content in security markers
             if not _is_multimodal_result:
                 try:
                     from ..tools.trust import wrap_if_external
-                    result = wrap_if_external(function_name, result)
+                    result = wrap_if_external(ran_name, result)
                     # The compact, model-facing view is untrusted external
                     # content too when the producing tool is external, so it
                     # MUST pass through the same prompt-injection fence before
@@ -2496,9 +2496,7 @@ class ToolExecutionMixin:
                     # kept the full payload intact for hooks/tracing; fence the
                     # override here so it never bypasses the security markers.
                     if _model_facing_override is not None:
-                        _model_facing_override = wrap_if_external(
-                            function_name, _model_facing_override
-                        )
+                        _model_facing_override = wrap_if_external(ran_name, _model_facing_override)
                 except Exception:
                     # Trust module unavailable (partial/broken install) must not
                     # abort tool execution; fall through with the raw result.
@@ -2507,7 +2505,7 @@ class ToolExecutionMixin:
             # Apply tool output truncation to prevent context overflow
             # Uses context manager budget if enabled, otherwise applies default limit
             if result and not _is_multimodal_result:
-                result = self._truncate_tool_result(function_name, result, tool_call_id)
+                result = self._truncate_tool_result(ran_name, result, tool_call_id)
             
             _emit_end(result)
 
