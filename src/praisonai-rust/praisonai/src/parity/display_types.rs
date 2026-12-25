@@ -6,9 +6,10 @@
 //! - Display functions and callback registration
 
 use std::collections::HashMap;
-use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, RwLock};
 
 use crate::display;
+use crate::sync::{read, write};
 
 // =============================================================================
 // Global State
@@ -29,15 +30,6 @@ lazy_static::lazy_static! {
 
 /// Error logs kept; the oldest are dropped first.
 const MAX_ERROR_LOGS: usize = 1000;
-
-// A panic elsewhere must not make these logs and callbacks unusable.
-fn read<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
-    lock.read().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
-    lock.write().unwrap_or_else(PoisonError::into_inner)
-}
 
 // =============================================================================
 // Error Log Types

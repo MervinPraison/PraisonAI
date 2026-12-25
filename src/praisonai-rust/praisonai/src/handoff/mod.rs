@@ -46,6 +46,7 @@ use crate::agent::{answer_for_model, delegation_chain, Agent, Progress, RunOutpu
 use crate::context::estimate_messages_tokens;
 use crate::error::{Error, Result};
 use crate::parity::HandoffError;
+use crate::sync;
 use crate::tools::{validate_tool_name, Tool};
 use crate::values;
 
@@ -454,14 +455,12 @@ impl HandoffChain {
         Self::default()
     }
 
-    // A panic elsewhere cannot leave a Vec<String> half changed here, so
-    // poisoning is ignored.
     fn read(&self) -> std::sync::RwLockReadGuard<'_, Vec<String>> {
-        self.chain.read().unwrap_or_else(PoisonError::into_inner)
+        sync::read(&self.chain)
     }
 
     fn write(&self) -> std::sync::RwLockWriteGuard<'_, Vec<String>> {
-        self.chain.write().unwrap_or_else(PoisonError::into_inner)
+        sync::write(&self.chain)
     }
 
     /// A new chain with one more agent; this one stays as it is.

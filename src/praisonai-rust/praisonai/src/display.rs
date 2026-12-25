@@ -25,6 +25,7 @@
 //! ```
 
 use crate::error::{Error, Result};
+use crate::sync;
 use async_trait::async_trait;
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
@@ -510,15 +511,11 @@ static CALLBACK_REGISTRY: Lazy<RwLock<CallbackRegistry>> =
     Lazy::new(|| RwLock::new(CallbackRegistry::new()));
 
 fn read_registry() -> RwLockReadGuard<'static, CallbackRegistry> {
-    CALLBACK_REGISTRY
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
+    sync::read(&CALLBACK_REGISTRY)
 }
 
 fn write_registry() -> RwLockWriteGuard<'static, CallbackRegistry> {
-    CALLBACK_REGISTRY
-        .write()
-        .unwrap_or_else(PoisonError::into_inner)
+    sync::write(&CALLBACK_REGISTRY)
 }
 
 // =============================================================================
