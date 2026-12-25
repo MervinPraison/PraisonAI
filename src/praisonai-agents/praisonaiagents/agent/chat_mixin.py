@@ -2384,6 +2384,33 @@ class ChatMixin:
                 permitted.append(tool)
         return permitted
 
+    def _definitions_for_hook(self, tools):
+        """``tools`` as definitions when a BEFORE_TOOL_DEFINITIONS hook reads them, else None."""
+        from ..hooks import HookEvent
+        runner = getattr(self, "_hook_runner", None)
+        if not tools or runner is None or not runner.registry.has_hooks(HookEvent.BEFORE_TOOL_DEFINITIONS):
+            return None
+        formatter = getattr(self.llm_instance, "_format_tools_for_litellm", self._format_tools_for_completion)
+        return formatter(tools if isinstance(tools, (list, tuple)) else [tools])
+
+    def _tools_for_llm_instance(self, tools):
+        """The tools of a turn through ``llm_instance``: permitted, then shaped by the hooks.
+
+        Tools that a hook left as they were are passed on as given, for the
+        reason that ``_permitted_llm_tools`` names.
+        """
+        tools = self._permitted_llm_tools(tools)
+        definitions = self._definitions_for_hook(tools)
+        shaped = self._apply_before_tool_definitions_hook(definitions)
+        return tools if shaped == definitions else shaped
+
+    async def _atools_for_llm_instance(self, tools):
+        """Async variant of ``_tools_for_llm_instance``."""
+        tools = self._permitted_llm_tools(tools)
+        definitions = self._definitions_for_hook(tools)
+        shaped = await self._aapply_before_tool_definitions_hook(definitions)
+        return tools if shaped == definitions else shaped
+
     def _tool_name_allowed(self, name):
         """Return ``True`` if ``name`` is callable under the agent's permissions.
 
@@ -5833,7 +5860,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                                 converted_tools.append(t)
                         tool_param = converted_tools
                         logger.debug(f"Converted {len(converted_tools)} tools from list")
-                tool_param = self._permitted_llm_tools(tool_param)
+                tool_param = self._tools_for_llm_instance(tool_param)
                 
                 # Store chat history length for potential rollback
                 chat_history_length = len(self.chat_history)
@@ -6711,7 +6738,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         'system_prompt': _custom_system_prompt,
                         'chat_history': self._history_before_turn(effective_history, normalized_content),
                         'temperature': temperature,
-                        'tools': self._permitted_llm_tools(tools),
+                        'tools': await self._atools_for_llm_instance(tools),
                         'output_json': output_json,
                         'output_pydantic': output_pydantic,
                         'verbose': self.verbose,
@@ -7833,12 +7860,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         return _run_stream_tool(tool_executor, *args, **tool_kwargs)
 
                     from ..hooks import HookEvent as _HookEvent
-                    stream_tools = self._permitted_llm_tools(tool_param)
-                    if stream_tools and self._hook_runner.registry.has_hooks(_HookEvent.BEFORE_TOOL_DEFINITIONS):
-                        formatter = getattr(
-                            self.llm_instance, "_format_tools_for_litellm", self._format_tools_for_completion,
-                        )
-                        stream_tools = self._apply_before_tool_definitions_hook(formatter(stream_tools))
+                    stream_tools = self._tools_for_llm_instance(tool_param)
 
                     # Build the request once so BEFORE_LLM can inspect or
                     # rewrite exactly what get_response_stream() will send.
