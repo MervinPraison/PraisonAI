@@ -893,8 +893,8 @@ class RulesManager:
             if key in self._rules:
                 return self._rules[key]
         
-        # Also check without scope prefix
-        for rule in self._rules.values():
+        # Also check without scope prefix; the workspace's rule before the Git root's
+        for _, rule in sorted(self._rules.items(), key=lambda item: item[0].startswith("gitroot_")):
             if rule.name == name:
                 return rule
         

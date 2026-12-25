@@ -133,3 +133,12 @@ def test_deleted_current_directory_keeps_the_workspace_rules(tmp_path, monkeypat
     rules.reload()
 
     assert "Use tabs." in rules.build_rules_context()
+
+
+@pytest.mark.parametrize("folder", [".claude/rules", ".cursor/rules"])
+def test_a_rule_looked_up_by_name_is_the_one_of_the_workspace(tmp_path, monkeypatch, repo, folder):
+    _write_rule(repo / ".claude" / "rules", "deploy", "Root script.")
+    _write_rule(repo / "pkg" / folder, "deploy", "Package script.")
+    monkeypatch.chdir(repo / "pkg")
+
+    assert _rules(tmp_path, repo / "pkg").get_rule_by_name("deploy").content.strip() == "Package script."
