@@ -6457,7 +6457,7 @@ Answer:"""
                 # stream=False: the retry reads a complete message and nothing
                 # consumes deltas, so streaming here only costs a failed
                 # sync-adapter attempt and an ERROR log before falling back.
-                with _capture_tool_turns(enabled=tool_turns is not None) as captured:
+                with _capture_tool_turns(enabled=tool_turns is not None, replayed=tool_turns) as captured:
                     response = self._chat_completion(list(retry_messages), temperature, tools, stream=False, task_name=task_name, task_description=task_description, task_id=task_id, cancel_token=cancel_token, response_format=response_format)
                 if tool_turns is not None:
                     # Append, never replace: a retry that makes no tool call must
@@ -6550,7 +6550,7 @@ Answer:"""
                 # helper's own default is stream=True regardless of the agent's
                 # setting, which would make the retry stream when nothing reads
                 # the deltas.
-                with _capture_tool_turns(enabled=tool_turns is not None) as captured:
+                with _capture_tool_turns(enabled=tool_turns is not None, replayed=tool_turns) as captured:
                     response = await self._execute_unified_achat_completion(list(retry_messages), temperature, tools, stream=False, task_name=task_name, task_description=task_description, task_id=task_id, response_format=response_format)
                 if tool_turns is not None:
                     # Append, never replace: a retry that makes no tool call must

@@ -327,4 +327,6 @@ def test_hooked_turn_keeps_its_tool_exchange_in_history(stub, mode, route):
     assert agent.chat_history[-1]["content"] == answer
     REQUESTS.clear()
     _turn(agent, mode, "again")
-    assert "found" in _tool_outputs()[0]
+    assert len(REQUESTS) == 1  # the stub asks for lookup again when it gets no earlier result
+    assert _tool_outputs() == [agent.chat_history[2]["content"]] and "found" in _tool_outputs()[0]
+    assert "call_1" in str(REQUESTS[0][1])

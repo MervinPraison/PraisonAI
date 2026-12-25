@@ -3554,6 +3554,8 @@ Respond with ONLY a valid JSON tool call in this format:
 
         LiteLLM turns a Claude thinking budget off when a past tool call has no
         thinking block, so such a request leaves the past tool exchanges out.
+        A guardrail retry keeps those of its own turn: the answer is rewritten
+        from them, and without thinking, like every request after a tool call.
         """
         if not chat_history or not _BUDGET_THINKING_CLAUDE.search(self.model or ""):
             return chat_history
@@ -3564,9 +3566,12 @@ Respond with ONLY a valid JSON tool call in this format:
             thinking = resolve_reasoning_params(effort, self.model).get("thinking")
         if (thinking or {}).get("type") != "enabled":
             return chat_history
+        replayed = getattr(_captured_tool_turns.get(), "replayed", ())
         past = {call.get("id") for msg in chat_history for call in msg.get("tool_calls") or ()}
+        past -= {msg.get("tool_call_id") for msg in replayed}
         return [msg for msg in chat_history
-                if not msg.get("tool_calls") and (msg.get("role") != "tool" or msg.get("tool_call_id") not in past)]
+                if past.isdisjoint(call.get("id") for call in msg.get("tool_calls") or ())
+                and (msg.get("role") != "tool" or msg.get("tool_call_id") not in past)]
 
     def _mark_history_prefix(
         self, messages: list, history_start: int, cache_control: dict, preserve_recent: int = 2

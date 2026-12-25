@@ -561,6 +561,37 @@ async def test_past_tool_calls_do_not_turn_a_thinking_budget_off(
         "user", "assistant", "tool", "assistant"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_async", [False, True], ids=["chat", "achat"])
+async def test_guardrail_retry_with_a_thinking_budget_sees_its_own_tool_results(monkeypatch, tmp_path, as_async):
+    """The retry rewrites the answer from this turn's results; earlier turns stay out."""
+    from praisonaiagents.config import GuardrailConfig
+
+    def validate(output):
+        return (False, "Revise") if "rejected" in output.raw else (True, output)
+
+    replies = iter([
+        ("", [_tool_call("step_a", "call_a")]), ("Done", []),
+        ("", [_tool_call("step_b", "call_b")]), ("rejected", []),
+        ("", [_tool_call("step_a", "call_c")]), ("rejected again", []), ("Approved", []), ("Bye", []),
+    ])
+    agent, requests, executed = _agent_with_history(
+        monkeypatch, tmp_path, replies, model="anthropic/claude-sonnet-4-5", reasoning_effort="medium",
+        guardrails=GuardrailConfig(validator=validate, max_retries=2),
+    )
+    monkeypatch.setattr(agent, "_guardrail_retry_delay", lambda attempt: 0)
+    answers = []
+    for prompt in ("Read A", "Read B", "And now?"):
+        answers.append(await agent.achat(prompt, stream=False) if as_async else agent.chat(prompt, stream=False))
+
+    assert answers == ["Done", "Approved", "Bye"]
+    assert executed == ["a", "b", "a"]
+    for number, ids in ((2, []), (4, ["call_b"]), (6, ["call_b", "call_c"]), (7, [])):
+        assert [c["id"] for m in requests[number] for c in m.get("tool_calls") or []] == ids
+        assert [m["tool_call_id"] for m in requests[number] if m["role"] == "tool"] == ids
+    assert [m["content"] for m in requests[4] if m["role"] == "tool"] == ["11"]
+
+
 def test_cache_breakpoint_skips_a_stored_tool_call(monkeypatch, tmp_path):
     from praisonaiagents.config import CachingConfig
 
