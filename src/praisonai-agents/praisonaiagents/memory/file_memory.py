@@ -46,13 +46,42 @@ _store_locks = weakref.WeakValueDictionary()
 _store_locks_guard = threading.Lock()
 
 
+class _StoreLock:
+    """Reentrant lock on one store, held against other threads and other processes."""
+
+    def __init__(self, path):
+        from ..session.store import FileLock
+        self._thread_lock = threading.RLock()
+        self._file_lock = FileLock(str(path / ".store"))
+        self.depth = 0
+
+    def acquire(self):
+        self._thread_lock.acquire()
+        try:
+            if not self.depth:
+                # A lock file that stays busy is logged; the call then goes on without it.
+                self._file_lock.acquire()
+            self.depth += 1
+        except BaseException:
+            self._thread_lock.release()
+            raise
+
+    def release(self):
+        self.depth -= 1
+        try:
+            if not self.depth:
+                self._file_lock.release()
+        finally:
+            self._thread_lock.release()
+
+
 def _shared_store_lock(path):
     """Share in-process transactions for instances targeting the same store."""
     key = os.path.normcase(str(path.resolve()))
     with _store_locks_guard:
         lock = _store_locks.get(key)
         if lock is None:
-            lock = threading.RLock()
+            lock = _StoreLock(path)
             _store_locks[key] = lock
         return lock
 
@@ -71,6 +100,26 @@ def _match_terms(text: str) -> Set[str]:
         for run in CJK_RUN_RE.findall(word):
             terms.update(cjk_terms(run))
     return terms
+
+
+class _Transaction:
+    """``with memory._lock:`` holds the store and first loads what others wrote to it."""
+
+    def __init__(self, memory, store_lock):
+        self._memory = weakref.ref(memory)
+        self._store_lock = store_lock
+
+    def __enter__(self):
+        self._store_lock.acquire()
+        try:
+            if self._store_lock.depth == 1:
+                self._memory()._load_changed()
+        except BaseException:
+            self._store_lock.release()
+            raise
+
+    def __exit__(self, *exc_info):
+        self._store_lock.release()
 
 
 @dataclass
@@ -213,8 +262,9 @@ class FileMemory:
         # Load or create config
         self.config = self._load_config(config)
         
-        # Initialize thread-safe memory stores with lock for in-memory data protection
-        self._lock = _shared_store_lock(self.user_path)
+        # Every access to the stores below goes through this lock
+        self._lock = _Transaction(self, _shared_store_lock(self.user_path))
+        self._loaded_files: Dict[Path, Any] = {}
         self._short_term: List[MemoryItem] = []
         self._long_term: List[MemoryItem] = []
         self._entities: Dict[str, EntityItem] = {}
@@ -471,22 +521,33 @@ class FileMemory:
     
     def _load_all(self):
         """Load all memory data from files."""
-        # Load short-term
-        short_data = self._read_json(self.short_term_file, [])
-        self._short_term = [MemoryItem.from_dict(item) for item in short_data]
-        
-        # Load long-term
-        long_data = self._read_json(self.long_term_file, [])
-        self._long_term = [MemoryItem.from_dict(item) for item in long_data]
-        
-        # Load entities
-        entities_data = self._read_json(self.entities_file, {})
-        self._entities = {k: EntityItem.from_dict(v) for k, v in entities_data.items()}
-        
-        # Load summaries
-        self._summaries = self._read_json(self.summaries_file, [])
-        
-        self._log(f"Loaded {len(self._short_term)} short-term, {len(self._long_term)} long-term, {len(self._entities)} entities")
+        self._loaded_files.clear()
+        with self._lock:
+            self._log(f"Loaded {len(self._short_term)} short-term, {len(self._long_term)} long-term, {len(self._entities)} entities")
+    
+    def _load_changed(self):
+        """Load each file that changed since this instance last read it (lock held)."""
+        if self._changed(self.short_term_file):
+            self._short_term = [MemoryItem.from_dict(item) for item in self._read_json(self.short_term_file, [])]
+        if self._changed(self.long_term_file):
+            self._long_term = [MemoryItem.from_dict(item) for item in self._read_json(self.long_term_file, [])]
+        if self._changed(self.entities_file):
+            entities_data = self._read_json(self.entities_file, {})
+            self._entities = {k: EntityItem.from_dict(v) for k, v in entities_data.items()}
+        if self._changed(self.summaries_file):
+            self._summaries = self._read_json(self.summaries_file, [])
+    
+    def _changed(self, filepath: Path) -> bool:
+        """Whether ``filepath`` is not the version seen last; remembers the current one."""
+        try:
+            stat = filepath.stat()
+            version = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
+        except FileNotFoundError:
+            version = None
+        if filepath in self._loaded_files and self._loaded_files[filepath] == version:
+            return False
+        self._loaded_files[filepath] = version
+        return True
     
     def _save_short_term(self):
         """Save short-term memory to file."""
