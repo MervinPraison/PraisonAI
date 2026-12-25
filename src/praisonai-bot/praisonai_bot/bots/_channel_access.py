@@ -65,14 +65,27 @@ def user_ids(cfg: Mapping[str, Any]) -> List[str]:
     return [i for i in ids if not i.startswith("${")]  # an unset variable names nobody
 
 
+def _names_nobody(value: Any) -> bool:
+    """Whether a list is written but empty, as from an unset ``${VAR}``. ``[]`` is not written."""
+    return bool(value or value == "") and all(i.startswith("${") for i in split_ids(value))
+
+
 def written_policy(cfg: Mapping[str, Any]) -> str:
     """The ``unknown_user_policy`` that *cfg* asks for, or ``""`` when it asks for none.
 
     A user list that is written but names nobody (an unset ``${VAR}``, an empty
-    access group) asks for ``deny``. ``[]`` counts as not written.
+    access group) asks for ``deny``. ``[]`` counts as not written. So does a
+    ``blocklist`` from an unset variable, also next to ``allow``: whom it should
+    keep out is not known.
     """
     policy = cfg.get("unknown_user_policy")
     policy = policy.strip().lower() if isinstance(policy, str) else ""
+    if policy in ("", "allow") and _names_nobody(cfg.get("blocklist")):
+        logger.warning(
+            "blocklist is set but names nobody (is an environment variable unset?), so "
+            "unknown users are refused. List user ids, or write blocklist: [] to block nobody."
+        )
+        return "deny"
     written = any(v or v == "" for v in (cfg.get("allowed_users"), cfg.get("allowlist")))
     if policy or not written or user_ids(cfg):
         return policy
@@ -91,6 +104,12 @@ def channel_access_kwargs(cfg: Mapping[str, Any]) -> Dict[str, Any]:
         kwargs["allowed_users"] = allowed
     if channels := split_ids(cfg.get("allowed_channels")):
         kwargs["allowed_channels"] = channels
+    if _names_nobody(cfg.get("allowed_channels")):
+        logger.warning(
+            "allowed_channels is set but names no chat (is an environment variable unset?), so "
+            "no chat is on the list. List chat ids, or write allowed_channels: [] to allow every chat."
+        )
+        kwargs["allowed_channels"] = ["(none)"]  # an empty list would allow every chat
     policy = written_policy(cfg)
     if policy:
         kwargs["unknown_user_policy"] = policy

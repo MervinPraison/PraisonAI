@@ -850,9 +850,7 @@ class ChannelConfigSchema(BaseModel):
         if not self.allowed_users and not self.allowlist and not self.blocklist:
             policy = (self.unknown_user_policy or "deny").lower()
             if policy == "allow":
-                from ._channel_access import split_ids
-
-                chats = split_ids(getattr(self, "allowed_channels", None))
+                chats = getattr(self, "allowed_channels", None) not in (None, [])
                 logger.warning(
                     "Channel has no user restrictions (allowed_users/allowlist/blocklist) "
                     "and unknown_user_policy=allow. Bot will respond to %s. "
@@ -1504,6 +1502,8 @@ class GatewayConfigSchema(BaseModel):
 
                     ids = expand_access_groups(ids, self.access_groups)
                     setattr(channel, key, ids)
+                    if key == "blocklist":
+                        continue  # a group without members blocks nobody
                     channel.unknown_user_policy = (
                         written_policy({**vars(channel), key: ids or [""]}) or None
                     )

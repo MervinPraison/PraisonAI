@@ -867,6 +867,8 @@ MESSAGES = {  # mode -> (send, sender id and chat id of the run it starts)
     {"allowed_users": ["15550001"]},
     {"allowed_users": "15550001, 15550003", "blocklist": ["15550003"]},
     {"allowed_users": ["${UNSET}"]},
+    {"blocklist": "", "unknown_user_policy": "allow"},
+    {"allowed_channels": ""},
     {"allowlist": ["+1 555-0001"], "unknown_user_policy": "allow"},
     {"allowed_users": ["15550001"], "allowed_channels": ["g1", "g1=", "g1@g.us"]},
     {"allowed_channels": ["15550001", "g1", "g1=", "g1@g.us"]},

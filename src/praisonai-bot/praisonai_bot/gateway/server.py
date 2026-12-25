@@ -10610,8 +10610,11 @@ class WebSocketGateway:
                     from praisonaiagents.bots.admission import expand_access_groups
 
                     try:
-                        # [""]: the list was written but names nobody.
-                        cdef[key] = expand_access_groups(cdef[key], access_groups) or [""]
+                        # [""]: the list was written but names nobody. In a
+                        # blocklist, a group without members blocks nobody.
+                        empty = key == "blocklist" and "group:" in str(cdef[key])
+                        cdef[key] = expand_access_groups(cdef[key], access_groups) or (
+                            [] if empty else [""])
                     except ValueError as exc:
                         raise ValueError(
                             f"Gateway config validation failed ({config_path}):\n"
@@ -10646,7 +10649,7 @@ class WebSocketGateway:
                 if isinstance(existing, dict):
                     merged[name] = {**validated_fields, **existing}
                     for key, val in validated_fields.items():
-                        if existing.get(key) in (None, ""):
+                        if existing.get(key) in (None, "") or key == "unknown_user_policy":
                             merged[name][key] = val
                         # A resolved secret string always wins over a raw
                         # secret-reference dict so adapters get the value.
