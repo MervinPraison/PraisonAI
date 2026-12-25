@@ -306,19 +306,21 @@ def combine_file_permissions(*blocks: Any) -> Dict[str, Any]:
         for pattern in block:
             if not isinstance(pattern, str):  # YAML reads ``on:`` as True and ``404:`` as a number
                 raise ValueError(f"A pattern in 'permissions' must be text, got {pattern!r}. Put it in quotes.")
-        first: Dict[str, Any] = {}  # the first match decides, so these denials go ahead
-        nearer = list(rules)
+        nearer = set(rules)
         for pattern, rule in block.items():
-            action = rule.get("action") if isinstance(rule, dict) else rule
             if pattern in rules:
                 continue
-            if nearer and str(action).strip().lower() == "deny":
-                first.update({k: next((v for p, v in rules.items() if fnmatch.fnmatch(k, p)), rules[k])
-                              for k in rules if fnmatch.fnmatch(k, pattern)})  # narrower, as decided so far
-                first[pattern] = rule
-            else:
+            action = rule.get("action") if isinstance(rule, dict) else rule
+            broader = next((p for p in rules if p in nearer and fnmatch.fnmatch(pattern, p)), None)
+            if broader is None or str(action).strip().lower() != "deny":
                 rules[pattern] = rule
-        rules = {**first, **rules, **first}
+                continue
+            # The first match decides: put it just before the broader rule, after what is narrower.
+            keys = list(rules)
+            narrower = {k: next(v for p, v in rules.items() if fnmatch.fnmatch(k, p))  # as decided so far
+                        for k in keys if fnmatch.fnmatch(k, pattern)}
+            rules = {**{k: rules[k] for k in keys[:keys.index(broader)]}, **narrower, pattern: rule,
+                     **rules, **narrower}
     return rules
 
 
@@ -344,15 +346,19 @@ def attach_file_permissions(agent: Any, agent_config: Any, file_config: Any) -> 
             agent_name=getattr(agent, "name", None), workspace_root=os.getcwd()
         )
     # The user's valid rules for this agent; a rule that is not in force replaces nothing.
-    replaced = {r.pattern for r in manager._user_rules
-                if r.enabled and r.agent_name in (None, manager.agent_name)}.intersection(rules)
+    replaced = {r.pattern: r.action for r in reversed(manager._user_rules)
+                if r.enabled and r.agent_name in (None, manager.agent_name) and r.pattern in rules}
     with manager._lock:
-        manager._rules = [r for r in manager._rules
-                          if r.pattern not in replaced or r.id not in manager._declared_ids]
+        # An answer the user saved for the pattern decides by itself.
+        saved = {r.pattern for r in manager._rules if r.id not in manager._declared_ids}.intersection(replaced)
+        # Otherwise the user's action goes in its place: a broader rule of the file may follow.
+        manager._rules = [replace(r, action=replaced[r.pattern])
+                          if r.pattern in replaced and r.id in manager._declared_ids else r for r in manager._rules
+                          if r.pattern not in saved or r.id not in manager._declared_ids]
     # Above rules from the command line, so a catch-all there cannot hide these.
     known = set(manager._declared_ids)
     manager.load_rules_from_config(
-        {p: a for p, a in rules.items() if p not in replaced}, priority_base=60)
+        {p: replaced[p].value if p in replaced else a for p, a in rules.items() if p not in saved}, priority_base=60)
     added = manager._declared_ids - known
     manager._host_ids |= added
     # A backend with rules of its own answers for this agent, so it needs these too:
@@ -467,6 +473,14 @@ class PermissionManager:
         """Get path to approvals file."""
         return os.path.join(self.storage_dir, "approvals.json")
     
+    def __deepcopy__(self, memo):
+        """A manager of its own for a copied agent; locks and per-thread state start fresh."""
+        memo[id(self)] = new = copy.copy(self)
+        fresh = {"_lock": threading.RLock(), "_call": threading.local(),
+                 "_doom_detector": DoomLoopDetector()}
+        new.__dict__.update({k: fresh[k] if k in fresh else copy.deepcopy(v, memo) for k, v in vars(self).items()})
+        return new
+
     def _load_rules(self):
         """Load rules from disk.
 
@@ -557,7 +571,7 @@ class PermissionManager:
             # Rules of a config or YAML file stay there.
             payload = [r for r in self._rules + self._replaced_rules if r.id not in self._declared_ids]
             if self._replaced_rules:  # back to their place: the first match decides
-                payload.sort(key=lambda r: (-r.priority, self._loaded_order.get(r.id, len(payload))))
+                payload.sort(key=lambda r: (-r.priority, self._loaded_order.get(r.id, len(self._loaded_order))))
             payload = [r.to_dict() for r in payload]
             self._validate_rule_payload(payload)
             atomic_write_json(path, payload, indent=2)
@@ -874,8 +888,14 @@ class PermissionManager:
             aside = aside | {r.id for r in self._user_rules + self._rules
                              if r.action == PermissionAction.ALLOW and r.matches(tool_name)}
             by_user = self._user_rule(agent, lambda r: r.matches(tool_name) or r.matches(f"tool:{tool_name}"))
+            theirs = {r.pattern for r in self._user_rules}
+            declared = [r for r in self._rules if r.id in self._declared_ids]
+            if any(r.action == PermissionAction.ASK and r.id not in aside and r.pattern not in theirs
+                   and (r.matches(tool_name) or r.matches(f"tool:{tool_name}")) for r in declared):
+                # A file asks, which only a saved answer lifts.
+                aside |= {r.id for r in self._user_rules + declared
+                          if r.action == PermissionAction.ALLOW and r.pattern in theirs}
             if by_user and by_user.action == PermissionAction.ASK:  # not for a file to allow
-                theirs = {r.pattern for r in self._user_rules}
                 aside |= {r.id for r in self._rules
                           if r.action == PermissionAction.ALLOW and r.id in self._declared_ids
                           and r.pattern not in theirs}

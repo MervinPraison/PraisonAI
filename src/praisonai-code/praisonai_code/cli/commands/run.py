@@ -903,6 +903,12 @@ def _warn_ignored_rule(pattern: str, action: str) -> None:
         pattern, action)
 
 
+@lru_cache(maxsize=None)
+def _warn_policy_first(pattern: str) -> None:
+    logging.getLogger(__name__).warning(
+        "The permission option for %r is not used: the managed policy decides about these calls.", pattern)
+
+
 def _permissions_from_config(config) -> Optional[dict]:
     """Convert a resolved ``permissions`` config section to a pattern->action dict.
 
@@ -957,8 +963,10 @@ def _layer_flag_rules(config, flag_rules: Optional[dict]) -> Optional[dict]:
     """
     config_rules, flags = _permissions_from_config(config) or {}, dict(flag_rules or {})
     if getattr(config, "permissions_enforced", False):
-        return {**config_rules, **{p: a for p, a in flags.items()
-                                   if p not in config_rules and not _policy_asks(config_rules, p, a)}} or None
+        for pattern in [p for p, a in flags.items() if p in config_rules or _policy_asks(config_rules, p, a)]:
+            if flags.pop(pattern) != config_rules.get(pattern):
+                _warn_policy_first(pattern)
+        return {**config_rules, **flags} or None
     rules = {**flags, **{p: a for p, a in config_rules.items() if p not in flags}}
     if "*" in flags:
         rules["*"] = rules.pop("*")  # covers what no other rule does
@@ -966,7 +974,7 @@ def _layer_flag_rules(config, flag_rules: Optional[dict]) -> Optional[dict]:
 
 
 def _policy_asks(policy: dict, pattern: str, action: Any) -> bool:
-    """Whether *pattern* allows calls (``bash:git *``) of a tool that *policy* asks about by name."""
+    """Whether *pattern* allows calls that *policy* asks about, by the tool's name or its arguments."""
     import fnmatch
     import re
 
@@ -976,7 +984,7 @@ def _policy_asks(policy: dict, pattern: str, action: Any) -> bool:
     if pattern == "*" or str(getattr(action, "get", lambda *_: action)("action", action)).lower() != "allow":
         return False
     try:
-        from praisonaiagents.approval.utils import target_prefixes
+        from praisonaiagents.approval.utils import _READ_LISTING_TOOLS, target_prefixes
     except ImportError:  # older core
         return False
     start = re.split(r"[*?\[]", pattern, maxsplit=1)[0]  # the text before the first wildcard
@@ -988,7 +996,21 @@ def _policy_asks(policy: dict, pattern: str, action: Any) -> bool:
 
     asked = [n.removeprefix("tool:") for n, act in policy.items() if act == "ask" and n != "*"]
     tools = {*DEFAULT_DANGEROUS_TOOLS, *READ_CONTENT_TOOLS, *asked, pattern.removeprefix("tool:").split(":")[0]}
-    return any(":" not in name and fnmatch.fnmatch(tool, name) and reaches(tool) for name in asked for tool in tools)
+    if any(":" not in name and fnmatch.fnmatch(tool, name) and reaches(tool) for name in asked for tool in tools):
+        return True
+    head, _, rest = pattern.removeprefix("tool:").partition(":")
+
+    def meets(tool: str, name: str) -> bool:
+        """``execute_command:git *`` names the calls of a policy rule ``bash:git *`` in another way."""
+        kind, _, argument = name.partition(":")
+        if not argument or f"{kind}:" not in target_prefixes(tool) or not fnmatch.fnmatch(tool, head):
+            return False
+        if kind == "read" and not tool.endswith("read_file"):  # the first argument may not be the path
+            return bool(rest) or head != tool
+        a, b = (re.split(r"[*?\[]", text, maxsplit=1)[0] for text in (argument, rest))
+        return bool(rest) and (a.startswith(b) or b.startswith(a))
+
+    return any(meets(tool, name) for name in asked for tool in tools | _READ_LISTING_TOOLS)
 
 
 def _apply_config_defaults(

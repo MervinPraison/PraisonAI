@@ -257,6 +257,8 @@ def validate_config_data(
             "output": KNOWN_OUTPUT_KEYS,
         }.get(key)
         if section_fields is not None:
+            if value is None:
+                continue  # a section without values
             if not isinstance(value, dict):
                 location = f" in {source}" if source else ""
                 _record(f"Configuration section '{key}'{location} must be a mapping.")
@@ -471,7 +473,7 @@ class ConfigResolver:
             cwd: Current working directory to start discovery from
             strict: Force strict validation (unknown keys raise). Defaults to
                 the ``PRAISONAI_STRICT_CONFIG`` environment setting.
-            skip: Config files to leave out: ``"project"``, ``"global"``.
+            skip: Config files to leave out: ``"project"``, ``"global"``, ``"managed"``.
         """
         self._skip = skip
         self.cwd = Path(cwd) if cwd else Path.cwd()
@@ -852,7 +854,7 @@ class ConfigResolver:
         ``None`` when no managed source is configured or nothing could be
         loaded. Backward-compatible: absent configuration is a no-op.
         """
-        spec = self._managed_source_spec()
+        spec = None if "managed" in self._skip else self._managed_source_spec()
         if not spec:
             return None
 
@@ -1272,8 +1274,8 @@ class ConfigResolver:
         result = base.copy()
         
         for key, value in overlay.items():
-            if key == "_source":
-                continue  # Skip internal metadata
+            if key == "_source" or value is None and isinstance(result.get(key), dict):
+                continue  # Skip internal metadata, and a section without values
                 
             if key in result:
                 if isinstance(result[key], dict) and isinstance(value, dict):

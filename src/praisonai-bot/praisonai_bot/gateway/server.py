@@ -9950,11 +9950,13 @@ class WebSocketGateway:
             store = get_default_store()
             runner = ScheduleRunner(store)
 
+            from ..bots._defaults import mark_served_to_others
+
             def _resolve_agent(agent_id):
-                if agent_id:
-                    return self._agents.get(agent_id)
-                # Fallback: first registered agent
-                return next(iter(self._agents.values()), None) if self._agents else None
+                # Without an id: the first registered agent
+                agent = self._agents.get(agent_id) if agent_id else next(iter(self._agents.values()), None)
+                mark_served_to_others(agent)  # a job may come from someone who writes to the bot
+                return agent
 
             executor = ScheduledAgentExecutor(
                 runner=runner,

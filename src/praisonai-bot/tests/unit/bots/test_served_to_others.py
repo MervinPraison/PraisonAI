@@ -34,6 +34,13 @@ def test_members_and_handoff_targets_are_included():
     mark_served_to_others(None)
 
 
+def test_targets_of_a_channel_copy_and_agents_used_as_tools_are_included():
+    target, helper = _agent("t"), _agent("h")
+    mark_served_to_others(Agent(name="a", instructions="i", handoffs=[target]).clone_for_channel())
+    mark_served_to_others(Agent(name="b", instructions="i", tools=[helper.as_tool("help")]))
+    assert _marked(target) and _marked(helper)
+
+
 def test_a_bot_session_marks_the_agent_it_runs():
     from praisonai_bot.bots._session import BotSessionManager
 

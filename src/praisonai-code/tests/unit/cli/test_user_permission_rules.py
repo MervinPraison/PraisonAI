@@ -936,14 +936,17 @@ ECHO = ("execute_command", {"command": "echo hi"})
     ({"bash:*": "ask"}, {"execute_command:echo *": "allow"}, False),
     ({"execute_command": "ask"}, {"bash:echo *": "allow"}, False),
     ({"read:x": "deny"}, {"execute_command:echo *": "allow"}, True),
+    ({"bash:*": "allow"}, {"execute_command": "ask"}, False),
+    ({"bash:*": "allow"}, {"tool:execute_command": "ask"}, False),
 ])
 def test_a_narrower_allow_of_the_user_counts_and_one_of_a_file_does_not_lift_an_ask(tmp_path, user, file, approved):
     set_user_permissions(user)
     assert _decide(_backend(tmp_path, {**user, **file}), ECHO[0], **ECHO[1]).approved is approved
 
 
+@pytest.mark.parametrize("rule", ["web:*", "bash:*"])
 @pytest.mark.parametrize("shown, asked", [(True, True), (False, False)])
-def test_a_question_that_cannot_be_seen_is_not_asked(tmp_path, monkeypatch, shown, asked):
+def test_a_question_that_cannot_be_seen_is_not_asked(tmp_path, monkeypatch, shown, asked, rule):
     """stdin is the terminal and the output goes to a file."""
     import io
     from types import SimpleNamespace
@@ -960,6 +963,56 @@ def test_a_question_that_cannot_be_seen_is_not_asked(tmp_path, monkeypatch, show
     monkeypatch.setattr("sys.stdin", stdin)
     for name in ("__stdout__", "__stderr__"):
         monkeypatch.setattr(sys, name, SimpleNamespace(isatty=lambda: shown))
-    backend = _backend(tmp_path, {"web:*": "deny"})
+    backend = _backend(tmp_path, {rule: "ask"})
     backend.non_interactive, backend.default_prompt = False, True
     assert _decide(backend, ECHO[0], **ECHO[1]).approved is asked
+
+
+@pytest.mark.parametrize("policy, flag, kept", [
+    ("bash:echo *", "execute_command:echo *", False), ("bash:*", "execute_command:*", False),
+    ("write:*", "write_file:*", False), ("read:*", "grep:*", False), ("read:*", "tool:*", False),
+    ("bash:git *", "execute_command:echo *", True), ("read:*", "write_file:*", True),
+])
+def test_a_flag_does_not_name_the_calls_of_a_policy_in_another_way(tmp_path, monkeypatch, caplog, policy, flag, kept):
+    from praisonai_code.cli.commands import run
+
+    run._warn_policy_first.cache_clear()
+    (tmp_path / "managed").mkdir()
+    (tmp_path / "managed/config.yaml").write_text(f"enforce: true\npermissions: {{'{policy}': ask}}\n")
+    monkeypatch.setenv("PRAISONAI_MANAGED_CONFIG_DIR", str(tmp_path / "managed"))
+    apply_user_permissions({flag: "allow"})
+    assert (flag in get_user_permissions()) is kept
+    assert ("managed policy decides" in caplog.text) is not kept
+
+
+def test_a_section_without_values_keeps_the_settings_of_the_layer_below(tmp_path, recwarn):
+    from praisonai_code.cli.configuration.resolver import ConfigResolver
+
+    (tmp_path / "home/.praisonai/config.yaml").write_text("agent: {model: m, base_url: http://localhost:1}\n")
+    (tmp_path / "work/.praisonai/config.yaml").write_text("agent:\n")
+    config = ConfigResolver(tmp_path / "work").resolve()
+    assert (config.agent.model, config.agent.base_url) == ("m", "http://localhost:1")
+    assert not [w for w in recwarn if "must be a mapping" in str(w.message)]
+
+
+def test_a_managed_config_that_cannot_be_loaded_leaves_the_users_rules(tmp_path, monkeypatch):
+    (tmp_path / "managed").mkdir()
+    (tmp_path / "managed/config.yaml").write_text("agent: [a]\n")
+    monkeypatch.setenv("PRAISONAI_MANAGED_CONFIG_DIR", str(tmp_path / "managed"))
+    _config(tmp_path, "home", '  "read:*.txt": deny\n')
+    apply_user_permissions()
+    assert get_user_permissions() == {"read:*.txt": "deny"}
+
+
+@pytest.mark.parametrize("other", [{"bash:*": "deny"}, {"*": "deny"}, {"bash:*": "ask"}])
+def test_a_pattern_of_user_and_file_keeps_its_place_in_the_file(tmp_path, other):
+    from praisonaiagents import Agent
+    from praisonaiagents.approval.protocols import ApprovalConfig
+    from praisonaiagents.permissions.manager import attach_file_permissions
+
+    user = {"bash:echo *": "allow"}
+    set_user_permissions(user)
+    backend = _backend(tmp_path, user)
+    agent = Agent(name="a", instructions="i", approval=ApprovalConfig(backend=backend, permissions=user))
+    attach_file_permissions(agent, {}, {"permissions": {"bash:echo *": "ask", **other}})
+    assert _decide(backend, ECHO[0], **ECHO[1]).approved

@@ -31,6 +31,8 @@ def mark_served_to_others(agent: Any) -> None:
         seen.add(id(one))
         if isinstance(one, Agent):
             one._user_rules_approve = False
+            tools = one.tools if isinstance(one.tools, (list, tuple)) else ()  # also after ``clone_for_channel``
+            waiting += [getattr(getattr(t, "_praison_handoff_source", None), "agent", None) for t in tools]
         for name in ("agents", "handoffs"):
             members = getattr(one, name, None)
             if isinstance(members, dict):

@@ -959,6 +959,9 @@ def test_an_agent_for_others_does_not_run_what_the_user_allows(no_answer):
     ({"bash:*": "ask"}, {"bash:git status": "allow", "bash:git *": "deny"}, "bash:git status", "ask"),
     ({"write:*": "deny", "write:docs/a.md": "allow"}, {"write:docs/*": "deny"}, "write:docs/a.md", "deny"),
     ({"write:*": "ask", "write:docs/a.md": "allow"}, {"write:docs/*": "deny"}, "write:docs/a.md", "ask"),
+    ({"write:*.env": "deny"}, {"write:src/gen/*": "allow", "write:src/*": "deny"}, "write:src/gen/x.env", "deny"),
+    ({"bash:*--force*": "ask"}, {"bash:git push *": "allow", "bash:git *": "deny"}, "bash:git push --force", "ask"),
+    ({"bash:*--force*": "ask"}, {"bash:git push *": "allow", "bash:git *": "deny"}, "bash:git pull", "deny"),
 ])
 def test_an_outer_deny_does_not_loosen_the_agents_own_rules(tmp_path, nearer, outer, call, expected):
     from praisonaiagents.permissions.manager import combine_file_permissions
@@ -1004,3 +1007,25 @@ def test_auto_approve_answers_on_a_terminal_next_to_rules_about_other_calls(term
     monkeypatch.setattr(Agent, "_is_interactive_session", staticmethod(lambda: terminal))
     agent = Agent(name="a", instructions="i", approval=ApprovalConfig(backend=Backend(), permissions={"bash:git *": "allow"}))
     assert _decide(agent, ("execute_command", {"command": "echo hi"}), False) is runs
+
+
+def test_a_newly_saved_rule_stays_behind_the_older_ones(tmp_path):
+    saved = _manager(tmp_path, {})
+    for pattern, action in (("read:*", "ALLOW"), ("bash:rm *", "DENY"), ("write:a", "ALLOW")):
+        saved.add_rule(PermissionRule(pattern=pattern, action=PermissionAction[action], priority=100))
+    _manager(tmp_path, {"write:a": "ask"}).add_rule(
+        PermissionRule(pattern="bash:*", action=PermissionAction.ALLOW, priority=100))
+    assert _manager(tmp_path, {}).check("bash:rm x").action == PermissionAction.DENY
+
+
+@pytest.mark.parametrize("rules", [None, {"write:*": "ask"}])
+def test_an_agent_with_rules_can_be_deep_copied(rules, no_answer):
+    import copy
+
+    set_user_permissions(DENY_TXT)
+    agent = Agent(name="a", instructions="i")
+    attach_file_permissions(agent, {}, {"permissions": rules})
+    twin = copy.deepcopy(agent)
+    assert _denied(twin) and not _decide(twin, WRITE, False)
+    assert twin._permission_manager is not agent._permission_manager
+    assert twin._permission_manager._lock is not agent._permission_manager._lock

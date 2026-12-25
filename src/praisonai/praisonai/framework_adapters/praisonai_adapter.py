@@ -324,7 +324,7 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
                     )
                     if not approval_config.get('backend'):
                         approval.backend.ready_answers_only = True
-                        approval.backend.implied_by_rules = True
+                        approval.backend.implied_by_rules = chosen_by_user
                     return approval
                 # Otherwise map the wrapper approval dict onto the core
                 # ApprovalConfig fields. The wrapper spec carries extra keys

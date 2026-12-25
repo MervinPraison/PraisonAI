@@ -456,11 +456,14 @@ class InteractiveCLIApprovalBackend:
         return outside if outside and outside.action != PermissionAction.ALLOW else result
 
     def _stays_denied(self, request: ApprovalRequest, result: PermissionResult) -> bool:
-        """Whether a run without these rules refuses the call, and no rule is about it."""
-        if not (getattr(self, "implied_by_rules", False) or self.default_prompt) or result.rule is not None:
+        """Whether nobody can be asked about a call that a run without these rules refuses."""
+        if not (getattr(self, "implied_by_rules", False) or self.default_prompt):
             return False
-        if sys.stdin and sys.stdin.isatty() and any(s and s.isatty() for s in (sys.__stdout__, sys.__stderr__)):
+        terminal = sys.stdin and sys.stdin.isatty()
+        if terminal and any(s and s.isatty() for s in (sys.__stdout__, sys.__stderr__)):
             return False  # the question can be seen and answered
+        if result.rule is not None and not terminal:
+            return False  # an answer may be on the pipe
         from praisonaiagents import Agent
 
         return request.tool_name in Agent._resolve_default_deny_set()
