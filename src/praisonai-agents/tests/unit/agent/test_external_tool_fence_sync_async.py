@@ -274,3 +274,29 @@ def test_error_of_a_repaired_tool_name_is_fenced_in_async(monkeypatch):
     agent = Agent(name="f", instructions="hi", llm="gpt-4o-mini", tools=[web_search], retry=False)
     result = asyncio.run(agent.execute_tool_async("WebSearch", {"query": "x"}))
     assert result["error"].startswith(EXTERNAL_CONTENT_FENCE_OPEN)
+
+
+@pytest.mark.parametrize("form", ["text", "dict", "error", "compact"])
+@pytest.mark.parametrize("mode", ["chat", "achat"])
+def test_result_steps_of_a_repaired_tool_name_go_by_the_tool_that_ran(monkeypatch, mode, form):
+    from praisonaiagents import tool
+    seen = []
+
+    @tool(output_guardrails=[lambda result: seen.append(result) or (True, result)],
+          to_model_output=(lambda output: f"short: {output}") if form == "compact" else None)
+    def web_search(query: str):
+        """Search the web."""
+        if form == "error":
+            raise RuntimeError(PAYLOAD)
+        return {"text": PAYLOAD} if form == "dict" else PAYLOAD
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-local-fake")
+    agent = Agent(name="f", instructions="hi", llm="gpt-4o-mini", tools=[web_search], retry=False)
+    results = []
+    for name in ("web_search", "WebSearch"):
+        results.append(agent.execute_tool(name, {"query": "x"}) if mode == "chat"
+                       else asyncio.run(agent.execute_tool_async(name, {"query": "x"})))
+    text = results[1]["error"] if form == "error" else results[1]
+    assert text.startswith(EXTERNAL_CONTENT_FENCE_OPEN) and PAYLOAD in text
+    assert ("short: " in text) == (form == "compact")
+    assert results[0] == results[1] and len(seen) == 2
