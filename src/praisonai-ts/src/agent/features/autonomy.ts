@@ -208,6 +208,16 @@ export function isAutoApprovedByLevel(level: AutonomyLevel, toolName: string): b
   return false;
 }
 
+/** The same for one call: `auto_edit` still asks before a file of keys is read, or moved to another name. */
+export async function levelApproves(level: AutonomyLevel, { name, args }: { name: string; args: Record<string, any> }): Promise<boolean> {
+  if (level === 'full_auto' || !isAutoApprovedByLevel(level, name)) return level === 'full_auto';
+  const files = name === 'read_file' ? [args.filepath] : name === 'grep' ? [args.path]
+    : name === 'apply_patch' ? [...String(args.patch).matchAll(/^\*\*\* Move File:\s*(.*?)\s+->/gm)].map((move) => move[1]) : [];
+  if (!files.some(Boolean)) return true;
+  const { isSecretFile } = await import('../../tools/local/secret-files');
+  return !files.some((file) => typeof file === 'string' && isSecretFile(file));
+}
+
 export type DoomLoopRecovery = 'continue' | 'retry_different' | 'escalate_model' | 'request_help' | 'abort';
 
 /**

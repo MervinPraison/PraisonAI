@@ -86,6 +86,31 @@ describe('toolsets', () => {
     expect(asked).toEqual(['read_file', 'write_file', 'read_file']);
   });
 
+  it.each(['research', 'safe'])('%s does not read keys when nobody can approve it', async (name) => {
+    fs.writeFileSync('.env', 'TOKEN=abc');
+    const { told } = await run({ toolsets: [name] }, [{ name: 'read_file', args: { filepath: '.env' } }]);
+    expect(told[0]).toMatch(/can hold keys/);
+    expect(told[0]).not.toContain('abc');
+  });
+
+  it('autonomy: auto_edit asks before it reads or renames a file of keys, full_auto does not', async () => {
+    fs.writeFileSync('.env', 'TOKEN=abc');
+    fs.writeFileSync('a.txt', 'hello');
+    const asked: string[] = [];
+    const options = { toolsets: ['files', 'coding'], approval: answering(false, asked) };
+    const calls = [
+      { name: 'read_file', args: { filepath: 'a.txt' } },
+      { name: 'read_file', args: { filepath: '.env' } },
+      { name: 'apply_patch', args: { patch: '*** Move File: .env -> b.txt' } },
+    ];
+    const { told } = await run({ ...options, autonomy: { level: 'auto_edit' } }, calls);
+    expect(told[0]).toBe('1\thello');
+    expect(told.slice(1).join()).not.toContain('abc');
+    expect(asked).toEqual(['read_file', 'apply_patch']);
+    expect(fs.existsSync('b.txt')).toBe(false);
+    expect((await run({ ...options, autonomy: { level: 'full_auto' } }, calls.slice(0, 2))).told[1]).toContain('abc');
+  });
+
   it('a command is refused when nobody can approve it', async () => {
     const { told } = await run({ toolsets: ['system'] }, [{ name: 'execute_command', args: { command: 'touch made.txt' } }]);
     expect(told[0]).toMatch(/approv|denied/i);

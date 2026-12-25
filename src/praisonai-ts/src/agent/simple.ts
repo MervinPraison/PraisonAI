@@ -73,6 +73,7 @@ import {
   type ResolvedKnowledge,
 } from './features/knowledge-input';
 import type { ConfiguredKnowledge } from './features/knowledge-store';
+import type { EmbeddingOptions } from '../llm/embeddings';
 import { resolveLearnConfig, type LearnConfig } from './features/learn';
 import { resolveModelInput, type AgentModelInput } from './features/model-input';
 import { isAISDKModelObject } from '../llm/providers/ai-sdk/model-object-types';
@@ -108,7 +109,7 @@ import {
 import {
   doomLoopMessage,
   DoomLoopTracker,
-  isAutoApprovedByLevel,
+  levelApproves,
   resolveAutonomy,
   type AutonomyConfig,
 } from './features/autonomy';
@@ -1849,7 +1850,14 @@ export class Agent {
   }
 
   private attachKnowledge(knowledge: SimpleAgentConfig['knowledge']): void {
-    const resolved = resolveKnowledgeInput(knowledge);
+    // The texts go to the server this agent talks to, not to another one that the environment has a key for.
+    const resolved = resolveKnowledgeInput(knowledge, {
+      embeddings: (own) => this.embeddingSettings(own),
+      ask: async (prompt, model) => {
+        await this.ensureAuthCredentials();
+        return this.completeOnce([{ role: 'user', content: prompt }], { model });
+      },
+    });
     if (!resolved) return;
     this.knowledge = resolved.store;
     this._knowledgeInput = resolved;
@@ -1897,22 +1905,7 @@ export class Agent {
       } else if (entry instanceof Guardrail) {
         this.guardrails.push(entry);
       } else if (typeof entry === 'function') {
-        const fn = entry;
-        this.guardrails.push(new Guardrail({
-          name: fn.name || `guardrail_${i + 1}`,
-          onFail,
-          check: async (content, ctx) => {
-            const result = await fn(content, ctx);
-            if (typeof result === 'boolean') return { status: result ? 'passed' : 'failed' };
-            if (Array.isArray(result)) {
-              const [ok, value] = result;
-              return ok
-                ? { status: 'passed', modifiedContent: typeof value === 'string' ? value : undefined }
-                : { status: 'failed', message: typeof value === 'string' ? value : undefined };
-            }
-            return result;
-          },
-        }));
+        this.guardrails.push(new Guardrail({ name: entry.name || `guardrail_${i + 1}`, onFail, check: entry as GuardrailConfig['check'] }));
       } else {
         this.guardrails.push(new Guardrail(entry as GuardrailConfig));
       }
@@ -2593,8 +2586,8 @@ export class Agent {
   }
 
   /** Ask this agent's approval manager about a tool call; its autonomy level may answer. */
-  private approveCall(call: { id: string; name: string; args: Record<string, any> }, signal?: AbortSignal, turn?: ToolTurn) {
-    const approved = this._autonomyConfig?.enabled && isAutoApprovedByLevel(this._autonomyConfig.level, call.name);
+  private async approveCall(call: { id: string; name: string; args: Record<string, any> }, signal?: AbortSignal, turn?: ToolTurn) {
+    const approved = this._autonomyConfig?.enabled && await levelApproves(this._autonomyConfig.level, call);
     return askApproval(this.approvalManager!, this, call, signal, { approved, owner: turn?.owner });
   }
 
@@ -2625,7 +2618,7 @@ export class Agent {
       ? this.executeHandoff(handoff, args, turn, signal)
       : this.callToolFunction(fn, args, signal, callId);
     const placed = this._toolPlace
-      ? () => this._toolPlace!.runTool(name, args, local)
+      ? () => this._toolPlace!.runTool(name, args, local, toolObjects.get(fn))
       : local;
     if (!this._toolConfig) return placed();
     return executeWithToolConfig(this._toolConfig, name, placed, (ms) => wait(ms, signal), signal);
@@ -3442,7 +3435,12 @@ export class Agent {
       return response.content ?? '';
     }
     const { resolveBackend } = await import('../llm/backend-resolver');
-    const resolved = await resolveBackend(model, { attribution: this.attribution ? this.ids() : undefined });
+    // The agent's own key and server serve another model of its own provider as well.
+    const own = !this._modelObject && (this._apiKey !== undefined || this._baseURL) && parsed.providerId === parseModelString(this.llm).providerId;
+    const resolved = await resolveBackend(model, {
+      attribution: this.attribution ? this.ids() : undefined,
+      ...(own && { config: { ...(this._apiKey !== undefined && { apiKey: this._apiKey }), ...(this._baseURL && { baseUrl: this._baseURL }), ...(this._plainFetch && { fetch: this._plainFetch }) } }),
+    });
     const provider = hookedModel(this, model, tracedProvider(this.meteredProvider(this.withoutOwnRetries(resolved.provider), model)));
     if (opts.schema) {
       const structured = await provider.generateObject({
@@ -4874,14 +4872,18 @@ export class Agent {
    * ```
    */
   async embed(text: string | string[], options?: { model?: string }): Promise<number[] | number[][]> {
-    const [{ settingsOfAgent }, { embed, embedMany }, { isNameOnOwnServer }] =
-      await Promise.all([import('../embeddings'), import('../llm/embeddings'), import('../llm/backend-resolver')]);
+    const [settings, { embed, embedMany }] = await Promise.all([this.embeddingSettings({ model: options?.model }), import('../llm/embeddings')]);
+    return Array.isArray(text) ? (await embedMany(text, settings)).embeddings : (await embed(text, settings)).embedding;
+  }
+
+  /** `own`, with this agent's key and server where they fit and nothing else is set. */
+  private async embeddingSettings(own: EmbeddingOptions): Promise<EmbeddingOptions> {
+    const [{ settingsOfAgent }, { isNameOnOwnServer }] = await Promise.all([import('../embeddings'), import('../llm/backend-resolver')]);
     await this.ensureAuthCredentials();
-    const settings = settingsOfAgent({
+    return settingsOfAgent({
       provider: this._useAISDKBackend && !isNameOnOwnServer(this.llm, this._baseURL || undefined) ? parseModelString(this.llm).providerId : 'openai',
       apiKey: this._apiKey, baseUrl: this._baseURL, fetch: this._plainFetch,
-    }, { model: options?.model });
-    return Array.isArray(text) ? (await embedMany(text, settings)).embeddings : (await embed(text, settings)).embedding;
+    }, own);
   }
 
   /**

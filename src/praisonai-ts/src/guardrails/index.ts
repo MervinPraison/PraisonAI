@@ -161,6 +161,23 @@ export function expandGuardrails<Entry>(
 }
 
 /**
+ * What a check answered, in any form that a guardrail may use: true or false, `[ok, text]`, Python's
+ * `{ success, result, error }`, or a `GuardrailResult`. Anything else has failed: it cannot be told from a refusal.
+ */
+function readResult(answer: unknown, name: string): GuardrailResult {
+  if (typeof answer === 'boolean') return { status: answer ? 'passed' : 'failed' };
+  const result = answer as (GuardrailResult & GuardrailValidationResult) | null | undefined;
+  const python = typeof result?.success === 'boolean' && result.status === undefined;
+  if (Array.isArray(answer) || python) {
+    const [ok, value] = python ? [result.success, result.success ? result.result : result.error] : answer as unknown[];
+    const text = typeof value === 'string' ? value : undefined;
+    return ok ? { status: 'passed', modifiedContent: text } : { status: 'failed', message: text };
+  }
+  if (result && ['passed', 'failed', 'warning'].includes(result.status)) return result;
+  return { status: 'failed', message: `The check of guardrail "${name}" gave no readable result. Return true, false, [ok, text] or { status: 'passed' | 'failed' }.` };
+}
+
+/**
  * Guardrail class
  */
 export class Guardrail {
@@ -179,7 +196,7 @@ export class Guardrail {
 
   async run(content: string, context?: GuardrailContext): Promise<GuardrailResult> {
     try {
-      return await this.check(content, context);
+      return readResult(await this.check(content, context), this.name);
     } catch (error: any) {
       return {
         status: 'failed',
