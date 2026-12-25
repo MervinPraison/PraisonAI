@@ -149,6 +149,20 @@ def test_a_store_without_a_working_listing_is_indexed(tmp_path, monkeypatch, err
     assert len(second.knowledge.search("office", agent_id=second.agent_id, limit=9).results) == 1
 
 
+@pytest.mark.parametrize("error", [RuntimeError, NotImplementedError])
+@pytest.mark.parametrize("name, expected", [("handbook", 1), (None, 0)])
+def test_the_log_names_a_partition_that_keeps_outdated_copies(tmp_path, monkeypatch, caplog, error, name, expected):
+    def get_all(self, **kwargs):
+        raise error("no listing")
+
+    monkeypatch.setattr(SQLiteKnowledgeAdapter, "get_all", get_all)
+    config = KnowledgeConfig(sources=["The office opens at nine."], agent_id=name, **_config(tmp_path))
+    agent = Agent(name="A", instructions="x", knowledge=config, output="silent")
+    with caplog.at_level(logging.WARNING):
+        assert "nine" in agent.retrieve("office").context
+    assert sum("'handbook' keeps the copies" in r.getMessage() for r in caplog.records) == expected
+
+
 @pytest.mark.parametrize("error", [ConnectionError, TimeoutError])
 def test_an_outage_is_waited_out(tmp_path, monkeypatch, error):
     def get_all(self, **kwargs):

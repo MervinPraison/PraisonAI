@@ -692,10 +692,14 @@ def partition_entries(knowledge: Any, partition: Dict[str, Any], agent_id: str) 
 
     In a store that cannot list, the copies of earlier starts are neither skipped
     nor replaced. ``partition`` then moves to ``agent_id``, which is new for every
-    ``Agent``, so that a search does not return them all.
+    ``Agent``, so that a search does not return them all. A partition that the user
+    named is ``agent_id`` already and keeps them, which the log says.
     """
     listing = _Listing(knowledge)
     stored = stored_entries(listing, partition)
     if not listing.supported:
+        if partition["agent_id"] == agent_id:  # Named by the user, maybe shared: it cannot move
+            logger.warning("Knowledge partition %r keeps the copies of earlier starts, also outdated ones, "
+                           "because its store cannot list them. Delete them there after a source changed.", agent_id)
         partition["agent_id"] = agent_id
     return stored
