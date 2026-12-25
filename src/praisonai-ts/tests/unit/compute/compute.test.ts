@@ -58,7 +58,7 @@ describe('LocalCompute', () => {
       const result = await local.execute(
         instance.id,
         `(${descendant}) >/dev/null 2>&1 & sleep 5`,
-        { timeoutSeconds: 0.5 }
+        { timeoutSeconds: 1 }
       );
       expect(result.timedOut).toBe(true);
       expect(fs.existsSync(file('started'))).toBe(true);

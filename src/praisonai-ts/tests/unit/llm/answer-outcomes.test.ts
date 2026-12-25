@@ -11,7 +11,7 @@ import { OpenAIProvider } from '../../../src/llm/providers/openai';
 import { AnthropicProvider } from '../../../src/llm/providers/anthropic';
 import { GoogleProvider } from '../../../src/llm/providers/google';
 import { AISDKBackend } from '../../../src/llm/providers/ai-sdk/backend';
-import { quickBackOff } from './quick-back-off';
+import { quickBackOff } from '../../helpers/quick-back-off';
 
 type Mode = 'ok' | 'end' | 'reset' | 'length' | 'error' | 'hang' | 'http500' | 'emptyLength';
 

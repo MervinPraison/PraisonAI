@@ -101,6 +101,7 @@ jobs:
       - name: Typecheck
         run: npx tsc -p tsconfig.test.json
       - name: Pack, install, run and measure on Node 22
+        id: pack
         run: node scripts/check-package.mjs --app "$RUNNER_TEMP/app"
       # Issue #4437: `crypto` and `events` were static imports on the Agent
       # graph, so a webview bundle died at IMPORT time with no error boundary
@@ -108,7 +109,7 @@ jobs:
       # work perfectly. Checks the sources and the dist/ that packing just
       # built, which includes the ESM shim used in the published output.
       - name: Loadable in a webview
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.pack.outcome != 'skipped' }}
         run: npm run check:webview
       - uses: actions/setup-node@v4
         with:

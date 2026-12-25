@@ -90,7 +90,7 @@ Use this section when triaging GitHub issues or reviewing PRs that touch `src/pr
 - [ ] **API surface:** Prefer existing `Agent` options; reject knobs with no consumer or that duplicate behaviour
 - [ ] **Types:** Full TypeScript types; no `any` without justification
 - [ ] **Parity:** If the change mirrors Python, check §25 and update parity trackers when needed
-- [ ] **Tests:** `npm run build && npm test` pass; new behaviour has unit tests in `tests/`
+- [ ] **Tests:** `npm run build && npx tsc -p tsconfig.test.json && npm test` pass; new behaviour has unit tests in `tests/`
 - [ ] **Deps:** Optional deps only; lazy import heavy modules
 - [ ] **Backward compatible:** Public API breaks require deprecation path
 - [ ] **Mirror:** Do not merge direct fixes to praisonai-js — sync workflow publishes after monorepo merge
@@ -98,7 +98,7 @@ Use this section when triaging GitHub issues or reviewing PRs that touch `src/pr
 **Commands for reviewers and CI**
 
 ```bash
-cd src/praisonai-ts && npm install && npm run build && npm test
+cd src/praisonai-ts && npm install && npm run build && npx tsc -p tsconfig.test.json && npm test
 ```
 
 ### 2.2 TypeScript SDK Source Structure
@@ -720,6 +720,9 @@ tests/
 ### 15.2 Run Tests
 
 ```bash
+# Types of src/ and tests/ (jest compiles without checking them)
+npx tsc -p tsconfig.test.json
+
 # All tests
 npm test
 
@@ -872,7 +875,7 @@ Every feature implemented must have a corresponding CLI representation:
 For every feature/change, verify:
 
 - [ ] **Tests pass**: `npm test`
-- [ ] **TypeScript compiles**: `npm run build`
+- [ ] **TypeScript compiles**: `npm run build`, and with the tests `npx tsc -p tsconfig.test.json`
 - [ ] **Lint clean**: `npm run lint`
 - [ ] **Package shape**: `npm run verify:dist` after a build; `npm run check:examples` when examples change
 - [ ] **Parity gates pass** (§25): exports, signatures, behaviour

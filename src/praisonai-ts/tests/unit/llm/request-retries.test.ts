@@ -7,7 +7,7 @@ import { Agent } from '../../../src/agent/simple';
 import { AnthropicProvider, GoogleProvider, OpenAIProvider } from '../../../src/llm/providers';
 import { AISDKBackend } from '../../../src/llm/providers/ai-sdk';
 import type { LLMProvider } from '../../../src/llm/providers/types';
-import { quickBackOff } from './quick-back-off';
+import { quickBackOff } from '../../helpers/quick-back-off';
 
 const soon = { 'retry-after-ms': '1' };
 const messages = [{ role: 'user' as const, content: 'hi' }];

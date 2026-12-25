@@ -1,6 +1,6 @@
 /** Providers fail in many ways: recover from the short ones, report the rest honestly. */
 import { contractCase, mentions, outcome, PATHS } from './support';
-import { quickBackOff } from '../../unit/llm/quick-back-off';
+import { quickBackOff } from '../../helpers/quick-back-off';
 
 /** Tells the client to retry almost at once, so no test waits for a back-off. */
 const soon = { 'retry-after-ms': '1' };

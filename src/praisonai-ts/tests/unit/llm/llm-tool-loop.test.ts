@@ -13,7 +13,7 @@ import {
   type LLMEvent,
 } from '../../../src/llm/index';
 import { tool } from '../../../src/tools/decorator';
-import { quickBackOff } from './quick-back-off';
+import { quickBackOff } from '../../helpers/quick-back-off';
 
 const mockCreate = jest.fn<(...args: any[]) => any>();
 
