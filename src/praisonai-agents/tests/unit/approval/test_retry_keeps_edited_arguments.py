@@ -133,6 +133,75 @@ def test_an_approver_of_each_attempt_edits_what_the_model_asked_for(setup, monke
     assert backend.requests == [ASKED] * 2
 
 
+@pytest.mark.parametrize("reuse", [True, False])
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_a_change_of_the_request_itself_holds_for_every_attempt(setup, monkeypatch, asynchronous, reuse):
+    """Each answer changes what the model asked for, also with one question per attempt."""
+    agent, backend, _ = setup
+    backend.reuse_answers = reuse
+    calls = []
+
+    async def halve_in_place(request):
+        backend.requests.append(request.arguments["options"]["limit"])
+        request.arguments["options"]["limit"] //= 2
+        return ApprovalDecision(approved=True)
+
+    monkeypatch.setattr(backend, "request_approval", halve_in_place)
+
+    def fetch_page(options: dict) -> str:
+        """Fetch a page."""
+        calls.append(options["limit"])
+        if len(calls) < 3:
+            raise ConnectionError("reset")
+        return "done"
+
+    agent.tools = [fetch_page]
+    asked = {"options": {"limit": 100}}
+    if asynchronous:
+        asyncio.run(agent.execute_tool_async("fetch_page", asked))
+    else:
+        agent.execute_tool("fetch_page", asked)
+    assert calls == [50] * 3
+    assert backend.requests == [100] * (1 if reuse else 3)
+
+
+def test_the_copy_for_a_later_attempt_keeps_types_and_loops():
+    from collections import defaultdict
+    from praisonaiagents.agent.tool_execution import _own_copy
+
+    state = defaultdict(list, a=[1])
+    state["self"] = state
+    own = _own_copy({"state": state, "pair": ([1], 2)})
+    own["state"]["a"].append(2)
+    own["state"]["new"].append(3)
+    own["pair"][0].append(4)
+    assert own["state"]["self"] is own["state"]
+    assert state["a"] == [1] and "new" not in state
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_the_approver_of_a_rule_of_another_agent_decides_about_later_attempts(setup, monkeypatch, asynchronous):
+    """After a handoff the agent whose rule asks may have the approver; it counts whom that one is."""
+    from praisonaiagents.permissions.rules import PermissionAction
+
+    agent, backend, calls = setup
+    registry = get_approval_registry()
+    registry.remove_backend(agent_name=agent.name)
+    agent._approval_backend, backend.reuse_answers = None, False
+    source = Agent(name="source", instructions="x")
+    source._approval_backend = backend
+
+    def restriction(name, arguments, asking=None, **_):
+        if asking is not None:
+            asking.append(source)
+        return PermissionAction.ASK
+
+    monkeypatch.setattr(agent, "_permission_manager_restriction", restriction)
+    assert _call(agent, asynchronous) == "done"
+    assert calls == [EDITED] * 2
+    assert backend.requests == [ASKED] * 2
+
+
 @pytest.mark.parametrize("setup", ["registry"], indirect=True)
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 def test_the_default_prompt_of_an_agent_leaves_the_question_to_the_registry(setup, monkeypatch, asynchronous):

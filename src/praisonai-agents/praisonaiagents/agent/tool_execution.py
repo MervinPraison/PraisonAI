@@ -313,6 +313,7 @@ _hook_depth: "contextvars.ContextVar[int]" = contextvars.ContextVar("_hook_depth
 
 # Arguments an approver chose for the running tool call, by tool name. Approval runs on
 # each attempt, so a retry starts from these. A dict, as attempts may run in worker threads.
+_ASKED_BACKEND = object()  # with the tool name, the key of the backend that is asked
 _approved_call: "contextvars.ContextVar[Optional[dict]]" = contextvars.ContextVar("_approved_call", default=None)
 
 
@@ -332,13 +333,29 @@ def _attempt_arguments(function_name, arguments):
     return arguments if approved is None else _own_copy(approved)
 
 
-def _own_copy(value):
+def _own_copy(value, seen=None):
     """*value* with its own dicts, lists, tuples and sets at every depth; other objects are shared."""
+    seen = {} if seen is None else seen  # copies by id, as a value may contain itself
+    if id(value) in seen:
+        return seen[id(value)]
+    if type(value) is tuple:
+        return tuple(_own_copy(item, seen) for item in value)
+    if not isinstance(value, (dict, list, set)):
+        return value
+    own = seen[id(value)] = copy.copy(value)  # keeps a subclass, such as defaultdict
     if isinstance(value, dict):
-        return {key: _own_copy(item) for key, item in value.items()}
-    if type(value) in (list, tuple, set):
-        return type(value)(_own_copy(item) for item in value)
-    return value
+        own.update([(key, _own_copy(item, seen)) for key, item in value.items()])
+    elif isinstance(value, list):
+        own[:] = [_own_copy(item, seen) for item in value]
+    return own
+
+
+def _was_edited(shown, arguments):
+    """Whether an approver changed the copy of *arguments* that it was shown."""
+    try:
+        return bool(shown != arguments)
+    except Exception:  # noqa: BLE001 - not comparable, such as a dict that contains itself
+        return True
 
 
 class _LoopOpen:
@@ -3129,6 +3146,9 @@ class ToolExecutionMixin:
                     return _allowed()
                 return decision
         mcp_risk = mcp_risk or action_risk
+        attempts = _approved_call.get()
+        if attempts is not None:
+            attempts[_ASKED_BACKEND, tool_name] = backend  # None: the registry asks its own
 
         if backend is not None:
             # Also honour approval requirements registered through the public
@@ -4226,12 +4246,8 @@ class ToolExecutionMixin:
         attempts = _approved_call.get()
         if not edited or attempts is None:
             return
-        # The default prompt of an agent leaves the question to the registry's backend.
-        own = getattr(self, "_approval_backend", None)
-        if getattr(own, "attached_by_default", False) is True:
-            own = None
         # A backend that is asked on each attempt edits what the model asked for.
-        if registry._reuses_answers(own, name):
+        if registry._reuses_answers(attempts.get((_ASKED_BACKEND, function_name)), name):
             attempts[function_name] = _own_copy(arguments)
 
     def _edited_call_denial(self, function_name, arguments):
@@ -4261,8 +4277,8 @@ class ToolExecutionMixin:
         if manager_denial is not None:
             return manager_denial
 
-        asked = _own_copy(arguments or {})  # an approver may also change the request itself
-        decision = self._resolve_approval_decision(function_name, arguments, is_async=False)
+        shown = _own_copy(arguments or {})  # an approver may also change the request itself
+        decision = self._resolve_approval_decision(function_name, shown, is_async=False)
         
         if decision.approved is not True:
             error_msg = f"Tool execution denied: {decision.reason}"
@@ -4276,9 +4292,9 @@ class ToolExecutionMixin:
                 )
             return {"error": error_msg, "approval_denied": True}
         
-        edited = bool(decision.modified_args) or asked != (arguments or {})
+        edited = bool(decision.modified_args) or _was_edited(shown, arguments or {})
         if edited:
-            arguments = self._clean_tool_arguments(function_name, decision.modified_args or arguments)
+            arguments = self._clean_tool_arguments(function_name, decision.modified_args or shown)
             logger.info(f"Using modified arguments: {arguments}")
             # Re-authorize: an approval backend may have rewritten the arguments
             # into a command that an argument-scoped deny rule prohibits. The
@@ -4313,8 +4329,8 @@ class ToolExecutionMixin:
         if manager_denial is not None:
             return manager_denial
 
-        asked = _own_copy(arguments or {})  # an approver may also change the request itself
-        decision_coro = self._resolve_approval_decision(function_name, arguments, is_async=True)
+        shown = _own_copy(arguments or {})  # an approver may also change the request itself
+        decision_coro = self._resolve_approval_decision(function_name, shown, is_async=True)
         decision = await decision_coro
         
         if decision.approved is not True:
@@ -4329,9 +4345,9 @@ class ToolExecutionMixin:
                 )
             return {"error": error_msg, "approval_denied": True}
         
-        edited = bool(decision.modified_args) or asked != (arguments or {})
+        edited = bool(decision.modified_args) or _was_edited(shown, arguments or {})
         if edited:
-            arguments = self._clean_tool_arguments(function_name, decision.modified_args or arguments)
+            arguments = self._clean_tool_arguments(function_name, decision.modified_args or shown)
             logger.info(f"Using modified arguments: {arguments}")
             # Re-authorize modified args against the deny gate — see the sync
             # path for rationale.
