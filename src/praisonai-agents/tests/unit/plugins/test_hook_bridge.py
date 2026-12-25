@@ -991,7 +991,7 @@ class TestInboundRewrite:
             _append("one"), _TextPlugin("deny", lambda text: PluginDecision.deny("no")), last,
         ))
         assert HookRunner.is_blocked(results) is True
-        assert last.seen == []
+        assert last.seen == ["hi one"]  # an observer still sees a refused message
 
     @pytest.mark.parametrize("is_async", [False, True])
     def test_prompt_rewrite_is_returned(self, is_async):
@@ -1022,7 +1022,7 @@ class TestInboundRewrite:
         )
         allowed, _ = self._prepare(reg, is_async)
         assert allowed is False
-        assert last.seen == []
+        assert last.seen == ["hi one"]
 
     @pytest.mark.parametrize("method", ["chat", "achat"])
     def test_chat_sends_the_rewritten_prompt(self, method):
@@ -1075,6 +1075,7 @@ class TestRewritesOfDirectHooksStay:
     def test_agent_prompt(self, priority, is_async, monkeypatch, tmp_path):
         monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
         monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+        monkeypatch.chdir(tmp_path)
         reg = _wire(_append("one"))
         self._mask(reg, HookEvent.BEFORE_AGENT, priority, "prompt")
         assert TestInboundRewrite._prepare(reg, is_async, "pay 4111") == (

@@ -1236,11 +1236,9 @@ class PluginManager:
                         # before the next policy, and stop the chain on denial.
                         # AFTER_AGENT adapters mutate the shared response, so
                         # stacked redactors must also run in order.
-                        # So must stacked inbound message rewrites, and prompt rewrites.
-                        sequential=event in (
-                            PluginHook.MESSAGE_SENDING, PluginHook.AFTER_AGENT,
-                            PluginHook.MESSAGE_RECEIVED, PluginHook.BEFORE_AGENT,
-                        ),
+                        # Inbound message and prompt rewrites need no flag: the
+                        # runner orders them, and observers still see a denial.
+                        sequential=event in (PluginHook.MESSAGE_SENDING, PluginHook.AFTER_AGENT),
                     )
                     hook_ids.append(hook_id)
                     count += 1
