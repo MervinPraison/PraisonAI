@@ -381,6 +381,70 @@ def build_diff_preview(
     return None
 
 
+_RISK_LEVELS = ("low", "medium", "high", "critical")
+# Methods that run whichever action they are given. Any other method is one action.
+_RUN_METHODS = frozenset({"run", "_run", "arun", "_arun", "safe_run", "__call__"})
+
+
+def _called_actions(chain: List[Any], given: List[Any]) -> List[Any]:
+    """The actions a call runs: the *given* ones, a default, or a method passed as the tool."""
+    import functools
+    import inspect
+
+    any_name = True
+    for level in chain:
+        entry = level
+        if isinstance(level, functools.partial):
+            if level.args:  # ``partial(mail.run, "send")``
+                bound = inspect.signature(level.func).bind_partial(*level.args).arguments
+                if "action" in bound:
+                    return [bound["action"]]
+        elif not inspect.isroutine(level):
+            target = None if inspect.isclass(level) else getattr(level, "_signature_target", None)
+            entry = target() if target else getattr(level, "run", None) or getattr(level, "_run", level)
+        try:
+            params = inspect.signature(entry).parameters
+        except (TypeError, ValueError):
+            continue
+        if "action" in params:
+            return given or [params["action"].default]
+        if inspect.ismethod(entry) and entry.__name__ not in _RUN_METHODS:
+            return [entry.__name__]
+        any_name = any_name and any(p.kind is p.VAR_KEYWORD for p in params.values())
+    # Without a parameter that takes it, an ``action`` sent along never arrives.
+    return given if given and any_name else [None]
+
+
+def action_approval_risk(tool: Any, arguments: Optional[Dict[str, Any]] = None) -> Optional[str]:
+    """The risk level at which this call of *tool* asks for approval, or ``None`` if it does not ask.
+
+    Reads ``approval_actions``, described at :class:`~praisonaiagents.tools.base.BaseTool`,
+    from the tool or from the tool that a bound method, ``functools.partial``,
+    ``functools.wraps`` function or ``@tool`` wrapper stands for.
+    """
+    chain: List[Any] = []
+    while True:
+        chain.append(tool)
+        levels = getattr(tool, "approval_actions", None)
+        if isinstance(levels, (dict, list, tuple, set, frozenset)):
+            break
+        inner = (getattr(tool, name, None) for name in ("__wrapped__", "func", "_func", "__self__"))
+        tool = next((t for t in inner if t is not None), None)
+        if tool is None or len(chain) > 8:
+            return None
+
+    def fold(action: Any) -> Any:
+        return action.strip().lower().replace("-", "_") if isinstance(action, str) else None
+
+    if not isinstance(levels, dict):  # names without a level
+        levels = dict.fromkeys(levels, "high")
+    levels = {fold(name): level for name, level in levels.items()}
+    given = [v for k, v in (arguments or {}).items() if bare_argument_name(k).lower() == "action"]
+    risks = [levels.get(fold(action), "high") for action in _called_actions(chain, given)]
+    risks = [r if r in _RISK_LEVELS else "high" for r in risks if r is not None]
+    return max(risks, key=_RISK_LEVELS.index, default=None)
+
+
 def run_coroutine_safely(
     coro: Awaitable[T], 
     timeout: Optional[float] = None

@@ -3646,7 +3646,8 @@ Summary:"""
                 # The proxy itself asks for a tool that always needs approval.
                 action = self._permission_manager_restriction(name, arguments)
                 if action == PermissionAction.DENY or action == PermissionAction.ASK and (
-                        read_tool_paths(name) is not None or not is_approval_required(name)):
+                        read_tool_paths(name) is not None or not is_approval_required(name)) or (
+                        not is_approval_required(name) and self._action_approval_risk(name, arguments)):
                     decision = self._resolve_approval_decision(name, arguments, sticky=False)
                     if decision.approved is not True:
                         return (decision.reason or "approval denied") \
