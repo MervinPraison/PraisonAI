@@ -1088,12 +1088,15 @@ class GatewayHandler:
             print(f"PID lock status: Unavailable ({e})")
         
         # Try to connect to health endpoint
-        url = f"http://{host}:{port}/health"
+        from praisonai_bot.gateway.port_utils import local_endpoint
+
+        scheme, tls = local_endpoint(host, port)
+        url = f"{scheme}://{host}:{port}/health"
         
         try:
             import time as _time
 
-            with urllib.request.urlopen(url, timeout=5) as response:
+            with urllib.request.urlopen(url, timeout=5, **tls) as response:
                 data = json.loads(response.read().decode())
                 print(f"Gateway Status: {data.get('status', 'unknown')}")
                 print(f"  Uptime: {data.get('uptime', 0):.1f}s")
@@ -1164,7 +1167,10 @@ class GatewayHandler:
         except Exception:
             return
 
-        url = f"http://{host}:{port}/info"
+        from praisonai_bot.gateway.port_utils import local_endpoint
+
+        scheme, tls = local_endpoint(host, port)
+        url = f"{scheme}://{host}:{port}/info"
         try:
             req = urllib.request.Request(url)
             token = __import__("os").environ.get("GATEWAY_AUTH_TOKEN", "").strip()
@@ -1173,7 +1179,7 @@ class GatewayHandler:
             # HTTP probe deliberately omits it rather than expose the credential.
             if token and host in ("127.0.0.1", "localhost", "::1"):
                 req.add_header("Authorization", f"Bearer {token}")
-            with urllib.request.urlopen(req, timeout=3) as response:
+            with urllib.request.urlopen(req, timeout=3, **tls) as response:
                 data = json.loads(response.read().decode())
         except Exception:
             return

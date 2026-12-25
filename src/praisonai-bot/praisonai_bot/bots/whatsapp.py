@@ -55,7 +55,9 @@ from ._session import BotSessionManager
 from ._rate_limit import RateLimiter
 from ._ack import AckReactor
 from ._outbound_resilience import OutboundResilienceMixin
-from ._channel_access import user_key, warn_if_nobody_matches
+from ._channel_access import (
+    split_ids, user_key, warn_if_nobody_matches, whatsapp_filter, with_numbers,
+)
 from ._unknown_user import is_open_channel_sender_allowed, is_web_sender_allowed
 from ._whatsapp_web_adapter import jid_text, undump_jid
 
@@ -231,20 +233,26 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         # Message filtering (Web mode).
         # Default: respond only to self-messages (IsFromMe).
         # --respond-to-all opens to everyone.
-        # --respond-to / --respond-to-groups whitelist specific senders.
-        self._respond_to_all = respond_to_all
+        # --respond-to / --respond-to-groups whitelist specific senders
+        # (in Cloud mode --respond-to adds to the config's allowed_users).
+        only = whatsapp_filter({**kwargs, "allowed_numbers": allowed_numbers,
+                                "allowed_groups": allowed_groups, "respond_to_all": respond_to_all})
+        self._respond_to_all = bool(only["respond_to_all"])
         self._allowed_numbers: set[str] = set()
         self._allowed_groups: set[str] = set()
         # Where the account itself wrote: (sender, chat) -> phone form of that chat, "" for
         # its chat with itself. A config reload judges the runs of these messages by it.
         self._own_messages: Dict[tuple[str, str], str] = {}
+        if self._mode == "cloud":
+            self.config = with_numbers(self.config, only)
+            if only["allowed_groups"]:
+                logger.warning("whatsapp: allowed_groups/respond_to_groups apply to Web mode "
+                               "only; Cloud mode has no group chats")
         users = self.config.allowed_users or []
-        listed = [*(allowed_numbers or []), *users]
+        listed = [*split_ids(only["allowed_numbers"]), *users]
         self._allowed_numbers.update(key for n in listed if (key := user_key(n, "whatsapp")))
         warn_if_nobody_matches(listed if self._mode == "web" else users, "whatsapp")
-        if allowed_groups:
-            for g in allowed_groups:
-                self._allowed_groups.add(g.strip())
+        self._allowed_groups.update(split_ids(only["allowed_groups"]))
 
         self._is_running = False
         self._started_at: Optional[float] = None
@@ -255,7 +263,8 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
             self.config,
             platform="whatsapp",
             opened=self._mode == "web" and bool(
-                respond_to_all or self._allowed_numbers or self._allowed_groups),
+                self._respond_to_all or self._allowed_numbers or self._allowed_groups),
+            everyone=self._respond_to_all if self._mode == "web" else None,
         )
         self._message_handlers: List[Callable] = []
         self._runner: Any = None

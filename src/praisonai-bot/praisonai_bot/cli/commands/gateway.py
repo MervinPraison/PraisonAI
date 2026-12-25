@@ -965,13 +965,16 @@ def _fetch_gateway(host: str, port: int, path: str, timeout: float = 5.0):
     import urllib.error
     import urllib.request
 
-    url = f"http://{host}:{port}{path}"
+    from praisonai_bot.gateway.port_utils import local_endpoint
+
+    scheme, tls = local_endpoint(host, port)
+    url = f"{scheme}://{host}:{port}{path}"
     try:
         req = urllib.request.Request(url)
         token = _resolve_gateway_auth_token()
         if token and host in _LOOPBACK_HOSTS:
             req.add_header("Authorization", f"Bearer {token}")
-        with urllib.request.urlopen(req, timeout=timeout) as response:
+        with urllib.request.urlopen(req, timeout=timeout, **tls) as response:
             return response.status, json.loads(response.read().decode())
     except urllib.error.HTTPError as exc:
         return exc.code, None
@@ -1806,8 +1809,9 @@ def _resolve_gateway_rest_url(
                 resolved_port = 8765
         else:
             resolved_port = port
+        scheme = "http"
         try:
-            from praisonai_bot.gateway.port_utils import GatewayPIDLock
+            from praisonai_bot.gateway.port_utils import GatewayPIDLock, local_endpoint
 
             # Key the lock lookup by the requested host+port so a gateway on a
             # non-default endpoint is found instead of silently probing 8765.
@@ -1816,10 +1820,10 @@ def _resolve_gateway_rest_url(
             ).get_lock_info()
             if info and info.get("is_running"):
                 resolved_host, resolved_port = info["host"], info["port"]
+            scheme, _ = local_endpoint(resolved_host, resolved_port)
         except Exception:  # pragma: no cover — advisory only
             pass
         parsed = urlparse(f"http://{resolved_host}:{resolved_port}")
-        scheme = "http"
 
     rest_url = urlunparse(
         (scheme, parsed.netloc, parsed.path, parsed.params, parsed.query, parsed.fragment)
@@ -1837,15 +1841,21 @@ def _channel_control(
     port: Optional[int] = None,
 ) -> None:
     """POST a pause/resume/reconnect action to the running gateway."""
-    import requests
+    import json
     import sys
+    import urllib.request
+    from urllib.parse import quote, urlsplit
+
+    from praisonai_bot.gateway.port_utils import local_endpoint
 
     rest_url = _resolve_gateway_rest_url(url, host=host, port=port)
     try:
-        response = requests.post(f"{rest_url}api/channels/{name}/{action}", timeout=10)
-        response.raise_for_status()
-
-        result = response.json()
+        at = urlsplit(rest_url)
+        tls = {} if url else local_endpoint(at.hostname, at.port)[1]
+        request = urllib.request.Request(
+            f"{rest_url}api/channels/{quote(name)}/{action}", method="POST")
+        with urllib.request.urlopen(request, timeout=10, **tls) as response:
+            result = json.loads(response.read())
         if result.get("success"):
             print(f"✅ Channel '{name}' {action}{'ed' if action != 'pause' else 'd'} successfully")
         else:
