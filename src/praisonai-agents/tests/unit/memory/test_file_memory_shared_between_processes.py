@@ -2,6 +2,7 @@
 
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -76,3 +77,20 @@ def test_unchanged_files_are_not_read_again(pair, monkeypatch):
     memory.search("fact", memory_types=["long_term"])
     monkeypatch.setattr(memory, "_read_json", lambda *a: pytest.fail("read an unchanged file"))
     assert memory.search("fact", memory_types=["long_term"])
+
+
+def test_a_lock_that_stays_busy_delays_only_the_first_call(pair, monkeypatch):
+    fcntl = pytest.importorskip("fcntl")
+    memory = pair[0]
+    monkeypatch.setattr(memory._lock._store_lock, "_timeout", 0.6)
+    memory._lock._store_lock._file_lock.timeout = 0.6
+    with open(memory.user_path / ".store.lock", "w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        started = time.monotonic()
+        memory.add_long_term("first")
+        assert time.monotonic() - started >= 0.6
+        started = time.monotonic()
+        memory.add_long_term("second")
+        assert time.monotonic() - started < 0.6
+    assert len(memory.get_long_term()) == 2
+    assert memory._lock._store_lock._file_lock.timeout == 0.6

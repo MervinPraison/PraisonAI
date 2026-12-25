@@ -53,14 +53,16 @@ class _StoreLock:
         from ..session.store import FileLock
         self._thread_lock = threading.RLock()
         self._file_lock = FileLock(str(path / ".store"))
+        self._timeout = self._file_lock.timeout
         self.depth = 0
 
     def acquire(self):
         self._thread_lock.acquire()
         try:
             if not self.depth:
-                # A lock file that stays busy is logged; the call then goes on without it.
-                self._file_lock.acquire()
+                # A lock file that stays busy or cannot be opened is logged. The call
+                # then goes on without it, and the next one waits only briefly.
+                self._file_lock.timeout = self._timeout if self._file_lock.acquire() else 0.1
             self.depth += 1
         except BaseException:
             self._thread_lock.release()
@@ -1830,7 +1832,9 @@ Summary:"""
         limit = self.config["short_term_limit"]
         threshold = int(limit * threshold_percent)
         
-        if len(self._short_term) >= threshold:
+        with self._lock:
+            used = len(self._short_term)
+        if used >= threshold:
             return self.compress(llm_func=llm_func, max_items=int(limit * 0.3))
         
         return None
