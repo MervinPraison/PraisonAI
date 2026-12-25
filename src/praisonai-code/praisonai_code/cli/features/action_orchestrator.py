@@ -447,8 +447,11 @@ class ActionOrchestrator:
             return None
         
         elif step.action_type == ActionType.SHELL_COMMAND:
-            import subprocess
+            import asyncio
+            import io
             import shlex
+            import subprocess
+            from ...cli_backends._process import communicate
             from . import shell_exec
 
             # Honor an optional per-step working directory (relative to the
@@ -521,21 +524,25 @@ class ActionOrchestrator:
                     "returncode": 126,
                 }
 
-            # Use shell=False with shlex.split for safer execution
+            # No shell: run the arguments directly for safer execution
             args = shlex.split(step.target)
-            result = subprocess.run(
-                args,
-                shell=False,  # Use shell=False for security
-                capture_output=True,
-                text=True,
-                cwd=str(run_cwd),
-                timeout=30
+            process = await asyncio.create_subprocess_exec(
+                *args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                cwd=str(run_cwd), start_new_session=True,
+            )
+            try:
+                output = await communicate(process, timeout=30)
+            except asyncio.TimeoutError as exc:
+                raise subprocess.TimeoutExpired(args, 30) from exc
+            # Decoded like text=True, but bytes that are not text do not fail the step
+            stdout, stderr = (
+                io.TextIOWrapper(io.BytesIO(data), errors="replace").read() for data in output
             )
             return {
                 "command": step.target,
-                "stdout": result.stdout,
-                "stderr": result.stderr,
-                "returncode": result.returncode
+                "stdout": stdout,
+                "stderr": stderr,
+                "returncode": process.returncode
             }
         
         return None

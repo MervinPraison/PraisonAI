@@ -144,7 +144,9 @@ def test_tool_choice_fits_the_tools_that_are_left(route, tools, key, monkeypatch
     assert _request(route, tools, "required")["tool_choice"] == "required"
     assert _request(route, tools, NAMED)["tool_choice"] == "auto"  # the named one is gone
     key["set"] = True
-    assert _request(route, tools, NAMED)["tool_choice"] == NAMED
+    # The Responses API takes the name without a "function" around it.
+    named = {"type": "function", **NAMED["function"]} if route.endswith("responses") else NAMED
+    assert _request(route, tools, NAMED)["tool_choice"] == named
 
 
 def test_a_tool_passed_by_name_follows_the_check(tools, key):

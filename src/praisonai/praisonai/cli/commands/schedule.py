@@ -51,7 +51,7 @@ def schedule_add_cmd(
     failure_deliver: str = typer.Option("", "--failure-deliver", help="Separate target for failure/recovery/hold notices (same grammar as --deliver); 'none' suppresses them. Default: same as --deliver"),
     channel: str = typer.Option("", "--channel", help="[Legacy] Delivery platform: telegram, discord, slack, whatsapp"),
     channel_id: str = typer.Option("", "--channel-id", help="[Legacy] Target chat/channel ID on the platform"),
-    session_id: str = typer.Option("", "--session-id", help="Session ID to preserve conversation context"),
+    session_id: str = typer.Option("", "--session-id", help="Session ID for the delivered result. Needs a delivery target; the job itself runs in an isolated context"),
     continuable: bool = typer.Option(True, "--continuable/--no-continuable", help="Seed a resumable session on delivery so a reply resumes the job with context (default); --no-continuable for fire-and-forget notices"),
     pre_run: str = typer.Option("", "--pre-run", help="Cheap pre-run gate command: exit 0 + output => run (output seeds the prompt); non-zero => skip (no model tokens, no delivery)"),
     condition: str = typer.Option("", "--condition", help="Natural-language / expression alias for the pre-run gate"),

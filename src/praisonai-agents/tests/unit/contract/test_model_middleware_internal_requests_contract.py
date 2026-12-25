@@ -22,9 +22,8 @@ from tests.unit.contract.test_chat_path_contract import (  # noqa: F401  (fixtur
 from tests.unit.contract.test_model_middleware_paths_contract import redact
 
 NOT_STREAM = [c for c in _cells() if c.values[0] != "stream"]
-NATIVE = [c for c in NOT_STREAM if c.values[1] == "openai_client"]
 SECRET = "my key is s3cret"
-TOOL_REPLY = contract._chat_reply
+TOOL_REPLY, TOOL_OUTPUT = contract._chat_reply, contract._responses_output
 VERDICTS = []  # what each successive reflection request answers
 
 
@@ -72,7 +71,7 @@ def _assert_covered(steps, count):
 
 
 @pytest.mark.parametrize("unified", [True, False], ids=["unified", "direct"])
-@pytest.mark.parametrize("mode,route", NATIVE)
+@pytest.mark.parametrize("mode,route", NOT_STREAM)
 def test_reflection_requests_pass_through_the_hooks(stub, mode, route, unified):  # noqa: F811
     VERDICTS[:] = ["no", "yes"]
     steps = []
@@ -80,8 +79,47 @@ def test_reflection_requests_pass_through_the_hooks(stub, mode, route, unified):
                    reflection=ReflectionConfig(min_iterations=1, max_iterations=3))
     agent._use_unified_llm_dispatch = unified
     assert _turn(agent, mode, SECRET) == "improved"
-    # chat() asks for the improved answer twice.
-    _assert_covered(steps, 5 if mode == "chat" else 4)
+    _assert_covered(steps, 4)
+
+
+@pytest.mark.parametrize("mode", ["chat", "achat"])
+def test_a_refused_answer_is_not_reflected_on(stub, monkeypatch, mode):  # noqa: F811
+    """The refusal and its reason reach the caller, without another request."""
+    monkeypatch.setattr(contract, "_chat_reply", lambda req: (
+        {"role": "assistant", "content": "I can't help."}, "content_filter"))
+    agent = _agent("litellm_chat", stub, reflection=True)
+    assert _turn(agent, mode) == "I can't help."
+    assert agent.last_stop_reason == "content_filtered"
+    assert len(REQUESTS) == 1
+
+
+@pytest.mark.parametrize("mode", ["chat", "achat"])
+def test_a_refused_improvement_keeps_the_answer(stub, monkeypatch, mode):  # noqa: F811
+    def reply(req):
+        if "Now regenerate" in str(req["messages"][-1]):
+            return {"role": "assistant", "content": "I can't help."}, "content_filter"
+        return {"role": "assistant", "content": _answer(req)}, "stop"
+
+    VERDICTS[:] = ["no", "no"]
+    monkeypatch.setattr(contract, "_chat_reply", reply)
+    agent = _agent("litellm_chat", stub, reflection=True)
+    assert _turn(agent, mode) == "answer s3cret"
+    assert agent.last_stop_reason == "completed"
+    assert len(REQUESTS) == 3
+
+
+@pytest.mark.parametrize("mode", ["chat", "achat"])
+def test_a_request_that_a_hook_blocks_is_not_reflected_on(stub, mode):  # noqa: F811
+    registry, asked = HookRegistry(), []
+
+    @registry.on(HookEvent.BEFORE_LLM)
+    def block(event):
+        asked.append(event)
+        return HookResult(decision="deny", reason="no") if len(asked) == 1 else None
+
+    agent = _agent("litellm_chat", stub, reflection=True, hooks=registry)
+    assert _turn(agent, mode) == "[LLM request blocked by hook: no]"
+    assert REQUESTS == [] and len(asked) == 1
 
 
 @pytest.mark.parametrize("kind", ["tools", "json", "plain"])
@@ -104,7 +142,7 @@ def test_direct_dispatch_requests_pass_through_the_hooks(stub, monkeypatch, kind
     _assert_covered(steps, 2 if kind == "tools" else 1)
 
 
-@pytest.mark.parametrize("mode,route", NATIVE)
+@pytest.mark.parametrize("mode,route", NOT_STREAM)
 def test_hook_may_answer_a_reflection_request(stub, mode, route):  # noqa: F811
     """Without a request, and hooks see the model asked."""
     models = []
@@ -120,7 +158,7 @@ def test_hook_may_answer_a_reflection_request(stub, mode, route):  # noqa: F811
     agent = _agent(route, stub, hooks=[approve],
                    reflection=ReflectionConfig(min_iterations=1, max_iterations=3, llm="gpt-4o"))
     assert _turn(agent, mode) == "answer s3cret"
-    assert models == ["gpt-4o-mini", "gpt-4o"]
+    assert models == [agent.llm, "gpt-4o"]
     assert len(REQUESTS) == 1
 
 
@@ -136,10 +174,10 @@ def test_editing_answers_does_not_garble_internal_replies(stub, mode, route, wra
     agent = _agent(route, stub, hooks=[hook], guardrails="be polite",
                    reflection=ReflectionConfig(min_iterations=1, max_iterations=3))
     assert _turn(agent, mode) == "Bot: answer s3cret"
-    assert len(REQUESTS) == (3 if route == "openai_client" else 2)
+    assert len(REQUESTS) == 3
 
 
-@pytest.mark.parametrize("mode,route", NATIVE)
+@pytest.mark.parametrize("mode,route", NOT_STREAM)
 def test_failing_before_model_sends_no_reflection_request(stub, mode, route):  # noqa: F811
     @before_model
     def refuse(request):
@@ -153,7 +191,7 @@ def test_failing_before_model_sends_no_reflection_request(stub, mode, route):  #
     assert len(REQUESTS) == 1
 
 
-@pytest.mark.parametrize("mode,route", NATIVE)
+@pytest.mark.parametrize("mode,route", NOT_STREAM)
 def test_failing_after_model_pays_for_one_reflection(stub, mode, route):  # noqa: F811
     calls = []
 
@@ -260,7 +298,7 @@ def test_failing_hook_on_a_panel_reference_ends_the_turn(asynchronous):
 
 
 @pytest.mark.parametrize("block", [False, True], ids=["rewrite", "block"])
-@pytest.mark.parametrize("mode,route", NATIVE)
+@pytest.mark.parametrize("mode,route", NOT_STREAM)
 def test_llm_events_cover_the_reflection_request(stub, mode, route, block):  # noqa: F811
     after, asked = [], []
     registry = HookRegistry()
@@ -344,6 +382,66 @@ def test_panel_reference_requests_pass_through_the_hooks(stub, mode):  # noqa: F
         "aggregator": "openai/local-model", "base_url": stub, "api_key": "sk-local-fake"})
     assert _turn(agent, mode, SECRET) == "answer s3cret"
     _assert_covered(steps, 3)
+
+
+def _is_internal(steps):
+    return [step.context.metadata.get("internal", False) for step in steps]
+
+
+@pytest.mark.parametrize("mode,route", _cells())
+def test_after_model_sees_the_context_of_its_request(stub, mode, route):  # noqa: F811
+    """The same object, so that a pair of hooks can also pass notes; on a tool turn, one each."""
+    sent, steps = [], []
+
+    @before_model
+    def note(request):
+        request.context.metadata["n"] = len(sent)
+        sent.append(request.context)
+        return request
+
+    def lookup(query: str) -> str:
+        """Look something up."""
+        return "found it"
+
+    agent = _agent(route, stub, hooks=[note, _observer(steps)], tools=[lookup])
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(contract, "_responses_output", TOOL_OUTPUT)
+        patch.setattr(contract, "_chat_reply", TOOL_REPLY)
+        assert _turn(agent, mode) == "hello"
+    assert len(sent) == 2
+    assert [step.context for step in steps] == sent
+    assert [step.context.metadata["n"] for step in steps] == [0, 1]
+    assert steps[0].context.agent_id == "c" and _is_internal(steps) == [False, False]
+
+
+@pytest.mark.parametrize("mode,route", _cells())
+def test_after_model_recognises_an_internal_request(stub, mode, route):  # noqa: F811
+    from praisonaiagents.guardrails import GuardrailChain, LLMGuardrail
+
+    steps = []
+    guardrail = GuardrailChain([LLMGuardrail("be polite", llm="openai/local-model")])
+    agent = _agent(route, stub, hooks=[_observer(steps)], guardrails=guardrail)
+    assert _turn(agent, mode) == "answer s3cret"
+    # The input check, the answer and, unless streamed, the output check.
+    assert _is_internal(steps) == [True, False, True][:3 - (mode == "stream")]
+
+
+@pytest.mark.parametrize("in_place", [False, True])
+@pytest.mark.parametrize("mode", ["chat", "stream"])
+def test_a_request_replaced_by_a_hook_still_gives_the_reply_a_context(stub, mode, in_place):  # noqa: F811
+    from praisonaiagents.hooks import ModelRequest
+
+    steps = []
+
+    @before_model
+    def replace(request):
+        if in_place:
+            request.context = None
+            return request
+        return ModelRequest(messages=request.messages, model=request.model)
+
+    assert _turn(_agent("openai_client", stub, hooks=[replace, _observer(steps)]), mode) == "answer s3cret"
+    assert [step.context.agent_id for step in steps] == ["c"]
 
 
 def test_another_agents_requests_keep_their_own_hooks(stub):  # noqa: F811

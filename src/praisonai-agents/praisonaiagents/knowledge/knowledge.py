@@ -2,6 +2,7 @@ import os
 import tempfile
 import logging
 from praisonaiagents._logging import get_logger
+from contextvars import ContextVar
 from datetime import datetime
 from ..errors import PraisonAIError
 from .chunking import Chunking, normalize_chunker_type
@@ -9,6 +10,21 @@ from functools import cached_property
 
 
 logger = get_logger(__name__)
+
+# {"visible_to", "applied"} of the running search_knowledge() call. It reaches
+# Knowledge.search() also through an override that does not pass visible_to on.
+SEARCH_VISIBILITY: ContextVar = ContextVar("praisonai_knowledge_visibility", default=None)
+
+
+def visible_rows(rows, visible_to):
+    """``rows`` without those stored for an agent other than ``visible_to``."""
+    def owner(row):
+        get = row.get if isinstance(row, dict) else lambda key: getattr(row, key, None)
+        metadata = get("metadata")
+        return get("agent_id") or (metadata.get("agent_id") if isinstance(metadata, dict) else None)
+
+    return [row for row in rows if owner(row) in (None, "", visible_to)]
+
 
 class CustomMemory:
     @classmethod
@@ -457,6 +473,11 @@ class Knowledge:
             List of search results, reranked if rerank=True
         """
         user_id, agent_id = self._stored_ids(user_id, agent_id)
+        visibility = SEARCH_VISIBILITY.get()
+        if visibility:
+            visibility["applied"] = True
+            if visible_to is None:
+                visible_to = visibility["visible_to"]
         # Use config default if rerank not explicitly specified
         if rerank is None:
             rerank = self.config.get("reranker", {}).get("default_rerank", False)
@@ -493,16 +514,11 @@ class Knowledge:
         1000 rows for more entries, and through the whole store for a first one.
         Without ``limit`` (a custom store may not take one) there is one search.
         """
-        def owner(row):
-            if isinstance(row, dict):
-                return row.get("agent_id") or (row.get("metadata") or {}).get("agent_id")
-            return (getattr(row, "metadata", None) or {}).get("agent_id")
-
         fetch = limit
         while True:
             found = self.memory.search(query, **({} if fetch is None else {"limit": fetch}), **kwargs)
             rows = (found.get("results") if isinstance(found, dict) else getattr(found, "results", found)) or []
-            visible = [row for row in rows if owner(row) in (None, "", visible_to)]
+            visible = visible_rows(rows, visible_to)
             if (fetch is None or len(visible) == len(rows) or len(visible) >= limit or len(rows) < fetch
                     or fetch >= (1000 if visible else 1_000_000)):
                 return visible[:limit]

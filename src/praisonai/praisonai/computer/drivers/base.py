@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import logging
+import struct
+import threading
 import time
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from praisonaiagents.computer.protocols import (
     A11yNode,
@@ -21,6 +23,14 @@ from praisonai.computer.geometry import DisplayFrameFence, DisplayLayout
 from praisonai.computer.privacy import PrivacyGuard, redact_a11y_tree
 
 logger = logging.getLogger(__name__)
+
+
+def _parse_png_dimensions(png_bytes: bytes) -> Tuple[int, int]:
+    """Read ``(width, height)`` from a PNG IHDR chunk without Pillow."""
+    if len(png_bytes) >= 24 and png_bytes[:8] == b"\x89PNG\r\n\x1a\n":
+        w, h = struct.unpack(">II", png_bytes[16:24])
+        return int(w), int(h)
+    return 0, 0
 
 
 def default_mock_display() -> DisplayGeometry:
@@ -99,6 +109,111 @@ class BaseComputerDriver:
 
     def __exit__(self, exc_type, exc, tb) -> None:
         self.close()
+
+
+class LayoutFencedDriver(BaseComputerDriver):
+    """Driver that refuses an action when the display layout changed after its frame."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._generation_layouts: Dict[int, Any] = {}
+        self._last_layout_signature: Optional[Tuple[DisplayGeometry, ...]] = None
+        self._layout_lock = threading.Lock()
+
+    @staticmethod
+    def _extract_display_id(action: ComputerAction) -> Optional[str]:
+        did = getattr(action, "display_id", None)
+        if did is None and isinstance(action.metadata, dict):
+            did = action.metadata.get("display_id")
+        return str(did) if did is not None and str(did).strip() else None
+
+    def _record_displays_for_fence(self, displays: Sequence[DisplayGeometry]) -> None:
+        sig = tuple(displays)
+        with self._layout_lock:
+            if self._last_layout_signature is not None and sig != self._last_layout_signature:
+                self.fence.advance()
+            self._last_layout_signature = sig
+
+    def _sync_layout_fence(self, layout: Optional[Any] = None) -> Any:
+        current_layout = layout if layout is not None else self.layout()
+        sig = current_layout.displays
+        with self._layout_lock:
+            if self._last_layout_signature is not None and sig != self._last_layout_signature:
+                self.fence.advance()
+            self._last_layout_signature = sig
+            gen = self.fence.current_generation
+            self._generation_layouts[gen] = current_layout
+            if len(self._generation_layouts) > 16:
+                for old_gen in sorted(self._generation_layouts)[:-16]:
+                    self._generation_layouts.pop(old_gen, None)
+        return current_layout
+
+    def _action_rungs(
+        self, action: ComputerAction, layout: Optional[Any], display_id: Optional[str]
+    ) -> Tuple[Any, ...]:
+        """Return the ``(name, call)`` ways to deliver ``action``, in the order to try."""
+        raise NotImplementedError
+
+    def execute_action(self, action: ComputerAction) -> ActionResult:
+        if not self.fence.validate(action.generation_id):
+            return ActionResult(
+                success=False,
+                stale_fence=True,
+                blocked_reason="stale_fence",
+                message="stale_generation_id",
+            )
+        display_id = self._extract_display_id(action)
+        validated_layout: Optional[Any] = None
+        needs_layout = (
+            action.generation_id is not None
+            or action.point is not None
+            or action.end_point is not None
+            or display_id is not None
+        )
+        if needs_layout:
+            current_layout = self.layout()
+            with self._layout_lock:
+                captured = (
+                    self._generation_layouts.get(int(action.generation_id))
+                    if action.generation_id is not None
+                    else None
+                )
+                layout_changed = (
+                    (captured is not None and current_layout.displays != captured.displays)
+                    or (
+                        self._last_layout_signature is not None
+                        and current_layout.displays != self._last_layout_signature
+                    )
+                )
+                if layout_changed:
+                    self.fence.advance()
+                self._last_layout_signature = current_layout.displays
+                self._generation_layouts[self.fence.current_generation] = current_layout
+                if len(self._generation_layouts) > 16:
+                    for old_gen in sorted(self._generation_layouts)[:-16]:
+                        self._generation_layouts.pop(old_gen, None)
+            if not self.fence.validate(action.generation_id):
+                return ActionResult(
+                    success=False,
+                    stale_fence=True,
+                    blocked_reason="stale_fence",
+                    message="display_layout_changed",
+                )
+            if display_id is not None:
+                try:
+                    current_layout.get_display(display_id)
+                except KeyError:
+                    return ActionResult(
+                        success=False,
+                        stale_fence=True,
+                        blocked_reason="stale_fence",
+                        message=f"unknown_display:{display_id}",
+                    )
+            validated_layout = current_layout
+
+        return self.actionability.execute_monotonic_chain(
+            self._action_rungs(action, validated_layout, display_id)
+        )
 
 
 class MockComputerDriver(BaseComputerDriver):
@@ -313,6 +428,7 @@ _PROTOCOL_CHECK: type[ComputerDriverProtocol] = ComputerDriverProtocol
 
 __all__ = [
     "BaseComputerDriver",
+    "LayoutFencedDriver",
     "MockComputerDriver",
     "default_mock_display",
 ]

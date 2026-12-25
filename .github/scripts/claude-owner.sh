@@ -17,7 +17,7 @@ skip_automatic_run() {
 }
 
 daily_usage() {
-  local event="$1" today="$2" limit="$3" ids id status started count=0 remaining filter
+  local event="$1" today="$2" limit="$3" ids id status started count=0 lookups=0 remaining filter
   local url="repos/$repo/actions/workflows/claude.yml/runs?event=$event&created=%3E%3D${today}T00:00:00Z&per_page=100"
   filter=".workflow_runs[] | select((.id | tostring) != \"${GITHUB_RUN_ID:-0}\" and .event == \"$event\" and .conclusion != \"skipped\")"
   if [[ "$event" == issues ]]; then
@@ -40,7 +40,12 @@ daily_usage() {
     if [[ "$status" == queued || "$status" == in_progress ]] &&
         (( id < GITHUB_RUN_ID || ${GITHUB_RUN_ATTEMPT:-1} > 1 )); then
       started=reserved
+    elif (( lookups >= 25 )); then
+      # Each lookup uses the repository's hourly API allowance, so stop checking
+      # and count the rest as started.
+      started=assumed
     else
+      lookups=$((lookups + 1))
       started=$(gh api --paginate "repos/$repo/actions/runs/$id/jobs?filter=all&per_page=100" --jq '
         .jobs[] | select(.name == "prepare") | .steps[]?
         | select(.name == "Run Claude" and .started_at != null and .conclusion != "skipped")
@@ -62,7 +67,7 @@ check_daily_limit() {
     default_limit=500
     max_daily="${CLAUDE_MAX_DAILY_RUNS:-}"
   elif [[ "$event" == 'pull_request' ]]; then
-    default_limit=75
+    default_limit=500
     max_daily="${CLAUDE_MAX_DAILY_PR_REVIEWS:-}"
   else
     return 0

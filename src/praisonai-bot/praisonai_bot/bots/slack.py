@@ -385,6 +385,7 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             from ._media import (
                 cache_inbound_media,
                 is_safe_url,
+                read_body,
                 resolve_max_inbound_media_bytes,
             )
             from ._stt import resolve_stt_config, transcribe_media_path
@@ -409,7 +410,7 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                     if resp.status != 200:
                         logger.warning("Slack audio download failed: HTTP %s", resp.status)
                         return None
-                    data = await resp.content.read(max_bytes + 1)
+                    data = await read_body(resp.content, max_bytes)
             if len(data) > max_bytes:
                 logger.warning("Inbound Slack audio exceeds %s bytes; skipping", max_bytes)
                 return None
@@ -634,7 +635,9 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 return
             elif text == "/stop":
                 user_id = event.get("user", "unknown")
-                response = handle_stop_command(self._session, user_id)
+                response = handle_stop_command(
+                    self._session, user_id, str(event.get("channel", ""))
+                )
                 await say(text=response, thread_ts=event.get("ts"))
                 return
             elif text.split(maxsplit=1)[:1] == ["/model"]:
