@@ -171,3 +171,58 @@ def test_a_cli_does_not_outlive_the_program(child, tmp_path):
     process.communicate("\n")
     assert process.returncode == 0
     assert child.is_gone()
+
+
+_PROGRAM = """
+import asyncio, sys, threading
+from praisonaiagents import _process
+kind, command, ready = sys.argv[1:]
+_process._GUARD = _process._GUARD.replace("wait $!", f"echo > '{ready}'; wait $!")
+
+def execute():
+    from praisonai_code.cli_backends.codex import CodexBackend
+    asyncio.run(CodexBackend()._execute_subprocess(["sh", "-c", command]))
+
+def stream():
+    from praisonai_code.cli_backends.claude import ClaudeCodeBackend
+    backend = ClaudeCodeBackend()
+    backend._build_command = lambda *args, **kwargs: ["sh", "-c", command]
+    async def read():
+        async for _ in backend.stream("hi"):
+            pass
+    asyncio.run(read())
+
+def template():
+    from praisonai_code.cli.features.custom_definitions import TemplateInterpolator
+    TemplateInterpolator._run_shell_command(command, None)
+
+def tool():
+    from praisonai_code.cli.features.shell_exec import _run_real_shell
+    _run_real_shell(command, None, 60, None, 1000, contained=False)
+
+worker = threading.Thread(target=globals()[kind])  # as in a YAML run: Ctrl-C does not reach it
+worker.start()
+worker.join()
+"""
+
+
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGHUP])
+@pytest.mark.parametrize("kind", ["execute", "stream", "template", "tool"])
+def test_a_command_ends_with_ctrl_c_and_with_the_terminal(kind, signum, child, tmp_path):
+    (tmp_path / "guard").mkdir()
+    guard = Child(tmp_path / "guard")
+    program = subprocess.Popen(
+        [sys.executable, "-c", _PROGRAM, kind, child.cli[-1], str(tmp_path / "guard" / "alive")],
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, sys.path)),
+             "PRAISONAI_HOME": str(tmp_path)},
+        stdout=subprocess.DEVNULL, start_new_session=True)
+    try:
+        child.wait_until_up()
+        assert select.select([guard.fd], [], [], 60)[0], "nothing watches the command"
+        os.killpg(program.pid, signum)  # as the terminal does
+        assert child.is_gone()
+        program.wait(30)
+    finally:
+        program.kill()
+        program.wait()
+        os.close(guard.fd)

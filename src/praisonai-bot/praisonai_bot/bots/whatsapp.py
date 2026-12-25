@@ -6,6 +6,7 @@ Supports two connection modes:
 **Cloud API mode** (default, stable, recommended):
     - Uses Meta Graph API with webhook server
     - Requires: WHATSAPP_ACCESS_TOKEN, WHATSAPP_PHONE_NUMBER_ID, WHATSAPP_VERIFY_TOKEN
+    - Optional: WHATSAPP_GRAPH_API_VERSION (or graph_api_version=) for another Graph API version
 
 **Web mode** (experimental, token-free):
     - Uses neonize (whatsmeow) for WhatsApp Web protocol
@@ -28,6 +29,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import time
 from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING, Union
 
@@ -60,9 +62,21 @@ from ._whatsapp_web_adapter import jid_text, undump_jid
 
 logger = logging.getLogger(__name__)
 
-# Meta Graph API version
-GRAPH_API_VERSION = "v21.0"
-GRAPH_API_BASE = f"https://graph.facebook.com/{GRAPH_API_VERSION}"
+# Meta Graph API version. Meta switches a version off about two years after the
+# next one is out (developers.facebook.com/docs/graph-api/changelog/versions).
+GRAPH_API_VERSION = "v26.0"
+
+
+def graph_api_base(version: Any = "") -> str:
+    """Base URL of the Graph API.
+
+    ``version`` wins over ``WHATSAPP_GRAPH_API_VERSION``, which wins over
+    :data:`GRAPH_API_VERSION`. ``v26.0`` and ``26.0`` are both accepted.
+    """
+    chosen = str(version or os.environ.get("WHATSAPP_GRAPH_API_VERSION") or GRAPH_API_VERSION).strip()
+    if not re.fullmatch(r"v?[0-9]+\.[0-9]+", chosen):
+        raise ValueError(f"Invalid Graph API version {chosen!r}. Use the form 'v26.0'.")
+    return f"https://graph.facebook.com/v{chosen.removeprefix('v')}"
 
 
 def _jid_bare(jid_str: str) -> str:
@@ -189,6 +203,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         allowed_numbers: Optional[List[str]] = None,
         allowed_groups: Optional[List[str]] = None,
         respond_to_all: bool = False,
+        graph_api_version: str = "",
         **kwargs,
     ):
         # B9: Store extra kwargs for forward compatibility
@@ -199,6 +214,8 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             raise ValueError(f"Invalid mode '{self._mode}'. Use 'cloud' or 'web'.")
 
         self._token = token or os.environ.get("WHATSAPP_ACCESS_TOKEN", "")
+        # Web mode never calls the Graph API, so it does not check the version either.
+        self._graph_api_base = graph_api_base(graph_api_version) if self._mode == "cloud" else ""
         self._phone_number_id = phone_number_id or os.environ.get("WHATSAPP_PHONE_NUMBER_ID", "")
         self._agent = agent
         self.config = config or BotConfig(token=self._token)
@@ -1079,7 +1096,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             raise ImportError("aiohttp is required for WhatsApp bot")
 
         for chunk in chunks:
-            url = f"{GRAPH_API_BASE}/{self._phone_number_id}/messages"
+            url = f"{self._graph_api_base}/{self._phone_number_id}/messages"
             headers = {
                 "Authorization": f"Bearer {self._token}",
                 "Content-Type": "application/json",
@@ -1185,7 +1202,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             msg = await self.send_message(target, rendered.get("text") or "\u200b")
             return msg.message_id or None
 
-        url = f"{GRAPH_API_BASE}/{self._phone_number_id}/messages"
+        url = f"{self._graph_api_base}/{self._phone_number_id}/messages"
         headers = {
             "Authorization": f"Bearer {self._token}",
             "Content-Type": "application/json",
@@ -1271,7 +1288,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             raise ImportError("aiohttp is required for WhatsApp bot")
         headers = {"Authorization": f"Bearer {self._token}"}
         # Step 1: resolve the media id to a temporary download URL.
-        meta_url = f"{GRAPH_API_BASE}/{media_id}"
+        meta_url = f"{self._graph_api_base}/{media_id}"
         async with self._http_session.get(
             meta_url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)
         ) as resp:
@@ -1334,7 +1351,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         except ImportError:
             raise ImportError("aiohttp is required for WhatsApp bot")
 
-        url = f"{GRAPH_API_BASE}/{self._phone_number_id}/messages"
+        url = f"{self._graph_api_base}/{self._phone_number_id}/messages"
         headers = {
             "Authorization": f"Bearer {self._token}",
             "Content-Type": "application/json",
@@ -1377,7 +1394,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         except ImportError:
             return
 
-        url = f"{GRAPH_API_BASE}/{self._phone_number_id}/messages"
+        url = f"{self._graph_api_base}/{self._phone_number_id}/messages"
         headers = {
             "Authorization": f"Bearer {self._token}",
             "Content-Type": "application/json",
@@ -1402,7 +1419,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         except ImportError:
             return
 
-        url = f"{GRAPH_API_BASE}/{self._phone_number_id}/messages"
+        url = f"{self._graph_api_base}/{self._phone_number_id}/messages"
         headers = {
             "Authorization": f"Bearer {self._token}",
             "Content-Type": "application/json",
@@ -1457,7 +1474,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             return ProbeResult(ok=True, platform="whatsapp", elapsed_ms=0.0, details={"mode": "web"})
         try:
             import aiohttp
-            url = f"{GRAPH_API_BASE}/{self._phone_number_id}"
+            url = f"{self._graph_api_base}/{self._phone_number_id}"
             headers = {"Authorization": f"Bearer {self._token}"}
             async with self._http_session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=10)) as resp:
                     elapsed = (time.time() - started) * 1000
