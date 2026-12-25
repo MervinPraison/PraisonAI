@@ -109,7 +109,10 @@ def model_catalogue_cache(monkeypatch, _catalogue_dir):
 
     With a new home for each test, every test would build and write it again.
     """
-    catalogue = pytest.importorskip("praisonai_code.llm.catalogue")
+    try:
+        from praisonai_code.llm import catalogue
+    except ImportError:
+        return  # praisonai-code is optional here, and without it nothing is cached
     monkeypatch.setattr(catalogue, "_default_cache_dir", lambda: _catalogue_dir)
 
 
