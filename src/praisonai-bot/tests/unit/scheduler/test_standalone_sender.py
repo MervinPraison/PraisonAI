@@ -510,7 +510,9 @@ def test_whatsapp_standalone_send(monkeypatch):
     assert result.delivered is True
     assert captured, "expected a whatsapp send"
     url, payload, headers = captured[0]
-    assert "/PN123/messages" in url
+    from praisonai_bot.bots.whatsapp import GRAPH_API_VERSION
+
+    assert url == f"https://graph.facebook.com/{GRAPH_API_VERSION}/PN123/messages"
     assert payload["to"] == "15551234"
     assert payload["text"]["body"] == "echo:hello"
     assert headers["Authorization"] == "Bearer WATOKEN"
