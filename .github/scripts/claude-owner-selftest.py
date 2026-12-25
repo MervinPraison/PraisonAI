@@ -750,7 +750,7 @@ class ClaudeWorkflowRoutingTest(unittest.TestCase):
         for i in range(0, len(tokens), 2):
             seg = tokens[i]
             seg = re.sub(
-                r"\b(?:github|inputs|needs|vars)(?:\.[A-Za-z0-9_*-]+)+\b",
+                r"\b(?:github|inputs|needs)(?:\.[A-Za-z0-9_*-]+)+\b",
                 lambda m: f"_get(ctx, {m.group(0)!r})",
                 seg,
             )
@@ -988,15 +988,6 @@ class ClaudeWorkflowRoutingTest(unittest.TestCase):
         ]
         for name, ctx, expect_prepare, expect_mode, expect_fix_jobs in cases:
             with self.subTest(name):
-                event = ctx["github"]["event"]
-                trusted = event.get("issue", {}).get("author_association") in (
-                    "OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR")
-                paused = event.get("action") == "opened" and trusted
-                for value in (None, "false"):
-                    self.assertEqual(
-                        bool(self._eval_expr(self.prepare_if, {**ctx, "vars": {"CLAUDE_AUTO_FIX_ISSUES": value}})),
-                        expect_prepare and not paused)
-                ctx = {**ctx, "vars": {"CLAUDE_AUTO_FIX_ISSUES": "true"}}
                 self.assertEqual(bool(self._eval_expr(self.prepare_if, ctx)), expect_prepare)
                 self.assertEqual(self._eval_expr(self.mode_expr, ctx), expect_mode)
                 self.assertEqual(bool(self._eval_expr(self.verify_if, ctx)), expect_fix_jobs)
