@@ -18,6 +18,13 @@ class OCRResult:
     metadata: Dict[str, Any] = field(default_factory=dict)
 
 
+def _read_base64(path: str) -> str:
+    import base64
+
+    with open(path, 'rb') as f:
+        return base64.b64encode(f.read()).decode('utf-8')
+
+
 def ocr(
     document: Union[str, Dict[str, str]],
     model: str = "mistral/mistral-ocr-latest",
@@ -69,9 +76,7 @@ def ocr(
                 doc_input = {"type": "document_url", "document_url": document}
         else:
             # Local file - read and encode as base64
-            import base64
-            with open(document, 'rb') as f:
-                content = base64.b64encode(f.read()).decode('utf-8')
+            content = _read_base64(document)
             if document.lower().endswith(('.png', '.jpg', '.jpeg', '.gif', '.webp')):
                 doc_input = {"type": "image_url", "image_url": f"data:image/png;base64,{content}"}
             else:
@@ -157,9 +162,8 @@ async def aocr(
             else:
                 doc_input = {"type": "document_url", "document_url": document}
         else:
-            import base64
-            with open(document, 'rb') as f:
-                content = base64.b64encode(f.read()).decode('utf-8')
+            import asyncio
+            content = await asyncio.to_thread(_read_base64, document)
             if document.lower().endswith(('.png', '.jpg', '.jpeg', '.gif', '.webp')):
                 doc_input = {"type": "image_url", "image_url": f"data:image/png;base64,{content}"}
             else:
