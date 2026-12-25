@@ -514,13 +514,6 @@ class ToolRegistry:
                     try:
                         tool_class_or_func = ep.load()
 
-                        # ``praisonai.tool_sources`` is also the group for tool
-                        # sources: they look tools up by name and are not tools.
-                        if group == "praisonai.tool_sources" and callable(
-                            getattr(tool_class_or_func, "lookup", None)
-                        ):
-                            continue
-
                         # If it's a class, instantiate it
                         if isinstance(tool_class_or_func, type) and issubclass(tool_class_or_func, BaseTool):
                             tool_instance = tool_class_or_func()
@@ -528,6 +521,12 @@ class ToolRegistry:
                         # If it's already an instance or callable
                         elif isinstance(tool_class_or_func, BaseTool):
                             self.register(tool_class_or_func, name=ep.name)
+                        # ``praisonai.tool_sources`` is also the group for tool
+                        # sources: they look tools up by name and are not tools.
+                        elif group == "praisonai.tool_sources" and callable(
+                            getattr(tool_class_or_func, "lookup", None)
+                        ):
+                            continue
                         elif callable(tool_class_or_func):
                             self.register(tool_class_or_func, name=ep.name)
                         else:

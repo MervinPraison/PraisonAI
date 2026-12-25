@@ -3,6 +3,7 @@
 import warnings
 from types import SimpleNamespace
 
+from praisonaiagents.tools.base import BaseTool
 from praisonaiagents.tools.registry import ToolRegistry
 
 
@@ -47,3 +48,22 @@ def test_a_tool_in_that_group_still_resolves():
 
     assert registry.get("old") is old_tool
     assert any(w.category is DeprecationWarning for w in seen)
+
+
+class Dictionary(BaseTool):
+    name = "dictionary"
+    description = "Look a word up."
+
+    def lookup(self, word: str) -> str:
+        return word
+
+    def run(self, word: str) -> str:
+        return self.lookup(word)
+
+
+def test_a_tool_class_with_a_lookup_method_is_still_a_tool():
+    registry = _registry(as_class=Dictionary, as_instance=Dictionary())
+
+    with warnings.catch_warnings(record=True):
+        warnings.simplefilter("always")
+        assert registry.discover_plugins() == 2
