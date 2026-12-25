@@ -164,6 +164,7 @@ KNOWN_TOP_LEVEL_KEYS = {
     "schedules",
     "scheduler",
     "job_state",
+    "migrated_schedules",
 }
 
 # Reserved keys in the plugins section; any other key is a per-plugin option map.
