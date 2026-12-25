@@ -510,6 +510,31 @@ Serve PraisonAI recipes as MCP servers for Claude Desktop, Cursor, Windsurf, and
             return "praisonai-mcp", ["serve-recipe", recipe_name, "--transport", "stdio"]
         return "praisonai", ["mcp", "serve-recipe", recipe_name, "--transport", "stdio"]
 
+    def _server_entry(self, args, stdio: tuple) -> dict:
+        """How a client reaches the server: the stdio (command, args), or the HTTP address."""
+        if args.transport == "stdio":
+            return {"command": stdio[0], "args": stdio[1]}
+        return {"url": f"http://{args.host}:{args.port}/mcp", "transport": "http-stream"}
+
+    def _client_config(self, client: str, name: str, server: dict) -> dict:
+        """The config file content of ``client`` for one server."""
+        if client == "generic":
+            return {"server": {"name": name, **server}}
+        return {"mcp.servers" if client == "vscode" else "mcpServers": {name: server}}
+
+    def _output_config(self, config: dict, output, title: str) -> None:
+        """Write a config to the file ``output``, or print it under ``title``."""
+        config_json = json.dumps(config, indent=2)
+        
+        if output:
+            with open(output, 'w') as f:
+                f.write(config_json)
+            self._print_success(f"Config written to {output}")
+        else:
+            self._print_rich(f"\n[bold]{title}:[/bold]\n")
+            print(config_json)
+            print()
+
     def cmd_config_generate_recipe(self, args: List[str]) -> int:
         """Generate client config for recipe MCP server."""
         parser = argparse.ArgumentParser(prog="praisonai mcp config-generate-recipe")
@@ -526,56 +551,10 @@ Serve PraisonAI recipes as MCP servers for Claude Desktop, Cursor, Windsurf, and
         except SystemExit:
             return self.EXIT_ERROR
         
-        # Generate config
-        if parsed.transport == "stdio":
-            command, cmd_args = self._stdio_recipe_command(parsed.recipe_name)
-            server_config = {
-                "command": command,
-                "args": cmd_args,
-            }
-        else:
-            server_config = {
-                "url": f"http://{parsed.host}:{parsed.port}/mcp",
-                "transport": "http-stream",
-            }
-        
-        if parsed.client == "claude-desktop":
-            config = {
-                "mcpServers": {
-                    parsed.recipe_name: server_config
-                }
-            }
-        elif parsed.client in ("cursor", "windsurf"):
-            config = {
-                "mcpServers": {
-                    parsed.recipe_name: server_config
-                }
-            }
-        elif parsed.client == "vscode":
-            config = {
-                "mcp.servers": {
-                    parsed.recipe_name: server_config
-                }
-            }
-        else:  # generic
-            config = {
-                "server": {
-                    "name": parsed.recipe_name,
-                    **server_config
-                }
-            }
-        
-        config_json = json.dumps(config, indent=2)
-        
-        if parsed.output:
-            with open(parsed.output, 'w') as f:
-                f.write(config_json)
-            self._print_success(f"Config written to {parsed.output}")
-        else:
-            self._print_rich(f"\n[bold]{parsed.client} Configuration for {parsed.recipe_name}:[/bold]\n")
-            print(config_json)
-            print()
-        
+        server = self._server_entry(parsed, self._stdio_recipe_command(parsed.recipe_name))
+        config = self._client_config(parsed.client, parsed.recipe_name, server)
+        self._output_config(config, parsed.output,
+                            f"{parsed.client} Configuration for {parsed.recipe_name}")
         return self.EXIT_SUCCESS
     
     def cmd_auth(self, args: List[str]) -> int:

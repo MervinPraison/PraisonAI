@@ -8,6 +8,7 @@ installs (``pip install praisonai``) expose ``praisonai``, which requires the
 entry point is available. See issue #3210.
 """
 
+import json
 from argparse import Namespace
 
 import pytest
@@ -110,3 +111,48 @@ def test_recipe_umbrella_uses_praisonai(recipe_cli, monkeypatch):
     command, args = recipe_cli._stdio_recipe_command("support-reply")
     assert command == "praisonai"
     assert args == ["mcp", "serve-recipe", "support-reply", "--transport", "stdio"]
+
+
+@pytest.mark.parametrize("transport", ["stdio", "http-stream"])
+@pytest.mark.parametrize("client", ["claude-desktop", "cursor", "vscode", "windsurf", "generic"])
+def test_exact_config_of_every_client(monkeypatch, tmp_path, capsys, client, transport):
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    options = ["--client", client, "--transport", transport, "--host", "h", "--port", "81"]
+    key = "mcp.servers" if client == "vscode" else "mcpServers"
+    http = {"url": "http://h:81/mcp"}
+
+    recipe = {"command": "praisonai", "args": ["mcp", "serve-recipe", "r", "--transport", "stdio"]}
+    if transport == "http-stream":
+        recipe = {**http, "transport": "http-stream"}
+    config = {"server": {"name": "r", **recipe}} if client == "generic" else {key: {"r": recipe}}
+    text = json.dumps(config, indent=2)
+    assert MCPServerCLI().handle(["config-generate-recipe", "r", *options]) == 0
+    assert capsys.readouterr().out == f"\n{client} Configuration for r:\n\n{text}\n\n"
+    target = tmp_path / "out.json"
+    assert RecipeMCPCLI().handle(["config-generate-recipe", "r", *options, "--output", str(target)]) == 0
+    assert target.read_text() == text
+
+    if client == "generic":  # only the recipe command knows it
+        return
+    server = {"command": "praisonai", "args": ["mcp", "serve", "--transport", "stdio"]}
+    if transport == "http-stream":
+        server = {**http, "transport": "http-stream"} if client == "claude-desktop" else http
+    text = json.dumps({key: {"praisonai": server}}, indent=2)
+    assert MCPServerCLI().handle(["config-generate", *options]) == 0
+    assert capsys.readouterr().out.endswith(f"\n{client} Configuration:\n\n{text}\n\n")
+    assert MCPServerCLI().handle(["config-generate", *options, "--output", str(target)]) == 0
+    assert target.read_text() == text
+
+
+def test_listing_and_search_print_the_same_tool_rows(capsys):
+    rows = []
+    for command in (["list-tools"], ["tools", "search"]):
+        assert MCPServerCLI().handle([*command, "--limit", "2"]) == 0
+        title, _, page = capsys.readouterr().out.lstrip().partition("\n\n")
+        assert " (2 of " in title
+        rows.append(page)
+    first, second, more, end = rows[0].split("\n\n")
+    assert rows[0] == rows[1] and end == ""
+    for row in (first, second):
+        assert row.startswith("  • praisonai.") and row.count("\n    ") == 1
+    assert more.startswith("More results available. Use --cursor ")

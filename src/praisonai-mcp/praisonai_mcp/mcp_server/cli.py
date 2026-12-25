@@ -12,6 +12,7 @@ import json
 import logging
 import shutil
 import sys
+from functools import partialmethod
 from typing import List
 
 from .recipe_cli import RecipeMCPCLI
@@ -435,27 +436,30 @@ Run PraisonAI as an MCP server for Claude Desktop, Cursor, Windsurf, and other M
             
             total = len(registry.list_all())
             self._print_rich(f"\n[bold]Available MCP Tools ({len(tools)} of {total}):[/bold]\n")
-            for tool in tools:
-                name = tool.get("name", "unknown")
-                desc = tool.get("description", "No description")
-                annotations = tool.get("annotations", {})
-                hints = []
-                if annotations.get("readOnlyHint"):
-                    hints.append("read-only")
-                if annotations.get("destructiveHint"):
-                    hints.append("destructive")
-                hint_str = f" [{', '.join(hints)}]" if hints else ""
-                print(f"  • {name}{hint_str}")
-                print(f"    {desc}\n")
-            
-            if next_cursor:
-                self._print_rich(f"[dim]More results available. Use --cursor {next_cursor}[/dim]\n")
-            
+            self._print_tools(tools, next_cursor)
             return self.EXIT_SUCCESS
             
         except Exception as e:
             self._print_error(str(e))
             return self.EXIT_ERROR
+    
+    def _print_tools(self, tools: list, next_cursor) -> None:
+        """Print one page of tools, with their hints, and how to get the next page."""
+        for tool in tools:
+            name = tool.get("name", "unknown")
+            desc = tool.get("description", "No description")
+            annotations = tool.get("annotations", {})
+            hints = []
+            if annotations.get("readOnlyHint"):
+                hints.append("read-only")
+            if annotations.get("destructiveHint"):
+                hints.append("destructive")
+            hint_str = f" [{', '.join(hints)}]" if hints else ""
+            print(f"  • {name}{hint_str}")
+            print(f"    {desc}\n")
+        
+        if next_cursor:
+            self._print_rich(f"[dim]More results available. Use --cursor {next_cursor}[/dim]\n")
     
     def cmd_tools(self, args: List[str]) -> int:
         """Handle tools subcommands: search, info, schema."""
@@ -575,22 +579,7 @@ Run PraisonAI as an MCP server for Claude Desktop, Cursor, Windsurf, and other M
                 return self.EXIT_SUCCESS
             
             self._print_rich(f"\n[bold]Search Results ({len(tools)} of {total}):[/bold]\n")
-            for tool in tools:
-                name = tool.get("name", "unknown")
-                desc = tool.get("description", "No description")
-                annotations = tool.get("annotations", {})
-                hints = []
-                if annotations.get("readOnlyHint"):
-                    hints.append("read-only")
-                if annotations.get("destructiveHint"):
-                    hints.append("destructive")
-                hint_str = f" [{', '.join(hints)}]" if hints else ""
-                print(f"  • {name}{hint_str}")
-                print(f"    {desc}\n")
-            
-            if next_cursor:
-                self._print_rich(f"[dim]More results available. Use --cursor {next_cursor}[/dim]\n")
-            
+            self._print_tools(tools, next_cursor)
             return self.EXIT_SUCCESS
             
         except Exception as e:
@@ -761,30 +750,8 @@ Run PraisonAI as an MCP server for Claude Desktop, Cursor, Windsurf, and other M
         except SystemExit as exc:
             return self.EXIT_SUCCESS if exc.code in (0, None) else self.EXIT_ERROR
         
-        # Generate config based on client type
-        if parsed.client == "claude-desktop":
-            config = self._generate_claude_desktop_config(parsed)
-        elif parsed.client == "cursor":
-            config = self._generate_cursor_config(parsed)
-        elif parsed.client == "vscode":
-            config = self._generate_vscode_config(parsed)
-        elif parsed.client == "windsurf":
-            config = self._generate_windsurf_config(parsed)
-        else:
-            config = self._generate_claude_desktop_config(parsed)
-        
-        # Output config
-        config_json = json.dumps(config, indent=2)
-        
-        if parsed.output:
-            with open(parsed.output, 'w') as f:
-                f.write(config_json)
-            self._print_success(f"Config written to {parsed.output}")
-        else:
-            self._print_rich(f"\n[bold]{parsed.client} Configuration:[/bold]\n")
-            print(config_json)
-            print()
-        
+        config = self._praisonai_config(parsed.client, parsed)
+        self._output_config(config, parsed.output, f"{parsed.client} Configuration")
         return self.EXIT_SUCCESS
     
     def _stdio_command(self) -> tuple:
@@ -798,73 +765,17 @@ Run PraisonAI as an MCP server for Claude Desktop, Cursor, Windsurf, and other M
             return "praisonai-mcp", ["serve", "--transport", "stdio"]
         return "praisonai", ["mcp", "serve", "--transport", "stdio"]
 
-    def _generate_claude_desktop_config(self, args) -> dict:
-        """Generate Claude Desktop config."""
-        if args.transport == "stdio":
-            command, cmd_args = self._stdio_command()
-            return {
-                "mcpServers": {
-                    "praisonai": {
-                        "command": command,
-                        "args": cmd_args,
-                    }
-                }
-            }
-        else:
-            return {
-                "mcpServers": {
-                    "praisonai": {
-                        "url": f"http://{args.host}:{args.port}/mcp",
-                        "transport": "http-stream",
-                    }
-                }
-            }
-    
-    def _generate_cursor_config(self, args) -> dict:
-        """Generate Cursor config."""
-        if args.transport == "stdio":
-            command, cmd_args = self._stdio_command()
-            return {
-                "mcpServers": {
-                    "praisonai": {
-                        "command": command,
-                        "args": cmd_args,
-                    }
-                }
-            }
-        else:
-            return {
-                "mcpServers": {
-                    "praisonai": {
-                        "url": f"http://{args.host}:{args.port}/mcp",
-                    }
-                }
-            }
-    
-    def _generate_vscode_config(self, args) -> dict:
-        """Generate VSCode MCP config."""
-        if args.transport == "stdio":
-            command, cmd_args = self._stdio_command()
-            return {
-                "mcp.servers": {
-                    "praisonai": {
-                        "command": command,
-                        "args": cmd_args,
-                    }
-                }
-            }
-        else:
-            return {
-                "mcp.servers": {
-                    "praisonai": {
-                        "url": f"http://{args.host}:{args.port}/mcp",
-                    }
-                }
-            }
-    
-    def _generate_windsurf_config(self, args) -> dict:
-        """Generate Windsurf config."""
-        return self._generate_cursor_config(args)
+    def _praisonai_config(self, client: str, args) -> dict:
+        """The client's config for this server; only Claude Desktop's names the HTTP transport."""
+        server = self._server_entry(args, self._stdio_command())
+        if client != "claude-desktop":
+            server.pop("transport", None)
+        return self._client_config(client, "praisonai", server)
+
+    _generate_claude_desktop_config = partialmethod(_praisonai_config, "claude-desktop")
+    _generate_cursor_config = partialmethod(_praisonai_config, "cursor")
+    _generate_vscode_config = partialmethod(_praisonai_config, "vscode")
+    _generate_windsurf_config = partialmethod(_praisonai_config, "windsurf")
     
     def cmd_doctor(self, args: List[str]) -> int:
         """Check MCP server health and configuration."""
