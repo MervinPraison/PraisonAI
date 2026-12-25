@@ -4,6 +4,7 @@ This class extends the base Agent class to provide specific functionality for im
 including support for different image models, sizes, and quality settings.
 """
 import asyncio
+import base64
 from io import BytesIO
 from pathlib import Path
 from typing import Optional, Any, Dict, Union, List
@@ -27,13 +28,19 @@ _VARIATION_PROMPT = (
 
 
 def _upload(image: Any) -> Any:
-    """Read a path or URL into a named file object; other values pass through.
+    """Read a path, URL or data URI into a file object, also in a list.
+
+    Bytes, open files and ``pathlib.Path`` pass through.
 
     LiteLLM sends a plain string as it is, so the provider would get the path's
     text in place of the picture.
     """
-    if not isinstance(image, str) or image.startswith("data:"):
+    if isinstance(image, list):
+        return [_upload(i) for i in image]
+    if not isinstance(image, str):
         return image
+    if image.startswith("data:"):
+        return BytesIO(base64.b64decode(image.partition(",")[2]))
     is_url = image.lower().startswith(("http://", "https://"))
     file = BytesIO(_download(image) if is_url else Path(image).expanduser().read_bytes())
     file.name = Path(urlsplit(image).path if is_url else image).name or "image.png"
@@ -329,7 +336,7 @@ class ImageAgent(Agent):
             
             config = {
                 "model": model_name,
-                "image": [_upload(i) for i in image] if isinstance(image, list) else _upload(image),
+                "image": _upload(image),
                 "prompt": prompt,
                 "n": n,
             }
@@ -410,6 +417,8 @@ class ImageAgent(Agent):
             if as_edit:
                 _reject_markup(kwargs)
                 kwargs["prompt"] = kwargs.get("prompt") or _VARIATION_PROMPT
+                if kwargs.get("mask"):
+                    kwargs["mask"] = _upload(kwargs["mask"])
                 if "gpt-image" in model_name:
                     kwargs.pop("response_format", None)  # rejected: these always return base64
 

@@ -1,5 +1,6 @@
 """ImageAgent uploads the picture itself, and asks for variations as an edit."""
 
+import base64
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -72,6 +73,19 @@ def test_edit_uploads_the_content_of_a_url(server, monkeypatch):
     assert PNG in body and b"example.com" not in body
 
 
+def test_edit_uploads_the_content_of_a_data_uri(server):
+    server.agent().edit("data:image/png;base64," + base64.b64encode(PNG).decode(), "Add clouds")
+    (_, body), = server.requests
+    assert PNG in body and b"data:image" not in body
+
+
+def test_edit_does_not_fetch_a_private_address(server, monkeypatch):
+    monkeypatch.delenv("ALLOW_LOCAL_CRAWL", raising=False)
+    with pytest.raises(ValueError, match="private or internal"):
+        server.agent().edit("http://169.254.169.254/photo.png", "Add clouds")
+    assert server.requests == []
+
+
 def test_a_missing_file_fails_before_a_request(server, tmp_path):
     with pytest.raises(FileNotFoundError):
         server.agent().edit(str(tmp_path / "none.png"), "Add clouds")
@@ -88,6 +102,14 @@ def test_variation_is_an_edit(server, photo, model):
     assert PNG in body and b"variation of this image" in body
     assert b'name="n"\r\n\r\n3\r\n' in body and b"1024x1024" in body
     assert b"response_format" not in body  # GPT image models reject it
+
+
+def test_variation_uploads_a_list_and_a_mask(server, photo, tmp_path):
+    mask = tmp_path / "mask.png"
+    mask.write_bytes(MASK)
+    server.agent().variation([photo], mask=str(mask))
+    (_, body), = server.requests
+    assert PNG in body and MASK in body and photo.encode() not in body
 
 
 @pytest.mark.asyncio
