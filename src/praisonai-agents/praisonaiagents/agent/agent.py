@@ -2592,8 +2592,23 @@ Your Role: {self.role}
         # Its own turn locks too: with the source's, the branches would run one by one.
         for lock in ("_turn_lock", "_turn_loop_locks"):
             fork.__dict__.pop(lock, None)
+        # Memory connections and approvals stay the source's: a collected fork must not release them.
+        fork._closed = True
         fork.__chat_history_state = AsyncSafeState(list(self.chat_history))
         return fork
+
+    def _adopt_fork(self, fork: "Agent", known) -> None:
+        """Take over the turns of an idle ``fork``. ``known`` holds the ids of the messages it began with.
+
+        A result that a background job of the fork adds later comes here too.
+        """
+        with fork.__chat_history_state.lock() as history:
+            turns = [m for m in history if id(m) not in known]
+            fork.__chat_history_state = self.__chat_history_state
+        self._append_to_chat_history(*turns)
+        for name in ("_last_stop_reason", "_last_error"):
+            if name in fork.__dict__:
+                setattr(self, name, fork.__dict__[name])
 
     def clone_for_channel(self) -> "Agent":
         """Return a fully independent copy of this agent for a gateway channel.

@@ -1,6 +1,7 @@
 """Forks of one agent run at the same time, also when the agent has had a turn before."""
 
 import asyncio
+import gc
 import threading
 
 import pytest
@@ -51,3 +52,18 @@ def test_async_forks_of_a_used_agent_overlap(agent, monkeypatch):
         return await asyncio.gather(*(agent._fork_history().achat("go") for _ in range(2)))
 
     assert asyncio.run(run()) == ["ok", "ok"]
+
+
+def test_a_collected_fork_leaves_the_resources_of_its_agent_alone(agent, monkeypatch):
+    released = []
+
+    class Memory:
+        def close_connections(self):
+            released.append("memory")
+
+    agent._memory_instance = Memory()
+    monkeypatch.setattr(Agent, "_release_approval_scope", lambda self, **k: released.append(self._approval_scope_id))
+    fork = agent._fork_history()
+    del fork
+    gc.collect()
+    assert "memory" not in released and agent._approval_scope_id not in released

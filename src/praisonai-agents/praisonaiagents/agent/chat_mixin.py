@@ -3594,6 +3594,9 @@ class ChatMixin:
         llm = llm if llm is not None else self.llm_instance
 
         def record(response, priced_model=None):
+            turn = _active_turn_cancel.get()
+            if turn and len(turn) > 2 and turn[0] is self:  # another turn may be using ``llm`` too
+                turn[2]["token_metrics"] = getattr(llm, "last_token_metrics", None)
             model = getattr(llm, "model", None) or self.llm
             prompt_tokens, completion_tokens, cost = self._extract_llm_usage(response, model=model)
             # Response labels can be gateway aliases. Retain the dispatched

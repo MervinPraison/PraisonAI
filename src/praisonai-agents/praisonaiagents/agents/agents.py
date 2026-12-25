@@ -756,7 +756,8 @@ def _process_task_result(agents_instance, context, agent_output):
         
         # Add token metrics if available
         if llm and hasattr(llm, 'last_token_metrics'):
-            token_metrics = llm.last_token_metrics
+            # The turn's own, if known: forks of an agent use one llm at the same time.
+            token_metrics = (_last_turn(turns, executor_agent) or {}).get("token_metrics") or llm.last_token_metrics
             if token_metrics:
                 task_output.token_metrics = token_metrics
 
@@ -2109,27 +2110,30 @@ class AgentTeam(SpawnAnnounceProtocol):
         it. Tasks of this batch that share an Agent get a fork each, so they
         overlap and do not see each other's prompts. Their turns are added to
         the Agent's history afterwards, in task order. An Agent with a stored
-        session keeps taking the turns itself, so its transcript stays in order.
+        session, or a backend that keeps the conversation, still takes the
+        turns itself, so its transcript stays in order.
         """
         by_agent = {}
         for task_id, _ in batch:
             agent = self.tasks[task_id].agent
             if hasattr(agent, "_fork_history") and not any(
-                getattr(agent, name, None) for name in ("_db", "_session_id", "_history_session_id", "auto_save")
+                getattr(agent, name, None) for name in (
+                    "_db", "_session_id", "_history_session_id", "auto_save", "backend", "_cli_backend", "_runtime_config")
             ):
                 by_agent.setdefault(id(agent), (agent, []))[1].append(task_id)
-        shared = [(agent, ids) for agent, ids in by_agent.values() if len(ids) > 1]
-        self._task_forks = {task_id: None for _, ids in shared for task_id in ids}
-        before = {id(agent): {id(m) for m in agent.chat_history} for agent, _ in shared}
+        shared = []
+        for agent, ids in by_agent.values():
+            if len(ids) > 1:
+                agent.agent_id  # made on first use: before the forks, so that they keep it
+                shared.append((agent, ids, {id(m): m for m in agent.chat_history}))
+        self._task_forks = {task_id: None for _, ids, _ in shared for task_id in ids}
         try:
             return await self._gather_with_isolation([coro for _, coro in batch])
         finally:
             forks, self._task_forks = self._task_forks, {}
-            for agent, ids in shared:
-                agent._append_to_chat_history(*(
-                    m for i in ids if forks[i] is not None
-                    for m in forks[i].chat_history if id(m) not in before[id(agent)]
-                ))
+            for agent, ids, known in shared:
+                for fork in filter(None, map(forks.get, ids)):
+                    agent._adopt_fork(fork, known)
 
     async def _gather_with_isolation(self, coros):
         """Gather async tasks with exception isolation.

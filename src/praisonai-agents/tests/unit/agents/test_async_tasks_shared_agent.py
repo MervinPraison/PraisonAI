@@ -62,10 +62,11 @@ def test_tasks_overlap_and_see_only_their_own_prompt(monkeypatch):
     assert [_topics([m]) for m in agent.chat_history[1::2]] == [["ALPHA"], ["BETA"], ["GAMMA"]]
 
 
-def test_an_agent_with_a_session_keeps_its_transcript_in_order(monkeypatch):
+@pytest.mark.parametrize("where", ["_session_id", "backend"])
+def test_an_agent_with_a_session_keeps_its_transcript_in_order(monkeypatch, where):
     running = 0
 
-    async def complete(self, messages, *args, **kwargs):
+    async def complete(*args, **kwargs):
         nonlocal running
         running += 1
         assert running == 1
@@ -75,7 +76,7 @@ def test_an_agent_with_a_session_keeps_its_transcript_in_order(monkeypatch):
 
     monkeypatch.setattr(Agent, "_achat_completion_with_retry", complete)
     agent = _agent()
-    agent._session_id = "s1"
+    setattr(agent, where, SimpleNamespace(execute=complete) if where == "backend" else "s1")
     agent._session_store_initialized = True
     team = _team(agent)
     asyncio.run(team.astart())
@@ -120,3 +121,45 @@ def test_one_task_per_agent_runs_on_the_agent_itself(monkeypatch, process):
     task = Task(name="only", description="ALPHA", agent=agent, expected_output="text", async_execution=True)
     asyncio.run(AgentTeam(agents=[agent], tasks=[task], process=process).astart())
     assert used == [agent]
+
+
+def test_each_task_reports_its_own_tokens(monkeypatch):
+    litellm = pytest.importorskip("litellm")
+    arrived, together = [], asyncio.Event()
+
+    async def acompletion(**kwargs):
+        [topic] = _topics(kwargs["messages"])
+        arrived.append(topic)
+        if len(arrived) == len(TOPICS):
+            together.set()
+        await asyncio.wait_for(together.wait(), 10)
+        tokens = 100 * (1 + TOPICS.index(topic))
+        return litellm.ModelResponse(
+            choices=[{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}],
+            usage={"prompt_tokens": tokens, "completion_tokens": 1, "total_tokens": tokens + 1})
+
+    monkeypatch.setattr(litellm, "acompletion", acompletion)
+    agent = Agent(name="researcher", instructions="x", model="anthropic/claude-x")
+    team = _team(agent)
+    asyncio.run(team.astart())
+
+    assert [task.result.token_metrics.input_tokens for task in team.tasks.values()] == [100, 200, 300]
+
+
+def test_what_a_fork_leaves_behind_belongs_to_the_agent(monkeypatch):
+    forks = []
+
+    async def achat(self, prompt, **kwargs):
+        self._last_stop_reason = "max_steps"
+        forks.append(self)
+        return "ok"
+
+    monkeypatch.setattr(Agent, "achat", achat)
+    agent = _agent()
+    asyncio.run(_team(agent).astart())
+
+    assert agent.last_stop_reason == "max_steps"
+    assert {fork.agent_id for fork in forks} == {agent.agent_id}
+    late = {"role": "tool", "tool_call_id": "c1", "content": "[deferred:job] done"}
+    forks[0]._append_deferred_tool_message(late)  # a background job ends after the batch
+    assert agent.chat_history == [late]
