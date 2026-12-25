@@ -13,6 +13,7 @@ from praisonaiagents.errors import PraisonAIError
 
 CASES = [
     ('knowledge.cloud', 'CloudSourceError', ('boom',), 'boom', ('boom',)),
+    ('knowledge.knowledge', 'EmptySourceError', ('boom',), 'boom', ('boom',)),
     ('runtime.portable', 'PortableRunError', ('boom',), 'boom', ('boom',)),
     ('session.encrypted_store', 'SessionEncryptionError', ('boom',), 'boom', ('boom',)),
 ]

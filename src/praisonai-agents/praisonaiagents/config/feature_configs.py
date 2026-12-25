@@ -426,6 +426,11 @@ class KnowledgeConfig:
     # Supports: {"provider": "qdrant", "url": "...", ...}
     vector_store: Optional[Dict[str, Any]] = None
     
+    # Name of the partition ``sources`` are stored in, next to the user_id.
+    # None (default) keeps them with the agent, under a key that is stable
+    # across restarts. Give several agents the same value to share sources.
+    agent_id: Optional[str] = None
+    
     # Full config dict (for advanced use)
     config: Optional[Dict[str, Any]] = None
     
@@ -445,6 +450,7 @@ class KnowledgeConfig:
             "rerank_model": self.rerank_model,
             "auto_retrieve": self.auto_retrieve,
             "vector_store": self.vector_store,
+            "agent_id": self.agent_id,
             "config": self.config,
         }
 
