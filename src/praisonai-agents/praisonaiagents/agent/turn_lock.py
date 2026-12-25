@@ -209,23 +209,28 @@ def _waiting(agent, lock):
 def reports_begin(event):
     """Keep ``event`` set, except while the first turn started in here queues for its agent."""
     event.set()
-    token = _begun.set(event)
+    token = _begun.set([event])
     try:
         yield
     finally:
         _begun.reset(token)
 
 
+def _first_turn():
+    """The event of ``reports_begin``, for its first turn only: later turns get None."""
+    try:
+        return _begun.get().pop()
+    except (AttributeError, IndexError):
+        return None
+
+
 @contextmanager
 def _queued():
     """Around the wait for an agent: gives a function to call when the turn begins."""
-    event, token = _begun.get(), _begun.set(None)  # turns inside this one do not count
+    event = _first_turn()
     if event is not None:
         event.clear()
-    try:
-        yield event.set if event is not None else lambda: None
-    finally:
-        _begun.reset(token)
+    yield event.set if event is not None else lambda: None
 
 
 @contextmanager
@@ -285,6 +290,7 @@ def serial_turn(method):
     def wrapper(self, *args, **kwargs):
         held = _held.get()
         if held.get(id(self)):
+            _first_turn()  # it runs at once
             with _bind_turn_id(self):
                 return method(self, *args, **kwargs)
         lock = _thread_lock(self)
@@ -304,6 +310,7 @@ def serial_aturn(method):
     async def wrapper(self, *args, **kwargs):
         held = _held.get()
         if held.get(id(self)):
+            _first_turn()  # it runs at once
             with _bind_turn_id(self):
                 return await method(self, *args, **kwargs)
         lock = _loop_lock(self)

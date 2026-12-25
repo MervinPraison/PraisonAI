@@ -1,14 +1,17 @@
 """A handoff that times out after its target began is reported once: the target may have run tools."""
 import asyncio
+import concurrent.futures
 import gc
 import threading
 import weakref
+from types import SimpleNamespace
 
 import pytest
 from pydantic import BaseModel
 
 from praisonaiagents import Agent
-from praisonaiagents.agent.handoff import Handoff, HandoffConfig, TypedHandoff
+from praisonaiagents.agent import turn_lock
+from praisonaiagents.agent.handoff import Handoff, HandoffConfig, TypedHandoff, _wait_for_handoff
 from praisonaiagents.errors import HandoffTimeoutError
 from praisonaiagents.model_harness import ScriptedModel
 
@@ -269,3 +272,94 @@ def test_an_ended_turn_is_freed_at_once(release):
     gone = weakref.ref(turn)
     del turn
     assert gone() is None
+
+
+@pytest.mark.parametrize("reentrant", [False, True])
+def test_only_the_first_turn_of_a_target_can_wait_without_having_begun(release, reentrant):
+    """The target has run a tool. That its next agent is busy does not change this."""
+    charged = []
+
+    def charge():
+        """Charge the card."""
+        charged.append(1)
+        return "charged"
+
+    busy = Agent(name="busy", instructions="x", llm=ScriptedModel(["free"] * 4))
+
+    class Two(Agent):
+        async def achat(self, prompt, **kwargs):
+            await super().achat(prompt, **kwargs)
+            return await busy.achat("check it")
+
+    async def outer(prompt="go"):
+        """Start the handoff, from inside a turn of the target if it is re-entrant."""
+        try:
+            await edge.execute_async(source, prompt)
+        except HandoffTimeoutError as error:
+            errors.append(error)
+        return "done"
+
+    errors = []
+    target = Two(name="target", instructions="x", tools=[charge], llm=ScriptedModel(
+        [lambda request: "x" if request.tool_results else ScriptedModel.tool_call("charge", {})] * 6))
+    source = Agent(name="source", instructions="x", tools=[charge], llm=ScriptedModel(["x"]))
+    edge = Handoff(target, config=HandoffConfig(timeout_seconds=3 * LIMIT, detect_cycles=False))
+
+    async def main():
+        async with turn_lock._loop_lock(busy):
+            if reentrant:
+                await turn_lock.serial_aturn(lambda self: outer())(target)
+            else:
+                await outer()
+
+    asyncio.run(main())
+    assert charged == [1] and [e.target_started for e in errors] == [True]
+
+
+def test_a_sync_target_that_waits_for_a_free_worker_has_not_begun(release):
+    ran = []
+    target = Agent(name="target", instructions="x", llm=ScriptedModel(["unused"]))
+    target.achat, target.chat = None, lambda prompt, **kwargs: ran.append(1) or "late"
+    edge = Handoff(target, config=HandoffConfig(timeout_seconds=LIMIT))
+    source = Agent(name="source", instructions="x", llm=ScriptedModel(["unused"]))
+
+    async def main():
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(concurrent.futures.ThreadPoolExecutor(1))
+        loop.run_in_executor(None, release.wait, 20)
+        try:
+            with pytest.raises(HandoffTimeoutError) as error:
+                await edge.execute_async(source, "go")
+            assert not error.value.target_started and not ran
+        finally:
+            release.set()
+
+    asyncio.run(main())
+
+
+def test_a_second_cancel_does_not_reach_the_targets_cleanup(monkeypatch):
+    """Python 3.10 and 3.11 run the target in a task, whose cleanup gives its locks back."""
+    monkeypatch.setattr("praisonaiagents.agent.handoff.sys", SimpleNamespace(version_info=(3, 11)))
+    cleaned = []
+
+    async def target():
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await finish.wait()
+            cleaned.append(1)
+
+    async def main():
+        waiting = asyncio.ensure_future(_wait_for_handoff(target(), 0.01))
+        await cleaning.wait()
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        finish.set()
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+    cleaning, finish = asyncio.Event(), asyncio.Event()
+    asyncio.run(main())
+    assert cleaned == [1]

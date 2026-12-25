@@ -541,13 +541,13 @@ async def _wait_for_handoff(run, timeout: float) -> Any:
         done, _ = await asyncio.wait((task,), timeout=timeout)
     except asyncio.CancelledError:
         task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        await asyncio.wait((task,))  # unlike gather(), it never cancels the task again
         raise
     if task in done:
         return task.result()
 
     task.cancel()
-    await asyncio.gather(task, return_exceptions=True)
+    await asyncio.wait((task,))
     if task.cancelled():
         raise _HandoffDeadlineExpired
     try:
@@ -926,7 +926,6 @@ class Handoff:
                     except _LockAcquireTimeout as exc:
                         raise timeout_error() from exc
                     # The worker can have started or acquired the lock late.
-                    started.set()
                     if remaining() == 0.0:
                         raise timeout_error()
                     with reports_begin(started):
@@ -1017,12 +1016,11 @@ class Handoff:
                 with reports_begin(started or threading.Event()):
                     response = await _achat_or_raise_if_cut(self.agent, prompt, tools=effective_tools)
             else:
-                if started is not None:
-                    started.set()
-                loop = asyncio.get_running_loop()
-                response = await loop.run_in_executor(
-                    None, lambda: self.agent.chat(prompt, tools=effective_tools)
-                )
+                def chat():
+                    with reports_begin(started or threading.Event()):  # not while it waits for a free worker
+                        return self.agent.chat(prompt, tools=effective_tools)
+
+                response = await asyncio.get_running_loop().run_in_executor(None, chat)
             return self._raise_if_target_failed(response)
     
     def _trace_handoff(self, source_agent: 'Agent', context: Optional[Dict[str, Any]], reason: Optional[str] = None) -> None:
@@ -1840,7 +1838,8 @@ async def parallel_handoffs(
             return await _do_handoff()
     
     # Execute all handoffs concurrently
-    tasks = [_run_one(agent, prompt) for agent, prompt in targets]
+    from .turn_lock import awaited
+    tasks = [awaited(_run_one(agent, prompt), batch=True) for agent, prompt in targets]
     results = await asyncio.gather(*tasks, return_exceptions=True)
     
     # Convert any exceptions to failed results

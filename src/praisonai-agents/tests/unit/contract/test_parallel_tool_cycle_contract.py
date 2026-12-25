@@ -212,3 +212,48 @@ def test_work_left_behind_by_a_batch_does_not_count_for_its_turn():
     assert _start(lambda: a.chat(turn), lambda: b.chat(b_calls_a))() == ["a went on", "a"]
     threads[0].join(LIMIT)
     assert answers == ["b"]
+
+
+def test_parallel_handoffs_that_close_a_cycle_are_refused(monkeypatch, tmp_path):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    from praisonaiagents.agent.handoff import HandoffConfig, parallel_handoffs
+    from praisonaiagents.model_harness import ScriptedModel
+
+    def script(tool):
+        def reply(request):
+            message = request.messages[-1]
+            top = message["role"] == "user" and message["content"] == "top"
+            return ScriptedModel.tool_call(tool, {}) if top else "ok"
+        return [reply] * 9
+
+    async def fan_out():
+        """Ask both."""
+        both_busy.append(1)
+        while len(both_busy) < 2:
+            await asyncio.sleep(0)
+        results = await parallel_handoffs(a, [(b, "sub"), (c, "sub")], config=HandoffConfig(
+            timeout_seconds=0, allow_parallel=True))
+        seen.extend(r.error for r in results if r.error)
+        return "x"
+
+    async def ask_back():
+        """Ask the first agent."""
+        both_busy.append(1)
+        while len(both_busy) < 2 or not any(o.branches for o in list(turn_lock._owners.values())):
+            await asyncio.sleep(0)
+        try:
+            await a.achat("sub")
+        except turn_lock.AgentTurnDeadlockError as error:
+            seen.append(str(error))
+        return "y"
+
+    both_busy, seen = [], []
+    a = Agent(name="a", instructions="x", tools=[fan_out], llm=ScriptedModel(script("fan_out")))
+    b = Agent(name="b", instructions="x", tools=[ask_back], llm=ScriptedModel(script("ask_back")))
+    c = Agent(name="c", instructions="x", llm=ScriptedModel(["ok"] * 9))
+
+    async def main():
+        return await asyncio.gather(a.achat("top"), b.achat("top"))
+
+    assert _run_async(main) == ["ok", "ok"]
+    assert len(seen) == 1 and "could never finish" in seen[0]
