@@ -106,20 +106,27 @@ def _discover_mcp_tools() -> Tuple[Dict[str, str], Dict[str, str]]:
 def _discover_single_server(handler, server) -> Optional[Dict[str, str]]:
     """Connect to one MCP server and enumerate its tools under a hard timeout.
 
-    Runs the (potentially blocking) connect + enumerate in a worker thread so a
-    slow or unreachable server cannot stall the whole listing for its full
-    configured timeout — it is abandoned after :data:`_MCP_DISCOVERY_TIMEOUT_S`.
+    Connects in a thread of its own, so a slow or unreachable server delays the
+    listing by at most :data:`_MCP_DISCOVERY_TIMEOUT_S`. The thread also closes
+    the server, after its answer or the timeout. It is not a daemon: the CLI
+    exits only once the server it started is closed.
 
     Returns a mapping of runtime tool name -> one-line description, ``None`` if
     the server was unreachable/misconfigured, or ``{}`` if it connected but
     exposed no tools. Raises on timeout so the caller records a reason.
     """
     import concurrent.futures
+    import threading
 
-    def _work() -> Optional[Dict[str, str]]:
-        mcp = handler.create_mcp_from_server(server)
-        if mcp is None:
-            return None
+    # The client gives up at the same time, so that the thread ends as well.
+    limit_ms = _MCP_DISCOVERY_TIMEOUT_S * 1000
+    configured = server.get("timeout")
+    if isinstance(configured, (int, float)) and 0 < configured < limit_ms:
+        limit_ms = configured
+    server = {**server, "timeout": limit_ms}
+    future: "concurrent.futures.Future[Optional[Dict[str, str]]]" = concurrent.futures.Future()
+
+    def _tool_docs(mcp) -> Dict[str, str]:
         found: Dict[str, str] = {}
         for tool in mcp:
             tool_name = getattr(tool, "__name__", None)
@@ -129,14 +136,22 @@ def _discover_single_server(handler, server) -> Optional[Dict[str, str]]:
             found[tool_name] = doc.split("\n")[0] if doc else "MCP tool"
         return found
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-        future = executor.submit(_work)
+    def _work() -> None:
+        mcp = None
         try:
-            return future.result(timeout=_MCP_DISCOVERY_TIMEOUT_S)
-        except concurrent.futures.TimeoutError:
-            raise TimeoutError(
-                f"timed out after {_MCP_DISCOVERY_TIMEOUT_S}s"
-            )
+            mcp = handler.create_mcp_from_server(server)
+            future.set_result(None if mcp is None else _tool_docs(mcp))
+        except BaseException as exc:
+            future.set_exception(exc)
+        finally:
+            if mcp is not None:
+                mcp.shutdown()
+
+    threading.Thread(target=_work, name="mcp-discovery").start()
+    try:
+        return future.result(timeout=_MCP_DISCOVERY_TIMEOUT_S)
+    except concurrent.futures.TimeoutError:
+        raise TimeoutError(f"timed out after {_MCP_DISCOVERY_TIMEOUT_S}s")
 
 
 @app.command("doctor")

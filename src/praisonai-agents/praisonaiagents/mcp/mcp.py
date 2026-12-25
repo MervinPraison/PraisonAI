@@ -1,4 +1,5 @@
 import asyncio
+import atexit
 import threading
 import queue
 import time
@@ -9,6 +10,7 @@ from praisonaiagents._logging import get_logger
 import os
 import re
 import platform
+import weakref
 from typing import Any, Dict, List, Optional, Callable, Iterable, Union
 from functools import wraps, partial
 from .mcp_utils import _MCPStartupError, list_all_tools
@@ -65,6 +67,18 @@ def _is_transport_closed(exc):
     except ImportError:
         pass
     return False
+
+
+# Runners that stop() has told to end their server. It may give up waiting for them.
+_stopping: "weakref.WeakSet" = weakref.WeakSet()
+
+
+@atexit.register
+def _finish_stopping():
+    """Let them finish: daemon threads die at exit and would leave the server running."""
+    deadline = time.monotonic() + 5
+    for runner in list(_stopping):
+        runner.join(max(0, deadline - time.monotonic()))
 
 
 class MCPToolRunner(threading.Thread):
@@ -457,6 +471,7 @@ class MCPToolRunner(threading.Thread):
         if timeout is None:
             timeout = getattr(self, "timeout", 60)
         if self.is_alive():
+            _stopping.add(self)
             self.join(timeout=timeout)
 
 class MCP:
