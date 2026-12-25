@@ -45,6 +45,19 @@ def test_an_llm_guardrail_checks_the_output():
         False, "Guardrail validation failed: rude")
 
 
+@pytest.mark.parametrize("as_list", [False, True], ids=["alone", "list"])
+def test_an_llm_with_only_chat_works_alone_and_in_a_list(as_list):
+    class ChatOnly:
+        def chat(self, prompt, **kwargs):
+            return "FAIL: rude" if "swear" in prompt else "PASS"
+
+    guardrail = LLMGuardrail("polite", llm=ChatOnly())
+    guardrails = [guardrail] if as_list else guardrail
+    assert verdict(guardrails, "hello")[0]
+    success, error = verdict(guardrails, "swear")
+    assert not success and "rude" in error
+
+
 @pytest.mark.parametrize("value", [42, [], ["policy:strict"], ToolsOnly(), [Upper(), ToolsOnly()]],
                          ids=["int", "empty", "strings", "tools_only", "one_tools_only"])
 def test_a_guardrail_that_would_never_run_is_refused(value):
