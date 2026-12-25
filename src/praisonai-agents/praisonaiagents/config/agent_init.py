@@ -812,6 +812,7 @@ def resolve_agent_approval(approval: Any, is_interactive: Any, default_deny: Any
             if approval is None and is_interactive():
                 from ..approval.backends import ConsoleBackend
                 backend = ConsoleBackend()
+                backend.attached_by_default = True  # an ``allow`` rule of the user answers it
                 # Leave _perm_deny empty so dangerous tools reach the backend
                 # (which classifies them via DEFAULT_DANGEROUS_TOOLS) and the
                 # user is prompted to allow/deny rather than auto-denied.

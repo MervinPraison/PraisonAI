@@ -1610,13 +1610,14 @@ class PermissionManager:
                 best = action
         return best
 
-    def host_rule_asks(self, tool_name: str, agent_name: Optional[str] = None) -> bool:
-        """Whether an ``ask`` rule of the user or a YAML file gates *tool_name*.
+    def host_rule_asks(self, tool_name: str, agent_name: Optional[str] = None, call_target: str = "") -> bool:
+        """Whether an ``ask`` rule of the user or a YAML file gates *tool_name* or *call_target*.
 
         Such a prompt does not wait on a silent stdin; one from a rule set in
         Python code does.
         """
-        rules = [self._preview(target, agent_name).rule for target in (tool_name, f"tool:{tool_name}")]
+        rules = [self._preview(target, agent_name).rule
+                 for target in (tool_name, f"tool:{tool_name}", call_target) if target]
         asks = [r.id in self._host_ids for r in rules if r and r.action == PermissionAction.ASK]
         return bool(asks) and all(asks)
 

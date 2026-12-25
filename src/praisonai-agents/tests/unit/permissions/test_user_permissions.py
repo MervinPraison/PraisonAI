@@ -724,6 +724,88 @@ def test_the_default_approval_does_not_wait_on_a_silent_pipe_next_to_user_rules(
     assert time.monotonic() - started < 10
 
 
+def _with_rules(source, rules):
+    set_user_permissions(rules if source == "user" else {})
+    agent = Agent(name="a", instructions="i", approval={"permissions": rules} if source == "python" else None)
+    if source == "file":
+        attach_file_permissions(agent, {}, {"permissions": rules})
+    agent._approval_backend = None
+    return agent
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("source, waits", [("user", False), ("file", False), ("python", True)])
+@pytest.mark.parametrize("rules, call", [
+    ({"write:*": "ask"}, WRITE),
+    ({"write_file": "allow", "write:out*": "ask"}, WRITE),
+    ({"bash:rm *": "ask"}, STATUS_RM),
+])
+def test_only_an_ask_rule_on_the_arguments_set_in_python_waits(rules, call, source, waits, is_async, no_answer, monkeypatch):
+    from praisonaiagents.approval.backends import ConsoleBackend
+
+    asked = []
+    monkeypatch.setattr(ConsoleBackend, "_prompt_off_terminal",
+                        lambda self, request, timeout: asked.append(not self._ready_answers_only))
+    assert not _decide(_with_rules(source, rules), call, is_async)
+    assert asked == [waits]
+
+
+@pytest.fixture
+def terminal(monkeypatch):
+    """A session on a terminal where the default prompt is answered "no"; yields the questions."""
+    from praisonaiagents.approval.backends import ConsoleBackend
+    from praisonaiagents.approval.protocols import ApprovalDecision
+
+    asked = []
+
+    def refuse(self, request, timeout=None):
+        asked.append(request.tool_name)
+        return ApprovalDecision(approved=False, reason="no")
+
+    async def refuse_async(self, request):
+        return refuse(self, request)
+
+    monkeypatch.setattr(Agent, "_is_interactive_session", staticmethod(lambda: True))
+    monkeypatch.setattr(ConsoleBackend, "request_approval_sync", refuse)
+    monkeypatch.setattr(ConsoleBackend, "request_approval", refuse_async)
+    return asked
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("rules, call, runs", [
+    ({"write:*": "allow"}, WRITE, True),
+    ({"write_file": "allow"}, WRITE, True),
+    ({"bash:git *": "allow"}, STATUS, True),
+    ({"bash:git *": "allow"}, STATUS_RM, False),
+    ({"write_file": "allow", "write:out*": "ask"}, WRITE, False),
+    ({"read:*": "allow"}, WRITE, False),
+    ({}, WRITE, False),
+])
+def test_a_user_allow_answers_the_default_prompt_on_a_terminal(rules, call, runs, is_async, terminal):
+    set_user_permissions(rules)
+    agent = Agent(name="a", instructions="i")
+    assert _decide(agent, call, is_async) is runs
+    assert terminal == ([] if runs else [call[0]])
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_a_user_allow_does_not_answer_a_configured_backend(is_async, terminal):
+    from praisonaiagents.approval.backends import ConsoleBackend
+
+    set_user_permissions({"write:*": "allow"})
+    agent = Agent(name="a", instructions="i", approval=ApprovalConfig(backend=ConsoleBackend()))
+    assert not _decide(agent, WRITE, is_async)
+    assert terminal == ["write_file"]
+
+
+def test_a_user_allow_does_not_answer_for_a_risky_mcp_tool(terminal, monkeypatch):
+    set_user_permissions({"*": "allow"})
+    agent = Agent(name="a", instructions="i")
+    monkeypatch.setattr(agent, "_mcp_tool_approval_risk", lambda name: "high")
+    assert not _decide(agent, ("remote", {"q": "a"}), False)
+    assert terminal == ["remote"]
+
+
 def test_another_manager_type_keeps_its_own_lock():
     import threading
 

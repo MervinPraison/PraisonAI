@@ -2890,6 +2890,16 @@ class ToolExecutionMixin:
         tool_registry = get_tool_registry()
         trust_level = tool_registry.get_trust_level(tool_name)
         
+        # A rule of the user answers the default prompt, not one of a backend that was configured.
+        if ((backend is None or getattr(backend, "attached_by_default", False) is True)
+                and not manager_forces_approval and not mcp_risk and self._user_rules_allow(tool_name, tool_args)):
+            decision = ApprovalDecision(approved=True, reason="Allowed by a permission rule")
+            if is_async:
+                async def _allowed():
+                    return decision
+                return _allowed()
+            return decision
+
         if backend is not None:
             # Also honour approval requirements registered through the public
             # registry (e.g. a plugin/startup hook marking a custom destructive
@@ -3087,13 +3097,6 @@ class ToolExecutionMixin:
                 else:
                     return ApprovalDecision(approved=True, reason="Not a dangerous tool")
         else:
-            if not manager_forces_approval and not mcp_risk and self._user_rules_allow(tool_name, tool_args):
-                decision = ApprovalDecision(approved=True, reason="Allowed by a permission rule")
-                if is_async:
-                    async def _allowed():
-                        return decision
-                    return _allowed()
-                return decision
             # No approval backend configured. An explicit PermissionManager
             # ``ask`` rule must still gate the call. Rather than mutating shared
             # registry state (which leaked onto other agents when this agent had
@@ -3106,7 +3109,7 @@ class ToolExecutionMixin:
             auto_approve_scope = getattr(self, '_approval_scope_id', None)
             # A read that rules or the secret-file default gate is refused at once
             # when nobody can answer, instead of waiting for a line on stdin.
-            from ..approval.utils import read_tool_paths
+            from ..approval.utils import build_permission_target, read_tool_paths
             interactive = (not manager_forces_approval or read_tool_paths(tool_name) is None
                            or self._doom_loop_interactive())
             console = {}
@@ -3114,7 +3117,8 @@ class ToolExecutionMixin:
             # a rule set in Python code asks.
             if (interactive and get_approval_registry()._configured_backend(getattr(self, "name", None)) is None
                     and (getattr(self._permission_manager, "host_rule_asks", lambda *_: False)(
-                        tool_name, getattr(self, "name", None)) is True if manager_forces_approval
+                        tool_name, getattr(self, "name", None),
+                        build_permission_target(tool_name, tool_args)) is True if manager_forces_approval
                         else self._manager_with_user_rules() is not None)):
                 from ..approval.backends import ConsoleBackend
                 console = {"backend": ConsoleBackend(ready_answers_only=True)}
