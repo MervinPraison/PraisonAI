@@ -13,7 +13,7 @@ pytest.importorskip("praisonai_bot.scheduler._standalone_sender")
 from praisonaiagents.scheduler import DeliveryTarget
 from praisonai.scheduler._delivery import SchedulerDelivery
 from praisonai.scheduler.agent_scheduler import AgentScheduler
-from praisonai_bot.bots import _registry
+from praisonai_bot.bots import _idempotency, _registry
 from praisonai_bot.scheduler import _handoff, _standalone_sender
 
 CREDENTIALS = {
@@ -96,6 +96,14 @@ def test_bare_platform_goes_to_its_home_chat(web, monkeypatch, tmp_path, source)
     assert web.sent == [{"chat_id": "99", "text": "report"}]
 
 
+def test_the_saved_topic_of_a_home_chat_is_used(web, tmp_path):
+    state = tmp_path / ".praisonai" / "state"
+    state.mkdir(parents=True)
+    (state / "home_channels.json").write_text('{"telegram": {"chat_id": "99", "thread_id": "5"}}')
+    assert SchedulerDelivery("telegram").deliver("report") is True
+    assert web.sent == [{"chat_id": "99", "text": "report", "message_thread_id": "5"}]
+
+
 def test_a_failed_send_is_not_reported_as_sent_and_can_be_repeated(web, monkeypatch):
     async def hand_over(*args):
         raise AssertionError("the gateway is only for what this process cannot send")
@@ -118,6 +126,16 @@ def test_a_restart_does_not_repeat_a_result_but_a_later_run_does(web):
     assert len(web.sent) == 2
     assert restarted.deliver("all good") is True
     assert len(web.sent) == 3
+
+
+def test_a_restart_knows_the_latest_of_many_equal_results(web, monkeypatch):
+    first = SchedulerDelivery("telegram:7", job_id="j")
+    assert first.deliver("all good")
+    now = _idempotency.time.time()
+    monkeypatch.setattr(_idempotency, "time", SimpleNamespace(time=lambda: now + 90_000))
+    assert first.deliver("all good")
+    assert SchedulerDelivery("telegram:7", job_id="j").deliver("all good") is True
+    assert len(web.sent) == 2
 
 
 def test_missing_credentials_without_a_gateway_are_named(web, monkeypatch, caplog):
@@ -143,6 +161,22 @@ def test_plugin_sender_gets_the_whole_target(monkeypatch, account, answer):
     assert delivery.validate().ok
     assert delivery.deliver("report") is (answer is None)
     assert got == [("!room:example.org", "t", account, "report")]
+
+
+def test_plugin_home_chat_stays_whole_and_accounts_do_not_hide_each_other(monkeypatch):
+    got = []
+
+    def send(target, text):
+        got.append((target.channel_id, target.account))
+
+    monkeypatch.setattr(
+        _registry, "get_platform_descriptor", lambda name: SimpleNamespace(standalone_sender=send)
+    )
+    monkeypatch.setenv("MATRIX_HOME_CHANNEL", "!room:example.org")
+    for account in ("work", "home"):
+        origin = DeliveryTarget(channel="matrix", account=account)
+        assert SchedulerDelivery("origin", origin=origin).deliver("report") is True
+    assert got == [("!room:example.org", "work"), ("!room:example.org", "home")]
 
 
 def test_without_the_bot_package_nothing_is_raised(monkeypatch, caplog):

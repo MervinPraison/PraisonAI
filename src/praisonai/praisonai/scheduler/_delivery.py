@@ -66,12 +66,11 @@ class _DirectSender:
 
     def __init__(self, sender: Any, target: Any) -> None:
         self._sender = sender
-        self._target = target
+        self.target = target
 
     async def send_message(self, channel_id: str, text: str, **_: Any) -> bool:
-        # The target already names its chat, thread and account; the router
-        # only adds the home chat of a bare platform.
-        target = self._target
+        # The target keeps ids that hold ":" whole, unlike the router's route.
+        target = self.target
         if not target.channel_id:
             target = replace(target, channel_id=channel_id)
         result = self._sender(target, text)
@@ -116,6 +115,7 @@ class SchedulerDelivery:
         self._router: Any = None
         self._bot: Any = None
         self._unavailable = False
+        self._store: Any = None
         self._sent: set = set()
         # Resolved once; the target grammar does not change across runs. A
         # symbolic ``"origin"`` token is rewritten to the persisted concrete
@@ -427,9 +427,8 @@ class SchedulerDelivery:
                 raise RuntimeError("only a running gateway can send to this platform")
             self._bot = _DirectSender(sender, self._target)
             botos = _SingleChannelBotOS({channel: self._bot})
-            self._router = DeliveryRouter(
-                botos, idempotency_store=self._build_idempotency_store()
-            )
+            self._store = self._build_idempotency_store()
+            self._router = DeliveryRouter(botos, idempotency_store=self._store)
         except Exception as e:
             logger.warning(
                 "Scheduler delivery: failed to build router for '%s': %s",
@@ -475,16 +474,13 @@ class SchedulerDelivery:
         if not self._ensure_router():
             return False
 
-        channel = self._target.channel or ""
-        channel_id = self._target.channel_id or ""
-        thread_id = self._target.thread_id or ""
-        if not channel_id:
-            # A platform's home chat, looked up as the standalone senders do.
-            from praisonai_bot.scheduler._standalone_sender import _resolve_chat_id
+        from praisonai_bot.scheduler._standalone_sender import _with_home
 
-            channel_id = _resolve_chat_id(
-                self._target, channel.lower(), f"{channel.upper()}_HOME_CHANNEL"
-            )
+        channel = self._target.channel or ""
+        target = _with_home(self._target, channel.lower(), f"{channel.upper()}_HOME_CHANNEL")
+        if self._bot is not None:
+            self._bot.target = target
+        channel_id, thread_id = target.channel_id or "", target.thread_id or ""
         # Prefer an explicit "platform:channel_id[:thread_id]" target; fall back
         # to the bare platform token so the router resolves its home channel.
         # The router now preserves the thread segment end-to-end, so a thread
@@ -499,11 +495,13 @@ class SchedulerDelivery:
         # not collapse to one idempotency entry (which would drop the second
         # thread's message as a duplicate).
         digest = _text_digest(text)
-        idem = f"sched:{self._job_id}:{channel}:{channel_id}:{thread_id}:{digest}"
+        account = getattr(target, "account", None)
+        sender = f"{channel}/{account}" if account else channel
+        idem = key = f"sched:{self._job_id}:{sender}:{channel_id}:{thread_id}:{digest}"
         # The key stops a restarted scheduler from repeating what it sent before.
         # A later run of this one that has the same answer is a new message.
         if digest in self._sent:
-            idem = f"{idem}:{time.time()}"
+            idem = f"{key}:{time.time()}"
 
         try:
             from praisonai._async_bridge import run_sync
@@ -511,6 +509,8 @@ class SchedulerDelivery:
             delivered = run_sync(
                 self._router.deliver(route, text, idempotency_key=idem)
             )
+            if delivered and idem != key and self._store is not None:
+                self._store.record(key)  # a restart must know the latest send
         except Exception as e:
             logger.warning(
                 "Scheduler delivery to '%s' failed: %s", route, e,
