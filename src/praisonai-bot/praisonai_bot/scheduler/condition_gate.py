@@ -209,6 +209,7 @@ class MonitorGate:
         stdout_chunks: list[str] = []
         stderr_chunks: list[str] = []
         output_exceeded = threading.Event()
+        reported = threading.Event()
 
         def drain(stream, chunks: list[str], cap: int, *, stop_on_limit: bool) -> None:
             retained = 0
@@ -217,7 +218,8 @@ class MonitorGate:
                 if room > 0:
                     chunks.append(chunk[:room])
                     retained += min(len(chunk), room)
-                if len(chunk) > room and stop_on_limit:
+                # Once reported, it is a process left behind that writes: let it go on.
+                if len(chunk) > room and stop_on_limit and not reported.is_set():
                     output_exceeded.set()
                     kill_tree(proc)
                     break
@@ -248,6 +250,7 @@ class MonitorGate:
         deadline = max(deadline, time.monotonic() + LAST_OUTPUT_SECONDS)
         for reader in (stdout_reader, stderr_reader):
             reader.join(timeout=max(deadline - time.monotonic(), 0.0))
+        reported.set()
 
         return (
             "".join(stdout_chunks),

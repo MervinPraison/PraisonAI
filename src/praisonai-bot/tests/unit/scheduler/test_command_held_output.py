@@ -101,6 +101,19 @@ def test_a_background_child_is_not_waited_for_after_the_limit(tmp_path):
     assert monitor == ("hi", "", 0, False, False)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell")
+def test_a_background_child_can_write_a_lot_after_the_report(tmp_path):
+    child = "until [ -e go ]; do sleep 0.05; done; head -c 200000 /dev/zero && touch written"
+    result = _monitor(f"cd {shlex.quote(str(tmp_path))}; ({child}) & printf hi")
+    assert result == ("hi", "", 0, False, False)
+    (tmp_path / "go").touch()
+    for _ in range(500):
+        if (tmp_path / "written").exists():
+            break
+        time.sleep(0.02)
+    assert (tmp_path / "written").exists()
+
+
 def test_output_is_read_as_it_arrives_and_decoded_as_a_whole():
     read_end, write_end = os.pipe()
     stream = io.TextIOWrapper(os.fdopen(read_end, "rb"), encoding="utf-8")
