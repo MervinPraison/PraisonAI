@@ -1721,7 +1721,9 @@ class ToolExecutionMixin:
         """Whether the turn running in this context was cancelled or reached its time limit."""
         current = _active_turn_cancel.get()
         token = current[1] if current and current[0] is self else None
-        return time_left() == 0 or bool(getattr(token, "is_set", lambda: False)())
+        # A controller forgets a cancel once its turn has returned; what the turn left behind must not.
+        return (time_left() == 0 or getattr(token, "_observed", False) is True
+                or bool(getattr(token, "is_set", lambda: False)()))
 
     @staticmethod
     def _tool_not_started(function_name):

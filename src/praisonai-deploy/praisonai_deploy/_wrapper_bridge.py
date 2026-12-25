@@ -21,11 +21,3 @@ def import_wrapper_module(name: str) -> Any:
             "Install with: pip install praisonai"
         )
     return importlib.import_module(name)
-
-
-def optional_wrapper_attr(module: str, attr: str, default: Any = None) -> Any:
-    try:
-        mod = import_wrapper_module(module)
-    except ImportError:
-        return default
-    return getattr(mod, attr, default)

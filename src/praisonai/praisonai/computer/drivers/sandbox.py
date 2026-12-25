@@ -11,7 +11,6 @@ import base64
 import importlib
 import logging
 import shlex
-import struct
 import threading
 import time
 import uuid
@@ -26,6 +25,7 @@ from praisonaiagents.computer.protocols import (
     NormPoint,
 )
 from praisonai.computer.drivers.base import BaseComputerDriver
+from praisonai.computer.drivers.base import _parse_png_dimensions as _parse_png_size
 from praisonai.computer.privacy import redact_a11y_tree
 
 logger = logging.getLogger(__name__)
@@ -98,13 +98,6 @@ def _run_coro_sync(coro: Coroutine[Any, Any, _T]) -> _T:
     if error_box:
         raise error_box[0]
     return result_box[0]
-
-
-def _parse_png_size(png_bytes: bytes) -> Tuple[int, int]:
-    if len(png_bytes) >= 24 and png_bytes[:8] == b"\x89PNG\r\n\x1a\n":
-        w, h = struct.unpack(">II", png_bytes[16:24])
-        return int(w), int(h)
-    return 0, 0
 
 
 def _map_xdotool_key(token: str) -> str:
