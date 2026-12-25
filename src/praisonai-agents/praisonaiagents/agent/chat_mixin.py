@@ -2283,6 +2283,29 @@ class ChatMixin:
             pruned.append(tool)
         return pruned
 
+    def _permitted_llm_tools(self, tools):
+        """``tools`` for a request through ``llm_instance``, without denied ones.
+
+        That route formats tools in the LLM class, which does not know the agent's
+        permissions. The rest are passed on as given: for Ollama that class checks
+        a call's arguments against the function itself.
+        """
+        if not tools or not (
+            getattr(self, "_perm_deny", None)
+            or getattr(self, "_perm_allow", None) is not None
+            or getattr(self, "_permission_manager", None) is not None
+        ):
+            return tools
+        permitted = []
+        for tool in tools if isinstance(tools, (list, tuple)) else [tools]:
+            if hasattr(tool, "to_openai_tool") and not callable(tool):
+                tool = tool.to_openai_tool()  # an MCP server stands for several tools
+            if isinstance(tool, (dict, list)):
+                permitted.extend(self._prune_denied_tools(tool if isinstance(tool, list) else [tool]))
+            elif self._tool_name_allowed(tool if isinstance(tool, str) else self._get_tool_display_name(tool)):
+                permitted.append(tool)
+        return permitted
+
     def _tool_name_allowed(self, name):
         """Return ``True`` if ``name`` is callable under the agent's permissions.
 
@@ -5625,6 +5648,7 @@ class ChatMixin:
                                 converted_tools.append(t)
                         tool_param = converted_tools
                         logger.debug(f"Converted {len(converted_tools)} tools from list")
+                tool_param = self._permitted_llm_tools(tool_param)
                 
                 # Store chat history length for potential rollback
                 chat_history_length = len(self.chat_history)
@@ -6504,7 +6528,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         'system_prompt': _custom_system_prompt,
                         'chat_history': self._history_before_turn(effective_history, normalized_content),
                         'temperature': temperature,
-                        'tools': tools,
+                        'tools': self._permitted_llm_tools(tools),
                         'output_json': output_json,
                         'output_pydantic': output_pydantic,
                         'verbose': self.verbose,
@@ -7614,12 +7638,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         return _run_stream_tool(tool_executor, *args, **tool_kwargs)
 
                     from ..hooks import HookEvent as _HookEvent
-                    stream_tools = tool_param
-                    if tool_param and self._hook_runner.registry.has_hooks(_HookEvent.BEFORE_TOOL_DEFINITIONS):
+                    stream_tools = self._permitted_llm_tools(tool_param)
+                    if stream_tools and self._hook_runner.registry.has_hooks(_HookEvent.BEFORE_TOOL_DEFINITIONS):
                         formatter = getattr(
                             self.llm_instance, "_format_tools_for_litellm", self._format_tools_for_completion,
                         )
-                        stream_tools = self._apply_before_tool_definitions_hook(formatter(tool_param))
+                        stream_tools = self._apply_before_tool_definitions_hook(formatter(stream_tools))
 
                     # Build the request once so BEFORE_LLM can inspect or
                     # rewrite exactly what get_response_stream() will send.
