@@ -253,9 +253,11 @@ def test_output_that_is_not_text_does_not_hide_the_timeout(child, monkeypatch):
 
 
 def test_windows_uses_the_helper_of_the_shell_tool(windows):
-    process = SimpleNamespace(pid=4321)
+    process = MagicMock(pid=4321)
+    process.kill.side_effect = PermissionError("ending")
     _process.kill_tree(process)
     assert [call[0] for call in windows] == [process]
+    process.kill.assert_called_once_with()  # the helper stops at a child that it may not end
 
 
 @pytest.mark.asyncio

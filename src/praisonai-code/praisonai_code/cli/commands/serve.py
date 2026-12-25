@@ -23,7 +23,7 @@ Server Types:
 - openai: OpenAI API compatibility layer
 """
 
-from typing import Optional
+from typing import List, Optional
 import re
 
 import typer
@@ -72,6 +72,20 @@ def _validate_mcp_transport(transport: str, output) -> None:
     raise typer.Exit(2)
 
 
+def _serve(args: List[str], label: str = "Serve") -> None:
+    """Hand ``args`` to the wrapper's serve handler and exit with its code."""
+    try:
+        from praisonai_code._wrapper_bridge import import_wrapper_module
+        _mod = import_wrapper_module('praisonai.cli.features.serve')
+        handle_serve_command = getattr(_mod, 'handle_serve_command')
+        exit_code = handle_serve_command(args)
+        raise typer.Exit(exit_code)
+    except (ImportError, AttributeError) as e:
+        output = get_output_controller()
+        output.print_error(f"{label} module not available: {e}")
+        raise typer.Exit(4)
+
+
 @app.command("start")
 def serve_start(
     host: str = typer.Option("127.0.0.1", "--host", "-h", help="Host to bind to"),
@@ -81,8 +95,6 @@ def serve_start(
     workers: int = typer.Option(1, "--workers", "-w", help="Number of workers"),
 ):
     """Start API server."""
-    output = get_output_controller()
-    
     # Build args for existing handler
     args = [
         "start",
@@ -96,31 +108,13 @@ def serve_start(
     if reload:
         args.append("--reload")
     
-    try:
-        from praisonai_code._wrapper_bridge import import_wrapper_module
-        _mod = import_wrapper_module('praisonai.cli.features.serve')
-        handle_serve_command = getattr(_mod, 'handle_serve_command')
-        exit_code = handle_serve_command(args)
-        raise typer.Exit(exit_code)
-    except (ImportError, AttributeError) as e:
-        output.print_error(f"Serve module not available: {e}")
-        raise typer.Exit(4)
+    _serve(args)
 
 
 @app.command("stop")
 def serve_stop():
     """Stop API server."""
-    output = get_output_controller()
-    
-    try:
-        from praisonai_code._wrapper_bridge import import_wrapper_module
-        _mod = import_wrapper_module('praisonai.cli.features.serve')
-        handle_serve_command = getattr(_mod, 'handle_serve_command')
-        exit_code = handle_serve_command(["stop"])
-        raise typer.Exit(exit_code)
-    except (ImportError, AttributeError) as e:
-        output.print_error(f"Serve module not available: {e}")
-        raise typer.Exit(4)
+    _serve(["stop"])
 
 
 @app.command("status")
@@ -128,21 +122,11 @@ def serve_status(
     json_output: bool = typer.Option(False, "--json", help="Output JSON"),
 ):
     """Show server status."""
-    output = get_output_controller()
-    
     args = ["status"]
     if json_output:
         args.append("--json")
     
-    try:
-        from praisonai_code._wrapper_bridge import import_wrapper_module
-        _mod = import_wrapper_module('praisonai.cli.features.serve')
-        handle_serve_command = getattr(_mod, 'handle_serve_command')
-        exit_code = handle_serve_command(args)
-        raise typer.Exit(exit_code)
-    except (ImportError, AttributeError) as e:
-        output.print_error(f"Serve module not available: {e}")
-        raise typer.Exit(4)
+    _serve(args)
 
 
 @app.callback(invoke_without_command=True)
@@ -217,21 +201,12 @@ def serve_agents(
         praisonai serve agents
         praisonai serve agents --file my-agents.yaml --port 8000
     """
-    try:
-        from praisonai_code._wrapper_bridge import import_wrapper_module
-        _mod = import_wrapper_module('praisonai.cli.features.serve')
-        handle_serve_command = getattr(_mod, 'handle_serve_command')
-        args = ["agents", "--host", host, "--port", str(port), "--file", file]
-        if reload:
-            args.append("--reload")
-        if api_key:
-            args.extend(["--api-key", api_key])
-        exit_code = handle_serve_command(args)
-        raise typer.Exit(exit_code)
-    except (ImportError, AttributeError) as e:
-        output = get_output_controller()
-        output.print_error(f"Serve module not available: {e}")
-        raise typer.Exit(4)
+    args = ["agents", "--host", host, "--port", str(port), "--file", file]
+    if reload:
+        args.append("--reload")
+    if api_key:
+        args.extend(["--api-key", api_key])
+    _serve(args)
 
 
 @app.command("gateway")
@@ -666,17 +641,8 @@ def serve_a2a(
         praisonai serve a2a
         praisonai serve a2a --port 8001
     """
-    try:
-        from praisonai_code._wrapper_bridge import import_wrapper_module
-        _mod = import_wrapper_module('praisonai.cli.features.serve')
-        handle_serve_command = getattr(_mod, 'handle_serve_command')
-        args = ["a2a", "--host", host, "--port", str(port), "--file", file]
-        exit_code = handle_serve_command(args)
-        raise typer.Exit(exit_code)
-    except (ImportError, AttributeError) as e:
-        output = get_output_controller()
-        output.print_error(f"A2A serve module not available: {e}")
-        raise typer.Exit(4)
+    args = ["a2a", "--host", host, "--port", str(port), "--file", file]
+    _serve(args, "A2A serve")
 
 
 @app.command("a2u")
@@ -692,17 +658,8 @@ def serve_a2u(
         praisonai serve a2u
         praisonai serve a2u --port 8002
     """
-    try:
-        from praisonai_code._wrapper_bridge import import_wrapper_module
-        _mod = import_wrapper_module('praisonai.cli.features.serve')
-        handle_serve_command = getattr(_mod, 'handle_serve_command')
-        args = ["a2u", "--host", host, "--port", str(port)]
-        exit_code = handle_serve_command(args)
-        raise typer.Exit(exit_code)
-    except (ImportError, AttributeError) as e:
-        output = get_output_controller()
-        output.print_error(f"A2U serve module not available: {e}")
-        raise typer.Exit(4)
+    args = ["a2u", "--host", host, "--port", str(port)]
+    _serve(args, "A2U serve")
 
 
 @app.command("jobs")
@@ -721,21 +678,12 @@ def serve_jobs(
         praisonai serve jobs
         praisonai serve jobs --port 8005 --db /var/lib/praisonai/jobs.db
     """
-    try:
-        from praisonai_code._wrapper_bridge import import_wrapper_module
-        _mod = import_wrapper_module('praisonai.cli.features.serve')
-        handle_serve_command = getattr(_mod, 'handle_serve_command')
-        args = ["jobs", "--host", host, "--port", str(port)]
-        if db:
-            args.extend(["--db", db])
-        if reload:
-            args.append("--reload")
-        exit_code = handle_serve_command(args)
-        raise typer.Exit(exit_code)
-    except (ImportError, AttributeError) as e:
-        output = get_output_controller()
-        output.print_error(f"Jobs serve module not available: {e}")
-        raise typer.Exit(4)
+    args = ["jobs", "--host", host, "--port", str(port)]
+    if db:
+        args.extend(["--db", db])
+    if reload:
+        args.append("--reload")
+    _serve(args, "Jobs serve")
 
 
 @app.command("unified")
@@ -753,19 +701,10 @@ def serve_unified(
         praisonai serve unified
         praisonai serve unified --port 8765 --reload
     """
-    try:
-        from praisonai_code._wrapper_bridge import import_wrapper_module
-        _mod = import_wrapper_module('praisonai.cli.features.serve')
-        handle_serve_command = getattr(_mod, 'handle_serve_command')
-        args = ["unified", "--host", host, "--port", str(port), "--file", file]
-        if reload:
-            args.append("--reload")
-        exit_code = handle_serve_command(args)
-        raise typer.Exit(exit_code)
-    except (ImportError, AttributeError) as e:
-        output = get_output_controller()
-        output.print_error(f"Unified serve module not available: {e}")
-        raise typer.Exit(4)
+    args = ["unified", "--host", host, "--port", str(port), "--file", file]
+    if reload:
+        args.append("--reload")
+    _serve(args, "Unified serve")
 
 
 @app.command("openai")
