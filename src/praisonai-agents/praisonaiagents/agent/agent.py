@@ -6546,6 +6546,10 @@ Answer:"""
         See ``_apply_guardrail_with_retry`` for the ``messages`` contract.
         """
         from ..llm._helpers import _capture_tool_turns, _tool_turns_for_response
+        from .tool_execution import _active_turn_cancel
+
+        turn = _active_turn_cancel.get()
+        cancel_token = turn[1] if turn and turn[0] is self else None
 
         retry_count = 0
         current_response = response_text
@@ -6610,7 +6614,7 @@ Answer:"""
                 # setting, which would make the retry stream when nothing reads
                 # the deltas.
                 with _capture_tool_turns(enabled=tool_turns is not None, replayed=tool_turns) as captured:
-                    response = await self._execute_unified_achat_completion(list(retry_messages), temperature, tools, stream=False, task_name=task_name, task_description=task_description, task_id=task_id, response_format=response_format)
+                    response = await self._execute_unified_achat_completion(list(retry_messages), temperature, tools, stream=False, task_name=task_name, task_description=task_description, task_id=task_id, cancel_token=cancel_token, response_format=response_format)
                 if tool_turns is not None:
                     # Append, never replace: a retry that makes no tool call must
                     # not drop the evidence behind the answer it just corrected.

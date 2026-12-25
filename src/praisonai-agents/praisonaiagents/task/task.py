@@ -506,10 +506,10 @@ class Task:
                 llm = getattr(self.agent, "llm_instance", None) or getattr(self.agent, "llm", None)
             self._guardrail_fn = LLMGuardrail(description=self.guardrail, llm=llm)
         else:
-            from ..guardrails.chain import chain_guardrail_objects
+            from ..guardrails.chain import chain_guardrail_objects, checks_output
             chain = chain_guardrail_objects(self.guardrail)
             # A task checks its output only: a guardrail without that check would never run.
-            if chain is None or not all(callable(getattr(g, "validate_output", None)) for g in chain.guardrails):
+            if chain is None or not checks_output(chain):
                 raise ValueError(
                     "Guardrail must be a callable, a string description, or an object (or a list of "
                     "objects) with a validate_output method")

@@ -7,6 +7,8 @@ Provides document reranking functionality via LiteLLM.
 from dataclasses import dataclass, field
 from typing import Optional, Union, List, Any, Dict
 
+from ._request import call_kwargs
+
 
 @dataclass
 class RerankResult:
@@ -14,6 +16,27 @@ class RerankResult:
     results: List[Dict[str, Any]]
     model: Optional[str] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
+
+
+def _to_result(
+    response: Any, return_documents: bool, model: str, metadata: Optional[Dict[str, Any]]
+) -> RerankResult:
+    results = []
+    if hasattr(response, 'results'):
+        for item in response.results:
+            result_dict = {
+                'index': getattr(item, 'index', 0),
+                'relevance_score': getattr(item, 'relevance_score', 0.0),
+            }
+            if return_documents and hasattr(item, 'document'):
+                result_dict['document'] = item.document
+            results.append(result_dict)
+    
+    return RerankResult(
+        results=results,
+        model=model,
+        metadata=metadata or {},
+    )
 
 
 def rerank(
@@ -55,49 +78,25 @@ def rerank(
         ...     print(r['index'], r['relevance_score'])
     """
     import litellm
-    
-    call_kwargs = {
-        'model': model,
-        'query': query,
-        'documents': documents,
-        'return_documents': return_documents,
-        'timeout': timeout,
-    }
-    
-    if top_n:
-        call_kwargs['top_n'] = top_n
-    if rank_fields:
-        call_kwargs['rank_fields'] = rank_fields
-    if max_chunks_per_doc:
-        call_kwargs['max_chunks_per_doc'] = max_chunks_per_doc
-    if api_key:
-        call_kwargs['api_key'] = api_key
-    if api_base:
-        call_kwargs['api_base'] = api_base
-    
-    call_kwargs.update(kwargs)
-    
-    if metadata:
-        call_kwargs['metadata'] = metadata
-    
-    response = litellm.rerank(**call_kwargs)
-    
-    results = []
-    if hasattr(response, 'results'):
-        for item in response.results:
-            result_dict = {
-                'index': getattr(item, 'index', 0),
-                'relevance_score': getattr(item, 'relevance_score', 0.0),
-            }
-            if return_documents and hasattr(item, 'document'):
-                result_dict['document'] = item.document
-            results.append(result_dict)
-    
-    return RerankResult(
-        results=results,
-        model=model,
-        metadata=metadata or {},
-    )
+
+    response = litellm.rerank(**call_kwargs(
+        {
+            'model': model,
+            'query': query,
+            'documents': documents,
+            'return_documents': return_documents,
+            'timeout': timeout,
+        },
+        {
+            'top_n': top_n,
+            'rank_fields': rank_fields,
+            'max_chunks_per_doc': max_chunks_per_doc,
+            'api_key': api_key,
+            'api_base': api_base,
+        },
+        kwargs, metadata,
+    ))
+    return _to_result(response, return_documents, model, metadata)
 
 
 async def arerank(
@@ -120,46 +119,22 @@ async def arerank(
     See rerank() for full documentation.
     """
     import litellm
-    
-    call_kwargs = {
-        'model': model,
-        'query': query,
-        'documents': documents,
-        'return_documents': return_documents,
-        'timeout': timeout,
-    }
-    
-    if top_n:
-        call_kwargs['top_n'] = top_n
-    if rank_fields:
-        call_kwargs['rank_fields'] = rank_fields
-    if max_chunks_per_doc:
-        call_kwargs['max_chunks_per_doc'] = max_chunks_per_doc
-    if api_key:
-        call_kwargs['api_key'] = api_key
-    if api_base:
-        call_kwargs['api_base'] = api_base
-    
-    call_kwargs.update(kwargs)
-    
-    if metadata:
-        call_kwargs['metadata'] = metadata
-    
-    response = await litellm.arerank(**call_kwargs)
-    
-    results = []
-    if hasattr(response, 'results'):
-        for item in response.results:
-            result_dict = {
-                'index': getattr(item, 'index', 0),
-                'relevance_score': getattr(item, 'relevance_score', 0.0),
-            }
-            if return_documents and hasattr(item, 'document'):
-                result_dict['document'] = item.document
-            results.append(result_dict)
-    
-    return RerankResult(
-        results=results,
-        model=model,
-        metadata=metadata or {},
-    )
+
+    response = await litellm.arerank(**call_kwargs(
+        {
+            'model': model,
+            'query': query,
+            'documents': documents,
+            'return_documents': return_documents,
+            'timeout': timeout,
+        },
+        {
+            'top_n': top_n,
+            'rank_fields': rank_fields,
+            'max_chunks_per_doc': max_chunks_per_doc,
+            'api_key': api_key,
+            'api_base': api_base,
+        },
+        kwargs, metadata,
+    ))
+    return _to_result(response, return_documents, model, metadata)

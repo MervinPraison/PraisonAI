@@ -8,11 +8,18 @@ one the tree walk would flag.
 
 import ast
 import gc
+import re
 import unicodedata
+from pathlib import Path
+
+import praisonaiagents
+
+PACKAGE = Path(praisonaiagents.__file__).parent
 
 # What may stand between two tokens of one expression: white space, a line
 # continuation, a closing bracket as in ``(logging).info``, or a comment.
 GAP = r"(?:[\s\\)]|#[^\n]*\n)*"
+MAY_BE_SILENT = re.compile(rf":{GAP}pass\b")
 
 
 def names_text(source: str) -> str:
@@ -37,3 +44,33 @@ def parse(source, filename="<unknown>"):
     finally:
         if enabled:
             gc.enable()
+
+
+def silent_handlers(place=""):
+    """``(file, function, line)`` of each handler that is only ``pass``.
+
+    Counts ``except Exception``, ``except BaseException`` and a bare ``except``.
+    ``place`` is a file or a folder of ``praisonaiagents``, and ``file`` is
+    relative to that package. ``function`` is the innermost one around the
+    handler, or ``<module>``.
+    """
+    found = []
+
+    def visit(node, function):
+        for child in ast.iter_child_nodes(node):
+            if (isinstance(child, ast.ExceptHandler) and len(child.body) == 1
+                    and isinstance(child.body[0], ast.Pass)):
+                caught = child.type.elts if isinstance(child.type, ast.Tuple) else [child.type]
+                if child.type is None or any(
+                        getattr(e, "id", None) in ("Exception", "BaseException") for e in caught):
+                    found.append((file, function, child.lineno))
+            named = isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
+            visit(child, child.name if named else function)
+
+    target = PACKAGE / place
+    for path in sorted(target.rglob("*.py")) if target.is_dir() else [target]:
+        text = path.read_text(encoding="utf-8")
+        if "except" in text and MAY_BE_SILENT.search(text):
+            file = path.relative_to(PACKAGE).as_posix()
+            visit(parse(text), "<module>")
+    return found

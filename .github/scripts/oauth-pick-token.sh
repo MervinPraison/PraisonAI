@@ -20,7 +20,7 @@ probe_token() {
   local token=$1
   [[ -z "$token" ]] && return 1
 
-  local body='{"model":"claude-3-5-haiku-latest","max_tokens":1,"messages":[{"role":"user","content":"."}]}'
+  local body='{"model":"claude-haiku-5-5","max_tokens":1,"messages":[{"role":"user","content":"."}]}'
   local tmp http_code body_resp
 
   tmp=$(mktemp)
@@ -31,6 +31,7 @@ probe_token() {
     -H "content-type: application/json" \
     -d "$body" 2>/dev/null || echo "000")
 
+  PROBE_CODE=$http_code
   body_resp=$(cat "$tmp")
   rm -f "$tmp"
 
@@ -59,11 +60,19 @@ try_token() {
     SELECTED_TOKEN=$token
     return 0
   fi
+  # A token at its usage limit is still valid, so remember the first one.
+  if [[ -z "$LIMITED_TOKEN" && "$PROBE_CODE" =~ ^(429|529)$ ]]; then
+    LIMITED_SLOT=$slot
+    LIMITED_TOKEN=$token
+  fi
   return 1
 }
 
 SELECTED_SLOT=""
 SELECTED_TOKEN=""
+LIMITED_SLOT=""
+LIMITED_TOKEN=""
+PROBE_CODE=""
 
 case "$PREFERRED" in
   tertiary)
@@ -77,7 +86,11 @@ case "$PREFERRED" in
     ;;
 esac
 
-if [[ -z "$SELECTED_TOKEN" ]]; then
+if [[ -z "$SELECTED_TOKEN" && -n "$LIMITED_TOKEN" ]]; then
+  SELECTED_TOKEN="$LIMITED_TOKEN"
+  SELECTED_SLOT="${LIMITED_SLOT}-unprobed"
+  echo "::warning::OAuth probe failed for all tokens; using ${SELECTED_SLOT}"
+elif [[ -z "$SELECTED_TOKEN" ]]; then
   # Honor the operator-selected preference first, then fall back in
   # preference order across the remaining configured tokens.
   case "$PREFERRED" in

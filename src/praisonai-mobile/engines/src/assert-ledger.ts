@@ -40,8 +40,8 @@
  * This does not claim an assertion still asserts something USEFUL -- only that
  * it is still there and still ran. `contract-fixture.ts` remains the thing
  * that proves the assertion has teeth; the two are complementary and neither
- * subsumes the other. `assert-ledger.test.ts` covers this file itself, which
- * is now load-bearing for every count in the contract.
+ * subsumes the other. `app/src/assert-ledger.test.ts` covers this file itself,
+ * which is now load-bearing for every count in the contract.
  */
 import assert from "node:assert/strict";
 

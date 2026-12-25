@@ -2,9 +2,7 @@
 the result is unchanged. Only _remove_circuit_breaker stays silent: it runs
 from a weakref.finalize callback.
 """
-import ast
 import logging
-from pathlib import Path
 
 import pytest
 
@@ -12,6 +10,7 @@ import praisonaiagents.agent.tool_execution as te
 import praisonaiagents.tools.base as tools_base
 import praisonaiagents.tools.registry as tools_registry
 from praisonaiagents import Agent
+from tests.source_scan import silent_handlers
 
 
 def _boom(*a, **k):
@@ -29,13 +28,7 @@ def _records(caplog, text):
 
 
 def test_only_the_finalizer_stays_silent():
-    tree = ast.parse(Path(te.__file__).read_text(encoding="utf-8"))
-    funcs = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
-    silent = set()
-    for n in ast.walk(tree):
-        if (isinstance(n, ast.ExceptHandler) and len(n.body) == 1 and isinstance(n.body[0], ast.Pass)
-                and (n.type is None or getattr(n.type, "id", None) in ("Exception", "BaseException"))):
-            silent.add([f.name for f in funcs if f.lineno <= n.lineno <= f.end_lineno][-1])
+    silent = {function for _, function, _ in silent_handlers("agent/tool_execution.py")}
     assert silent == {"_remove_circuit_breaker"}
 
 

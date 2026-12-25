@@ -72,6 +72,8 @@ def kill_tree(process) -> None:
             ShellTools._kill_process_tree(process)
         except Exception as e:  # must not replace the timeout or the cancellation
             logger.warning("Could not end all processes of process %s: %s", process.pid, e)
+        with contextlib.suppress(OSError):
+            process.kill()  # a child that may not be ended must not save the command
         return
     try:
         if process.returncode is not None:

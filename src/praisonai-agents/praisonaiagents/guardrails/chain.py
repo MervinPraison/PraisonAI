@@ -121,6 +121,13 @@ class GuardrailChain:
         return True, content
 
 
+def checks_output(guardrail: Any) -> bool:
+    """Whether a guardrail checks the output. A chain does if it has members and each of them does."""
+    if isinstance(guardrail, GuardrailChain):
+        return bool(guardrail.guardrails) and all(checks_output(g) for g in guardrail.guardrails)
+    return callable(getattr(guardrail, "validate_output", None))
+
+
 def chain_guardrail_objects(value: Any) -> Optional[GuardrailChain]:
     """The callable chain for a guardrail object or a list of them; None for any other value."""
     if is_guardrail_object(value):
