@@ -175,9 +175,10 @@ def _serve_app_factory() -> Any:
             "_serve_app_factory called without a reload spec; "
             "_run_server must set it before enabling reload."
         )
-    from praisonai_code.cli.features._approval_bridge import apply_user_permissions
+    from praisonai_code.cli.features._approval_bridge import apply_user_permissions, mark_served_to_others
 
     apply_user_permissions()  # this process did not start from the command line
+    mark_served_to_others()
     spec = json.loads(raw)
     handler = ServeHandler()
     builder = getattr(handler, spec["builder"])

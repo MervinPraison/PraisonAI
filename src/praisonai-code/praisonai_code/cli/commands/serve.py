@@ -148,6 +148,10 @@ def serve_status(
 @app.callback(invoke_without_command=True)
 def serve_callback(ctx: typer.Context):
     """Show all available serve commands."""
+    if ctx.invoked_subcommand not in (None, "acp", "lsp"):  # those two serve the user's own editor
+        from ..features._approval_bridge import mark_served_to_others
+
+        mark_served_to_others()
     if ctx.invoked_subcommand is None:
         help_text = """
 [bold cyan]PraisonAI Serve - Unified Server Management[/bold cyan]

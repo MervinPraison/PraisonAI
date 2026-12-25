@@ -23,7 +23,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from .rules import PermissionRule, PermissionAction, PermissionResult, PersistentApproval
 from .doom_loop import DoomLoopDetector
-from .user_rules import get_user_permissions, set_user_permissions  # noqa: F401 -- also public here
+from .user_rules import get_user_permissions, set_user_permissions, user_rules_approve  # noqa: F401 -- also public here
 
 from ..paths import get_permissions_dir
 
@@ -345,9 +345,11 @@ def attach_file_permissions(agent: Any, agent_config: Any, file_config: Any) -> 
         manager = agent._permission_manager = PermissionManager(
             agent_name=getattr(agent, "name", None), workspace_root=os.getcwd()
         )
-    # The user's valid rules for this agent; a rule that is not in force replaces nothing.
+    # The user's valid rules for this agent; a rule that is not in force replaces nothing,
+    # nor does an allow where others call the agent.
     replaced = {r.pattern: r.action for r in reversed(manager._user_rules)
-                if r.enabled and r.agent_name in (None, manager.agent_name) and r.pattern in rules}
+                if r.enabled and r.agent_name in (None, manager.agent_name) and r.pattern in rules
+                and (r.action != PermissionAction.ALLOW or user_rules_approve())}
     with manager._lock:
         # An answer the user saved for the pattern decides by itself.
         saved = {r.pattern for r in manager._rules if r.id not in manager._declared_ids}.intersection(replaced)

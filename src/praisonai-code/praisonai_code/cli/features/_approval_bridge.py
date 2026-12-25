@@ -275,6 +275,19 @@ def apply_user_permissions(flag_rules: Optional[dict] = None, ctx: Optional[Any]
         ctx.call_on_close(_hold_rules(load))
 
 
+def mark_served_to_others() -> None:
+    """Keep the default approval for every agent of this process, because others call them.
+
+    What the user allows in their own rules answers on their command line, not
+    for the callers of a server. Their ``deny`` and ``ask`` rules still hold.
+    """
+    try:
+        from praisonaiagents.permissions.user_rules import let_user_rules_approve
+    except ImportError:  # older core: an allow rule answers no default approval
+        return
+    let_user_rules_approve(False)
+
+
 @contextmanager
 def user_permissions_for_call() -> Iterator[None]:
     """Apply the user's config rules until the call ends.

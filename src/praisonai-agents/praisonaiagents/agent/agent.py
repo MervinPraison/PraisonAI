@@ -2758,7 +2758,6 @@ Your Role: {self.role}
             clone._approval_backend = self._approval_backend
             clone._approve_all_tools = self._approve_all_tools
             clone._approval_timeout = self._approval_timeout
-        clone._user_rules_approve = getattr(self, "_user_rules_approve", True)
         # The clone receives the resolved model even when it was an SDK default.
         clone._llm_explicit = self._llm_explicit
         # retrieval_config= is not a clone argument. Without it the clone would use

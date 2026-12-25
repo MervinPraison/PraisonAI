@@ -3198,8 +3198,9 @@ class ToolExecutionMixin:
         what no other rule matches: each part of a command, but no secret file and no
         path outside the workspace. One-time approvals are not used up.
         """
+        from ..permissions.user_rules import user_rules_approve
         manager = self._manager_with_user_rules()
-        if manager is None or not getattr(self, "_user_rules_approve", True):
+        if manager is None or not user_rules_approve():
             return False
         from ..approval.utils import build_permission_target
         from ..permissions import PermissionAction

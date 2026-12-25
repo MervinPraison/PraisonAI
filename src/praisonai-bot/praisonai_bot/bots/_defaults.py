@@ -13,33 +13,17 @@ from typing import Any, Optional, List, Dict
 logger = logging.getLogger(__name__)
 
 
-def mark_served_to_others(agent: Any) -> None:
-    """Keep the default approval for *agent* and the agents it works with.
+def mark_served_to_others() -> None:
+    """Keep the default approval for every agent of this process.
 
     Others write to a bot, so what the operator allows in their own permission
     rules does not answer it here. ``allow_shell`` and ``auto_approve_tools`` do.
     """
     try:
-        from praisonaiagents import Agent
-    except ImportError:
+        from praisonaiagents.permissions.user_rules import let_user_rules_approve
+    except ImportError:  # older core: an allow rule answers no default approval
         return
-    waiting, seen = [agent], set()
-    while waiting:
-        one = waiting.pop()
-        if one is None or id(one) in seen:
-            continue
-        seen.add(id(one))
-        if isinstance(one, Agent):
-            one._user_rules_approve = False
-            tools = one.tools if isinstance(one.tools, (list, tuple)) else ()  # also after ``clone_for_channel``
-            waiting += [getattr(getattr(t, "_praison_handoff_source", None), "agent", None) for t in tools]
-        for name in ("agents", "handoffs"):
-            members = getattr(one, name, None)
-            if isinstance(members, dict):
-                members = members.values()
-            elif not isinstance(members, (list, tuple)):
-                continue
-            waiting += [m if isinstance(m, Agent) else getattr(m, "agent", None) or m for m in members]
+    let_user_rules_approve(False)
 
 
 def apply_bot_smart_defaults(agent: Any, config: Optional[Any] = None, session_key: str = "default") -> Any:
@@ -72,7 +56,7 @@ def apply_bot_smart_defaults(agent: Any, config: Optional[Any] = None, session_k
         from praisonaiagents import Agent as _Agent
     except ImportError:
         return agent
-    mark_served_to_others(agent)
+    mark_served_to_others()
     if not isinstance(agent, _Agent):
         return agent
     

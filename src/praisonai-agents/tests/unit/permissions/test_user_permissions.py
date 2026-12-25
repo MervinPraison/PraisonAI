@@ -10,6 +10,7 @@ from praisonaiagents.permissions import PermissionAction, PermissionManager, Per
 from praisonaiagents.permissions.manager import (
     attach_file_permissions, get_user_permissions, set_user_permissions,
 )
+from praisonaiagents.permissions.user_rules import let_user_rules_approve
 
 DENY_TXT = {"read:*.txt": "deny"}
 
@@ -19,6 +20,7 @@ def _isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
     monkeypatch.delenv("PRAISONAI_AUTO_APPROVE", raising=False)
     monkeypatch.setattr("praisonaiagents.permissions.manager.DEFAULT_PERMISSIONS_DIR", str(tmp_path / "perms"))
+    monkeypatch.setattr("praisonaiagents.permissions.user_rules._approve", True)
     monkeypatch.chdir(tmp_path)
     previous = set_user_permissions(None)
     yield
@@ -945,13 +947,35 @@ def test_a_copy_or_move_does_not_wait_on_a_silent_pipe(call, is_async, pipe):
 
 
 def test_an_agent_for_others_does_not_run_what_the_user_allows(no_answer):
-    """A bot sets the mark; a deny or ask rule of the user still holds for it."""
+    """A server or bot sets this for its process; a deny or ask rule of the user still holds."""
     set_user_permissions({"write:*": "allow", "read:*.txt": "deny"})
     agent = Agent(name="a", instructions="i")
     assert _decide(agent, WRITE, False)
-    agent._user_rules_approve = False
-    for one in (agent, agent.clone_for_channel()):
+    assert let_user_rules_approve(False) is True
+    for one in (agent, agent.clone_for_channel(), Agent(name="b", instructions="i")):
         assert not _decide(one, WRITE, False) and _denied(one)
+    let_user_rules_approve(True)
+    assert _decide(agent, WRITE, False)
+
+
+@pytest.mark.parametrize("action", ["ask", "deny"])
+def test_an_allow_of_the_user_does_not_replace_a_file_rule_of_an_agent_for_others(no_answer, action):
+    set_user_permissions({"lookup": "allow"})
+    for approve in (True, False):
+        let_user_rules_approve(approve)
+        agent = Agent(name="a", instructions="i")
+        attach_file_permissions(agent, {}, {"permissions": {"lookup": action}})
+        denied = agent._check_permission_manager_deny("lookup", {"q": "x"}) is not None
+        assert (not denied and _decide(agent, ("lookup", {"q": "x"}), False)) is approve
+
+
+def test_agents_launched_over_http_are_for_others(monkeypatch):
+    from praisonaiagents.agent.server_registry import _AgentServerRegistry
+    from praisonaiagents.permissions.user_rules import user_rules_approve
+
+    with pytest.raises(ValueError):
+        _AgentServerRegistry().start_server_if_needed(1)  # no app
+    assert not user_rules_approve()
 
 
 @pytest.mark.parametrize("nearer, outer, call, expected", [

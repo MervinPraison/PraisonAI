@@ -5611,7 +5611,7 @@ class WebSocketGateway:
         """
         from ..bots._defaults import mark_served_to_others
 
-        mark_served_to_others(agent)
+        mark_served_to_others()
         _kw = {"cancel_token": interrupt} if interrupt is not None else {}
 
         def _snapshot() -> None:
@@ -9952,11 +9952,11 @@ class WebSocketGateway:
 
             from ..bots._defaults import mark_served_to_others
 
+            mark_served_to_others()  # a job may come from someone who writes to the bot
+
             def _resolve_agent(agent_id):
                 # Without an id: the first registered agent
-                agent = self._agents.get(agent_id) if agent_id else next(iter(self._agents.values()), None)
-                mark_served_to_others(agent)  # a job may come from someone who writes to the bot
-                return agent
+                return self._agents.get(agent_id) if agent_id else next(iter(self._agents.values()), None)
 
             executor = ScheduledAgentExecutor(
                 runner=runner,
