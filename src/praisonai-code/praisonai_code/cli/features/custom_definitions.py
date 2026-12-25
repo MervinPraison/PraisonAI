@@ -172,6 +172,13 @@ BUILTIN_PRESETS: Dict[str, Dict[str, Any]] = {
 }
 
 
+def _permission_block(data: Dict[str, Any]) -> Any:
+    """Return the ``permission`` block of a definition, which other files call ``permissions``."""
+    if data.get("permissions") is not None:
+        raise ValueError("an agent definition takes its rules under 'permission', not 'permissions'")
+    return data.get("permission")
+
+
 def resolve_permission_config(
     permission: Optional[Dict[str, Any]] = None,
     mode: Optional[str] = None,
@@ -423,7 +430,7 @@ class CustomDefinitionsDiscovery:
                     goal=data.get("goal"),
                     instructions=data.get("instructions") or data.get("system_prompt"),
                     system_prompt=data.get("system_prompt") or data.get("instructions"),
-                    permission=data.get("permission"),
+                    permission=_permission_block(data),
                     mode=data.get("mode"),
                     source=source
                 )
@@ -441,7 +448,7 @@ class CustomDefinitionsDiscovery:
                     goal=frontmatter.get("goal"),
                     instructions=frontmatter.get("instructions") or body,
                     system_prompt=body or frontmatter.get("instructions"),
-                    permission=frontmatter.get("permission"),
+                    permission=_permission_block(frontmatter),
                     mode=frontmatter.get("mode"),
                     source=source
                 )

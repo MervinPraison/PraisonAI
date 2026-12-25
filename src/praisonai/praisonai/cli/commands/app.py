@@ -129,6 +129,7 @@ def _load_agents_from_config(config_path: str, console) -> list:
     if agents_config:
         try:
             from praisonaiagents import Agent
+            from praisonai._approval_spec import attach_file_permissions
             
             for agent_data in agents_config:
                 if isinstance(agent_data, dict):
@@ -138,6 +139,7 @@ def _load_agents_from_config(config_path: str, console) -> list:
                         instructions=agent_data.get('instructions', agent_data.get('goal', '')),
                         llm=agent_data.get('llm'),
                     )
+                    attach_file_permissions(agent, agent_data, config_data)
                     agents.append(agent)
                     console.print(f"[green]✓ Loaded agent: {agent.name}[/green]")
         except Exception as e:

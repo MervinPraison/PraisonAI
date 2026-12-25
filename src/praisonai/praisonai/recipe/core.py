@@ -1179,16 +1179,17 @@ def _execute_steps_workflow(
         return workflow.start()
     
     # Fallback: Create workflow from config dict using parser
-    from praisonaiagents import Workflow
+    from praisonai._approval_spec import workflow_with_permissions
     
     # Merge YAML variables with CLI overrides (CLI takes precedence)
     yaml_vars = workflow_config.get("variables", {})
     merged_vars = {**yaml_vars, **extra_vars}
     
-    workflow = Workflow(
+    workflow = workflow_with_permissions(
         name=workflow_config.get("name", "RecipeWorkflow"),
         steps=workflow_config.get("steps", []),
         variables=merged_vars,
+        permissions=workflow_config.get("permissions"),
     )
     return workflow.start()
 

@@ -72,6 +72,13 @@ def load_agent_yaml_with_schedule(yaml_path: str) -> Tuple[Dict[str, Any], Dict[
         agent_config = agents[0]
     else:
         agent_config = agents
+        for name, agent in agents.items():
+            blocks = (agent, agent.get('approval')) if isinstance(agent, dict) and name != 'approval' else ()
+            if any(isinstance(block, dict) and block.get('permissions') is not None for block in blocks):
+                raise ValueError(
+                    f"A scheduled file reads its agent from a list, so the 'permissions' of agent {name!r} "
+                    f"would not be used. Write 'agents' as a list: '- name: {name}'."
+                )
     
     # Get task
     task = config.get('task', '')
@@ -152,8 +159,9 @@ def create_agent_from_config(agent_config: Dict[str, Any]) -> Any:
         _SAFETY_FIELDS, _is_active_gate, warn_unsupported_fields,
     )
     declared = dict(agent_config)
-    if isinstance(declared.get('approval'), dict) and set(declared['approval']) == {'permissions'}:
-        del declared['approval']  # rules only: attached below
+    rules_only = isinstance(declared.get('approval'), dict) and set(declared['approval']) == {'permissions'}
+    if rules_only:
+        del declared['approval']  # applied below
     try:
         warn_unsupported_fields(
             SimpleNamespace(name="scheduler", SUPPORTED_YAML_FIELDS=_SCHEDULED_AGENT_FIELDS),
@@ -163,7 +171,7 @@ def create_agent_from_config(agent_config: Dict[str, Any]) -> Any:
         # The shared message suggests "framework: praisonai", which does not
         # exist on this path; give a scheduler-specific remediation hint.
         fields = sorted(
-            f for f in _SAFETY_FIELDS
+            f for f in _SAFETY_FIELDS - _SCHEDULED_AGENT_FIELDS
             if f in declared and _is_active_gate(f, declared[f])
         )
         hint = " Permission rules work here: put them under `permissions:` on the agent." if 'approval' in fields else ""
@@ -212,6 +220,15 @@ def create_agent_from_config(agent_config: Dict[str, Any]) -> Any:
     agent_kwargs = {}
     if agent_config.get('llm') is not None:
         agent_kwargs['llm'] = agent_config['llm']
+    file_rules = {'permissions': agent_config.get('file_permissions')}
+    inline = agent_config['approval']['permissions'] if rules_only else None
+    if inline or agent_config.get('permissions') or file_rules['permissions']:
+        # What the rules allow or ask is settled as in `praisonai run` of the file.
+        from ..framework_adapters.praisonai_adapter import PraisonAIAdapter
+        details = {'permissions': agent_config.get('permissions')}
+        if inline:
+            details['approval'] = agent_config['approval']
+        agent_kwargs['approval'] = PraisonAIAdapter()._resolve_agent_approval(details, file_rules)
 
     agent = Agent(
         name=name,
@@ -223,7 +240,7 @@ def create_agent_from_config(agent_config: Dict[str, Any]) -> Any:
         **agent_kwargs,
     )
     from .._approval_spec import attach_file_permissions
-    attach_file_permissions(agent, agent_config, {'permissions': agent_config.get('file_permissions')})
+    attach_file_permissions(agent, agent_config, file_rules)
     
     return agent
 

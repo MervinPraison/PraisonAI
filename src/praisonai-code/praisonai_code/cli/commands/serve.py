@@ -456,6 +456,7 @@ def _load_gateway_agents(agents_file: str, output):
         raise typer.Exit(2)
 
     from praisonaiagents import Agent
+    from ..features._approval_bridge import attach_file_permissions
 
     agents = []
     for entry in agents_cfg:
@@ -464,13 +465,13 @@ def _load_gateway_agents(agents_file: str, output):
                 f"Agent file {agents_file} contains a non-mapping agent entry"
             )
             raise typer.Exit(2)
-        agents.append(
-            Agent(
-                name=entry.get("name", "agent"),
-                instructions=entry.get("instructions", ""),
-                llm=entry.get("llm"),
-            )
+        agent = Agent(
+            name=entry.get("name", "agent"),
+            instructions=entry.get("instructions", ""),
+            llm=entry.get("llm"),
         )
+        attach_file_permissions(agent, entry, config)
+        agents.append(agent)
     return agents
 
 

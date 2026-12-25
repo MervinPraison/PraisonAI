@@ -170,27 +170,39 @@ def cli_approval(cli_config: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
 def permission_rules(block: Any, where: str) -> Dict[str, Any]:
     """Return a file's ``permissions`` block, or raise if it is not a mapping."""
-    if block and not isinstance(block, dict):
+    if block is not None and not isinstance(block, dict):
         raise ValueError(f"'{where}' must map patterns to allow, deny or ask, got {type(block).__name__}")
     return block or {}
 
 
 def attach_file_permissions(agent: Any, agent_config: Any, file_config: Any) -> None:
-    """Apply the permission rules a YAML file declares to ``agent``.
-
-    See :func:`praisonaiagents.permissions.manager.attach_file_permissions`.
-    Core releases without it keep reading ``approval.permissions`` only.
-    """
-    try:
-        from praisonaiagents.permissions.manager import attach_file_permissions as attach
-    except ImportError:
-        if (agent_config or {}).get("permissions") or file_config.get("permissions"):
-            import logging
-            logging.getLogger(__name__).warning(
-                "Upgrade praisonaiagents to apply the 'permissions' of this file to every agent."
-            )
-        return
+    """Apply the permission rules a YAML file declares to ``agent``."""
+    from praisonai_code.cli.features._approval_bridge import attach_file_permissions as attach
     attach(agent, agent_config, file_config)
+
+
+def workflow_with_permissions(**settings: Any) -> Any:
+    """Build a ``Workflow`` from the settings of a file, its ``permissions`` included.
+
+    For files that ``YAMLWorkflowParser``, which applies them itself, does not read.
+    """
+    from praisonaiagents import Workflow
+
+    rules = permission_rules(settings.pop("permissions", None), "permissions")
+    for step in settings.get("steps") or ():
+        agent = step.get("agent") if isinstance(step, dict) else None
+        agent = agent if isinstance(agent, dict) else {}
+        approval = agent.get("approval")
+        if any(isinstance(block, dict) and block.get("permissions") is not None for block in (agent, approval)):
+            raise ValueError(
+                "The agent of a step cannot have 'permissions' of its own here. "
+                "Put the rules under 'permissions' at the top of the file.")
+    workflow = Workflow(**settings)
+    if rules:
+        for agent in workflow._collect_agents():
+            attach_file_permissions(agent, {}, {"permissions": rules})
+        workflow._file_permissions = rules  # for the agents that its steps build while running
+    return workflow
 
 
 def apply_file_approval(agent: Any, approval: Any, chosen_by_user: bool = False) -> None:
