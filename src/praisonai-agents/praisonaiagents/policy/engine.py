@@ -233,11 +233,13 @@ class PolicyEngine:
         def covers(rule, n):
             return rule.matches(f"tool:{n}", {"tool_name": n, "tool_input": tool_input or {}})
         
-        policy = self._policies.get(denied.policy_name)
-        # No rule: the default action denied this name.
-        rule = next((r for r in policy.rules if covers(r, name)), None) if policy else None
-        only_this_name = rule and not covers(rule, own if name == offered else offered)
-        return denied if only_this_name else allowed[0]
+        # The first rule about this name alone decides. Without one, a rule for
+        # both names or the default action denied it, which the allow outweighs.
+        other = own if name == offered else offered
+        rules = (r for policy in self.policies if policy.enabled for r in policy.rules)
+        rule = next((r for r in rules if covers(r, name) and not covers(r, other)), None)
+        result = rule.evaluate(f"tool:{name}", {"tool_name": name, "tool_input": tool_input or {}}) if rule else None
+        return allowed[0] if result is None or result.allowed else result
     
     def check_file(
         self,

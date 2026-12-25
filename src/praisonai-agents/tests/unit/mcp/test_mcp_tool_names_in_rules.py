@@ -261,6 +261,7 @@ def _policy(*rules, **config):
     ([("allow", "srv_wipe"), ("deny", "*")], True),
     ([("deny", "*"), ("allow", "srv_wipe")], False),
     ([("allow", "srv_*"), ("deny", "wipe")], False),
+    ([("allow", "srv_wipe"), ("deny", "*wipe"), ("deny", "wipe")], False),
 ])
 def test_a_policy_engine_rule_holds_under_either_name(transport, rules, runs, is_async):
     server = _server(transport, "wipe")
