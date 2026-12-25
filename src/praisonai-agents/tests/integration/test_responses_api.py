@@ -915,7 +915,6 @@ class TestOpenAIClientResponsesAPI:
         client._sync_client = None
         client._async_client = None
         client._async_client_loop = None
-        client._async_client_owned = False
         client._async_client_lock = threading.Lock()
 
         # This test only exercises client/loop bookkeeping — it never sends a
@@ -958,7 +957,6 @@ class TestOpenAIClientResponsesAPI:
         client._sync_client = None
         client._async_client = None
         client._async_client_loop = None
-        client._async_client_owned = False
         client._async_client_lock = threading.Lock()
 
         results = []
