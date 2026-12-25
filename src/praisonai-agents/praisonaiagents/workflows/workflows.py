@@ -4760,7 +4760,13 @@ CONCISE SUMMARY:"""
                     f"known: {sorted(all_variables)}"
                 )
             items = all_variables[loop_step.over]
-            if isinstance(items, str):
+            if items is None:
+                if not (self._has_failed(all_variables) or "failed" in self.step_statuses.values()):
+                    raise WorkflowStepError(
+                        f"loop(over={loop_step.over!r}): the variable is None, expected a list"
+                    )
+                items = []  # the step that should have filled it failed
+            elif isinstance(items, str):
                 # Try to parse as JSON list first (handles agent output like '["a", "b", "c"]')
                 items = self._parse_list_from_string(items)
         elif loop_step.from_csv:

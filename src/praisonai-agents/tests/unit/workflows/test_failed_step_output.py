@@ -5,6 +5,7 @@ import pytest
 from praisonaiagents import Agent, AgentFlow, Task
 from praisonaiagents.workflows import include, loop, repeat
 from praisonaiagents.workflows.workflow_configs import WorkflowHooksConfig
+from praisonaiagents.workflows.workflows import WorkflowStepError
 
 NO_OUTPUT = "There is no output from an earlier step."
 
@@ -123,3 +124,23 @@ def test_included_flow_reports_its_error_and_not_the_last_good_answer():
     result = run(include(workflow=sub))
 
     assert result["error"] == "include:sub: Included sub failed: bad: kaboom"
+
+
+def test_a_loop_over_the_output_of_a_failed_step_runs_no_item():
+    in_loop, after = fake("in_loop"), fake("after")
+
+    result = run(
+        failing("handler", output_variable="items"),
+        loop(in_loop, over="items"),
+        after,
+    )
+
+    assert in_loop.prompts == []
+    assert len(after.prompts) == 1
+    assert (result["status"], result["error"]) == ("failed", "bad: kaboom")
+
+
+def test_a_loop_over_none_that_no_failure_explains_is_an_error():
+    flow = AgentFlow(steps=[loop(fake("in_loop"), over="items")], variables={"items": None})
+    with pytest.raises(WorkflowStepError, match="expected a list"):
+        flow.start("go")
