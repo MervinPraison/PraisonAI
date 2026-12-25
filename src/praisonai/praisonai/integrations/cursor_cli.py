@@ -27,6 +27,7 @@ Usage:
     tool = cursor.as_tool()
 """
 
+import contextlib
 import json
 import os
 from typing import AsyncIterator, Dict, Any, Optional, List
@@ -183,8 +184,9 @@ class CursorCLIIntegration(BaseCLIIntegration):
             prompt, output_format="stream-json", stream_partial=True, **options
         )
         
-        async for event in self.stream_json_events(cmd):
-            yield event
+        async with contextlib.aclosing(self.stream_json_events(cmd)) as events:
+            async for event in events:
+                yield event
     
     def get_env(self) -> Dict[str, str]:
         """Get environment variables for CLI execution."""

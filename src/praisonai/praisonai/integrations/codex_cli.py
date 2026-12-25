@@ -27,6 +27,7 @@ Usage:
     tool = codex.as_tool()
 """
 
+import contextlib
 import json
 import os
 from typing import AsyncIterator, Dict, Any, Optional, List
@@ -241,8 +242,9 @@ class CodexCLIIntegration(BaseCLIIntegration):
         options.pop("json_output", None)
         cmd = self._build_command(prompt, json_output=True, **options)
         
-        async for event in self.stream_json_events(cmd):
-            yield event
+        async with contextlib.aclosing(self.stream_json_events(cmd)) as events:
+            async for event in events:
+                yield event
     
     async def execute_with_schema(
         self, 
