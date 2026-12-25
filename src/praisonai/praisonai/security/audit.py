@@ -237,8 +237,8 @@ class AuditLogHook:
                     pass
                 else:
                     safe = self._redactor(decoded)
-                    return redact_outbound(json.dumps(safe, ensure_ascii=False, default=str))
-            return redact_outbound(str(self._redactor(deepcopy(raw))))
+                    return redact_outbound(json.dumps(safe, ensure_ascii=False, default=str), assignments=True)
+            return redact_outbound(str(self._redactor(deepcopy(raw))), assignments=True)
         except Exception:
             logger.warning("Could not redact audit tool output")
             return _REDACTED
