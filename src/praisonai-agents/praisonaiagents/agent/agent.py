@@ -2855,8 +2855,8 @@ Your Role: {self.role}
         if (key in agent_ids and key not in branch_agents) or any(
             branch_agents.get(original_id) is self for original_id in agent_ids
         ):
-            states[key] = AsyncSafeState(list(baseline.get()))
-            return states[key]
+            # Two tasks of one agent may get here at once: both must use one state.
+            return states.setdefault(key, AsyncSafeState(list(baseline.get())))
         return baseline
     
     def _append_to_chat_history(self, *messages: dict):
