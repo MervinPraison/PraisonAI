@@ -97,7 +97,7 @@ def test_fusion_keeps_passages_apart_that_start_alike():
 
 @pytest.mark.parametrize("hybrid", [None, False])
 def test_a_plain_retrieve_sends_the_store_no_new_option(hybrid):
-    """AutoRagAgent passes ``hybrid=False`` on every turn; not every store knows the option."""
+    """Not every store knows the option."""
     sent = []
 
     class Strict(Store):
@@ -118,3 +118,32 @@ def test_a_strategy_given_as_text_works():
     rag.config.retrieval_strategy = "hybrid"
     assert rag.get_citations("E42")[0].source == TEXTS[4]
     assert rag.retrieve("E42", hybrid=False).metadata["retrieval_strategy"] == "basic"
+
+
+def test_copies_of_a_passage_do_not_take_the_places_of_others():
+    class Copies:
+        def search(self, query, limit=5, user_id=None):
+            texts = ["code E42", "opening hours", "code E42"]
+            return {"results": [{"id": str(i), "text": t, "metadata": {"source": "faq"}} for i, t in enumerate(texts)]}
+
+    rag = RAG(Copies(), config=RAGConfig(top_k=2))
+    pack = rag.retrieve("E42", hybrid=True)
+    assert "code E42" in pack.context and "opening hours" in pack.context
+    assert pack.metadata["num_results"] == 2
+
+
+@pytest.mark.parametrize("settings, call, strategy", [
+    ({}, {}, "hybrid"), ({"hybrid": False}, {}, "basic"), ({"hybrid": False}, {"hybrid": True}, "hybrid"),
+])
+@pytest.mark.parametrize("load", [False, True])
+def test_auto_rag_agent_keeps_the_strategy_of_the_agent(settings, call, strategy, load):
+    from types import SimpleNamespace
+
+    from praisonaiagents.agents.auto_rag_agent import AutoRagAgent, AutoRagConfig
+
+    packs = []
+    rag = RAG(Store(), config=RAGConfig(top_k=2, retrieval_strategy=RetrievalStrategy.HYBRID))
+    agent = SimpleNamespace(rag=rag, chat_with_context=lambda message, context, **kwargs: packs.append(context))
+    config = AutoRagConfig.from_dict(settings) if load else AutoRagConfig(**settings)
+    AutoRagAgent(agent=agent, config=config).chat("E42", force_retrieval=True, **call)
+    assert packs[0].metadata["retrieval_strategy"] == strategy

@@ -11,7 +11,7 @@ import time
 from typing import Any, AsyncIterator, Dict, Iterator, List, Optional
 
 from .models import Citation, ContextPack, RAGConfig, RAGResult, RetrievalStrategy
-from .context import DefaultContextBuilder, _extract_value, build_context, search_knowledge
+from .context import DefaultContextBuilder, _extract_value, build_context, deduplicate_chunks, search_knowledge
 
 logger = get_logger(__name__)
 
@@ -212,7 +212,8 @@ class RAG:
             hybrid = True
         results = self._retrieve(query=query, top_k=top_k, rerank=rerank, hybrid=hybrid, **kwargs)
         if hybrid:
-            results = self._fuse_keyword_ranks(query, results)
+            # Copies would take the places of other passages in the cut below.
+            results = self._fuse_keyword_ranks(query, deduplicate_chunks(results))
         results = self._rerank(query, results, rerank=rerank)
         return results[:self.config.top_k if top_k is None else top_k]
     
