@@ -181,6 +181,21 @@ async def _ask_with_timeout(backend: ApprovalProtocol, request: ApprovalRequest,
     return await asyncio.wait_for(pending, timeout=limit)
 
 
+# Arguments that change where or how a call runs, beside its command or path.
+_CALL_CONTEXT_ARGS = frozenset({
+    "cwd", "env", "shell", "dst", "dest", "destination", "spill_dir", "workspace", "allow_dangerous",
+})
+
+
+def _session_target(tool_name: str, arguments: Optional[Dict]) -> str:
+    """What a "this session" answer covers: the reusable target, with where and how the call runs."""
+    from .utils import build_permission_target, hash_tool_args
+
+    target = build_permission_target(tool_name, arguments)
+    rest = {k: v for k, v in (arguments or {}).items() if str(k).lower() in _CALL_CONTEXT_ARGS and v}
+    return f"{hash_tool_args(rest)} {target}" if rest and not target.startswith("tool:") else target
+
+
 def _answered_all_uses(backend, decision, tool_name, agent_name) -> bool:
     """Return whether *decision* is an "always allow all uses" answer for a read tool.
 
@@ -574,9 +589,7 @@ class ApprovalRegistry:
         if not self._session_scoped_targets:
             return False
         try:
-            from .utils import build_permission_target
-
-            target = build_permission_target(tool_name, arguments)
+            target = _session_target(tool_name, arguments)
         except Exception:  # noqa: BLE001 — never block on target derivation
             return False
         key = scope_id if scope_id is not None else agent_name
@@ -623,6 +636,8 @@ class ApprovalRegistry:
             return
         if decision.approved is not True:
             return
+        # An answer that changes the call is about the call as changed.
+        arguments = getattr(decision, "modified_args", None) or arguments
 
         # In-memory "this session" grants are keyed per Agent instance
         # (scope_id) when available, so a session approval granted on one worker
@@ -632,9 +647,7 @@ class ApprovalRegistry:
         # An "always" grant is also kept here: this run's permission managers
         # have loaded their saved approvals already.
         try:
-            from .utils import build_permission_target
-
-            target = build_permission_target(tool_name, arguments)
+            target = _session_target(tool_name, arguments)
             with self._scope_lock:
                 self._session_scoped_targets.add((session_key, target))
         except Exception as e:  # noqa: BLE001 — best-effort, in-memory only
@@ -911,7 +924,7 @@ class ApprovalRegistry:
                 return stale
 
             decision = self._validate_backend_decision(decision)
-            if decision.approved is True and sticky:
+            if decision.approved is True and sticky and not getattr(decision, "modified_args", None):
                 self.mark_approved(tool_name, arguments, agent_name, scope_id)
             self._persist_scoped_decision(agent_name, tool_name, arguments, decision, scope_id, backend)
             return decision
@@ -1006,7 +1019,7 @@ class ApprovalRegistry:
                 return stale
 
             decision = self._validate_backend_decision(decision)
-            if decision.approved is True and sticky:
+            if decision.approved is True and sticky and not getattr(decision, "modified_args", None):
                 self.mark_approved(tool_name, arguments, agent_name, scope_id)
             self._persist_scoped_decision(agent_name, tool_name, arguments, decision, scope_id, backend)
             return decision

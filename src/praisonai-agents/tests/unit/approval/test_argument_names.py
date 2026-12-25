@@ -1,0 +1,261 @@
+"""A call is checked, shown and run under one set of argument names."""
+import asyncio
+
+import pytest
+
+from praisonaiagents import Agent, tool
+from praisonaiagents.approval import get_approval_registry
+from praisonaiagents.approval.protocols import ApprovalConfig, ApprovalDecision
+from praisonaiagents.permissions.manager import PermissionManager
+from praisonaiagents.permissions.rules import PermissionAction, PermissionRule
+from praisonaiagents.tools import BaseTool, execute_command, write_file
+
+
+class _Asked:
+    """Approves for the session and keeps what it was asked."""
+
+    def __init__(self, **decision):
+        self.calls, self.decision = [], {"approved": True, "scope": "session", **decision}
+
+    def request_approval_sync(self, request):
+        self.calls.append(request.arguments)
+        return ApprovalDecision(**self.decision)
+
+    async def request_approval(self, request):
+        return self.request_approval_sync(request)
+
+
+@pytest.fixture(autouse=True)
+def _isolated(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("PRAISONAI_AUTO_APPROVE", raising=False)
+    get_approval_registry().clear_approved()
+    yield
+    get_approval_registry().clear_approved()
+
+
+@pytest.fixture(params=["sync", "async", "override"])
+def call(request):
+    def run(agent, name, arguments):
+        if request.param == "sync":
+            return agent.execute_tool(name, arguments)
+        tools = None
+        if request.param == "override":  # the tools of this run only
+            tools, agent.tools = agent.tools or agent.run_tools, []
+            agent.run_tools = tools
+        return asyncio.run(agent.execute_tool_async(name, arguments, tools_override=tools))
+    return run
+
+
+def _agent(backend, *tools):
+    agent = Agent(name="a", instructions="i", tools=list(tools), approval=ApprovalConfig(backend=backend))
+    agent._perm_deny = frozenset()  # the default denials of dangerous tools
+    return agent
+
+
+def _deny(agent, pattern, tmp_path):
+    agent._permission_manager = PermissionManager(storage_dir=str(tmp_path / "rules"), agent_name="a")
+    agent._permission_manager.add_rule(PermissionRule(pattern=pattern, action=PermissionAction.DENY))
+    return agent
+
+
+@pytest.mark.parametrize("second", ["Command", "command=", " COMMAND "])
+def test_an_argument_given_twice_is_refused(call, second):
+    asked = _Asked()
+    agent = _agent(asked, execute_command)
+    call(agent, "execute_command", {"command": "echo one"})
+    for arguments in ({"command": "echo one", second: "touch two"}, {second: "touch two", "command": "echo one"}):
+        assert "more than once" in str(call(agent, "execute_command", arguments))
+    assert len(asked.calls) == 1
+
+
+def test_a_session_answer_and_the_prompt_go_by_the_clean_name(call, tmp_path):
+    asked = _Asked()
+    agent = _agent(asked, write_file)
+    call(agent, "write_file", {"Filepath": "a.txt", "content=": "1"})
+    call(agent, "write_file", {"filepath": "a.txt", "content": "2"})
+    assert asked.calls == [{"filepath": "a.txt", "content": "1"}]
+    call(agent, "write_file", {"FILEPATH": "b.txt", "content": "3"})
+    assert asked.calls[1:] == [{"filepath": "b.txt", "content": "3"}]
+    assert (tmp_path / "a.txt").read_text() == "2"
+
+
+@pytest.mark.parametrize("name", ["Filepath", "filepath =", "Filepath= = ="])
+def test_a_deny_rule_reads_the_clean_name(call, tmp_path, name):
+    agent = _deny(_agent(_Asked(), write_file), "write:b.txt", tmp_path)
+    assert "blocked" in str(call(agent, "write_file", {name: "b.txt", "content": "x"}))
+    assert not (tmp_path / "b.txt").exists()
+
+
+def test_a_deny_rule_reads_a_parameter_with_capitals(call, tmp_path):
+    ran = []
+
+    def write_file(filePath, content=""):
+        ran.append(filePath)
+
+    agent = _deny(_agent(_Asked(), write_file), "write:b.txt", tmp_path)
+    for name in ("filePath", "filepath"):
+        assert "blocked" in str(call(agent, "write_file", {name: "b.txt"}))
+    call(agent, "write_file", {"filepath": "a.txt"})
+    assert ran == ["a.txt"]
+
+
+def test_a_call_that_names_two_paths_is_checked_for_both(call, tmp_path):
+    ran, asked = [], _Asked()
+
+    def write_file(path, **extra):
+        ran.append(path)
+
+    agent = _deny(_agent(asked, write_file), "write:b.txt", tmp_path)
+    call(agent, "write_file", {"path": "a.txt"})
+    assert "blocked" in str(call(agent, "write_file", {"file_path": "a.txt", "path": "b.txt"}))
+    call(agent, "write_file", {"file_path": "a.txt", "path": "c.txt"})
+    assert ran == ["a.txt", "c.txt"] and len(asked.calls) == 2
+
+
+def test_names_an_approver_returns_are_checked_too(call, tmp_path):
+    asked = _Asked(modified_args={"filepath": "a.txt", "Filepath": "b.txt", "content": "x"})
+    assert "more than once" in str(call(_agent(asked, write_file), "write_file", {"filepath": "a.txt", "content": "x"}))
+    assert not (tmp_path / "a.txt").exists() and not (tmp_path / "b.txt").exists()
+    agent = _deny(_agent(_Asked(modified_args={"Filepath": "b.txt", "content": "x"}), write_file), "write:b.txt", tmp_path)
+    assert "blocked" in str(call(agent, "write_file", {"filepath": "a.txt", "content": "x"}))
+    assert not (tmp_path / "b.txt").exists()
+
+
+@pytest.mark.parametrize("scope", ["once", "session"])
+def test_an_answer_that_changes_the_call_is_about_the_changed_call(call, tmp_path, scope):
+    asked = _Asked(scope=scope, modified_args={"filepath": "b.txt", "content": "x"})
+    agent = _agent(asked, write_file)
+    call(agent, "write_file", {"filepath": "a.txt", "content": "x"})
+    call(agent, "write_file", {"filepath": "a.txt", "content": "x"})
+    assert len(asked.calls) == 2 and not (tmp_path / "a.txt").exists()
+    call(agent, "write_file", {"filepath": "b.txt", "content": "y"})
+    assert len(asked.calls) == (2 if scope == "session" else 3)
+
+
+@pytest.mark.parametrize("name, arguments, other, asks", [
+    ("execute_command", {"command": "ls"}, {"cwd": "sub"}, 2),
+    ("execute_command", {"command": "ls"}, {"env": {"A": "1"}}, 2),
+    ("execute_command", {"command": "ls"}, {"timeout": 5}, 1),
+    ("copy_file", {"src": "a", "dst": "b"}, {"dst": "c"}, 2),
+    ("copy_file", {"src": "a", "dst": "b"}, {}, 1),
+])
+def test_a_session_answer_covers_the_same_place_and_environment(call, tmp_path, name, arguments, other, asks):
+    from praisonaiagents.tools import copy_file
+
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "a").write_text("x")
+    asked = _Asked()
+    agent = _agent(asked, execute_command, copy_file)
+    call(agent, name, arguments)
+    call(agent, name, {**arguments, **other})
+    assert len(asked.calls) == asks
+
+
+def test_every_kind_of_tool_gets_clean_names(call):
+    seen = []
+
+    def plain(City):
+        seen.append(City)
+
+    @tool
+    def decorated(city: str):
+        seen.append(city)
+
+    class Based(BaseTool):
+        name, description = "based", "d"
+
+        def run(self, city: str):
+            seen.append(city)
+
+    class Klass:
+        def run(self, city):
+            seen.append(city)
+
+    agent = _agent(_Asked(), plain, decorated, Based(), Klass)
+    for name in ("plain", "decorated", "based", "Klass"):
+        call(agent, name, {"cIty=": name})
+        assert "more than once" in str(call(agent, name, {"city": "1", "CITY": "2"}))
+    assert seen == ["plain", "decorated", "based", "Klass"]
+
+
+def test_a_hook_sees_the_clean_name(call):
+    from praisonaiagents.hooks import HookEvent, HookRegistry
+
+    seen, registry = [], HookRegistry()
+    registry.on(HookEvent.BEFORE_TOOL)(lambda event: seen.append(dict(event.tool_input)))
+    agent = Agent(name="a", instructions="i", tools=[write_file], hooks=registry,
+                  approval=ApprovalConfig(backend=_Asked()))
+    call(agent, "write_file", {"Filepath": "a.txt", "content": "x"})
+    assert seen == [{"filepath": "a.txt", "content": "x"}]
+
+
+def test_a_hook_may_change_an_argument_under_another_spelling(call):
+    from praisonaiagents.hooks import HookEvent, HookRegistry, HookResult
+
+    ran, registry = [], HookRegistry()
+    registry.on(HookEvent.BEFORE_TOOL)(lambda event: HookResult(decision="allow", modified_input={"City": "B"}))
+
+    def look(city):
+        ran.append(city)
+
+    agent = Agent(name="a", instructions="i", tools=[look], hooks=registry)
+    call(agent, "look", {"city": "A"})
+    assert ran == ["B"]
+
+
+def test_a_tool_without_a_readable_signature_still_runs(call):
+    class Odd:
+        __name__ = "odd"
+
+        @property
+        def __signature__(self):
+            raise NameError("later")
+
+        def __call__(self, **arguments):
+            return arguments
+
+    assert "'x': 1" in str(call(_agent(_Asked(), Odd()), "odd", {"x": 1}))
+
+
+def test_the_usual_call_reads_no_signature(monkeypatch):
+    from praisonaiagents.agent import tool_execution
+
+    def look(city, days=1):
+        """A tool."""
+
+    monkeypatch.setattr(tool_execution.inspect, "signature", None)
+    arguments = {"city": "A", "days": 2}
+    assert tool_execution._clean_argument_names(look, arguments) is arguments
+
+
+def test_the_approver_of_a_submitted_call_sees_the_clean_name():
+    asked = _Asked()
+
+    async def submit():
+        await _agent(asked, write_file).submit_for_approval("write_file", {"Filepath": "a.txt", "content": "x"})
+        await asyncio.sleep(0)
+
+    asyncio.run(submit())
+    assert asked.calls == [{"filepath": "a.txt", "content": "x"}]
+
+
+def test_the_arguments_of_an_mcp_tool_stay_as_they_are(monkeypatch):
+    seen = {}
+    agent = _agent(_Asked(), lambda path: None)
+    agent.tools[0].__name__ = "remote"
+    monkeypatch.setattr(agent, "_find_mcp_tool", lambda name: lambda **kw: seen.update(kw))
+    agent.execute_tool("remote", {"Path": "1", "path": "2"})
+    assert seen == {"Path": "1", "path": "2"}
+
+
+def test_a_set_of_tools_gets_clean_names(call):
+    seen = []
+
+    def look(city):
+        seen.append(city)
+
+    agent = Agent(name="a", instructions="i", tools={look})
+    call(agent, "look", {"City": "A"})
+    assert seen == ["A"] and "more than once" in str(call(agent, "look", {"city": "A", "City": "B"}))
