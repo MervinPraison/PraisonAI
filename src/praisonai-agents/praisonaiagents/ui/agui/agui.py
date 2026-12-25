@@ -18,6 +18,7 @@ from praisonaiagents.ui.agui.conversion import (
     extract_user_input,
 )
 from praisonaiagents.ui.agui.streaming import (
+    _run_failed_event,
     create_run_error_event,
     async_stream_agent_response,
     async_stream_agents_response,
@@ -198,5 +199,4 @@ class AGUI:
                 yield create_run_error_event("No agent or agents configured")
         
         except Exception as e:
-            logger.error(f"Error running agent: {e}", exc_info=True)
-            yield create_run_error_event(str(e))
+            yield _run_failed_event(e, run_id)
