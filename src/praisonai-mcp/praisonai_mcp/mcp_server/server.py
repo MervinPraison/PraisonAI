@@ -67,6 +67,15 @@ def _as_mcp_content_block(item: Any) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _mark_served_to_others() -> None:
+    """Keep the default approval for the agents behind the tools: others call them."""
+    try:
+        from praisonaiagents.permissions.user_rules import let_user_rules_approve
+    except ImportError:  # older core: an allow rule answers no default approval
+        return
+    let_user_rules_approve(False)
+
+
 class MCPServer:
     """
     MCP Server that exposes PraisonAI capabilities.
@@ -624,6 +633,7 @@ class MCPServer:
         """Run server with STDIO transport."""
         from .transports.stdio import StdioTransport
         
+        _mark_served_to_others()
         transport = StdioTransport(self)
         asyncio.run(transport.run())
     
@@ -646,6 +656,7 @@ class MCPServer:
 
         self._transport_name = "http"
         
+        _mark_served_to_others()
         transport = HTTPStreamTransport(
             server=self,
             host=host,

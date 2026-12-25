@@ -11,6 +11,7 @@ Rules = Union[Dict[str, Any], Callable[[], Optional[Dict[str, Any]]]]
 
 _rules: Rules = {}  # empty unless a host sets them
 _lock = threading.RLock()
+_approve = True
 
 
 def set_user_permissions(permissions_config: Optional[Rules]) -> Rules:
@@ -33,3 +34,21 @@ def get_user_permissions() -> Dict[str, Any]:
         if callable(_rules):
             _rules = dict(_rules() or {})
         return dict(_rules)
+
+
+def let_user_rules_approve(approve: bool) -> bool:
+    """Set whether an ``allow`` rule of the user answers the default approval of a tool.
+
+    A host whose agents take calls from other people sets it to ``False``. It
+    holds for every agent of the process, also one that is already built or that
+    another agent hands off to, and for every thread; ``deny`` and ``ask`` rules
+    are not affected. Returns the previous value.
+    """
+    global _approve
+    previous, _approve = _approve, bool(approve)
+    return previous
+
+
+def user_rules_approve() -> bool:
+    """Return the value set with :func:`let_user_rules_approve`."""
+    return _approve

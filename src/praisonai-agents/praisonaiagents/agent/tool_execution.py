@@ -3231,8 +3231,9 @@ class ToolExecutionMixin:
         path or ``cwd`` outside the workspace. An ``env`` is not covered, see
         :meth:`PermissionManager.uncovered`. One-time approvals are not used up.
         """
+        from ..permissions.user_rules import user_rules_approve
         manager = self._manager_with_user_rules()
-        if manager is None or not getattr(self, "_user_rules_approve", True):
+        if manager is None or not user_rules_approve():
             return False
         from ..approval.utils import build_permission_target
         from ..permissions import PermissionAction

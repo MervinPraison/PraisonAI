@@ -2499,6 +2499,8 @@ class PraisonAI:
         # directly rather than through main().
         _ensure_availability_flags()
         if GRADIO_AVAILABLE:
+            from ..features._approval_bridge import mark_served_to_others
+            mark_served_to_others()
             # Lazy import gradio only when needed
             gr = _get_gradio()
             

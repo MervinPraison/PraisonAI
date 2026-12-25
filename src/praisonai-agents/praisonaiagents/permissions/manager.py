@@ -24,7 +24,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from .rules import PermissionRule, PermissionAction, PermissionResult, PersistentApproval, _literal_start
 from .doom_loop import DoomLoopDetector
-from .user_rules import get_user_permissions, set_user_permissions  # noqa: F401 -- also public here
+from .user_rules import get_user_permissions, set_user_permissions, user_rules_approve  # noqa: F401 -- also public here
 
 from ..paths import get_permissions_dir
 
@@ -442,15 +442,16 @@ def attach_file_permissions(agent: Any, agent_config: Any, file_config: Any) -> 
         manager = agent._permission_manager = PermissionManager(
             agent_name=getattr(agent, "name", None), workspace_root=working_folder()
         )
-    # The user's valid rules for this agent; a rule that is not in force replaces nothing.
-    theirs = [r for r in manager._user_rules if r.enabled and r.agent_name in (None, manager.agent_name)]
+    # The user's valid rules for this agent; a rule that is not in force replaces nothing,
+    # nor does an allow where others call the agent.
+    theirs = [r for r in manager._user_rules if r.enabled and r.agent_name in (None, manager.agent_name)
+              and (r.action != PermissionAction.ALLOW or user_rules_approve())]
     # What the user exempts from such a rule (``bash:ls*`` allow, then ``bash:*`` deny) goes along with it.
-    strictness = (PermissionAction.ALLOW, PermissionAction.ASK, PermissionAction.DENY).index
     declared, rules = rules, {}
     for pattern, action in declared.items():
         same = next((i for i, r in enumerate(theirs) if r.pattern == pattern and not r.is_regex), 0)
         for r in theirs[:same]:
-            if strictness(r.action) < strictness(theirs[same].action) and not r.is_regex \
+            if _strictness(r.action) < _strictness(theirs[same].action) and not r.is_regex \
                     and fnmatch.fnmatch(r.pattern, pattern):
                 rules.setdefault(r.pattern, r.action.value)
         rules.setdefault(pattern, action)

@@ -113,6 +113,9 @@ _WORKERS_ENV = "PRAISONAI_JOBS_IN_WORKERS"  # set while uvicorn builds the app i
 
 def _create_server_app() -> FastAPI:
     """App factory of :func:`start_server`; a worker process reads the user's rules itself."""
+    from praisonai_code.cli.features._approval_bridge import mark_served_to_others
+
+    mark_served_to_others()
     if os.environ.get(_WORKERS_ENV):
         _apply_user_permissions()
     return create_app()

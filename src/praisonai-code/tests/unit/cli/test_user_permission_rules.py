@@ -22,6 +22,7 @@ def _dirs(isolated_config_env, tmp_path, monkeypatch):
                         str(tmp_path / "home" / ".praisonai" / "permissions"))
     (tmp_path / "home" / ".praisonai").mkdir(parents=True)
     (tmp_path / "work" / ".praisonai").mkdir(parents=True)
+    monkeypatch.setattr("praisonaiagents.permissions.user_rules._approve", True)
     monkeypatch.chdir(tmp_path / "work")
     previous = set_user_permissions(None)
     yield

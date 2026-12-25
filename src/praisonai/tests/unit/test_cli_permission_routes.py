@@ -33,6 +33,7 @@ DENY = ["--deny", "read:*.txt"]
 @pytest.fixture(autouse=True)
 def _saved_rules(tmp_path, monkeypatch):
     monkeypatch.setattr("praisonaiagents.permissions.manager.DEFAULT_PERMISSIONS_DIR", str(tmp_path / "saved"))
+    monkeypatch.setattr("praisonaiagents.permissions.user_rules._approve", True)
 
 
 @pytest.fixture
@@ -967,6 +968,7 @@ def test_the_approval_of_a_template_agent_applies(built, tmp_path):
 @pytest.mark.parametrize("server", ["serve", "jobs", "recipe"])
 def test_a_server_process_that_reloads_applies_the_rules(built, files, monkeypatch, server):
     from praisonaiagents.permissions.manager import get_user_permissions
+    from praisonaiagents.permissions.user_rules import user_rules_approve
 
     (files / "home/.praisonai/config.yaml").write_text(RULE)
     if server == "jobs":
@@ -991,6 +993,64 @@ def test_a_server_process_that_reloads_applies_the_rules(built, files, monkeypat
         monkeypatch.setattr(serve.ServeHandler, "_app", lambda self, config: lambda *a: None, raising=False)
         assert serve._serve_app_factory()
     assert get_user_permissions() == {"read:*.txt": "deny"}
+    assert not user_rules_approve()  # others call the agents of this process
+
+
+@pytest.mark.parametrize("argv, approves", [
+    (["serve", "agents", "--file", "agents.yaml"], False),
+    (["serve", "a2a", "--file", "agents.yaml"], False),
+    (["serve", "unified", "--file", "agents.yaml"], False),
+    (["serve", "jobs"], False),
+    (["recipe", "serve"], False),
+    (["mcp", "serve", "--transport", "http-stream"], False),
+    (["mcp", "serve"], False),
+    (["app", "--config", "agents.yaml"], False),
+    (["serve", "acp"], True),
+    (["run", "agents.yaml"], True),
+    (["workflow", "run", "w.yaml"], True),
+], ids=str)
+def test_an_allow_rule_approves_on_the_command_line_and_not_in_a_server(built, files, monkeypatch, argv, approves):
+    from praisonaiagents.permissions.user_rules import user_rules_approve
+
+    monkeypatch.setattr("uvicorn.run", lambda *args, **kwargs: seen.append(user_rules_approve()))
+    seen = []
+    result = _invoke(monkeypatch, argv)
+    assert seen in ([], [approves]) and user_rules_approve() is approves, result.output
+
+
+def test_the_call_server_and_the_dashboard_are_for_others(monkeypatch):
+    from praisonai.api import call
+    from praisonai.cli.commands import dashboard
+    from praisonaiagents.permissions import user_rules
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("PRAISONAI_CALL_BIND_HOST", "")  # the server sets it for good
+    monkeypatch.setattr(call, "build_call_app", lambda **kwargs: None)
+    monkeypatch.setattr("uvicorn.run", lambda *args, **kwargs: None)
+    call.run_server(8090)
+    assert not user_rules.user_rules_approve()
+    user_rules.let_user_rules_approve(True)
+    dashboard._guard(None, "127.0.0.1")
+    assert not user_rules.user_rules_approve()
+
+
+def test_an_agent_behind_a_server_keeps_the_default_approval(built, files, monkeypatch):
+    """The user's allow answers on their command line only; their deny holds in both."""
+    (files / "home/.praisonai/config.yaml").write_text(
+        "permissions:\n  'write:*': allow\n  'read:*.txt': deny\n")
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+    call = ("write_file", {"filepath": "o.txt", "content": "x"})
+    seen = []
+
+    def serve(app, **kwargs):
+        from fastapi.testclient import TestClient
+
+        TestClient(app, base_url="http://127.0.0.1").post("/agents", json={"query": "go"})
+        seen.append(built[-1]._resolve_approval_decision(*call, is_async=False).approved)
+
+    monkeypatch.setattr("uvicorn.run", serve)
+    result = _invoke(monkeypatch, ["serve", "agents", "--file", "agents.yaml"])
+    assert seen == [False] and _all_deny(built), result.output
 
 
 @pytest.mark.parametrize("flags, answered", [([], False), (["--approval", "auto"], True)])

@@ -4,13 +4,26 @@ import asyncio
 from types import SimpleNamespace
 
 import pytest
-from praisonaiagents import Agent
+from praisonaiagents import Agent, Handoff
+from praisonaiagents.permissions.manager import set_user_permissions
+from praisonaiagents.permissions.user_rules import user_rules_approve
 
-from praisonai_bot.bots._defaults import mark_served_to_others
+WRITE = ("write_file", {"filepath": "out.txt", "content": "x"})
 
 
-def _agent(name="a", **kwargs):
-    agent = Agent(name=name, instructions="i", **kwargs)
+@pytest.fixture(autouse=True)
+def _allowed(tmp_path, monkeypatch):
+    monkeypatch.setattr("praisonaiagents.permissions.manager.DEFAULT_PERMISSIONS_DIR", str(tmp_path / "saved"))
+    monkeypatch.setattr("praisonaiagents.permissions.user_rules._approve", True)
+    monkeypatch.delenv("PRAISONAI_AUTO_APPROVE", raising=False)
+    monkeypatch.chdir(tmp_path)
+    previous = set_user_permissions({"write:*": "allow"})
+    yield
+    set_user_permissions(previous)
+
+
+def _agent(**kwargs):
+    agent = Agent(name="a", instructions="i", **kwargs)
 
     async def _achat(*args, **kwargs):
         return "DONE"
@@ -20,40 +33,35 @@ def _agent(name="a", **kwargs):
     return agent
 
 
-def _marked(agent):
-    return getattr(agent, "_user_rules_approve", True) is False
-
-
-def test_members_and_handoff_targets_are_included():
-    target, member, other = _agent("t"), _agent("m"), _agent("o")
-    member.handoffs = [SimpleNamespace(agent=target)]
-    target.handoffs = [member]  # a circle
-    mark_served_to_others(SimpleNamespace(agents={"m": member}))
-    mark_served_to_others(SimpleNamespace(agents=[other]))
-    assert _marked(target) and _marked(member) and _marked(other)
-    mark_served_to_others(None)
-
-
-def test_targets_of_a_channel_copy_and_agents_used_as_tools_are_included():
-    target, helper = _agent("t"), _agent("h")
-    mark_served_to_others(Agent(name="a", instructions="i", handoffs=[target]).clone_for_channel())
-    mark_served_to_others(Agent(name="b", instructions="i", tools=[helper.as_tool("help")]))
-    assert _marked(target) and _marked(helper)
-
-
-def test_a_bot_session_marks_the_agent_it_runs():
+def _session_turn(agent):
     from praisonai_bot.bots._session import BotSessionManager
 
-    agent = _agent()
-    assert asyncio.run(BotSessionManager(platform="telegram").chat(agent, "u", "hi")) == "DONE"
-    assert _marked(agent)
+    return asyncio.run(BotSessionManager(platform="telegram").chat(agent, "u", "hi"))
 
 
-@pytest.mark.parametrize("sync_only", [False, True])
-def test_a_gateway_turn_marks_the_agent_it_runs(sync_only):
+def _gateway_turn(agent):
     from praisonai_bot.gateway.server import WebSocketGateway
 
-    agent = _agent()
-    served = SimpleNamespace(chat=agent.chat, agents=[agent]) if sync_only else agent
-    assert asyncio.run(WebSocketGateway._dispatch_agent_turn(served, "hi")) == "DONE"
-    assert _marked(agent)
+    return asyncio.run(WebSocketGateway._dispatch_agent_turn(agent, "hi"))
+
+
+def _sync_gateway_turn(agent):
+    return _gateway_turn(SimpleNamespace(chat=agent.chat))
+
+
+@pytest.mark.parametrize("turn", [_session_turn, _gateway_turn, _sync_gateway_turn])
+@pytest.mark.parametrize("wire", [
+    lambda child: {"handoffs": [child]},
+    lambda child: {"tools": [Handoff(child)]},
+    lambda child: {"tools": [child.as_tool("help")]},
+    lambda child: {"tools": [lambda q: child.chat(q)]},
+], ids=["handoffs", "tools", "as_tool", "function"])
+def test_a_turn_keeps_the_default_approval_of_every_agent(turn, wire, monkeypatch):
+    monkeypatch.setattr("sys.stdin", SimpleNamespace(isatty=lambda: False))
+    child = Agent(name="child", instructions="i")
+    assert child._resolve_approval_decision(*WRITE).approved
+    parent = _agent(**wire(child))
+    assert turn(parent) == "DONE"
+    assert not user_rules_approve()
+    assert not child._resolve_approval_decision(*WRITE).approved
+    assert not parent._resolve_approval_decision(*WRITE).approved
