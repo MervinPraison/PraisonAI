@@ -2890,9 +2890,12 @@ class ToolExecutionMixin:
         tool_registry = get_tool_registry()
         trust_level = tool_registry.get_trust_level(tool_name)
         
-        # A rule of the user answers the default prompt, not one of a backend that was configured.
+        # A rule of the user answers the default prompt, not one of a backend that was
+        # configured. A host backend in plan mode decides about allowed calls, too.
         if ((backend is None or getattr(backend, "attached_by_default", False) is True)
-                and not manager_forces_approval and not mcp_risk and self._user_rules_allow(tool_name, tool_args)):
+                and not manager_forces_approval and not mcp_risk and self._user_rules_allow(tool_name, tool_args)
+                and getattr(get_approval_registry()._configured_backend(getattr(self, "name", None)),
+                            "permission_mode", None) != PermissionMode.PLAN):
             decision = ApprovalDecision(approved=True, reason="Allowed by a permission rule")
             if is_async:
                 async def _allowed():
@@ -3153,6 +3156,17 @@ class ToolExecutionMixin:
                     **console,
                     **({} if sticky else {"sticky": False}),
                 )
+
+    def _denied_by_tier(self, tool_name, tool_args) -> bool:
+        """Whether the tier set at construction refuses this call.
+
+        A user rule that allows the call lifts a default denial, but not a preset
+        that was chosen in code (``approval="read_only"``).
+        """
+        return bool(self._perm_deny) and tool_name in self._perm_deny and (
+            isinstance(self._approval_config, str)
+            or tool_name not in self._resolve_default_deny_set()
+            or not self._user_rules_allow(tool_name, tool_args))
 
     def _manager_with_user_rules(self):
         """The ``PermissionManager``, if the user gave this process rules, else ``None``."""
@@ -3852,7 +3866,7 @@ class ToolExecutionMixin:
     def _check_tool_approval_sync(self, function_name, arguments):
         """Check tool approval synchronously. Returns (decision, arguments) or error dict."""
         # Permission tier fast-path (O(1) frozenset lookup, resolved at __init__)
-        if self._perm_deny and function_name in self._perm_deny:
+        if self._denied_by_tier(function_name, arguments):
             return {"error": f"Tool '{function_name}' blocked by permission policy", "permission_denied": True}
         if self._perm_allow is not None and function_name not in self._perm_allow:
             return {"error": f"Tool '{function_name}' not in allowed tools list", "permission_denied": True}
@@ -3905,7 +3919,7 @@ class ToolExecutionMixin:
     async def _check_tool_approval_async(self, function_name, arguments):
         """Check tool approval asynchronously. Returns (decision, arguments) or error dict."""
         # Permission tier fast-path (O(1) frozenset lookup, resolved at __init__)
-        if self._perm_deny and function_name in self._perm_deny:
+        if self._denied_by_tier(function_name, arguments):
             return {"error": f"Tool '{function_name}' blocked by permission policy", "permission_denied": True}
         if self._perm_allow is not None and function_name not in self._perm_allow:
             return {"error": f"Tool '{function_name}' not in allowed tools list", "permission_denied": True}

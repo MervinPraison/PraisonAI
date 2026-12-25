@@ -366,6 +366,17 @@ class InteractiveCLIApprovalBackend:
         
         return None
     
+    def _plan_forbids(self, request: ApprovalRequest) -> bool:
+        """Whether plan mode keeps an allow rule from approving this call: it may change something."""
+        if self.permission_mode != PermissionMode.PLAN:
+            return False
+        from praisonaiagents import Agent
+        from praisonaiagents.approval import get_approval_registry
+
+        return (not Agent._is_read_only_tool(request.tool_name)
+                or request.risk_level in ("high", "critical")
+                or get_approval_registry().is_required(request.tool_name, request.agent_name))
+
     async def _ask(self, request: ApprovalRequest) -> tuple[bool, bool, str, Optional[str]]:
         """Ask for a decision; the TTY prompt runs in a thread to avoid blocking."""
         from praisonaiagents.approval import backends
@@ -447,7 +458,7 @@ class InteractiveCLIApprovalBackend:
         if hasattr(self.permission_manager, "check_call"):
             result = self._check_call(request, result)
 
-        if result.action == PermissionAction.ALLOW:
+        if result.action == PermissionAction.ALLOW and not self._plan_forbids(request):
             return ApprovalDecision(
                 approved=True,
                 reason="Allowed by rule",
@@ -494,7 +505,9 @@ class InteractiveCLIApprovalBackend:
         if not approved and deny_reason:
             reason_text = f"User denied: {deny_reason}"
         elif answer is _NO_ANSWER:
-            reason_text = "No terminal to ask for approval; add an allow rule or name an --approval backend"
+            reason_text = ("Plan mode is read-only, and there is no terminal to ask for approval"
+                           if self._plan_forbids(request) else
+                           "No terminal to ask for approval; add an allow rule or name an --approval backend")
 
         return ApprovalDecision(
             approved=approved,

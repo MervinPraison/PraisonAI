@@ -3432,6 +3432,7 @@ def _run_from_file_profiled(
 def _wire_subagent_delegation(
     agent_config: Dict[str, Any],
     subagents: Optional[str],
+    plan: bool = False,
 ) -> None:
     """Attach Agent-compatible tools for named delegation and result collection.
 
@@ -3442,6 +3443,7 @@ def _wire_subagent_delegation(
 
     ``subagents`` is the raw ``--subagents`` string (comma-separated names);
     when None, agents marked ``mode: subagent`` are exposed instead.
+    With ``plan`` they run in plan mode, like the agent that delegates.
     """
     allow_list = None
     if subagents:
@@ -3452,7 +3454,7 @@ def _wire_subagent_delegation(
             build_subagent_resolver,
         )
 
-        resolver, descriptions = build_subagent_resolver(allow_list)
+        resolver, descriptions = build_subagent_resolver(allow_list, plan=plan)
     except Exception:
         return
 
@@ -3708,7 +3710,8 @@ def _run_custom_agent(
         # hand a sub-task to a user-defined .praisonai/agents/*.md agent, which
         # runs under its own model/tools/permissions. An explicit --subagents
         # allow-list wins; otherwise agents marked `mode: subagent` are used.
-        _wire_subagent_delegation(agent_config, subagents)
+        _wire_subagent_delegation(
+            agent_config, subagents, plan=str(approval).strip().lower() == "plan")
         
         # Map verbosity onto the consolidated ``output=`` preset. A legacy
         # top-level ``verbose=`` kwarg is rejected by the Agent constructor,

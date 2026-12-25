@@ -689,6 +689,26 @@ def run_with_approval(built, tmp_path, monkeypatch):
     return run
 
 
+@pytest.mark.parametrize("argv", [
+    ["run", "--approval", "none", "go"],
+    ["run", "--output", "json", "--approval", "none", "go"],
+    ["run", "--approval", "none", "--agent", "r", "go"],
+    ["run", "--approval", "none", "agents.yaml"],
+], ids=" ".join)
+def test_approval_none_runs_what_a_rule_allows(built, files, monkeypatch, argv):
+    from praisonaiagents.permissions.manager import set_user_permissions
+
+    rules = {"bash:echo *": "allow"}
+    monkeypatch.setattr("builtins.input", lambda *a: "")
+    (files / "home/.praisonai/config.yaml").write_text('permissions:\n  "bash:echo *": allow\n')
+    result = _invoke(monkeypatch, argv)
+    assert built, result.output
+    set_user_permissions(rules)
+    assert _allows(built[0], "execute_command", command="echo hi")
+    assert not _allows(built[0], "execute_command", command="ls")
+    assert not _allows(built[0], "write_file", filepath="o.txt", content="x")
+
+
 @pytest.mark.parametrize("kind", PLAIN)
 @pytest.mark.parametrize("source", ["user", "file"])
 @pytest.mark.parametrize("approval", ["auto", "bypass"])

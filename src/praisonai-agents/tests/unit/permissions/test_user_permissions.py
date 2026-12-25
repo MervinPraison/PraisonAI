@@ -659,6 +659,44 @@ def test_a_rule_on_the_first_argument_brings_the_call_to_the_backend(tmp_path, r
     assert manager.resolve_tool_action("send", call_target="tool:send:0").value == expected
 
 
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("approval, rules, call, runs", [
+    (None, {"bash:git *": "allow"}, STATUS, True),
+    (None, {"bash:git *": "allow"}, STATUS_RM, False),
+    (None, {"write:*": "allow"}, STATUS, False),
+    (None, {}, STATUS, False),
+    ("safe", {"bash:git *": "allow"}, STATUS, False),  # chosen in code
+])
+def test_a_user_allow_lifts_a_default_denial_for_that_call(approval, rules, call, runs, is_async, no_answer, monkeypatch):
+    import asyncio
+
+    monkeypatch.setenv("PRAISONAI_AUTO_APPROVE", "true")  # does not lift a denial
+    set_user_permissions(rules)
+    agent = Agent(name="a", instructions="i", approval=approval)
+    result = (asyncio.run(agent._check_tool_approval_async(*call)) if is_async
+              else agent._check_tool_approval_sync(*call))
+    assert isinstance(result, tuple) is runs  # else an error
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("mode, approved", [("plan", False), ("default", True)])
+def test_a_host_backend_in_plan_mode_decides_about_allowed_calls(mode, approved, is_async, monkeypatch):
+    from praisonaiagents.approval import ApprovalDecision, get_approval_registry
+    from praisonaiagents.permissions import PermissionMode
+
+    class Host:
+        permission_mode = PermissionMode(mode)
+
+        async def request_approval(self, request):
+            return ApprovalDecision(approved=False)
+
+    monkeypatch.setattr(get_approval_registry(), "_global_backend", Host())
+    set_user_permissions({"write:*": "allow"})
+    agent = Agent(name="a", instructions="i")
+    agent._approval_backend = None
+    assert _decide(agent, WRITE, is_async) is approved
+
+
 def test_a_name_rule_leaves_paths_outside_the_workspace_and_secrets_open(tmp_path, no_answer):
     from praisonaiagents.approval import add_approval_requirement, remove_approval_requirement
 

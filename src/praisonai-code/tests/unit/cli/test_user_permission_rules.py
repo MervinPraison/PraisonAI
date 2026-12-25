@@ -588,7 +588,7 @@ def _decide(backend, tool, **arguments):
     from praisonaiagents.approval import ApprovalRequest
 
     return asyncio.run(backend.request_approval(
-        ApprovalRequest(tool_name=tool, arguments=arguments, risk_level="high", agent_name="a")))
+        ApprovalRequest(tool_name=tool, arguments=arguments, risk_level="medium", agent_name="a")))
 
 
 @pytest.mark.parametrize("to, expected", [("a", False), ("b", True)])
@@ -655,13 +655,35 @@ def test_a_saved_answer_still_covers_a_path_outside_the_project(tmp_path):
 @pytest.mark.parametrize("rules, tool, arguments, approved", [
     ({"write_file": "allow"}, "write_file", {"filepath": "o.txt"}, False),
     ({"bash:*": "allow"}, "execute_command", {"command": "echo hi"}, False),
-    ({"execute_command:*": "allow"}, "execute_command", {"command": "echo hi"}, True),
+    ({"execute_command:*": "allow"}, "execute_command", {"command": "echo hi"}, False),
+    ({"write_file:*": "allow"}, "write_file", {"filepath": "o.txt"}, False),
+    ({"*": "allow"}, "write_file", {"filepath": "o.txt"}, False),
+    ({"*": "allow"}, "deploy", {"to": "a"}, False),
+    ({"*": "allow"}, "read_file", {"filepath": "o.txt"}, True),
 ])
-def test_plan_mode_asks_for_calls_that_rules_allow_by_their_target(tmp_path, rules, tool, arguments, approved):
+def test_plan_mode_refuses_changes_that_rules_allow(tmp_path, monkeypatch, rules, tool, arguments, approved):
+    from praisonaiagents.approval import get_approval_registry
     from praisonaiagents.permissions import PermissionMode
+
+    monkeypatch.setattr(get_approval_registry(), "_required_tools",
+                        get_approval_registry()._required_tools | {"deploy"})
 
     backend = _backend(tmp_path, rules, permission_mode=PermissionMode.PLAN)
     assert _decide(backend, tool, **arguments).approved is approved
+
+
+@pytest.mark.parametrize("plan", [False, True])
+def test_agents_that_a_plan_run_delegates_to_are_in_plan_mode(tmp_path, monkeypatch, plan):
+    from praisonai_code.cli.features.custom_definitions import build_subagent_resolver
+
+    folder = tmp_path / "work" / ".praisonai" / "agents"
+    folder.mkdir()
+    (folder / "helper.md").write_text("---\nname: helper\ndescription: d\nmode: subagent\n---\nHelp.\n")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    set_user_permissions({"write:*": "allow"})
+    agent = build_subagent_resolver(plan=plan)[0]("helper")
+    call = agent._check_tool_approval_sync("write_file", {"filepath": "o.txt", "content": "x"})
+    assert isinstance(call, dict) is plan  # an error
 
 
 _ALLOW_ALL, _ASK_CAT, _ALLOW_CAT = {"bash:*": "allow"}, {"bash:cat *": "ask"}, {"bash:cat *": "allow"}
