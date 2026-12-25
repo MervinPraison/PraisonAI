@@ -332,17 +332,32 @@ class GatewayApiEndpoints:
         )
 
     # ── shared dispatch ────────────────────────────────────────────────
+    # Agent ids the request's operator token is limited to (``agents:`` in its
+    # grant); ``None`` is every agent. Set by the auth-guarded route wrapper.
+    _agent_limit_var: "contextvars.ContextVar[Optional[List[str]]]" = (
+        contextvars.ContextVar("praisonai_gw_agent_limit", default=None)
+    )
+
+    def _reachable_agents(self) -> List[str]:
+        """Registered agent ids that this request's token may use."""
+        limit = self._agent_limit_var.get()
+        return [a for a in self._gw.list_agents() if limit is None or a in limit]
+
     def _resolve_agent(self, requested: Optional[str]):
         """Resolve the target agent id/instance for a request.
 
         Prefers an explicit model/agent id; falls back to the first
         registered agent so ``model="assistant"`` style calls just work.
+        A token limited to some agents gets ``(requested, None)`` for any
+        other name, registered or not.
         """
-        agents = self._gw.list_agents()
-        if not agents:
-            return None, None
+        agents = self._reachable_agents()
         if requested and requested in agents:
             return requested, self._gw.get_agent(requested)
+        if requested and self._agent_limit_var.get() is not None:
+            return requested, None
+        if not agents:
+            return None, None
         aid = agents[0]
         return aid, self._gw.get_agent(aid)
 
@@ -699,12 +714,22 @@ class GatewayApiEndpoints:
         self._idem_record(idem_key, body, response_id, obj, 500, headers)
         return JSONResponse(obj, status_code=500, headers=headers)
 
+    def _no_agent_error(self, requested: Optional[str]):
+        """The answer when :meth:`_resolve_agent` found no agent."""
+        if requested:
+            return self._openai_error(
+                f"This token cannot use the agent '{requested}'", 403, "invalid_request_error"
+            )
+        return self._openai_error(
+            "No agents registered on this gateway", 503, "server_error"
+        )
+
     # ── OpenAI: models ─────────────────────────────────────────────────
     async def openai_models(self, request):
         from starlette.responses import JSONResponse
         data = [
             {"id": aid, "object": "model", "created": _now(), "owned_by": "praisonai"}
-            for aid in self._gw.list_agents()
+            for aid in self._reachable_agents()
         ]
         return JSONResponse({"object": "list", "data": data})
 
@@ -725,9 +750,7 @@ class GatewayApiEndpoints:
 
         agent_id, agent = self._resolve_agent(body.get("model"))
         if agent is None:
-            return self._openai_error(
-                "No agents registered on this gateway", 503, "server_error"
-            )
+            return self._no_agent_error(agent_id)
 
         content = _extract_text(body.get("messages"))
         session = self._session_for(agent_id, self._caller_key(request))
@@ -905,9 +928,7 @@ class GatewayApiEndpoints:
 
         agent_id, agent = self._resolve_agent(body.get("model"))
         if agent is None:
-            return self._openai_error(
-                "No agents registered on this gateway", 503, "server_error"
-            )
+            return self._no_agent_error(agent_id)
 
         # Client idempotency (Issue #5726): a retried/LB-duplicated POST with
         # the same ``Idempotency-Key`` returns the first run instead of starting
@@ -1175,7 +1196,8 @@ class GatewayApiEndpoints:
         """
         response_id = request.path_params.get("id")
         entry = self._responses.get(response_id)
-        if entry is None:
+        limit = self._agent_limit_var.get()
+        if entry is None or (limit is not None and entry["agent_id"] not in limit):
             return response_id, None
         owner = entry.get("owner")
         if owner and not str(owner).startswith("anon:"):
@@ -1304,7 +1326,7 @@ class GatewayApiEndpoints:
                         "required": ["message"],
                     },
                 }
-                for aid in self._gw.list_agents()
+                for aid in self._reachable_agents()
             ]
             return ok({"tools": tools})
 

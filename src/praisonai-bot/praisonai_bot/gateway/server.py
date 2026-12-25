@@ -2207,6 +2207,17 @@ class WebSocketGateway:
                 return [s.value for s in OperatorScope.all()]
             return self.config.resolve_scopes(_extract_request_token(request))
 
+        def _resolve_operator_agents(request) -> Optional[List[str]]:
+            """Agent ids the request's token is limited to; ``None`` is every agent.
+
+            The HTTP twin of ``_client_agents`` on ``/ws``, and like the scopes
+            above not applied to a local request that needs no token.
+            """
+            resolve = getattr(self.config, "resolve_agents", None)  # older core: unconfined
+            if resolve is None or not self.config.has_scope_policy or _loopback_bypass_active(request):
+                return None
+            return resolve(_extract_request_token(request))
+
         def _require_scope(request, scope: OperatorScope) -> Optional[JSONResponse]:
             """Return a 403 response if the request lacks ``scope``, else None."""
             scopes = _resolve_operator_scopes(request)
@@ -2347,11 +2358,12 @@ class WebSocketGateway:
             if auth_err:
                 return auth_err
             api_cfg = getattr(self.config, "api", None)
+            agent_limit = _resolve_operator_agents(request)
             return JSONResponse({
                 "name": "PraisonAI Gateway",
                 "version": _installed_gateway_version(),
                 "protocol_version": GATEWAY_PROTOCOL_VERSION,
-                "agents": list(self._agents.keys()),
+                "agents": [a for a in self._agents if agent_limit is None or a in agent_limit],
                 "sessions": len(self._sessions),
                 "clients": len(self._clients),
                 "api": api_cfg.to_dict() if api_cfg is not None else {},
@@ -3288,6 +3300,7 @@ class WebSocketGateway:
                 async def _wrapped(request):
                     # Issue #6215: bind the per-user budget key post-auth.
                     self._api_endpoints._bind_rate_key(request)
+                    self._api_endpoints._agent_limit_var.set(_resolve_operator_agents(request))
                     return await handler(request)
                 return _guard(_wrapped, scope)
 
