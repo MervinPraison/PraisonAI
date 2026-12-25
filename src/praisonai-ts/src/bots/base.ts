@@ -283,11 +283,18 @@ export class SendResult {
 // Chunking
 // ============================================================================
 
+/** Where the character (an emoji can be many UTF-16 units) around `index` starts, or `index` when it is longer than that. */
+function characterStart(text: string, index: number): number {
+  const characters = new (Intl as any).Segmenter(undefined, { granularity: 'grapheme' }).segment(text.slice(0, index + 2));
+  return characters.containing(index)?.index || index;
+}
+
 /**
  * Split `text` into chunks of at most `maxLength` characters (UTF-16 units).
  *
- * Python parity: `_chunk_text`. Prefers paragraph, then line, then hard-split
- * boundaries. `maxLength <= 0` means unlimited.
+ * Python parity: `_chunk_text`. Prefers paragraph, then line boundaries, then
+ * spaces. A longer word is split between two characters as a reader sees them,
+ * never inside an emoji. `maxLength <= 0` means unlimited.
  */
 export function chunkText(text: string, maxLength: number): string[] {
   if (!text) return [];
@@ -321,8 +328,13 @@ export function chunkText(text: string, maxLength: number): string[] {
         current = '';
       }
       while (line.length > maxLength) {
-        chunks.push(line.slice(0, maxLength));
-        line = line.slice(maxLength);
+        const space = line.lastIndexOf(' ', maxLength);
+        // Not behind an indent: platforms refuse a blank message.
+        const atSpace = space > 0 && line.slice(0, space).trim() !== '';
+        const cut = atSpace ? space : characterStart(line, maxLength);
+        chunks.push(line.slice(0, cut));
+        line = line.slice(atSpace ? cut + 1 : cut);
+        if (!line.trim()) line = '';
       }
       current = line;
     }

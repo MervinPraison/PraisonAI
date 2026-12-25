@@ -9,6 +9,7 @@
 import { AgentSessions, type ChatAgent } from '../os/agent-sessions';
 import { isSdkAgent } from '../agent/fork';
 import type { Agent } from '../agent/simple';
+import { redactError } from '../observability/redact';
 import { setHidden } from '../utils/hidden';
 import { Logger } from '../utils/logger';
 import { BasePlatformAdapter, classifySendError, type SendResult } from './base';
@@ -253,7 +254,7 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
   /** The connection is lost and trying again cannot help, for example because the token was revoked. */
   protected fail(error: unknown): void {
     if (!this.finished) return;
-    void Logger.error(`${this.platform} bot stopped:`, error);
+    void Logger.error(`${this.platform} bot stopped:`, redactError(error));
     this.finished = undefined;
     void this.disconnect().catch(() => undefined);
     this.finish?.(error);
@@ -308,7 +309,7 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
   /** Let {@link idle} wait for this work, and log its failure. */
   protected track(work: Promise<unknown>): Promise<unknown> {
     const task: Promise<unknown> = work
-      .catch((error) => Logger.error(`${this.platform} bot: a message could not be handled:`, error))
+      .catch((error) => Logger.error(`${this.platform} bot: a message could not be handled:`, redactError(error)))
       .finally(() => this.work.delete(task));
     this.work.add(task);
     return task;
@@ -453,7 +454,7 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
     } catch (error) {
       if (turn.signal.aborted) return;
       // The reason can hold internal detail, so it goes to the log and not into the chat.
-      void Logger.error(`${this.platform} bot: the agent failed:`, error);
+      void Logger.error(`${this.platform} bot: the agent failed:`, redactError(error));
       return await this.answer(message, 'Sorry, something went wrong. Please try again.');
     } finally {
       clearInterval(typing);

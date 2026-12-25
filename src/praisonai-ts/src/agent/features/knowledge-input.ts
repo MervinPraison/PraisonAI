@@ -13,7 +13,7 @@ import type { KnowledgeConfig } from '../../config';
 import type { BaseVectorStore } from '../../integrations/vector/base';
 import { Logger } from '../../utils/logger';
 import { notYetHonoured, warnUnknownFields } from '../../utils/parity-notice';
-import { ConfiguredKnowledge, isVectorStore, needsConfiguredStore, STORE_SETTINGS } from './knowledge-store';
+import { ConfiguredKnowledge, isVectorStore, lazyEmbedder, needsConfiguredStore, STORE_SETTINGS, type KnowledgeModels } from './knowledge-store';
 
 /**
  * Anything an agent can look its answers up in. `search()` may return a list
@@ -62,10 +62,12 @@ function namedSettings(knowledge: object): KnowledgeBaseConfig & KnowledgeConfig
 }
 
 /** `chunker` wins over the single options, as in Python. Undefined when none is set. */
-function chunkingOf(config: KnowledgeBaseConfig & KnowledgeConfig): ChunkingConfig | undefined {
+function chunkingOf(config: KnowledgeBaseConfig & KnowledgeConfig, models?: KnowledgeModels): ChunkingConfig | undefined {
   if (!CHUNK_KEYS.some((key) => (config as Record<string, unknown>)[key] !== undefined)) return undefined;
   const { chunkingStrategy: type, chunkSize: chunk_size, chunkOverlap: chunk_overlap, chunker } = config;
-  return chunkingConfigOf({ type, chunk_size, chunk_overlap, ...chunker }, config.embeddingProvider);
+  const chunking = chunkingConfigOf({ type, chunk_size, chunk_overlap, ...chunker }, config.embeddingProvider);
+  if (typeof chunking.embeddingModel === 'string') chunking.embeddingModel = lazyEmbedder({ model: chunking.embeddingModel }, models);
+  return chunking;
 }
 
 function isPathList(value: unknown): value is string[] {
@@ -73,7 +75,7 @@ function isPathList(value: unknown): value is string[] {
 }
 
 /** Sort a `knowledge` value into a store and the sources still to be loaded. */
-export function resolveKnowledgeInput(knowledge: unknown): ResolvedKnowledge | undefined {
+export function resolveKnowledgeInput(knowledge: unknown, models?: KnowledgeModels): ResolvedKnowledge | undefined {
   if (knowledge === undefined || knowledge === null || knowledge === false) return undefined;
   if (knowledge === true) return { store: new KnowledgeBase(), sources: [] };
   if (typeof knowledge === 'string') return { store: new KnowledgeBase(), sources: [knowledge] };
@@ -82,7 +84,7 @@ export function resolveKnowledgeInput(knowledge: unknown): ResolvedKnowledge | u
     if (typeof (knowledge as AgentKnowledgeStore).search === 'function') {
       return { store: knowledge as AgentKnowledgeStore, sources: [] };
     }
-    if (isVectorStore(knowledge)) return { store: new ConfiguredKnowledge({ vectorStore: knowledge }), sources: [] };
+    if (isVectorStore(knowledge)) return { store: new ConfiguredKnowledge({ vectorStore: knowledge }, models), sources: [] };
     const config = namedSettings(knowledge);
     const keys = Object.keys(config);
     const known = keys.length === 0
@@ -95,7 +97,7 @@ export function resolveKnowledgeInput(knowledge: unknown): ResolvedKnowledge | u
       const unused = UNUSED_KEYS.filter((key) => (config as Record<string, unknown>)[key] !== undefined);
       if (unused.length > 0) notYetHonoured('Agent', 'knowledge', `Not used yet: ${unused.join(', ')}.`);
       if (needsConfiguredStore(config)) {
-        return { store: new ConfiguredKnowledge(config), sources: config.sources ?? [], chunking: chunkingOf(config) };
+        return { store: new ConfiguredKnowledge(config, models), sources: config.sources ?? [], chunking: chunkingOf(config, models) };
       }
       return {
         store: new KnowledgeBase({
@@ -104,7 +106,7 @@ export function resolveKnowledgeInput(knowledge: unknown): ResolvedKnowledge | u
           similarityThreshold: config.similarityThreshold ?? (config.retrievalThreshold || undefined),
         }),
         sources: config.sources ?? [],
-        chunking: chunkingOf(config),
+        chunking: chunkingOf(config, models),
       };
     }
   }

@@ -1,5 +1,5 @@
 /** `autonomy: { snapshot: true }` with `undo()`, `redo()` and `diff()` on real files, with real git. */
-import { execFileSync } from 'child_process';
+import { execFileSync, spawnSync } from 'child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
@@ -111,6 +111,102 @@ it('says so when it cannot undo: not switched on, or no git', async () => {
     expect(warned.mock.calls.join()).toMatch(/cannot be undone: git was not found/);
     await expect(agent.undo()).resolves.toBe(false);
   } finally { process.env.PATH = path; }
+});
+
+describe('what changed after the run', () => {
+  it('stays: new files, edits and deletions, each named in a warning only when the run changed it too', async () => {
+    write('a.txt', 'one\n'); write('b.txt', 'one\n'); write('c.txt', 'one\n'); write('other.txt', 'one\n');
+    const agent = make(() => { for (const f of ['a.txt', 'b.txt', 'c.txt', 'new.txt']) write(f, 'run\n'); });
+    await agent.start('go');
+    write('mine.txt', 'my work'); write('other.txt', 'my edit'); write('a.txt', 'my edit'); rmSync(join(dir, 'c.txt'));
+    await expect(agent.undo()).resolves.toBe(true);
+    const names = ['a.txt', 'b.txt', 'c.txt', 'new.txt', 'mine.txt', 'other.txt'];
+    expect(names.map(read)).toEqual(['my edit', 'one\n', undefined, undefined, 'my work', 'my edit']);
+    expect(warned.mock.calls).toEqual([[expect.stringMatching(/^undo\(\) left .* after the run: a\.txt, c\.txt$/)]]);
+
+    warned.mockClear();
+    write('new.txt', 'mine too');
+    await expect(agent.redo()).resolves.toBe(true);
+    expect(names.map(read)).toEqual(['my edit', 'run\n', undefined, 'mine too', 'my work', 'my edit']);
+    expect(warned.mock.calls).toEqual([[expect.stringMatching(/^redo\(\) left .* after the undo: new\.txt$/)]]);
+    await expect(agent.undo()).resolves.toBe(true);
+    expect(names.map(read)).toEqual(['my edit', 'one\n', undefined, 'mine too', 'my work', 'my edit']);
+  });
+
+  it('stays also between two runs, and after a stream or an autonomous run', async () => {
+    write('a.txt', 'one\n');
+    let n = 0;
+    const agent = make(() => { n++; write('a.txt', `run ${n}\n`); write(`${n}.txt`, 'x'); });
+    for await (const event of agent.streamEvents('go')) if (event.type === 'finish') write('a.txt', 'mine\n');
+    await agent.runAutonomous('go');
+    write('later.txt', 'mine');
+    await expect(agent.undo()).resolves.toBe(true);
+    expect([read('a.txt'), read('later.txt'), existsSync(join(dir, `${n}.txt`))]).toEqual(['mine\n', 'mine', false]);
+    expect(warned).not.toHaveBeenCalled();
+    await expect(agent.undo()).resolves.toBe(true);
+    expect([read('a.txt'), read('later.txt'), read('1.txt')]).toEqual(['mine\n', 'mine', undefined]);
+    expect(warned.mock.calls.join()).toContain('a.txt');
+  });
+
+  it('is false when nothing of the run could be taken back', async () => {
+    write('a.txt', 'one\n');
+    const agent = make(() => write('a.txt', 'run\n'));
+    await agent.start('go');
+    write('a.txt', 'mine\n');
+    await expect(agent.undo()).resolves.toBe(false);
+    await expect(agent.redo()).resolves.toBe(false);
+    expect(read('a.txt')).toBe('mine\n');
+  });
+
+  it('is never lost where a file and a folder change places, also when git ignores it', async () => {
+    write('.gitignore', '*.log\n');
+    write('a', 'file'); write('b', 'file'); write('c', 'file'); write('d/x', 'file'); write('gone.log2', 'file');
+    const files = new FileHistory(dir, store);
+    const run = await files.begin();
+    for (const f of ['a', 'b', 'c']) { rmSync(join(dir, f)); write(`${f}/new`, 'run'); }
+    rmSync(join(dir, 'd'), { recursive: true }); rmSync(join(dir, 'gone.log2'));
+    await files.end(run);
+    write('b/mine', 'mine'); write('c/mine.log', 'mine'); write('d', 'mine');
+    write('.gitignore', '*.log\n*.log2\n'); write('gone.log2', 'mine');
+    expect(await files.undo()).toBe(true);
+    expect([read('a'), read('b/mine'), read('c/mine.log'), read('d'), read('gone.log2')]).toEqual(['file', 'mine', 'mine', 'mine', 'mine']);
+    expect(existsSync(join(dir, 'b/new'))).toBe(false);
+    expect(warned.mock.calls.join()).toMatch(/: b, c, d\/x, gone\.log2$/);
+    expect(await files.redo()).toBe(true);
+    expect([read('a/new'), read('b/new'), read('c/new')]).toEqual(['run', 'run', 'run']);
+  });
+});
+
+it('takes back runs that overlap', async () => {
+  write('a.txt', '0');
+  const files = new FileHistory(dir, store);
+  const one = await files.begin();
+  write('a.txt', '1');
+  const two = await files.begin();
+  write('a.txt', '2');
+  await files.end(two);
+  write('b.txt', '1');
+  await files.end(one);
+  expect(await files.undo()).toBe(true);
+  expect([read('a.txt'), read('b.txt')]).toEqual(['1', undefined]);
+  expect(await files.undo()).toBe(true);
+  expect(read('a.txt')).toBe('0');
+  expect(warned).not.toHaveBeenCalled();
+});
+
+it('removes the saved files of a process that a signal ended, and no others', async () => {
+  const files = new FileHistory(dir, store);
+  await files.begin();
+  const [own] = readdirSync(store);
+  const { pid } = spawnSync(process.execPath, ['-e', '']);
+  const dead = own.replace(`-${process.pid}-`, `-${pid}-`);
+  const elsewhere = dead.replace(/snapshot-./, (m) => m.slice(0, -1) + (m.endsWith('0') ? '1' : '0'));
+  const parent = own.replace(`-${process.pid}-`, `-${process.ppid}-`);
+  for (const name of [dead, elsewhere, parent, 'praisonai-snapshot-abc']) mkdirSync(join(store, name, 'objects'), { recursive: true });
+  await new FileHistory(dir, store).begin();
+  const left = readdirSync(store);
+  expect(left).toHaveLength(5);
+  expect(left).toEqual(expect.arrayContaining([own, elsewhere, parent, 'praisonai-snapshot-abc']));
 });
 
 it('can keep its files inside the project, and handles a file that became a link', async () => {

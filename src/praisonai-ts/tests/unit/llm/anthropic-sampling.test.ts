@@ -130,10 +130,8 @@ describe('AnthropicProvider sampling parameter guard', () => {
       temperature: 0.2,
       topP: 0.9,
     });
-    expect(bodies[1]).toMatchObject({
-      model: 'claude-haiku-4-5',
-      temperature: 0.2,
-      top_p: 0.9,
-    });
+    // Not both: Claude 4.5 refuses that.
+    expect(bodies[1]).toMatchObject({ model: 'claude-haiku-4-5', temperature: 0.2 });
+    expect(bodies[1]).not.toHaveProperty('top_p');
   });
 });

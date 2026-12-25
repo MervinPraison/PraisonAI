@@ -53,12 +53,14 @@ function resolveLimits(input: unknown, sandboxType: string): SandboxResourceLimi
     throw new Error("resourceLimits needs a container or cloud sandbox: the subprocess sandbox cannot enforce them. Use sandboxType: 'docker'.");
   }
   const given = input as Record<string, unknown>;
-  return {
+  const limits = {
     memoryMb: (given.memoryMb ?? given.memory_mb) as number | undefined,
     cpuPercent: (given.cpuPercent ?? given.cpu_percent) as number | undefined,
     maxProcesses: (given.maxProcesses ?? given.max_processes) as number | undefined,
     networkEnabled: (given.networkEnabled ?? given.network_enabled) as boolean | undefined,
   };
+  // An unset one must not take the place of a default, such as "no network".
+  return Object.fromEntries(Object.entries(limits).filter(([, value]) => value !== undefined && value !== null));
 }
 
 /**

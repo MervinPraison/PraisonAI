@@ -7,7 +7,7 @@
 
 import type { ToolMetadata, PraisonTool, ToolExecutionContext } from '../registry/types';
 import { MissingDependencyError } from '../registry/types';
-import { isMissingPackage, MissingPackageError } from '../../utils/optional-import';
+import { isMissingPackage, MissingPackageError, optionalImport } from '../../utils/optional-import';
 
 export const BEDROCK_AGENTCORE_METADATA: ToolMetadata = {
   id: 'bedrock-agentcore',
@@ -91,7 +91,8 @@ interface BrowserClient {
 
 /** The same error for each part of the package, when it is not installed. */
 function explain(error: unknown): unknown {
-  if (!isMissingPackage(error, BEDROCK_AGENTCORE_METADATA.packageName)) return error;
+  const reason = error instanceof MissingPackageError ? error.cause : error;
+  if (!isMissingPackage(reason, BEDROCK_AGENTCORE_METADATA.packageName)) return error;
   const { id, packageName, install, requiredEnv, docsSlug } = BEDROCK_AGENTCORE_METADATA;
   return new MissingDependencyError(id, packageName, install, requiredEnv, docsSlug);
 }
@@ -99,7 +100,7 @@ function explain(error: unknown): unknown {
 async function newCodeInterpreter(): Promise<CodeInterpreterClient> {
   try {
     // @ts-ignore - Optional dependency
-    const { CodeInterpreter } = await import('bedrock-agentcore/code-interpreter');
+    const { CodeInterpreter } = await optionalImport<any>('bedrock-agentcore', () => import('bedrock-agentcore/code-interpreter'), { neededBy: 'The Bedrock code interpreter' });
     return new CodeInterpreter({}) as CodeInterpreterClient;
   } catch (error) {
     throw explain(error);
@@ -109,7 +110,7 @@ async function newCodeInterpreter(): Promise<CodeInterpreterClient> {
 async function newBrowser(): Promise<BrowserClient> {
   try {
     // @ts-ignore - Optional dependency
-    const { PlaywrightBrowser } = await import('bedrock-agentcore/browser/playwright');
+    const { PlaywrightBrowser } = await optionalImport<any>('bedrock-agentcore', () => import('bedrock-agentcore/browser/playwright'), { neededBy: 'The Bedrock browser' });
     return new PlaywrightBrowser({}) as BrowserClient;
   } catch (error) {
     throw explain(error);

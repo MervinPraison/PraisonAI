@@ -16,6 +16,7 @@
 import { createHash, createHmac, getHashes, timingSafeEqual } from 'crypto';
 import type { IncomingHttpHeaders, IncomingMessage, ServerResponse } from 'http';
 import { readRawBody } from '../bots/http';
+import { redactError } from '../observability/redact';
 import { tokenMatches } from '../utils/bind-guard';
 import { setHidden } from '../utils/hidden';
 import { Logger } from '../utils/logger';
@@ -355,7 +356,7 @@ export class GatewayHooks {
       answer = await this.host.runAgent(agent.id, conversation, renderHookTemplate(hook.message || '{{ payload }}', payload, true), turn.signal);
     } catch (error) {
       // The reason can hold internal detail, so it goes to the log only.
-      if (!turn.signal.aborted) void Logger.error(`Gateway: hook '${hook.path}' failed:`, error);
+      if (!turn.signal.aborted) void Logger.error(`Gateway: hook '${hook.path}' failed:`, redactError(error));
       return { ok: false, error: 'the agent failed', ...result };
     } finally {
       this.running.delete(turn);

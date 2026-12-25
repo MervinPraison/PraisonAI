@@ -7,15 +7,16 @@ import { startModelServer } from '../../helpers/http-model-server';
 import { build } from 'esbuild';
 import { builtinModules } from 'module';
 import * as path from 'path';
+import * as vm from 'vm';
 import { browser, dependencies } from '../../../package.json';
 
 const SRC = path.resolve(__dirname, '..', '..', '..', 'src');
 
-async function nodeImports(from: string): Promise<string[]> {
+async function nodeImports(from: string, define: Record<string, string> = {}, names = 'Agent'): Promise<string[]> {
   const found = new Set<string>();
   await build({
-    stdin: { contents: `export { Agent } from '${from}';`, resolveDir: SRC },
-    bundle: true, write: false, platform: 'browser', format: 'esm', outdir: 'out', logLevel: 'silent',
+    stdin: { contents: `export { ${names} } from '${from}';`, resolveDir: SRC },
+    bundle: true, write: false, platform: 'browser', format: 'esm', outdir: 'out', logLevel: 'silent', define,
     plugins: [{
       name: 'collect',
       setup({ onResolve }) {
@@ -88,4 +89,35 @@ it.each(['./core', './mobile'])('%s builds for a browser and leaves out every op
     log.mockRestore();
     warn.mockRestore();
   }
+}, 60_000);
+
+/** Next.js sets NEXT_RUNTIME, and webpack skips a branch that it rules out. */
+it('praisonai/ai has no import that ends the build of a Next.js edge route', async () => {
+  const all = 'createRouteHandler, createMCP, closeMCPClient';
+  expect(await nodeImports('./ai', { 'process.env.NEXT_RUNTIME': '"edge"' }, all)).toEqual([]);
+}, 60_000);
+
+/** Vite's dev server runs every file of the main entry, and a page has no `process`. */
+it('the main entry loads in a page', async () => {
+  const { outputFiles } = await build({
+    stdin: { contents: `export * from './index';`, resolveDir: SRC },
+    bundle: true, write: false, platform: 'browser', format: 'cjs', logLevel: 'silent', treeShaking: false,
+    plugins: [{ name: 'packages', setup: ({ onResolve }) => onResolve({ filter: /^[^./]/ }, ({ path: name }) => ({ path: name, external: true })) }],
+  });
+  const page = { exports: {} as any };
+  vm.runInNewContext(outputFiles[0].text, {
+    module: page, exports: page.exports, require, console, URL, TextEncoder, TextDecoder, AbortController, setTimeout, clearTimeout,
+  });
+  expect(typeof page.exports.Agent).toBe('function');
+}, 60_000);
+
+it('a package that is left out of a web app is named by the tool that needs it', async () => {
+  const { outputFiles } = await build({
+    stdin: { contents: `export * from './tools/builtins/bedrock-agentcore';`, resolveDir: SRC },
+    bundle: true, write: false, platform: 'browser', format: 'cjs', logLevel: 'silent',
+  });
+  const page = { exports: {} as any };
+  new Function('module', 'exports', outputFiles[0].text)(page, page.exports);
+  await expect(page.exports.bedrockCodeInterpreter().execute({ code: '1' })).rejects.toThrow(/'bedrock-agentcore' package, which is not a part of a web app/);
+  await expect(page.exports.bedrockBrowserNavigate().execute({ url: 'https://a.example' })).rejects.toThrow(/not a part of a web app/);
 }, 60_000);

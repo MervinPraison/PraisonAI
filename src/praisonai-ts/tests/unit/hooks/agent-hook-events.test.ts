@@ -272,3 +272,22 @@ describe('hooks.json', () => {
     expect(warn).toHaveBeenCalledTimes(2);
   });
 });
+
+describe('a handler that throws', () => {
+  const guard = () => { throw new Error('no list of rules'); };
+  it.each([[undefined, 'ran ls'], [true, expect.stringMatching(/blocked|refused|denied/i)]])('blockOnFailure: %s in the hooks list', async (blockOnFailure, told) => {
+    jest.spyOn(Logger, 'warnAlways').mockResolvedValue(undefined);
+    server.setScript([{ tools: [{ name: 'execute_command', args: { command: 'ls' } }] }, { text: 'done' }]);
+    await agentWith({ hooks: [{ event: 'before_tool', handler: guard, blockOnFailure }], tools }).chat('go');
+    expect(server.requests[1].toolMessages.map((m) => m.content)).toEqual([told]);
+  });
+});
+
+it.each(['run_started', 'pre_user_prompt'] as const)('lastStopReason is "error", not that of the run before, when %s blocks', async (event) => {
+  let runs = 0;
+  const bot = agentWith({ hooks: { [event]: () => (runs++ ? null : undefined) } });
+  await bot.chat('one');
+  expect(bot.lastStopReason).toBe('completed');
+  await expect(bot.chat('two')).rejects.toThrow(event);
+  expect(bot.lastStopReason).toBe('error');
+});

@@ -5,6 +5,7 @@
 
 import { evaluateWhen } from '../agent/engine/conditions';
 import { substituteWorkflowVariables } from './patterns';
+import { namesakeOf } from './loop-scope';
 import type { WorkflowContext } from './index';
 
 /** `value` as text for a prompt: an object as JSON, nothing as ''. */
@@ -14,12 +15,17 @@ export const textOf = (value: unknown): string =>
 /**
  * The variables of a run by name: the output of every step so far, as `<step>`
  * and as `<step>_output` (the name Python gives it), then what the flow was
- * given and what steps wrote with `ctx.set()`, which win.
+ * given and what steps wrote with `ctx.set()`, which win. The name of an agent with
+ * several steps stands for its last answer.
  */
 export function flowVariables(context: WorkflowContext): Record<string, any> {
   const variables: Record<string, any> = {};
-  for (const [name, { output }] of context.stepResults) {
-    if (output !== undefined) variables[name] = variables[`${name}_output`] = output;
+  for (const [name, result] of context.stepResults) {
+    const { output } = result;
+    if (output === undefined) continue;
+    variables[name] = variables[`${name}_output`] = output;
+    const agent = namesakeOf(result);
+    if (agent !== undefined) variables[agent] = output;
   }
   return Object.assign(variables, context.metadata);
 }

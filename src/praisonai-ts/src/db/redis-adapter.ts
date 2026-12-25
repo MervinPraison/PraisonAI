@@ -50,6 +50,9 @@ export class RedisDbAdapter implements DbAdapter {
   private async open(): Promise<void> {
     // @ts-ignore -- optional peer dependency
     const redis: any = await optionalImport<any>('redis', () => import('redis'), { neededBy: 'db("redis://...")' });
+    if (redis.RedisClient ?? redis.default?.RedisClient) {
+      throw new Error('db("redis://...") needs version 4.6 or later of the \'redis\' package, and an older one is installed. Upgrade it with: npm install redis@latest');
+    }
     const createClient = redis.createClient ?? redis.default.createClient;
     const client = createClient({
       url: this.url,
@@ -70,7 +73,10 @@ export class RedisDbAdapter implements DbAdapter {
     await this.connecting?.catch(() => undefined);
     const { client } = this;
     this.client = null;
-    if (client?.isOpen) await client.quit();
+    if (!client?.isOpen) return;
+    // Nothing else may keep the program running until the server has answered.
+    client.ref();
+    await client.quit();
   }
 
   isConnected(): boolean {

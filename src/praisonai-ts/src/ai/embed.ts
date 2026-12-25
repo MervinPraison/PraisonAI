@@ -7,6 +7,8 @@
 import { loadGoogleProvider, loadOpenAIProvider, requireAISDK } from './load-ai-sdk';
 import { embed as embedWithSettings, embedMany as embedManyWithSettings, settingsOf, vendorOf } from '../embeddings';
 import { checkModelRequest } from '../model-harness/guard';
+import { MissingDependencyError } from '../tools/registry/types';
+import { isMissingPackage } from '../utils/optional-import';
 
 export interface EmbedOptions {
   /** Model to use (e.g., 'text-embedding-3-small', 'mistral/mistral-embed'). Default: that of `setEmbeddingConfig()` */
@@ -64,8 +66,11 @@ async function resolveEmbeddingModel(options: EmbedOptions | EmbedManyOptions): 
   if (!settings.model || !LOADERS[provider] || settings.apiKey || settings.baseUrl || settings.dimensions || settings.headers || settings.fetch || settings.backend === 'native') return undefined;
   checkModelRequest(settings.model);
   try {
+    await requireAISDK('aiEmbed');
     return (await LOADERS[provider]()).embedding(settings.model.replace(/^[^/]*\//, ''));
   } catch (error: any) {
+    // The package's own client has OpenAI's models, and says what to install for the others.
+    if (error instanceof MissingDependencyError || isMissingPackage(error, `@ai-sdk/${provider}`)) return undefined;
     throw new Error(`Failed to load embedding provider '${provider}': ${error.message}`);
   }
 }

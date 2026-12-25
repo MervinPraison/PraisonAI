@@ -37,7 +37,8 @@ export class SessionFileStore implements SessionStore {
     return path.join(findDataDir(fs, os, path), 'cli', 'sessions');
   }
 
-  private async fileOf(id: string): Promise<string> {
+  private async fileOf(given: string): Promise<string> {
+    const id = String(given ?? ''); // JavaScript may pass a number
     if (!id) throw new Error('A session needs an id.');
     const path = await import('path');
     const dir = await this.folder();
@@ -77,7 +78,7 @@ export class SessionFileStore implements SessionStore {
         return;
       }
       const owner = entry.session?.id ?? entry.message?.sessionId;
-      if (id !== undefined && owner !== id) return;
+      if (id !== undefined && owner !== String(id)) return;
       if (entry.session) session = entry.session;
       if (entry.message) messages.push(entry.message);
     });
@@ -111,7 +112,7 @@ export class SessionFileStore implements SessionStore {
   }
 
   async createSession(session: DbSession): Promise<void> {
-    await this.append(session.id, { session });
+    await this.append(session.id, { session: { ...session, id: String(session.id) } });
   }
 
   /** Adds a line: of the lines about the session, the last one counts. */
@@ -144,7 +145,7 @@ export class SessionFileStore implements SessionStore {
   }
 
   async saveMessage(message: DbMessage): Promise<void> {
-    await this.append(message.sessionId, { message });
+    await this.append(message.sessionId, { message: { ...message, sessionId: String(message.sessionId) } });
   }
 
   async getMessages(id: string, limit?: number): Promise<DbMessage[]> {
@@ -164,8 +165,20 @@ export class SessionFileStore implements SessionStore {
  * there are no files (a browser). A folder that cannot be written is reported
  * once: the conversation then lasts as long as the agent. With `say`, the first
  * message that is saved also says where, because nobody asked for a file.
+ *
+ * Cloudflare Workers have files that last for one request: worse than none, so
+ * that is said (when the agent is to save at all) and nothing is written.
  */
-export function sessionFiles(say = false): DbAdapter | undefined {
+export function sessionFiles(say = false, saves = true): DbAdapter | undefined {
+  if (globalThis.navigator?.userAgent === 'Cloudflare-Workers') {
+    if (saves && !reported.has('workers')) {
+      reported.add('workers');
+      void Logger.warnAlways(
+        'Cloudflare Workers keep no files, so the conversation of an agent with a sessionId lasts only as long as the agent. ' +
+        'Give the agent a db to keep it: https://praison.ai/docs/js/database.');
+    }
+    return undefined;
+  }
   if (typeof process === 'undefined' || !process.versions?.node) return undefined;
   const files = new SessionFileStore();
   const saveMessage = files.saveMessage.bind(files);

@@ -134,7 +134,7 @@ describe('Knowledge saved in one file', () => {
   it('saves the vectors, so the next program embeds only the question', async () => {
     await open({ embeddingProvider }).add(['Refunds take 5 days', 'Shipping is free']);
     embeddingProvider.calls = 0;
-    expect((await open({ embeddingProvider }).search('when do refunds come', { limit: 1 })).results[0].text).toBe('refunds take 5 days');
+    expect((await open({ embeddingProvider }).search('when do refunds come', { limit: 1 })).results[0].text).toBe('Refunds take 5 days');
     expect(embeddingProvider.calls).toBe(1);
   });
 

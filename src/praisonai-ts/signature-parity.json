@@ -1304,7 +1304,7 @@
         },
         {
           "canonical": "sessionId",
-          "default": "this.generateSessionId()",
+          "default": "undefined",
           "default_kind": "expr",
           "kind": "property",
           "name": "sessionId",
@@ -1314,7 +1314,7 @@
         },
         {
           "canonical": "runId",
-          "default": "randomUUID()",
+          "default": "undefined",
           "default_kind": "expr",
           "kind": "property",
           "name": "runId",
@@ -1385,8 +1385,8 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "ctor_location": "src/praisonai-ts/src/agent/simple.ts:1292",
-        "location": "src/praisonai-ts/src/agent/simple.ts:229",
+        "ctor_location": "src/praisonai-ts/src/agent/simple.ts:1299",
+        "location": "src/praisonai-ts/src/agent/simple.ts:230",
         "options_parameters": [
           "config"
         ]
@@ -1889,7 +1889,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/agent/simple.ts:4443",
+        "location": "src/praisonai-ts/src/agent/simple.ts:4453",
         "options_interfaces": [
           "options: AgentChatOptions"
         ],
@@ -2158,7 +2158,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/agent/simple.ts:2910",
+        "location": "src/praisonai-ts/src/agent/simple.ts:2917",
         "options_interfaces": [
           "options: AgentChatOptions"
         ],
@@ -3002,7 +3002,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/agent/team.ts:1531",
+        "location": "src/praisonai-ts/src/agent/team.ts:1536",
         "options_interfaces": [
           "options: AgentTeamStartOptions"
         ],
@@ -4127,7 +4127,7 @@
       "ts_only": [],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/knowledge/knowledge.ts:208",
+        "location": "src/praisonai-ts/src/knowledge/knowledge.ts:210",
         "resolved_class": "Knowledge"
       }
     },

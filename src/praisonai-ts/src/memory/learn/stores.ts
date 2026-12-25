@@ -138,6 +138,8 @@ export interface LearnStorageBackend {
   delete(key: string): boolean;
   exists(key: string): boolean;
   listKeys?(prefix?: string): string[];
+  /** Run `work`, which reads and then saves, while no other program writes. Without it, two that write at once can lose entries. */
+  transaction?<R>(work: () => R): R;
 }
 
 /**
@@ -187,7 +189,11 @@ export class SQLiteLearnBackend implements LearnStorageBackend {
     fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
     this._db = new Database(this.dbPath);
     // backends.py:211-213
-    this._db.pragma('journal_mode = WAL');
+    try {
+      this._db.pragma('journal_mode = WAL');
+    } catch {
+      // SQLite does not wait here while another program makes the same change, which stays in the file.
+    }
     this._db.pragma('synchronous = NORMAL');
     if (autoCreate) this._createTable();
   }
@@ -244,6 +250,22 @@ export class SQLiteLearnBackend implements LearnStorageBackend {
       ? this._db.prepare(`SELECT key FROM ${this.tableName} WHERE key LIKE ? ORDER BY key`).all(`${prefix}%`)
       : this._db.prepare(`SELECT key FROM ${this.tableName} ORDER BY key`).all();
     return rows.map((r) => r.key);
+  }
+
+  transaction<R>(work: () => R): R {
+    try {
+      this._db.exec('BEGIN IMMEDIATE');
+    } catch {
+      return work(); // Still busy after the time that SQLite waits: save() reports it.
+    }
+    try {
+      const result = work();
+      this._db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      try { this._db.exec('ROLLBACK'); } catch { /* it is already undone */ }
+      throw error;
+    }
   }
 
   /** Close the underlying connection (no Python counterpart; connections are per-thread there). */
@@ -345,6 +367,9 @@ function expandUser(p: string): string {
 // JSON persistence (Python parity: storage/base.py BaseJSONStore, minimal port)
 // ============================================================================
 
+/** A change takes milliseconds. A lock this old was left behind by a program that was killed. */
+const STALE_LOCK_MS = 5_000;
+
 /**
  * Minimal port of `BaseJSONStore` (storage/base.py:119-256): a JSON object on
  * disk, or a key in a {@link LearnStorageBackend} where the key is the file
@@ -377,20 +402,45 @@ class JSONStore {
     }
   }
 
-  /** Atomic write (storage/base.py:194 "atomic write"): tmp file then rename. */
-  save(data: Record<string, any>): void {
+  /** Run `work`, which loads and then saves, while no other program does. It waits without a promise, as the stores do. */
+  exclusive<R>(work: () => R): R {
+    if (this._backend) return this._backend.transaction ? this._backend.transaction(work) : work();
+    const lock = `${this.storagePath}.lock`;
+    fs.mkdirSync(path.dirname(lock), { recursive: true });
+    for (;;) {
+      try {
+        fs.closeSync(fs.openSync(lock, 'wx'));
+        break;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+        const age = Date.now() - (fs.statSync(lock, { throwIfNoEntry: false })?.mtimeMs ?? Date.now());
+        if (age > STALE_LOCK_MS) fs.rmSync(lock, { force: true });
+        else Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1 + Math.random() * 5);
+      }
+    }
+    try {
+      return work();
+    } finally {
+      fs.rmSync(lock, { force: true });
+    }
+  }
+
+  /** Atomic write (storage/base.py:194 "atomic write"): tmp file then rename. False when a backend did not take it. */
+  save(data: Record<string, any>): boolean {
     if (this._backend) {
       try {
         this._backend.save(this._key, data);
+        return true;
       } catch (err) {
         void Logger.error(`Failed to save to backend: ${(err as Error)?.message ?? err}`);
+        return false;
       }
-      return;
     }
     fs.mkdirSync(path.dirname(this.storagePath), { recursive: true });
     const tmp = `${this.storagePath}.${process.pid}.${Date.now()}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf-8');
     fs.renameSync(tmp, this.storagePath);
+    return true;
   }
 }
 
@@ -431,6 +481,8 @@ export abstract class BaseStore implements LearnProtocol {
   protected _entries: Map<string, LearnEntry> = new Map();
   protected _wasUpdated: boolean = false;
   private _store: JSONStore;
+  /** Each entry as it was last read or written, to tell what another program changed since. */
+  private _seen: Map<string, string> = new Map();
 
   constructor(options: BaseStoreOptions = {}) {
     this.userId = options.userId || 'default';
@@ -484,13 +536,35 @@ export abstract class BaseStore implements LearnProtocol {
   protected _load(): void {
     const data = this._store.load();
     this._entries = new Map(Object.entries(data).map(([k, v]) => [k, LearnEntry.fromDict(v as Record<string, any>)]));
+    this._see(data);
+  }
+
+  private _see(data: Record<string, any>): void {
+    this._seen = new Map(Object.entries(data).map(([k, v]) => [k, JSON.stringify(v)]));
+  }
+
+  /** Take over what other programs changed, then `change` and save, while none of them does. */
+  private _edit<R>(change: () => R): R {
+    return this._store.exclusive(() => {
+      const data = this._store.load();
+      for (const id of this._seen.keys()) if (!(id in data)) this._entries.delete(id);
+      for (const [id, saved] of Object.entries(data)) {
+        if (JSON.stringify(saved) === this._seen.get(id)) continue;
+        const entry = LearnEntry.fromDict(saved);
+        const known = this._entries.get(id);
+        if (known) Object.assign(known, entry);
+        else this._entries.set(id, entry);
+      }
+      this._see(data);
+      return change();
+    });
   }
 
   /** stores.py:135-137 */
   protected _save(): void {
     const data: Record<string, LearnEntryData> = {};
     for (const [k, v] of this._entries) data[k] = v.toDict();
-    this._store.save(data);
+    if (this._store.save(data)) this._see(data);
   }
 
   /**
@@ -499,6 +573,10 @@ export abstract class BaseStore implements LearnProtocol {
    * instead of creating a duplicate; supplied metadata is merged into it.
    */
   add(content: string, metadata?: Record<string, any> | null): LearnEntry {
+    return this._store.exclusive(() => this._add(content, metadata));
+  }
+
+  private _add(content: string, metadata?: Record<string, any> | null): LearnEntry {
     // Re-read on-disk state first so a concurrent writer is not clobbered (stores.py:145-148).
     this._load();
     const normalized = content.trim().toLowerCase();
@@ -530,11 +608,13 @@ export abstract class BaseStore implements LearnProtocol {
   protected _touch(entries: LearnEntry[]): void {
     if (entries.length === 0) return;
     const now = utcNow();
-    for (const entry of entries) {
-      entry.useCount += 1;
-      entry.lastUsed = now;
-    }
-    this._save();
+    this._edit(() => {
+      for (const entry of entries) {
+        entry.useCount += 1;
+        entry.lastUsed = now;
+      }
+      this._save();
+    });
     this._wasUpdated = true;
   }
 
@@ -566,32 +646,37 @@ export abstract class BaseStore implements LearnProtocol {
 
   /** stores.py:215-226 */
   update(entryId: string, content: string, metadata?: Record<string, any> | null): LearnEntry | null {
-    const entry = this._entries.get(entryId);
-    if (!entry) return null;
-    entry.content = content;
-    if (metadata && Object.keys(metadata).length > 0) Object.assign(entry.metadata, metadata);
-    entry.updatedAt = utcNow();
-    this._save();
-    this._wasUpdated = true;
-    return entry;
+    return this._edit(() => {
+      const entry = this._entries.get(entryId);
+      if (!entry) return null;
+      entry.content = content;
+      if (metadata && Object.keys(metadata).length > 0) Object.assign(entry.metadata, metadata);
+      entry.updatedAt = utcNow();
+      this._save();
+      this._wasUpdated = true;
+      return entry;
+    });
   }
 
   /** stores.py:228-235 */
   delete(entryId: string): boolean {
-    if (!this._entries.has(entryId)) return false;
-    this._entries.delete(entryId);
-    this._save();
-    this._wasUpdated = true;
-    return true;
+    return this._edit(() => {
+      if (!this._entries.delete(entryId)) return false;
+      this._save();
+      this._wasUpdated = true;
+      return true;
+    });
   }
 
   /** stores.py:237-243 */
   clear(): number {
-    const count = this._entries.size;
-    this._entries = new Map();
-    this._save();
-    this._wasUpdated = true;
-    return count;
+    return this._edit(() => {
+      const count = this._entries.size;
+      this._entries = new Map();
+      this._save();
+      this._wasUpdated = true;
+      return count;
+    });
   }
 
   /** Recoverable archive sidecar, `<store>.archive.json` (stores.py:245-247). */
@@ -642,6 +727,13 @@ export abstract class BaseStore implements LearnProtocol {
    */
   prune(save: boolean = true, protectId: string | null = null): number {
     if (this.maxEntries <= 0 && this.retentionDays <= 0) return 0;
+    if (save) {
+      return this._edit(() => {
+        const count = this.prune(false, protectId);
+        if (count > 0) this._save();
+        return count;
+      });
+    }
 
     const now = new Date();
     const evicted: LearnEntry[] = [];
@@ -681,7 +773,6 @@ export abstract class BaseStore implements LearnProtocol {
         return 0;
       }
       this._wasUpdated = true;
-      if (save) this._save();
     }
     return evicted.length;
   }

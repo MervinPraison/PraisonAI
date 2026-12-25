@@ -10,6 +10,7 @@ const FAMILIES: readonly [RegExp, string][] = [
   [/^command-/, 'cohere'],
   [/^deepseek-/, 'deepseek'],
   [/^llama-|groq/, 'groq'],
+  [/^grok-/, 'xai'],
 ];
 
 /** The provider that a name without one, such as `mistral-large-latest`, means. */

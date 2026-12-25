@@ -6,6 +6,7 @@
 
 import { randomUUID } from '../utils/uuid';
 import { optionalImport } from '../utils/optional-import';
+import { setHidden } from '../utils/hidden';
 
 /**
  * Transport message
@@ -50,10 +51,12 @@ export class WebSocketTransport implements MCPTransport {
     private messageHandler?: (message: TransportMessage) => void;
     private errorHandler?: (error: Error) => void;
     private pendingRequests: Map<string, { resolve: Function; reject: Function }>;
+    private declare readonly apiKey?: string;
 
-    constructor(url: string) {
+    constructor(url: string, apiKey?: string) {
         this.url = url;
         this.pendingRequests = new Map();
+        setHidden(this, { apiKey, ws: null });
     }
 
     isConnected(): boolean {
@@ -67,7 +70,7 @@ export class WebSocketTransport implements MCPTransport {
         const wsModule: any = await optionalImport('ws', () => import('ws'), { neededBy: 'The MCP WebSocket transport' });
         const WebSocket = wsModule.default;
 
-        const socket = new WebSocket(this.url);
+        const socket = new WebSocket(this.url, this.apiKey ? { headers: { Authorization: `Bearer ${this.apiKey}` } } : undefined);
         this.ws = socket;
 
         await new Promise<void>((resolve, reject) => {
@@ -129,6 +132,11 @@ export class WebSocketTransport implements MCPTransport {
     async send(message: TransportMessage): Promise<TransportMessage> {
         if (!this.connected || !this.ws) {
             throw new Error('Not connected');
+        }
+        // Neither a notification nor an answer to the server gets an answer.
+        if (!message.method || (message.id === undefined && message.method.startsWith('notifications/'))) {
+            this.ws.send(JSON.stringify(message));
+            return undefined as unknown as TransportMessage;
         }
 
         const id = message.id ?? randomUUID();
@@ -328,7 +336,7 @@ export function createTransport(
 ): MCPTransport {
     switch (type) {
         case 'websocket':
-            return new WebSocketTransport(url);
+            return new WebSocketTransport(url, options?.apiKey);
         case 'sse':
             return new SSETransport(url, options?.apiKey);
         case 'http-stream':

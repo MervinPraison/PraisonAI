@@ -7,6 +7,7 @@
 import type { Message } from './types';
 import { requireAISDK } from './load-ai-sdk';
 import { resolveModel } from './models';
+import { toAISDKSchema } from '../llm/providers/ai-sdk/adapter';
 import { Logger } from '../utils/logger';
 
 export interface GenerateObjectOptions<T = unknown> {
@@ -79,6 +80,16 @@ export interface StreamObjectResult<T = unknown> {
   toTextStreamResponse(options?: { headers?: Record<string, string> }): Response;
 }
 
+/** Whether every object in a JSON Schema names all its fields as required and allows no others. */
+const isStrict = (schema: any): boolean => !schema || typeof schema !== 'object' || (Object.values(schema).every(isStrict)
+  && (!schema.properties || (schema.additionalProperties === false && Object.keys(schema.properties).every((name) => schema.required?.includes(name)))));
+
+/** The schema in the form `ai` takes. OpenAI refuses a plain one that is not strict, unless told that it is not. */
+function schemaFor(given: any, sdk: any): object {
+  const schema = toAISDKSchema(given, sdk);
+  return { schema, ...(schema !== given && !isStrict(given) ? { providerOptions: { openai: { strictJsonSchema: false } } } : {}) };
+}
+
 /**
  * Generate a structured object using a language model.
  * 
@@ -123,7 +134,7 @@ export async function generateObject<T = unknown>(
 
   const result = await sdk.generateObject({
     model,
-    schema: options.schema,
+    ...schemaFor(options.schema, sdk),
     schemaName: options.schemaName,
     schemaDescription: options.schemaDescription,
     mode: options.mode,
@@ -180,7 +191,7 @@ export async function streamObject<T = unknown>(
 
   const result = sdk.streamObject({
     model,
-    schema: options.schema,
+    ...schemaFor(options.schema, sdk),
     schemaName: options.schemaName,
     schemaDescription: options.schemaDescription,
     mode: options.mode,

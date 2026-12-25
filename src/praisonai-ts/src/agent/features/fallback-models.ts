@@ -11,20 +11,30 @@ import type { Agent } from '../simple';
 /** What belongs to the model an agent talks to. */
 const MODEL_FIELDS = [
   'llm', '_llmService', 'auth', '_apiKey', '_baseURL', '_fetch', '_plainFetch', '_modelObject', '_backend', '_backendPromise',
-  '_backendSource', '_useAISDKBackend', '_fetchWrapped',
+  '_backendSource', '_useAISDKBackend', '_fetchWrapped', '_home', '_authPromise',
 ];
+
+/** What the caller gave the agent for one provider, kept while the agent asks another. */
+export interface Home { providers: string[]; apiKey?: string; baseURL?: string; auth?: string; fetch?: typeof fetch }
 
 /** A server of the caller's own is named only by its address: a plain model name stays on it. */
 const providerOf = (model: string, baseURL?: string): string =>
   (baseURL && !model.includes('/') ? 'openai' : parseModelString(model).providerId);
 
-/** `agent` now asks `model`. The key, the address and the headers stay only with the same provider. */
+/** `agent` now asks `model`. The key, the address and the headers are only for the provider they were given for. */
 export function pointAtModel(agent: Agent, model: string): void {
   if (typeof model !== 'string' || !model.trim()) throw new TypeError('The model must be a name, such as "gpt-6-luna" or "anthropic/claude-sonnet-5-5".');
-  const same = !agent['_modelObject'] && providerOf(agent['llm'], agent['_baseURL']) === providerOf(model, agent['_baseURL']);
-  setHidden(agent, { _apiKey: same ? agent['_apiKey'] : undefined, _plainFetch: same ? agent['_plainFetch'] : agent['_ownFetch'] });
-  agent['_baseURL'] = same ? agent['_baseURL'] : undefined;
-  if (!same) (agent as { auth?: string }).auth = undefined;
+  const now: Home = {
+    // The client that serves `meta-llama/Llama-3.3-70B` on the caller's own server is the one for `openai`.
+    providers: [providerOf(agent['llm'], agent['_baseURL']), ...(agent['_backend']?.providerId === 'openai' ? ['openai'] : [])],
+    apiKey: agent['_apiKey'], baseURL: agent['_baseURL'], auth: agent.auth, fetch: agent['_plainFetch'],
+  };
+  const home = agent['_home'] ?? now;
+  const next = [now, home].find(({ providers, baseURL }) => providers.includes(providerOf(model, baseURL)))
+    ?? { providers: [], fetch: agent['_ownFetch'] };
+  setHidden(agent, { _apiKey: next.apiKey, _plainFetch: next.fetch, _home: next === home ? undefined : home });
+  agent['_baseURL'] = next.baseURL;
+  (agent as { auth?: string }).auth = next.auth;
   agent['_modelObject'] = undefined;
   agent['_backendSource'] = 'legacy';
   agent['wrapFetch']();

@@ -59,6 +59,7 @@ import type { AgentOSProtocol } from './protocols';
 import type { AgentOSConfig } from './config';
 import { AGENTOS_BIND, DEFAULT_AGENTOS_CONFIG, mergeConfig } from './config';
 import { FOREIGN_PAGE, isFromForeignPage, requireBindToken, tokenMatches } from '../utils/bind-guard';
+import { redactError } from '../observability/redact';
 import type { AgentSessions } from './agent-sessions';
 import { corsHeaders, errorText, HttpError, MAX_BODY_BYTES, sseEvent, streamResponse, toNodeHandler } from '../utils/web-server';
 import { separateRun } from '../workflows/loop-scope';
@@ -281,7 +282,7 @@ export class AgentOS implements AgentOSProtocol {
             // A model provider's error has a status too, which is not about this request.
             const own = error instanceof HttpError || error instanceof URIError || error?.expose;
             const status = own ? Number(error.status) || 400 : 500;
-            if (status >= 500) console.error('AgentOS error:', error);
+            if (status >= 500) console.error('AgentOS error:', redactError(error));
             res.status(status).json({ error: errorText(error) });
         });
 
@@ -478,7 +479,7 @@ export class AgentOS implements AgentOSProtocol {
         } catch (error: any) {
             if (gone.aborted) return;
             const problem = this._timedOut(deadline) ?? error;
-            console.error('Chat error:', problem);
+            console.error('Chat error:', redactError(problem));
             yield sseEvent({ error: errorText(problem) });
         } finally {
             link.unlink();

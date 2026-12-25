@@ -199,11 +199,11 @@ export class GitManager {
    * Get recent commits
    */
   async getLog(limit: number = 10): Promise<GitCommit[]> {
-    const format = '%H|%h|%an|%ae|%aI|%s';
+    const format = '%H%x1f%h%x1f%an%x1f%ae%x1f%aI%x1f%s';
     const output = await this.exec(['log', `-${limit}`, `--format=${format}`]);
     
     return output.split('\n').filter(Boolean).map(line => {
-      const [hash, shortHash, author, email, date, message] = line.split('|');
+      const [hash, shortHash, author, email, date, message] = line.split('\x1f');
       return {
         hash,
         shortHash,

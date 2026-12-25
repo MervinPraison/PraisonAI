@@ -201,6 +201,56 @@ steps:
     expect(startMock.mock.calls[2][0]).toContain('about A-out and A-out');
   });
 
+  describe('--parallel', () => {
+    const answers = () => JSON.parse(String(logSpy.mock.calls.at(-1)[0]));
+    const prompts = () => startMock.mock.calls.map(([prompt]) => prompt);
+
+    it('starts a step when the steps it depends on are done, and gives it their answers', async () => {
+      let running = 0;
+      let most = 0;
+      startMock.mockImplementation(async (prompt: string) => {
+        most = Math.max(most, ++running);
+        await new Promise((done) => setTimeout(done, 10));
+        running--;
+        return prompt === 'Classify' ? 'It is a bug' : `did ${prompt}`;
+      });
+      const code = await run(writeWorkflow(`variables: { result: green }
+steps:
+  - { name: three, task: Escalate, condition: "{{one}} contains bug", depends_on: [one] }
+  - { name: one, task: Classify }
+  - { name: free, task: 'Free {{result}}' }
+  - { name: two, task: "Explain {{one}}" }
+  - { name: bare, task: Bare, condition: "one contains zebra" }
+  - { name: last, task: "Sum up {{previous_output}}" }
+`), { parallel: true });
+      expect(code).toBe(0);
+      expect(prompts().slice(0, 2)).toEqual(['Classify', 'Free green']);
+      expect(prompts()).toEqual(expect.arrayContaining(['It is a bug\n\nEscalate', 'Explain It is a bug']));
+      expect(prompts().at(-1)).toMatch(/^did It is a bug\n\nEscalate\n\nIt is a bug\n\ndid Free green\n\ndid Explain It is a bug\n\nSum up did Explain It is a bug$/);
+      expect(Object.entries<any>(answers().data.results).map(([name, { status }]) => [name, status])).toEqual([
+        ['three', 'completed'], ['one', 'completed'], ['free', 'completed'], ['two', 'completed'], ['bare', 'skipped'], ['last', 'completed'],
+      ]);
+      expect(most).toBeGreaterThan(1);
+    });
+
+    it('does not ask a step whose dependency failed, and carries on with the others', async () => {
+      startMock.mockImplementation(async (prompt: string) => { if (prompt === 'bad') throw new Error('no answer'); return 'ok'; });
+      const code = await run(writeWorkflow(
+        'steps:\n  - { name: a, task: bad }\n  - { name: b, task: next, depends_on: [a] }\n  - { name: c, task: after, depends_on: [b] }\n  - { name: d, task: other }\n'), { parallel: true });
+      expect(code).not.toBe(0);
+      expect(prompts()).toEqual(['bad', 'other']);
+      expect(answers().error.message).toBe('1 of 4 step(s) failed: a: no answer');
+      expect(Object.keys(answers().error.details.results)).toEqual(['a', 'd']);
+    });
+
+    it('refuses steps that wait for each other', async () => {
+      const code = await run(writeWorkflow('steps:\n  - { name: a, task: x, depends_on: [b] }\n  - { name: b, task: y, depends_on: [a] }\n  - { name: c, task: z }\n'), { parallel: true });
+      expect(code).not.toBe(0);
+      expect(answers().error.message).toMatch(/wait for each other.*: a, b$/);
+      expect(Agent).not.toHaveBeenCalled();
+    });
+  });
+
   it('rejects a dependency on a step that is not there', async () => {
     const code = await run(writeWorkflow('steps:\n  - name: a\n    task: first\n    depends_on: [b]\n'));
     expect(code).not.toBe(0);

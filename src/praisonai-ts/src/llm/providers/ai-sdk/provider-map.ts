@@ -196,7 +196,7 @@ export async function createAISDKProvider(
   if (!providerInfo) {
     throw new AISDKError(
       `Provider '${providerId}' is not supported. ` +
-      `Supported providers: ${listSupportedProviders().join(', ')}`,
+      `Supported providers: ${listSupportedProviders().join(', ')}. ${getInstallHint(resolved)}`,
       'PROVIDER_NOT_FOUND',
       false
     );
@@ -222,8 +222,9 @@ export async function createAISDKProvider(
         return createOpenAICompatible({ ...settings, name: resolved });
       } catch (error) {
         // Earlier releases used this package (AI SDK 4 only, Ollama's own protocol).
-        // A variable, so bundlers do not try to resolve it.
-        const legacyPackage = 'ollama-ai-provider';
+        // Put together, so that no bundler resolves it: Vite's dev server read a plain
+        // constant, and then loaded no provider at all.
+        const legacyPackage = ['ollama', 'ai', 'provider'].join('-');
         const legacy = resolved === 'ollama' ? await import(/* webpackIgnore: true */ /* turbopackIgnore: true */ /* @vite-ignore */ legacyPackage).catch(() => null) : null;
         if (!legacy) throw error;
         return legacy.createOllama({ ...settings, baseURL: settings.baseURL.replace(/\/v\d+$/, '/api') });
@@ -320,7 +321,8 @@ export function getInstallHint(providerId: string): string {
   const resolved = resolveProviderAlias(providerId.toLowerCase());
   const info = AISDK_PROVIDERS[resolved];
   if (!info) {
-    return 'Check the provider name, or add your own with registerProvider().';
+    return 'Check the provider name, or add your own with registerProvider(). ' +
+      "For a model on a server of your own, set its baseURL and write 'openai/' before the name.";
   }
   if (UNPUBLISHED_PROVIDER_PACKAGES.has(info.package)) {
     return `'${info.package}' is not on npm. If the service is OpenAI-compatible, pass its baseURL and the model name ` +
@@ -345,7 +347,7 @@ function findProviderFactory(providerModule: any, providerId: string): ProviderF
 
 /** AWS profiles, SSO and roles, as the AWS SDK finds them. The provider package knows only keys. */
 async function awsSignIn(): Promise<unknown> {
-  const packageName = '@aws-sdk/credential-providers';
+  const packageName = ['@aws-sdk', 'credential-providers'].join('/'); // Not for a bundler to resolve.
   try {
     const aws = await import(/* webpackIgnore: true */ /* turbopackIgnore: true */ /* @vite-ignore */ packageName);
     return aws.fromNodeProviderChain();

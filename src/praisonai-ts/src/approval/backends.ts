@@ -23,6 +23,7 @@
 
 import { randomUUID } from 'crypto';
 import * as fs from 'fs';
+import { stableStringify } from '../agent/features/autonomy';
 import { ApprovalManager, askInTurn, getApprovalManager, printable, type ApprovalHandler, type ToolApprovalRequest } from '../ai/tool-approval';
 import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
 import { Logger } from '../utils/logger';
@@ -883,7 +884,8 @@ function backendHandler(slot: () => BackendSlot): ApprovalHandler {
     // One backend's yes is not the next one's.
     if (answeredBy !== backend) remembered = new WeakMap();
     answeredBy = backend;
-    if (remembered.get(owner)?.some((entry) => entry.rest === rest && coversTarget(entry, target))) return true;
+    if (remembered.get(owner)?.some((entry) => entry.rest === rest && coversTarget(entry, target)
+      && (entry.args === undefined || entry.args === stableStringify(asked.arguments)))) return true;
 
     const decision = await backend.requestApproval(asked);
     const { approved, modifiedArgs, feedback, scope, scopePattern } = decision;
@@ -897,7 +899,11 @@ function backendHandler(slot: () => BackendSlot): ApprovalHandler {
       const args = modifiedArgs && Object.keys(modifiedArgs).length > 0 ? modifiedArgs : asked.arguments;
       const allowed = buildPermissionTarget(asked.toolName, args);
       const pattern = scope === 'always' && scopePattern ? scopePattern : allowed;
-      const entry = { text: pattern, isPattern: pattern !== allowed, rest: unnamedArguments(allowed, args) };
+      const entry: RememberedTarget = { text: pattern, isPattern: pattern !== allowed, rest: unnamedArguments(allowed, args) };
+      // An entry does not name such a change, so it would also let through what was not approved.
+      if (!entry.isPattern && argumentsBeside(allowed, args) !== argumentsBeside(allowed, asked.arguments)) {
+        entry.args = stableStringify(args);
+      }
       remembered.set(owner, [...(remembered.get(owner) ?? []), entry]);
     }
     return approved;
@@ -910,6 +916,15 @@ interface RememberedTarget {
   isPattern: boolean;
   /** The other arguments that say where the call acts. */
   rest: string;
+  /** All arguments, when only a call with exactly these was approved. */
+  args?: string;
+}
+
+/** The arguments that no entry for `target` names, such as the text to write. */
+function argumentsBeside(target: string, args: Record<string, unknown>): string {
+  if (target.startsWith('tool:')) return stableStringify(args);
+  const named = new Set([...COMMAND_KEYS, ...PATH_KEYS, ...PLACE_KEYS]);
+  return stableStringify(Object.fromEntries(Object.entries(args).filter(([key]) => !named.has(key))));
 }
 
 /**

@@ -51,13 +51,15 @@ export interface ManagedRuntimeDefaults {
  * A place that can run a tool call (Python's `ToolPlace` / `SharedCompute`
  * adapters). `runTool` receives the tool name, its parsed arguments and the
  * local implementation, and returns the result — a local place just calls it.
+ * `tool` is the tool object, when the agent was given one.
  */
 export interface ToolPlaceLike {
   readonly placeName: string;
   runTool(
     toolName: string,
     args: Record<string, unknown>,
-    localImplementation: () => Promise<unknown>
+    localImplementation: () => Promise<unknown>,
+    tool?: object
   ): Promise<unknown>;
 }
 
@@ -95,10 +97,10 @@ function builtinToolPlace(placeName: 'local' | 'docker' | 'daytona' | 'e2b' | 'm
     setCommand(toolName: string, command: string): void {
       commands[toolName] = command;
     },
-    async runTool(toolName: string, args: Record<string, unknown>, localImplementation: () => Promise<unknown>): Promise<unknown> {
+    async runTool(toolName: string, args: Record<string, unknown>, localImplementation: () => Promise<unknown>, tool?: object): Promise<unknown> {
       if (placeName === 'local' && !commands[toolName]) return localImplementation();
       real ??= import('../../compute/tool-place').then((compute) => compute.builtinComputePlace(placeName, commands));
-      return (await real).runTool(toolName, args, localImplementation);
+      return (await real).runTool(toolName, args, localImplementation, tool);
     },
     async shutdown(): Promise<void> {
       await (await real)?.shutdown();
