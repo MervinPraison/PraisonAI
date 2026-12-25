@@ -6,19 +6,10 @@
  */
 
 import type { Message } from './types';
-import { loadOpenAIProvider, requireAISDK } from './load-ai-sdk';
+import { loadGoogleProvider, loadOpenAIProvider, requireAISDK } from './load-ai-sdk';
 import { linkAbortSignal } from '../utils/abort-link';
 import { checkModelObject, checkModelRequest } from '../model-harness/guard';
 import { withDevTools } from './devtools';
-import {
-  fromSDKResult,
-  fromSDKStep,
-  fromSDKStream,
-  fromSDKStreamPart,
-  toSDKPrompt,
-  toSDKStepLimit,
-  toSDKTools,
-} from './sdk-compat';
 
 export interface GenerateTextOptions {
   /** Model to use (e.g., 'gpt-6-luna', 'claude-3-sonnet', 'openai/gpt-6-luna') */
@@ -184,8 +175,7 @@ async function resolveModel(modelString: string) {
         providerModule = await import('@ai-sdk/anthropic');
         return providerModule.anthropic(modelId);
       case 'google':
-        providerModule = await import('@ai-sdk/google');
-        return providerModule.google(modelId);
+        return (await loadGoogleProvider())(modelId);
       default:
         // Try OpenAI-compatible
         return (await loadOpenAIProvider())(modelId);
@@ -236,6 +226,7 @@ async function resolveModel(modelString: string) {
  */
 export async function generateText(options: GenerateTextOptions): Promise<GenerateTextResult> {
   const sdk = await requireAISDK('aiGenerateText');
+  const { fromSDKResult, fromSDKStep, toSDKPrompt, toSDKStepLimit, toSDKTools } = await import('./sdk-compat');
 
   // Handle both string model names and pre-resolved model objects
   const model = typeof options.model === 'string' 
@@ -299,6 +290,7 @@ export async function generateText(options: GenerateTextOptions): Promise<Genera
  */
 export async function streamText(options: StreamTextOptions): Promise<StreamTextResult> {
   const sdk = await requireAISDK('aiStreamText');
+  const { fromSDKResult, fromSDKStep, fromSDKStream, fromSDKStreamPart, toSDKPrompt, toSDKStepLimit, toSDKTools } = await import('./sdk-compat');
 
   // Handle both string model names and pre-resolved model objects
   const model = typeof options.model === 'string' 

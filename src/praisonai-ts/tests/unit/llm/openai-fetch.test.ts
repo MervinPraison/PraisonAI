@@ -196,6 +196,19 @@ it('uses one connection for answers and finished streams, and leaves nothing on 
   expect(remove).toHaveBeenCalledTimes(4);
 });
 
+it('leaves the key out of an error, also when the server quotes it', async () => {
+  const key = 'k-0123456789';
+  for (const answer of [
+    ((req, res) => fail(401, { message: `wrong: ${req.headers.authorization}` })(req, res)) as Handler,
+    ((req, res) => { res.writeHead(400); res.end(`<p>${req.headers.authorization}</p>`); }) as Handler,
+  ]) {
+    handler = answer;
+    const error: any = await createChat(new OpenAIFetchClient({ apiKey: key, baseURL, maxRetries: 0 } as any), { model: 'm', messages: [] } as any).catch((e: Error) => e);
+    expect(error.message).toContain('Bearer [REDACTED]');
+    expect(`${error.message} ${error.stack} ${JSON.stringify(error)}`).not.toContain(key);
+  }
+});
+
 it('BaseLLM sends through a package client that you asked for or supply', async () => {
   handler = json({ choices: [{ message: { content: 'ok' } }] });
   const agents: string[] = [];

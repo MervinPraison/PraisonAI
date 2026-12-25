@@ -64,7 +64,7 @@ export interface AISDKBackendConfig {
   attribution?: AttributionContext;
   /** Telemetry settings */
   telemetry?: AISDKTelemetrySettings;
-  /** Request timeout in milliseconds (default: 60000) */
+  /** Request timeout in milliseconds, for the whole answer (default: 600000, ten minutes) */
   timeout?: number;
   /** Number of retries for retryable errors (default: 2) */
   maxRetries?: number;
@@ -189,7 +189,7 @@ export interface AISDKToolResult {
  * Safe defaults for AI SDK backend
  */
 export const SAFE_DEFAULTS = {
-  timeout: 60000,           // 60s request timeout
+  timeout: 600_000,         // As OpenAI: a long answer or much reasoning takes minutes
   maxRetries: 2,            // Retry on transient failures
   maxOutputTokens: 4096,    // Prevent runaway generation
   redactLogs: true,         // Never log API keys

@@ -2,8 +2,10 @@
  * Anthropic Provider - Implementation for Anthropic Claude API
  */
 
+import { notYetHonoured } from '../../utils/parity-notice';
 import { BaseProvider, CHAT_SO_FAR } from './base';
 import { convertContent } from './image-parts';
+import { claudeReasoning, claudeVersion } from './reasoning';
 import type {
   ProviderConfig,
   GenerateTextOptions,
@@ -22,9 +24,6 @@ import { readEventData } from '../sse';
 import { toolCallInput } from '../tool-arguments';
 import { setHidden } from '../../utils/hidden';
 
-/** Major and minor version of a Claude model id; a date after them is not a version. */
-const CLAUDE_VERSION_RE = /^claude-(?:[a-z]+-)?(\d+)(?:[.-](\d{1,2})(?!\d))?/i;
-
 function bareAnthropicModel(model: string): string {
   return model.split('/').pop() ?? model;
 }
@@ -34,8 +33,8 @@ function bareAnthropicModel(model: string): string {
  * `claude-haiku-5-5`), reject sampling parameters (`temperature`, `top_p`, `top_k`).
  */
 export function anthropicRejectsSamplingParams(model: string): boolean {
-  const [, major, minor = 0] = CLAUDE_VERSION_RE.exec(bareAnthropicModel(model)) ?? [];
-  return Number(major) > 4 || (Number(major) === 4 && Number(minor) >= 7);
+  const [major, minor] = claudeVersion(bareAnthropicModel(model)) ?? [0, 0];
+  return major > 4 || (major === 4 && minor >= 7);
 }
 
 /**
@@ -44,8 +43,8 @@ export function anthropicRejectsSamplingParams(model: string): boolean {
  */
 function anthropicRejectsForcedTools(model: string): boolean {
   const name = bareAnthropicModel(model);
-  const [, major, minor = 0] = CLAUDE_VERSION_RE.exec(name) ?? [];
-  return !/haiku/i.test(name) && (Number(major) > 5 || (Number(major) === 5 && Number(minor) >= 1));
+  const [major, minor] = claudeVersion(name) ?? [0, 0];
+  return !/haiku/i.test(name) && (major > 5 || (major === 5 && minor >= 1));
 }
 
 /** HTTP status for an error sent inside a stream, so it reads like any other API error. */
@@ -76,6 +75,8 @@ export class AnthropicProvider extends BaseProvider {
   readonly providerId = 'anthropic';
   private apiKey!: string;
   private baseUrl: string;
+  /** The thinking before a round of tool calls. Claude wants it back with their results. */
+  private readonly thoughts = new WeakMap<object, unknown[]>();
 
   constructor(modelId: string, config: ProviderConfig = {}) {
     super(modelId, config);
@@ -96,10 +97,13 @@ export class AnthropicProvider extends BaseProvider {
       
       let text = '';
       const toolCalls: ToolCall[] = [];
+      const thoughts: unknown[] = [];
       
       for (const block of data.content || []) {
         if (block.type === 'text') {
           text += block.text;
+        } else if (/^(redacted_)?thinking$/.test(block.type)) {
+          thoughts.push(block);
         } else if (block.type === 'tool_use') {
           toolCalls.push({
             id: block.id,
@@ -112,6 +116,7 @@ export class AnthropicProvider extends BaseProvider {
         }
       }
 
+      this.keepThoughts(toolCalls, thoughts);
       return {
         text,
         toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
@@ -136,6 +141,7 @@ export class AnthropicProvider extends BaseProvider {
         const response = await self.withRetry(() => self.send(body, options.signal), undefined, options.signal);
 
         const toolCalls: ToolCall[] = [];
+        const thoughts: Array<Record<string, any>> = [];
         let currentToolCall: Partial<ToolCall> | null = null;
         let inputTokens = 0;
         let outputTokens: number | undefined;
@@ -172,9 +178,15 @@ export class AnthropicProvider extends BaseProvider {
                 if (currentToolCall) {
                   currentToolCall.function!.arguments += event.delta.partial_json;
                 }
+              } else if (event.delta?.type === 'thinking_delta') {
+                if (thoughts.length) thoughts[thoughts.length - 1].thinking += event.delta.thinking;
+              } else if (event.delta?.type === 'signature_delta') {
+                if (thoughts.length) thoughts[thoughts.length - 1].signature += event.delta.signature;
               }
             } else if (event.type === 'content_block_start') {
-              if (event.content_block?.type === 'tool_use') {
+              if (/^(redacted_)?thinking$/.test(event.content_block?.type)) {
+                thoughts.push({ ...event.content_block, ...(event.content_block.type === 'thinking' ? { thinking: '', signature: '' } : {}) });
+              } else if (event.content_block?.type === 'tool_use') {
                 currentToolCall = {
                   id: event.content_block.id,
                   type: 'function',
@@ -199,6 +211,7 @@ export class AnthropicProvider extends BaseProvider {
               stopReason = event.delta?.stop_reason ?? stopReason;
             } else if (event.type === 'message_stop') {
               finished = true;
+              self.keepThoughts(toolCalls, thoughts);
               yield finalChunk();
             }
           } catch (e) {
@@ -221,10 +234,9 @@ export class AnthropicProvider extends BaseProvider {
     return this.withRetry(async () => {
       const response = await this.send({
         model: this.modelId,
-        max_tokens: options.maxTokens || this.config.maxTokens || 4096,
         system: jsonSystemPrompt,
-        messages: this.formatMessages(messages),
-        ...this.samplingParams(options),
+        ...this.answerParams(options, messages),
+        stop_sequences: options.stop,
         ...this.earlierTools(messages),
       }, options.signal);
 
@@ -264,15 +276,37 @@ export class AnthropicProvider extends BaseProvider {
       ? `Call ${choice.name ? `the \`${choice.name}\` tool` : 'at least one of your tools'} before you answer.` : '';
     return {
       model: this.modelId,
-      max_tokens: options.maxTokens || this.config.maxTokens || 4096,
       system: ask && systemPrompt ? `${systemPrompt}\n\n${ask}` : ask || systemPrompt,
-      messages: this.formatMessages(messages),
-      ...this.samplingParams(options),
+      ...this.answerParams(options, messages, Boolean(choice && choice.type !== 'none' && !ask)),
       tools: options.tools ? this.formatTools(options.tools) : undefined,
       tool_choice: ask ? undefined : choice,
       stop_sequences: options.stop,
       ...(options.tools?.length ? {} : this.earlierTools(messages)),
     };
+  }
+
+  /** The conversation, and how the answer is written: its length, the sampling and the reasoning. */
+  private answerParams(options: GenerateTextOptions | GenerateObjectOptions, messages: Message[], forced = false) {
+    const limit = options.maxTokens || this.config.maxTokens || undefined;
+    const asked = messages.slice(messages.map((msg) => msg.role).lastIndexOf('user') + 1).filter((msg) => msg.tool_calls?.length);
+    const plain = forced || asked.some((msg) => !this.thoughts.has(msg.tool_calls![0]));
+    const { thinking, effort, maxTokens } = claudeReasoning(this.modelId, options.reasoningEffort, limit, plain);
+    const thinks = thinking !== undefined && thinking.type !== 'disabled';
+    for (const name of ['seed', 'frequencyPenalty', 'presencePenalty'] as const) {
+      if (options[name] !== undefined) notYetHonoured('Agent', `llm.${name}`, 'Claude has no such setting, so it is not sent.');
+    }
+    return {
+      max_tokens: maxTokens ?? limit ?? 4096,
+      messages: this.formatMessages(messages, thinks),
+      // A model that thinks takes no sampling parameters.
+      ...(thinks ? {} : this.samplingParams(options)),
+      ...(thinking ? { thinking } : {}),
+      ...(effort ? { output_config: { effort } } : {}),
+    };
+  }
+
+  private keepThoughts(calls: ToolCall[], thoughts: unknown[]): void {
+    if (calls.length > 0 && thoughts.length > 0) this.thoughts.set(calls[0], thoughts);
   }
 
   /** Claude decides by itself (`auto`) when nothing is sent. */
@@ -316,7 +350,7 @@ export class AnthropicProvider extends BaseProvider {
     return { systemPrompt, messages: otherMessages };
   }
 
-  protected formatMessages(messages: Message[]): AnthropicMessage[] {
+  protected formatMessages(messages: Message[], withThoughts = false): AnthropicMessage[] {
     const result: AnthropicMessage[] = [];
     let previousRole: Message['role'] | undefined;
     
@@ -332,7 +366,7 @@ export class AnthropicProvider extends BaseProvider {
           content: msg.content || '',
         });
       } else if (msg.role === 'assistant' && msg.tool_calls) {
-        const content: any[] = [];
+        const content: any[] = withThoughts && msg.tool_calls[0] ? [...this.thoughts.get(msg.tool_calls[0]) ?? []] : [];
         if (msg.content) {
           content.push({ type: 'text', text: msg.content });
         }

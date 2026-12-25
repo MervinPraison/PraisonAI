@@ -7164,6 +7164,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         tools_override=tools,
                     )
 
+                    if result is None:
+                        # ``None`` marks a failed call below; this one succeeded.
+                        from ..tools.result_encoding import EMPTY_TOOL_RESULT
+                        result = EMPTY_TOOL_RESULT
                     results.append(result)
                 except Exception as e:
                     _get_display_functions()['display_error'](f"Error executing tool {function_name}: {e}")
@@ -8120,13 +8124,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                             tool_result, tool_call['id'],
                                             function_name=tool_call['function']['name'],
                                         )
-                                        if isinstance(tool_result, (dict, list, tuple)):
-                                            try:
-                                                tool_content = json.dumps(tool_result)
-                                            except (TypeError, ValueError):
-                                                tool_content = str(tool_result)
-                                        else:
-                                            tool_content = str(tool_result)
+                                        from ..tools.result_encoding import serialize_tool_result
+                                        tool_content = serialize_tool_result(tool_result)
                                         if _pair:
                                             _tool_msg, _followup_msg = _pair
                                             _add_to_round(_tool_msg)

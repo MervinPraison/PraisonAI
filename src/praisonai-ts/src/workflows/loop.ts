@@ -26,7 +26,7 @@
  */
 
 import { randomUUID } from '../utils/uuid';
-import { chatInScope, effectiveWorkers, forkContext, mergeForks, runPool } from './loop-scope';
+import { chatInScope, effectiveWorkers, forkContext, isTeamTask, mergeForks, runPool, valueOf } from './loop-scope';
 import type { WorkflowContext } from './index';
 
 /**
@@ -181,23 +181,31 @@ export class Loop<TStep = any, TItem = any, TOutput = string> {
         context.metadata[this.config.varName] = item;
         context.metadata['loopIndex'] = index;
 
-        // Execute based on step type
-        if (typeof this.step === 'function') {
-            return await this.step(item, context);
+        // Several steps: each is given what the one before it returned.
+        let value: any = item;
+        for (const step of Array.isArray(this.step) ? this.step : [this.step]) {
+            value = await this.executeOne(step, value, context);
         }
+        return value;
+    }
+
+    private async executeOne(step: any, input: any, context: WorkflowContext): Promise<any> {
+        if (typeof step === 'function') {
+            return await step(input, context);
+        }
+        if (isTeamTask(step)) {
+            return (await import('./team-task-step')).runTeamTask(step, input, context);
+        }
+        const text = typeof input === 'string' ? input : JSON.stringify(input);
 
         // If step has a chat method (Agent-like)
-        if (this.step && typeof (this.step as any).chat === 'function') {
-            const prompt = typeof item === 'string'
-                ? item
-                : JSON.stringify(item);
-            return await chatInScope(this.step, prompt, context);
+        if (step && typeof step.chat === 'function') {
+            return await chatInScope(step, text, context);
         }
 
         // If step has an execute method (Task-like)
-        if (this.step && typeof (this.step as any).execute === 'function') {
-            const input = typeof item === 'string' ? item : JSON.stringify(item);
-            return await (this.step as any).execute(input, context);
+        if (step && typeof step.execute === 'function') {
+            return await step.execute(text, context);
         }
 
         throw new Error('Step must be a function, Agent (with chat method), or have execute method');
@@ -267,9 +275,8 @@ function createLoopContext(): WorkflowContext {
         workflowId: randomUUID(),
         stepResults: new Map(),
         metadata: {},
-        get<T>(stepName: string): T | undefined {
-            const result = this.stepResults.get(stepName);
-            return result?.output as T | undefined;
+        get<T>(name: string): T | undefined {
+            return valueOf<T>(this, name);
         },
         set(key: string, value: any): void {
             this.metadata[key] = value;

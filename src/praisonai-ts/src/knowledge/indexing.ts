@@ -716,6 +716,11 @@ export class FileTracker {
     return Object.keys(this.tracked);
   }
 
+  /** Stop tracking a file (helper; not in the Python class). */
+  forget(filepath: string): void {
+    delete this.tracked[filepath];
+  }
+
   /**
    * Save state to file. Port of `save` (indexing.py:421-431).
    * Write failures are swallowed, as in Python.

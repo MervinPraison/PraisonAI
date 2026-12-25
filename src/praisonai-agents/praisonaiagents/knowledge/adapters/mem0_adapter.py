@@ -37,6 +37,8 @@ class Mem0Adapter:
         results = adapter.search("query", user_id="user123")
     """
     
+    merges_entries = True  # add() can update an existing entry instead of adding one
+    
     def __init__(
         self,
         config: Optional[Dict[str, Any]] = None,
@@ -357,6 +359,7 @@ class Mem0Adapter:
                 user_id=user_id,
                 agent_id=agent_id,
                 run_id=run_id,
+                limit=limit,
                 **kwargs,
             )
             return self._normalize_mem0_results(raw_results)

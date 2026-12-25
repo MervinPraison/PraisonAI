@@ -185,10 +185,19 @@ const AGENT_RUNTIME_METHODS: ReadonlyArray<keyof AgentRuntimeProtocol> = [
  * `runtimeVersion` must be strings.
  */
 export function isAgentRuntime(value: unknown): value is AgentRuntimeProtocol {
+  return isAlmostRuntime(value) && missingFromRuntime(value).length === 0;
+}
+
+/** Whether `value` is an object with some of what a runtime has. */
+export function isAlmostRuntime(value: unknown): value is Partial<AgentRuntimeProtocol> {
   if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return false;
-  const candidate = value as Record<string, unknown>;
-  if (typeof candidate.runtimeName !== 'string' || typeof candidate.runtimeVersion !== 'string') {
-    return false;
-  }
-  return AGENT_RUNTIME_METHODS.every((method) => typeof candidate[method] === 'function');
+  return 'runtimeName' in value || AGENT_RUNTIME_METHODS.some((method) => typeof (value as Partial<AgentRuntimeProtocol>)[method] === 'function');
+}
+
+/** The members of {@link AgentRuntimeProtocol} that `runtime` lacks. */
+export function missingFromRuntime(runtime: Partial<AgentRuntimeProtocol>): string[] {
+  return [
+    ...(['runtimeName', 'runtimeVersion'] as const).filter((name) => typeof runtime[name] !== 'string'),
+    ...AGENT_RUNTIME_METHODS.filter((method) => typeof runtime[method] !== 'function').map((method) => `${method}()`),
+  ];
 }

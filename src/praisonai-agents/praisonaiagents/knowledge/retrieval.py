@@ -240,17 +240,17 @@ def merge_adjacent_chunks(
     if not results:
         return results
     
-    # Group by document ID
-    doc_groups: Dict[str, List[RetrievalResult]] = {}
-    for result in results:
-        doc_id = result.doc_id or "unknown"
-        if doc_id not in doc_groups:
-            doc_groups[doc_id] = []
-        doc_groups[doc_id].append(result)
-    
     merged_results = []
+
+    # Group by document ID. A result without one can't be tied to a document,
+    # so it gets a group of its own. 0 is a valid id.
+    doc_groups: Dict[Any, List[RetrievalResult]] = {}
+    for result in results:
+        missing = result.doc_id is None or result.doc_id == ""
+        key = ("", len(doc_groups)) if missing else result.doc_id
+        doc_groups.setdefault(key, []).append(result)
     
-    for doc_id, chunks in doc_groups.items():
+    for chunks in doc_groups.values():
         # Sort by chunk index
         chunks_with_index = [c for c in chunks if c.chunk_index is not None]
         chunks_without_index = [c for c in chunks if c.chunk_index is None]

@@ -1,0 +1,577 @@
+/**
+ * One server for agents and chat bots.
+ *
+ * Clients talk to an agent over a WebSocket and see the answer as it is
+ * written; bots of chat platforms (`praisonai/bots`) run in the same process.
+ *
+ * ```ts
+ * import { WebSocketGateway } from 'praisonai/gateway/server';   // needs: npm install ws
+ * const gateway = new WebSocketGateway({ agents: { helper: agent }, channels: [new Bot('telegram')] });
+ * await gateway.start(); // ws://127.0.0.1:8765/ws
+ * ```
+ *
+ * Python parity: praisonai_bot/gateway/server.py. The frames are the same, so
+ * Python's `GatewayClient` works with this server. Python's operator scopes,
+ * observers, HTTP hooks, approvals and metrics are not part of it.
+ */
+import type { IncomingMessage, Server, ServerResponse } from 'http';
+import type { Socket } from 'net';
+import { isSdkAgent } from '../agent/fork';
+import type { AgentEvent } from '../agent/simple';
+import type { Bot } from '../bots/bot';
+import type { BotAgent } from '../bots/chat-bot';
+import { answerNodeRequest, readRawBody } from '../bots/http';
+import type { PairingStore } from '../bots/pairing';
+import { AgentSessions, type ChatAgent } from '../os/agent-sessions';
+import { isLoopbackHost, requireBindToken, tokenMatches } from '../utils/bind-guard';
+import { setHidden } from '../utils/hidden';
+import { Logger } from '../utils/logger';
+import { optionalImport } from '../utils/optional-import';
+import { randomUUID } from '../utils/uuid';
+import { requestUrl } from '../utils/web-server';
+import { GatewayEventType } from './index';
+
+export const GATEWAY_PROTOCOL_VERSION = 1;
+
+export interface WebSocketGatewayOptions {
+  /** Default: 127.0.0.1. Any other address needs `authToken`. */
+  host?: string;
+  /** Default: 8765. 0 takes a free port. */
+  port?: number;
+  /** Clients send it as `Authorization: Bearer ...` or `?token=...`. Default: `GATEWAY_AUTH_TOKEN`. */
+  authToken?: string;
+  /** Agents by the id clients ask for, or a list that is known by name. */
+  agents?: Record<string, BotAgent> | BotAgent[];
+  /** Bots to run here. One without an agent answers with the first agent. */
+  channels?: Bot[];
+  /** Web pages on other hosts that may connect, such as `https://app.example`. */
+  allowedOrigins?: string[];
+  /** Clients connected at the same time. Default: 1000. */
+  maxConnections?: number;
+  /** Largest message of a client in bytes. Default: 1 MiB. */
+  maxPayload?: number;
+  /** Seconds between heartbeats. Default: 30. */
+  heartbeatInterval?: number;
+  /** Seconds a session is kept after its client left. Default: 3600. */
+  sessionTimeout?: number;
+  /** Where approved chat users are kept. Default: the file the Python gateway uses. */
+  pairingStore?: PairingStore;
+}
+
+type Frame = Record<string, any>;
+interface Turn { content: string; requestId?: string }
+
+interface Client {
+  id: string;
+  socket: any;
+  session?: Session;
+  streaming: boolean;
+  alive: boolean;
+}
+
+interface Session {
+  id: string;
+  agentId: string;
+  client?: Client;
+  /** The last frames, for a client that lost its connection. */
+  events: Frame[];
+  cursor: number;
+  queue: Turn[];
+  turn?: AbortController;
+  requests: Map<string, string>;
+  leftAt: number;
+}
+
+const KEPT_EVENTS = 1000;
+const KEPT_REQUESTS = 1000;
+/** A client that reads slower than this is dropped, or its backlog would fill the memory. */
+const MAX_BUFFERED = 8 * 1024 * 1024;
+const STOP_WORDS = ['/stop', 'stop', '/stop all', '/cancel'];
+const T = GatewayEventType;
+
+export class WebSocketGateway {
+  readonly host: string;
+  private declare readonly options: WebSocketGatewayOptions;
+  private declare readonly token: string | undefined;
+  private readonly agents = new Map<string, BotAgent>();
+  private readonly channels = new Map<string, Bot>();
+  private readonly clients = new Set<Client>();
+  private readonly sessions = new Map<string, Session>();
+  private readonly conversations = new AgentSessions(1000, 'Gateway');
+  private declare server: Server | undefined;
+  private declare sockets: any;
+  private declare beat: ReturnType<typeof setInterval> | undefined;
+  private declare store: PairingStore | undefined;
+  private startedAt = 0;
+
+  constructor(options: WebSocketGatewayOptions = {}) {
+    this.host = options.host ?? '127.0.0.1';
+    setHidden(this, {
+      options, token: options.authToken || process.env.GATEWAY_AUTH_TOKEN, server: undefined, sockets: undefined, beat: undefined,
+      store: options.pairingStore,
+    });
+    const { agents = [] } = options;
+    if (Array.isArray(agents)) agents.forEach((agent) => this.registerAgent(agent));
+    else Object.entries(agents).forEach(([id, agent]) => this.registerAgent(agent, id));
+    options.channels?.forEach((bot) => this.addChannel(bot));
+  }
+
+  // ---- Agents and channels --------------------------------------------------
+
+  /** Make an agent available. Returns the id clients ask for. */
+  registerAgent(agent: BotAgent, id: string = agent.name ?? `agent-${this.agents.size + 1}`): string {
+    if (typeof agent?.chat !== 'function') throw new Error('The gateway needs an agent with a chat() method.');
+    this.agents.set(id, agent);
+    return id;
+  }
+
+  unregisterAgent(id: string): boolean {
+    return this.agents.delete(id);
+  }
+
+  listAgents(): string[] {
+    return [...this.agents.keys()];
+  }
+
+  /** Run a bot here. `agentId` picks its agent; without one the bot keeps its own, or gets the first agent. */
+  addChannel(bot: Bot, agentId?: string): void {
+    if (agentId !== undefined && !this.agents.has(agentId)) throw new Error(`The gateway has no agent '${agentId}'.`);
+    if (agentId !== undefined) bot.setAgent(this.agents.get(agentId)!);
+    this.channels.set(bot.platform, bot);
+  }
+
+  // ---- Running --------------------------------------------------------------
+
+  get isRunning(): boolean {
+    return this.server !== undefined;
+  }
+
+  /** The port in use, also when 0 was asked for. */
+  get port(): number {
+    return (this.server?.address() as { port: number } | null)?.port ?? this.options.port ?? 8765;
+  }
+
+  get url(): string {
+    return `ws://${this.host.includes(':') ? `[${this.host}]` : this.host}:${this.port}/ws`;
+  }
+
+  /** Listen, and start the bots. A bot that cannot start is logged; the gateway runs without it. */
+  async start(): Promise<void> {
+    if (this.server) return;
+    requireBindToken(this.host, this.token, { server: 'The gateway', hint: 'Pass authToken or set GATEWAY_AUTH_TOKEN' });
+    // @ts-ignore - optional dependency
+    const ws: any = await optionalImport('ws', () => import('ws'), { neededBy: 'The gateway' });
+    const { createServer } = await import('http');
+    const Sockets = ws.WebSocketServer ?? ws.default.WebSocketServer;
+    const sockets = new Sockets({ noServer: true, maxPayload: this.options.maxPayload ?? 1024 * 1024 });
+    const server = createServer((req, res) => void this.onRequest(req, res));
+    server.on('upgrade', (req: IncomingMessage, socket: Socket, head: Buffer) => this.onUpgrade(sockets, req, socket, head));
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(this.options.port ?? 8765, this.host, () => {
+        server.removeListener('error', reject);
+        resolve();
+      });
+    });
+    this.server = server;
+    this.sockets = sockets;
+    this.startedAt = Date.now();
+    this.beat = setInterval(() => this.onBeat(), this.heartbeatMs);
+    await Promise.all([...this.channels.values()].map(async (bot) => {
+      if (!bot.hasAgent && this.agents.size) bot.setAgent(this.agents.values().next().value as BotAgent);
+      try {
+        await bot.start({ server: false });
+      } catch (error) {
+        void Logger.error(`Gateway: the ${bot.platform} bot did not start:`, error);
+      }
+    }));
+  }
+
+  /** Cancel running turns, stop the bots and close every connection. */
+  async stop(): Promise<void> {
+    const { server } = this;
+    if (!server) return;
+    this.server = undefined;
+    clearInterval(this.beat);
+    for (const client of this.clients) client.socket.close(1001, 'gateway stopped');
+    for (const session of this.sessions.values()) this.abort(session, true);
+    await Promise.all([...this.channels.values()].map((bot) => bot.stop()));
+    this.sockets.close();
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections?.();
+      for (const client of this.clients) client.socket.terminate();
+    });
+    this.sessions.clear();
+  }
+
+  health(): Record<string, unknown> {
+    return {
+      status: this.isRunning ? 'healthy' : 'stopped',
+      uptime: this.isRunning ? (Date.now() - this.startedAt) / 1000 : 0,
+      agents: this.agents.size,
+      sessions: this.sessions.size,
+      clients: this.clients.size,
+      channels: Object.fromEntries([...this.channels].map(([name, bot]) => [name, { running: bot.isRunning }])),
+    };
+  }
+
+  private get heartbeatMs(): number {
+    return (this.options.heartbeatInterval ?? 30) * 1000;
+  }
+
+  private onBeat(): void {
+    for (const client of this.clients) {
+      if (!client.alive) client.socket.terminate();
+      client.alive = false;
+      client.socket.ping();
+    }
+    const oldest = Date.now() - (this.options.sessionTimeout ?? 3600) * 1000;
+    for (const [id, session] of this.sessions) {
+      if (!session.client && !session.turn && session.leftAt < oldest) this.sessions.delete(id);
+    }
+  }
+
+  // ---- Who may connect --------------------------------------------------------
+
+  private isAuthorized(req: IncomingMessage, url: URL): boolean {
+    if (!this.token) return this.isLocal(req);
+    const bearer = /^Bearer (.+)$/i.exec(req.headers.authorization ?? '')?.[1];
+    return tokenMatches(bearer, this.token) || tokenMatches(url.searchParams.get('token'), this.token);
+  }
+
+  /** Without a token only this machine may connect, and not through a web page that points its name here. */
+  private isLocal(req: IncomingMessage): boolean {
+    try {
+      return isLoopbackHost(new URL(`http://${req.headers.host}`).hostname);
+    } catch {
+      return false;
+    }
+  }
+
+  /** A browser says which page opens the connection; other clients send no Origin. */
+  private isOriginAllowed(req: IncomingMessage): boolean {
+    const { origin } = req.headers;
+    if (!origin || this.options.allowedOrigins?.includes(origin)) return true;
+    try {
+      return new URL(origin).host === req.headers.host;
+    } catch {
+      return false;
+    }
+  }
+
+  // ---- HTTP ---------------------------------------------------------------------
+
+  private async onRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const url = requestUrl(req.url);
+    const send = (status: number, body: unknown) => {
+      res.writeHead(status, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(body));
+    };
+    try {
+      const { pathname } = url;
+      const authorized = this.isAuthorized(req, url) && this.isOriginAllowed(req);
+      if (pathname === '/health') return send(200, authorized ? this.health() : { status: this.health().status });
+      if (pathname === '/live' || pathname === '/ready') return send(200, { status: 'ok' });
+
+      const channel = this.channels.get(pathname.replace(/^\/webhooks\//, ''));
+      if (pathname.startsWith('/webhooks/') && channel?.isRunning) {
+        // The bot checks the signature of the platform itself.
+        const { webhook } = await channel.adapter();
+        return webhook ? await answerNodeRequest(webhook, req, res) : send(404, { error: 'not found' });
+      }
+      if (!authorized) return send(401, { error: 'unauthorized' });
+      if (pathname === '/info') {
+        return send(200, { name: 'praisonai-gateway', protocol: GATEWAY_PROTOCOL_VERSION, agents: this.listAgents(), channels: [...this.channels.keys()] });
+      }
+      if (pathname.startsWith('/api/pairing/')) return await this.onPairing(pathname.slice('/api/pairing/'.length), req, send);
+      send(404, { error: 'not found' });
+    } catch (error) {
+      void Logger.error('Gateway: a request failed:', error);
+      if (!res.headersSent) send(500, { error: 'internal error' });
+    }
+  }
+
+  private async onPairing(action: string, req: IncomingMessage, send: (status: number, body: unknown) => void): Promise<void> {
+    this.store ??= new (await import('../bots/pairing')).PairingStore();
+    if (req.method === 'GET' && action === 'pending') {
+      return send(200, { pending: this.store.listPending().map((p) => ({ channel_type: p.channelType, channel_id: p.channelId, created_at: p.createdAt })) });
+    }
+    if (req.method !== 'POST' || !['approve', 'revoke'].includes(action)) return send(404, { error: 'not found' });
+    // A web page can post a form without asking, but not JSON.
+    if (!/^application\/json/i.test(req.headers['content-type'] ?? '')) return send(415, { error: 'send JSON' });
+    let body: any;
+    try {
+      body = JSON.parse((await readRawBody(req)) ?? '');
+    } catch {
+      return send(400, { error: 'invalid JSON' });
+    }
+    const type = String(body?.channel_type ?? '');
+    const done = action === 'approve'
+      ? (await this.store.approve(type, String(body?.code ?? ''))) !== null
+      : await this.store.revoke(String(body?.channel_id ?? ''), type);
+    send(done ? 200 : 404, done ? { ok: true } : { error: action === 'approve' ? 'invalid or expired code' : 'not paired' });
+  }
+
+  // ---- WebSocket ------------------------------------------------------------------
+
+  private onUpgrade(sockets: any, req: IncomingMessage, socket: Socket, head: Buffer): void {
+    socket.on('error', () => undefined); // Node leaves a client that breaks off here to us.
+    const url = requestUrl(req.url);
+    if (url.pathname !== '/ws') {
+      socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+      return;
+    }
+    const refused = !this.isOriginAllowed(req) ? ['origin_not_allowed', 'This web page may not connect.', 4003, 'do_not_retry']
+      : !this.isAuthorized(req, url) ? ['auth_required', 'A valid token is needed.', 4003, 'reauthenticate']
+        : this.clients.size >= (this.options.maxConnections ?? 1000) ? ['rate_limited', 'Too many connections.', 4008, 'wait_then_retry'] : null;
+    sockets.handleUpgrade(req, socket, head, (connection: any) => {
+      if (refused) {
+        const [code, message, status, next] = refused as [string, string, number, string];
+        connection.on('error', () => undefined);
+        connection.send(JSON.stringify(helloError(code, message, next)));
+        return connection.close(status, message);
+      }
+      this.onConnection(connection);
+    });
+  }
+
+  private onConnection(socket: any): void {
+    const client: Client = { id: randomUUID(), socket, streaming: false, alive: true };
+    this.clients.add(client);
+    socket.on('pong', () => (client.alive = true));
+    socket.on('error', () => undefined); // A close event follows.
+    socket.on('close', () => {
+      this.clients.delete(client);
+      this.leave(client);
+    });
+    socket.on('message', (data: Buffer) => {
+      client.alive = true;
+      let frame: Frame;
+      try {
+        frame = JSON.parse(data.toString());
+        if (frame === null || typeof frame !== 'object') throw new Error();
+      } catch {
+        return this.send(client, { type: 'error', message: 'Invalid JSON' });
+      }
+      try {
+        this.onFrame(client, frame);
+      } catch (error) {
+        void Logger.error('Gateway: a message could not be read:', error);
+        this.send(client, { type: 'error', message: 'Invalid message' });
+      }
+    });
+  }
+
+  private send(client: Client | undefined, frame: Frame): void {
+    if (!client || client.socket.readyState !== 1) return;
+    if (client.socket.bufferedAmount > MAX_BUFFERED) return client.socket.terminate();
+    client.socket.send(JSON.stringify(frame));
+  }
+
+  private onFrame(client: Client, frame: Frame): void {
+    if (frame.type === 'ping') return this.send(client, { type: 'pong' });
+    if (frame.type === 'pong') return;
+    if (frame.type === 'hello' || frame.type === 'join') return this.hello(client, frame);
+    const { session } = client;
+    if (!session) return this.send(client, { type: 'error', message: 'Not joined to any session' });
+    switch (frame.type) {
+      case 'message':
+        return this.onMessage(client, session, frame);
+      case 'abort':
+      case T.MESSAGE_ABORT:
+        return this.sendAborted(client, session, frame.scope === 'session');
+      case 'leave':
+        this.leave(client);
+        return this.send(client, { type: 'left', session_id: session.id });
+      default:
+        return this.send(client, { type: 'error', message: `Unknown message type: ${String(frame.type).slice(0, 100)}` });
+    }
+  }
+
+  /** Python parity: the 'hello' handshake, and the older 'join'. */
+  private hello(client: Client, frame: Frame): void {
+    const old = frame.type === 'join';
+    const refuse = (code: string, message: string, next?: string) =>
+      this.send(client, old ? { type: 'error', code, message } : helloError(code, message, next));
+    const newest = frame.protocol_max ?? frame.protocol?.max ?? 1;
+    const oldest = frame.protocol_min ?? frame.protocol?.min ?? 1;
+    if (newest < 1) return refuse('protocol_unsupported', `Protocol version ${newest} is too old`, 'upgrade_client');
+    if (oldest > GATEWAY_PROTOCOL_VERSION) return refuse('protocol_unsupported', `The server supports protocol ${GATEWAY_PROTOCOL_VERSION}`, 'downgrade_client');
+    const agentId = String(frame.agent_id ?? '');
+    if (!this.agents.has(agentId)) return refuse('agent_not_found', `Agent not found: ${agentId.slice(0, 100)}`, 'do_not_retry');
+
+    const asked = typeof frame.session_id === 'string' && frame.session_id.length <= 256 ? frame.session_id : '';
+    let session = this.sessions.get(asked);
+    if (session && session.agentId !== agentId) {
+      return refuse('auth_unauthorized', 'Session does not belong to the requested agent', 'reauthenticate');
+    }
+    const resumed = session !== undefined;
+    session ??= { id: asked || randomUUID(), agentId, events: [], cursor: 0, queue: [], requests: new Map(), leftAt: 0 };
+    this.sessions.set(session.id, session);
+    if (client.session !== session) this.leave(client);
+    const before = session.client;
+    if (before && before !== client) {
+      // A client that comes back after a dropped connection takes its session over.
+      before.session = undefined;
+      before.socket.close(4000, 'session continued elsewhere');
+    }
+    session.client = client;
+    client.session = session;
+    const wants = frame.capabilities ?? frame.caps;
+    client.streaming = Array.isArray(wants) && wants.includes('streaming');
+
+    const since = Number.isInteger(frame.since) ? frame.since : null;
+    // Whether frames the client missed are no longer kept.
+    const gap = since !== null && since < session.cursor - session.events.length;
+    if (old) {
+      this.send(client, { type: 'joined', session_id: session.id, agent_id: agentId, resumed, cursor: session.cursor });
+    } else {
+      this.send(client, {
+        type: T.HELLO_OK,
+        protocol: Math.min(newest, GATEWAY_PROTOCOL_VERSION),
+        features: {
+          methods: ['message', 'leave', 'abort'],
+          events: [T.MESSAGE, T.ERROR, T.MESSAGE_ABORT,
+            ...(client.streaming ? [T.TOKEN_STREAM, T.TOOL_CALL_STREAM, T.TOOL_RESULT_STREAM, T.RETRY_STREAM, T.STREAM_ERROR, T.STREAM_END] : [])],
+        },
+        policy: { max_payload: this.options.maxPayload ?? 1024 * 1024, max_buffered_bytes: MAX_BUFFERED, heartbeat_ms: this.heartbeatMs },
+        session_id: session.id,
+        resumed,
+        cursor: session.cursor,
+        ...(gap ? { resync_required: true } : {}),
+      });
+    }
+    if (since === null) return;
+    for (const event of session.events) {
+      if (event.cursor <= since) continue;
+      const { type, data = event } = event;
+      this.send(client, { type: 'replay', event: { type, data: { ...data, cursor: event.cursor }, source: agentId, target: client.id } });
+    }
+  }
+
+  private leave(client: Client): void {
+    const { session } = client;
+    client.session = undefined;
+    if (!session || session.client !== client) return;
+    // The turn goes on: its frames are kept for the client's return.
+    session.client = undefined;
+    session.leftAt = Date.now();
+  }
+
+  // ---- Turns ------------------------------------------------------------------------
+
+  /** Send a frame of the session, and keep it for a client that has to connect again. */
+  private deliver(session: Session, frame: Frame): void {
+    const cursor = ++session.cursor;
+    const sent = { ...frame, cursor, seq: cursor };
+    session.events.push(sent);
+    if (session.events.length > KEPT_EVENTS) session.events.shift();
+    this.send(session.client, sent);
+  }
+
+  private onMessage(client: Client, session: Session, frame: Frame): void {
+    const { request_id: requestId } = frame;
+    const content = typeof frame.content === 'string' ? frame.content : JSON.stringify(frame.content ?? '');
+    const id = requestId === undefined || requestId === null ? {} : { request_id: requestId };
+    if (STOP_WORDS.includes(content.trim().toLowerCase())) {
+      return this.sendAborted(client, session, ['/stop all', '/cancel'].includes(content.trim().toLowerCase()));
+    }
+    if ('request_id' in id) {
+      if (typeof requestId !== 'string' || requestId.length > 256) {
+        return this.send(client, { type: 'error', code: 'invalid_request_id', message: 'request_id must be a string of up to 256 characters' });
+      }
+      // A client that is not sure whether its message arrived can send it again.
+      const known = session.requests.get(requestId);
+      if (known !== undefined) {
+        return this.send(client, {
+          type: 'response', session_id: session.id, ...id,
+          ...(known === content ? { status: 'duplicate' } : { status: 'error', reason: 'request-conflict' }),
+        });
+      }
+      session.requests.set(requestId, content);
+      if (session.requests.size > KEPT_REQUESTS) session.requests.delete(session.requests.keys().next().value as string);
+    }
+    const busy = session.turn !== undefined;
+    session.queue.push({ content, requestId });
+    this.send(client, {
+      type: 'response', status: 'accepted', content: busy ? 'Message queued.' : 'Started processing.', session_id: session.id, ...id,
+    });
+    if (!busy) void this.runQueue(session);
+  }
+
+  private async runQueue(session: Session): Promise<void> {
+    for (let next = session.queue.shift(); next; next = session.queue.shift()) {
+      session.turn = new AbortController();
+      const outcome = await this.runTurn(session, next.content, session.turn.signal);
+      this.deliver(session, {
+        type: 'response', status: 'final', content: outcome.content, session_id: session.id,
+        outcome: { status: outcome.status },
+        ...(next.requestId === undefined ? {} : { request_id: next.requestId }),
+      });
+      session.turn = undefined;
+    }
+  }
+
+  private async runTurn(session: Session, content: string, signal: AbortSignal): Promise<{ status: string; content: string }> {
+    const agent = this.agents.get(session.agentId);
+    if (!agent) return { status: 'error', content: 'Agent not available' };
+    try {
+      const text = await this.conversations.run(agent as ChatAgent, session.id, (own) => this.ask(session, own, content, signal));
+      if (!signal.aborted) return { status: 'ok', content: text };
+    } catch (error) {
+      if (!signal.aborted) {
+        // The reason can hold internal detail, so it goes to the log only.
+        void Logger.error(`Gateway: agent '${session.agentId}' failed:`, error);
+        this.stream(session, T.STREAM_ERROR, { error: 'The agent failed.' });
+        return { status: 'error', content: 'The agent could not answer. Please try again.' };
+      }
+    }
+    return { status: 'aborted', content: 'Stopped.' };
+  }
+
+  private async ask(session: Session, agent: any, content: string, signal: AbortSignal): Promise<string> {
+    if (!isSdkAgent(agent)) {
+      const reply = await agent.chat(content);
+      const text = Array.isArray(reply) ? reply[reply.length - 1] : reply;
+      return typeof text === 'string' ? text : JSON.stringify(text ?? '');
+    }
+    let answer = '';
+    for await (const event of agent.streamEvents(content, { signal }) as AsyncIterable<AgentEvent>) {
+      if (event.type === 'text') this.stream(session, T.TOKEN_STREAM, { content: event.delta });
+      if (event.type === 'retry') this.stream(session, T.RETRY_STREAM, { metadata: { reason: event.reason, text: event.text } });
+      if (event.type === 'tool_call') {
+        this.stream(session, T.TOOL_CALL_STREAM, { tool_call: { id: event.callId, name: event.name, arguments: event.args } });
+      }
+      if (event.type === 'tool_result') {
+        this.stream(session, T.TOOL_RESULT_STREAM, { tool_call: { id: event.callId, name: event.name, result: event.output }, metadata: { ok: event.ok } });
+      }
+      if (event.type === 'error') throw event.error;
+      if (event.type === 'finish') answer = event.text;
+    }
+    this.stream(session, T.STREAM_END, {});
+    return answer;
+  }
+
+  private stream(session: Session, type: GatewayEventType, data: Frame): void {
+    if (session.client && !session.client.streaming) return;
+    this.deliver(session, { type, data: { ...data, session_id: session.id }, source: session.agentId });
+  }
+
+  private abort(session: Session, all: boolean): { turn_aborted: boolean; pending_cancelled: number } {
+    const pending = all ? session.queue.splice(0).length : 0;
+    const running = session.turn !== undefined && !session.turn.signal.aborted;
+    session.turn?.abort();
+    return { turn_aborted: running, pending_cancelled: pending };
+  }
+
+  private sendAborted(client: Client, session: Session, all: boolean): void {
+    const result = this.abort(session, all);
+    const type = result.turn_aborted || result.pending_cancelled ? 'aborted' : 'no_active_turn';
+    this.send(client, { type, session_id: session.id, scope: all ? 'session' : 'turn', ...result });
+  }
+}
+
+function helloError(code: string, message: string, next?: string): Frame {
+  return { type: T.HELLO_ERROR, code, message, ...(next ? { next_step: next, next } : {}) };
+}

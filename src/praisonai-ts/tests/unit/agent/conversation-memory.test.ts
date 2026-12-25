@@ -184,7 +184,8 @@ describe('conversation memory', () => {
       });
       if (step === 'model') return;
       it.each(Object.entries(BY_LEAVING))('by %s leaves nothing behind', async (_name, way) => {
-        await nothingKept(await cancelDuring(step, way));
+        // Without retries: with them stream() holds the answer until it is accepted.
+        await nothingKept(await cancelDuring(step, way, true, { maxGuardrailRetries: 0 }));
       });
     });
 

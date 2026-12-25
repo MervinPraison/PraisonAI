@@ -23,6 +23,7 @@ export type {
   AgentTeamStartDictOptions, AgentTeamStartOptionsInput,
 } from './simple';
 export type { AgentTeamRunOptions, AgentTeamStartResultOptions, AgentTeamStreamOptions } from './team';
+export type { TeamUsageMetrics, TeamUsageReport, TeamUsageSummary } from './team-usage';
 export type { TeamEvent, TeamEventSource, TeamResult, TeamTaskResult, TeamRunError } from './team-run';
 
 // AudioAgent - Speech synthesis and transcription
@@ -49,7 +50,7 @@ export type { VisionConfig, VisionAgentConfig, VisionResult } from './vision';
 
 // VideoAgent - Video analysis (Python parity)
 export { VideoAgent, createVideoAgent } from './video';
-export type { VideoConfig, VideoAgentConfig, VideoResult } from './video';
+export type { VideoConfig, VideoAgentConfig, VideoResult, GeneratedVideo, GenerateVideoOptions } from './video';
 
 // EmbeddingAgent - Text embeddings (Python parity)
 export { EmbeddingAgent, createEmbeddingAgent } from './embedding';
@@ -64,6 +65,8 @@ export { DeepResearchAgent, createDeepResearchAgent, Provider } from './research
 export type {
   DeepResearchConfig,
   DeepResearchResponse,
+  ResearchOptions,
+  ResearchMCPServer,
   ResearchResponse,
   Citation,
   ReasoningStep,

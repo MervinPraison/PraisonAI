@@ -363,6 +363,7 @@ def build_argument_parser(in_test_env: bool):
     # Agent Scheduler - for schedule command
     parser.add_argument("--interval", dest="schedule_interval", type=str, help="Schedule interval (e.g., 'hourly', '*/30m', 'daily')")
     parser.add_argument("--schedule-max-retries", dest="schedule_max_retries", type=int, help="Maximum retry attempts for scheduled execution")
+    parser.add_argument("--deliver", dest="schedule_deliver", type=str, help="Chat target for each scheduled result (e.g., 'telegram:123456')")
     parser.add_argument("--timeout", type=int, help="Maximum execution time per run in seconds")
     parser.add_argument('--max-cost', type=float, help='Maximum total cost budget in USD')
     parser.add_argument('--daemon', action='store_true', help=argparse.SUPPRESS)  # Hidden flag for daemon mode

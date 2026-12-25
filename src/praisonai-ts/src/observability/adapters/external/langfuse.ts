@@ -46,7 +46,13 @@ export class LangfuseObservabilityAdapter implements ObservabilityAdapter {
   readonly delivers: boolean = true;
 
   
+  /** Batches that Langfuse did not take, so far. */
+  failedDeliveries = 0;
+  private reported = 0;
+
   private client: any;
+  /** What has to be done before anything is sent. */
+  private missing = 'install the SDK with: npm install langfuse';
   private memory: MemoryObservabilityAdapter;
   private config!: ObservabilityToolConfig;
   private traces: Map<string, any> = new Map();
@@ -58,15 +64,26 @@ export class LangfuseObservabilityAdapter implements ObservabilityAdapter {
   }
   
   async initialize(): Promise<void> {
+    const secretKey = this.config.apiKey || process.env.LANGFUSE_SECRET_KEY;
+    const publicKey = process.env.LANGFUSE_PUBLIC_KEY;
+    if (!secretKey || !publicKey) {
+      // The SDK makes a client without keys too, which then sends nothing.
+      const missing = [!publicKey && 'LANGFUSE_PUBLIC_KEY', !secretKey && 'LANGFUSE_SECRET_KEY'].filter(Boolean).join(' and ');
+      this.missing = `set ${missing}`;
+      console.warn(`[OBSERVABILITY] The "langfuse" adapter sends nothing yet: ${this.missing}. Traces are held in memory only.`);
+      return;
+    }
     try {
       // Dynamic import for optional dependency
       const langfuseModule = await optionalImport<any>('langfuse', () => import('langfuse' as string));
       const Langfuse = langfuseModule.Langfuse || langfuseModule.default;
       this.client = new Langfuse({
-        secretKey: this.config.apiKey || process.env.LANGFUSE_SECRET_KEY,
-        publicKey: process.env.LANGFUSE_PUBLIC_KEY,
-        baseUrl: this.config.baseUrl || process.env.LANGFUSE_HOST,
+        secretKey,
+        publicKey,
+        baseUrl: this.config.baseUrl || process.env.LANGFUSE_HOST || process.env.LANGFUSE_BASE_URL,
       });
+      // A batch that failed comes as an error object, other warnings as text.
+      this.client.on?.('warning', (warning: unknown) => { if (warning instanceof Error) this.failedDeliveries++; });
     } catch (error) {
       console.warn('Langfuse SDK not available, falling back to memory adapter');
       this.client = null;
@@ -227,13 +244,17 @@ export class LangfuseObservabilityAdapter implements ObservabilityAdapter {
       await this.client.flushAsync();
       // The client sends a full batch by itself, and `flushAsync()` does not wait for one that is under way.
       await Promise.all(Object.values(this.client.pendingIngestionPromises ?? {}));
+      const failed = this.failedDeliveries - this.reported;
+      this.reported = this.failedDeliveries;
+      if (failed > 0) {
+        console.warn(`[OBSERVABILITY] ${failed} batch(es) of traces were NOT delivered to langfuse. Check the keys, LANGFUSE_HOST and the network.`);
+      }
       return;
     }
     // No client means nothing was ever sent. Resolving quietly here would
     // promise a delivery that did not happen.
     console.warn(
-      '[OBSERVABILITY] flush() on the "langfuse" adapter delivered nothing: the langfuse SDK is not ' +
-        'available, so no client was created. Install it with: npm install langfuse'
+      `[OBSERVABILITY] flush() on the "langfuse" adapter delivered nothing: no client was created; ${this.missing}.`
     );
   }
 }

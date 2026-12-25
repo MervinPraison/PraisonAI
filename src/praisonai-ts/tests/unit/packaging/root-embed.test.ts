@@ -113,4 +113,12 @@ describe('embedding functions from the package root', () => {
     expect(folder.embed).toBe(root.embed);
     expect(folder.embeddings).toBe(root.embeddings);
   });
+
+  it.each([
+    ['text-embedding-3-large', 3072], ['openai/text-embedding-3-small', 1536], ['google/gemini-embedding-2', 3072],
+    ['gemini-embedding-001', 3072], ['mistral/mistral-embed', 1024], ['voyage-4', 1024], ['voyage-3-lite', 512],
+    ['ollama/nomic-embed-text:v1.5', 768], ['all-MiniLM-L6-v2', 384], ['nobody-knows', 1536],
+  ])('getDimensions(%s) is %d', (name, size) => {
+    expect(root.getDimensions(name)).toBe(size);
+  });
 });

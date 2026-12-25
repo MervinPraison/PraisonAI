@@ -1,4 +1,5 @@
 /** Reading `text/event-stream` responses. */
+import { Logger } from '../utils/logger';
 
 /** The bytes of a response body; leaving early closes the connection. */
 function readBytes(body: any): AsyncIterable<Uint8Array> {
@@ -44,10 +45,22 @@ class LineReader {
   }
 }
 
+let toldAboutFetch = false;
+
+/** React Native's own `fetch` gives an answer as a whole, without a body to read from. */
+async function wholeText(response: Response): Promise<string> {
+  const text = await response.text?.();
+  if (!text) throw new Error('No response body. In React Native, pass `fetch` from "expo/fetch" to stream.');
+  if (!toldAboutFetch) {
+    toldAboutFetch = true;
+    await Logger.warn('This `fetch` cannot stream, so answers arrive in one piece. In React Native, pass `fetch` from "expo/fetch" to stream.');
+  }
+  return text;
+}
+
 /** The lines of a response, as many at a time as arrive together. They end with `\n`, `\r\n` or `\r`. */
 export async function* readLines(response: Response): AsyncGenerator<string[], void, undefined> {
-  // The usual cause: React Native's own fetch cannot stream, while the one of `expo/fetch` can.
-  if (!response.body) throw new Error('No response body. In React Native, pass `fetch` from "expo/fetch" to stream.');
+  if (!response.body) return yield (await wholeText(response)).split(/\r\n?|\n/);
   const decoder = new TextDecoder();
   const reader = new LineReader();
   let held = '';

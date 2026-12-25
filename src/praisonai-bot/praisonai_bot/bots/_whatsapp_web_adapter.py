@@ -39,6 +39,12 @@ def jid_text(jid: Any) -> str:
     return f"{user}@{server}" if user else server
 
 
+def undump_jid(text: str) -> str:
+    """The ``user@server`` of a JID field dump, which older versions stored; else ``text``."""
+    dump = re.search(r'User:\s*"([^"]+)".*Server:\s*"([^"]+)"', text, re.DOTALL)
+    return "@".join(dump.groups()) if dump else text
+
+
 class WhatsAppWebAdapter:
     """Adapter wrapping neonize's async WhatsApp Web client.
 
@@ -302,11 +308,7 @@ class WhatsAppWebAdapter:
     @staticmethod
     def _normalize_jid(phone_or_jid: str) -> str:
         """Normalize a phone number to WhatsApp JID format."""
-        jid = phone_or_jid.strip()
-        # Older versions stored the field dump of a JID in schedules and queues.
-        dump = re.search(r'User:\s*"([^"]+)".*Server:\s*"([^"]+)"', jid, re.DOTALL)
-        if dump:
-            return "@".join(dump.groups())
+        jid = undump_jid(phone_or_jid.strip())
         if "@" in jid:
             return jid
         # Remove + prefix and non-digits

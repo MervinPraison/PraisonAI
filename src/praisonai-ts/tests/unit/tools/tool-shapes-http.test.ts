@@ -258,6 +258,8 @@ describe('MCP tools', () => {
     jest.spyOn(client, 'callTool').mockImplementation(async (_name, args: any) => ({ content: [{ type: 'text', text: `sum ${args.a + args.b}` }] }) as any);
     expectAdd(await run(await client.getToolsAsAISDK(), 'add', { a: 1, b: 2 }));
     expect(() => new Agent({ instructions: 'x', tools: [client] })).toThrow('pass `await client.getToolsAsAISDK()`');
+    const listed = await client.listTools();
+    expect(() => new Agent({ instructions: 'x', tools: listed })).toThrow('pass `await client.getToolsAsAISDK()`');
   });
 });
 

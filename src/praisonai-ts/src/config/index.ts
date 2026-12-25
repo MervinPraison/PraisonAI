@@ -11,6 +11,8 @@
  */
 
 import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
+import type { BaseVectorStore } from '../integrations/vector/base';
+import type { BaseReranker } from '../knowledge/reranker';
 
 // ============================================================================
 // Enums (Python parity)
@@ -34,6 +36,7 @@ export enum MemoryBackend {
  * Python parity: praisonaiagents/config/feature_configs.py
  */
 export enum ChunkingStrategy {
+  RECURSIVE = 'recursive',
   FIXED = 'fixed',
   SEMANTIC = 'semantic',
   SENTENCE = 'sentence',
@@ -141,12 +144,42 @@ export interface LearnConfig {
  * Python parity: praisonaiagents/config/feature_configs.py
  */
 export interface KnowledgeConfig {
+  /** Files, folders and web addresses, or texts. */
   sources?: string[];
+  /**
+   * Where documents are saved: "sqlite", "chroma", "qdrant", "pinecone", "weaviate" or a registered
+   * name, alone or with its settings (`{ provider: 'qdrant', url, collectionName }`), or a vector
+   * store object. Left out: in the memory of this program.
+   */
+  vectorStore?: string | BaseVectorStore | { provider: string; config?: Record<string, any>; [setting: string]: any };
+  /** Embedding provider, such as "openai" or "ollama", and its settings: `{ model, apiKey, baseUrl }`. */
+  embedder?: string;
+  embedderConfig?: Record<string, any>;
+  /** Rank what was found again, by the words of the question or with `rerankModel`. */
   rerank?: boolean;
+  /** For example "cohere/rerank-v3.5", or a chat model, which is asked about each text. Turns `rerank` on. */
+  rerankModel?: string;
+  /** Your own reranker. */
+  reranker?: BaseReranker;
+  /** How many texts the agent gets (default 5). `topK` is the same. */
+  retrievalK?: number;
   topK?: number;
+  /** Least score of a text that is used (default 0: any). */
+  retrievalThreshold?: number;
+  /** False: look things up only in `agent.query()` and `agent.retrieve()`, not on every turn (default true). */
+  autoRetrieve?: boolean;
+  /** A graph from `createGraphRAG()`, alone: the same as `knowledge: graph`. */
+  graphRag?: { search(query: string): unknown };
+  /** More settings for `Knowledge`, under their Python names. */
+  config?: Record<string, any>;
+  /** `recursive` (default when a chunk option is set), `fixed`, `sentence`, `paragraph` or `semantic`. */
   chunkingStrategy?: ChunkingStrategy | string;
+  /** Characters in a chunk (default 512). */
   chunkSize?: number;
+  /** Characters repeated between chunks (default 50). */
   chunkOverlap?: number;
+  /** The same as one object: `{ type: 'semantic', chunkSize: 512 }`. Python's `chunk_size` works too. */
+  chunker?: { type?: string; chunkSize?: number; chunkOverlap?: number; [key: string]: any };
 }
 
 /**
@@ -215,6 +248,14 @@ export interface OutputConfig {
   simpleOutput?: boolean;
   jsonOutput?: boolean;
   showParameters?: boolean;
+  /** Numbered steps in plain words, one for each tool call. */
+  editorOutput?: boolean;
+  /** Save every finished answer to this file, inside the project folder. */
+  outputFile?: string;
+  /** Layout the model is asked to give its answer. */
+  template?: string;
+  /** Longest tool result kept, in bytes. `toolConfig.outputLimit` wins. */
+  toolOutputLimit?: number;
 }
 
 /**
@@ -368,6 +409,7 @@ export interface MultiAgentOutputConfig {
 export const MEMORY_PRESETS: Record<string, Partial<MemoryConfig>> = {
   file: { backend: MemoryBackend.FILE },
   sqlite: { backend: MemoryBackend.SQLITE },
+  chroma: { backend: 'chroma' },
   redis: { backend: MemoryBackend.REDIS },
   postgres: { backend: MemoryBackend.POSTGRES },
   postgresql: { backend: MemoryBackend.POSTGRES },
@@ -456,6 +498,14 @@ export const OUTPUT_PRESETS: Record<string, Partial<OutputConfig>> = {
     reasoningSteps: false,
     actionsTrace: true,
     jsonOutput: true,
+  },
+  editor: {
+    verbose: false,
+    markdown: false,
+    stream: false,
+    metrics: false,
+    reasoningSteps: false,
+    editorOutput: true,
   },
   plain: {
     verbose: false,

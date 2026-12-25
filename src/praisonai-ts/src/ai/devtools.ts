@@ -220,11 +220,12 @@ export function getDevToolsUrl(): string | null {
 // ============================================================================
 
 /**
- * Create middleware that logs to DevTools.
+ * Create middleware that logs to DevTools, for `wrapLanguageModel()` of the AI SDK.
  * 
  * @example
  * ```typescript
- * const model = wrapModel(openai('gpt-6-luna'), createDevToolsMiddleware());
+ * import { wrapLanguageModel } from 'ai';
+ * const model = wrapLanguageModel({ model: openai('gpt-6-luna'), middleware: createDevToolsMiddleware() });
  * ```
  */
 export function createDevToolsMiddleware(): any {

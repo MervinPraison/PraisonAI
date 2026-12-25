@@ -2,7 +2,7 @@
  * Telemetry command - Usage monitoring and analytics
  */
 
-import { getTelemetry } from '../../telemetry';
+import { countsUsage, telemetryOptedOut } from '../../telemetry/switch';
 import { outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
 import { exitWithError, handleCommandError } from '../output/errors';
@@ -54,9 +54,11 @@ export async function execute(args: string[], options: TelemetryOptions): Promis
  * a command cannot switch it for the others. Say what it is, and how to change it.
  */
 async function reportSwitch(wanted: boolean, outputFormat: string): Promise<void> {
-  if (getTelemetry().isEnabled() !== wanted) {
+  if (countsUsage() !== wanted) {
     await exitWithError(outputFormat, wanted
-      ? 'Telemetry is turned off by the environment. Remove PRAISONAI_TELEMETRY_DISABLED, PRAISONAI_DISABLE_TELEMETRY and DO_NOT_TRACK to turn it on.'
+      ? telemetryOptedOut()
+        ? 'Telemetry is turned off by the environment. Remove PRAISONAI_TELEMETRY_DISABLED, PRAISONAI_DISABLE_TELEMETRY, PRAISONAI_PERFORMANCE_DISABLED and DO_NOT_TRACK to turn it on.'
+        : 'This command cannot turn telemetry on for other programs. Set PRAISONAI_TELEMETRY_ENABLED=true in your environment, or use new Agent({ telemetry: true }).'
       : 'This command cannot turn telemetry off for other programs. Set PRAISONAI_TELEMETRY_DISABLED=true in your environment.');
   }
   if (outputFormat === 'json') outputJson(formatSuccess({ enabled: wanted }));
@@ -64,28 +66,29 @@ async function reportSwitch(wanted: boolean, outputFormat: string): Promise<void
 }
 
 async function showStatus(outputFormat: string): Promise<void> {
-  const telemetry = getTelemetry();
-  
+  const enabled = countsUsage();
+
   if (outputFormat === 'json') {
     outputJson(formatSuccess({
-      enabled: telemetry.isEnabled()
+      enabled
     }));
   } else {
     await pretty.heading('Telemetry Status');
-    await pretty.plain(`Enabled: ${telemetry.isEnabled() ? 'Yes' : 'No'}`);
+    await pretty.plain(`Enabled: ${enabled ? 'Yes' : 'No'}`);
+    await pretty.plain('Counts stay in the program that runs the agents, unless it gives an endpoint.');
   }
 }
 
 async function exportTelemetry(outputFormat: string): Promise<void> {
-  const telemetry = getTelemetry();
-  
+  const enabled = countsUsage();
+
   if (outputFormat === 'json') {
     outputJson(formatSuccess({
-      enabled: telemetry.isEnabled(),
+      enabled,
       exportedAt: new Date().toISOString()
     }));
   } else {
-    await pretty.plain(`Telemetry enabled: ${telemetry.isEnabled()}`);
+    await pretty.plain(`Telemetry enabled: ${enabled}`);
   }
 }
 

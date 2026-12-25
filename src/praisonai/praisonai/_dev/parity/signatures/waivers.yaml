@@ -45,13 +45,6 @@ waivers:
       and `Handoff` on a None-named Python agent raises AttributeError), and TS exposes no name-keyed
       lookup like Python's `AgentTeam.get_agent_details`. The one place the random name used to reach
       the model -- the handoff tool name -- is now sanitised by `defaultHandoffToolName`.
-  Agent.__init__.output:
-    owner: praisonai-ts
-    reason: 'Genuine divergence, newly visible: Python''s output=None resolves the silent preset (verbose,
-      markdown and stream all false) while TypeScript defaults markdown and stream to true and verbose
-      to PRAISON_VERBOSE. Aligning them changes default behaviour for every existing caller, so it needs
-      a product decision, not a quiet edit. Flattened rows were never compared until the comparator was
-      fixed, which is why this sat unseen.'
   Agent.__init__.role:
     owner: praisonai-ts
     reason: Same value, resolved at a different moment. TS now stores `config.role || 'Assistant'` in
@@ -64,11 +57,6 @@ waivers:
       scope for this key): the accepted DOMAIN differs -- TS implements `process: "parallel"` with Promise.all,
       which Python rejects with a ValueError, and TS validates nothing, so a typo runs sequentially instead
       of raising.'
-  AgentTeam.__init__.manager_model:
-    owner: praisonai-ts
-    reason: Python-only spelling of manager_llm (D-10), added so the manager model is named like
-      model=. TS already has `managerLlm`, the parity of manager_llm; a `managerModel` alias can follow
-      if TS adopts the same naming.
   GoalEngineer.__init__.auto_decompose:
     owner: praisonai-ts
     reason: The constructor only overrides `autoDecompose` when it is supplied; the default lives on GoalConfig,
