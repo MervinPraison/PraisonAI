@@ -11,8 +11,9 @@
 
 import { outputJson, formatError } from '../output/json';
 import * as pretty from '../output/pretty';
-import { ERROR_CODES } from '../output/errors';
+import { ERROR_CODES, exitWithError } from '../output/errors';
 import { FALLBACK_DEFAULT_MODEL } from '../../llm/default-model';
+import type { LLMProvider } from '../../llm/providers/types';
 import { nodeRequire } from '../../utils/node-require';
 
 export interface BenchmarkOptions {
@@ -81,6 +82,16 @@ export async function execute(args: string[], options: BenchmarkOptions): Promis
   const subcommand = args[0] || 'run';
   const outputFormat = options.json ? 'json' : (options.output || 'pretty');
 
+  const { backend } = options;
+  if (backend !== undefined && !['ai-sdk', 'native', 'both'].includes(backend)) {
+    await exitWithError(outputFormat, `Unknown backend: ${backend}. Use ai-sdk, native or both.`, {
+      code: ERROR_CODES.INVALID_ARGS, exitCode: EXIT_CODES.INVALID_ARGS,
+    });
+  }
+  if (backend !== undefined && ['import', 'memory'].includes(subcommand)) {
+    console.error(`--backend has no effect on benchmark ${subcommand}, which calls no model.`);
+  }
+
   switch (subcommand) {
     case 'run':
       await runAllBenchmarks(args.slice(1), options, outputFormat);
@@ -134,11 +145,9 @@ async function runAllBenchmarks(args: string[], options: BenchmarkOptions, outpu
   
   // Latency benchmark (mock mode unless --real)
   if (options.real) {
-    const latencyResult = await measureLatency(iterations, true);
-    results.push(latencyResult);
+    results.push(...await measureEach(options, (backend) => measureLatency(iterations, true, backend)));
   } else {
-    const latencyResult = await measureLatency(iterations, false);
-    results.push(latencyResult);
+    results.push(...await measureEach(options, (backend) => measureLatency(iterations, false, backend)));
   }
   
   const report: BenchmarkReport = {
@@ -229,12 +238,12 @@ async function latencyBenchmark(args: string[], options: BenchmarkOptions, outpu
     console.log('');
   }
   
-  const result = await measureLatency(iterations, useReal);
+  const results = await measureEach(options, (backend) => measureLatency(iterations, useReal, backend));
   
   if (outputFormat === 'json') {
-    outputJson(formatBenchmarkSuccess({ result }));
+    outputJson(formatBenchmarkSuccess(results.length === 1 ? { result: results[0] } : { results }));
   } else {
-    printBenchmarkTable([result]);
+    printBenchmarkTable(results);
     if (!useReal) {
       console.log('');
       await pretty.info('Use --real flag to measure with real API calls');
@@ -268,12 +277,12 @@ async function streamingBenchmark(args: string[], options: BenchmarkOptions, out
     return;
   }
   
-  const result = await measureStreaming(iterations);
+  const results = await measureEach(options, (backend) => measureStreaming(iterations, backend));
   
   if (outputFormat === 'json') {
-    outputJson(formatBenchmarkSuccess({ result }));
+    outputJson(formatBenchmarkSuccess(results.length === 1 ? { result: results[0] } : { results }));
   } else {
-    printBenchmarkTable([result]);
+    printBenchmarkTable(results);
   }
 }
 
@@ -303,16 +312,38 @@ async function embeddingBenchmark(args: string[], options: BenchmarkOptions, out
     return;
   }
   
-  const result = await measureEmbedding(iterations);
+  const results = await measureEach(options, (backend) => measureEmbedding(iterations, backend));
   
   if (outputFormat === 'json') {
-    outputJson(formatBenchmarkSuccess({ result }));
+    outputJson(formatBenchmarkSuccess(results.length === 1 ? { result: results[0] } : { results }));
   } else {
-    printBenchmarkTable([result]);
+    printBenchmarkTable(results);
   }
 }
 
 // Measurement functions
+
+type Backend = 'ai-sdk' | 'native';
+
+/** One result, or with `--backend` one for each client named there. */
+async function measureEach(
+  { backend }: BenchmarkOptions, measure: (backend?: Backend) => Promise<BenchmarkResult>
+): Promise<BenchmarkResult[]> {
+  if (backend === undefined) return [await measure()];
+  const results: BenchmarkResult[] = [];
+  for (const one of backend === 'both' ? ['native', 'ai-sdk'] as const : [backend]) {
+    const result = await measure(one);
+    results.push({ ...result, name: `${result.name} ${one}` });
+  }
+  return results;
+}
+
+/** The model for an Agent that must use `backend`; without one the Agent chooses. */
+async function modelOn(backend?: Backend): Promise<{ llm?: LLMProvider }> {
+  if (!backend) return {};
+  const { getDefaultModel, resolveBackend } = await import('../../llm/backend-resolver');
+  return { llm: (await resolveBackend(getDefaultModel(), { backend })).provider };
+}
 
 /** Time to import `entry` in a new process: in this one most of it is loaded already. */
 async function measureImport(name: string, entry: string | undefined, iterations: number): Promise<BenchmarkResult> {
@@ -370,7 +401,7 @@ async function measureMemory(iterations: number): Promise<BenchmarkResult> {
   };
 }
 
-async function measureLatency(iterations: number, useReal: boolean): Promise<BenchmarkResult> {
+async function measureLatency(iterations: number, useReal: boolean, backend?: Backend): Promise<BenchmarkResult> {
   const times: number[] = [];
   
   if (useReal) {
@@ -380,14 +411,11 @@ async function measureLatency(iterations: number, useReal: boolean): Promise<Ben
       const agent = new Agent({ 
         instructions: 'Say "OK" and nothing else.',
         stream: false,
+        ...await modelOn(backend),
       });
       
       const start = performance.now();
-      try {
-        await agent.chat('Hi');
-      } catch {
-        // API error, skip
-      }
+      await agent.chat('Hi');
       const end = performance.now();
       times.push(end - start);
     }
@@ -397,7 +425,7 @@ async function measureLatency(iterations: number, useReal: boolean): Promise<Ben
       const start = performance.now();
       // Simulate backend resolution
       const { resolveBackend } = await import('../../llm/backend-resolver');
-      await resolveBackend(`openai/${FALLBACK_DEFAULT_MODEL}`);
+      await resolveBackend(`openai/${FALLBACK_DEFAULT_MODEL}`, { backend });
       const end = performance.now();
       times.push(end - start);
     }
@@ -412,7 +440,7 @@ async function measureLatency(iterations: number, useReal: boolean): Promise<Ben
   };
 }
 
-async function measureStreaming(iterations: number): Promise<BenchmarkResult> {
+async function measureStreaming(iterations: number, backend?: Backend): Promise<BenchmarkResult> {
   const throughputs: number[] = [];
   
   const { Agent } = await import('../../agent/simple');
@@ -421,19 +449,13 @@ async function measureStreaming(iterations: number): Promise<BenchmarkResult> {
     const agent = new Agent({ 
       instructions: 'Count from 1 to 20.',
       stream: true,
+      ...await modelOn(backend),
     });
     
-    let tokenCount = 0;
     const start = performance.now();
-    
-    try {
-      // Note: This is a simplified measurement
-      const response = await agent.chat('Count');
-      tokenCount = response.split(/\s+/).length;
-    } catch {
-      // API error
-    }
-    
+    // Note: This is a simplified measurement
+    const response = await agent.chat('Count');
+    const tokenCount = response.split(/\s+/).length;
     const end = performance.now();
     const duration = (end - start) / 1000; // seconds
     throughputs.push(tokenCount / duration);
@@ -448,7 +470,7 @@ async function measureStreaming(iterations: number): Promise<BenchmarkResult> {
   };
 }
 
-async function measureEmbedding(iterations: number): Promise<BenchmarkResult> {
+async function measureEmbedding(iterations: number, backend?: Backend): Promise<BenchmarkResult> {
   const throughputs: number[] = [];
   
   const { embedMany } = await import('../../llm/embeddings');
@@ -458,13 +480,7 @@ async function measureEmbedding(iterations: number): Promise<BenchmarkResult> {
   
   for (let i = 0; i < iterations; i++) {
     const start = performance.now();
-    
-    try {
-      await embedMany(texts);
-    } catch {
-      // API error
-    }
-    
+    await embedMany(texts, { backend });
     const end = performance.now();
     const duration = (end - start) / 1000; // seconds
     throughputs.push(texts.length / duration);
@@ -480,21 +496,23 @@ async function measureEmbedding(iterations: number): Promise<BenchmarkResult> {
 }
 
 function printBenchmarkTable(results: BenchmarkResult[]): void {
+  const nameWidth = Math.max(30, ...results.map((r) => r.name.length + 1));
+  const line = '─'.repeat(nameWidth + 50);
   console.log('Benchmark Results');
-  console.log('─'.repeat(80));
+  console.log(line);
   console.log(
-    'Name'.padEnd(30) +
+    'Name'.padEnd(nameWidth) +
     'Mean'.padStart(10) +
     'Min'.padStart(10) +
     'Max'.padStart(10) +
     'P95'.padStart(10) +
     'Unit'.padStart(10)
   );
-  console.log('─'.repeat(80));
+  console.log(line);
   
   for (const r of results) {
     console.log(
-      r.name.padEnd(30) +
+      r.name.padEnd(nameWidth) +
       r.mean.toFixed(2).padStart(10) +
       r.min.toFixed(2).padStart(10) +
       r.max.toFixed(2).padStart(10) +
@@ -503,5 +521,5 @@ function printBenchmarkTable(results: BenchmarkResult[]): void {
     );
   }
   
-  console.log('─'.repeat(80));
+  console.log(line);
 }

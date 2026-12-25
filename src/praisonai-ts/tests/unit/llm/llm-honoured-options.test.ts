@@ -477,6 +477,13 @@ describe('auth', () => {
     expect(mockCreate).not.toHaveBeenCalled();
   });
 
+  it.each([{}, { apiKey: '' }, { headers: { 'x-app': 'a' } }])('refuses a named provider without an apiKey: %j', async (found) => {
+    registerAuthProvider('claude-code', () => found);
+    const llm = new BaseLLM({ model: 'claude-sonnet-4', apiKey: 'sk-config', auth: 'claude-code' });
+    await expect(llm.generate('hello')).rejects.toThrow(/auth provider "claude-code" returned no apiKey/);
+    expect(sent).toEqual([]);
+  });
+
   it('validates the resolved shape', async () => {
     await expect(resolveAuth(() => 'nope' as any)).rejects.toThrow(/must resolve to an object/);
     await expect(resolveAuth({ apiKey: 42 as any })).rejects.toThrow(/apiKey must be a string/);

@@ -6,6 +6,8 @@
 import type { StopReason } from '../simple';
 import { stopReasonFor } from '../finish-reason';
 import { Logger } from '../../utils/logger';
+import { stableStringify } from './autonomy';
+import { isReadTool } from './tool-round';
 
 type ToolChoice = 'auto' | 'none' | 'required' | { type: 'function'; function: { name: string } };
 
@@ -22,26 +24,48 @@ const REPEATING =
 /** Python `LoopGuardConfig.no_progress_halt`. */
 const MAX_REPEATS = 8;
 
-/** Ends a run whose model repeats one call and keeps getting one result. One per turn. */
+/**
+ * Ends a run whose model repeats one call and keeps getting one result. One per turn.
+ * As in Python, a tool that only reads, or that fails, also repeats itself when only
+ * its arguments change. A write that says "ok" to other arguments does not.
+ */
 export class RepeatGuard {
   /** Set once the model has to answer without tools. */
   stopped = false;
-  private call = '';
+  private tool = '';
+  private args: unknown;
   private result = '';
   private runs = 0;
   private begun = 0;
 
-  private static key = (toolCall: any): string => `${toolCall.function.name}:${toolCall.function.arguments}`;
+  /** The arguments in one order of keys. */
+  private static plain(json: unknown): string {
+    try {
+      return stableStringify(typeof json === 'string' ? JSON.parse(json) : json);
+    } catch {
+      return String(json);
+    }
+  }
+
+  /** Whether the call is the last one again; `sameArgs` when it is so to the letter. */
+  private repeats(tool: string, args: unknown): { again: boolean; sameArgs: boolean } {
+    if (tool !== this.tool) return { sameArgs: false, again: false };
+    const sameArgs = args === this.args || RepeatGuard.plain(args) === RepeatGuard.plain(this.args);
+    return { sameArgs, again: sameArgs || isReadTool(tool) || this.result.startsWith('Error: ') };
+  }
 
   /** The message that replaces this call when it would be one repeat too many. */
   refuse(toolCall: any): string | undefined {
-    if (RepeatGuard.key(toolCall) !== this.call) return undefined;
+    const tool = toolCall.function.name;
+    const { again, sameArgs } = this.repeats(tool, toolCall.function.arguments);
+    if (!again) return undefined;
     // Calls of the same round have no result yet. They count once the call is known to repeat.
     const repeats = this.runs + (this.runs > 1 ? this.begun : 0) + 1;
     this.begun++;
-    if (repeats < MAX_REPEATS) return undefined;
+    // New arguments get one more try.
+    if (repeats < MAX_REPEATS + (sameArgs ? 0 : 1)) return undefined;
     this.stopped = true;
-    return `Error: "${toolCall.function.name}" was called ${repeats} times with the same arguments and the same result. ` +
+    return `Error: "${tool}" was called ${repeats} times with ${sameArgs ? 'the same arguments and ' : ''}the same result. ` +
       'It was not run again. Answer with what you already know.';
   }
 
@@ -49,10 +73,12 @@ export class RepeatGuard {
   record(toolCalls: readonly any[], answers: ReadonlyArray<{ content: string }>): void {
     this.begun = 0;
     toolCalls.forEach((toolCall, i) => {
-      const call = RepeatGuard.key(toolCall);
+      const tool = toolCall.function.name;
+      const args = toolCall.function.arguments;
       const result = answers[i].content;
-      this.runs = call === this.call && result === this.result ? this.runs + 1 : 1;
-      this.call = call;
+      this.runs = this.repeats(tool, args).again && result === this.result ? this.runs + 1 : 1;
+      this.tool = tool;
+      this.args = args;
       this.result = result;
     });
   }

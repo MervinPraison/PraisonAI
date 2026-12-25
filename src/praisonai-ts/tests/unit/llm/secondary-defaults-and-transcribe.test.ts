@@ -85,7 +85,7 @@ describe('secondary runtime defaults use FALLBACK_DEFAULT_MODEL (gpt-6-luna)', (
     const agents = (parser as any).convertRolesToAgents({
       writer: { role: 'Writer', goal: 'Write', llm: { temperature: 0.2 } },
     });
-    expect(agents.writer.llm).toBe('gpt-6-luna');
+    expect(agents.writer.llm).toEqual({ model: 'gpt-6-luna', temperature: 0.2 });
   });
 
   it('config get_default and getDefaultProvider default to gpt-6-luna', () => {
@@ -109,13 +109,16 @@ describe('secondary runtime defaults use FALLBACK_DEFAULT_MODEL (gpt-6-luna)', (
 describe('transcription defaults migrate whisper-1 -> gpt-transcribe and tts-1 -> gpt-audio-1.5 while keeping the metadata of the old models', () => {
   const originalFetch = global.fetch;
   const savedApiKey = process.env.OPENAI_API_KEY;
+  const savedBaseURL = process.env.OPENAI_BASE_URL;
 
   beforeEach(() => {
     process.env.OPENAI_API_KEY = 'test-key';
+    delete process.env.OPENAI_BASE_URL;
   });
 
   afterEach(() => {
     global.fetch = originalFetch;
+    if (savedBaseURL !== undefined) process.env.OPENAI_BASE_URL = savedBaseURL;
     if (savedApiKey === undefined) delete process.env.OPENAI_API_KEY;
     else process.env.OPENAI_API_KEY = savedApiKey;
   });

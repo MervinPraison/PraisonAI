@@ -27,8 +27,9 @@ describe('the planner uses the credentials of its agent', () => {
     });
     await agent.start('build it');
     expect(fromEnv.requests).toHaveLength(0);
-    expect(own.requests.map((r) => r.headers.authorization)).toEqual(['Bearer agent-key', 'Bearer agent-key']);
-    expect(seen).toHaveLength(2);
+    // The plan, its two steps and the report.
+    expect(own.requests.map((r) => r.headers.authorization)).toEqual(Array(4).fill('Bearer agent-key'));
+    expect(seen).toHaveLength(4);
     expect(agent.lastPlan?.steps).toHaveLength(2);
   });
 
@@ -46,7 +47,7 @@ describe('the planner uses the credentials of its agent', () => {
     });
     await agent.start('build it');
     expect(fromEnv.requests.map((r) => r.headers.authorization)).toEqual(['Bearer planner-key']);
-    expect(own.requests).toHaveLength(1);
+    expect(own.requests).toHaveLength(3);
   });
 
   it('never sends a key to another provider', () => {

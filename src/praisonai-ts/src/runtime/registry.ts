@@ -273,7 +273,7 @@ function entryFromMetadata(runtimeId: string, metadata: Record<string, unknown>)
 
 /** Minimal surface of the agent the builtin runtime drives. */
 export interface RuntimeAgentLike {
-  chat(prompt: string): Promise<string>;
+  chat(prompt: string, previousResult?: string, signal?: AbortSignal): Promise<string>;
   model?: unknown;
   llm?: unknown;
   id?: unknown;
@@ -346,7 +346,7 @@ export class PraisonAIRuntime implements AgentRuntimeProtocol {
   async runTurn(prompt: string, options: RunTurnOptions = {}): Promise<RuntimeResult> {
     try {
       const agent = await this.agentFactory(this.buildAgentConfig(options));
-      const result = await agent.chat(prompt);
+      const result = await (options.signal ? agent.chat(prompt, undefined, options.signal as AbortSignal) : agent.chat(prompt));
       const metadata: Record<string, unknown> = {
         model: agent.model ?? agent.llm ?? null,
         agent_id: agent.agentId ?? agent.id ?? null,

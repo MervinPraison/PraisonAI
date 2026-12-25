@@ -59,7 +59,7 @@ describe('AgentTeam.__init__ parity', () => {
       output: 'normal',
       execution: { maxIter: 3 },
       hooks: {},
-      autonomy: 'full',
+      autonomy: 'suggest',
       knowledge: ['doc.md'],
       guardrails: 'polite',
       web: true,

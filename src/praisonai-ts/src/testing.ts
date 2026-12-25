@@ -82,7 +82,7 @@ const NOT_RUN = [
   /^Error: Tool call "[^"]+" was (blocked|denied) by /,
   /^Error: Tool approval denied for: /,
   /^\{"error":"Tool '[^']+' was blocked by an input guardrail: /,
-  /^Error: "[^"]+" was called \d+ times with the same arguments and the same result\. It was not run again\./,
+  /^Error: "[^"]+" was called \d+ times with (?:the same arguments and )?the same result\. It was not run again\./,
   /^Error: Doom loop detected: /,
   /^Error: Tool call limit reached /,
   /^Error: Invalid arguments for tool /,

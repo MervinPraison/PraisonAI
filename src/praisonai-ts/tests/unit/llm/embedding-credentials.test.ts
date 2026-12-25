@@ -49,6 +49,8 @@ describe('embedding apiKey and baseUrl', () => {
     Object.assign(process.env, {
       OPENAI_API_KEY: 'env-key', OPENAI_BASE_URL: fromEnv.url, GOOGLE_GENERATIVE_AI_API_KEY: 'env-google-key',
     });
+    delete process.env.MISTRAL_API_KEY;
+    delete process.env.VOYAGE_API_KEY;
   });
   afterEach(async () => {
     process.env = { ...saved };
@@ -109,14 +111,13 @@ describe('embedding apiKey and baseUrl', () => {
     await expect(embedMany(['a'], { provider: 'google', baseUrl: named.url, maxRetries: 0 })).rejects.toThrow('Bad Request');
     expect(named.requests.map((r) => r.headers.authorization)).toEqual([undefined, undefined]);
     await expect(embed('a', { provider: 'google', apiKey: 'my-key', backend: 'native' })).rejects.toThrow(/google/);
-    await expect(embed('a', { model: 'voyage-3', apiKey: 'my-key' })).rejects.toThrow();
     expect(fromEnv.requests).toHaveLength(0);
   });
 
   describe.each(['auto', 'native', 'ai-sdk'] as const)('a key for a provider we do not know (%s)', (backend) => {
     it.each([
-      { provider: 'mistral', model: 'mistral-embed' },
-      { provider: 'voyage' },
+      { provider: 'jina', model: 'jina-embeddings-v3' },
+      { provider: 'nomic' },
       { provider: 'openrouter', model: 'openai/text-embedding-3-small' },
     ])('is not sent to OpenAI: %j', async (which) => {
       const refusal = new RegExp(`apiKey for provider '${which.provider}'.*baseUrl`);

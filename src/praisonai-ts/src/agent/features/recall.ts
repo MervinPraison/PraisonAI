@@ -37,7 +37,7 @@ export async function recallFor(
     }
     found = new Map();
     for (const { entry } of hits) {
-      const text = entry?.content?.trim();
+      const text = typeof entry?.content === 'string' ? entry.content.trim() : '';
       if (text && text !== asked && keep(entry)) found.set(line(text, entry), entry);
     }
     if (found.size >= most || hits.length < limit) break;

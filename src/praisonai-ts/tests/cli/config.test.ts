@@ -4,6 +4,9 @@
 
 import { DEFAULT_CONFIG, validateConfig, mergeConfigs } from '../../src/cli/config/schema';
 import { resolveConfig } from '../../src/cli/config/resolve';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 
 describe('Config Schema', () => {
   describe('DEFAULT_CONFIG', () => {
@@ -119,5 +122,47 @@ describe('Config Resolution', () => {
     
     const config = resolveConfig({ model: 'cli-model' });
     expect(config.model).toBe('cli-model');
+  });
+
+  describe('from files', () => {
+    const cwd = process.cwd();
+    let dir: string;
+    beforeEach(() => {
+      dir = fs.mkdtempSync(path.join(os.tmpdir(), 'praisonai-config-'));
+      fs.mkdirSync(path.join(dir, 'home'));
+      process.env.HOME = path.join(dir, 'home');
+      process.chdir(dir);
+    });
+    afterEach(() => {
+      process.chdir(cwd);
+      jest.restoreAllMocks();
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+    const yaml = 'model: base # the usual one\nprofiles:\n  fast:\n    model: quick\n    stream: true\n  good:\n    model: "slow"\n';
+
+    it('reads the profiles of a YAML file, named or found in the project', () => {
+      fs.writeFileSync('my.yaml', yaml);
+      expect(resolveConfig({ configPath: 'my.yaml', profile: 'fast' })).toMatchObject({ model: 'quick', stream: true });
+      fs.renameSync('my.yaml', '.praisonai.yaml');
+      expect(resolveConfig()).toMatchObject({ model: 'base', stream: false });
+      expect(resolveConfig({ profile: 'good' }).model).toBe('slow');
+    });
+
+    it('reads PRAISONAI_CONFIG, and --config before it', () => {
+      fs.writeFileSync('env.yaml', yaml);
+      fs.writeFileSync('flag.json', '{ "model": "flag" }');
+      process.env.PRAISONAI_CONFIG = path.join(dir, 'env.yaml');
+      expect(resolveConfig().model).toBe('base');
+      expect(resolveConfig({ config: 'flag.json' }).model).toBe('flag');
+      process.env.PRAISONAI_CONFIG = 'nosuch.yaml';
+      expect(() => resolveConfig()).toThrow(/nosuch\.yaml/);
+    });
+
+    it('says that it leaves out a project file it cannot use', () => {
+      const said = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      fs.writeFileSync('.praisonai.yaml', 'verbose: loud');
+      expect(resolveConfig().verbose).toBe(false);
+      expect(said.mock.calls.join()).toMatch(/\.praisonai\.yaml: Invalid config format\. This file is not used/);
+    });
   });
 });
