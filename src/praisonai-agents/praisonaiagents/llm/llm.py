@@ -2988,12 +2988,17 @@ Respond with ONLY a valid JSON tool call in this format:
         Shared by both the sync and async tool loops so a `force_tool_usage`
         setting an agent accepted is honoured identically whether it calls or
         awaits. Returns the user-message content string (containing the tool
-        names) when the model ignored the tools, else None.
+        names) when the model ignored the tools, else None. Whatever the
+        setting, a first Ollama reply with neither text nor a tool call gets
+        OLLAMA_TOOL_USAGE_PROMPT; a call without text is a normal reply.
         """
-        if not self._should_force_tool_usage(response_text, tool_calls, formatted_tools, iteration_count):
-            return None
-        tool_names = self._get_tool_names_for_prompt(formatted_tools)
-        return self.FORCE_TOOL_USAGE_PROMPT.format(tool_names=tool_names)
+        if self._should_force_tool_usage(response_text, tool_calls, formatted_tools, iteration_count):
+            tool_names = self._get_tool_names_for_prompt(formatted_tools)
+            return self.FORCE_TOOL_USAGE_PROMPT.format(tool_names=tool_names)
+        if (formatted_tools and not tool_calls and iteration_count == 0
+                and not (response_text or "").strip() and self._is_ollama_provider()):
+            return self.OLLAMA_TOOL_USAGE_PROMPT
+        return None
 
     def _tool_repair_message(self, tool_calls: Optional[List], formatted_tools: Optional[List]) -> Optional[str]:
         """Return a repair nudge for malformed tool calls, or None.
@@ -4990,15 +4995,6 @@ Respond with ONLY a valid JSON tool call in this format:
                         messages.append({
                             "role": "user",
                             "content": _force
-                        })
-                        iteration_count += 1
-                        continue
-                    
-                    # For Ollama, if response is empty but we have tools, prompt for tool usage
-                    if self._is_ollama_provider() and (not response_text or response_text.strip() == "") and formatted_tools and iteration_count == 0:
-                        messages.append({
-                            "role": "user",
-                            "content": self.OLLAMA_TOOL_USAGE_PROMPT
                         })
                         iteration_count += 1
                         continue
@@ -7141,15 +7137,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         continue
                     self._current_repair_count = 0
 
-                # For Ollama, if response is empty but we have tools, prompt for tool usage
-                if self._is_ollama_provider() and (not response_text or response_text.strip() == "") and formatted_tools and iteration_count == 0:
-                    messages.append({
-                        "role": "user",
-                        "content": self.OLLAMA_TOOL_USAGE_PROMPT
-                    })
-                    iteration_count += 1
-                    continue
-                
                 # Now handle tools if we have them (either from streaming or non-streaming)
                 if tools and execute_tool_fn and tool_calls:
                     # G2: Second cancel check immediately before dispatching
