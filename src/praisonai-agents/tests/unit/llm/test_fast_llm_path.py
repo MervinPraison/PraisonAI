@@ -1538,7 +1538,7 @@ class _RawServer:
 
     def _serve(self, client):
         client.settimeout(15)
-        conn = client
+        conn, why = client, "the client closed it"
         try:
             if self.ctx is not None:
                 if not self.handshake:
@@ -1578,9 +1578,10 @@ class _RawServer:
                 payload = json.dumps(completion(f"reply {n}")).encode()
                 conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
                              b"Content-Length: %d\r\n\r\n" % len(payload) + payload)
-        except OSError:  # ssl.SSLError included
-            pass
+        except OSError as e:  # ssl.SSLError included
+            why = repr(e)
         finally:
+            print(f"_RawServer: a connection ended: {why}")  # pytest shows it when a test fails
             with self.cond:
                 self.closed += 1
                 self.cond.notify_all()
