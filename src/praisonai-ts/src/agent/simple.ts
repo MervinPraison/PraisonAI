@@ -2921,8 +2921,7 @@ export class Agent {
     // describe the job should not have to repeat them as a prompt.
     const [task, turnOptions] = readPromptParts(this.resolveStartPrompt(prompt), options);
     const run = async () => {
-      if (this._autonomyConfig?.snapshot) await this.saveFiles();
-      return this.startRun(task, previousResult, onToken, signal, onEvent, turnOptions);
+      return this.savingFiles(() => this.startRun(task, previousResult, onToken, signal, onEvent, turnOptions));
     };
     // The events of a cached run are gone, and a task or a handoff is not part of this conversation.
     if (!this.cache || onEvent || runScopeOf(options)) return run();
@@ -3035,8 +3034,8 @@ export class Agent {
       throw new Error("Autonomy must be enabled to use runAutonomous(). Create the agent with autonomy: true, 'full_auto' or { ... }.");
     }
     const { runAutonomousLoop } = await import('./autonomous-run');
-    if (this._autonomyConfig.snapshot) await this.saveFiles(); // once, so that one run is one undo
-    return Logger.duringRun(this.outputOf().logs, () => runAutonomousLoop(this.runHost(), prompt, options, this.runInternals()));
+    return this.savingFiles(() => // once, so that one run is one undo
+      Logger.duringRun(this.outputOf().logs, () => runAutonomousLoop(this.runHost(), prompt, options, this.runInternals())));
   }
 
   /**
@@ -4375,8 +4374,7 @@ export class Agent {
       wake();
     };
 
-    const run = (this._autonomyConfig?.snapshot ? this.saveFiles() : Promise.resolve())
-      .then(() => this.runRecorded(prompt, opts?.previousResult, onToken, controller.signal, onEvent, opts))
+    const run = this.savingFiles(() => this.runRecorded(prompt, opts?.previousResult, onToken, controller.signal, onEvent, opts))
       .then((text) => ({ text } as { text: string }))
       .catch((error) => ({
         error: error instanceof Error ? error : new Error(String(error)),
@@ -4510,8 +4508,7 @@ export class Agent {
     // into the prompt before the model sees it, so a different chained context
     // is a different call and must miss the cache.
     const run = async () => {
-      if (this._autonomyConfig?.snapshot) await this.saveFiles();
-      return this.runRecorded(prompt, previousResult, undefined, signal, undefined, options);
+      return this.savingFiles(() => this.runRecorded(prompt, previousResult, undefined, signal, undefined, options));
     };
     if (!this.cache) return run();
     return this.fromCache(this.cacheKeyFor(prompt, previousResult, options, scope?.history), run);
@@ -4896,9 +4893,17 @@ export class Agent {
     return (this._fileHistory ??= new FileHistory(undefined, snapshotDir));
   }
 
-  private async saveFiles(): Promise<void> {
-    await this.fileHistory().then((files) => files?.begin()).catch((error) =>
-      Logger.warnAlways(`Agent ${this.name}: the files could not be saved, so this run cannot be undone: ${error?.message ?? error}`));
+  /** A run between the two states of the files that {@link undo} compares. */
+  private async savingFiles<T>(run: () => Promise<T>): Promise<T> {
+    if (!this._autonomyConfig?.snapshot) return run();
+    const failed = (error: any) => void Logger.warnAlways(`Agent ${this.name}: the files could not be saved, so this run cannot be undone: ${error?.message ?? error}`);
+    const files = await this.fileHistory().catch(failed);
+    const saved = await files?.begin().catch(failed);
+    try {
+      return await run();
+    } finally {
+      if (files && saved) await files.end(saved).catch(failed);
+    }
   }
 
   private async fileChange<T>(run: (files: FileHistory) => Promise<T>, otherwise: T): Promise<T> {
@@ -4913,15 +4918,18 @@ export class Agent {
   }
 
   /**
-   * Put the project's files back as they were before the last run. False when
-   * there is no run to take back. Needs `autonomy: { snapshot: true }` and git;
-   * files that `.gitignore` names are left alone. Python parity: `Agent.undo`.
+   * Take back what changed in the project's files during the last run, also when
+   * somebody else changed it meanwhile. Files that were changed after the run stay
+   * as they are, and a warning names those that the run had changed too. False when
+   * there is no run, or nothing of it could be taken back. Needs
+   * `autonomy: { snapshot: true }` and git; files that `.gitignore` names are left
+   * alone. Python parity: `Agent.undo`, which puts every file back.
    */
   undo(): Promise<boolean> {
     return this.fileChange((files) => files.undo(), false);
   }
 
-  /** Bring back what the last {@link Agent.undo} took away. Python parity: `Agent.redo`. */
+  /** Bring back what the last {@link Agent.undo} took away, except files changed since. Python parity: `Agent.redo`. */
   redo(): Promise<boolean> {
     return this.fileChange((files) => files.redo(), false);
   }

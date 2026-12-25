@@ -80,9 +80,12 @@ export interface AutonomyConfig {
   budgetAction: 'pause' | 'stop';
   /** Python `effective_track_changes`: defaults to true for `full_auto`. */
   trackChanges: boolean;
-  /** Save the files of the project before each run, for `agent.undo()`, `redo()` and `diff()`. Off by default: it reads every file. */
+  /** Save the files of the project before and after each run, for `agent.undo()`, `redo()` and `diff()`. Off by default: it reads every file. */
   snapshot: boolean;
-  /** Where the saved files are kept until the process ends. Default: the system's folder for temporary files. */
+  /**
+   * Where the saved files are kept until the process ends. Default: the system's folder for temporary files.
+   * What a process leaves behind that was stopped by a signal (Ctrl-C) is removed by the next one that saves files there.
+   */
   snapshotDir?: string;
   /** Added to the tools of the agent. */
   defaultTools: readonly unknown[];
