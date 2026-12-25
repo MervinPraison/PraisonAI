@@ -620,7 +620,11 @@ class AnthropicManagedAgent(ManagedBackendBase):
         A tool whose policy is ``always_ask`` arrives with
         ``evaluated_permission == "ask"``. It runs only if
         ``on_tool_confirmation`` says so, and is denied when there is none.
+        A call the service denied itself (``"deny"``) is over: nothing to run or send.
         """
+        permission = getattr(event, "evaluated_permission", None)
+        if permission == "deny":
+            return set()
         name = getattr(event, "name", "unknown")
         tool_input = getattr(event, "input", {})
         tool_use_id = getattr(event, "id", "")
@@ -628,7 +632,7 @@ class AnthropicManagedAgent(ManagedBackendBase):
 
         approved = True
         if (
-            getattr(event, "evaluated_permission", None) == "ask"
+            permission == "ask"
             or getattr(event, "needs_confirmation", None) is True
         ):
             confirm = self.on_tool_confirmation
@@ -641,7 +645,10 @@ class AnthropicManagedAgent(ManagedBackendBase):
                 "result": "allow" if approved else "deny",
             }
             if not confirm:
-                logger.warning("[managed] %s needs approval; pass on_tool_confirmation to allow it", name)
+                logger.warning(
+                    "[managed] Denied the tool %r: it needs approval and no on_tool_confirmation is set. "
+                    "Pass on_tool_confirmation=<function that returns True or False> to decide yourself, "
+                    "or give the tool the permission policy always_allow.", name)
                 reply["deny_message"] = "Nobody is available to approve this tool."
             replies.append(reply)
 

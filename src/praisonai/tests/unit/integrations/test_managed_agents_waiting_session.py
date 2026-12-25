@@ -70,7 +70,7 @@ def test_tool_that_needs_approval_gets_the_decision(how, tool_type, allowed, res
 
 
 @both
-def test_tool_that_needs_approval_is_denied_when_nobody_can_answer(how):
+def test_tool_that_needs_approval_is_denied_when_nobody_can_answer(how, caplog):
     called = []
     _, sent = _run(how, [
         _tool("agent.custom_tool_use", evaluated_permission="ask"), _idle("requires_action", "tool_1"),
@@ -78,6 +78,16 @@ def test_tool_that_needs_approval_is_denied_when_nobody_can_answer(how):
     ], on_custom_tool=lambda *a: called.append(a))
     assert [event.get("result") for event in sent] == ["deny"]
     assert not called
+    assert "Denied the tool 'deploy'" in caplog.text and "on_tool_confirmation" in caplog.text
+
+
+@both
+def test_custom_tool_that_the_service_denied_is_not_run(how):
+    called = []
+    text, sent = _run(how, [
+        _tool("agent.custom_tool_use", evaluated_permission="deny"), _message("Not allowed."), _idle("end_turn"),
+    ], on_custom_tool=lambda *a: called.append(a))
+    assert (text, sent, called) == ("Not allowed.", [], [])
 
 
 @both
