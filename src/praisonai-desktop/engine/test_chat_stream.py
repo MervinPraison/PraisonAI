@@ -79,7 +79,7 @@ class ChatStream(unittest.TestCase):
     def setUpClass(cls):
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
         cls.port = cls.server.server_address[1]
-        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread = threading.Thread(target=cls.server.serve_forever, args=(0.01,), daemon=True)
         cls.thread.start()
 
     @classmethod
@@ -220,7 +220,7 @@ class HistoryAcrossSessions(unittest.TestCase):
     def setUpClass(cls):
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
         cls.port = cls.server.server_address[1]
-        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread = threading.Thread(target=cls.server.serve_forever, args=(0.01,), daemon=True)
         cls.thread.start()
 
     @classmethod
@@ -335,7 +335,7 @@ class ReasoningEffortReachesTheModel(unittest.TestCase):
     def setUpClass(cls):
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
         cls.port = cls.server.server_address[1]
-        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread = threading.Thread(target=cls.server.serve_forever, args=(0.01,), daemon=True)
         cls.thread.start()
 
     @classmethod
@@ -447,7 +447,7 @@ class FetchUrlDoesNotFollowRedirects(unittest.TestCase):
         self.a = ThreadingHTTPServer(("127.0.0.1", 0), _Redirect)
         self.a_url = f"http://127.0.0.1:{self.a.server_address[1]}/blog"
         for srv in (self.a, self.b):
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            threading.Thread(target=srv.serve_forever, args=(0.01,), daemon=True).start()
 
     def tearDown(self):
         server.load_settings = self._orig
@@ -491,7 +491,7 @@ class ImageAttachmentsReachTheModel(unittest.TestCase):
     def setUpClass(cls):
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
         cls.port = cls.server.server_address[1]
-        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread = threading.Thread(target=cls.server.serve_forever, args=(0.01,), daemon=True)
         cls.thread.start()
 
     @classmethod
@@ -645,7 +645,7 @@ class LiveStreamEmitterIntegration(unittest.TestCase):
     def setUpClass(cls):
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
         cls.port = cls.server.server_address[1]
-        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread = threading.Thread(target=cls.server.serve_forever, args=(0.01,), daemon=True)
         cls.thread.start()
 
     @classmethod
@@ -764,7 +764,7 @@ class WorkspaceBuiltinToolsAndPrompt(unittest.TestCase):
     def setUpClass(cls):
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
         cls.port = cls.server.server_address[1]
-        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread = threading.Thread(target=cls.server.serve_forever, args=(0.01,), daemon=True)
         cls.thread.start()
 
     @classmethod
@@ -909,7 +909,7 @@ class PersistenceAndEngineLog(unittest.TestCase):
     def test_capture_is_scoped_to_request_thread(self):
         srv = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
         port = srv.server_address[1]
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(target=srv.serve_forever, args=(0.01,), daemon=True)
         t.start()
         self.addCleanup(lambda: (srv.shutdown(), srv.server_close()))
 

@@ -31,7 +31,7 @@ class ConnectRoutes(unittest.TestCase):
         spec.loader.exec_module(self.server)
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), self.server.Handler)
         self.addCleanup(self.httpd.server_close)
-        self.worker = threading.Thread(target=self.httpd.serve_forever)
+        self.worker = threading.Thread(target=self.httpd.serve_forever, args=(0.01,))
         self.worker.start()
         self.addCleanup(self.worker.join)
         self.addCleanup(self.httpd.shutdown)

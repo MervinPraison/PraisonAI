@@ -265,7 +265,7 @@ class DesktopCliLoopbackE2ETests(unittest.TestCase):
         cls.httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
         cls.port = cls.httpd.server_address[1]
         server.write_lock(cls.port)
-        cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+        cls.thread = threading.Thread(target=cls.httpd.serve_forever, args=(0.01,), daemon=True)
         cls.thread.start()
 
     @classmethod
