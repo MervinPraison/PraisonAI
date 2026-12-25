@@ -381,9 +381,13 @@ class InteractiveCLIApprovalBackend:
                     approver="permission_mode"
                 )
         
-        # ACCEPT_EDITS mode: unconditional allow for edit/write operations
+        # ACCEPT_EDITS mode: unconditional allow for the file tools
         if self.permission_mode == PermissionMode.ACCEPT_EDITS:
-            if "edit" in request.tool_name.lower() or "write" in request.tool_name.lower():
+            from praisonaiagents.approval import utils
+
+            # Older cores have no such list.
+            if request.tool_name.lower() in getattr(
+                    utils, "FILE_EDIT_TOOLS", ("edit", "write", "edit_file", "write_file")):
                 return ApprovalDecision(
                     approved=True,
                     reason="Auto-approved edit by permission mode",

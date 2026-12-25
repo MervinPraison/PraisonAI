@@ -103,6 +103,13 @@ _FILE_TOOL_PREFIXES: Dict[str, str] = {
     "copy_file": "copy",
 }
 
+# Tools that only write or edit files or create folders: what "accept edits" accepts.
+FILE_EDIT_TOOLS = frozenset({
+    *(name for name, prefix in _FILE_TOOL_PREFIXES.items() if prefix in ("edit", "write")),
+    "edit", "write", "apply_patch", "multiedit", "multi_edit", "ast_grep_rewrite", "code_write_file",
+    "create_file", "save_file", "append_file", "append_to_file", "mkdir", "create_directory",
+})
+
 # Argument keys commonly holding the shell command / file path, in priority order.
 _COMMAND_KEYS = ("command", "cmd", "code", "query")
 # ``src`` covers ``move_file``/``copy_file`` (which take ``src``/``dst``) so a

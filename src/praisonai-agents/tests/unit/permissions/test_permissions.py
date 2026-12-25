@@ -137,6 +137,16 @@ class TestAcceptEditsModeDecision:
         for tool in ("read_file", "execute_command", "delete_file", "list_dir"):
             assert agent._resolve_permission_mode_decision(tool) is None
 
+    @pytest.mark.parametrize("tool", [
+        "create_payment", "github_create_pull_request", "save_contact",
+        "insert_record", "dispatch_job", "credit_account",
+    ])
+    def test_accept_edits_covers_file_tools_only(self, tool):
+        from praisonaiagents import Agent
+
+        agent = Agent(name="a", approval="accept_edits")
+        assert agent._resolve_permission_mode_decision(tool) is None
+
     def test_auto_edit_alias_behaves_like_accept_edits(self):
         from praisonaiagents import Agent
 

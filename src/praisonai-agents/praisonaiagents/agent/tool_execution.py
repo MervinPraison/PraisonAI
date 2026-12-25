@@ -3895,20 +3895,14 @@ class ToolExecutionMixin:
 
     @staticmethod
     def _is_edit_tool(function_name) -> bool:
-        """Best-effort heuristic for whether a tool edits/writes a file.
+        """Whether *function_name* is one of the tools that only edit or write files.
 
-        Used by ``PermissionMode.ACCEPT_EDITS`` to auto-approve edit-class tools
-        (write/edit/append/create/save/patch/mkdir) while leaving destructive or
-        execution tools (delete/exec/shell/…) to the normal approval flow.
+        Used by ``PermissionMode.ACCEPT_EDITS``. Every other tool, such as
+        ``create_payment`` or ``github_create_pull_request``, follows the normal
+        approval flow, whatever words its name contains.
         """
-        if not function_name:
-            return False
-        name = str(function_name).lower()
-        edit_markers = (
-            "write", "edit", "append", "create", "mkdir", "save",
-            "insert", "patch", "apply_patch",
-        )
-        return any(marker in name for marker in edit_markers)
+        from ..approval.utils import FILE_EDIT_TOOLS
+        return str(function_name or "").lower() in FILE_EDIT_TOOLS
 
     def _check_permission_manager_deny(self, function_name, arguments=None):
         """Return an error dict if the PermissionManager hard-denies the tool.
