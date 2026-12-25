@@ -1941,7 +1941,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1118",
+        "location": "src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1143",
         "resolved_class": "ExecutionMixin"
       },
       "ts_only": [
@@ -2955,7 +2955,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:3057",
+        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:3060",
         "resolved_class": "AgentTeam"
       },
       "ts_only": [
