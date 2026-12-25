@@ -357,7 +357,7 @@ class _BlueprintCost:
     def _watch(self, agent: Any) -> Any:
         with self._cost_lock:
             self._recent.append(agent)
-            if len(self._recent) > 8:
+            if len(self._recent) > 64:  # runs started while one call is still unanswered
                 self._settled += self._recent.popleft().total_cost
         return agent
 
