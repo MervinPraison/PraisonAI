@@ -29,6 +29,7 @@ from praisonaiagents.hooks.events import (
     AfterToolInput,
     BeforeToolInput,
     MessageReceivedInput,
+    MessageSendingInput,
     SessionStartInput,
     SessionEndInput,
     OnErrorInput,
@@ -904,8 +905,8 @@ def _passthrough(name="same"):
     return _TextPlugin(name, lambda text: text)
 
 
-def _wire(*plugins):
-    reg = HookRegistry()
+def _wire(*plugins, registry=None):
+    reg = registry if registry is not None else HookRegistry()
     mgr = PluginManager()
     for plugin in plugins:
         mgr.register(plugin)
@@ -1038,3 +1039,88 @@ class TestInboundRewrite:
             result = asyncio.run(result)
         assert result == "ok"
         assert backend.prompts == ["hi one"]
+
+
+class TestRewritesOfDirectHooksStay:
+    """A direct hook and a plugin that rewrite the same text both take effect."""
+
+    # Before the plugin, tied with it, and after it.
+    PRIORITIES = [1, 100, 500]
+
+    @staticmethod
+    def _mask(reg, event, priority, field):
+        """A hook registered as documented, without ``sequential=True``."""
+        def mask(data):
+            text = getattr(data, field)
+            return HookResult(modified_input={field: text.replace("4111", "[card]")})
+
+        reg.register_function(event=event, func=mask, name="mask", priority=priority)
+
+    @pytest.mark.parametrize("first", [True, False], ids=["direct-first", "plugin-first"])
+    @pytest.mark.parametrize("priority", PRIORITIES)
+    def test_inbound_message(self, priority, first):
+        plugin = _append("one")
+        reg = HookRegistry() if first else _wire(plugin)
+        self._mask(reg, HookEvent.MESSAGE_RECEIVED, priority, "content")
+        if first:
+            _wire(plugin, registry=reg)
+        with patch("praisonaiagents.hooks.runner.logger.warning") as warning:
+            data, results = _receive(reg, "pay 4111")
+        assert results[-1].output.modified_input["content"] == "pay [card] one"
+        assert data.content == "pay [card] one"
+        warning.assert_not_called()
+
+    @pytest.mark.parametrize("is_async", [False, True])
+    @pytest.mark.parametrize("priority", PRIORITIES)
+    def test_agent_prompt(self, priority, is_async, monkeypatch, tmp_path):
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+        reg = _wire(_append("one"))
+        self._mask(reg, HookEvent.BEFORE_AGENT, priority, "prompt")
+        assert TestInboundRewrite._prepare(reg, is_async, "pay 4111") == (
+            True, "pay [card] one",
+        )
+
+    @pytest.mark.parametrize("priority", PRIORITIES)
+    def test_outbound_message(self, priority):
+        class _Footer(Plugin):
+            @property
+            def info(self):
+                return PluginInfo(name="footer", hooks=[PluginHook.MESSAGE_SENDING])
+
+            def after_message(self, message):
+                return {**message, "content": f"{message['content']} one"}
+
+        reg = _wire(_Footer())
+        self._mask(reg, HookEvent.MESSAGE_SENDING, priority, "content")
+        data = MessageSendingInput(
+            session_id="s", cwd=os.getcwd(), event_name=HookEvent.MESSAGE_SENDING,
+            timestamp=str(time.time()), content="paid 4111",
+        )
+        results = HookRunner(registry=reg, cwd=os.getcwd()).execute_sync(
+            HookEvent.MESSAGE_SENDING, data
+        )
+        assert results[-1].output.modified_input["content"] == "paid [card] one"
+
+    def test_two_direct_hooks(self):
+        reg = HookRegistry()
+        self._mask(reg, HookEvent.MESSAGE_RECEIVED, 100, "content")
+        reg.register_function(
+            event=HookEvent.MESSAGE_RECEIVED, name="upper",
+            func=lambda d: HookResult(modified_input={"content": d.content.upper()}),
+        )
+        data, _ = _receive(reg, "pay 4111")
+        assert data.content == "PAY [CARD]"
+
+    def test_later_direct_hooks_still_run_after_a_denial(self):
+        seen = []
+        reg = HookRegistry()
+        reg.register_function(
+            event=HookEvent.MESSAGE_RECEIVED, func=lambda d: HookResult.deny("no"), name="gate",
+        )
+        reg.register_function(
+            event=HookEvent.MESSAGE_RECEIVED, func=lambda d: seen.append(d.content), name="log",
+        )
+        _, results = _receive(reg)
+        assert HookRunner.is_blocked(results) is True
+        assert seen == ["hi"]

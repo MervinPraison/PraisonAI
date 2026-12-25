@@ -30,6 +30,14 @@ EXIT_CODE_SUCCESS = 0
 EXIT_CODE_BLOCKING_ERROR = 2
 EXIT_CODE_NON_BLOCKING_ERROR = 1
 
+# Events whose hooks can each rewrite one shared text. Their callers keep the
+# last rewrite, so every hook has to start from the text the one before it left.
+_TEXT_REWRITE_EVENTS = frozenset({
+    HookEvent.BEFORE_AGENT,
+    HookEvent.MESSAGE_RECEIVED,
+    HookEvent.MESSAGE_SENDING,
+})
+
 class HookRunner:
     """
     Executes hooks from a registry.
@@ -146,6 +154,9 @@ class HookRunner:
         # to the front would have leaked the unredacted input to the tracer.
         # Adjacent parallel hooks are still gathered concurrently; only their
         # position relative to a lower-priority sequential hook is respected.
+        # On a text rewrite event they run in order instead, so that no hook
+        # overwrites the change of another one. A denial among them still lets
+        # the rest of their group run, as it does when they are gathered.
         results: List[HookExecutionResult] = []
         current_input = input_data
         i = 0
@@ -166,6 +177,10 @@ class HookRunner:
                     r.output and r.output.is_denied() for r in run_results
                 ):
                     break
+            elif event in _TEXT_REWRITE_EVENTS:
+                results.extend(await self._execute_sequential(
+                    run, event, current_input, stop_on_denial=False
+                ))
             else:
                 run_results = await self._execute_parallel(
                     run, event, current_input
@@ -256,7 +271,8 @@ class HookRunner:
         self,
         hooks: List[HookDefinition],
         event: HookEvent,
-        input_data: HookInput
+        input_data: HookInput,
+        stop_on_denial: bool = True
     ) -> List[HookExecutionResult]:
         """Execute hooks sequentially, passing modified input to next hook."""
         results = []
@@ -274,7 +290,7 @@ class HookRunner:
                         setattr(current_input, key, value)
             
             # Stop if hook blocked
-            if result.output and result.output.is_denied():
+            if stop_on_denial and result.output and result.output.is_denied():
                 break
         
         return results
