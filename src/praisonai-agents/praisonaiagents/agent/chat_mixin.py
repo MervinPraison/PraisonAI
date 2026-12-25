@@ -8223,13 +8223,15 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                             tool_result, tool_call['id'],
                                             function_name=tool_call['function']['name'],
                                         )
-                                        from ..tools.result_encoding import serialize_tool_result
-                                        tool_content = serialize_tool_result(tool_result)
                                         if _pair:
                                             _tool_msg, _followup_msg = _pair
                                             _add_to_round(_tool_msg)
+                                            # The session keeps the reply's text, not the media, as chat() does.
+                                            tool_content = self._normalize_tool_turn(_tool_msg)["content"]
                                             _deferred_media_followups.append(_followup_msg)
                                         else:
+                                            from ..tools.result_encoding import serialize_tool_result
+                                            tool_content = serialize_tool_result(tool_result)
                                             _add_to_round({
                                                 "role": "tool",
                                                 "tool_call_id": tool_call['id'],
