@@ -203,11 +203,11 @@ def attach_file_permissions(agent: Any, agent_config: Any, file_config: Any) -> 
 
 
 def workflow_with_permissions(**settings: Any) -> Any:
-    """Build a ``Workflow`` from the settings of a file, its ``permissions`` included.
+    """Build an ``AgentFlow`` from the settings of a file, its ``permissions`` included.
 
     For files that ``YAMLWorkflowParser``, which applies them itself, does not read.
     """
-    from praisonaiagents import Workflow
+    from praisonaiagents import AgentFlow
 
     rules = permission_rules(settings.pop("permissions", None), "permissions")
     for step in settings.get("steps") or ():
@@ -218,7 +218,7 @@ def workflow_with_permissions(**settings: Any) -> Any:
             raise ValueError(
                 "The agent of a step cannot have 'permissions' of its own here. "
                 "Put the rules under 'permissions' at the top of the file.")
-    workflow = Workflow(**settings)
+    workflow = AgentFlow(**settings)
     if rules:
         for agent in workflow._collect_agents():
             attach_file_permissions(agent, {}, {"permissions": rules})

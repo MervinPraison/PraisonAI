@@ -73,6 +73,12 @@ def test_an_argument_given_twice_is_refused(call, second):
     assert len(asked.calls) == 1
 
 
+def test_the_same_value_given_twice_is_one_argument(call):
+    asked = _Asked()
+    call(_agent(asked, execute_command), "execute_command", {"command": "echo one", "Command": "echo one"})
+    assert asked.calls == [{"command": "echo one"}]
+
+
 def test_a_session_answer_and_the_prompt_go_by_the_clean_name(call, tmp_path):
     asked = _Asked()
     agent = _agent(asked, write_file)

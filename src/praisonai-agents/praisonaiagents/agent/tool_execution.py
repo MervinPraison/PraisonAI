@@ -319,7 +319,7 @@ class _ToolArgumentError(ValueError, PraisonAIError):
 def _clean_argument_names(func, arguments):
     """*arguments* under the names *func* takes them by: ``Command`` and ``command=`` are ``command``.
 
-    Raises ``_ToolArgumentError`` when two of them are the same argument.
+    Raises ``_ToolArgumentError`` when one argument is given two different values.
     """
     from ..tools.decorator import FunctionTool
     owner = getattr(func, "__self__", func)
@@ -347,7 +347,7 @@ def _clean_argument_names(func, arguments):
         if isinstance(name, str):
             name = bare_argument_name(name)
             name = name if name in names else folded.get(name.lower(), name)
-        if name in clean and name != "idempotency_key":  # a durable run sets that one itself
+        if name in clean and name != "idempotency_key" and clean[name] != value:  # a durable run sets that one itself
             raise _ToolArgumentError(f"Argument '{name}' was given more than once; give it once.")
         clean[name] = value
     return clean
@@ -3266,8 +3266,8 @@ class ToolExecutionMixin:
             target = getattr(tool, "_signature_target", None)
             if tool is not None:
                 names = list(inspect.signature(target() if target else tool).parameters)
-        except Exception:  # noqa: BLE001 - an unreadable signature leaves the order of the names
-            pass
+        except Exception:  # noqa: BLE001 - the names are put in alphabetical order then
+            logger.debug("No readable signature for tool '%s'", tool_name, exc_info=True)
         # The same dict, as an approver may edit the request in place.
         for k in sorted(arguments, key=lambda k: (names.index(k) if k in names else len(names), str(k))):
             arguments[k] = arguments.pop(k)
