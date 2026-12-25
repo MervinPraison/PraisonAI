@@ -15,6 +15,12 @@ import typer
 
 app = typer.Typer(help="Training commands for models and agents")
 
+_STORAGE_BACKEND = typer.Option(
+    None, "--storage-backend",
+    help="Storage backend: 'file', 'sqlite', or 'redis://url'. Default: file")
+_STORAGE_PATH = typer.Option(
+    None, "--storage-path", help="Path for storage backend (file dir or sqlite db path)")
+
 
 def _show_version(value: bool) -> None:
     if value:
@@ -606,16 +612,8 @@ def train_agents(
         "--dry-run",
         help="Show what would happen without running"
     ),
-    storage_backend: Optional[str] = typer.Option(
-        None,
-        "--storage-backend",
-        help="Storage backend: 'file', 'sqlite', or 'redis://url'. Default: file"
-    ),
-    storage_path: Optional[str] = typer.Option(
-        None,
-        "--storage-path",
-        help="Path for storage backend (file dir or sqlite db path)"
-    ),
+    storage_backend: Optional[str] = _STORAGE_BACKEND,
+    storage_path: Optional[str] = _STORAGE_PATH,
 ):
     """
     Train agents through iterative feedback loops.
@@ -985,16 +983,8 @@ def _export_lmstudio(output, model_dir, gguf_file, publisher, name, models_dir, 
 def train_list(
     limit: int = typer.Option(20, "--limit", "-n", help="Max sessions to show"),
     json_output: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
-    storage_backend: Optional[str] = typer.Option(
-        None,
-        "--storage-backend",
-        help="Storage backend: 'file', 'sqlite', or 'redis://url'. Default: file"
-    ),
-    storage_path: Optional[str] = typer.Option(
-        None,
-        "--storage-path",
-        help="Path for storage backend (file dir or sqlite db path)"
-    ),
+    storage_backend: Optional[str] = _STORAGE_BACKEND,
+    storage_path: Optional[str] = _STORAGE_PATH,
 ):
     """List all training sessions."""
     from ..output.console import get_output_controller
@@ -1056,16 +1046,8 @@ def train_show(
     session_id: str = typer.Argument(..., help="Session ID to show"),
     iterations_flag: bool = typer.Option(False, "--iterations", "-i", help="Show detailed iteration info"),
     json_output: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
-    storage_backend: Optional[str] = typer.Option(
-        None,
-        "--storage-backend",
-        help="Storage backend: 'file', 'sqlite', or 'redis://url'. Default: file"
-    ),
-    storage_path: Optional[str] = typer.Option(
-        None,
-        "--storage-path",
-        help="Path for storage backend (file dir or sqlite db path)"
-    ),
+    storage_backend: Optional[str] = _STORAGE_BACKEND,
+    storage_path: Optional[str] = _STORAGE_PATH,
 ):
     """
     Show details of a training session.
@@ -1156,16 +1138,8 @@ def train_apply(
         help="Run agent with this prompt after applying training"
     ),
     json_output: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
-    storage_backend: Optional[str] = typer.Option(
-        None,
-        "--storage-backend",
-        help="Storage backend: 'file', 'sqlite', or 'redis://url'. Default: file"
-    ),
-    storage_path: Optional[str] = typer.Option(
-        None,
-        "--storage-path",
-        help="Path for storage backend (file dir or sqlite db path)"
-    ),
+    storage_backend: Optional[str] = _STORAGE_BACKEND,
+    storage_path: Optional[str] = _STORAGE_PATH,
 ):
     """
     Apply training to an agent.
