@@ -9,12 +9,13 @@ import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSyn
 import { homedir } from 'os';
 import { basename, dirname, extname, isAbsolute, join, parse, relative, resolve, sep } from 'path';
 import { fnmatch } from '../knowledge/indexing';
+import { isSecretFile } from '../tools/local/secret-files';
 import { findDataDir } from '../utils/find-data-dir';
 import { Logger } from '../utils/logger';
 
 /** `rules: { ... }` of an Agent: which instruction files the model is given (Python `RulesConfig`). */
 export interface ProjectInstructionsConfig {
-  /** Read the instruction files of the project. Default: only when one of the other settings is given. */
+  /** Read the instruction files of the project. Default: yes, unless `PRAISONAI_INSTRUCTION_FILES=false` is set. */
   instructionFiles?: boolean;
   /** More files, as paths or globs, relative to the workspace. They come before the ones that are found. */
   files?: string[];
@@ -61,9 +62,6 @@ const ROOT_FILES: Readonly<Record<string, string>> = {
 const list = (dir: string): string[] => { try { return existsSync(dir) ? readdirSync(dir) : []; } catch { return []; } };
 const realpath = (path: string): string | undefined => { try { return realpathSync(path); } catch { return undefined; } };
 const hasEntry = (path: string): boolean => { try { return lstatSync(path, { throwIfNoEntry: false }) !== undefined; } catch { return true; } };
-/** Files that hold keys or passwords. What a rule includes goes to the model's provider. */
-const KEY_FILE = /^\.env(?!\.(example|sample|template)$)(rc$|[._-]|$)|\.(env|pem|key|p8|p12|pfx|ppk|jks|keystore|kdbx)$|^id_(rsa|dsa|ecdsa|ed25519)(_sk)?$|^[._](netrc|npmrc|pypirc|pgpass|git-credentials|htpasswd)$|^credentials(\.json)?$/i;
-const holdsKeys = (path: string): boolean => KEY_FILE.test(basename(path));
 const isFile = (path: string): boolean => { try { return statSync(path).isFile(); } catch { return false; } };
 const within = (path: string, root: string): boolean => {
   const inside = relative(root, path);
@@ -301,7 +299,7 @@ class Loader {
 
   private read(file: string, preset: Pick<Rule, 'name' | 'description' | 'priority'>, named = false): Rule | undefined {
     // A link in a project may lead to Markdown elsewhere, but not to any file of this computer.
-    if (!isFile(file) || (!named && (holdsKeys(file) || (!this.inProject(file) && extname(file) !== '.md')))) return undefined;
+    if (!isFile(file) || (!named && (isSecretFile(file) || (!this.inProject(file) && extname(file) !== '.md')))) return undefined;
     try {
       const text = readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
       const { body, ...settings } = frontmatter(text);
@@ -336,7 +334,7 @@ class Loader {
         Logger.warnAlways(`Rules: @${path} was not included: ${file} is outside the project.`);
         return whole;
       }
-      if (holdsKeys(target) || holdsKeys(file)) {
+      if (isSecretFile(target) || isSecretFile(file)) {
         Logger.warnAlways(`Rules: @${path} was not included: it may hold keys or passwords.`);
         return whole;
       }

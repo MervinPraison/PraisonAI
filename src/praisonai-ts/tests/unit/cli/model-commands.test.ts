@@ -266,6 +266,7 @@ it('eval performance asks what it is given, as often as it is told', async () =>
 });
 
 it('chat gives the model AGENTS.md, as run does', async () => {
+  delete process.env.PRAISONAI_INSTRUCTION_FILES; // set for the tests in jest.setup.ts
   fs.writeFileSync('AGENTS.md', 'Answer in French.');
   await start(() => ({ text: 'Bonjour.' }));
   expect((await runMain('chat', 'Hi')).out).toBe('Bonjour.\n');

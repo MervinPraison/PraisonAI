@@ -236,6 +236,7 @@ You can analyze videos, describe their contents, identify actions and events, an
       name: this.name,
       instructions: this.buildSystemPrompt(),
       llm: mediaModel(this.llm, this.connection),
+      rules: false,
       verbose: this.verbose,
     });
     const text = await agent.chat(

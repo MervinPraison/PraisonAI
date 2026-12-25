@@ -451,12 +451,11 @@ export interface SimpleAgentConfig {
    */
   reflection?: boolean | string | Record<string, unknown>;
   /**
-   * `{ instructionFiles: true }` puts the instruction files of the project
-   * (`AGENTS.md`, `CLAUDE.md`, `.praisonai/rules/*.md`, ...) in the system
-   * prompt, on Node; `{ files, charBudget, workspacePath }` says which, and does
-   * so too. `PRAISONAI_INSTRUCTION_FILES=true` does it for every agent without
-   * `rules: false`. Python always does it: here an app has to ask, because the
-   * files cost tokens and may be private.
+   * On Node, the instruction files of the project (`AGENTS.md`, `CLAUDE.md`,
+   * `.praisonai/rules/*.md`, ...) are put in the system prompt when there are any.
+   * `false`, `{ instructionFiles: false }` or the environment variable
+   * `PRAISONAI_INSTRUCTION_FILES=false` leaves them out;
+   * `{ files, charBudget, workspacePath }` says which files, and how much of them.
    * Output rules are set here too: `true` enables the built-in safety rules, or
    * pass Rule[], a RulesManagerConfig or a RulesManager. Blocking rules throw.
    * Python parity: rules (Optional[Union[bool, 'RulesConfig']]).
@@ -1948,7 +1947,7 @@ export class Agent {
 
   private attachRules(rules: SimpleAgentConfig['rules']): void {
     // `null`: no instruction files. `undefined`: read them on the first turn.
-    this._projectInstructions = rules !== false && getEnv('PRAISONAI_INSTRUCTION_FILES') === 'true' ? undefined : null;
+    this._projectInstructions = rules === false || /^(false|0|no|off)$/i.test(getEnv('PRAISONAI_INSTRUCTION_FILES') ?? '') ? null : undefined;
     if (rules === undefined || rules === false) return;
     if (rules instanceof RulesManager) { this.rules = rules; return; }
     if (rules === true) { this.rules = new RulesManager({ rules: createSafetyRules() }); return; }

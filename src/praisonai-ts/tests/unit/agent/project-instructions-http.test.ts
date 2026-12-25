@@ -18,7 +18,7 @@ beforeEach(() => {
   dir = join(top, 'repo');
   mkdirSync(join(dir, '.git'), { recursive: true });
   process.env.PRAISONAI_HOME = join(top, 'home');
-  process.env.PRAISONAI_INSTRUCTION_FILES = 'true';
+  delete process.env.PRAISONAI_INSTRUCTION_FILES;
   jest.spyOn(process, 'cwd').mockImplementation(() => dir);
   warned = jest.spyOn(Logger, 'warnAlways').mockResolvedValue(undefined);
   server.requests.length = 0;
@@ -27,7 +27,7 @@ beforeEach(() => {
 afterEach(() => {
   jest.restoreAllMocks();
   rmSync(top, { recursive: true, force: true });
-  delete process.env.PRAISONAI_INSTRUCTION_FILES;
+  process.env.PRAISONAI_INSTRUCTION_FILES = env.PRAISONAI_INSTRUCTION_FILES;
   if (env.PRAISONAI_HOME === undefined) delete process.env.PRAISONAI_HOME; else process.env.PRAISONAI_HOME = env.PRAISONAI_HOME;
 });
 
@@ -40,16 +40,18 @@ async function system(config: object = {}, prompt = 'hi'): Promise<string> {
   return String(server.requests[0].messages[0].content);
 }
 
-it('reads them only when the app asks', async () => {
-  delete process.env.PRAISONAI_INSTRUCTION_FILES;
+it('reads them by default, and `rules` or the environment turns that off', async () => {
   write('AGENTS.md', 'Use tabs.');
-  for (const rules of [undefined, true, [], { instructionFiles: false, files: ['AGENTS.md'] }]) {
-    await expect(system({ rules })).resolves.toBe('You help.');
-  }
-  expect(warned).not.toHaveBeenCalled();
-  for (const rules of [{ instructionFiles: true }, { files: ['AGENTS.md'] }, { charBudget: 500 }]) {
+  for (const rules of [undefined, true, [], {}, { charBudget: 500 }]) {
     await expect(system({ rules })).resolves.toContain('Use tabs.');
   }
+  for (const rules of [false, { instructionFiles: false }, { instructionFiles: false, files: ['AGENTS.md'] }]) {
+    await expect(system({ rules })).resolves.toBe('You help.');
+  }
+  process.env.PRAISONAI_INSTRUCTION_FILES = 'false';
+  for (const rules of [undefined, true, []]) await expect(system({ rules })).resolves.toBe('You help.');
+  // An agent that asks for them by itself gets them.
+  for (const rules of [{ instructionFiles: true }, { files: ['AGENTS.md'] }]) await expect(system({ rules })).resolves.toContain('Use tabs.');
 });
 
 it('gives the model AGENTS.md, says so once, and reads it once', async () => {

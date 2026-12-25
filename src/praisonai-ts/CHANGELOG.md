@@ -23,8 +23,8 @@ The features that Python had and JavaScript did not. Read
   models.
 - `context: 'summarize'` puts a summary, written by the agent's model, in the place of
   old turns that no longer fit.
-- `rules: { instructionFiles: true }` gives the agent the `AGENTS.md`, `CLAUDE.md` and
-  other instruction files of the project.
+- An agent reads the `AGENTS.md`, `CLAUDE.md` and other instruction files of the project,
+  as in Python. `rules: false` ignores them.
 - New methods: `asTool()`, `switchModel()`, `onToolCall()`, and `undo()`, `redo()` and
   `diff()` with `autonomy: { snapshot: true }`. `undo()` takes back only what the run
   changed. A file that somebody changed again after the run stays, and a warning names it.
@@ -164,8 +164,6 @@ The features that Python had and JavaScript did not. Read
   stderr.
 - `git log` shows the whole subject of a commit that has a `|` in it.
 - `chat`, `run`, `agent` and `agents` use the whole question when it has no quotes.
-- `chat`, `run` and the other commands with an agent read the instruction files of the project.
-  `PRAISONAI_INSTRUCTION_FILES=false` turns that off.
 
 ### Fixed
 
@@ -223,6 +221,10 @@ The features that Python had and JavaScript did not. Read
 
 **Cost, privacy and files**
 
+- An agent in a folder with an `AGENTS.md`, `CLAUDE.md` or another instruction file sends
+  it with every request, up to 10,000 characters. A message says so once. `rules: false`
+  turns it off for an agent, `PRAISONAI_INSTRUCTION_FILES=false` for a whole program: do
+  that on a server whose files are not meant for its visitors.
 - `start()` with `autonomy: 'full_auto'` or `mode: 'iterative'` works over up to 20
   turns until the task is done, so it can cost more. Set `autonomy.maxIterations`
   lower, or `mode: 'caller'` for one turn. `chat()` stays one turn. `start()` with

@@ -156,8 +156,6 @@ async function setUpLogs(options: ParsedArgs['options']): Promise<void> {
  */
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
-  // A person who works in a project folder wants its AGENTS.md used, as other coding tools do.
-  process.env.PRAISONAI_INSTRUCTION_FILES ??= 'true';
 
   // Fast path for version
   if (argv.length === 0 || argv[0] === '--help' || argv[0] === '-h') {
