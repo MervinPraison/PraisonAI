@@ -387,6 +387,25 @@ class Task:
         self.planning = planning
         self.hooks = hooks
         self.caching = caching
+        # These are stored but nothing reads them, so say so instead of losing them silently.
+        unused = [
+            key for key in (
+                "autonomy", "knowledge", "web", "reflection", "planning", "hooks", "caching", "output_config")
+            if getattr(self, key)
+        ]
+        if unused:
+            import warnings
+            agent_level = [key for key in unused if key != "output_config"]
+            hints = []
+            if agent_level:
+                hints.append(f"Set {', '.join(agent_level)} on the task's Agent.")
+            if "output_config" in unused:
+                hints.append("Use output= instead of output_config=.")
+            warnings.warn(
+                f"Task '{name or str(description)[:50]}': {', '.join(unused)} has no effect on a Task. "
+                + " ".join(hints),
+                UserWarning, stacklevel=2,
+            )
         # Output variable name - for storing output in workflow variables
         # Only set from param if explicitly provided (unified output may have set it)
         if output_variable is not None:
