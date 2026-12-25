@@ -122,7 +122,7 @@ def test_discover_mcp_tools_times_out_slow_server():
     def fake_create(self, server, timeout=30):
         import time
 
-        time.sleep(5)
+        time.sleep(1)  # discovery still waits for the abandoned worker to end
         return _FakeMCP([_make_tool("read", "Read a file")])
 
     with mock.patch.object(tools_cmd, "_MCP_DISCOVERY_TIMEOUT_S", 0.1), \

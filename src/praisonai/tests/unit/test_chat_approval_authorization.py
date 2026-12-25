@@ -89,12 +89,12 @@ class TestTelegramAuthorization:
         from praisonai.bots._telegram_approval import TelegramApproval
 
         return TelegramApproval(
-            token="t", chat_id="123", timeout=1, poll_interval=0.05, **kwargs
+            token="t", chat_id="123", poll_interval=0.05, **{"timeout": 1, **kwargs}
         )
 
     def test_unauthorized_press_is_ignored(self):
         """A tap from a non-allowlisted user must NOT resolve the approval."""
-        backend = self._backend(allowed_approvers=["999"])
+        backend = self._backend(timeout=0.3, allowed_approvers=["999"])
         answered = []
 
         async def mock_api(method, payload, **kwargs):
@@ -185,7 +185,7 @@ class TestTelegramAuthorization:
 
     def test_callback_from_different_chat_ignored(self):
         """A tap on a same-message_id button in a DIFFERENT chat must not resolve."""
-        backend = self._backend(allowed_approvers=["999"])
+        backend = self._backend(timeout=0.3, allowed_approvers=["999"])
 
         async def mock_api(method, payload, **kwargs):
             if method == "sendMessage":
@@ -219,11 +219,11 @@ class TestSlackAuthorization:
         from praisonai.bots._slack_approval import SlackApproval
 
         return SlackApproval(
-            token="xoxb-t", channel="C1", timeout=1, poll_interval=0.05, **kwargs
+            token="xoxb-t", channel="C1", poll_interval=0.05, **{"timeout": 1, **kwargs}
         )
 
     def test_unauthorized_reply_ignored(self):
-        backend = self._backend(allowed_approvers=["U_OWNER"])
+        backend = self._backend(timeout=0.3, allowed_approvers=["U_OWNER"])
 
         async def mock_api(method, payload, **kwargs):
             if method == "chat.postMessage":
@@ -290,11 +290,11 @@ class TestDiscordAuthorization:
         from praisonai.bots._discord_approval import DiscordApproval
 
         return DiscordApproval(
-            token="t", channel_id="C1", timeout=1, poll_interval=0.05, **kwargs
+            token="t", channel_id="C1", poll_interval=0.05, **{"timeout": 1, **kwargs}
         )
 
     def test_unauthorized_reply_ignored(self):
-        backend = self._backend(allowed_approvers=["999"])
+        backend = self._backend(timeout=0.3, allowed_approvers=["999"])
 
         async def mock_api(method, path, payload=None, **kwargs):
             if method == "POST" and path.endswith("/messages"):
@@ -479,12 +479,12 @@ class TestWebhookAuthorization:
         from praisonai.bots._webhook_approval import WebhookApproval
 
         return WebhookApproval(
-            webhook_url="https://example.com", timeout=1, poll_interval=0.05, **kwargs
+            webhook_url="https://example.com", poll_interval=0.05, **{"timeout": 1, **kwargs}
         )
 
     def test_unauthorized_immediate_decision_dropped(self):
         """Immediate POST approval from a non-allowlisted approver is dropped."""
-        backend = self._backend(allowed_approvers=["owner"])
+        backend = self._backend(timeout=0.3, allowed_approvers=["owner"])
 
         async def mock_http(method, url, payload=None, **kwargs):
             if method == "POST":
@@ -510,7 +510,7 @@ class TestWebhookAuthorization:
         assert decision.approver == "owner"
 
     def test_unauthorized_poll_decision_dropped(self):
-        backend = self._backend(allowed_approvers=["owner"])
+        backend = self._backend(timeout=0.3, allowed_approvers=["owner"])
 
         async def mock_http(method, url, payload=None, **kwargs):
             if method == "POST":

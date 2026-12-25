@@ -1,10 +1,15 @@
 import pytest
 import os
+import socketserver
 import sys
 import asyncio
 import warnings
 import gc
 from unittest.mock import Mock, patch
+
+# ``shutdown()`` returns only after ``serve_forever`` finishes its current poll,
+# 0.5 seconds by default, and every test with a local stub server waits for it.
+socketserver.BaseServer.serve_forever.__defaults__ = (0.01,)
 
 
 

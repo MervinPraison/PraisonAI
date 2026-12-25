@@ -112,7 +112,7 @@ def _back_date_ingress(journal, ts):
         conn.commit()
 
 
-def test_inbound_transient_outage_not_quarantined(tmp_path):
+def test_inbound_transient_outage_not_quarantined(tmp_path, advance_time):
     """A young stale-claimed entry over the attempt cap replays, not quarantines."""
     journal = InboundJournal(
         path=tmp_path / "ingress.sqlite", claim_timeout=1, max_attempts=3
@@ -121,7 +121,7 @@ def test_inbound_transient_outage_not_quarantined(tmp_path):
     assert key is not None
     for _ in range(3):
         journal._claim_entry(key)  # attempts now == max_attempts
-    time.sleep(1.1)  # claim goes stale
+    advance_time(1.1)  # claim goes stale
     # Entry is only seconds old -> transient outage, must replay not quarantine.
     replayed = journal.replay()
     assert replayed == 1
@@ -129,7 +129,7 @@ def test_inbound_transient_outage_not_quarantined(tmp_path):
     assert journal.pending_count() == 1
 
 
-def test_inbound_poison_message_quarantined_when_old(tmp_path):
+def test_inbound_poison_message_quarantined_when_old(tmp_path, advance_time):
     """An exhausted AND old stale-claimed entry is quarantined."""
     journal = InboundJournal(
         path=tmp_path / "ingress.sqlite", claim_timeout=1, max_attempts=3
@@ -138,7 +138,7 @@ def test_inbound_poison_message_quarantined_when_old(tmp_path):
     assert key is not None
     for _ in range(3):
         journal._claim_entry(key)
-    time.sleep(1.1)
+    advance_time(1.1)
     _back_date_ingress(journal, time.time() - 7 * 3600)  # genuinely old
     replayed = journal.replay()
     assert replayed == 0
@@ -204,7 +204,7 @@ def test_outbound_age_gate_holds_on_older_core(tmp_path, monkeypatch):
     asyncio.run(run())
 
 
-def test_inbound_age_gate_holds_on_older_core(tmp_path, monkeypatch):
+def test_inbound_age_gate_holds_on_older_core(tmp_path, monkeypatch, advance_time):
     """Inbound quarantine also stays age-gated on an older-core install."""
     import praisonai_bot.bots._ingress as ingress_mod
     from praisonai_bot.bots._resilience import LocalDeadLetterPolicy
@@ -220,7 +220,7 @@ def test_inbound_age_gate_holds_on_older_core(tmp_path, monkeypatch):
     assert key is not None
     for _ in range(3):
         journal._claim_entry(key)
-    time.sleep(1.1)
+    advance_time(1.1)
     replayed = journal.replay()
     assert replayed == 1
     assert journal.quarantined_count() == 0
