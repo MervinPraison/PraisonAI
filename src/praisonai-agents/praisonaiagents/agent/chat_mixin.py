@@ -167,7 +167,7 @@ async def _abackoff(agent, seconds, cancel_token):
         cancel_token is not None and getattr(cancel_token, "is_set", lambda: False)()))
 
 
-def _uses_builtin_llm_request_limits(llm, *, asynchronous):
+def _uses_builtin_llm_request_limits(llm, *, asynchronous, entry="get_response"):
     """Check whether dispatch and the underlying request path honor per-request limits."""
     from ..llm.llm import LLM
 
@@ -180,7 +180,7 @@ def _uses_builtin_llm_request_limits(llm, *, asynchronous):
          "_call_responses_api_async", "_call_responses_api_async_impl",
          "_stream_responses_api_async", "_stream_responses_api_async_impl")
         if asynchronous
-        else ("get_response", "_completion_with_retry", "_call_with_retry",
+        else (entry, "_completion_with_retry", "_call_with_retry",
               "_call_responses_api", "_call_responses_api_impl",
               "_stream_responses_api", "_stream_responses_api_impl",
               "_stream_responses_api_events", "_responses_stream_events")
@@ -7346,6 +7346,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             except (ValueError, LookupError):
                 _turn_loop_guard.set(None)
 
+    def _llm_takes_stream_slots(self):
+        """Whether the LLM takes a rate-limit slot before each request of a stream, as it does in chat()."""
+        return self._using_custom_llm and _uses_builtin_llm_request_limits(
+            self.llm_instance, asynchronous=False, entry="get_response_stream")
+
     def _start_stream_turn(self, prompt: str, **kwargs) -> Generator[str, None, Optional[str]]:
         self._last_stop_reason = "completed"
         self._last_error = None
@@ -7373,7 +7378,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
         # Same pre-turn checks as chat()/achat(): a streamed turn must not
         # bypass a configured rate limit or a blocking BEFORE_AGENT hook.
-        _acquire_slot(getattr(self, '_rate_limiter', None), kwargs.get('cancel_token'))
+        if not self._llm_takes_stream_slots():
+            _acquire_slot(getattr(self, '_rate_limiter', None), kwargs.get('cancel_token'))
         tools = kwargs.get("tools")
         if isinstance(tools, list) and not tools:
             tools = self.tools  # Match the streaming tool selection below.
@@ -7635,10 +7641,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # any tool follow-ups) is recorded on the agent (F-08).
                     from ..llm.llm import LLM, _bind_agent_request_limiter
                     _bind_turn = self._llm_turn_binding(self.llm_instance, _custom_llm_tally, live=True)
+                    _limiter = getattr(self, "_rate_limiter", None) if self._llm_takes_stream_slots() else None
 
                     @contextlib.contextmanager
                     def _bind_step():
-                        with _bind_turn(), _bind_agent_request_limiter(self.llm_instance, None, _stream_cancel_token):
+                        with _bind_turn(), _bind_agent_request_limiter(self.llm_instance, _limiter, _stream_cancel_token):
                             yield
 
                     _start_custom = partial(self.llm_instance.get_response_stream, **stream_llm_kwargs)
@@ -8269,6 +8276,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             attempt = 0
                             while True:
                                 _check_chat_cancelled(_stream_cancel_token)
+                                _acquire_slot(getattr(self, "_rate_limiter", None), _stream_cancel_token)
                                 try:
                                     _client = self._openai_client.sync_client
                                     provider_stream = _send_natively(
@@ -8279,7 +8287,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     if delay is None:
                                         raise
                                     _sleep_unless_cancelled(delay, _stream_cancel_token)
-                                    _acquire_slot(getattr(self, "_rate_limiter", None), _stream_cancel_token)
                                     attempt += 1
                             if _model_middleware is not None:
                                 provider_stream = _model_middleware.tee(provider_stream)

@@ -8127,7 +8127,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # Add extra settings for provider-specific parameters (e.g., num_ctx for Ollama)
         if self.extra_settings:
             # Filter out internal parameters that shouldn't be passed to the API
-            filtered_extra_settings = {k: v for k, v in self.extra_settings.items() if k not in ('metrics', 'network_retry_budget')}
+            filtered_extra_settings = {k: v for k, v in self.extra_settings.items() if k not in ('metrics', 'network_retry_budget', 'rate_limiter')}
             params.update(filtered_extra_settings)
         
         # Inject subscription credentials if auth provider is set
