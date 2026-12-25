@@ -209,20 +209,21 @@ class IgnoreMatcher:
         
         # The last rule that matches decides, as in gitignore.
         for rule in reversed(self._rules):
-            if self._rule_matches(path, basename, rule.removeprefix("!")):
-                return not rule.startswith("!")
+            keeps = rule.startswith("!")
+            if self._rule_matches(path, basename, rule.removeprefix("!"), below=not keeps):
+                return not keeps
         return False
     
-    def _rule_matches(self, path: str, basename: str, pattern: str) -> bool:
+    def _rule_matches(self, path: str, basename: str, pattern: str, below: bool = True) -> bool:
         """Check a rule against the path and, unless it is anchored, the basename."""
-        if self._matches(path, pattern):
+        if self._matches(path, pattern, below):
             return True
         # A leading slash anchors the rule to the root, as in gitignore, so
         # "/build" must not match a nested "src/build" by its basename.
         return not pattern.startswith("/") and self._matches(basename, pattern)
 
-    def _matches(self, path: str, pattern: str) -> bool:
-        """Check if path matches pattern."""
+    def _matches(self, path: str, pattern: str, below: bool = True) -> bool:
+        """Check if path matches pattern, or with *below* is in a folder whose path does."""
         if "**" in pattern or pattern.startswith("/"):
             return self._matches_recursive(path, pattern)
 
@@ -232,7 +233,7 @@ class IgnoreMatcher:
             return path == pattern or path.startswith(pattern + "/") or ("/" + pattern + "/") in ("/" + path + "/")
         
         # Standard fnmatch - check full path (or a folder it is in) and basename
-        if fnmatch.fnmatch(path, pattern) or fnmatch.fnmatch(path, pattern + "/*"):
+        if fnmatch.fnmatch(path, pattern) or below and fnmatch.fnmatch(path, pattern + "/*"):
             return True
         if fnmatch.fnmatch(os.path.basename(path), pattern):
             return True

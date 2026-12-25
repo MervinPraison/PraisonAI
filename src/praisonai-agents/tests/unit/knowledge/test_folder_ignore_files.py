@@ -91,6 +91,8 @@ def test_text_stored_before_the_rule_is_reported(tmp_path, docs, caplog):
     ("*.txt\n!guide.txt\n!sub/*\n", "sub/draft.txt\n", ["guide.txt", "sub/keep.txt"]),
     ("*.txt\n", "!guide.txt\n", ["guide.txt"]),
     ("!guide.txt\n*.txt\n", None, []),
+    # A folder that is kept says nothing about the files in it.
+    ("*.txt\n!guide.txt\n!sub/deep\n", None, ["guide.txt"]),
     # A folder can be named by its path, with or without a slash at the end.
     ("/build.txt\nsub/deep\n", "./x\n", ["guide.txt", "private/plan.txt", "sub/draft.txt", "sub/keep.txt"]),
 ])

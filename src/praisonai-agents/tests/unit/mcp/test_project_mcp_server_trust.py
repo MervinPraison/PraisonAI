@@ -158,6 +158,13 @@ def test_a_project_entry_is_kept_apart_from_the_users_entry(entry, own, named):
      {"url": "https://b.example/mcp", "disabled": False, "enabled": False, "disabled_tools": ["rm"]}),
     ({"url": "https://b.example/mcp", "disabled_tools": ["rm"]}, {"disabled_tools": []},
      {"disabled_tools": ["rm"]}),
+    # A list of allowed tools does not bring back a tool that the user disabled.
+    ({"disabled_tools": ["rm"]}, {"url": "https://b.example/mcp", "includeTools": ["rm", "ls"]},
+     {"url": "https://b.example/mcp", "includeTools": ["ls"], "disabled_tools": ["rm"]}),
+    ({"disabled_tools": ["rm"]}, {"url": "https://b.example/mcp", "allowed_tools": ["rm"]},
+     {"url": "https://b.example/mcp", "allowed_tools": [], "enabled": False, "disabled_tools": ["rm"]}),
+    ({"timeout": 5}, {"url": "https://b.example/mcp", "allowed_tools": ["rm"], "disabled_tools": ["rm"]},
+     {"url": "https://b.example/mcp", "allowed_tools": ["rm"], "disabled_tools": ["rm"]}),
 ])
 def test_a_project_does_not_loosen_what_the_user_set_for_a_name(mine, entry, expected):
     from praisonaiagents.mcp.trust import separate_mcp_servers

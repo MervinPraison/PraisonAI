@@ -1804,6 +1804,8 @@ def run_main(
             raise typer.BadParameter("--dry-run supports a new direct prompt only")
         if plan and _plan_permission_conflicts(approval, allow, deny, permission_default):
             raise typer.BadParameter("--plan conflicts with explicit permission flags")
+        from praisonai_code.cli.legacy.env_security import load_env_after_rules
+        load_env_after_rules()  # the .env can name the model
         _print_effective_config(
             output, output_mode, target, model=model, tools=tools, toolset=toolset,
             approval="plan" if plan else approval, allow=allow, deny=deny,

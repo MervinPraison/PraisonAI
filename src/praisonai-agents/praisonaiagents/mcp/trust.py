@@ -101,11 +101,25 @@ def _settings(entry: Dict[str, Any]) -> Dict[str, Any]:
             if k in ("enabled", "disabled", "timeout", "disabled_tools") or (k == "approval" and v == "always")}
 
 
-def _with_blocked_tools(entry: Dict[str, Any], *sources: Dict[str, Any]) -> Dict[str, Any]:
-    """``entry`` with the tools that any of ``sources`` disables, as one list never replaces the other."""
-    lists = [s.get(k) for s in sources for k in ("disabled_tools", "excludeTools", "exclude_tools")]
-    tools = dict.fromkeys(t for found in lists for t in ([found] if isinstance(found, str) else found or []))
-    return {**entry, "disabled_tools": list(tools)} if tools else entry
+def _with_blocked_tools(entry: Dict[str, Any], mine: Dict[str, Any], project: Dict[str, Any]) -> Dict[str, Any]:
+    """``entry`` with the tools that the user's or the project's entry disables: no list replaces the other.
+
+    What the user's entry disables also leaves a list of allowed tools, which would win.
+    """
+    blocked, others = ([t for k in ("disabled_tools", "excludeTools", "exclude_tools") for t in _names(s.get(k))]
+                       for s in (mine, project))
+    if blocked or others:
+        entry = {**entry, "disabled_tools": list(dict.fromkeys(blocked + others))}
+    for key in ("allowed_tools", "includeTools", "include_tools", "enabled_tools", "tool_filter"):
+        if blocked and entry.get(key):
+            entry[key] = [t for t in _names(entry[key]) if t not in blocked]
+            if not entry[key]:  # an empty list allows every tool
+                entry["enabled"] = False
+    return entry
+
+
+def _names(tools: Any) -> List[Any]:
+    return [tools] if isinstance(tools, str) else list(tools or [])
 
 
 def _target(entry: Dict[str, Any]) -> Tuple[Any, Any]:
