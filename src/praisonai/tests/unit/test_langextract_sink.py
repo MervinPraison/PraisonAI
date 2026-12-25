@@ -8,6 +8,8 @@ Unit tests for the langextract observability integration, focusing on:
 - Lazy imports work properly
 """
 
+import sys
+
 import pytest
 import tempfile
 import time
@@ -294,6 +296,34 @@ class TestLangextractCLI:
             
             with pytest.raises(typer.Exit):
                 render(Path("/nonexistent/workflow.yaml"))
+
+
+    def test_render_command_runs_the_workflow_file(self, tmp_path, monkeypatch):
+        """The file is run, whatever ``sys.argv`` holds."""
+        from typer.testing import CliRunner
+
+        import praisonai
+        from praisonai.cli.commands.langextract import app
+        from praisonai.observability import LangextractSink
+
+        workflow, page = tmp_path / "agents.yaml", tmp_path / "out.html"
+        workflow.write_text("framework: praisonai\n")
+        ran = []
+        monkeypatch.setitem(sys.modules, "langextract", Mock())
+        monkeypatch.setattr(praisonai, "run", lambda path: ran.append(path) or "the result", raising=False)
+        monkeypatch.setattr(
+            "praisonai_code.cli.legacy.praison_ai.PraisonAI.handle_direct_prompt",
+            lambda self, prompt: pytest.fail(f"sent to the model as a prompt: {prompt}"),
+        )
+        monkeypatch.setattr(LangextractSink, "close", lambda self: page.write_text("<html>"))
+        monkeypatch.setattr(LangextractSink, "bridge_context_events", lambda **kwargs: None)
+        monkeypatch.setattr("praisonaiagents.trace.protocol.set_default_emitter", lambda emitter: None)
+        monkeypatch.setattr(sys, "argv", ["praisonai", "langextract", "render", str(workflow)])
+
+        result = CliRunner().invoke(app, ["render", str(workflow), "-o", str(page), "--no-open"])
+
+        assert (result.exit_code, ran) == (0, [str(workflow)]), result.output
+        assert "the result" in result.output
 
 
 class TestLangextractObservabilitySetup:

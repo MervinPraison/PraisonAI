@@ -56,7 +56,7 @@ def render(
         import langextract  # noqa: F401 — probe optional dep early for clear error
         from praisonai.observability import LangextractSink, LangextractSinkConfig
         from praisonaiagents.trace.protocol import TraceEmitter, set_default_emitter
-        from praisonai import PraisonAI
+        from praisonai import run
     except ImportError as e:
         typer.echo(
             f"Error: Missing dependencies: {e}. "
@@ -95,12 +95,15 @@ def render(
     )
     
     try:
-        # Run the workflow
-        praison = PraisonAI(agent_file=str(yaml_path))
+        from praisonai_code.cli.legacy.env_security import _load_env_once
+
+        _load_env_once()
         if api_url:
-            praison.api_url = api_url.rstrip("/")
-        
-        result = praison.main()
+            typer.echo("Warning: --api-url has no effect: the workflow runs in this process.", err=True)
+
+        # Not ``PraisonAI().main()``: that reads ``sys.argv`` and would send the
+        # word "langextract" to the model instead of running the file.
+        result = run(str(yaml_path))
         typer.echo(result)
         
     except Exception as e:
