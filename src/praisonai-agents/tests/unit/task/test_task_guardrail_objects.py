@@ -2,7 +2,8 @@
 import pytest
 
 from praisonaiagents import Agent, Task
-from praisonaiagents.guardrails import LLMGuardrail
+from praisonaiagents.config.loader import clear_config_cache
+from praisonaiagents.guardrails import GuardrailChain, LLMGuardrail
 from praisonaiagents.main import TaskOutput
 from praisonaiagents.policy import PolicyConfig, PolicyEngine
 
@@ -11,6 +12,10 @@ from praisonaiagents.policy import PolicyConfig, PolicyEngine
 def _own_home(monkeypatch, tmp_path):
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     monkeypatch.setenv("OPENAI_API_KEY", "x")
+    monkeypatch.chdir(tmp_path)  # a praisonai.toml in the current folder sets defaults
+    clear_config_cache()
+    yield
+    clear_config_cache()
 
 
 class NoSecrets:
@@ -58,11 +63,28 @@ def test_an_llm_with_only_chat_works_alone_and_in_a_list(as_list):
     assert not success and "rude" in error
 
 
-@pytest.mark.parametrize("value", [42, [], ["policy:strict"], ToolsOnly(), [Upper(), ToolsOnly()]],
-                         ids=["int", "empty", "strings", "tools_only", "one_tools_only"])
+@pytest.mark.parametrize("value", [
+    42, [], ["policy:strict"], ToolsOnly(), [Upper(), ToolsOnly()],
+    [GuardrailChain([ToolsOnly()])], [GuardrailChain([])],
+], ids=["int", "empty", "strings", "tools_only", "one_tools_only", "chain_of_tools_only", "empty_chain"])
 def test_a_guardrail_that_would_never_run_is_refused(value):
     with pytest.raises(ValueError, match="validate_output"):
         Task(description="d", guardrails=value)
+
+
+def test_in_a_list_a_callable_llm_that_also_has_chat_is_called_as_before():
+    class Both:
+        def __call__(self, prompt):
+            return "PASS"
+
+        def chat(self, prompt):  # takes no temperature
+            raise AssertionError("not this one")
+
+    assert verdict([LLMGuardrail("polite", llm=Both())], "x")[0]
+
+
+def test_a_chain_in_a_list_checks_the_output():
+    assert verdict([GuardrailChain([NoSecrets()]), Upper()], "a secret") == (False, "no secrets")
 
 
 def test_a_mixed_list_is_refused():
