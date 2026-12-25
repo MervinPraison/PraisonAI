@@ -147,6 +147,17 @@ class DockerSandbox:
                     return f"Path not in allowlist: {part}"
         return None
 
+    def _network_args(self, limits: ResourceLimits) -> List[str]:
+        """Network needs both the limits and the policy, as in SandlockSandbox."""
+        if limits.network_enabled and self.config.security_policy.allow_network:
+            return []
+        if limits.network_enabled:
+            logger.warning(
+                "Docker sandbox runs without network: SecurityPolicy.allow_network is False. "
+                "Set allow_network=True together with network_enabled=True to use the network."
+            )
+        return ["--network", "none"]
+
     def _truncate_output(self, data: bytes) -> bytes:
         """Bound host-side buffered output to the policy's max_output_size.
 
@@ -238,7 +249,21 @@ class DockerSandbox:
         
         limits = limits or self.config.resource_limits
         execution_id = str(uuid.uuid4())
-        
+
+        # The same command policy as run_command(), before the script is
+        # written. A bash script is a command; anything else runs under Python,
+        # where only the interpreter itself is a command.
+        policy_error = self._validate_command_against_policy(
+            ["bash", "-c", code] if language == "bash" else ["python"],
+            self.config.security_policy,
+        )
+        if policy_error:
+            return SandboxResult(
+                execution_id=execution_id,
+                status=SandboxStatus.FAILED,
+                error=policy_error,
+            )
+
         # Drop the script inside the mounted sandbox dir rather than a private
         # /code mount. That way execute() sees files written by write_file() or
         # a prior run_command(), and anything it writes survives for the next
@@ -426,8 +451,7 @@ class DockerSandbox:
             pids = max(limits.max_processes, MIN_CONTAINER_PIDS)
             docker_cmd.extend(["--pids-limit", str(pids)])
         
-        if not limits.network_enabled:
-            docker_cmd.extend(["--network", "none"])
+        docker_cmd.extend(self._network_args(limits))
         
         if env:
             for key, value in env.items():
@@ -625,8 +649,7 @@ class DockerSandbox:
                 ["--pids-limit", str(max(limits.max_processes, MIN_CONTAINER_PIDS))]
             )
         
-        if not limits.network_enabled:
-            docker_cmd.extend(["--network", "none"])
+        docker_cmd.extend(self._network_args(limits))
         
         if env:
             for key, value in env.items():

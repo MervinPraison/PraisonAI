@@ -153,3 +153,72 @@ class TestOutputTruncation:
         out = sandbox._truncate_output(b"x" * 5000)
 
         assert out == b"x" * 5000
+
+
+class TestExecuteAndNetworkPolicy:
+    """execute() keeps the command policy, and allow_network counts on both routes."""
+
+    def _started(self, monkeypatch, tmp_path, **policy):
+        import praisonai_sandbox.docker as module
+
+        started = []
+
+        class _Proc:
+            returncode = 0
+
+            async def communicate(self):
+                return b"ok", b""
+
+        async def fake_exec(*argv, **kwargs):
+            started.append(list(argv))
+            return _Proc()
+
+        monkeypatch.setattr(module.asyncio, "create_subprocess_exec", fake_exec)
+        sandbox = DockerSandbox(config=SandboxConfig(
+            sandbox_type="docker", security_policy=SecurityPolicy(**policy)))
+        sandbox._is_running = True
+        sandbox._temp_dir = str(tmp_path)
+        return sandbox, started
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("policy, language, code, error", [
+        ({"blocked_commands": ["rm -rf"]}, "bash", "cd /x\nrm -rf data", "Blocked command pattern: rm -rf"),
+        ({"allowed_commands": ["python"]}, "bash", "echo hi", "Command not in allowlist: bash"),
+        ({"allowed_commands": ["bash"]}, "python", "print(1)", "Command not in allowlist: python"),
+        ({"blocked_paths": ["/etc/hosts"]}, "bash", "cat /etc/hosts", "Access to blocked path: /etc/hosts"),
+        ({"allowed_paths": ["/sandbox"]}, "bash", "cat /etc/hosts", "Path not in allowlist: /etc/hosts"),
+    ])
+    async def test_execute_applies_the_command_policy(
+            self, monkeypatch, tmp_path, policy, language, code, error):
+        sandbox, started = self._started(monkeypatch, tmp_path, **policy)
+        result = await sandbox.execute(code, language=language)
+        assert (result.status, result.error) == (SandboxStatus.FAILED, error)
+        assert started == [] and list(tmp_path.iterdir()) == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("policy, language, code", [
+        ({"allowed_commands": ["python"]}, "python", "import subprocess  # rm -rf"),
+        ({"allowed_paths": ["/data"]}, "python", "print(1)"),
+        ({}, "bash", "echo one | tr a-z A-Z > /sandbox/out.txt"),
+    ])
+    async def test_execute_still_runs_what_the_policy_allows(
+            self, monkeypatch, tmp_path, policy, language, code):
+        sandbox, started = self._started(monkeypatch, tmp_path, **policy)
+        result = await sandbox.execute(code, language=language)
+        assert result.status == SandboxStatus.COMPLETED
+        assert len(started) == 1 and started[0][-2] == language
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("allow_network", [True, False])
+    @pytest.mark.parametrize("network_enabled", [True, False])
+    async def test_network_needs_policy_and_limits(
+            self, monkeypatch, tmp_path, caplog, allow_network, network_enabled):
+        from praisonaiagents.sandbox import ResourceLimits
+
+        sandbox, started = self._started(monkeypatch, tmp_path, allow_network=allow_network)
+        limits = ResourceLimits(network_enabled=network_enabled)
+        await sandbox.execute("print(1)", limits=limits)
+        await sandbox.run_command("ls", limits=limits)
+        offline = [argv[argv.index("--network") + 1] if "--network" in argv else None for argv in started]
+        assert offline == [None if allow_network and network_enabled else "none"] * 2
+        assert ("allow_network" in caplog.text) == (network_enabled and not allow_network)
