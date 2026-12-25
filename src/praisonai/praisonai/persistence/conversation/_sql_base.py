@@ -460,3 +460,36 @@ class _SQLConversationStoreBase(ConversationStore):
         
         result = self._execute_with_retry(self._run_with_conn, delete_message_rows)
         return result if isinstance(result, int) else 0
+
+
+class _MySQLConversationStoreBase(_SQLConversationStoreBase):
+    """What the MySQL and SingleStore dialects share. Subclasses set ``_driver``, the database module."""
+
+    _json_type = "JSON"
+    _float_type = "DOUBLE"
+    _auto_touch_updated_at = False
+
+    # Indexes are declared inline in the CREATE TABLE DDL.
+    _session_indexes: List[str] = []
+    _message_indexes: List[str] = []
+
+    @property
+    def _transient_errors(self) -> tuple:
+        """Connection errors of the driver that should trigger retry."""
+        errors = []
+        for attr in ("OperationalError", "InterfaceError"):
+            err = getattr(self._driver, attr, None)
+            if isinstance(err, type) and issubclass(err, Exception):
+                errors.append(err)
+        return tuple(errors)
+
+    def _execute(self, conn: Any, sql: str, params: tuple = ()) -> Any:
+        """Execute SQL statement."""
+        cur = conn.cursor()
+        try:
+            cur.execute(sql, params)
+            if sql.strip().upper().startswith(("INSERT", "UPDATE", "DELETE")):
+                return cur.rowcount
+            return None
+        finally:
+            cur.close()
