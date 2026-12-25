@@ -7,6 +7,8 @@ Provides vector store file management functionality via LiteLLM.
 from dataclasses import dataclass, field
 from typing import Optional, Any, Dict, List
 
+from ._response import as_object
+
 
 @dataclass
 class VectorStoreFileResult:
@@ -68,7 +70,7 @@ def vector_store_file_create(
     
     call_kwargs.update(kwargs)
     
-    response = litellm.vector_store_file_create(**call_kwargs)
+    response = as_object(litellm.vector_store_file_create(**call_kwargs))
     
     return VectorStoreFileResult(
         id=getattr(response, 'id', ''),
@@ -114,7 +116,7 @@ async def avector_store_file_create(
     
     call_kwargs.update(kwargs)
     
-    response = await litellm.avector_store_file_create(**call_kwargs)
+    response = as_object(await litellm.avector_store_file_create(**call_kwargs))
     
     return VectorStoreFileResult(
         id=getattr(response, 'id', ''),
@@ -166,7 +168,7 @@ def vector_store_file_list(
     
     call_kwargs.update(kwargs)
     
-    response = litellm.vector_store_file_list(**call_kwargs)
+    response = as_object(litellm.vector_store_file_list(**call_kwargs))
     
     results = []
     data = getattr(response, 'data', response) if hasattr(response, 'data') else response
@@ -214,7 +216,7 @@ async def avector_store_file_list(
     
     call_kwargs.update(kwargs)
     
-    response = await litellm.avector_store_file_list(**call_kwargs)
+    response = as_object(await litellm.avector_store_file_list(**call_kwargs))
     
     results = []
     data = getattr(response, 'data', response) if hasattr(response, 'data') else response
@@ -267,7 +269,7 @@ def vector_store_file_delete(
     
     call_kwargs.update(kwargs)
     
-    response = litellm.vector_store_file_delete(**call_kwargs)
+    response = as_object(litellm.vector_store_file_delete(**call_kwargs))
     return getattr(response, 'deleted', False)
 
 
@@ -299,5 +301,5 @@ async def avector_store_file_delete(
     
     call_kwargs.update(kwargs)
     
-    response = await litellm.avector_store_file_delete(**call_kwargs)
+    response = as_object(await litellm.avector_store_file_delete(**call_kwargs))
     return getattr(response, 'deleted', False)

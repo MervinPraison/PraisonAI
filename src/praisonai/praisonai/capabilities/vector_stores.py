@@ -7,6 +7,8 @@ Provides vector store management functionality via LiteLLM.
 from dataclasses import dataclass, field
 from typing import Optional, Union, List, Any, Dict
 
+from ._response import as_object
+
 
 @dataclass
 class VectorStoreResult:
@@ -61,7 +63,7 @@ def vector_store_create(
         >>> result = vector_store_create("my-store", file_ids=["file-abc123"])
         >>> print(result.id)
     """
-    import litellm
+    import litellm.vector_stores
     
     call_kwargs = {
         'name': name,
@@ -84,7 +86,7 @@ def vector_store_create(
     
     call_kwargs.update(kwargs)
     
-    response = litellm.create_vector_store(**call_kwargs)
+    response = as_object(litellm.vector_stores.create(**call_kwargs))
     
     file_counts = None
     if hasattr(response, 'file_counts'):
@@ -124,7 +126,7 @@ async def avector_store_create(
     
     See vector_store_create() for full documentation.
     """
-    import litellm
+    import litellm.vector_stores
     
     call_kwargs = {
         'name': name,
@@ -147,7 +149,7 @@ async def avector_store_create(
     
     call_kwargs.update(kwargs)
     
-    response = await litellm.acreate_vector_store(**call_kwargs)
+    response = as_object(await litellm.vector_stores.acreate(**call_kwargs))
     
     file_counts = None
     if hasattr(response, 'file_counts'):
@@ -202,7 +204,7 @@ def vector_store_search(
         >>> for r in result.results:
         ...     print(r['score'], r['content'])
     """
-    import litellm
+    import litellm.vector_stores
     
     call_kwargs = {
         'vector_store_id': vector_store_id,
@@ -221,7 +223,7 @@ def vector_store_search(
     
     call_kwargs.update(kwargs)
     
-    response = litellm.search_vector_store(**call_kwargs)
+    response = as_object(litellm.vector_stores.search(**call_kwargs))
     
     results = []
     if hasattr(response, 'data'):
@@ -261,7 +263,7 @@ async def avector_store_search(
     
     See vector_store_search() for full documentation.
     """
-    import litellm
+    import litellm.vector_stores
     
     call_kwargs = {
         'vector_store_id': vector_store_id,
@@ -280,7 +282,7 @@ async def avector_store_search(
     
     call_kwargs.update(kwargs)
     
-    response = await litellm.asearch_vector_store(**call_kwargs)
+    response = as_object(await litellm.vector_stores.asearch(**call_kwargs))
     
     results = []
     if hasattr(response, 'data'):
