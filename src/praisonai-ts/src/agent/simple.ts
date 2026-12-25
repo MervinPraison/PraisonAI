@@ -1892,22 +1892,7 @@ export class Agent {
       } else if (entry instanceof Guardrail) {
         this.guardrails.push(entry);
       } else if (typeof entry === 'function') {
-        const fn = entry;
-        this.guardrails.push(new Guardrail({
-          name: fn.name || `guardrail_${i + 1}`,
-          onFail,
-          check: async (content, ctx) => {
-            const result = await fn(content, ctx);
-            if (typeof result === 'boolean') return { status: result ? 'passed' : 'failed' };
-            if (Array.isArray(result)) {
-              const [ok, value] = result;
-              return ok
-                ? { status: 'passed', modifiedContent: typeof value === 'string' ? value : undefined }
-                : { status: 'failed', message: typeof value === 'string' ? value : undefined };
-            }
-            return result;
-          },
-        }));
+        this.guardrails.push(new Guardrail({ name: entry.name || `guardrail_${i + 1}`, onFail, check: entry as GuardrailConfig['check'] }));
       } else {
         this.guardrails.push(new Guardrail(entry as GuardrailConfig));
       }

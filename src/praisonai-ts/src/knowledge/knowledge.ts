@@ -620,7 +620,7 @@ export class Knowledge implements KnowledgeStoreProtocol {
     this._corpusStats = null;
   }
 
-  /** Normalize content for consistent storage: strip + lowercase. knowledge.py:473-476 */
+  /** The text without the spaces around it and in lower case, to compare texts. `add()` stores a text as it is given. knowledge.py:473-476 */
   normalizeContent(content: string): string {
     return content.trim().toLowerCase();
   }
@@ -694,7 +694,7 @@ export class Knowledge implements KnowledgeStoreProtocol {
 
     if (!hasSupportedExtension(inputPath) && !isRegularFile(inputPath)) {
       // Raw text handed in instead of a path
-      return this.storeTexts([this.normalizeContent(inputPath)], scope, metadata);
+      return this.storeTexts([inputPath.trim()], scope, metadata);
     }
 
     this.log(`Processing as file path: ${inputPath}`);

@@ -138,6 +138,14 @@ describe('Knowledge store / search / scope', () => {
     expect(k.history(other.id)).toEqual([]);
   });
 
+  it('add keeps the letters of a text as they are given', async () => {
+    const k = new Knowledge();
+    const { metadata } = await k.add('  Order ABC-42 ships to Anna ');
+    expect(metadata.results).toMatchObject([{ memory: 'Order ABC-42 ships to Anna' }]);
+    expect(k.getAll().results.map((r) => r.text)).toEqual(['Order ABC-42 ships to Anna']);
+    expect((await k.search('order abc-42')).results).toHaveLength(1);
+  });
+
   it('normalizeContent strips and lowercases like Python', () => {
     expect(new Knowledge().normalizeContent('  Hello World  ')).toBe('hello world');
   });

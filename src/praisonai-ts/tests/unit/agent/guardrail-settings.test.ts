@@ -21,6 +21,11 @@ async function correctable(reason: string) {
 const mustBeFinal = (text: string): [boolean, string] => (text.startsWith('final') ? [true, text] : [false, 'say it is final']);
 
 describe('a rejected answer goes back with the reason', () => {
+  it('also from the same function in an object with a name', async () => {
+    const guardrails = { name: 'final', check: mustBeFinal } as any;
+    expect(await new Agent({ ...await correctable('say it is final'), guardrails }).start('hi')).toBe('final answer');
+  });
+
   it.each([[undefined], [false]])('without any retry option (stream: %s)', async (stream) => {
     const agent = new Agent({ ...await correctable('say it is final'), guardrails: mustBeFinal, ...(stream === undefined ? {} : { stream }) });
     expect(await agent.start('hi')).toBe('final answer');
