@@ -96,6 +96,26 @@ agents:
         # Should mention key SDK concepts
         assert "agent" in prompt.lower() or "tool" in prompt.lower()
 
+    @patch('praisonai.cli.features.recipe_creator.RecipeCreator._get_litellm')
+    def test_a_refusal_gives_the_fallback_recipe(self, mock_get_litellm):
+        """A plain sentence is valid YAML, but it must not become agents.yaml."""
+        import yaml
+        from praisonai.cli.features.recipe_creator import RecipeCreator
+
+        refusal = "I am sorry, I cannot help with that request."
+        mock_response = MagicMock()
+        mock_response.choices = [MagicMock()]
+        mock_response.choices[0].message.content = refusal
+        mock_get_litellm.return_value.completion.return_value = mock_response
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = RecipeCreator().create("Build a web scraper", output_dir=Path(tmpdir))
+            written = (path / "agents.yaml").read_text()
+
+        mock_get_litellm.return_value.completion.assert_called_once()
+        assert refusal not in written
+        assert list(yaml.safe_load(written)["agents"]) == ["assistant"]
+
 
 class TestRecipeCreatorToolsPy:
     """Tests for tools.py generation."""

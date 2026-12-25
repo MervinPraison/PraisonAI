@@ -15,6 +15,7 @@ import logging
 from pathlib import Path
 from typing import Optional, List, Tuple, Any, Dict
 
+from praisonai.code.utils.file_utils import atomic_write
 # DRY: Reuse image reading and URL crawling from the canonical judge module
 # instead of maintaining verbatim copies here.
 from praisonai.replay.judge import (
@@ -86,7 +87,9 @@ class RecipeOptimizer:
         self.custom_judge = judge
         self.custom_rules = rules or []
         self.custom_criteria = criteria
-    
+        # Recipes whose original is already in agents.yaml.bak in this run
+        self._backed_up = set()
+
     def _complete(self, prompt: str, temperature: float, max_tokens: int) -> str:
         """Generate text through the core LLM client (routing, retry, error mapping)."""
         from praisonaiagents.llm import LLM
@@ -337,7 +340,7 @@ class RecipeOptimizer:
             List of improvement suggestions
         """
         # Read current agents.yaml
-        agents_yaml = (recipe_path / "agents.yaml").read_text()
+        agents_yaml = (recipe_path / "agents.yaml").read_text(encoding="utf-8")
         
         # Extract detailed agent issues
         agent_issues = self._extract_agent_issues(report)
@@ -650,7 +653,40 @@ IMPORTANT: The AFTER value must be the EXACT text to use in the YAML file.
             Tuple of (is_valid, list_of_errors)
         """
         return validate_yaml_structure(yaml_content)
-    
+
+    def _problems_in_answer(self, current_yaml: str, new_yaml: str) -> List[str]:
+        """Why the model's answer must not replace the recipe; empty when it may."""
+        import yaml
+
+        try:
+            new = yaml.safe_load(new_yaml)
+        except yaml.YAMLError as e:
+            return [f"the answer is not valid YAML: {str(e)[:200]}"]
+        if not isinstance(new, dict):  # sentence, list, empty
+            return ["the answer is not a recipe"]
+        try:
+            old = yaml.safe_load(current_yaml)
+        except yaml.YAMLError:
+            old = None
+        old = old if isinstance(old, dict) else {}
+
+        # A recipe may already miss something the checklist wants; only a new fault counts.
+        known = self._validate_yaml_structure(current_yaml)[1] if old else []
+        problems = [e for e in self._validate_yaml_structure(new_yaml)[1] if e not in known]
+        for key in ("agents", "roles", "steps", "tasks"):
+            before, after = old.get(key), new.get(key)
+            if not before:
+                continue
+            if type(after) is not type(before):
+                problems.append(f"'{key}' is missing or has another shape")
+            elif isinstance(before, dict):
+                lost = [str(name) for name in before if name not in after]
+                if lost:
+                    problems.append(f"'{key}' lost {', '.join(lost)}")
+            elif len(after) < len(before):
+                problems.append(f"'{key}' has {len(after)} entries, it had {len(before)}")
+        return problems
+
     def apply_improvements(
         self,
         recipe_path: Path,
@@ -668,7 +704,7 @@ IMPORTANT: The AFTER value must be the EXACT text to use in the YAML file.
         """
         # Read current agents.yaml
         agents_yaml_path = recipe_path / "agents.yaml"
-        current_yaml = agents_yaml_path.read_text()
+        current_yaml = agents_yaml_path.read_text(encoding="utf-8")
         
         prompt = f"""You are an expert at modifying PraisonAI agent YAML files.
 
@@ -737,25 +773,23 @@ Output the complete, updated agents.yaml file now:
             # Fix common YAML issues: quote strings with colons
             new_yaml = self._fix_yaml_string_quoting(new_yaml)
             
-            # Validate YAML structure
-            is_valid, errors = self._validate_yaml_structure(new_yaml)
-            
-            if not is_valid:
-                logger.warning(f"Generated YAML has validation errors: {errors}")
-                # Try to fix common issues
-                if "Invalid YAML syntax" in str(errors):
-                    logger.warning("YAML syntax error, keeping original file")
-                    return False
-            
+            # A refusal or a cut-off answer must not replace the recipe
+            problems = self._problems_in_answer(current_yaml, new_yaml)
+            if problems:
+                logger.warning(f"{agents_yaml_path} was not changed: {'; '.join(problems)}")
+                return False
+
             # Ensure hierarchical process is preserved
             new_yaml = self._ensure_hierarchical_preserved(current_yaml, new_yaml)
             
-            # Create backup before writing
+            # Back up once per run, so later rounds keep the user's original
             backup_path = agents_yaml_path.with_suffix('.yaml.bak')
-            backup_path.write_text(current_yaml)
-            
+            if agents_yaml_path not in self._backed_up:
+                atomic_write(str(backup_path), current_yaml)
+                self._backed_up.add(agents_yaml_path)
+
             # Write updated YAML
-            agents_yaml_path.write_text(new_yaml)
+            atomic_write(str(agents_yaml_path), new_yaml)
             logger.info(f"Applied improvements to {agents_yaml_path}")
             logger.info(f"Backup saved to {backup_path}")
             
@@ -904,7 +938,8 @@ Output the complete, updated agents.yaml file now:
             raise ValueError(f"Recipe path does not exist: {recipe_path}")
         
         final_report = None
-        
+        self._backed_up.clear()
+
         for iteration in range(1, self.max_iterations + 1):
             logger.info(f"Optimization iteration {iteration}/{self.max_iterations}")
             

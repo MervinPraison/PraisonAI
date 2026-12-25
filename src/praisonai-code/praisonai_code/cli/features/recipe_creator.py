@@ -630,10 +630,12 @@ NOW GENERATE THE RECIPE FOR: "{goal}"
             # Fix variable format: convert single braces to double braces
             yaml_content = self._fix_variable_format(yaml_content)
             
-            # Validate YAML
+            # Validate YAML: a refusal is valid YAML too, but not a recipe
             import yaml
-            yaml.safe_load(yaml_content)
-            
+            data = yaml.safe_load(yaml_content)
+            if not isinstance(data, dict) or not data.get("agents"):
+                raise ValueError("the answer is not a recipe")
+
             return yaml_content
             
         except Exception as e:
