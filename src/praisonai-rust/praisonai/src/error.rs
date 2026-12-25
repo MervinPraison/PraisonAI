@@ -390,7 +390,8 @@ impl Error {
         Self::Io(std::io::Error::other(msg.into()))
     }
 
-    /// Create a handoff error
+    /// A handoff that failed for another reason than those of
+    /// [`HandoffError`](crate::parity::HandoffError), as [`Error::Workflow`].
     pub fn handoff(msg: impl Into<String>) -> Self {
         Self::Workflow(format!("Handoff error: {}", msg.into()))
     }

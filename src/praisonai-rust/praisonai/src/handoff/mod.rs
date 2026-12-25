@@ -93,7 +93,8 @@ pub struct HandoffConfig {
     #[serde(default = "default_max_context_messages")]
     pub max_context_messages: usize,
 
-    /// Whether to preserve system messages in context
+    /// Whether to preserve system messages in context. The instructions of the
+    /// source agent are not among the messages and are never passed on
     #[serde(default = "default_true")]
     pub preserve_system: bool,
 
@@ -919,7 +920,10 @@ pub struct BoundHandoff {
 impl BoundHandoff {
     /// Change what the target receives, after the context policy was applied.
     /// Filters run in the order in which they were added. The task is
-    /// `context["task"]`. See [`HandoffFilters`] for ready-made ones.
+    /// `context["task"]`. See [`HandoffFilters`] for ready-made ones. The target
+    /// sees the task, the messages and, beside messages, the `source_agent`; the
+    /// rest of the context goes only to later filters and
+    /// [`on_handoff`](Self::on_handoff).
     ///
     /// A filter may be what keeps private data back, so one that panics fails
     /// the handoff.
@@ -1090,9 +1094,12 @@ impl BoundHandoff {
             return Ok(task.to_string());
         }
         let conversation: Vec<String> = input.messages.iter().map(as_text).collect();
+        let from = match input.source_agent.as_deref() {
+            Some(name) if !name.is_empty() => format!("Handoff from {name}"),
+            _ => "Handoff".to_string(),
+        };
         Ok(format!(
-            "[Handoff from {}]\n\nConversation so far:\n{}\n\nYour task:\n{task}",
-            source.name(),
+            "[{from}]\n\nConversation so far:\n{}\n\nYour task:\n{task}",
             conversation.join("\n")
         ))
     }
@@ -1548,6 +1555,7 @@ pub(crate) mod tests {
             .input_filter(HandoffFilters::remove_system_messages)
             .input_filter(|mut data| {
                 data.context.insert("task".into(), "filtered task".into());
+                data.source_agent = None;
                 data
             })
             .on_handoff(move |data| {
@@ -1567,6 +1575,7 @@ pub(crate) mod tests {
             "{prompt}"
         );
         assert!(prompt.ends_with("filtered task"), "{prompt}");
+        assert!(prompt.starts_with("[Handoff]\n"), "{prompt}");
         assert!(
             !prompt.contains("secret") && !prompt.contains("original"),
             "{prompt}"

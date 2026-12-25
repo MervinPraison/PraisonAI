@@ -1130,6 +1130,7 @@ def _restore_checkpoint(ref: str, workspace_dir: Optional[str] = None) -> None:
     import asyncio
     import os
 
+    from praisonai_code.cli.commands.checkpoint import _resolve_checkpoint_id
     from praisonai_code.cli.features.checkpoints import CheckpointsHandler
 
     handler = CheckpointsHandler(
@@ -1138,29 +1139,10 @@ def _restore_checkpoint(ref: str, workspace_dir: Optional[str] = None) -> None:
     )
 
     async def _run() -> bool:
-        service = await handler._get_service()
-        checkpoints = await service.list_checkpoints(limit=100)
-        if not checkpoints:
-            handler._print_error("No checkpoints found to restore")
+        target = await _resolve_checkpoint_id(handler, ref)
+        if target is None:
+            handler._print_error(f"No checkpoint found for: {ref}")
             return False
-        if ref in ("last", "latest"):
-            target = checkpoints[0].id
-        else:
-            # Exact id/short_id first, then a unique prefix; reject ambiguous
-            # prefixes so we never restore the wrong workspace.
-            exact = [cp.id for cp in checkpoints if cp.id == ref or cp.short_id == ref]
-            if exact:
-                target = exact[0]
-            else:
-                prefix_matches = [cp.id for cp in checkpoints if cp.id.startswith(ref)]
-                if len(prefix_matches) == 1:
-                    target = prefix_matches[0]
-                elif len(prefix_matches) > 1:
-                    handler._print_error(f"Ambiguous checkpoint reference: {ref}")
-                    return False
-                else:
-                    handler._print_error(f"No checkpoint found for: {ref}")
-                    return False
         return await handler.restore(target)
 
     if not asyncio.run(_run()):

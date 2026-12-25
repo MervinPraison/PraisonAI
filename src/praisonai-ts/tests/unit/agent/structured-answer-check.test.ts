@@ -56,6 +56,12 @@ describe('an answer that must fit a schema', () => {
 describe('a schema for a single string', () => {
   const word = { type: 'string', minLength: 3 };
 
+  it('keeps the whole text when JSON is only a part of it', async () => {
+    expect(await checkAnswer(z.union([z.string(), z.array(z.number())]), 'see [1]', true)).toEqual({ text: 'see [1]' });
+    expect(await checkAnswer(z.string(), 'Use ```"abc"``` here', true)).toEqual({ text: 'Use ```"abc"``` here' });
+    expect(await checkAnswer(z.string(), '', true)).toEqual({ text: '' });
+  });
+
   it.each(['123', 'true', 'null', 'see [1]', '{"a":1}', 'Paris'])('takes %s when the provider has decoded it', async (text) => {
     expect(await checkAnswer(word, text, true)).toEqual({ text });
     const a = new Agent({ instructions: 'Help.', llm: 'anthropic/claude-sonnet-4-5', verbose: false, stream: false, outputSchema: word } as any);

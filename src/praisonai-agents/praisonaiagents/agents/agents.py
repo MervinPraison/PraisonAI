@@ -1032,7 +1032,7 @@ class AgentTeam(SpawnAnnounceProtocol):
             from ..utils.deprecation import warn_deprecated_param
             warn_deprecated_param(
                 "llm", since="1.0.0", removal="2.0.0", stacklevel=3,
-                alternative="use 'model' instead. Example: AgentTeam(agents=[...], model='gpt-4o-mini')")
+                alternative="use 'model' instead. Example: AgentTeam(agents=[...], model='gpt-6-luna')")
         if manager_llm is not None and manager_model is not None:
             raise TypeError(f"{type(self).__name__}() received both manager_llm= and manager_model=; "
                             "they are the same parameter. Pass only manager_model=.")

@@ -175,6 +175,7 @@ describe('every way to speak', () => {
     ['AudioAgent', () => new AudioAgent().speak('hi')],
     ['AudioAgent with a prefixed model', () => new AudioAgent({ model: 'openai/gpt-audio-1.5' }).speak('hi')],
     ['generateSpeech', () => generateSpeech({ model: 'openai/', text: 'hi' })],
+    ['generateSpeech without a model', () => generateSpeech({ text: 'hi' })],
   ])('%s asks OpenAI for gpt-audio-1.5 under its own name', async (_name, speak) => {
     delete process.env.OPENAI_BASE_URL;
     await speak();

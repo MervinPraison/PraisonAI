@@ -184,7 +184,9 @@ impl DisplayEvent {
 // Callback Registration
 // =============================================================================
 
-/// Register a synchronous display callback
+/// Register a synchronous display callback.
+///
+/// Kept apart from those of [`crate::display`], whose functions do not call it.
 pub fn register_display_callback(
     display_type: impl Into<String>,
     callback: Arc<dyn DisplayCallback>,
@@ -193,7 +195,9 @@ pub fn register_display_callback(
         .insert(display_type.into(), callback);
 }
 
-/// Register an asynchronous display callback
+/// Register an asynchronous display callback.
+///
+/// Kept apart from those of [`crate::display`], whose functions do not call it.
 pub fn register_async_display_callback(
     display_type: impl Into<String>,
     callback: Arc<dyn AsyncDisplayCallback>,

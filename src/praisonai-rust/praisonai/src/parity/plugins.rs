@@ -96,7 +96,9 @@ pub trait ToolPluginProtocol: PluginProtocol {
     fn execute_tool(&self, name: &str, args: serde_json::Value) -> Result<serde_json::Value, String>;
 }
 
-/// Lifecycle hook plugin protocol
+/// Lifecycle hook plugin protocol. Agents do not call it; for that, register
+/// and enable a [`Plugin`](crate::plugins::Plugin) in a `PluginManager`, and use
+/// [`connect_plugins`](crate::plugins::connect_plugins).
 pub trait HookPluginProtocol: PluginProtocol {
     /// Called before agent execution
     fn before_agent(&self, _agent_name: &str, _input: &str) -> Result<Option<String>, String> {
@@ -124,7 +126,9 @@ pub trait HookPluginProtocol: PluginProtocol {
     }
 }
 
-/// Agent lifecycle plugin protocol
+/// Agent lifecycle plugin protocol. Agents do not call it; for that, register
+/// and enable a [`Plugin`](crate::plugins::Plugin) in a `PluginManager`, and use
+/// [`connect_plugins`](crate::plugins::connect_plugins).
 pub trait AgentPluginProtocol: PluginProtocol {
     /// Called when agent is created
     fn on_agent_created(&self, _agent_name: &str) -> Result<(), String> {
@@ -147,7 +151,9 @@ pub trait AgentPluginProtocol: PluginProtocol {
     }
 }
 
-/// LLM call hook plugin protocol
+/// LLM call hook plugin protocol. Agents do not call it; for that, register
+/// and enable a [`Plugin`](crate::plugins::Plugin) in a `PluginManager`, and use
+/// [`connect_plugins`](crate::plugins::connect_plugins).
 pub trait LLMPluginProtocol: PluginProtocol {
     /// Called before LLM call
     fn before_llm_call(&self, _messages: &[LLMMessage]) -> Result<Option<Vec<LLMMessage>>, String> {
@@ -308,7 +314,7 @@ pub fn discover_plugins(dir: &Path) -> Vec<PathBuf> {
 /// Despite its name this runs no plugin: Rust code cannot be loaded from a file
 /// at run time here. Compile plugins in and register them with
 /// [`crate::plugins::PluginManager`]. Files without a readable header are
-/// skipped with a warning.
+/// skipped with a warning. The `[plugins]` settings of a config file are not read.
 pub fn discover_and_load_plugins() -> Vec<PluginMetadata> {
     let mut plugins = Vec::new();
     

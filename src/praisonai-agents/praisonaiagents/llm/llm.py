@@ -3714,9 +3714,10 @@ Respond with ONLY a valid JSON tool call in this format:
         if not tools:
             return None
         
-        # Check cache first
-        tools_key = self._get_tools_cache_key(tools)
-        if tools_key in self._formatted_tools_cache:
+        from ..tools.schema import _has_dynamic_tool_schema
+
+        tools_key = None if _has_dynamic_tool_schema(tools) else self._get_tools_cache_key(tools)
+        if tools_key is not None and tools_key in self._formatted_tools_cache:
             # LRU: re-insert so the entry becomes most-recently-used.
             # A concurrent eviction of the same key just falls through to a miss.
             try:
@@ -3809,12 +3810,13 @@ Respond with ONLY a valid JSON tool call in this format:
 
         # Cache the formatted tools
         result = formatted_tools if formatted_tools else None
-        self._formatted_tools_cache[tools_key] = result
-        while len(self._formatted_tools_cache) > self._max_cache_size:
-            try:
-                del self._formatted_tools_cache[next(iter(self._formatted_tools_cache))]
-            except (KeyError, StopIteration, RuntimeError):
-                break
+        if tools_key is not None:
+            self._formatted_tools_cache[tools_key] = result
+            while len(self._formatted_tools_cache) > self._max_cache_size:
+                try:
+                    del self._formatted_tools_cache[next(iter(self._formatted_tools_cache))]
+                except (KeyError, StopIteration, RuntimeError):
+                    break
         return result
 
     def _resolve_context_window(self) -> int:

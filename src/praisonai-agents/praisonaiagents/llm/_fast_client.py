@@ -551,6 +551,12 @@ class _FastClientBase:
             raise AttributeError(name)  # AsyncOpenAI has no aclose; don't build one to find out
         return getattr(self._open_sdk(), name)
 
+    def without_retries(self):
+        """A copy that sends each request once, for a caller that does its own waiting."""
+        single = type(self)(None, None, 0, None, lambda: self._sdk().with_options(max_retries=0))
+        single._options = {**self._options, "max_retries": 0}
+        return single
+
     def is_closed(self):
         """True after :meth:`close`, as on the SDK client."""
         return self._closed or (self._sdk_client is not None and self._sdk_client.is_closed())

@@ -15,6 +15,20 @@ def _cap(submodule: str, attr: str):
     return get_wrapper_attr(f"praisonai.capabilities.{submodule}", attr)
 
 
+FINE_TUNING_CLOSED_NOTE = (
+    "Note: OpenAI closed its self-serve fine-tuning API on December 15, 2026 (HTTP 410). "
+    "This command still works with an OpenAI-compatible server that offers fine-tuning. "
+    "To train a model yourself, see `praisonai train`."
+)
+
+
+def _print_fine_tuning_error(error: Exception) -> None:
+    """Print a fine-tuning error, and explain it when the API is gone (HTTP 410)."""
+    print(f"Error: {error}")
+    if getattr(error, "status_code", None) == 410 or "Error code: 410" in str(error):
+        print(FINE_TUNING_CLOSED_NOTE)
+
+
 class CapabilitiesHandler:
     """Handler for capabilities CLI commands."""
     
@@ -743,6 +757,7 @@ class CapabilitiesHandler:
             print("\nSubcommands:")
             print("  create   Create a fine-tuning job")
             print("  list     List fine-tuning jobs")
+            print(f"\n{FINE_TUNING_CLOSED_NOTE}")
             return 1
         
         subcommand = unknown_args[0]
@@ -761,7 +776,7 @@ class CapabilitiesHandler:
         """Handle: praisonai fine-tuning create <file_id>"""
         parser = argparse.ArgumentParser(prog="praisonai fine-tuning create")
         parser.add_argument("file_id", help="Training file ID")
-        parser.add_argument("--model", "-m", default="gpt-4o-mini-2024-07-18", help="Base model")
+        parser.add_argument("--model", "-m", default="gpt-4o-mini-2024-07-18", help="Base model your provider can fine-tune")
         parser.add_argument("--suffix", "-s", help="Model name suffix")
         
         try:
@@ -782,7 +797,7 @@ class CapabilitiesHandler:
             
             return 0
         except Exception as e:
-            print(f"Error: {e}")
+            _print_fine_tuning_error(e)
             return 1
     
     @staticmethod
@@ -800,7 +815,7 @@ class CapabilitiesHandler:
             
             return 0
         except Exception as e:
-            print(f"Error: {e}")
+            _print_fine_tuning_error(e)
             return 1
     
     @staticmethod

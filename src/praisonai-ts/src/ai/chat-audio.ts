@@ -9,6 +9,7 @@
  */
 
 import { getEnv, isOpenAIHost } from '../llm/openaiClientOptions';
+import { base64Bytes } from '../utils/base64';
 
 const DEFAULT_SPEECH_MODEL = 'gpt-audio-1.5';
 /** Servers that copy OpenAI's API (Kokoro, LocalAI, ...) serve /audio/speech under this name. */
@@ -127,5 +128,5 @@ export function chatAudioBytes(response: ChatAudioResponse, text: string): Uint8
       console.warn(`The speech may differ from the text: about ${Math.floor(match * 100)}% of it matches.`);
     }
   }
-  return Uint8Array.from(atob(audio.data), c => c.charCodeAt(0));
+  return base64Bytes(audio.data);
 }

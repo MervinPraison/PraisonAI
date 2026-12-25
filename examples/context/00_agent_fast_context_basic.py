@@ -45,7 +45,7 @@ def main():
         
         fc = FastContext(
             workspace_path=".",
-            model="gpt-4o-mini",
+            model="gpt-6-luna",
             max_turns=4,
             max_parallel=8,
         )

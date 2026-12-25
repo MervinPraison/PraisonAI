@@ -5,7 +5,7 @@ roles:
     role: Release Writer
     goal: Deliver a release brief that matches the project's sources
     backstory: You write short, factual release briefs from project records only.
-    llm: openai/gpt-4o-mini
+    llm: openai/gpt-6-luna
     tools:
       - read_project_source
     skills:

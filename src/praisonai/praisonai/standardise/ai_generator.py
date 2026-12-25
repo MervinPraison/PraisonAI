@@ -171,7 +171,7 @@ class AIGenerator:
     """
     
     def __init__(self, 
-                 model: str = "gpt-4o-mini",
+                 model: str = "gpt-6-luna",
                  sdk_root: Optional[Path] = None,
                  docs_root: Optional[Path] = None,
                  examples_root: Optional[Path] = None,

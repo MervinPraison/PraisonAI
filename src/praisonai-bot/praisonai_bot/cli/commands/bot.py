@@ -955,7 +955,7 @@ Start a bot on any platform with: praisonai bot <platform>
 [bold]Examples:[/bold]
   praisonai bot telegram --token $TELEGRAM_BOT_TOKEN
   praisonai bot slack --agent agents.yaml --browser --web
-  praisonai bot discord --tools DuckDuckGoTool --memory --model gpt-4o
+  praisonai bot discord --tools DuckDuckGoTool --memory --model gpt-6-luna
   praisonai bot whatsapp --token $WHATSAPP_ACCESS_TOKEN --phone-id $WHATSAPP_PHONE_NUMBER_ID
   praisonai bot whatsapp --mode web
   praisonai bot linear --token $LINEAR_OAUTH_TOKEN --signing-secret $LINEAR_WEBHOOK_SECRET

@@ -121,7 +121,7 @@ class EvalHandler:
                     role="Assistant",
                     goal="Complete the given task",
                     backstory="You are a helpful assistant.",
-                    llm=llm or model or "gpt-4o-mini", output="minimal"
+                    llm=llm or model or "gpt-6-luna", output="minimal"
                 )
                 # Use prompt as input if input_text not provided
                 if not input_text:

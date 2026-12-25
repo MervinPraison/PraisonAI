@@ -60,7 +60,7 @@ def convert_tools(tools: list | None) -> list[Callable] | None:
 def convert_llm(llm: Any) -> str | None:
     """Convert Langflow LanguageModel to PraisonAI LLM string format.
 
-    PraisonAI uses 'provider/model-name' format (e.g., 'openai/gpt-4o-mini').
+    PraisonAI uses 'provider/model-name' format (e.g., 'openai/gpt-6-luna').
 
     Args:
         llm: LLM from Langflow (could be string, LangChain model, or None)

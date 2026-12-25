@@ -16,6 +16,7 @@
 
 import { randomUUID } from '../utils/uuid';
 import { requireBindToken, tokenMatches } from '../utils/bind-guard';
+import { setHidden } from '../utils/hidden';
 
 /** Default limit for one HTTP request body, the same 10 MB as Python's recipe server. */
 const DEFAULT_MAX_BODY_BYTES = 10 * 1024 * 1024;
@@ -116,7 +117,7 @@ export class MCPServer {
     private logging: boolean;
     private running: boolean = false;
     private httpServer: any = null;
-    private authToken?: string;
+    private authToken!: string | undefined;
     private maxBodyBytes: number;
 
     constructor(config: MCPServerConfig = {}) {
@@ -127,7 +128,7 @@ export class MCPServer {
         this.resources = new Map();
         this.prompts = new Map();
         this.logging = config.logging ?? false;
-        this.authToken = config.authToken ?? process.env.PRAISONAI_MCP_AUTH_TOKEN ?? undefined;
+        setHidden(this, { authToken: config.authToken ?? process.env.PRAISONAI_MCP_AUTH_TOKEN ?? undefined });
         this.maxBodyBytes = config.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
 
         // Register initial tools

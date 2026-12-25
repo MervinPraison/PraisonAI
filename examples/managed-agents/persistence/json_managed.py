@@ -32,7 +32,7 @@ store = DefaultSessionStore(session_dir=SESSION_DIR)
 managed = ManagedAgent(
     provider="local", session_store=store,
     config=LocalManagedConfig(
-        model="gpt-4o-mini", name="JSON Memory Agent",
+        model="gpt-6-luna", name="JSON Memory Agent",
         system="You are a helpful assistant. Remember all facts the user tells you.",
     ),
 )
