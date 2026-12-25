@@ -14,9 +14,11 @@ still overrides -- that is deliberate dependency injection.
 """
 
 import contextlib
+import importlib.util
 import subprocess
 import sys
 import types
+from pathlib import Path
 
 import pytest
 
@@ -168,3 +170,19 @@ def test_registry_is_the_core_module():
     from praisonaiagents.plugins import registry as core_registry
 
     assert _registry is core_registry
+
+
+def test_registry_names_exist_before_the_module_replaces_itself(monkeypatch):
+    """A thread that waits while another one imports ``_registry`` gets the
+    replaced module object, so ``from ... import`` must work on that one too."""
+    import praisonai_code
+
+    path = Path(praisonai_code.__file__).with_name("_registry.py")
+    spec = importlib.util.spec_from_file_location("praisonai_code._registry", path)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+
+    assert sys.modules[spec.name] is not module
+    assert module.PluginRegistry is PluginRegistry
+    assert module.create_lazy_getattr is sys.modules[spec.name].create_lazy_getattr
