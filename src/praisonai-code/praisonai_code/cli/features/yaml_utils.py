@@ -135,6 +135,22 @@ def validate_yaml_structure(yaml_content: str) -> Tuple[bool, List[str]]:
                 if not isinstance(step, dict):
                     errors.append(f"Step {i+1} must be a dictionary")
                     continue
+                if 'parallel' in step and 'route' not in step:
+                    label = f"Step {i+1}"
+                    branches = step['parallel']
+                    agents = data.get('agents')
+                    if not isinstance(branches, list) or not branches:
+                        errors.append(f"{label} 'parallel' must be a nonempty list")
+                    else:
+                        for number, branch in enumerate(branches, 1):
+                            agent = branch.get('agent') if isinstance(branch, dict) else None
+                            if not isinstance(agent, str) or not isinstance(agents, dict) or agent not in agents:
+                                errors.append(f"{label} parallel branch {number} must name a defined agent")
+                    if step.get('context', 'full') not in ('full', 'truncate', 'summarize'):
+                        errors.append(f"{label} has an invalid parallel 'context'")
+                    if step.get('on_failure', 'partial_ok') not in ('partial_ok', 'fail_fast', 'fail_all'):
+                        errors.append(f"{label} has an invalid parallel 'on_failure'")
+                    continue
                 if 'agent' not in step:
                     errors.append(f"Step {i+1} missing 'agent' field")
                 if 'action' not in step:

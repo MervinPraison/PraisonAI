@@ -93,6 +93,34 @@ def test_a_fault_the_recipe_already_had_does_not_block(tmp_path, monkeypatch):
     assert data["steps"] == steps
 
 
+def test_a_valid_new_parallel_group_can_be_added(tmp_path, monkeypatch):
+    parallel = {"parallel": [STEP_A, {"agent": "b"}], "on_failure": "fail_fast"}
+    answer = {**TWO, "steps": [*TWO["steps"], parallel]}
+
+    applied, written = _apply(tmp_path, monkeypatch, yaml.dump(TWO), yaml.dump(answer))
+
+    assert applied
+    assert yaml.safe_load(written)["steps"][-1] == parallel
+
+
+@pytest.mark.parametrize("parallel", [
+    {"parallel": []},
+    {"parallel": [STEP_A, {"agent": "unknown"}]},
+    {"parallel": [STEP_A, "b"]},
+    {"parallel": [STEP_A, STEP_B], "context": "unknown"},
+    {"parallel": [STEP_A, STEP_B], "on_failure": "unknown"},
+])
+def test_an_invalid_new_parallel_group_keeps_the_recipe(tmp_path, monkeypatch, parallel):
+    original = yaml.dump(TWO)
+    answer = yaml.dump({**TWO, "steps": [*TWO["steps"], parallel]})
+
+    applied, written = _apply(tmp_path, monkeypatch, original, answer)
+
+    assert applied is False
+    assert written == original
+    assert not (tmp_path / "agents.yaml.bak").exists()
+
+
 def test_the_backup_is_the_recipe_from_before_the_run(tmp_path, monkeypatch):
     original = yaml.dump(TWO)
     recipe = tmp_path / "agents.yaml"
