@@ -44,7 +44,7 @@
 // Agent - Single agent with instructions, tools, and optional persistence
 // AgentTeam is the primary class (Python parity), Agents/PraisonAIAgents are silent aliases
 export { Agent, AgentTeam, AgentTeam as Team, Agents, PraisonAIAgents, Router } from './agent';
-export type { SimpleAgentConfig, AgentTeamConfig, PraisonAIAgentsConfig, SimpleRouterConfig, SimpleRouteConfig, AgentEvent, AgentStreamOptions, StopReason, AgentMessage } from './agent';
+export type { AgentOptions, RunOptions, SimpleAgentConfig, AgentTeamConfig, PraisonAIAgentsConfig, SimpleRouterConfig, SimpleRouteConfig, AgentEvent, AgentStreamOptions, StopReason, AgentMessage } from './agent';
 export type { FileDiff } from './snapshot/file-history';
 export type { ProjectInstructionsConfig } from './agent/project-instructions';
 export type { AgentAsTool } from './agent/features/as-tool';
@@ -61,6 +61,11 @@ export type {
   TeamUsageMetrics, TeamUsageReport, TeamUsageSummary,
   TeamEvent, TeamEventSource, TeamResult, TeamTaskResult, TeamRunError, TaskCallback, TaskGuardrail, TaskOnError,
 } from './agent';
+export type { Schema, Infer, JsonSchema } from './tools/infer';
+export type { AgentAnswerEvent, AgentAnswerOptions } from './agent/loop/typed-output';
+export type { AgentRunOptions, WithOutcome } from './agent/options';
+export type { EndedRun } from './agent/run-outcome';
+export type { RunStep, RunToolCall } from './agent/loop/types';
 export type { AgentPromptParts } from './agent/features/chat-options';
 export type { AgentCostSummary } from './agent/features/budget';
 export type { AISDKModelObject } from './llm/providers/ai-sdk/model-object-types';
@@ -1296,7 +1301,7 @@ export { reviewTaskOutput, type ReviewOutcome, type ReviewableTask, type ReviewA
 
 export * from './jobs';
 
-export type { AgentModelInput } from './agent/features/model-input';
+export type { AgentModelInput, AgentModelSettings } from './agent/features/model-input';
 export type { AgentKnowledgeInput, AgentKnowledgeStore } from './agent/features/knowledge-input';
 export type { HandoffAgent } from './agent/handoff';
 export type { MCPConnectionOptions } from './tools/mcpHttpStreaming';

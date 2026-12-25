@@ -173,6 +173,13 @@ BUILTIN_PRESETS: Dict[str, Dict[str, Any]] = {
 }
 
 
+def _permission_block(data: Dict[str, Any]) -> Any:
+    """Return the ``permission`` block of a definition, which other files call ``permissions``."""
+    if data.get("permissions") is not None:
+        raise ValueError("an agent definition takes its rules under 'permission', not 'permissions'")
+    return data.get("permission")
+
+
 def resolve_permission_config(
     permission: Optional[Dict[str, Any]] = None,
     mode: Optional[str] = None,
@@ -424,7 +431,7 @@ class CustomDefinitionsDiscovery:
                     goal=data.get("goal"),
                     instructions=data.get("instructions") or data.get("system_prompt"),
                     system_prompt=data.get("system_prompt") or data.get("instructions"),
-                    permission=data.get("permission"),
+                    permission=_permission_block(data),
                     mode=data.get("mode"),
                     source=source
                 )
@@ -442,7 +449,7 @@ class CustomDefinitionsDiscovery:
                     goal=frontmatter.get("goal"),
                     instructions=frontmatter.get("instructions") or body,
                     system_prompt=body or frontmatter.get("instructions"),
-                    permission=frontmatter.get("permission"),
+                    permission=_permission_block(frontmatter),
                     mode=frontmatter.get("mode"),
                     source=source
                 )
@@ -1135,6 +1142,7 @@ def list_delegatable_agents(
 
 def build_subagent_resolver(
     allow_list: Optional[List[str]] = None,
+    plan: bool = False,
 ) -> Tuple[Optional[Any], Dict[str, str]]:
     """Build a named-agent resolver for ``create_subagent_tool``.
 
@@ -1147,6 +1155,7 @@ def build_subagent_resolver(
     Args:
         allow_list: Optional explicit list of delegatable agent names. When
             omitted, agents marked ``mode: subagent`` are used.
+        plan: The run is in plan mode, so the agents it delegates to are too.
 
     Returns:
         A ``(resolver, descriptions)`` tuple. ``resolver`` is ``None`` when
@@ -1177,7 +1186,7 @@ def build_subagent_resolver(
         # restrictions instead of failing at construction.
         agent_config = dict(config)
         agent_permissions = agent_config.pop("permissions", None) or {}
-        if agent_permissions:
+        if agent_permissions or plan:
             from praisonai_code.cli.features._approval_bridge import (
                 resolve_approval_config,
             )
@@ -1187,9 +1196,10 @@ def build_subagent_resolver(
                 for action in agent_permissions.values()
             )
             agent_config["approval"] = resolve_approval_config(
-                "console",
+                "plan" if plan else "console",
                 non_interactive=not has_ask_rules,
                 permissions_config=agent_permissions,
+                ready_answers_only=True,
             )
 
         return Agent(**agent_config)

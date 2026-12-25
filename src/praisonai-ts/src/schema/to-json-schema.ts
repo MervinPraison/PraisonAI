@@ -81,16 +81,22 @@ const converted = new WeakMap<object, Json>();
 
 /** `schema` as JSON Schema, for a model or a check. A schema object is converted once; the result is only read. */
 export function jsonSchemaOf(schema: any): any {
-  if (!isSchemaObject(schema)) return schema;
+  // jsonSchema() of the AI SDK holds the schema in a field.
+  if (!isSchemaObject(schema) && typeof schema?.jsonSchema !== 'object') return schema;
   let json = converted.get(schema);
   if (!json) converted.set(schema, json = toJsonSchema(schema));
   return json;
 }
 
-/** Whether `value` says what it describes the way a JSON Schema does. */
+/** Whether `value` says what it describes the way a JSON Schema does, also inside jsonSchema() of the AI SDK. */
 export function looksLikeJsonSchema(value: unknown): value is Json {
-  return !!value && typeof value === 'object' &&
-    ['type', 'properties', '$schema', 'anyOf', 'oneOf', 'allOf', '$ref', 'enum', 'const'].some(key => key in value);
+  return !!value && typeof value === 'object' && (Array.isArray((value as Json).required) ||
+    ['type', 'properties', 'additionalProperties', '$schema', 'anyOf', 'oneOf', 'allOf', '$ref', 'enum', 'const', 'jsonSchema'].some(key => key in value));
+}
+
+/** Whether `value` is a schema of any supported kind. `{ name: z.string() }` is none: its fields need a `z.object()`. */
+export function isSchema(value: unknown): boolean {
+  return isSchemaObject(value) || looksLikeJsonSchema(value);
 }
 
 /**

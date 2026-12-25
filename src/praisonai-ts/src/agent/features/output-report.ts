@@ -10,12 +10,16 @@
 import type { OutputConfig } from '../../config';
 import { redact, redactText } from '../../observability/redact';
 import { Logger } from '../../utils/logger';
+import { metered, newMeter, type Meter } from '../loop/record';
 import type { AgentEvent } from '../simple';
 
 interface ReportedAgent {
   name: string;
   model: string;
-  usage: () => { tokensIn: number; tokensOut: number; cost: number };
+  /** What its model calls are counted on. */
+  budget: object;
+  /** Counts the run that this report is about, when its outcome is asked for. */
+  meter?: Meter;
 }
 
 /** What the `editor` output calls a tool. */
@@ -44,7 +48,7 @@ export async function reportRun(
   run: (onEvent: (event: AgentEvent) => void) => Promise<string>,
 ): Promise<string> {
   const startedAt = Date.now();
-  const before = agent.usage();
+  const meter = newMeter(agent.budget, true, agent.meter);
   const { jsonOutput: json, editorOutput: editor, statusTrace: timed } = config;
   const progress = json || editor || config.actionsTrace || timed;
   const line = (text: string) => {
@@ -84,28 +88,26 @@ export async function reportRun(
     onEvent?.(happened);
   };
 
-  const tokens = () => {
-    const { tokensIn, tokensOut, cost } = agent.usage();
-    return { tokens_in: tokensIn - before.tokensIn, tokens_out: tokensOut - before.tokensOut, cost: cost - before.cost };
-  };
   let answer: string;
   try {
-    answer = await run(watch);
+    answer = await metered(meter, () => run(watch));
   } catch (error) {
     const message = redactText(error instanceof Error ? error.message : String(error));
     if (json) event('error', { message, duration_ms: Date.now() - startedAt });
     else line(`✗ ${agent.name}: ${short(message, 200)}`);
     throw error;
   }
+  const { tokensIn, tokensOut, cost } = meter;
   if (json) {
     event('output', { content: answer });
-    event('agent_end', { duration_ms: Date.now() - startedAt, model: agent.model, ...tokens() });
+    event('agent_end', { duration_ms: Date.now() - startedAt, model: agent.model, tokens_in: tokensIn, tokens_out: tokensOut, cost });
     return answer;
   }
   if (showAnswer) console.log(answer);
   if (config.metrics) {
-    const { tokens_in, tokens_out, cost } = tokens();
-    line(`  📊 ${agent.model}: ${tokens_in}→${tokens_out} tokens (~$${cost.toFixed(4)}) ${seconds(startedAt)}`);
+    // Without an async store, runs of one agent that overlap cannot be told apart.
+    const used = Number.isNaN(cost) ? 'tokens not known' : `${tokensIn}→${tokensOut} tokens (~$${cost.toFixed(4)})`;
+    line(`  📊 ${agent.model}: ${used} ${seconds(startedAt)}`);
   }
   return answer;
 }

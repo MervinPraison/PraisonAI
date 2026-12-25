@@ -1,5 +1,6 @@
 """The configured context manager controls model-visible async chat context."""
 
+import logging
 import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -7,6 +8,25 @@ from unittest.mock import AsyncMock
 import pytest
 
 from praisonaiagents import Agent
+from praisonaiagents.context.tokens import estimate_tool_schema_tokens
+
+
+def lookup_weather(city: str) -> str:
+    """Return a weather report for a city."""
+    return city
+
+
+class MCPToolIterable:
+    """MCP-like reusable iterable: intentionally has no ``__len__``."""
+
+    def __iter__(self):
+        return iter([lookup_weather])
+
+
+SINGLE_TOOL_SCHEMA = {
+    "type": "function",
+    "function": {"name": "lookup_weather", "description": "Look up weather."},
+}
 
 
 @pytest.mark.asyncio
@@ -62,3 +82,73 @@ async def test_achat_uses_configured_context_manager(monkeypatch, tmp_path, cust
     else:
         assert turns[0] == prompt
     assert agent.chat_history[-2]["content"] == prompt
+
+
+def test_context_management_counts_mcp_like_iterable_tools(monkeypatch, tmp_path, caplog):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    agent = Agent(name="weather", context=True, output="silent")
+    messages = [{"role": "user", "content": "What is the weather?"}]
+
+    agent._apply_context_management(messages, tools=[lookup_weather])
+    expected = agent.context_manager._ledger.get_ledger().tools_schema
+
+    with caplog.at_level(logging.ERROR, logger="praisonaiagents.agent.chat_mixin"):
+        agent._apply_context_management(messages, tools=MCPToolIterable())
+
+    assert agent.context_manager._ledger.get_ledger().tools_schema == expected > 0
+    assert not any("Context management failed" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.parametrize(
+    ("tools_factory", "expected_tokens", "expected_next"),
+    [
+        pytest.param(
+            lambda: SINGLE_TOOL_SCHEMA,
+            estimate_tool_schema_tokens(SINGLE_TOOL_SCHEMA),
+            None,
+            id="sized-dict",
+        ),
+        pytest.param(
+            lambda: iter([lookup_weather]),
+            0,
+            lookup_weather,
+            id="one-shot-iterator",
+        ),
+    ],
+)
+def test_context_management_preserves_tool_input_semantics(
+    monkeypatch, tmp_path, caplog, tools_factory, expected_tokens, expected_next
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    agent = Agent(name="weather", context=True, output="silent")
+    tools = tools_factory()
+
+    with caplog.at_level(logging.ERROR, logger="praisonaiagents.agent.chat_mixin"):
+        agent._apply_context_management([], tools=tools)
+
+    assert agent.context_manager._ledger.get_ledger().tools_schema == expected_tokens
+    if expected_next is not None:
+        assert next(tools) is expected_next
+    assert not any("Context management failed" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_achat_context_management_accepts_mcp_like_iterable(monkeypatch, tmp_path, caplog):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setattr(Agent, "_default_model", "gpt-4o-mini")
+    monkeypatch.setattr(Agent, "_default_model_checked", True)
+    agent = Agent(name="weather", tools=MCPToolIterable(), context=True, output="silent")
+    complete = AsyncMock(return_value=SimpleNamespace(choices=[SimpleNamespace(
+        message=SimpleNamespace(content="Done.", reasoning_content=None)
+    )]))
+    monkeypatch.setattr(agent, "_achat_completion_with_retry", complete)
+
+    with caplog.at_level(logging.ERROR, logger="praisonaiagents.agent.chat_mixin"):
+        assert await agent.achat("Continue", stream=False) == "Done."
+
+    assert agent.context_manager._ledger.get_ledger().tools_schema > 0
+    assert not any("Context management failed" in record.getMessage() for record in caplog.records)

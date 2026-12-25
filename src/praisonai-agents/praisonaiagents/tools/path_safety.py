@@ -6,7 +6,7 @@ import contextlib
 import os
 import re
 from contextvars import ContextVar
-from typing import Callable, Iterable, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 # Whether the agent's read rules allow one file. Set for the duration of a read
 # tool call; ``None`` when no rules apply.
@@ -81,6 +81,13 @@ def resolve_path(path: str, root: Optional[str] = None) -> str:
     # realpath alone: normpath first would fold "link/.." lexically and
     # check a different file than the one the OS opens.
     return os.path.realpath(candidate)
+
+
+def start_folder(root: str, cwd: Optional[str] = None, env: Optional[Dict[str, str]] = None) -> str:
+    """Return the directory for a command given *cwd* by a tool that works in *root*, not in the current one."""
+    from .shell_tools import _build_subprocess_env, _expandvars
+
+    return os.path.join(root, _expandvars(os.path.expanduser(cwd or ""), _build_subprocess_env(env)))
 
 
 def path_spellings(path: str, root: Optional[str] = None) -> List[List[str]]:

@@ -28,7 +28,7 @@ from praisonaiagents.ui.agui.types import (
     StepFinishedEvent,
     StateSnapshotEvent,
 )
-from praisonaiagents.ui.protocols import A2UI_MIME_TYPE
+from praisonaiagents.ui.protocols import is_a2ui_mime_type
 from praisonaiagents.streaming.events import StreamEventType as _SE
 
 # Identifies which AG-UI run owns the current task/thread. The agent's
@@ -429,12 +429,12 @@ def stream_event_to_agui_events(
             *buffer.close_tool_call(tool_call_id),
             create_tool_result_event(buffer.wire_id(tool_call_id), str(content)),
         ]
-        if isinstance(raw_result, dict) and raw_result.get("mime_type") == A2UI_MIME_TYPE:
+        if isinstance(raw_result, dict) and is_a2ui_mime_type(raw_result.get("mime_type")):
             events.append(
                 CustomEvent(
                     name="a2ui",
                     value={
-                        "mime_type": A2UI_MIME_TYPE,
+                        "mime_type": raw_result["mime_type"],
                         "messages": raw_result.get("messages", []),
                         "surface_id": _infer_a2ui_surface_id(raw_result),
                     },

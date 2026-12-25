@@ -21,7 +21,7 @@ export interface LLMGuardrailConfig {
    * Sends the prompt to the judge and returns its answer, in place of `llm`,
    * `apiKey` and `baseURL`. An Agent passes its own model client here.
    */
-  complete?: (prompt: string) => Promise<string>;
+  complete?: (prompt: string, options?: { signal?: AbortSignal }) => Promise<string>;
   /**
    * What to report when the judge gives no usable verdict (it cannot be reached,
    * or its answer is unclear). `'fail'` (default, as in Python) fails the check;
@@ -94,10 +94,10 @@ export class LLMGuardrail {
     return this.providerPromise;
   }
 
-  private async askJudge(prompt: string): Promise<string> {
-    if (this.config.complete) return this.config.complete(prompt);
+  private async askJudge(prompt: string, signal?: AbortSignal): Promise<string> {
+    if (this.config.complete) return signal ? this.config.complete(prompt, { signal }) : this.config.complete(prompt);
     const provider = await this.getProvider();
-    const result = await provider.generateText({ messages: [{ role: 'user', content: prompt }] });
+    const result = await provider.generateText({ messages: [{ role: 'user', content: prompt }], ...(signal && { signal }) });
     return result.text;
   }
 
@@ -109,9 +109,9 @@ export class LLMGuardrail {
   }
 
   /**
-   * Check content against criteria
+   * Check content against criteria. `signal` ends the request to the judge.
    */
-  async check(content: string): Promise<LLMGuardrailResult> {
+  async check(content: string, { signal }: { signal?: AbortSignal } = {}): Promise<LLMGuardrailResult> {
     const prompt = `Evaluate the following content against this criteria:
 
 Criteria: ${this.criteria}
@@ -126,7 +126,7 @@ Respond with a JSON object containing:
 JSON response:`;
 
     try {
-      const parsed = this.parseResponse(await this.askJudge(prompt));
+      const parsed = this.parseResponse(await this.askJudge(prompt, signal));
 
       if (this.verbose) {
         console.log(`[LLMGuardrail:${this.name}] Score: ${parsed.score}, Passed: ${parsed.status}`);
@@ -141,8 +141,8 @@ JSON response:`;
   /**
    * Run guardrail (alias for check)
    */
-  async run(content: string): Promise<LLMGuardrailResult> {
-    return this.check(content);
+  async run(content: string, options?: { signal?: AbortSignal }): Promise<LLMGuardrailResult> {
+    return this.check(content, options);
   }
 
   private parseResponse(response: string): LLMGuardrailResult {

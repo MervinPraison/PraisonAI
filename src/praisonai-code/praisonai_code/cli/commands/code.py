@@ -133,7 +133,7 @@ def _clear_bypass_approval_backend() -> None:
         pass
 
 
-@app.callback(invoke_without_command=True)
+@app.callback(invoke_without_command=True, context_settings={"allow_interspersed_args": True})
 @scopes_no_plugins
 def code_main(
     ctx: typer.Context,
@@ -503,6 +503,7 @@ def code_main(
                 "console",
                 non_interactive=not has_ask_rules,
                 permissions_config=permission_config,
+                ready_answers_only=True,
             )
         # Apply the profile's model unless the user overrode it with --model.
         if not model and agent_profile.get("llm"):

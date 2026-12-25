@@ -44,8 +44,8 @@ export type FlowEvent =
   | (Exclude<AgentEvent, { type: 'finish' | 'error' }> & FlowEventSource)
   /** The step runs again: drop the text it wrote so far. */
   | ({ type: 'step_retry'; attempt: number; reason: string } & FlowEventSource)
-  /** The step has ended. `text` is its output as text. */
-  | ({ type: 'step_finish'; status: StepStatus; text: string; output?: any; error?: string } & FlowEventSource)
+  /** The step has ended. `text` is its output as text, and `value` the checked answer of a `Task` with a schema. */
+  | ({ type: 'step_finish'; status: StepStatus; text: string; output?: any; value?: any; error?: string } & FlowEventSource)
   /** The run has ended. `text` is the last output as text. */
   | { type: 'finish'; text: string; result: FlowResult }
   /** A step failed and stopped the flow, or the run was cancelled. */
@@ -91,9 +91,9 @@ export function streamObserver(emit: (event: FlowEvent) => void): FlowObserver {
   return {
     start: ({ source }) => emit({ type: 'step_start', ...source }),
     retry: ({ source }, attempt, reason) => emit({ type: 'step_retry', attempt, reason, ...source }),
-    finish: ({ source }, { status, output, error }) => emit({
+    finish: ({ source }, { status, output, value, error }) => emit({
       type: 'step_finish', status, text: textOf(output),
-      ...(output !== undefined && { output }), ...(error && { error: error.message }), ...source,
+      ...(output !== undefined && { output }), ...(value !== undefined && { value }), ...(error && { error: error.message }), ...source,
     }),
   };
 }

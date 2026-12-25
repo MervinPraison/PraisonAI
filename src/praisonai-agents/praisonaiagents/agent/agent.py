@@ -103,9 +103,20 @@ def _isolate_agent_histories(agents, branch_agents):
     scope = ({id(agent) for agent in agents}, branch_agents or {}, {}, _SCOPED_CHAT_HISTORY.get())
     token = _SCOPED_CHAT_HISTORY.set(scope)
     try:
-        yield
+        yield scope[0]  # an agent created in this scope joins it by its id
     finally:
         _SCOPED_CHAT_HISTORY.reset(token)
+
+
+def _agents_with_private_history(agents):
+    """The agents whose transcript is only in memory; a session or database history is shared on purpose."""
+    return [
+        agent for agent in agents
+        if isinstance(agent, Agent)
+        and getattr(agent, "_session_id", None) is None
+        and getattr(agent, "_db", None) is None
+        and not getattr(agent, "auto_save", False)
+    ]
 
 
 def _get_llm_functions():
@@ -619,20 +630,22 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
                 "Install with: pip install praisonai"
             )
     
+    def _declared_tool(self, name):
+        """The tool of this Agent that ``name`` stands for, or None."""
+        # Only declared tools: never globals() or __main__, which execution
+        # refuses too (see ToolExecutionMixin._execute_tool_impl).
+        for tool in self.tools:
+            if callable(tool) and getattr(tool, '__name__', '') == name:
+                return tool
+        return None
+
     def _generate_tool_definition(self, function_name):
         """
         Generate a tool definition from a function name by inspecting the function.
         """
         logger.debug(f"Attempting to generate tool definition for: {function_name}")
 
-        # Only declared tools: never globals() or __main__, which execution
-        # refuses too (see ToolExecutionMixin._execute_tool_impl).
-        func = None
-        for tool in self.tools:
-            if callable(tool) and getattr(tool, '__name__', '') == function_name:
-                func = tool
-                break
-
+        func = self._declared_tool(function_name)
         logger.debug(f"Looking for {function_name} in agent tools: {func is not None}")
 
         if not func or not callable(func):
@@ -2099,21 +2112,6 @@ Your Role: {self.role}
          self._permission_mode) = resolve_agent_approval(
             approval, self._is_interactive_session, self._resolve_default_deny_set)
         
-        # X-13: the caller turned code execution on, but the active tool-safety
-        # policy keeps execute_code from the model. The policy stays; say so once.
-        if allow_code_execution and "execute_code" in self._perm_deny:
-            import warnings
-            _policy = (f"approval={approval!r}" if isinstance(approval, str)
-                       else f"the {os.environ.get('PRAISONAI_TOOL_SAFETY') or 'default'!r} tool-safety preset")
-            warnings.warn(
-                f"Agent {self.name!r}: code execution is on, but {_policy} blocks "
-                "'execute_code', so the model is not offered it. To allow it pass "
-                "approval=True (auto-approve) or approval=\"full\", set "
-                "PRAISONAI_TOOL_SAFETY=off, or run in a terminal to be asked each time.",
-                UserWarning,
-                stacklevel=2,
-            )
-
         # Per-agent autonomy→approval bridge (G-BRIDGE-1 fix)
         # If autonomy level is full_auto and no explicit approval was set,
         # auto-approve all tools for this agent (no global env var).
@@ -2126,17 +2124,21 @@ Your Role: {self.role}
         # ``permissions:`` block was supplied (ApprovalConfig/dict). Its
         # ``deny`` rules then both hide tools from the advertised schema and
         # block them at call time (native + MCP, uniformly). Failures here are
-        # non-fatal — the frozenset tier and call-time gate remain in effect.
-        if self._approval_permissions:
+        # non-fatal — the frozenset tier and call-time gate remain in effect —
+        # except with rules of the user: no agent is built without those.
+        # Rules the user gave the whole process (``set_user_permissions``) apply
+        # to every agent, so they attach a manager even without a block.
+        from ..permissions.user_rules import get_user_permissions
+        if self._approval_permissions or get_user_permissions():
             try:
-                from ..permissions import PermissionManager, PermissionRule
+                from ..permissions.manager import PermissionManager, PermissionRule, working_folder
                 if isinstance(self._approval_permissions, PermissionManager):
                     # Reuse the caller's manager as-is (no disk I/O side-effect).
                     _mgr = self._approval_permissions
                 else:
                     _mgr = PermissionManager(
                         agent_name=self.name,
-                        workspace_root=os.getcwd(),
+                        workspace_root=working_folder(),
                     )
                     if isinstance(self._approval_permissions, dict):
                         _mgr.load_rules_from_config(self._approval_permissions)
@@ -2146,13 +2148,32 @@ Your Role: {self.role}
                                 _mgr.add_rule(_rule)
                 self._permission_manager = _mgr
             except Exception as _e:
-                logging.getLogger(__name__).debug(
+                if get_user_permissions():
+                    raise ValueError(
+                        f"The permission rules of the user could not be applied to agent {self.name!r}: {_e}"
+                    ) from _e
+                logging.getLogger(__name__).warning(
                     "Could not initialize PermissionManager from permissions config: %s", _e
                 )
 
         # Pending approvals for async (non-blocking) mode
         self._pending_approvals = {}
         self._approvals_lock = asyncio.Lock()
+
+        # X-13: the caller turned code execution on, but the active tool-safety
+        # policy keeps execute_code from the model. The policy stays; say so once.
+        if allow_code_execution and self._denied_by_tier("execute_code", None, every_call=True):
+            import warnings
+            _policy = (f"approval={approval!r}" if isinstance(approval, str)
+                       else f"the {os.environ.get('PRAISONAI_TOOL_SAFETY') or 'default'!r} tool-safety preset")
+            warnings.warn(
+                f"Agent {self.name!r}: code execution is on, but {_policy} blocks "
+                "'execute_code', so the model is not offered it. To allow it pass "
+                "approval=True (auto-approve) or approval=\"full\", set "
+                "PRAISONAI_TOOL_SAFETY=off, or run in a terminal to be asked each time.",
+                UserWarning,
+                stacklevel=2,
+            )
         
         # Store the resolved tool_config for cloning (resolved earlier in __init__)
         self._tool_config = _tool_config
@@ -2589,8 +2610,27 @@ Your Role: {self.role}
         """
         import copy
         fork = copy.copy(self)
+        # Its own turn locks too: with the source's, the branches would run one by one.
+        for lock in ("_turn_lock", "_turn_loop_locks"):
+            fork.__dict__.pop(lock, None)
+        fork.__dict__.setdefault("_fork_of", self)  # a handoff tool is bound to the source
+        # Memory connections and approvals stay the source's: a collected fork must not release them.
+        fork._closed = True
         fork.__chat_history_state = AsyncSafeState(list(self.chat_history))
         return fork
+
+    def _adopt_fork(self, fork: "Agent", known) -> None:
+        """Take over the turns of an idle ``fork``. ``known`` holds the ids of the messages it began with.
+
+        A result that a background job of the fork adds later comes here too.
+        """
+        with fork.__chat_history_state.lock() as history:
+            turns = [m for m in history if id(m) not in known]
+            fork.__chat_history_state = self.__chat_history_state
+        self._append_to_chat_history(*turns)
+        for name in ("_last_stop_reason", "_last_error"):
+            if name in fork.__dict__:
+                setattr(self, name, fork.__dict__[name])
 
     def clone_for_channel(self) -> "Agent":
         """Return a fully independent copy of this agent for a gateway channel.
@@ -2748,6 +2788,13 @@ Your Role: {self.role}
         # plugin tool as a caller-declared tool and disabling the plugin could
         # leave the clone with an executable stale capability.
         clone = self.__class__(**{k: v for k, v in clone_kwargs.items() if v is not None})
+        from ..permissions.manager import attach_file_permissions
+        if getattr(self, "_file_permissions", None):
+            attach_file_permissions(clone, {}, {"permissions": self._file_permissions})
+            # The host sets the backend that the file names after construction.
+            clone._approval_backend = self._approval_backend
+            clone._approve_all_tools = self._approve_all_tools
+            clone._approval_timeout = self._approval_timeout
         # The clone receives the resolved model even when it was an SDK default.
         clone._llm_explicit = self._llm_explicit
         # retrieval_config= is not a clone argument. Without it the clone would use
@@ -2844,8 +2891,8 @@ Your Role: {self.role}
         if (key in agent_ids and key not in branch_agents) or any(
             branch_agents.get(original_id) is self for original_id in agent_ids
         ):
-            states[key] = AsyncSafeState(list(baseline.get()))
-            return states[key]
+            # Two tasks of one agent may get here at once: both must use one state.
+            return states.setdefault(key, AsyncSafeState(list(baseline.get())))
         return baseline
     
     def _append_to_chat_history(self, *messages: dict):
@@ -3578,33 +3625,37 @@ Summary:"""
         #   string to block or ``None`` to allow, and ``arguments`` is the
         #   possibly-guardrail-rewritten kwargs dict the tool must run with. The
         #   proxy uses the returned args so a sanitising guardrail's rewrite is
-        #   honoured (not discarded) exactly as on the direct path. BYPASS mode
-        #   skips the permission-deny gate, matching the direct contract, so a
-        #   call permitted directly is not rejected only in code mode. Only runs
+        #   honoured (not discarded) exactly as on the direct path. In BYPASS mode
+        #   only the user's own deny rules count, matching the direct contract, so
+        #   a call permitted directly is not rejected only in code mode. Only runs
         #   in the tool-capable modes.
         policy_hook = None
         if code_tools and code_execution_mode in _tool_capable:
+            from ..approval import is_approval_required
+            from ..approval.utils import read_tool_paths
             from ..permissions import PermissionAction
             from ..tools.path_safety import read_filter
 
             def policy_hook(name, arguments):
                 if self._turn_is_over():  # code left behind by a cut turn may still be running
                     return self._tool_not_started(name)["error"], arguments
-                if not self._is_bypass_mode():
-                    deny = self._check_permission_manager_deny(name, arguments)
-                    if isinstance(deny, dict):
-                        return deny.get("error", "denied by permission policy"), arguments
-                    # A read that needs approval asks here too, as on the direct path.
-                    if self._permission_manager_read_action(name, arguments) == PermissionAction.ASK:
-                        decision = self._resolve_approval_decision(name, arguments, sticky=False)
-                        if decision.approved is not True:
-                            return (decision.reason or "approval denied") \
-                                + self._read_refusal_hint(name, arguments), arguments
-                        if decision.modified_args:
-                            arguments = decision.modified_args
-                            deny = self._check_permission_manager_deny(name, arguments)
-                            if isinstance(deny, dict):
-                                return deny.get("error"), arguments
+                deny = self._check_permission_manager_deny(name, arguments)
+                if isinstance(deny, dict):
+                    return deny.get("error", "denied by permission policy"), arguments
+                # A call that a rule asks about asks here too, as on the direct path.
+                # The proxy itself asks for a tool that always needs approval.
+                action = self._permission_manager_restriction(name, arguments)
+                if action == PermissionAction.DENY or action == PermissionAction.ASK and (
+                        read_tool_paths(name) is not None or not is_approval_required(name)):
+                    decision = self._resolve_approval_decision(name, arguments, sticky=False)
+                    if decision.approved is not True:
+                        return (decision.reason or "approval denied") \
+                            + self._read_refusal_hint(name, arguments), arguments
+                    if decision.modified_args:
+                        arguments = self._clean_tool_arguments(name, decision.modified_args)
+                        deny = self._check_permission_manager_deny(name, arguments)
+                        if isinstance(deny, dict):
+                            return deny.get("error"), arguments
                 verdict = self._check_tool_policy_and_guardrails(name, arguments)
                 if isinstance(verdict, dict):
                     return verdict.get("error", "denied by policy"), arguments
@@ -6526,6 +6577,7 @@ Answer:"""
                 current_response = self._completion_text(response).strip()
             except Exception as e:
                 logger.error(f"Agent {self.name}: Error during guardrail retry: {e}")
+                self._call_on_error(e)  # the turn ends with a "blocked" reply, not as a failed one
                 raise Exception(f"Agent {self.name} guardrail retry failed: {e}")
 
         return current_response
@@ -6623,6 +6675,7 @@ Answer:"""
                 current_response = self._completion_text(response).strip()
             except Exception as e:
                 logger.error(f"Agent {self.name}: Error during guardrail retry: {e}")
+                self._call_on_error(e)  # the turn ends with a "blocked" reply, not as a failed one
                 raise Exception(f"Agent {self.name} guardrail retry failed: {e}")
 
         return current_response

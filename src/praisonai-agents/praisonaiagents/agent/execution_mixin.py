@@ -361,6 +361,18 @@ class ExecutionMixin:
         return result
 
     async def _aexecute_run_prompt(self, prompt, **kwargs):
+        if getattr(self, "auto_save", None):
+            return await self._aexecute_and_save(prompt, **kwargs)
+        return await self._aexecute_prompt(prompt, **kwargs)
+
+    @serial_aturn
+    async def _aexecute_and_save(self, prompt, **kwargs):
+        """One turn and its save. The next turn waits: its unsaved messages must not be saved here."""
+        result = await self._aexecute_prompt(prompt, **kwargs)
+        await asyncio.to_thread(self._auto_save_session)  # file work stays off the loop
+        return result
+
+    async def _aexecute_prompt(self, prompt, **kwargs):
         if self.planning:
             kwargs.pop("show_progress", None)  # start() takes it; async planning prints no panels
         # Initial async parity covers planning with the Agent's native model.
@@ -1743,6 +1755,8 @@ Write the complete compiled report:"""
         The model receives the tool's compact view when it declares one, after
         every hook and trace has seen the full result (as on the sync path).
         """
+        if self._turn_is_over():  # e.g. stopped by an earlier tool of the same reply
+            return self._tool_not_started(function_name)
         if (getattr(self, '_tool_search_config', None) is not None and
                 function_name in ("tool_search", "tool_describe", "tool_call")):
             result = self._handle_bridge_tool_call(

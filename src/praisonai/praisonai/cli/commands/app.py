@@ -61,6 +61,9 @@ def app_command(
         console.print("[yellow]Install with: pip install 'praisonai\\[api]'[/yellow]")
         raise typer.Abort()
     
+    from praisonai_code.cli.features._approval_bridge import mark_served_to_others
+
+    mark_served_to_others()  # before an agent is built: a file's deny then stays above the user's allow
     # Load agents from config file if provided
     agents = []
     if config:
@@ -129,6 +132,7 @@ def _load_agents_from_config(config_path: str, console) -> list:
     if agents_config:
         try:
             from praisonaiagents import Agent
+            from praisonai._approval_spec import attach_file_permissions
             
             for agent_data in agents_config:
                 if isinstance(agent_data, dict):
@@ -138,6 +142,7 @@ def _load_agents_from_config(config_path: str, console) -> list:
                         instructions=agent_data.get('instructions', agent_data.get('goal', '')),
                         llm=agent_data.get('llm'),
                     )
+                    attach_file_permissions(agent, agent_data, config_data)
                     agents.append(agent)
                     console.print(f"[green]✓ Loaded agent: {agent.name}[/green]")
         except Exception as e:

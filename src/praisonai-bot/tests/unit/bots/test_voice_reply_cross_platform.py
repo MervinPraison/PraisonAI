@@ -231,3 +231,104 @@ def test_captioned_slack_audio_follows_text_reply_policy(
     else:
         assert fake_synth == []
         client.files_upload_v2.assert_not_awaited()
+
+
+@pytest.fixture
+def http_calls(monkeypatch):
+    """Run ``use(base_url, session)`` against a local server; return the requests it got."""
+    from aiohttp import ClientSession, web
+
+    def run(use, fail=None):
+        calls = []
+
+        async def handler(request):
+            if request.content_type == "multipart/form-data":
+                fields = await request.post()
+                clip = fields["file"]
+                body = {**fields, "file": (clip.content_type, clip.file.read())}
+            else:
+                body = await request.json()
+            calls.append((request.path.rsplit("/", 1)[-1], body))
+            if fail == calls[-1][0]:
+                return web.json_response({"error": {"message": "unsupported"}}, status=400)
+            return web.json_response({"id": "media-1", "messages": [{"id": f"wamid.{len(calls)}"}]})
+
+        async def main():
+            app = web.Application()
+            app.router.add_post("/{tail:.*}", handler)
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            try:
+                async with ClientSession() as session:
+                    port = site._server.sockets[0].getsockname()[1]
+                    await use(f"http://127.0.0.1:{port}", session)
+            finally:
+                await runner.cleanup()
+
+        _run(main())
+        return calls
+
+    return run
+
+
+@pytest.mark.parametrize("kind, voice, fail, sent", [
+    ("audio", {"mode": "match_inbound"}, None, ["messages", "media", "messages"]),
+    ("text", {"mode": "match_inbound"}, None, ["messages"]),
+    ("audio", None, None, ["messages"]),
+    ("text", {"mode": "always"}, "media", ["messages", "media"]),  # the text reply stands
+])
+def test_whatsapp_cloud_voice_reply(http_calls, fake_synth, monkeypatch, tmp_path, kind, voice, fail, sent):
+    from praisonaiagents.bots import BotConfig
+    from praisonai_bot.bots import whatsapp
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    metadata = {"stt": False, **({"voice": voice} if voice else {})}
+    bot = whatsapp.WhatsAppBot(
+        token="t", phone_number_id="1", agent=object(), config=BotConfig(metadata=metadata))
+    bot._session_mgr = SimpleNamespace(chat=AsyncMock(return_value="Spoken reply."))
+    bot._cache_inbound_media = AsyncMock(return_value=None)
+
+    async def use(url, session):
+        bot._graph_api_base, bot._http_session = url, session
+        await bot._handle_incoming_message(
+            {"type": kind, "from": "1555", "id": "m", kind: {"body": "hi", "id": "a"}}, {}, {})
+
+    calls = http_calls(use, fail)
+    assert [name for name, _ in calls] == sent
+    assert calls[0][1]["text"] == {"body": "Spoken reply."}
+    if len(sent) == 3:
+        assert calls[1][1] == {"messaging_product": "whatsapp", "file": ("audio/ogg", b"ogg")}
+        assert calls[2][1] == {
+            "messaging_product": "whatsapp", "to": "1555", "type": "audio", "audio": {"id": "media-1"}}
+
+
+@pytest.mark.parametrize("spoken", [True, False])
+def test_signal_voice_reply(http_calls, fake_synth, monkeypatch, tmp_path, spoken):
+    from praisonaiagents.bots import BotConfig
+    from praisonai_bot.bots.signal import SignalBot
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    config = BotConfig(metadata={"stt": False, "voice": {"mode": "match_inbound"}})
+    bot = SignalBot(account="+1999", agent=object(), config=config)
+    bot._session = SimpleNamespace(chat=AsyncMock(return_value="Spoken reply."))
+    data = ({"attachments": [{"id": "a", "contentType": "audio/aac"}]} if spoken else {"message": "hi"})
+
+    async def use(url, session):
+        bot._bridge_url, bot._http_session = url, session
+        await bot._handle_envelope({"source": "+1555", "dataMessage": data})
+
+    calls = [body for _, body in http_calls(use)]
+    assert calls[0]["message"] == "Spoken reply."
+    assert calls[1:] == ([{
+        "number": "+1999", "recipients": ["+1555"], "message": "",
+        "base64_attachments": ["data:audio/ogg;filename=clip1.ogg;base64,b2dn"],
+    }] if spoken else [])
+
+
+@pytest.mark.parametrize("name, mime", [
+    ("a.ogg", "audio/ogg"), ("a.opus", "audio/ogg"), ("a.mp3", "audio/mpeg"), ("a.aac", "audio/aac"),
+])
+def test_audio_mime_type(name, mime):
+    assert _tts.audio_mime_type(name) == mime

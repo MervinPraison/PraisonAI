@@ -560,6 +560,8 @@ class JobWorkflowExecutor:
                 tools=tools,
                 llm=model,
             )
+            from ._approval_bridge import attach_file_permissions
+            attach_file_permissions(agent, agent_config, self._data)
             
             # Get prompt - use prompt field, or instructions, or goal
             prompt = agent_config.get("prompt", agent_config.get("goal", instructions))

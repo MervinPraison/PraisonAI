@@ -24,16 +24,20 @@ logger = logging.getLogger(__name__)
 _STRUCTURAL_FIELDS = {"tools", "tasks", "role", "goal", "backstory"}
 
 # Explicit safety gates: an adapter that cannot honour them must not run.
-_SAFETY_FIELDS = frozenset({"approval", "guardrails"})
+_SAFETY_FIELDS = frozenset({"approval", "guardrails", "permissions"})
 
 
 def _is_active_gate(field: str, value: Any) -> bool:
     """True when dropping ``field`` would remove a real gate.
 
-    Disabled values (``approval: false``, ``guardrails: null``) and
-    auto-approve (``--trust`` -> backend ``auto``) gate nothing, so dropping
-    them is harmless. Unparseable approval config fails closed.
+    Disabled values (``approval: false``, ``guardrails: null``),
+    auto-approve (``--trust`` -> backend ``auto``) and ``permissions`` that only
+    allow gate nothing, so dropping them is harmless. Unparseable approval
+    config fails closed.
     """
+    if field == "permissions" and isinstance(value, dict):
+        actions = (rule.get("action") if isinstance(rule, dict) else rule for rule in value.values())
+        return any(str(action).strip().lower() != "allow" for action in actions)
     if field != "approval":
         return bool(value)
     try:
@@ -54,7 +58,7 @@ def warn_unsupported_fields(adapter: Any, spec_extras: Dict[str, Any]) -> None:
     feature set, so no warning is emitted there.
 
     Non-safety fields only warn. Explicit safety gates (``approval``,
-    ``guardrails``) fail closed: running with the gate silently dropped would
+    ``guardrails``, ``permissions``) fail closed: running with the gate silently dropped would
     execute tools the YAML author asked to be gated (safe by default).
     """
     supported = getattr(adapter, "SUPPORTED_YAML_FIELDS", frozenset())

@@ -1,0 +1,97 @@
+/**
+ * The loop of a run: ask the model, run the tools it asks for, ask again, until
+ * it answers. It knows neither the provider (`ModelPort`) nor the agent (it gets
+ * functions), and what it leaves behind is what it returns, and `messages`.
+ */
+import { cancelledOr } from '../../llm/answer-outcome';
+import { randomUUID } from '../../utils/uuid';
+import { answerAtLimit, roundToolChoice, wrapUpMessage, type RepeatGuard } from '../features/step-limit';
+import { stopReasonFor } from '../finish-reason';
+import type { StopReason } from '../simple';
+import type { LoopMessage, LoopToolCall, ModelPort, ModelReply, ModelRequest } from './types';
+
+export interface LoopInput extends Pick<ModelRequest, 'tools' | 'toolChoice' | 'schema' | 'temperature' | 'signal' | 'onToken'> {
+  port: ModelPort;
+  /** What the model is asked with. In a run with tools, each reply and each tool result is added to it. */
+  messages: LoopMessage[];
+  /** Model calls of an earlier attempt at the same run. They count toward `maxRounds`. */
+  roundsDone?: number;
+  /** After this many calls with tools the model has to answer without them. */
+  maxRounds: number;
+  repeats: Pick<RepeatGuard, 'stopped'>;
+  /** Runs the calls of one round; resolves to one tool message for each. */
+  runTools(calls: LoopToolCall[]): Promise<LoopMessage[]>;
+  /** Before the model is asked again: make `messages` fit. */
+  afterRound?(): unknown;
+  /** Given when somebody wants to know every reply, not only the last one. Added to as they arrive. */
+  replies?: ModelReply[];
+}
+
+/** The answer, and how the run came to it. */
+export interface LoopEnd extends Omit<ModelReply, 'toolCalls'> {
+  stopReason: StopReason;
+  /** The model was made to answer because it may not call more tools. `text` is '' when it had nothing to say. */
+  atLimit: boolean;
+}
+
+export async function runLoop(run: LoopInput): Promise<LoopEnd> {
+  const { port, messages, tools, schema, temperature, signal, onToken } = run;
+
+  const ask = async (request: ModelRequest): Promise<ModelReply> => {
+    if (signal?.aborted) throw cancelledOr(undefined, signal);
+    request.temperature = temperature;
+    request.signal = signal;
+    let reply: ModelReply;
+    try {
+      reply = await port.ask(request);
+    } catch (error) {
+      // The model did answer, and the run ends with it: over the budget, cut, refused or cancelled.
+      const { code, partialText } = (error ?? {}) as { code?: unknown; partialText?: string };
+      if (partialText || code === 'TOKEN_LIMIT' || code === 'REFUSED') run.replies?.push({ text: partialText ?? '' });
+      throw error;
+    }
+    if (reply.toolCalls) reply.toolCalls = withOwnIds(reply.toolCalls);
+    run.replies?.push(reply);
+    // A model that does not look at the signal answers too late.
+    if (signal?.aborted) throw cancelledOr(undefined, signal, reply.text);
+    return reply;
+  };
+
+  for (let round = (run.roundsDone ?? 0) + 1; ; round++) {
+    // Set when no tool may run any more: this request asks for the answer.
+    const wrapUp = tools && wrapUpMessage(round, run.maxRounds, run.repeats);
+    const reply = await ask(tools ? {
+      messages: wrapUp ? [...messages, wrapUp] : messages,
+      tools,
+      toolChoice: roundToolChoice(run.toolChoice, round, wrapUp),
+      onToken,
+      wrapUp: Boolean(wrapUp),
+    } : { messages, schema, onToken });
+
+    const calls = tools && !wrapUp && reply.toolCalls?.length ? reply.toolCalls : undefined;
+    if (tools) messages.push({ role: 'assistant', content: reply.text, tool_calls: calls });
+    if (calls) {
+      messages.push(...await run.runTools(calls).catch((error) => { throw cancelledOr(error, signal, reply.text); }));
+      await run.afterRound?.();
+      continue;
+    }
+
+    // Providers refuse tools and a schema in one request, so the schema gets a request of its own.
+    const answer = tools && schema ? await ask({ messages, schema }) : reply;
+    const { text, finishReason, fits, decoded } = answer;
+    return wrapUp
+      ? { ...answerAtLimit(answer, messages), atLimit: true, finishReason, fits, decoded }
+      : { text, stopReason: stopReasonFor(finishReason, text), atLimit: false, finishReason, fits, decoded };
+  }
+}
+
+/** Some servers send calls without an id, or all with the same one: neither the model nor a listener could tell their results apart. */
+function withOwnIds(calls: LoopToolCall[]): LoopToolCall[] {
+  const seen = new Set<string>();
+  return calls.map((call) => {
+    // At most 40 characters: OpenAI refuses a longer id. A call that has its own stays the same object, which providers remember it by.
+    const own = call.id && !seen.has(call.id) ? call : { ...call, id: `call_${randomUUID().replace(/-/g, '')}` };
+    seen.add(own.id);
+    return own;
+  });
+}

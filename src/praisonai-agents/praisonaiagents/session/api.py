@@ -102,6 +102,7 @@ class Session:
                 while self._get_session_dir().exists():
                     self.session_id = uuid.uuid4().hex[:16]
         self._user_named = bool(user_id)
+        self._unowned_checked = set()  # memory types search_memory() looked through for a named user
         self.user_id = user_id or "default_user"
         self.agent_url = agent_url
         self.timeout = timeout
@@ -235,6 +236,8 @@ class Session:
             agent_kwargs["knowledge"] = knowledge
 
         agent = AgentClass(**agent_kwargs)
+        # Only names the session to tools: the session saves the history itself.
+        agent._owner_session_id = self.session_id
         if self._user_named:
             agent.user_id, agent._user_named = self.user_id, True
         
@@ -685,7 +688,8 @@ class Session:
         """
         search = self.memory.search_short_term if memory_type == "short" else self.memory.search_long_term
         found = search(query, limit=limit, user_id=self.user_id)
-        if len(found) >= limit:
+        # For a named user the second search only feeds the warning: once per session is enough.
+        if len(found) >= limit or (self._user_named and memory_type in self._unowned_checked):
             return found
         # Direct writes of a session without a named user, and older ones, name nobody or
         # the user in memory_config. Over-fetch: other users' records may rank ahead of them.
@@ -696,6 +700,7 @@ class Session:
                    if (r.get("metadata") or {}).get("user_id") in others]
         if not self._user_named:
             return (found + unowned)[:limit]
+        self._unowned_checked.add(memory_type)
         if unowned:
             logger.warning(
                 "Session %s: %d matching memories name no user, so they are not shown to user %r",

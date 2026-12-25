@@ -116,3 +116,17 @@ def test_rule_action_may_be_a_string(action, allowed):
 def test_unknown_rule_action_is_rejected():
     with pytest.raises(ValueError, match="dney"):
         PolicyRule(action="dney", resource="tool:read_file")
+
+
+def test_documented_agent_usage_is_enforced():
+    """The example in the PolicyConfig docstring runs as written and its rules apply."""
+    import textwrap
+
+    from praisonaiagents import Agent
+
+    agent = Agent(name="Assistant")
+    example = textwrap.dedent(PolicyConfig.__doc__.split("Usage::")[1])
+    exec(example, {"agent": agent, "PolicyConfig": PolicyConfig, "PolicyEngine": PolicyEngine})
+
+    assert agent.policy.check_tool("rm notes").allowed is False
+    assert agent.policy.check_tool("pip list").allowed is True

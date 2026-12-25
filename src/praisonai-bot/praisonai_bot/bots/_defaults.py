@@ -13,6 +13,19 @@ from typing import Any, Optional, List, Dict
 logger = logging.getLogger(__name__)
 
 
+def mark_served_to_others() -> None:
+    """Keep the default approval for every agent of this process.
+
+    Others write to a bot, so what the operator allows in their own permission
+    rules does not answer it here. ``allow_shell`` and ``auto_approve_tools`` do.
+    """
+    try:
+        from praisonaiagents.permissions.user_rules import let_user_rules_approve
+    except ImportError:  # older core: an allow rule answers no default approval
+        return
+    let_user_rules_approve(False)
+
+
 def apply_bot_smart_defaults(agent: Any, config: Optional[Any] = None, session_key: str = "default") -> Any:
     """Enhance agent with sensible bot defaults if not already configured.
     
@@ -43,6 +56,7 @@ def apply_bot_smart_defaults(agent: Any, config: Optional[Any] = None, session_k
         from praisonaiagents import Agent as _Agent
     except ImportError:
         return agent
+    mark_served_to_others()
     if not isinstance(agent, _Agent):
         return agent
     

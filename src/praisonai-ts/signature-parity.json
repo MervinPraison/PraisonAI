@@ -1188,7 +1188,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/agent.py:672",
+        "location": "src/praisonai-agents/praisonaiagents/agent/agent.py:685",
         "resolved_class": "Agent"
       },
       "ts_only": [
@@ -1852,7 +1852,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5370",
+        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5531",
         "resolved_class": "ChatMixin"
       },
       "ts_only": [
@@ -1941,7 +1941,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1143",
+        "location": "src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1176",
         "resolved_class": "ExecutionMixin"
       },
       "ts_only": [
@@ -2817,7 +2817,7 @@
           "PraisonAIAgents",
           "Agents"
         ],
-        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:955",
+        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:962",
         "resolved_class": "AgentTeam"
       },
       "ts_only": [
@@ -2955,7 +2955,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:3060",
+        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:3118",
         "resolved_class": "AgentTeam"
       },
       "ts_only": [
@@ -3909,7 +3909,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/handoff.py:598",
+        "location": "src/praisonai-agents/praisonaiagents/agent/handoff.py:606",
         "resolved_class": "Handoff"
       },
       "ts_only": [
@@ -4121,7 +4121,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/knowledge/knowledge.py:81",
+        "location": "src/praisonai-agents/praisonaiagents/knowledge/knowledge.py:97",
         "resolved_class": "Knowledge"
       },
       "ts_only": [],
@@ -4824,7 +4824,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/llm/llm.py:935",
+        "location": "src/praisonai-agents/praisonaiagents/llm/llm.py:948",
         "resolved_class": "LLM"
       },
       "ts_only": [

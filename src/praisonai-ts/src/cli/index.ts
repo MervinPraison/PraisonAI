@@ -147,6 +147,7 @@ function keepCompiledCode(): void {
 async function setUpLogs(options: ParsedArgs['options']): Promise<void> {
   const { Logger } = await import('../utils/logger');
   Logger.offStdout = options.output === 'json';
+  Logger.showDetails = Boolean(options.verbose);
   if (options.verbose || process.env.LOGLEVEL === 'debug') return;
   Logger.setFormatter({ format: ({ level, message }) => `[${level === 'WARNING' ? 'WARN' : level}] ${message}` });
 }

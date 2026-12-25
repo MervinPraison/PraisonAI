@@ -35,9 +35,9 @@ const agent = (name: string) => new Agent({ name, instructions: name, llm: 'gpt-
 const quiet = { verbose: false } as const;
 
 describe('the exported Task in a team', () => {
-  it('README example 3 runs as printed', async () => {
+  it('the README example with tasks runs as printed', async () => {
     const readme = fs.readFileSync(path.join(__dirname, '../../../README.md'), 'utf8');
-    const example = readme.split('### 3. Task-Based Agent Example')[1].match(/```typescript\n([\s\S]*?)```/)![1];
+    const example = readme.split(' Task-Based Agent Example')[1].match(/```typescript\n([\s\S]*?)```/)![1];
     const js = ts.transpileModule(example, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }).outputText;
     const log = jest.spyOn(console, 'log').mockImplementation(() => undefined);
     const error = jest.spyOn(console, 'error').mockImplementation(() => undefined);

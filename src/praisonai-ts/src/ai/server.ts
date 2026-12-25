@@ -9,6 +9,7 @@ import {
   corsHeaders, errorText, hasText, HttpError, MAX_BODY_BYTES, sendResponse, streamResponse, textEvents, textPieces, wholeAnswer,
   type CorsRules,
 } from '../utils/web-server';
+import { redactError } from '../observability/redact';
 
 export interface ServerHandler {
   /** Handle a request */
@@ -59,6 +60,12 @@ async function answer(
   }
   if (config.responseFormatter) return { json: config.responseFormatter(result) };
   return { json: pieces && !hasText(result) ? await wholeAnswer(result, pieces) : result ?? null };
+}
+
+/** The body of the answer to a request that failed. The whole reason goes to the log. */
+function failure(error: unknown): { error: string } {
+  if (!(error instanceof HttpError)) console.error('Handler error:', redactError(error));
+  return { error: errorText(error) };
 }
 
 const statusOf = (error: unknown): number => (error instanceof HttpError ? error.status : 500);
@@ -112,7 +119,7 @@ export function createHttpHandler(config: ServerHandlerConfig): ServerHandler {
         else json(reply.json ?? null);
       } catch (error: any) {
         if (config.onError) await config.onError(error, req, res);
-        else json({ error: errorText(error) }, statusOf(error));
+        else json(failure(error), statusOf(error));
       }
     },
   };
@@ -155,7 +162,7 @@ async function sendThrough(config: ServerHandlerConfig, read: () => Promise<unkn
     else res.json(reply.json);
   } catch (error: any) {
     if (config.onError) await config.onError(error, req, res);
-    else res.status(statusOf(error)).json({ error: errorText(error) });
+    else res.status(statusOf(error)).json(failure(error));
   }
 }
 
@@ -192,7 +199,7 @@ export function createHonoHandler(config: ServerHandlerConfig): (c: any) => Prom
       return 'stream' in reply ? reply.stream : c.json(reply.json, 200, headers);
     } catch (error: any) {
       const own = await config.onError?.(error, c.req, c);
-      return own instanceof Response ? own : c.json({ error: errorText(error) }, statusOf(error), headers);
+      return own instanceof Response ? own : c.json(failure(error), statusOf(error), headers);
     }
   };
 }
@@ -227,7 +234,7 @@ export function createFastifyHandler(config: ServerHandlerConfig): (request: any
       await sendResponse(result.stream, reply.raw);
     } catch (error: any) {
       if (config.onError) await config.onError(error, request, reply);
-      else reply.status(statusOf(error)).send({ error: errorText(error) });
+      else reply.status(statusOf(error)).send(failure(error));
     }
   };
 }

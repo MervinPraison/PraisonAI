@@ -153,7 +153,7 @@ describe('failoverManager', () => {
     expect(sent[1].url).toBe('https://b.invalid/v1/chat/completions');
     // The profile's model override reached the second request.
     expect((mockCreate.mock.calls[1] as [any])[0].model).toBe('model-b');
-    expect(manager.markFailure).toHaveBeenCalledWith(a, '429 rate limit exceeded', true);
+    expect(manager.markFailure).toHaveBeenCalledWith(a, expect.stringMatching(/^429 rate limit exceeded/), true);
     expect(manager.markSuccess).toHaveBeenCalledWith(b);
     expect(retries).toHaveLength(1);
     expect(retries[0]).toMatchObject({ attempt: 1, maxAttempts: 4, profile: 'b', retryInSeconds: 0 });

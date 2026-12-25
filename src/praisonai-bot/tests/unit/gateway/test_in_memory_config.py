@@ -61,3 +61,15 @@ def test_start_with_mapping_records_revision_without_path(monkeypatch):
     assert gw._config_path is None  # no file to watch or reload
     assert gw._applied_config_revision is not None
     assert gw._loaded_config["channels"]["telegram"]["token"] == "t"
+
+
+def test_missing_channels_error_names_a_config_that_loads():
+    """The hint in the error works as written (Issue #6711)."""
+    cfg = {"agents": {"a": {"instructions": "hi"}}}
+    with pytest.raises(ValueError, match="Missing required 'channels'") as error:
+        WebSocketGateway.load_gateway_config(cfg)
+
+    hint = "channels: {local: {}}"
+    assert hint in str(error.value)
+    loaded = WebSocketGateway.load_gateway_config({**cfg, **yaml.safe_load(hint)})
+    assert "local" in loaded["channels"]

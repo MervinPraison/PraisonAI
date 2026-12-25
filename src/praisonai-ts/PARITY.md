@@ -24,7 +24,7 @@
 |--------|-------|
 | Python Core Features | 435 |
 | Python Wrapper Features | 21 |
-| TypeScript Features | 2257 |
+| TypeScript Features | 2270 |
 | **Gap Count** | **4** |
 | Stub Exported (parity shim only) | 0 |
 | P0 (Critical) | 0 |
@@ -759,10 +759,10 @@ from praisonaiagents import AgentFlow, If, Include, Loop, MAX_NESTING_DEPTH, Par
 **Path:** `src/praisonai-ts/src`
 
 <details>
-<summary><strong>agent</strong> (230 exports)</summary>
+<summary><strong>agent</strong> (240 exports)</summary>
 
 ```typescript
-import { AGENT_RUN_STATUSES, Agent, AgentAsTool, AgentChatCallOptions, AgentChatOptions, AgentCostSummary, AgentEvent, AgentExecuteTask, AgentGuardrailEntry, AgentGuardrailFunction... } from 'praisonai';
+import { AGENT_RUN_STATUSES, Agent, AgentAnswerEvent, AgentAnswerOptions, AgentAsTool, AgentChatCallOptions, AgentChatOptions, AgentCostSummary, AgentEvent, AgentExecuteTask... } from 'praisonai';
 ```
 
 </details>
@@ -993,10 +993,10 @@ import { AgentStats, AgentTelemetry, MetricEntry, MinimalTelemetry, PerformanceM
 </details>
 
 <details>
-<summary><strong>tools</strong> (142 exports)</summary>
+<summary><strong>tools</strong> (145 exports)</summary>
 
 ```typescript
-import { ArxivDownloadTool, ArxivPaper, ArxivSearchTool, BaseTool, BudgetExceededError, DelegatorConfig, FunctionTool, InstallHints, MCP, MCPConnectionOptions... } from 'praisonai';
+import { ArxivDownloadTool, ArxivPaper, ArxivSearchTool, BaseTool, BudgetExceededError, DelegatorConfig, FunctionTool, Infer, InstallHints, JsonSchema... } from 'praisonai';
 ```
 
 </details>

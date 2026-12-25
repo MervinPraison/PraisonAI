@@ -1,5 +1,5 @@
 /**
- * The error base: kinds, context protocol and `PraisonAIError`.
+ * The error base: kinds, context protocol, `PraisonAIError` and `LLMError`.
  *
  * Split out of `errors.ts` so a module that only throws (agent/handoff.ts, the
  * tool registry) does not drag the whole error module onto the agent's graph.
@@ -153,6 +153,12 @@ export interface PraisonAIErrorOptions {
 }
 
 /**
+ * The classes besides its own that an error is an `instanceof`. A refusal from
+ * OpenAI is a `RateLimitError` of the `openai` package and an `LLMError` too.
+ */
+export const COUNTS_AS = Symbol('praisonai.countsAs');
+
+/**
  * Base error class with structured context for the PraisonAI SDK.
  *
  * All PraisonAI errors inherit from this to ensure uniform error handling,
@@ -182,6 +188,12 @@ export class PraisonAIError extends Error implements ErrorContextProtocol {
     }
   }
 
+  /** An error may also say itself which classes it counts as: see {@link COUNTS_AS}. */
+  static [Symbol.hasInstance](value: unknown): boolean {
+    return Function.prototype[Symbol.hasInstance].call(this, value)
+      || Boolean((value as { [COUNTS_AS]?: unknown[] } | null | undefined)?.[COUNTS_AS]?.includes(this));
+  }
+
   /**
    * Python parity: `PraisonAIError.__str__`
    * (`[category] message (agent: x, run: y)`). `message` itself stays raw.
@@ -207,7 +219,57 @@ export class PraisonAIError extends Error implements ErrorContextProtocol {
   }
 }
 
-// ============================================================================
-// Specialised errors
-// ============================================================================
+/**
+ * Keyword options of `LLMError`.
+ * Python parity: praisonaiagents/errors.py:163-172
+ */
+export interface LLMErrorOptions {
+  /** Model that produced the failure. Default `"unknown"`. */
+  modelName?: string;
+  /** Who serves the model, such as `openai`, `anthropic` or `google`. */
+  provider?: string;
+  /** HTTP status of the answer, when there was one. */
+  status?: number;
+  /** The error this one was made from. */
+  cause?: unknown;
+  agentId?: string;
+  runId?: string;
+  errorCategory?: AgentErrorKind | LegacyErrorCategory | string;
+  /** Non-retryable unless specified. Default `false`. */
+  isRetryable?: boolean;
+  context?: Record<string, any>;
+}
 
+/**
+ * A model call failed. Every provider's failures are of this class, whatever
+ * else they are: `errorCategory` says what kind, `isRetryable` whether trying
+ * again can help.
+ * Python parity: praisonaiagents/errors.py:155-183 (`LLMError`)
+ */
+export class LLMError extends PraisonAIError {
+  readonly modelName: string;
+  readonly provider?: string;
+  readonly status?: number;
+  readonly cause?: unknown;
+
+  constructor(message: string, options: LLMErrorOptions = {}) {
+    const { modelName = 'unknown', provider, status, cause } = options;
+    super(message, { ...options, context: { ...options.context, model_name: modelName } });
+    this.name = 'LLMError';
+    this.modelName = modelName;
+    // Only what is known, so that the error prints short.
+    if (provider !== undefined) this.provider = provider;
+    if (status !== undefined) this.status = status;
+    if (cause !== undefined) this.cause = cause;
+  }
+}
+
+/** The failed model call that `error` is, or was made from. The AI SDK has names of its own for one. */
+export function modelErrorIn(error: any): any {
+  for (let depth = 0; error && depth < 10; depth++, error = error.cause) {
+    if (error instanceof LLMError || /^AI_(APICall|Retry)Error$/.test(error.name)) return error;
+  }
+}
+
+/** On the event of a tool that failed because a model call did: that error. Not a text, so it is not sent along as JSON. */
+export const MODEL_FAILURE = Symbol('praisonai.modelFailure');

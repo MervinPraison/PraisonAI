@@ -23,7 +23,7 @@ from tests.unit.contract.test_model_middleware_paths_contract import redact
 
 NOT_STREAM = [c for c in _cells() if c.values[0] != "stream"]
 SECRET = "my key is s3cret"
-TOOL_REPLY = contract._chat_reply
+TOOL_REPLY, TOOL_OUTPUT = contract._chat_reply, contract._responses_output
 VERDICTS = []  # what each successive reflection request answers
 
 
@@ -382,6 +382,66 @@ def test_panel_reference_requests_pass_through_the_hooks(stub, mode):  # noqa: F
         "aggregator": "openai/local-model", "base_url": stub, "api_key": "sk-local-fake"})
     assert _turn(agent, mode, SECRET) == "answer s3cret"
     _assert_covered(steps, 3)
+
+
+def _is_internal(steps):
+    return [step.context.metadata.get("internal", False) for step in steps]
+
+
+@pytest.mark.parametrize("mode,route", _cells())
+def test_after_model_sees_the_context_of_its_request(stub, mode, route):  # noqa: F811
+    """The same object, so that a pair of hooks can also pass notes; on a tool turn, one each."""
+    sent, steps = [], []
+
+    @before_model
+    def note(request):
+        request.context.metadata["n"] = len(sent)
+        sent.append(request.context)
+        return request
+
+    def lookup(query: str) -> str:
+        """Look something up."""
+        return "found it"
+
+    agent = _agent(route, stub, hooks=[note, _observer(steps)], tools=[lookup])
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(contract, "_responses_output", TOOL_OUTPUT)
+        patch.setattr(contract, "_chat_reply", TOOL_REPLY)
+        assert _turn(agent, mode) == "hello"
+    assert len(sent) == 2
+    assert [step.context for step in steps] == sent
+    assert [step.context.metadata["n"] for step in steps] == [0, 1]
+    assert steps[0].context.agent_id == "c" and _is_internal(steps) == [False, False]
+
+
+@pytest.mark.parametrize("mode,route", _cells())
+def test_after_model_recognises_an_internal_request(stub, mode, route):  # noqa: F811
+    from praisonaiagents.guardrails import GuardrailChain, LLMGuardrail
+
+    steps = []
+    guardrail = GuardrailChain([LLMGuardrail("be polite", llm="openai/local-model")])
+    agent = _agent(route, stub, hooks=[_observer(steps)], guardrails=guardrail)
+    assert _turn(agent, mode) == "answer s3cret"
+    # The input check, the answer and, unless streamed, the output check.
+    assert _is_internal(steps) == [True, False, True][:3 - (mode == "stream")]
+
+
+@pytest.mark.parametrize("in_place", [False, True])
+@pytest.mark.parametrize("mode", ["chat", "stream"])
+def test_a_request_replaced_by_a_hook_still_gives_the_reply_a_context(stub, mode, in_place):  # noqa: F811
+    from praisonaiagents.hooks import ModelRequest
+
+    steps = []
+
+    @before_model
+    def replace(request):
+        if in_place:
+            request.context = None
+            return request
+        return ModelRequest(messages=request.messages, model=request.model)
+
+    assert _turn(_agent("openai_client", stub, hooks=[replace, _observer(steps)]), mode) == "answer s3cret"
+    assert [step.context.agent_id for step in steps] == ["c"]
 
 
 def test_another_agents_requests_keep_their_own_hooks(stub):  # noqa: F811

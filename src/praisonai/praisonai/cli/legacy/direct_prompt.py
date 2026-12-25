@@ -443,6 +443,7 @@ def handle_direct_prompt(self, prompt):
     
     # Auto-inject project instruction files unless disabled
     rules_context = ""
+    rules_off = False
     try:
         should_load_rules = False
         max_chars = 32000  # Default cap
@@ -450,7 +451,7 @@ def handle_direct_prompt(self, prompt):
         
         # First check for explicit --no-rules flag
         if hasattr(self, 'args') and getattr(self.args, 'no_rules', False):
-            should_load_rules = False
+            rules_off = True
         else:
             # Check for manual include_rules
             include_rules = getattr(self.args, 'include_rules', None) if hasattr(self, 'args') else None
@@ -466,6 +467,7 @@ def handle_direct_prompt(self, prompt):
                     from ..configuration.loader import load_config
                     config = load_config()
                     should_load_rules = config.rules.auto
+                    rules_off = not should_load_rules
                     max_chars = config.rules.max_chars
                 except Exception:
                     pass  # Config not available, use defaults
@@ -509,6 +511,10 @@ def handle_direct_prompt(self, prompt):
             "goal": "Complete the given task",
             "backstory": "You are a helpful AI assistant"
         }
+        # Core adds the project rules to the system prompt on its own. Turn that
+        # off when they are not wanted, or are already in the prompt above.
+        if rules_off or rules_context:
+            agent_config["rules"] = False
         
         # Autonomy Mode - full_auto by default for multi-turn autonomous execution
         # ACP tools disabled by default for speed (~3s vs 174s+); use --acp to enable
@@ -784,22 +790,36 @@ def handle_direct_prompt(self, prompt):
                             from praisonaiagents.approval import console_approval_callback
                             return console_approval_callback(function_name, arguments, risk_level)
                     
+                    # Above the level it is the default prompt: an ``allow`` rule of the user answers it.
+                    level_based_approve.attached_by_default = True
                     set_approval_callback(level_based_approve)
                     print(f"[bold cyan]Auto-approve enabled for tools up to '{max_level}' risk level[/bold cyan]")
             
             # Approval Backend - Set agent-level approval via --approval flag
             approval_flag = getattr(self.args, 'approval', None)
-            if approval_flag:
+            permission_rules = getattr(self.args, 'permissions_config', None)
+            if approval_flag or permission_rules:
                 from ..features._approval_bridge import resolve_approval_config
                 try:
+                    # Rules alone use the console backend, which denies ``ask``
+                    # without a terminal instead of reading piped stdin. On one
+                    # it asks as a run without rules does, with no time limit.
+                    non_interactive = not approval_flag and not (sys.stdin and sys.stdin.isatty())
                     approval_val = resolve_approval_config(
-                        approval_flag,
+                        approval_flag or "console",
+                        non_interactive=non_interactive,
                         all_tools=getattr(self.args, 'approve_all_tools', False),
-                        timeout=getattr(self.args, 'approval_timeout', None),
+                        timeout=getattr(self.args, 'approval_timeout', None) or (None if approval_flag else "none"),
+                        permissions_config=permission_rules,
                     )
                     if approval_val is not None:
                         agent_config["approval"] = approval_val
-                        print(f"[bold cyan]Approval backend: {approval_flag}[/bold cyan]")
+                        if not approval_flag:
+                            approval_val.backend.default_prompt = True
+                            # PRAISONAI_AUTO_APPROVE then approves what it does without rules.
+                            approval_val.backend.implied_by_rules = non_interactive
+                        else:
+                            print(f"[bold cyan]Approval backend: {approval_flag}[/bold cyan]")
                 except ValueError as e:
                     print(f"[red]ERROR: {e}[/red]")
                     sys.exit(1)
@@ -1293,6 +1313,9 @@ def handle_direct_prompt(self, prompt):
                 "goal": f"Process the provided content and {final_instruction.lower()}",
                 "backstory": f"You are an expert at {final_instruction.lower()}. You take research content and transform it into polished, detailed output."
             }
+            
+            if rules_off:
+                final_agent_config["rules"] = False
             
             # Use same LLM config
             if agent_config.get("llm"):
