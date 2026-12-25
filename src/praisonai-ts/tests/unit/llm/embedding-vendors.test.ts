@@ -123,6 +123,22 @@ describe('the settings for the whole program', () => {
     await expect(aiEmbed({ model: 'nonsense/x', value: 'a' })).rejects.toThrow("Unknown embedding provider 'nonsense'");
   });
 
+  it.each([['ai', '@ai-sdk/openai', '@ai-sdk/google'], ['@ai-sdk/openai', '@ai-sdk/google']])('aiEmbed needs no AI SDK package for OpenAI models, and names it for others (without %s)', async (...missing) => {
+    for (const name of missing) jest.doMock(name, () => { throw Object.assign(new Error(`Cannot find module '${name}'\nRequire stack:\n- x`), { code: 'MODULE_NOT_FOUND' }); });
+    process.env.GOOGLE_API_KEY = 'google-key';
+    try {
+      await jest.isolateModulesAsync(async () => {
+        const ai = await import('../../../src/ai/embed');
+        expect(await ai.embed({ model: 'text-embedding-3-small', value: 'a' })).toEqual({ embedding: [0, 1], usage: { tokens: 2 } });
+        expect((await ai.embedMany({ model: 'text-embedding-3-small', values: ['a', 'b'] })).embeddings).toHaveLength(2);
+        expect(asked().map(([url]) => url)).toEqual(Array(2).fill('https://api.openai.com/v1/embeddings'));
+        await expect(ai.embed({ model: 'google/gemini-embedding-2', value: 'a' })).rejects.toThrow('npm install ai @ai-sdk/google');
+      });
+    } finally {
+      missing.forEach((name) => jest.dontMock(name));
+    }
+  });
+
   it('do not decide where aiEmbed sends a key and an address of its own', async () => {
     await aiEmbed({ model: 'text-embedding-3-small', value: 'a', apiKey: 'mine', baseUrl: 'http://own/v1' } as any);
     expect(asked()).toEqual([['http://own/v1/embeddings', 'Bearer mine', 'text-embedding-3-small', undefined]]);
