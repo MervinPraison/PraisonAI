@@ -27,6 +27,8 @@ from ..llm.model_providers import DEFAULT_MODEL, resolve_provider
 
 logger = get_logger(__name__)
 _PLANNING_FAILED = "planning_failed"
+# The caller's schema describes the final answer of a plan, not each step.
+_NO_OUTPUT_SCHEMA = {"output_json": None, "output_pydantic": None}
 _planned_turn_block = contextvars.ContextVar("praisonai_planned_turn_block", default=None)
 
 
@@ -913,6 +915,35 @@ class ExecutionMixin:
                 return self._fail_planning(result, "A planned turn did not complete")
         return result
 
+    def _plan_step_prompt(self, step, results):
+        """The step, with the earlier results that the chat history does not already hold.
+
+        With context management all are repeated, as it may drop them from the request.
+        """
+        known = [] if self.context_manager else [message.get("content") for message in self.chat_history]
+        context = "".join(
+            f"\n\nStep {r['step']} result: {r['result'] if r['result'] else 'No result'}"
+            for r in results if r["result"] not in known
+        )
+        if not context:
+            return step.description
+        return f"{step.description}\n\nContext from previous steps:\n{context}"
+
+    def _shows_plan(self, output_override=None):
+        """Whether start() prints the plan panels: always, unless a quiet output mode was chosen."""
+        from ..config.presets import OUTPUT_PRESETS
+
+        settings = OUTPUT_PRESETS.get(output_override) if isinstance(output_override, str) else None
+        if settings is None:
+            config = getattr(self, "_output_config", None)
+            if config is None:
+                return True
+            settings = vars(config)
+        if settings.get("json_output"):
+            return False
+        return any(settings.get(key) for key in (
+            "verbose", "actions_trace", "editor_output", "metrics", "output_file"))
+
     async def _aexecute_plan(self, prompt, cancel, **kwargs):
         from .run_outcome import PROVIDER_BLOCK_REASONS, classify_finish_reason
 
@@ -922,10 +953,11 @@ class ExecutionMixin:
 
         failed = self._fail_planning
 
-        async def execute_prompt(step_prompt):
+        async def execute_prompt(step_prompt, final=True):
             self._last_error = None
+            options = kwargs if final else {**kwargs, **_NO_OUTPUT_SCHEMA}
             with self._track_planned_turn() as turn:
-                result = await self.achat(step_prompt, **kwargs)
+                result = await self.achat(step_prompt, **options)
             check_cancelled()
             return self._finish_planned_turn(result, turn)
 
@@ -971,16 +1003,11 @@ class ExecutionMixin:
             return failed(None, "The planning model returned an empty plan")
 
         results = []
-        context = ""
         for i, step in enumerate(plan.steps, start=1):
-            step_prompt = step.description
-            if context:
-                step_prompt = f"{step.description}\n\nContext from previous steps:\n{context}"
-            result = await execute_prompt(step_prompt)
+            result = await execute_prompt(self._plan_step_prompt(step, results), final=len(plan.steps) == 1)
             if self.last_stop_reason in (*PROVIDER_BLOCK_REASONS, _PLANNING_FAILED):
                 return result
             results.append({"step": i, "description": step.description, "result": result})
-            context += f"\n\nStep {i} result: {result if result else 'No result'}"
 
         if len(results) == 1:
             return results[0]["result"]
@@ -996,10 +1023,11 @@ class ExecutionMixin:
             if console is not None:
                 console.print(message)
 
-        def execute_prompt(step_prompt):
+        def execute_prompt(step_prompt, final=True):
             self._last_error = None
+            options = kwargs if final else {**kwargs, **_NO_OUTPUT_SCHEMA}
             with self._track_planned_turn() as turn:
-                result = self.chat(step_prompt, **kwargs)
+                result = self.chat(step_prompt, **options)
             return self._finish_planned_turn(result, turn)
 
         self._last_stop_reason = "completed"
@@ -1031,7 +1059,6 @@ class ExecutionMixin:
         show("\n[bold blue]🚀 EXECUTION PHASE[/bold blue]\n")
         
         results = []
-        context = ""
         
         for i, step in enumerate(plan.steps):
             progress = (i + 1) / len(plan.steps)
@@ -1042,20 +1069,12 @@ class ExecutionMixin:
             show(f"[dim]Progress: [{bar}] {progress * 100:.0f}%[/dim]")
             show(f"\n[bold]📌 Step {i + 1}/{len(plan.steps)}:[/bold] {step.description[:60]}...")
             
-            # Build prompt with context from previous steps
-            step_prompt = step.description
-            if context:
-                step_prompt = f"{step.description}\n\nContext from previous steps:\n{context}"
-            
             # Execute the step
-            result = execute_prompt(step_prompt)
+            result = execute_prompt(self._plan_step_prompt(step, results), final=len(plan.steps) == 1)
             if self.last_stop_reason in (*PROVIDER_BLOCK_REASONS, _PLANNING_FAILED):
                 show(f"   [red]❌ Step {i + 1} failed; stopping plan[/red]")
                 return result
             results.append({"step": i + 1, "description": step.description, "result": result})
-            
-            # Update context for next step (use full result, not truncated)
-            context += f"\n\nStep {i + 1} result: {result if result else 'No result'}"
             
             show("   [green]✅ Completed[/green]")
         
@@ -1320,7 +1339,8 @@ Write the complete compiled report:"""
             
             # Check if planning mode is enabled
             if self.planning:
-                result = self._start_with_planning(prompt, **kwargs)
+                result = self._start_with_planning(
+                    prompt, show_progress=self._shows_plan(output_override), **kwargs)
             elif stream_requested:
                 # Return a generator for streaming response
                 if kwargs.get('output_pydantic') or kwargs.get('output_json'):
