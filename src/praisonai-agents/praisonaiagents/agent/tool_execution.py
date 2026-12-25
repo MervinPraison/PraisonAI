@@ -387,7 +387,8 @@ def _coerce_value(value, annotation, *, strict_model=False):
                 if not strict_model:
                     return original
                 raise _ToolArgumentError(f"Invalid {container.__name__} argument: {e}") from e
-        if container is dict and isinstance(value, dict) and len(args) == 2 and args[0] is str:
+        if (isinstance(value, dict) and container in (dict, cabc.Mapping, cabc.MutableMapping)
+                and len(args) == 2 and args[0] is str):
             # JSON object keys are already strings. Apply the same recursive
             # conversion and model validation as for list elements.
             return {
@@ -407,7 +408,9 @@ def _coerce_value(value, annotation, *, strict_model=False):
                 item_ann = args[0] if args else None
                 items = [_coerce_value(v, item_ann, strict_model=strict_model) for v in value] if item_ann else list(value)
                 return container(items)
-            if container is list and args:
+            # Sequence annotations advertise the same item schema as list for JSON arrays.
+            is_sequence = isinstance(value, list) and container in (cabc.Sequence, cabc.MutableSequence)
+            if args and (container is list or is_sequence):
                 return [_coerce_value(v, args[0], strict_model=strict_model) for v in value]
         # Keep parsed JSON only if it matches the container (e.g. bare ``list``).
         return value if isinstance(value, container) else original
