@@ -598,10 +598,7 @@ class BotOS:
         now_wall = time.time()
         now_mono = time.monotonic()
         for bot in self._bots.values():
-            session = getattr(bot, "_session", None)
-            if session is None:
-                adapter = getattr(bot, "_adapter", None)
-                session = getattr(adapter, "_session", None)
+            session = self._find_session_manager(bot)
             if session is None:
                 continue
             active_runs = getattr(session, "_active_runs", None)
@@ -1737,6 +1734,13 @@ class BotOS:
         self._accepting = False
         logger.info("BotOS: draining (graceful shutdown, timeout=%.0fs)", timeout)
 
+        # Each bot turns new messages away and sends the replies of its last turns.
+        sessions = [self._find_session_manager(bot) for bot in self._bots.values()]
+        replies = asyncio.gather(
+            *[s.drain(timeout) for s in sessions if callable(getattr(s, "drain", None))],
+            return_exceptions=True,
+        )
+
         from praisonaiagents.gateway.protocols import DrainTimeoutPolicy
 
         policy = DrainTimeoutPolicy(drain_timeout_seconds=timeout)
@@ -1753,6 +1757,8 @@ class BotOS:
                 running_turns=running,
                 seconds_elapsed=time.monotonic() - start,
             )
+
+        await replies
 
         # Flush any completed-but-undelivered replies before teardown.
         flush = getattr(self._delivery_router, "flush", None)

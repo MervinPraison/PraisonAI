@@ -1481,7 +1481,7 @@ def _try_attach_runtime(
 _DAEMON_AUTOSTART_ENV = "PRAISONAI_DAEMON_AUTOSTART"
 
 
-def _maybe_autostart_runtime(output_mode: Optional[str]) -> bool:
+def _maybe_autostart_runtime(output_mode: Optional[str], *, json_stdout: bool = False) -> bool:
     """Spawn a detached loopback warm runtime so *later* runs attach warm.
 
     Opt-in via ``PRAISONAI_DAEMON_AUTOSTART=1``: the runtime keeps the
@@ -1495,8 +1495,10 @@ def _maybe_autostart_runtime(output_mode: Optional[str]) -> bool:
 
     if os.environ.get(_DAEMON_AUTOSTART_ENV, "").strip().lower() not in ("1", "true", "yes", "on"):
         return False
-    if output_mode in ("actions", "json", "stream", "stream-json"):
-        return False  # these modes never attach, so a runtime would be unused
+    if output_mode in _IN_PROCESS_OUTPUT_MODES and not (
+        output_mode == "json" and json_stdout
+    ):
+        return False  # these runs never attach (see _try_attach_runtime)
     try:
         from praisonai_code.runtime import get_runtime_descriptor
         from praisonai_code.runtime.descriptor import get_runtime_lock_path
@@ -1533,6 +1535,40 @@ def _maybe_autostart_runtime(output_mode: Optional[str]) -> bool:
     except OSError:
         return False
     return True
+
+
+# Options of ``run`` that the legacy parser spells the same but reads as something
+# else: it accepts three ``--output`` values only, ``-f`` is ``--file`` and ``-s``
+# is ``--save``.
+_LEGACY_ARGV_COLLISIONS = ("--output", "-f", "-s")
+
+
+@contextmanager
+def _legacy_argv():
+    """Hide ``run``'s colliding options while ``PraisonAI.run()`` re-reads argv.
+
+    Their values already reach the legacy path through ``praison.args`` and the
+    constructor, so nothing is lost by hiding them.
+    """
+    import sys
+
+    original = sys.argv
+    kept, tokens = [], iter(original)
+    for token in tokens:
+        if token == "--":
+            kept += [token, *tokens]
+        elif token in _LEGACY_ARGV_COLLISIONS:
+            next(tokens, None)
+        elif not (
+            token.startswith("--output=")
+            or (token[:2] in ("-f", "-s") and len(token) > 2)
+        ):
+            kept.append(token)
+    sys.argv = kept
+    try:
+        yield
+    finally:
+        sys.argv = original
 
 
 @contextmanager
@@ -1665,7 +1701,7 @@ def _worktree_isolation(enabled: bool, name: str, *, keep: bool = False):
             adapter.remove(unique_name)
 
 
-@app.callback(invoke_without_command=True)
+@app.callback(invoke_without_command=True, context_settings={"allow_interspersed_args": True})
 @scopes_no_plugins
 def run_main(
     ctx: typer.Context,
@@ -1929,6 +1965,10 @@ def run_main(
                 + " (it already selects the read-only planning mode)"
             )
             raise typer.Exit(1)
+        if target and _is_yaml_file(target) and not (agent or command):
+            raise typer.BadParameter(
+                "--plan works with a prompt or --agent, not with a YAML file"
+            )
         approval = "plan"
 
     _require_wrapper_for_default_run(
@@ -2333,12 +2373,11 @@ def run_main(
     # restore immediately so ``_run_prompt`` owns the mode for the run itself
     # (and its own restore). The guard mirrors ``_run_prompt``'s — only the
     # neutral TEXT controller is upgraded, so an explicit global
-    # quiet/verbose/screen-reader/json keeps winning, and only the direct-prompt
-    # path (which reaches ``_run_prompt``) is affected.
+    # quiet/verbose/screen-reader/json keeps winning. A YAML target does the same
+    # switch in ``_run_yaml_with_output``.
     from ..output.event_bridge import SCHEMA_VERSION
     _frame_start_as_ndjson = (
         output_mode == "stream-json"
-        and not _is_yaml_file(target)
         and not (agent or command)
         and output.mode == OutputMode.TEXT
     )
@@ -2563,12 +2602,26 @@ def _yaml_json_stdout(output_mode, output):
 
 
 def _run_yaml_with_output(runner, file_path: str, *, output_mode: Optional[str], **kwargs):
-    """Reserve stdout for one JSON outcome while the legacy YAML runner prints."""
-    if not _yaml_json_stdout(output_mode, get_output_controller()):
-        return runner(file_path, output_mode=output_mode, **kwargs)
-
+    """Reserve stdout for JSON while the legacy YAML runner prints to stderr."""
     import sys
     from contextlib import redirect_stdout
+
+    output = get_output_controller()
+    previous_mode = getattr(output, "mode", None)
+    if previous_mode == OutputMode.STREAM_JSON or (
+        output_mode == "stream-json" and previous_mode == OutputMode.TEXT
+    ):
+        output.mode = OutputMode.STREAM_JSON
+        output.event_stream = sys.stdout
+        try:
+            with redirect_stdout(sys.stderr):
+                return runner(file_path, output_mode=output_mode, **kwargs)
+        finally:
+            output.event_stream = None
+            output.mode = previous_mode
+
+    if not _yaml_json_stdout(output_mode, output):
+        return runner(file_path, output_mode=output_mode, **kwargs)
 
     try:
         with redirect_stdout(sys.stderr):
@@ -2727,7 +2780,8 @@ def _run_from_file(
             praison.args = args
         
         # Run
-        result = praison.run()
+        with _legacy_argv():
+            result = praison.run()
         
         _record_session_usage(
             session_id or auto_save_name, model, output, agent_saves_totals=False
@@ -2988,7 +3042,7 @@ def _run_prompt(
         if runtime_eligible:
             # Opt-in (PRAISONAI_DAEMON_AUTOSTART): leave a warm runtime ready
             # for the next eligible run; this run continues in-process.
-            _maybe_autostart_runtime(output_mode)
+            _maybe_autostart_runtime(output_mode, json_stdout=_json_stdout)
 
         # An --image attachment is handled by the vision path in
         # handle_direct_prompt (ImageHandler); the in-process path builds a
@@ -3196,8 +3250,8 @@ def _run_prompt(
         args.history = None
         args.resume_session = session_id
         args.cli_project_sessions = bool(session_id or auto_save_name)
-        args.include_rules = None if no_rules else "auto"
-        args.no_rules = no_rules
+        args.no_rules = _rules_disabled(no_rules)
+        args.include_rules = None  # follow ``[rules]`` in the config file
         args.workflow = None
         args.workflow_var = None
         args.claude_memory = False
@@ -3513,7 +3567,8 @@ def _run_from_file_profiled(
     try:
         profiler.mark_exec_start()
         try:
-            result = praison.run()
+            with _legacy_argv():
+                result = praison.run()
         finally:
             profiler.mark_exec_end()
     finally:
@@ -3637,6 +3692,16 @@ def _rules_disabled(no_rules: bool) -> bool:
     )
 
 
+def _auto_rules_off_in_config() -> bool:
+    """True when the config file has ``[rules] auto = false``."""
+    try:
+        from ..configuration.loader import load_config
+
+        return not load_config().rules.auto
+    except Exception:
+        return False
+
+
 def _wire_subtree_context_hook(
     agent_config: Dict[str, Any],
     *,
@@ -3662,8 +3727,9 @@ def _wire_subtree_context_hook(
     system context before any tool call) and passed to the subtree hook as
     ``already_loaded`` so nested files are not duplicated.
 
-    No-op (leaving the default run unchanged) when the up-front rules are
-    disabled via ``--no-rules`` / ``PRAISON_NO_RULES``. The subtree-context
+    With ``--no-rules`` / ``PRAISON_NO_RULES`` it attaches nothing and turns
+    off core's own project rules (``rules=False``). ``[rules] auto = false``
+    does the same but keeps the ``instructions`` sources. The subtree-context
     helper is now resident in ``praisonai_code`` so it works on a standalone
     ``pip install praisonai-code`` without the optional ``praisonai_bot`` /
     ``praisonai`` packages. Honours the existing ``PRAISON_CONTEXT_BUDGET``
@@ -3672,7 +3738,12 @@ def _wire_subtree_context_hook(
     import os
 
     if _rules_disabled(no_rules):
+        # Core applies AGENTS.md/CLAUDE.md on its own unless told not to.
+        agent_config["rules"] = False
         return
+    auto_rules_off = _auto_rules_off_in_config()
+    if auto_rules_off:
+        agent_config["rules"] = False
 
     try:
         import importlib
@@ -3716,6 +3787,8 @@ def _wire_subtree_context_hook(
             agent_config["backstory"] = (
                 f"{existing}\n\n{block}" if existing else block
             )
+    if auto_rules_off:
+        return  # only the sources named above apply
 
     try:
         budget = int(os.environ.get("PRAISON_CONTEXT_BUDGET", "0") or "0")

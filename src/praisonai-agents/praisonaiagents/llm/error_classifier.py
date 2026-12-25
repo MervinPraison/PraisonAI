@@ -154,9 +154,21 @@ def is_unverified_stream_error(exc: BaseException) -> bool:
     return False
 
 
+def _refuses_to_stream(exc: BaseException, params: Dict) -> bool:
+    """True when the server may take the request ``params``, but not as a stream.
+
+    A 400 or 422 counts only when it names the stream. Others are wrong in themselves.
+    """
+    status = _extract_status_code(exc)
+    return bool(params.get("stream")) and (status in (405, 406, 415, 501) or (
+        status in (400, 422) and re.search(r"\bstream", str(exc), re.IGNORECASE) is not None))
+
+
 def _unverified_stream_fallback_params(exc: BaseException, log, model: str, owner: object, params: Dict) -> Optional[Dict]:
+    """The request ``params`` without streaming, or None when ``exc`` does not call for that."""
+    plain = {**{k: v for k, v in params.items() if k != "stream_options"}, "stream": False}
     if not is_unverified_stream_error(exc):
-        return None
+        return plain if _refuses_to_stream(exc, params) else None
     seen = getattr(owner, "_unverified_stream_logged", None)
     if seen is None:
         seen = set()
@@ -164,7 +176,7 @@ def _unverified_stream_fallback_params(exc: BaseException, log, model: str, owne
     if model not in seen:
         seen.add(model)
         log.info("OpenAI organization is not verified for streaming on %s; falling back to non-streaming response. To enable streaming, verify at https://platform.openai.com/settings/organization/general", model)
-    return {**{k: v for k, v in params.items() if k != "stream_options"}, "stream": False}
+    return plain
 
 
 def _is_connection_refused(exc: BaseException, _depth: int = 0) -> bool:

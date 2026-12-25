@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Optional, Any, Dict, List
 
 from ._request import call_kwargs, list_items
+from ._response import as_object
 
 
 @dataclass
@@ -24,6 +25,7 @@ class VectorStoreFileResult:
 def _to_result(
     response: Any, vector_store_id: str, metadata: Optional[Dict[str, Any]] = None
 ) -> VectorStoreFileResult:
+    response = as_object(response)
     return VectorStoreFileResult(
         id=getattr(response, 'id', ''),
         object=getattr(response, 'object', 'vector_store.file'),
@@ -145,7 +147,7 @@ def vector_store_file_list(
         {'after': after, 'api_key': api_key, 'api_base': api_base},
         kwargs,
     ))
-    return [_to_result(item, vector_store_id) for item in list_items(response)]
+    return [_to_result(item, vector_store_id) for item in list_items(as_object(response))]
 
 
 async def avector_store_file_list(
@@ -173,7 +175,7 @@ async def avector_store_file_list(
         {'after': after, 'api_key': api_key, 'api_base': api_base},
         kwargs,
     ))
-    return [_to_result(item, vector_store_id) for item in list_items(response)]
+    return [_to_result(item, vector_store_id) for item in list_items(as_object(response))]
 
 
 def vector_store_file_delete(
@@ -208,7 +210,7 @@ def vector_store_file_delete(
         {'api_key': api_key, 'api_base': api_base},
         kwargs,
     ))
-    return getattr(response, 'deleted', False)
+    return getattr(as_object(response), 'deleted', False)
 
 
 async def avector_store_file_delete(
@@ -235,4 +237,4 @@ async def avector_store_file_delete(
         {'api_key': api_key, 'api_base': api_base},
         kwargs,
     ))
-    return getattr(response, 'deleted', False)
+    return getattr(as_object(response), 'deleted', False)

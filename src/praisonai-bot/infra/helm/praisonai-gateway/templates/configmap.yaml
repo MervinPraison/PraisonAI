@@ -1,0 +1,11 @@
+{{- if .Values.config }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "praisonai-gateway.fullname" . }}
+  labels:
+    {{- include "praisonai-gateway.labels" . | nindent 4 }}
+data:
+  gateway.yaml: |
+    {{- toYaml .Values.config | nindent 4 }}
+{{- end }}

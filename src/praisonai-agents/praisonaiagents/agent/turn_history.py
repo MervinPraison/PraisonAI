@@ -24,8 +24,6 @@ def chat_with_transcript_filter(
     agent._init_db_session()
     agent._init_session_store()
     fork = agent._fork_history()
-    # The outer call owns the source Agent's synchronous turn lock.
-    fork.__dict__.pop("_turn_lock", None)
     owned = []
     writes = []
     deferred = []

@@ -5,6 +5,7 @@ Loads and materializes templates into Agent/Workflow configurations.
 Handles TEMPLATE.yaml parsing, config merging, and skills integration.
 """
 
+import logging
 import os
 import re
 import secrets
@@ -16,6 +17,8 @@ from .resolver import ResolvedTemplate  # noqa: F401 - used by registry
 from .cache import TemplateCache
 from .registry import TemplateRegistry
 from .security import TemplateSecurity
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -318,6 +321,13 @@ class TemplateLoader:
         elif isinstance(template.workflow_file, str):
             # File reference
             workflow_file = template.path / template.workflow_file
+            # Without a workflow.yaml the agents file is run. A workflow file that
+            # the template names itself has to be there.
+            if (not workflow_file.exists() and "workflow" not in template.raw
+                    and isinstance(template.agents_file, str)):
+                agents_file = template.path / template.agents_file
+                if agents_file.is_file():
+                    workflow_file = agents_file
             
             if not workflow_file.exists():
                 # Check if workflow is in raw config
@@ -334,7 +344,7 @@ class TemplateLoader:
         # Substitute variables from template config
         config = self._substitute_variables(config, template.defaults)
         
-        return config
+        return _as_agents_and_tasks(config, template.defaults)
     
     def load_agents_config(
         self,
@@ -514,6 +524,82 @@ class TemplateLoader:
                 result["missing_env"].append(env_var)
         
         return result
+
+
+def _warn_unused(kind: str, name: Any, details: Dict[str, Any], keys: Tuple[str, ...]) -> None:
+    """Say which of these ``praisonai run`` settings a template run leaves out."""
+    for key in keys:
+        if details.get(key):
+            logger.warning("%s %r sets %s, which a template run does not use.", kind, name, key)
+
+
+def _as_agents_and_tasks(config: Any, variables: Dict[str, Any]) -> Any:
+    """Give the ``agents.yaml`` shape of ``praisonai run`` (``roles:`` or
+    ``agents:``, with the tasks inside each agent) as ``agents`` and ``tasks``
+    lists, the shape a template is run from. Any other config is unchanged.
+    """
+    if not isinstance(config, dict) or "steps" in config:
+        return config
+    agents, roles = config.get("agents") or {}, config.get("roles") or {}
+    if not roles and isinstance(agents, list) and config.get("tasks") and not any(
+        isinstance(a, dict) and a.get("tasks") for a in agents
+    ):
+        return config
+    entries = []
+    for group in (roles, agents):  # as in ``praisonai run``, ``roles`` wins
+        named = group.items() if isinstance(group, dict) else (
+            (a.get("name"), a) for a in group if isinstance(a, dict)
+        ) if isinstance(group, list) else ()
+        known = {key for key, _ in entries if key}
+        entries += [(k, a or {}) for k, a in named
+                    if k not in known and isinstance(a or {}, dict)]
+    if not entries:
+        return config
+
+    from praisonai.agents_generator import safe_format
+
+    topic = next((v for v in (
+        variables.get("input"), variables.get("topic"),
+        config.get("input"), config.get("topic"),
+    ) if v), "")
+    agents, tasks = [], []
+    for i, (key, details) in enumerate(entries):
+        name = details.get("name") or key or f"agent_{i}"
+        role = details.get("role") or str(name).replace("_", " ").title()
+        # A template run gives an agent no ``instructions``, so they go with
+        # the backstory.
+        story, text = details.get("backstory"), details.get("instructions")
+        backstory = "\n\n".join(str(t) for t in (story, text) if t) or f"You are a {role}"
+        agent = {
+            **details, "role": role, "backstory": backstory,
+            "goal": details.get("goal") or text or story or "Complete the assigned task",
+        }
+        nested = agent.pop("tasks", None) or {}
+        agents.append({
+            **{k: safe_format(v, topic=topic) for k, v in agent.items()},
+            "name": name,  # as in the file: tasks refer to it
+        })
+        _warn_unused("Agent", name, details, ("cli_backend", "runtime"))
+        if isinstance(nested, dict):
+            nested = [{"name": k, **(t or {})} for k, t in nested.items()]
+        if not nested and not config.get("tasks"):
+            # No task given: the agent works on the input, or on its instructions
+            nested = [{"name": f"{name}_task", "description": topic or text or backstory,
+                       "expected_output": "Complete the assigned task successfully."}]
+        for task in nested:
+            if task.get("tools"):
+                logger.warning(
+                    "Task %r lists tools, which a template run does not use; "
+                    "list them on agent %r instead.", task.get("name"), name)
+            _warn_unused("Task", task.get("name"), task, ("output_file",))
+            tasks.append({**task, "agent": name})
+    # As in ``praisonai run``, the tasks of the file's own list come after them.
+    tasks = [
+        {k: v if k == "agent" else safe_format(v, topic=topic) for k, v in task.items()}
+        for task in [*tasks, *(config.get("tasks") or [])]
+    ]
+    rest = {k: v for k, v in config.items() if k != "roles"}
+    return {**rest, "agents": agents, "tasks": tasks}
 
 
 def load_template(

@@ -619,20 +619,22 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
                 "Install with: pip install praisonai"
             )
     
+    def _declared_tool(self, name):
+        """The tool of this Agent that ``name`` stands for, or None."""
+        # Only declared tools: never globals() or __main__, which execution
+        # refuses too (see ToolExecutionMixin._execute_tool_impl).
+        for tool in self.tools:
+            if callable(tool) and getattr(tool, '__name__', '') == name:
+                return tool
+        return None
+
     def _generate_tool_definition(self, function_name):
         """
         Generate a tool definition from a function name by inspecting the function.
         """
         logger.debug(f"Attempting to generate tool definition for: {function_name}")
 
-        # Only declared tools: never globals() or __main__, which execution
-        # refuses too (see ToolExecutionMixin._execute_tool_impl).
-        func = None
-        for tool in self.tools:
-            if callable(tool) and getattr(tool, '__name__', '') == function_name:
-                func = tool
-                break
-
+        func = self._declared_tool(function_name)
         logger.debug(f"Looking for {function_name} in agent tools: {func is not None}")
 
         if not func or not callable(func):
@@ -2597,8 +2599,27 @@ Your Role: {self.role}
         """
         import copy
         fork = copy.copy(self)
+        # Its own turn locks too: with the source's, the branches would run one by one.
+        for lock in ("_turn_lock", "_turn_loop_locks"):
+            fork.__dict__.pop(lock, None)
+        fork.__dict__.setdefault("_fork_of", self)  # a handoff tool is bound to the source
+        # Memory connections and approvals stay the source's: a collected fork must not release them.
+        fork._closed = True
         fork.__chat_history_state = AsyncSafeState(list(self.chat_history))
         return fork
+
+    def _adopt_fork(self, fork: "Agent", known) -> None:
+        """Take over the turns of an idle ``fork``. ``known`` holds the ids of the messages it began with.
+
+        A result that a background job of the fork adds later comes here too.
+        """
+        with fork.__chat_history_state.lock() as history:
+            turns = [m for m in history if id(m) not in known]
+            fork.__chat_history_state = self.__chat_history_state
+        self._append_to_chat_history(*turns)
+        for name in ("_last_stop_reason", "_last_error"):
+            if name in fork.__dict__:
+                setattr(self, name, fork.__dict__[name])
 
     def clone_for_channel(self) -> "Agent":
         """Return a fully independent copy of this agent for a gateway channel.
@@ -6545,6 +6566,7 @@ Answer:"""
                 current_response = self._completion_text(response).strip()
             except Exception as e:
                 logger.error(f"Agent {self.name}: Error during guardrail retry: {e}")
+                self._call_on_error(e)  # the turn ends with a "blocked" reply, not as a failed one
                 raise Exception(f"Agent {self.name} guardrail retry failed: {e}")
 
         return current_response
@@ -6642,6 +6664,7 @@ Answer:"""
                 current_response = self._completion_text(response).strip()
             except Exception as e:
                 logger.error(f"Agent {self.name}: Error during guardrail retry: {e}")
+                self._call_on_error(e)  # the turn ends with a "blocked" reply, not as a failed one
                 raise Exception(f"Agent {self.name} guardrail retry failed: {e}")
 
         return current_response

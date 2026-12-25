@@ -809,16 +809,19 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
                             role_filled, _tc_err,
                         )
 
+            if agent_callback:
+                # Core calls ``on_step`` after each model call. It is wired up
+                # while the Agent is built, so setting ``agent.step_callback``
+                # afterwards would never run the callback.
+                from praisonaiagents.config.feature_configs import HooksConfig
+                agent_kwargs['hooks'] = HooksConfig(on_step=agent_callback)
+
             agent = PraisonAgent(**agent_kwargs)
             # With options of the user, ``approval`` holds their rules and not the file's.
             by_file = {**details, 'approval': None} if cli_approval(cli_config or {}) else details
             attach_file_permissions(agent, by_file, config)
             if getattr(agent, "_approval_backend", True) is None:  # e.g. ``--approval bypass``
                 apply_file_approval(agent, cli_approval(cli_config or {}), chosen_by_user=True)
-            
-            if agent_callback:
-                agent.step_callback = agent_callback
-                
             agents[role] = agent
             
             # Create tasks for the agent (already normalized by the builder)

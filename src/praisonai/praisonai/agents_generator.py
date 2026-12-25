@@ -978,7 +978,7 @@ class AgentsGenerator:
         for key in agent_level_fields:
             if key not in cli_config:
                 continue
-            # Workflow validation reads the CLI value separately. Copying the
+            # _build_yaml_workflow reads the CLI value separately. Copying the
             # parser default into each agent fabricates a YAML timeout.
             if key == 'tool_timeout' and self._is_workflow_yaml(config):
                 continue
@@ -1440,54 +1440,27 @@ class AgentsGenerator:
         return resolver
 
     # Mirror the legacy CLI's --tool-timeout argparse default so the workflow
-    # validation can tell an implicit default apart from a user request.
+    # path can tell an implicit default apart from a user request.
     _CLI_TOOL_TIMEOUT_DEFAULT = 60
 
-    def _resolve_explicit_workflow_tool_timeout(self, config):
-        """Resolve a tool_timeout the user *explicitly* requested, else ``None``.
+    def _explicit_cli_tool_timeout(self):
+        """Return the ``--tool-timeout`` the user really passed, else ``None``.
 
-        The workflow path cannot enforce per-tool timeouts, so it fails fast on
-        a requested one. But the legacy CLI always injects its --tool-timeout
-        argparse default into ``cli_config`` (see direct_prompt.py), so a plain
-        ``_resolve_effective_tool_timeout`` would flag every ordinary workflow
-        run. Here a per-agent/role YAML timeout always counts as explicit; a CLI
-        value counts when explicitly supplied, including --tool-timeout 60.
-        Older callers without the marker retain the value-based check.
-        The per-agent/role resolution is delegated to
-        ``_resolve_effective_tool_timeout`` so both paths share one source of
-        truth and its override warnings still fire.
+        The legacy CLI always puts its argparse default (60) in ``cli_config``,
+        so that value counts only when the CLI marked it as explicit. Callers
+        without the marker are judged by the value alone.
         """
-        # A per-agent/role YAML timeout is always an explicit request. Resolve it
-        # from config alone (ignoring the always-injected CLI default) via the
-        # shared effective resolver, so the tightest-value warning still fires.
-        cli_timeout = (self.cli_config or {}).get("tool_timeout")
-        cli_explicit = (
-            isinstance(cli_timeout, (int, float))
-            and not isinstance(cli_timeout, bool)
-            and (
-                self.cli_config.get("_tool_timeout_explicit")
-                or float(cli_timeout) != float(self._CLI_TOOL_TIMEOUT_DEFAULT)
-            )
-        )
-        if cli_explicit:
+        cli_config = self.cli_config or {}
+        cli_timeout = cli_config.get("tool_timeout")
+        if not isinstance(cli_timeout, (int, float)) or isinstance(cli_timeout, bool):
+            return None
+        if (
+            cli_config.get("_tool_timeout_explicit")
+            or float(cli_timeout) != float(self._CLI_TOOL_TIMEOUT_DEFAULT)
+        ):
             return float(cli_timeout)
-
-        # No user-changed CLI value: fall back to a YAML-declared timeout, if any.
-        # Temporarily mask the injected CLI default so the effective resolver
-        # reports only what the YAML declared.
-        saved_cli_config = self.cli_config
-        try:
-            if isinstance(self.cli_config, dict) and "tool_timeout" in self.cli_config:
-                self.cli_config = {
-                    k: v for k, v in self.cli_config.items() if k != "tool_timeout"
-                }
-            declared = self._resolve_effective_tool_timeout(config)
-        finally:
-            self.cli_config = saved_cli_config
-        if declared and declared > 0:
-            return float(declared)
         return None
-    
+
     def _select_framework(self, framework: str, config: Dict[str, Any]) -> Any:
         """Select and resolve the appropriate framework adapter.
         
@@ -2038,31 +2011,13 @@ class AgentsGenerator:
                 "sequential/hierarchical process."
             )
 
-        # tool_timeout is enforced by _wrap_tool_with_timeout on the
-        # sequential/hierarchical path via tools_dict. The native workflow engine
-        # resolves its own tools by name, so that wrapper hook does not apply
-        # here. Fail fast rather than accepting the field and silently ignoring
-        # it, mirroring _validate_workflow_cli_capabilities which already
-        # refuses --resume/--session/--fork and --output stream-json on this
-        # path. A warn-only no-op left the same CLI+YAML surface with silently
-        # different execution semantics gated on the process: value.
-        #
-        # Only an *explicit* request is rejected: the legacy CLI always injects
-        # its --tool-timeout argparse default (60) into cli_config, so treating
-        # that implicit value as a user request would break every ordinary
-        # workflow YAML run. We therefore ignore the bare CLI default and only
-        # fail on a per-agent/role YAML tool_timeout or an explicit CLI value.
-        # The per-agent/role resolution is delegated to
-        # _resolve_effective_tool_timeout so the sequential/hierarchical and
-        # workflow paths share one source of truth.
-        explicit_timeout = self._resolve_explicit_workflow_tool_timeout(config)
-        if explicit_timeout and explicit_timeout > 0:
-            raise ValueError(
-                f"tool_timeout={explicit_timeout} is not supported for "
-                "'process: workflow' YAMLs; per-tool timeouts are only enforced "
-                "on the sequential/hierarchical path. Either remove tool_timeout "
-                "or convert to a sequential/hierarchical process."
-            )
+        # The parser gives each agent its own YAML tool_timeout. As on the
+        # sequential path, an explicit --tool-timeout wins over the YAML value.
+        cli_timeout = self._explicit_cli_tool_timeout()
+        if cli_timeout is not None:
+            for details in workflow_entities.values():
+                if isinstance(details, dict):
+                    details['tool_timeout'] = cli_timeout
 
         # Pass model from config_list to workflow as default_llm
         if self.config_list and self.config_list[0].get('model'):

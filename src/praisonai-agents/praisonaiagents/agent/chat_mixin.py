@@ -20,7 +20,7 @@ import warnings
 from praisonaiagents._logging import get_logger
 from ..errors import BudgetExceededError, ToolExecutionError, is_hook_failure, mark_hook_failure
 from ..llm._helpers import (
-    inject_steering, notify_tool_call, split_at_tool_limit, tool_limit_message, usage_value,
+    inject_steering, notify_tool_call, release_tool_choice, split_at_tool_limit, tool_limit_message, usage_value,
     _DeferredResults, _RequestLimitCancelled, _StreamToolCalls, _capture_tool_turns,
     _tool_turns_for_response,
 )
@@ -657,6 +657,7 @@ class ChatMixin:
         kept on ``agent._last_error`` and a FutureWarning names the change, so
         callers can detect the failure today. Raising instead is a 2.0 decision.
         """
+        self._call_on_error(exc)  # first: a callback that uses the agent again resets _last_error
         self._last_error = exc
         turn = _active_turn_cancel.get()
         if turn and turn[0] is self and len(turn) > 2:
@@ -678,6 +679,39 @@ class ChatMixin:
         except FutureWarning:
             pass
         return True
+
+    def _call_on_error(self, exc):
+        """Tell the ``on_error`` callback, if set, that a turn has failed. A fault in it is only logged.
+
+        Called once per failed turn on every route, sync also from async code, where the turn
+        returns None or raises; not per request, which may be retried. It gets an ``LLMError``
+        with the error category, and the provider's error as its cause.
+        """
+        callback = getattr(self, "on_error", None)
+        # A budget stop, a cancel or a tool's own error is no failed model call.
+        if not callback or isinstance(exc, (BudgetExceededError, InterruptedError, ToolExecutionError)):
+            return
+        # The callback may ask the agent again: that turn must not replace what is known of this one.
+        kept = {name: getattr(self, name, None) for name in ("_last_stop_reason", "_last_error")}
+        try:
+            from ..errors import LLMError
+            from ..llm.error_classifier import classify_llm_error, is_shutdown_error
+            if is_shutdown_error(exc):
+                return
+            error = exc
+            if not isinstance(exc, LLMError) or "error_category" not in exc.context:
+                model = self.llm if isinstance(self.llm, str) else "unknown"
+                found = classify_llm_error(exc, provider="", model=model)
+                if not isinstance(exc, LLMError):
+                    error = LLMError(str(exc), model_name=model, agent_id=self.name, is_retryable=found.is_retryable)
+                    error.__cause__ = exc
+                error.context.update(error_category=found.error_category, user_message=found.user_message)
+            callback(error)
+        except Exception as hook_error:
+            logger.debug(f"Error in on_error hook: {hook_error}")
+        finally:
+            for name, value in kept.items():
+                setattr(self, name, value)
 
     def _on_error_input(self, exc):
         """Build the terminal event for a failed turn with ON_ERROR observers."""
@@ -1411,8 +1445,11 @@ class ChatMixin:
         # Use provided tools or fall back to self.tools
         tools_to_use = tools if tools is not None else self.tools
         if tools_to_use:
+            from ..tools.schema import _is_tool_available
             tool_names = []
             for tool in tools_to_use:
+                if not _is_tool_available(tool, getattr(self, "_declared_tool", None)):
+                    continue
                 try:
                     if callable(tool) and hasattr(tool, '__name__'):
                         tool_names.append(tool.__name__)
@@ -1997,6 +2034,10 @@ class ChatMixin:
         # later plugin disable/unregister revokes the advertised capability.
         if getattr(self, "_plugin_tool_owners", None) and isinstance(tools, (list, tuple)):
             tools = [tool for tool in tools if self._is_plugin_tool_active(tool)]
+        # Asked on every request, before the cache: a tool may become available later.
+        if isinstance(tools, (list, tuple)):
+            from ..tools.schema import _is_tool_available
+            tools = [tool for tool in tools if _is_tool_available(tool, getattr(self, "_declared_tool", None))]
         
         if not tools:
             return []
@@ -3614,11 +3655,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                 "user_message": classification.user_message,
             },
         )
-        if getattr(self, "on_error", None):
-            try:
-                self.on_error(failure)
-            except Exception as hook_error:
-                logger.debug(f"Error in on_error hook: {hook_error}")
         raise failure from error
 
     def _reply_counter(self, model):
@@ -3765,6 +3801,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         llm = llm if llm is not None else self.llm_instance
 
         def record(response, priced_model=None):
+            turn = _active_turn_cancel.get()
+            if turn and len(turn) > 2 and turn[0] is self:  # another turn may be using ``llm`` too
+                turn[2]["token_metrics"] = getattr(llm, "last_token_metrics", None)
             model = getattr(llm, "model", None) or self.llm
             prompt_tokens, completion_tokens, cost = self._extract_llm_usage(response, model=model)
             # Response labels can be gateway aliases. Retain the dispatched
@@ -4560,13 +4599,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                 },
             )
             
-            # Call error hook if available for error interception
-            if hasattr(self, 'on_error') and self.on_error:
-                try:
-                    self.on_error(error)
-                except Exception as hook_error:
-                    logger.debug(f"Error in on_error hook: {hook_error}")
-            
             raise error from e
 
     async def _handle_async_llm_error(
@@ -4743,15 +4775,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             _resume.update(messages=messages, _retry_depth=_retry_depth + 1,
                            _fallback_index=_fallback_index, _dispatcher=_dispatcher)
 
-        # Call error hook if available for error interception
-        if hasattr(self, 'on_error') and self.on_error:
-            try:
-                # Note: calling sync hook from async context - this is intentional
-                # for backward compatibility with existing hook implementations
-                self.on_error(error)
-            except Exception as hook_error:
-                logger.debug(f"Error in on_error hook: {hook_error}")
-        
         # Raise the enriched error, keeping the provider error as its cause
         raise error from exc
 
@@ -5225,14 +5248,28 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         # Fast path: no context management
         if not self.context_manager:
             return messages, None
-        
+
+        from collections.abc import Sized
+
+        context_tools = tools
         try:
+            # Materialize only reusable unsized providers; preserve one-shot payloads.
+            if tools is None:
+                context_tools = []
+            elif not isinstance(tools, Sized):
+                try:
+                    tool_iterator = iter(tools)
+                except TypeError:
+                    context_tools = [tools]
+                else:
+                    context_tools = [] if tool_iterator is tools else list(tool_iterator)
+
             # First check if compression will be needed
             self.context_manager._ledger.reset()
             if system_prompt:
                 self.context_manager._ledger.track_system_prompt(system_prompt)
-            if tools:
-                self.context_manager._ledger.track_tools(tools or [])
+            if context_tools:
+                self.context_manager._ledger.track_tools(context_tools)
             self.context_manager._ledger.track_history(messages)
             
             utilization = self.context_manager._ledger.get_utilization()
@@ -5270,7 +5307,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             result = self.context_manager.process(
                 messages=messages,
                 system_prompt=system_prompt,
-                tools=tools or [],
+                tools=context_tools,
                 trigger="turn",
             )
             
@@ -5294,7 +5331,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                 # Count the whole request (history + system prompt + tool schemas),
                 # otherwise a large prompt/tool block can push the call over the
                 # window while the history alone stays under the threshold.
-                overhead = self._estimate_request_overhead_tokens(system_prompt, tools)
+                overhead = self._estimate_request_overhead_tokens(system_prompt, context_tools)
                 current_tokens = estimate_messages_tokens(optimized) + overhead
                 
                 # If over 95% of limit, apply emergency truncation
@@ -5329,7 +5366,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                 # Include the system prompt and tool schemas in the budget: the
                 # request can exceed the window on those alone even when the
                 # history is under the threshold.
-                overhead = self._estimate_request_overhead_tokens(system_prompt, tools)
+                overhead = self._estimate_request_overhead_tokens(system_prompt, context_tools)
                 if estimate_messages_tokens(messages) + overhead > model_limit * 0.95:
                     target = max(1, int(model_limit * 0.8) - overhead)
                     truncated = self.context_manager.emergency_truncate(messages, target)
@@ -5608,6 +5645,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             if durable_context is not None:
                 durable_context.finalize("cancelled")
                 self.execution.resume_run_id = None
+            raise
+        except Exception as exc:
+            self._call_on_error(exc)  # raised to the caller instead of returning None
             raise
         finally:
             try:
@@ -6365,6 +6405,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 await durable_context.afinalize("cancelled")
                 self.execution.resume_run_id = None
             raise
+        except Exception as exc:
+            self._call_on_error(exc)  # raised to the caller instead of returning None
+            raise
         finally:
             try:
                 if self._current_run_id is not None and self._current_run_id != previous_run_id:
@@ -6657,6 +6700,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         'stream': stream
                     }
                     
+                    effective_tool_choice = tool_choice or getattr(self, '_yaml_tool_choice', None)
+                    if effective_tool_choice:
+                        llm_kwargs['tool_choice'] = effective_tool_choice
+
                     # C1 - per-call seed overrides llm_instance.seed for determinism  
                     if seed is not None:
                         llm_kwargs['seed'] = seed
@@ -7577,7 +7624,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 if durable_context is not None:
                     end_durable_run(durable_token)
                     stream = _yield_bound(partial(bind_durable_run, durable_context), stream)
-            status = yield from stream
+            try:
+                status = yield from stream
+            except Exception as exc:
+                # The fallback request is a chat() turn, which has told on_error itself.
+                if not getattr(exc, "_praisonai_stream_fallback_exhausted", False):
+                    self._call_on_error(exc)
+                raise
             if durable_context is not None:
                 durable_context.finalize(status or "succeeded")
                 self.execution.resume_run_id = None
@@ -7644,6 +7697,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         _prompt_stored = False  # that message is also in the session store
         _no_replay = False
         _steering_notes = []  # taken from the queue; a fallback request needs them again
+        _tool_choice = kwargs.get('tool_choice') or getattr(self, '_yaml_tool_choice', None)
         # Final text of a completed stream; the after-turn pipeline runs once,
         # outside the try below, so its failure never triggers the fallback.
         _turn_started = time.time()
@@ -7715,6 +7769,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             list(stream_history)
                         )
                     stream_sampling_kwargs = {}
+                    if _tool_choice:
+                        stream_sampling_kwargs['tool_choice'] = _tool_choice
                     if kwargs.get('max_tokens') is not None:
                         stream_sampling_kwargs['max_tokens'] = kwargs['max_tokens']
                     if kwargs.get('top_p') is not None:
@@ -7996,8 +8052,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             pass
                     if formatted_tools:
                         completion_args["tools"] = formatted_tools
+                    if _tool_choice or getattr(self, 'tool_choice', None):
+                        completion_args["tool_choice"] = _tool_choice or self.tool_choice
 
-                    from ..llm.openai_client import _normalize_chat_params, check_stream_end, parse_tool_arguments
+                    from ..llm.openai_client import (
+                        _completion_to_stream_chunk, _normalize_chat_params, check_stream_end, parse_tool_arguments)
                     completion_args = _normalize_chat_params(completion_args)
                     _model_middleware = self._model_middleware(live=True, unused=self._reply_counter(self.llm))
                     request_args = completion_args
@@ -8399,6 +8458,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 reason = getattr(_stream_cancel_token, "reason", None) or "cancelled during tools"
                                 raise InterruptedError(f"Agent stream cancelled: {reason}")
                             followup_args = dict(completion_args)
+                            release_tool_choice(followup_args)
                             followup_args['messages'] = (
                                 list(messages) + _own_messages[tool_turn_start:]
                             )
@@ -8465,14 +8525,22 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                         _client, _client.chat.completions.create, _stream_cancel_token, followup_args)
                                     break
                                 except Exception as exc:
-                                    delay = self._followup_delay(exc, attempt) if self._native_endpoint_retries() else None
+                                    from ..llm.error_classifier import _unverified_stream_fallback_params
+                                    plain = followup_args.get('stream') and _unverified_stream_fallback_params(
+                                        exc, logger, self.llm, self, followup_args)
+                                    if plain:  # repeat this request without streaming; the tools ran
+                                        delay, followup_args = 0, plain
+                                    else:
+                                        delay = self._followup_delay(exc, attempt) if self._native_endpoint_retries() else None
                                     if delay is None:
                                         raise
                                     _sleep_unless_cancelled(delay, _stream_cancel_token)
                                     attempt += 1
+                            if not followup_args.get('stream'):
+                                provider_stream = iter([_completion_to_stream_chunk(provider_stream)])
                             if _model_middleware is not None:
                                 provider_stream = _model_middleware.tee(provider_stream)
-                            _finish = _last = None
+                            _finish = _last = _refusal = None
                             for followup_chunk in provider_stream:
                                 _last = followup_chunk
                                 if getattr(followup_chunk, "usage", None):
@@ -8482,6 +8550,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 if getattr(followup_chunk.choices[0], "finish_reason", None):
                                     _finish = followup_chunk
                                 _fdelta = followup_chunk.choices[0].delta
+                                _refusal = _refusal or getattr(_fdelta, "refusal", None)
                                 reasoning = getattr(_fdelta, "reasoning_content", None)
                                 if isinstance(reasoning, str) and reasoning:
                                     followup_reasoning.append(reasoning)
@@ -8516,6 +8585,19 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     _yielded_text = True
                                     yield piece
                             check_stream_end([c for c in (_finish, _last) if c is not None], self._openai_client)
+                            _notice = ""
+                            from .run_outcome import classify_finish_reason
+                            if not followup_text and _tool_round >= _max_tool_rounds and not classify_finish_reason(
+                                    _finish and _finish.choices[0].finish_reason, _refusal):
+                                # Steps spent and still no answer: say so, as chat() does.
+                                from ..llm.llm import LLM
+                                _notice = LLM.STEP_LIMIT_FALLBACK_MESSAGE
+                                followup_last_content_time = time_module.perf_counter()
+                                self.stream_emitter.emit(StreamEvent(
+                                    type=StreamEventType.FIRST_TOKEN,
+                                    timestamp=followup_last_content_time,
+                                    content=_notice,
+                                ))
                             _followup_prompt_tokens = _followup_completion_tokens = 0
                             _followup_cost = None
                             _followup_budget_error = None
@@ -8537,7 +8619,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             self.stream_emitter.emit(StreamEvent(
                                 type=StreamEventType.STREAM_END,
                                 timestamp=time_module.perf_counter(),
-                                metadata={"response_length": len(followup_text)}
+                                metadata={"response_length": len(followup_text or _notice)}
                             ))
                             _stream_trace.llm_response(
                                 self.name,
@@ -8566,6 +8648,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 response_text = followup_text
                                 response_reasoning = followup_reasoning
                                 continue
+                            if _notice:
+                                followup_text = active_stream["text"] = _notice
+                                _yielded_text = True
+                                yield followup_text
                             if followup_text:
                                 if _calls_skipped or _tool_round >= _max_tool_rounds:
                                     self._last_stop_reason = "max_steps"

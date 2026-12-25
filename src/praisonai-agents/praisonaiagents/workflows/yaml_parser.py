@@ -502,6 +502,8 @@ class YAMLWorkflowParser:
             for key in ('approval', 'permissions'):
                 if key in role_config:
                     agent[key] = role_config[key]
+            if 'tool_timeout' in role_config:
+                agent['tool_timeout'] = role_config['tool_timeout']
 
             agents[role_id] = agent
         
@@ -631,6 +633,14 @@ class YAMLWorkflowParser:
                 _execution['max_execution_time'] = max_execution_time
             if _execution:
                 agent_kwargs['execution'] = _execution
+            # Seconds allowed for one tool call; 0 means no limit.
+            tool_timeout = config.get('tool_timeout')
+            if (
+                isinstance(tool_timeout, (int, float))
+                and not isinstance(tool_timeout, bool)
+                and tool_timeout > 0
+            ):
+                agent_kwargs['tool_config'] = {'timeout': tool_timeout}
             _reflection: Dict[str, Any] = {}
             if reflect_llm is not None:
                 _reflection['llm'] = reflect_llm

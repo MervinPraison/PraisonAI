@@ -75,6 +75,28 @@ def test_run_wiring_noop_with_env_off_switch(monorepo, monkeypatch):
     assert "hooks" not in agent_config
 
 
+def test_run_wiring_auto_rules_off_keeps_named_instructions(monorepo, monkeypatch, tmp_path):
+    """``[rules] auto = false`` also covers rules found during tool calls."""
+    from praisonai_code.cli.configuration import loader
+
+    root, _foo = monorepo
+    (root / ".praisonai").mkdir()
+    (root / ".praisonai" / "config.toml").write_text("[rules]\nauto = false\n")
+    (root / "extra.md").write_text("NAMED SOURCE")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("PRAISON_NO_RULES", raising=False)
+    monkeypatch.setattr(loader, "_config_cache", None)
+    monkeypatch.setattr(loader, "_global_loader", None)
+    monkeypatch.chdir(root)
+    agent_config = {"name": "RunAgent"}
+
+    _wire_subtree_context_hook(agent_config, instructions=[str(root / "extra.md")])
+
+    assert "hooks" not in agent_config
+    assert agent_config["rules"] is False
+    assert "NAMED SOURCE" in agent_config["backstory"]
+
+
 def _param_default(func, name):
     import inspect
 
