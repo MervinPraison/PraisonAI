@@ -46,7 +46,7 @@ This complements `PARITY.md`, which only tracks whether an export exists.
 
 ### `Agent.__init__`
 
-- Python: `src/praisonai-agents/praisonaiagents/agent/agent.py:643`
+- Python: `src/praisonai-agents/praisonaiagents/agent/agent.py:672`
 - TypeScript: `src/praisonai-ts/src/agent/simple.ts:228` (ctor `src/praisonai-ts/src/agent/simple.ts:1276`)
 - Counts: 42 python params: 30 exact, 8 camelCase, 2 alias, 2 flattened, 0 missing; 7 mismatches; 7 waived; 19 TS-only of 65
 
@@ -208,7 +208,7 @@ TS-only members: `expectedOutput`?, `dependencies`?
 
 ### `Agent.start`
 
-- Python: `src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1119`
+- Python: `src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1118`
 - TypeScript: `src/praisonai-ts/src/agent/simple.ts:2866`
 - Counts: 1 python params: 1 exact, 0 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 21 TS-only of 22
 
@@ -437,7 +437,7 @@ TS-only members: `options`?
 
 ### `FileTracker.__init__`
 
-- Python: `src/praisonai-agents/praisonaiagents/knowledge/indexing.py:400`
+- Python: `src/praisonai-agents/praisonaiagents/knowledge/indexing.py:401`
 - TypeScript: `src/praisonai-ts/src/knowledge/indexing.ts:627`
 - Counts: 1 python params: 0 exact, 1 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 0 TS-only of 1
 
@@ -449,7 +449,7 @@ TS-only members: none
 
 ### `Knowledge.__init__`
 
-- Python: `src/praisonai-agents/praisonaiagents/knowledge/knowledge.py:58`
+- Python: `src/praisonai-agents/praisonaiagents/knowledge/knowledge.py:81`
 - TypeScript: `src/praisonai-ts/src/knowledge/knowledge.ts:205`
 - Counts: 2 python params: 2 exact, 0 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 0 TS-only of 2
 
