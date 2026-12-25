@@ -664,6 +664,20 @@ class TestVideoDefaultModelParity:
             assert capabilities.CapabilitiesHandler.handle_videos(None, ["a cat"]) == 0
         assert generate.call_args.kwargs["model"] == VideoAgent.DEFAULT_MODEL
 
+    @pytest.mark.parametrize("options, seconds", [
+        ({}, "4"),
+        ({"duration": 6}, "6"),
+        ({"seconds": "8"}, "8"),
+        ({"model": "azure/sora-2"}, None),
+    ])
+    def test_default_model_keeps_four_seconds(self, options, seconds):
+        """Veo bills 8 seconds when no length is sent; Sora 2 made 4."""
+        from unittest.mock import patch
+        from praisonai.capabilities.videos import video_generate
+        with patch("litellm.video_generation") as generate:
+            video_generate("a cat", **options)
+        assert generate.call_args.kwargs.get("seconds") == seconds
+
     def test_missing_google_package_names_the_install(self):
         """The Vertex AI default needs google-auth; say so instead of "No module"."""
         from unittest.mock import patch

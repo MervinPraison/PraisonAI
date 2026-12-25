@@ -8,6 +8,11 @@ from dataclasses import dataclass, field
 from typing import Optional, List, Any, Dict
 
 
+# Same as VideoAgent.DEFAULT_MODEL; a test keeps them equal.
+_DEFAULT_MODEL = "vertex_ai/veo-3.1-fast-generate-001"
+_DEFAULT_MODEL_SECONDS = "4"
+
+
 @dataclass
 class VideoResult:
     """Result from video generation."""
@@ -40,6 +45,9 @@ def _build_call_kwargs(
     }
     if duration is not None and 'seconds' not in kwargs:
         call_kwargs['seconds'] = str(duration)
+    elif 'seconds' not in kwargs and model == _DEFAULT_MODEL:
+        # Veo makes, and bills, 8 seconds when no length is sent.
+        call_kwargs['seconds'] = _DEFAULT_MODEL_SECONDS
     if aspect_ratio is not None:
         call_kwargs['aspect_ratio'] = aspect_ratio
     call_kwargs.update(kwargs)
@@ -59,7 +67,7 @@ def _raise_if_google_auth_missing(error: Exception) -> None:
 
 def video_generate(
     prompt: str,
-    model: str = "vertex_ai/veo-3.1-fast-generate-001",
+    model: str = _DEFAULT_MODEL,
     duration: Optional[int] = None,
     aspect_ratio: Optional[str] = None,
     timeout: float = 600.0,
@@ -76,7 +84,8 @@ def video_generate(
         model: Model name (e.g., "vertex_ai/veo-3.1-fast-generate-001")
         duration: Video duration in seconds. Sent as ``seconds`` (the OpenAI
             Videos API field) unless ``seconds`` is passed explicitly.
-            Omitted when None, so the provider default applies.
+            When None, the default model makes 4 seconds and any other
+            model uses its provider's default.
         aspect_ratio: Aspect ratio (e.g., "16:9", "9:16", "1:1"). Only
             forwarded when set; OpenAI-style providers take ``size`` instead.
         timeout: Request timeout in seconds
@@ -127,7 +136,7 @@ def video_generate(
 
 async def avideo_generate(
     prompt: str,
-    model: str = "vertex_ai/veo-3.1-fast-generate-001",
+    model: str = _DEFAULT_MODEL,
     duration: Optional[int] = None,
     aspect_ratio: Optional[str] = None,
     timeout: float = 600.0,
