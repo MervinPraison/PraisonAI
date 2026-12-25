@@ -1111,6 +1111,9 @@ Respond with ONLY a valid JSON tool call in this format:
         self._failover_manager = failover_manager
         self._current_profile = None  # Track current auth profile for failover
         if self._failover_manager:
+            # What a profile without its own model, address or key uses.
+            self._shared_route = {"model": self._resolve_openai_compatible_model(), "api_key": self.api_key,
+                                  "base_url": self.base_url, "api_base": self.base_url}
             self._current_profile = self._failover_manager.get_next_profile()
             if self._current_profile:
                 # Apply the initial profile's values to the instance attributes
@@ -1118,6 +1121,8 @@ Respond with ONLY a valid JSON tool call in this format:
                 # surface). Later failover rotations are per-call only and do
                 # not mutate these attributes (issue #3613 gap 2).
                 profile = self._current_profile
+                if profile.model and self._other_provider(self._shared_route["model"], profile.model):
+                    self.api_key = self.base_url = None
                 if profile.api_key:
                     self.api_key = profile.api_key
                 if profile.base_url:
@@ -1755,21 +1760,45 @@ Respond with ONLY a valid JSON tool call in this format:
             kwargs = self._apply_profile_to_kwargs(rotated, kwargs)
         return profile, kwargs
 
-    def _apply_profile_to_kwargs(self, profile: "AuthProfile", kwargs: dict) -> dict:
+    @staticmethod
+    def _other_provider(model: Any, new_model: Any) -> bool:
+        """True when the two models name different providers; a bare name counts as OpenAI-compatible."""
+        first, second = (name.split("/", 1)[0].lower() if "/" in name else "openai"
+                         for name in (str(model or ""), str(new_model or "")))
+        return first != second
+
+    def _leave_profile(self, profile: "AuthProfile", kwargs: dict) -> None:
+        """Put the shared values back where ``kwargs`` holds what ``profile`` set for itself."""
+        from .model_providers import to_litellm_nvidia_nim
+        own_model = profile.model and kwargs.get("model") in (
+            profile.model, f"openai/{profile.model}", to_litellm_nvidia_nim(profile.model))
+        if own_model:
+            kwargs["model"] = self._shared_route["model"]
+        for key, own in (("base_url", profile.base_url), ("api_base", profile.base_url), ("api_key", profile.api_key)):
+            if (own and kwargs.get(key) == own) or (own_model and key not in kwargs):
+                # None, not a missing key: this request goes to the default address.
+                kwargs[key] = self._shared_route[key]
+
+    def _apply_profile_to_kwargs(self, profile: "AuthProfile", kwargs: dict,
+                                 previous: Optional["AuthProfile"] = None) -> dict:
         """Return a new kwargs dict with profile overrides applied.
 
         Never mutates ``self``: the active profile is a per-call concern, so
         its credentials travel in the request kwargs only. Callers that pass
         an explicit per-call override (e.g. ``api_key=``) keep it; profile
-        values fill in the gaps.
+        values fill in the gaps. What ``previous`` (by default the initial
+        profile) set for itself does not pass on to ``profile``.
         """
         kwargs = dict(kwargs)
+        previous = previous or self._current_profile
+        if previous and previous is not profile:
+            self._leave_profile(previous, kwargs)
         if profile.model:
             # Params were already built, so route nvidia/ ids to NIM here too.
             from .model_providers import to_litellm_nvidia_nim
             new_model = to_litellm_nvidia_nim(profile.model) or profile.model
-            if self._crosses_nim_boundary(kwargs.get("model"), new_model):
-                # A key or endpoint carried over across the NIM boundary is the
+            if self._other_provider(kwargs.get("model"), new_model):
+                # A key or endpoint carried over to another provider is the
                 # wrong vendor's; the profile's own values are re-applied below.
                 for key in ("api_key", "base_url", "api_base"):
                     kwargs.pop(key, None)
@@ -1960,10 +1989,10 @@ Respond with ONLY a valid JSON tool call in this format:
                 )
             next_profile = self._failover_manager.get_next_profile()
             if next_profile and next_profile != active_profile:
-                active_profile = next_profile
                 # Thread the active profile through the per-call kwargs so the
                 # shared instance state is never mutated (issue #3613 gap 2).
-                kwargs = self._apply_profile_to_kwargs(next_profile, kwargs)
+                kwargs = self._apply_profile_to_kwargs(next_profile, kwargs, active_profile)
+                active_profile = next_profile
                 logger.info(f"Failover: switched to profile '{next_profile.name}'")
             else:
                 # No alternate profile available - retrying would just hit the
@@ -1977,10 +2006,10 @@ Respond with ONLY a valid JSON tool call in this format:
             )
             next_profile = self._failover_manager.get_next_profile()
             if next_profile and next_profile != active_profile:
-                active_profile = next_profile
                 # Thread the active profile through the per-call kwargs so the
                 # shared instance state is never mutated (issue #3613 gap 2).
-                kwargs = self._apply_profile_to_kwargs(next_profile, kwargs)
+                kwargs = self._apply_profile_to_kwargs(next_profile, kwargs, active_profile)
+                active_profile = next_profile
                 # Enable retry for profile switch even if originally non-retryable
                 can_retry = True
                 retry_delay = 0.0
@@ -8468,7 +8497,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
     def _responses_target_url(self, params: Dict[str, Any]) -> Optional[str]:
         """Base URL a Responses call with ``params`` is sent to; None is OpenAI's own."""
-        return (params.get("api_base") or params.get("base_url") or getattr(self, "base_url", None)
+        return (params.get("api_base") or params.get("base_url", getattr(self, "base_url", None))
                 or os.getenv("OPENAI_BASE_URL") or os.getenv("OPENAI_API_BASE"))
 
     @staticmethod
