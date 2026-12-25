@@ -5,7 +5,7 @@
 import { outputJson, formatSuccess, formatError } from '../output/json';
 import * as pretty from '../output/pretty';
 import { EXIT_CODES } from '../spec/cli-spec';
-import { ERROR_CODES, handleCommandError } from '../output/errors';
+import { ERROR_CODES, exitWithError, handleCommandError } from '../output/errors';
 import { printCommandHelp } from '../output/help';
 import { randomUUID } from '../../utils/uuid';
 import { redactText } from '../../observability/redact';
@@ -89,12 +89,7 @@ async function connectDb(args: string[], options: DbOptions, outputFormat: strin
       await pretty.dim(`URL: ${redactText(dbUrl)}`);
     }
   } catch (error: any) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.UNKNOWN, `Connection failed: ${error.message}`));
-    } else {
-      await pretty.error(`Connection failed: ${error.message}`);
-    }
-    process.exit(EXIT_CODES.RUNTIME_ERROR);
+    await exitWithError(outputFormat, `Connection failed: ${error.message}`);
   }
 }
 
