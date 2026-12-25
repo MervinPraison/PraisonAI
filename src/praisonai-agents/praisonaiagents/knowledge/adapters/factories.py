@@ -529,7 +529,9 @@ class SQLiteKnowledgeAdapter:
         configured_path = None
         if vector_store.get("provider") == "sqlite":
             configured_path = (vector_store.get("config") or {}).get("db_path")
-        self.db_path = kwargs.get("db_path") or configured_path or _default_sqlite_path()
+        self.db_path = kwargs.get("db_path")
+        if self.db_path is None:
+            self.db_path = configured_path or _default_sqlite_path()
         self._local = threading.local()
         self._lock = threading.Lock()
         

@@ -130,6 +130,20 @@ def test_sqlite_knowledge_explicit_path_creates_no_project_folder(tmp_path, monk
     assert not (tmp_path / ".praisonai").exists()
 
 
+def test_sqlite_knowledge_empty_explicit_path_uses_a_temporary_database(tmp_path, monkeypatch):
+    from praisonaiagents.knowledge.adapters.factories import SQLiteKnowledgeAdapter
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    adapter = SQLiteKnowledgeAdapter(db_path="")
+    conn = adapter._get_conn()
+    try:
+        assert conn.execute("PRAGMA database_list").fetchone()[2] == ""
+    finally:
+        conn.close()
+    assert not (tmp_path / ".praisonai").exists()
+
+
 def test_sqlite_knowledge_default_path_survives_chdir(tmp_path, monkeypatch):
     from praisonaiagents.knowledge.adapters.factories import SQLiteKnowledgeAdapter
 
