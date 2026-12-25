@@ -1698,7 +1698,7 @@ class SafetyFirewall:
                     reason=f"app_scope_violation:action_app={named_app}",
                     risk_level="high",
                 )
-            if not frontmost_app and not target_window_app and not action.app_name:
+            if not frontmost_app and not target_window_app and not named_app:
                 return SafetyVerdict(
                     decision="deny",
                     reason="app_scope_violation:unknown_target",

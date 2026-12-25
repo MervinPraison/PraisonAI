@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import logging
 import subprocess
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 from ..doctor import DoctorCheckResult, DoctorReport
 from ..models import DeployResult, DeployStatus, DestroyResult, ServiceState
@@ -129,8 +129,8 @@ class FlyProvider(BaseProvider):
             cmd += ["--vm-memory", str(cfg.memory)]
         return cmd
 
-    def _set_secrets(self, app: str) -> None:
-        """Push env_vars through `fly secrets set`, each value on stdin.
+    def _set_secrets(self, app: str) -> List[str]:
+        """Push env_vars through `fly secrets set`, each value on stdin; names those not stored.
 
         The arguments of a command are visible to other processes on the host.
         flyctl reads the value of `KEY=-` from stdin instead (at most 64 KiB, one
@@ -138,6 +138,7 @@ class FlyProvider(BaseProvider):
         `--stage` records the secrets without triggering a second deploy; the
         subsequent `flyctl deploy` applies them.
         """
+        not_stored = []
         for key, value in (self.config.env_vars or {}).items():
             if value != value.strip():
                 logger.warning("Fly.io stores %s without the spaces around its value", key)
@@ -149,10 +150,12 @@ class FlyProvider(BaseProvider):
                 timeout=120,
             )
             if result.returncode != 0:
+                not_stored.append(key)
                 logger.warning(
                     "flyctl did not store %s: %s", key,
                     (result.stderr or result.stdout or "").strip(),
                 )
+        return not_stored
 
     def deploy(self) -> DeployResult:
         app = self.config.service_name
@@ -162,7 +165,9 @@ class FlyProvider(BaseProvider):
                 "flyctl deploy cannot apply: %s", "; ".join(ignored)
             )
         try:
-            self._set_secrets(app)
+            not_stored = self._set_secrets(app)
+            metadata = {name: values for name, values in
+                        (("unapplied", ignored), ("not_stored", not_stored)) if values}
             result = subprocess.run(
                 self._deploy_command(app),
                 capture_output=True,
@@ -174,14 +179,15 @@ class FlyProvider(BaseProvider):
                     success=False,
                     message="Fly deploy failed",
                     error=(result.stderr or result.stdout or "").strip(),
-                    metadata={"unapplied": ignored} if ignored else {},
+                    metadata=metadata,
                 )
             url = f"https://{app}.fly.dev"
             return DeployResult(
                 success=True,
-                message=f"Deployed to Fly app {app}",
+                message=f"Deployed to Fly app {app}" + (
+                    f", without {', '.join(not_stored)}" if not_stored else ""),
                 url=url,
-                metadata={"unapplied": ignored} if ignored else {},
+                metadata=metadata,
             )
         except FileNotFoundError:
             return DeployResult(

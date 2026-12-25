@@ -147,12 +147,12 @@ def test_run_docker_container_with_env(mock_run):
     assert result.success is True
     cmd, env = mock_run.call_args.args[0], mock_run.call_args.kwargs["env"]
     given = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "-e"]
-    # Values come from the environment of the docker command, not its arguments.
-    assert given == ["MODEL", "API_KEY"]
+    # The values are in a private file or the environment of the docker command, not its arguments.
+    assert given == ["API_KEY"] and "gpt-4" not in cmd
     assert cmd[-1] == "test-app:latest"
-    assert (env["MODEL"], env["API_KEY"]) == ("gpt-4", "secret\nline")
-    # These would steer the docker command itself.
-    assert in_file == ["PATH=/app/bin\nHTTPS_PROXY=http://proxy.internal:3128\n"]
+    assert env["API_KEY"] == "secret\nline"
+    assert in_file == ["MODEL=gpt-4\nPATH=/app/bin\nHTTPS_PROXY=http://proxy.internal:3128\n"]
+    # Those two would steer the docker command itself.
     assert env["PATH"] == os.environ["PATH"]
     assert env.get("HTTPS_PROXY") == os.environ.get("HTTPS_PROXY")
 

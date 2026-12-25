@@ -215,17 +215,15 @@ def run_docker_container(
         for port in config.expose:
             cmd.extend(['-p', f"{port}:{port}"])
         
-        # `-e KEY` takes the value from the environment of the docker command,
-        # which other users cannot read, unlike its arguments. Names that steer
-        # the docker command itself go into a file for the container instead.
+        # Other users can read the arguments of a command, so the values go into
+        # a private file. That holds one line for each, so a longer value comes
+        # from the environment of the docker command (`-e KEY`).
         client_env = dict(os.environ)
-        own_names = ""
+        env_lines = ""
         for key, value in (env_vars or {}).items():
-            if key.startswith(('PATH', 'HOME', 'DOCKER_')) or key.upper().endswith('_PROXY'):
-                if '\n' in value:  # the file holds one line for each
-                    cmd.extend(['-e', f"{key}={value}"])
-                else:
-                    own_names += f"{key}={value}\n"
+            value = str(value)
+            if not {'\n', '\r'} & set(value):
+                env_lines += f"{key}={value}\n"
             else:
                 cmd.extend(['-e', key])
                 client_env[key] = value
@@ -245,8 +243,8 @@ def run_docker_container(
         # Run container
         from .providers.base import private_files
 
-        with private_files(own_names) as (env_file,):
-            if own_names:
+        with private_files(env_lines) as (env_file,):
+            if env_lines:
                 cmd.extend(['--env-file', env_file])
             result = subprocess.run(
                 [*cmd, image_tag],

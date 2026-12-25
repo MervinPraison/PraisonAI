@@ -266,6 +266,7 @@ def test_fly_names_a_value_that_was_not_stored(caplog):
         return mock.Mock(returncode=int(failed), stdout="{}", stderr="Input exceeded max length" if failed else "")
 
     with mock.patch("subprocess.run", side_effect=fake_run):
-        get_provider(cfg).deploy()
+        result = get_provider(cfg).deploy()
+    assert result.metadata["not_stored"] == ["BIG"] and "without BIG" in result.message
     assert "did not store BIG: Input exceeded max length" in caplog.text
     assert "OK" not in caplog.text and "sk-secret" not in caplog.text

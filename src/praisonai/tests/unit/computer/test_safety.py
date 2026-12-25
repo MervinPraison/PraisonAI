@@ -142,10 +142,11 @@ def test_stage4_action_time_app_scope_enforces_both_frontmost_and_target_window(
     ({"text": "Safari"}, "allow"),
     ({"app_name": "Safari", "text": "Mail"}, "allow"),  # drivers read app_name first
 ])
-def test_stage4_app_scope_covers_the_app_a_launch_names(launch, decision):
+@pytest.mark.parametrize("frontmost", ["Safari", None])
+def test_stage4_app_scope_covers_the_app_a_launch_names(launch, decision, frontmost):
     verdict = SafetyFirewall().evaluate(
         ComputerAction(verb="launch", **launch),
-        frontmost_app="Safari", app_scope=["Safari"], mode="drive",
+        frontmost_app=frontmost, app_scope=["Safari"], mode="drive",
     )
     assert verdict.decision == decision
     if decision == "deny":
