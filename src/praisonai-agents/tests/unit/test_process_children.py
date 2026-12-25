@@ -177,6 +177,21 @@ def windows(monkeypatch):
     return calls
 
 
+def test_output_that_is_not_text_does_not_hide_the_timeout(child, monkeypatch):
+    real = subprocess.Popen.communicate
+
+    def out_of_time(process, input=None, timeout=None):
+        monkeypatch.setattr(subprocess.Popen, "communicate", real)
+        child.wait_until_up()
+        raise subprocess.TimeoutExpired(process.args, timeout)
+
+    monkeypatch.setattr(subprocess.Popen, "communicate", out_of_time)
+    with pytest.raises(subprocess.TimeoutExpired):
+        run_command(["sh", "-c", f"printf '\\377'; {child.command()}"], timeout=60)
+    result = run_command(["sh", "-c", "printf 'a\\377b'"], timeout=60)
+    assert result.stdout == "a\ufffdb"
+
+
 def test_windows_uses_the_helper_of_the_shell_tool(windows):
     process = SimpleNamespace(pid=4321)
     _process.kill_tree(process)

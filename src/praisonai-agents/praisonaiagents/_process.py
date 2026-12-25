@@ -74,11 +74,12 @@ async def end_async_process(process: asyncio.subprocess.Process) -> None:
 def run_command(args, *, timeout, **kwargs) -> subprocess.CompletedProcess:
     """``subprocess.run(capture_output=True, text=True)`` for a command with children.
 
-    When it times out or is interrupted, the children are ended too.
+    When it times out or is interrupted, the children are ended too. Output that
+    is not text does not raise: the bytes in question are replaced.
     """
     process = subprocess.Popen(
         args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        start_new_session=True, **kwargs,
+        errors="replace", start_new_session=True, **kwargs,
     )
     try:
         stdout, stderr = process.communicate(timeout=timeout)
