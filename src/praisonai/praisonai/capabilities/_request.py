@@ -20,3 +20,11 @@ def list_items(response: Any) -> list:
     """The items of a list reply, or an empty list when the reply holds no list."""
     data = getattr(response, 'data', response)
     return data if isinstance(data, list) else []
+
+
+def token_usage(response: Any) -> Optional[Dict[str, int]]:
+    """The token counts of a chat or text completion, or None when the reply has none."""
+    usage = getattr(response, 'usage', None)
+    if not usage:
+        return None
+    return {name: getattr(usage, name, 0) for name in ('prompt_tokens', 'completion_tokens', 'total_tokens')}
