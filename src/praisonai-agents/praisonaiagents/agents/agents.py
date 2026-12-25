@@ -743,17 +743,8 @@ def _process_task_result(agents_instance, context, agent_output):
     # An answer that the agent's guardrail emptied is a result, not missing output.
     task._guardrail_emptied = _emptied(_last_turn(turns, executor_agent), agent_output)
     if agent_output or task._guardrail_emptied:
-        # Store the response in memory
-        if task.memory and agent_output:
-            try:
-                task.store_in_memory(
-                    content=agent_output,
-                    agent_name=executor_agent.display_name,
-                    task_id=task_id
-                )
-            except Exception as e:
-                logger.error(f"Failed to store agent output in memory: {e}")
-
+        # Task.execute_callback stores the answer, once the guardrail and any
+        # reviewer have settled its text.
         task_output = TaskOutput(
             description=task.description,
             summary=task.description[:10],

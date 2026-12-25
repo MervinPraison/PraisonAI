@@ -734,8 +734,8 @@ class Task:
 
         logger.info(f"Memory object exists: {self.memory is not None}")
         # An answer that a guardrail emptied has nothing to store or to score.
-        if task_output.raw and self.memory and self._verify_memory_ready():
-            logger.info(f"Memory config: {self.memory.cfg}")
+        if task_output.raw and self.memory:
+            logger.info(f"Memory config: {getattr(self.memory, 'cfg', None)}")
             # Store task output in memory
             try:
                 logger.info(f"Task {self.id}: Storing task output in memory...")
@@ -746,7 +746,7 @@ class Task:
                 await asyncio.to_thread(
                     self.store_in_memory,
                     task_output.raw,
-                    self.agent.name if self.agent else "Agent",
+                    self.agent.name if self.agent else task_output.agent,
                     self.id
                 )
                 logger.info(f"Task {self.id}: Task output stored in memory")
