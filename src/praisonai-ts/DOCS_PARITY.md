@@ -1,6 +1,6 @@
 # Documentation Parity Tracker (TypeScript/JavaScript)
 
-> **Categories:** 80 | **Documented:** 77 | **Parity:** 96.2%
+> **Categories:** 80 | **Documented:** 78 | **Parity:** 97.5%
 
 This report compares **TypeScript/JavaScript SDK feature categories** against **TypeScript/JavaScript documentation** (docs/js/).
 
@@ -9,97 +9,97 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | Metric | Count |
 |--------|-------|
 | Feature Categories | 80 |
-| **Documented Categories** | **77** |
-| **Undocumented Categories** | **3** |
-| **Parity** | **96.2%** |
+| **Documented Categories** | **78** |
+| **Undocumented Categories** | **2** |
+| **Parity** | **97.5%** |
 
 ## Documented Categories
 
 | Category | Features | Docs | Lines |
 |----------|----------|------|-------|
-| ✅ AGUI | 2 | 1 | 195 |
-| ✅ AI SDK | 39 | 8 | 1244 |
-| ✅ Agent | 127 | 7 | 3163 |
-| ✅ Agent-to-Agent (A2A) | 16 | 1 | 342 |
-| ✅ Approval | 18 | 1 | 690 |
-| ✅ Audio | 8 | 1 | 148 |
-| ✅ Auto Generation | 17 | 3 | 583 |
-| ✅ Autonomy | 7 | 1 | 218 |
-| ✅ Bots | 21 | 1 | 184 |
-| ✅ Budget | 2 | 1 | 367 |
-| ✅ CLI | 14 | 1 | 191 |
-| ✅ Caching | 2 | 1 | 249 |
-| ✅ Callbacks | 3 | 1 | 211 |
-| ✅ Chat | 7 | 1 | 100 |
-| ✅ Chunking | 3 | 2 | 298 |
-| ✅ Citations | 3 | 1 | 156 |
-| ✅ Code Execution | 11 | 4 | 657 |
-| ✅ Conditions | 1 | 1 | 372 |
-| ✅ Configuration | 5 | 1 | 272 |
-| ✅ Context Management | 36 | 2 | 306 |
-| ✅ Criteria | 1 | 1 | 162 |
-| ✅ Database | 17 | 2 | 483 |
-| ✅ Display | 22 | 1 | 342 |
-| ✅ Embeddings | 14 | 3 | 950 |
-| ✅ Evaluation | 11 | 4 | 863 |
-| ✅ Events | 4 | 1 | 161 |
-| ✅ Execution | 6 | 1 | 147 |
-| ✅ Failover | 5 | 1 | 164 |
-| ✅ Files | 17 | 1 | 151 |
-| ✅ Flow | 9 | 1 | 164 |
-| ✅ Gateway | 10 | 1 | 452 |
-| ✅ Guardrails | 19 | 3 | 702 |
-| ✅ Handoffs | 17 | 1 | 520 |
-| ✅ Hooks | 8 | 1 | 203 |
-| ✅ Image | 4 | 2 | 347 |
-| ✅ Jobs | 20 | 1 | 156 |
-| ✅ Knowledge | 39 | 2 | 393 |
-| ✅ LLM | 29 | 2 | 317 |
-| ✅ Loops | 11 | 1 | 307 |
-| ✅ MCP | 26 | 4 | 977 |
-| ✅ Memory | 24 | 4 | 794 |
-| ✅ Middleware | 2 | 1 | 162 |
-| ✅ OCR | 7 | 1 | 253 |
-| ✅ Observability | 12 | 28 | 2663 |
-| ✅ Optimizer | 2 | 1 | 162 |
-| ✅ Output | 4 | 1 | 220 |
-| ✅ Parallel Execution | 12 | 2 | 256 |
-| ✅ Planning | 11 | 2 | 529 |
-| ✅ Plugins | 9 | 2 | 750 |
-| ✅ Prompts | 4 | 2 | 262 |
-| ✅ Providers | 26 | 116 | 8445 |
-| ✅ PubSub | 1 | 1 | 149 |
-| ✅ Query | 7 | 2 | 246 |
-| ✅ RAG | 19 | 2 | 386 |
-| ✅ Realtime | 5 | 1 | 284 |
-| ✅ Reflection | 3 | 1 | 151 |
-| ✅ Retrieval | 5 | 1 | 150 |
-| ✅ Routing | 1 | 1 | 237 |
-| ✅ Sandbox | 8 | 2 | 230 |
-| ✅ Scheduler | 2 | 2 | 321 |
-| ✅ Security | 2 | 1 | 157 |
-| ✅ Sessions | 22 | 2 | 433 |
-| ✅ Skills | 10 | 2 | 380 |
-| ✅ Streaming | 2 | 4 | 1296 |
-| ✅ Tasks | 10 | 1 | 439 |
-| ✅ Teams | 11 | 1 | 200 |
-| ✅ Telemetry | 7 | 2 | 270 |
-| ✅ Templates | 1 | 2 | 598 |
-| ✅ Token Management | 1 | 1 | 159 |
-| ✅ Tools | 60 | 18 | 3851 |
-| ✅ Tracing | 12 | 3 | 477 |
-| ✅ Vector Store | 10 | 2 | 577 |
-| ✅ Video | 4 | 1 | 157 |
-| ✅ Vision | 4 | 1 | 155 |
-| ✅ Voice | 1 | 2 | 531 |
-| ✅ Web | 8 | 1 | 154 |
-| ✅ Workflows | 11 | 3 | 1009 |
+| ✅ AGUI | 2 | 1 | 189 |
+| ✅ AI SDK | 39 | 8 | 986 |
+| ✅ Agent | 127 | 7 | 3320 |
+| ✅ Agent-to-Agent (A2A) | 16 | 1 | 273 |
+| ✅ Agent-to-User (A2U) | 6 | 1 | 199 |
+| ✅ Approval | 18 | 1 | 458 |
+| ✅ Audio | 8 | 1 | 216 |
+| ✅ Auto Generation | 17 | 3 | 512 |
+| ✅ Autonomy | 7 | 1 | 341 |
+| ✅ Bots | 21 | 1 | 409 |
+| ✅ Budget | 2 | 1 | 391 |
+| ✅ CLI | 14 | 1 | 274 |
+| ✅ Caching | 2 | 1 | 108 |
+| ✅ Callbacks | 3 | 1 | 192 |
+| ✅ Chat | 7 | 1 | 179 |
+| ✅ Chunking | 3 | 2 | 322 |
+| ✅ Citations | 3 | 1 | 197 |
+| ✅ Code Execution | 11 | 4 | 704 |
+| ✅ Conditions | 1 | 1 | 244 |
+| ✅ Configuration | 5 | 1 | 281 |
+| ✅ Context Management | 36 | 2 | 309 |
+| ✅ Criteria | 1 | 1 | 191 |
+| ✅ Database | 17 | 2 | 336 |
+| ✅ Display | 22 | 1 | 243 |
+| ✅ Embeddings | 14 | 3 | 657 |
+| ✅ Evaluation | 11 | 4 | 836 |
+| ✅ Events | 4 | 1 | 171 |
+| ✅ Execution | 6 | 1 | 177 |
+| ✅ Failover | 5 | 1 | 138 |
+| ✅ Files | 17 | 1 | 156 |
+| ✅ Flow | 9 | 1 | 234 |
+| ✅ Gateway | 10 | 1 | 725 |
+| ✅ Guardrails | 19 | 3 | 671 |
+| ✅ Handoffs | 17 | 1 | 466 |
+| ✅ Hooks | 8 | 1 | 315 |
+| ✅ Image | 4 | 2 | 361 |
+| ✅ Jobs | 20 | 1 | 238 |
+| ✅ Knowledge | 39 | 2 | 586 |
+| ✅ LLM | 29 | 2 | 343 |
+| ✅ Loops | 11 | 1 | 355 |
+| ✅ MCP | 26 | 5 | 1024 |
+| ✅ Memory | 24 | 4 | 849 |
+| ✅ Middleware | 2 | 1 | 254 |
+| ✅ OCR | 7 | 1 | 199 |
+| ✅ Observability | 12 | 28 | 3485 |
+| ✅ Optimizer | 2 | 1 | 146 |
+| ✅ Output | 4 | 1 | 236 |
+| ✅ Parallel Execution | 12 | 2 | 223 |
+| ✅ Planning | 11 | 2 | 278 |
+| ✅ Plugins | 9 | 2 | 579 |
+| ✅ Prompts | 4 | 2 | 261 |
+| ✅ Providers | 26 | 116 | 9832 |
+| ✅ PubSub | 1 | 1 | 186 |
+| ✅ Query | 7 | 2 | 383 |
+| ✅ RAG | 19 | 2 | 364 |
+| ✅ Realtime | 5 | 1 | 274 |
+| ✅ Reflection | 3 | 1 | 144 |
+| ✅ Retrieval | 5 | 1 | 213 |
+| ✅ Routing | 1 | 1 | 306 |
+| ✅ Sandbox | 8 | 2 | 353 |
+| ✅ Scheduler | 2 | 2 | 429 |
+| ✅ Security | 2 | 1 | 206 |
+| ✅ Sessions | 22 | 2 | 330 |
+| ✅ Skills | 10 | 2 | 332 |
+| ✅ Streaming | 2 | 4 | 743 |
+| ✅ Tasks | 10 | 1 | 470 |
+| ✅ Teams | 11 | 1 | 203 |
+| ✅ Telemetry | 7 | 2 | 322 |
+| ✅ Templates | 1 | 2 | 279 |
+| ✅ Token Management | 1 | 1 | 115 |
+| ✅ Tools | 60 | 18 | 3034 |
+| ✅ Tracing | 12 | 3 | 428 |
+| ✅ Vector Store | 10 | 2 | 558 |
+| ✅ Video | 4 | 1 | 246 |
+| ✅ Vision | 4 | 1 | 182 |
+| ✅ Voice | 1 | 2 | 391 |
+| ✅ Web | 8 | 1 | 194 |
+| ✅ Workflows | 11 | 4 | 1302 |
 
 ## Undocumented Categories (Need Documentation)
 
 | Category | Features |
 |----------|----------|
-| ❌ Agent-to-User (A2U) | 6 |
 | ❌ Documents | 1 |
 | ❌ Process | 3 |
 
@@ -107,7 +107,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 
 These docs exist but don't match any implemented feature category:
 
-- ℹ️ Deep Research (2 docs, 292 lines)
+- ℹ️ Deep Research (2 docs, 337 lines)
 
 ---
 

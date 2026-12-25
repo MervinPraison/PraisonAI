@@ -1673,6 +1673,7 @@ class ToolExecutionMixin:
             current = _active_turn_cancel.get()
             if current and current[0] is self and len(current) > 2:
                 current[2]["tools"] += 1
+                current[2]["given"] = self._turn_scope_tools()
             if getattr(self, "_in_skill_review", False):
                 return
             turn_tools = getattr(self, "_turn_tools_used", None)

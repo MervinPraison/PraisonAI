@@ -135,6 +135,8 @@ stats = scheduler.get_stats()
 - Automatic retry on failure
 - Exponential backoff (30s, 60s, 90s...)
 - Configurable max retries
+- A run that failed or timed out after it had started a tool is not run again,
+  unless all tools are marked `restart_safe=True`
 
 ```python
 scheduler.start(
