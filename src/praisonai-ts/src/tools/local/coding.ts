@@ -10,6 +10,7 @@ import { readJson, updateJson } from '../../cli/runtime/json-file';
 import { getDataDir } from '../../utils/data-dir';
 import { applyPatch, replaceText, shortDiff } from './edit';
 import { matchLines, toRegExp } from './regex';
+import { isSecretFile } from './secret-files';
 import { globMatcher, walk, type FoundFile } from './walk';
 import { Workspace, decode, encode, fields, type LocalToolOptions } from './workspace';
 
@@ -100,15 +101,22 @@ new lines
         'case_insensitive?': ['boolean', 'Ignore upper and lower case'],
         'max_results?': ['integer', `Default: ${MAX_RESULTS}`],
       }),
-      execute: async ({ pattern, path: where = '.', glob, case_insensitive = false, max_results }:
-        { pattern: string; path?: string; glob?: string; case_insensitive?: boolean; max_results?: number }, context) => {
+      execute: async (given: { pattern: string; path?: string; glob?: string; case_insensitive?: boolean; max_results?: number }, context) => {
+        const { pattern, path: where = '.', glob, case_insensitive = false, max_results } =
+          await workspace.askForSecret('grep', given, given.path ?? '.', context);
+        const one = fs.statSync(workspace.resolve(where), { throwIfNoEntry: false })?.isFile();
         const regex = toRegExp(pattern, case_insensitive);
         const matches = glob ? globMatcher(glob.includes('/') ? glob : `**/${glob}`) : () => true;
         const limit = limitOf(max_results);
         const found: string[] = [];
+        const secret: string[] = [];
         let skipped = 0;
         for await (const { full, relative } of filesIn(where, context)) {
           if (!matches(relative)) continue;
+          if (!one && isSecretFile(full)) {
+            secret.push(workspace.show(full));
+            continue;
+          }
           if ((fs.statSync(full, { throwIfNoEntry: false })?.size ?? 0) > MAX_SEARCHED_BYTES) {
             skipped++;
             continue;
@@ -126,6 +134,7 @@ new lines
         const notes = [
           ...(found.length > limit ? [`[Only the first ${limit} matches are shown. Use a narrower pattern or path.]`] : []),
           ...(skipped ? [`[${skipped} very large files were not searched.]`] : []),
+          ...(secret.length ? [`[Not searched, because they can hold keys or passwords: ${secret.slice(0, 5).join(', ')}${secret.length > 5 ? ` and ${secret.length - 5} more` : ''}. To ask for one, give it as path.]`] : []),
         ];
         return [...(found.length ? found.slice(0, limit) : ['No matches found.']), ...notes].join('\n');
       },

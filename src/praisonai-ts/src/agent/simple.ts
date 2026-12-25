@@ -108,7 +108,7 @@ import {
 import {
   doomLoopMessage,
   DoomLoopTracker,
-  isAutoApprovedByLevel,
+  levelApproves,
   resolveAutonomy,
   type AutonomyConfig,
 } from './features/autonomy';
@@ -2579,8 +2579,8 @@ export class Agent {
   }
 
   /** Ask this agent's approval manager about a tool call; its autonomy level may answer. */
-  private approveCall(call: { id: string; name: string; args: Record<string, any> }, signal?: AbortSignal, turn?: ToolTurn) {
-    const approved = this._autonomyConfig?.enabled && isAutoApprovedByLevel(this._autonomyConfig.level, call.name);
+  private async approveCall(call: { id: string; name: string; args: Record<string, any> }, signal?: AbortSignal, turn?: ToolTurn) {
+    const approved = this._autonomyConfig?.enabled && await levelApproves(this._autonomyConfig.level, call);
     return askApproval(this.approvalManager!, this, call, signal, { approved, owner: turn?.owner });
   }
 

@@ -151,6 +151,24 @@ describe('text of files', () => {
     warn.mockRestore();
   });
 
+  it('leaves files of keys out of a folder, unless one is given by its own path', async () => {
+    const root = path.join(dir, 'app');
+    fs.mkdirSync(root);
+    write('app/a.txt', 'Refunds take 14 days'); write('app/.env', 'TOKEN=abc'); write('app/server.pem', 'KEY'); write('app/credentials.json', '{}');
+    fs.symlinkSync('.env', path.join(root, 'b.txt'));
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    expect((await listFiles(root)).map((file) => path.basename(file))).toEqual(['a.txt']);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/Skipped .* and 3 more: such files can hold keys/));
+    const knowledge = new Knowledge();
+    await knowledge.add(root);
+    await knowledge.index(root);
+    expect(knowledge.getAll().results.map(({ text }) => text)).not.toContain('{}');
+    await knowledge.add(path.join(root, 'credentials.json'));
+    expect(knowledge.getAll().results.map(({ text }) => text)).toContain('{}');
+    warn.mockRestore();
+  });
+
   it('decodes files that are not UTF-8', async () => {
     expect(await readFileText(write('win.txt', Buffer.from('Caf\u00e9 5\u00a3', 'latin1')))).toBe('Café 5£');
     expect(await readFileText(write('wide.csv', Buffer.from('\ufeffMüller,3', 'utf16le')))).toBe('Müller,3');

@@ -55,6 +55,35 @@ describe('file tools', () => {
     expect(asked).toEqual(['write_file', 'copy_file', 'move_file', 'delete_file']);
   });
 
+  it('reads a file of keys only after a person approved that call', async () => {
+    write('.env', 'TOKEN=abc');
+    write('.env.example', 'TOKEN=');
+    write('tls/server.pem', 'KEY');
+    fs.symlinkSync('.env', path.join(root, 'notes.txt'));
+    expect(await tools.read_file.execute({ filepath: '.env.example' })).toBe('1\tTOKEN=');
+    expect(asked).toEqual([]);
+    for (const filepath of ['.env', 'notes.txt', 'tls/server.pem']) expect(await tools.read_file.execute({ filepath })).toMatch(/abc|KEY/);
+    expect(await tools.grep.execute({ pattern: 'TOKEN', path: '.env' })).toBe('.env:1: TOKEN=abc');
+    expect(asked).toEqual(['read_file', 'read_file', 'read_file', 'grep']);
+    // An approval that was asked about notes.txt does not cover what it links to.
+    await tools.read_file.execute({ filepath: '.env' }, { approved: true });
+    expect(asked).toHaveLength(4);
+    await tools.read_file.execute({ filepath: 'notes.txt' }, { approved: true });
+    expect(asked).toHaveLength(5);
+
+    const no = new ApprovalManager();
+    no.onApprovalRequest(async () => false);
+    setApprovalManager(no);
+    for (const filepath of ['.env', 'notes.txt', 'tls/server.pem']) {
+      await expect(tools.read_file.execute({ filepath })).rejects.toThrow(/denied.*can hold keys or passwords/);
+    }
+    await expect(tools.grep.execute({ pattern: 'TOKEN', path: 'notes.txt' })).rejects.toThrow(/\.env can hold keys/);
+    await expect(tools.read_file.execute({ filepath: '.env.local' })).rejects.toThrow(/not found/);
+    // A search of the folder goes on without them, and says so.
+    expect(await tools.grep.execute({ pattern: 'TOKEN|KEY' })).toBe(
+      '.env.example:1: TOKEN=\n[Not searched, because they can hold keys or passwords: .env, tls/server.pem. To ask for one, give it as path.]');
+  });
+
   it('stays inside the working folder, also through links', async () => {
     fs.writeFileSync(path.join(outside, 'secret.txt'), 'secret');
     fs.symlinkSync(outside, path.join(root, 'link'));
