@@ -19,7 +19,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 |----------|----------|------|-------|
 | ✅ AGUI | 2 | 1 | 189 |
 | ✅ AI SDK | 39 | 8 | 986 |
-| ✅ Agent | 132 | 7 | 3321 |
+| ✅ Agent | 132 | 7 | 3360 |
 | ✅ Agent-to-Agent (A2A) | 16 | 1 | 273 |
 | ✅ Agent-to-User (A2U) | 6 | 1 | 199 |
 | ✅ Approval | 18 | 1 | 458 |
@@ -57,7 +57,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Knowledge | 39 | 2 | 586 |
 | ✅ LLM | 29 | 2 | 343 |
 | ✅ Loops | 11 | 1 | 355 |
-| ✅ MCP | 26 | 5 | 1024 |
+| ✅ MCP | 26 | 5 | 1027 |
 | ✅ Memory | 24 | 4 | 849 |
 | ✅ Middleware | 2 | 1 | 254 |
 | ✅ OCR | 7 | 1 | 199 |
