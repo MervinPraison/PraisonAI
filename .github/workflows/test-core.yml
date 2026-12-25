@@ -179,7 +179,7 @@ jobs:
         }
         train() {
           shopt -s nullglob
-          PYTHONPATH="$SRC/praisonai-agents:$SRC/praisonai-code:$PYTHONPATH" \
+          PYTHONPATH="$SRC/praisonai-agents:$SRC/praisonai-code:${PYTHONPATH:-}" \
             unit tests/unit/train/ tests/unit/data/ tests/unit/test_*.py
         }
 

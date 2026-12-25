@@ -1513,6 +1513,7 @@ class _RawServer:
         self.cond = threading.Condition()
         self.connections, self.hellos, self.closed = 0, 0, 0
         self.requests = []  # request bodies, in arrival order
+        self.ends = []  # why each connection ended
         self.sock = socket.socket()
         self.sock.bind(("127.0.0.1", 0))
         self.sock.listen(16)
@@ -1581,9 +1582,9 @@ class _RawServer:
         except OSError as e:  # ssl.SSLError included
             why = repr(e)
         finally:
-            print(f"_RawServer: a connection ended: {why}")  # pytest shows it when a test fails
             with self.cond:
                 self.closed += 1
+                self.ends.append(why)
                 self.cond.notify_all()
             conn.close()
             client.close()
@@ -1595,6 +1596,7 @@ class _RawServer:
 
     def close(self):
         self.sock.close()
+        print("_RawServer connections ended:", self.ends)  # pytest shows it when a test fails
 
 
 async def _until(predicate, timeout=5.0, what="condition"):
