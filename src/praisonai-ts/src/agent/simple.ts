@@ -2611,7 +2611,7 @@ export class Agent {
       ? this.executeHandoff(handoff, args, turn, signal)
       : this.callToolFunction(fn, args, signal, callId);
     const placed = this._toolPlace
-      ? () => this._toolPlace!.runTool(name, args, local)
+      ? () => this._toolPlace!.runTool(name, args, local, toolObjects.get(fn))
       : local;
     if (!this._toolConfig) return placed();
     return executeWithToolConfig(this._toolConfig, name, placed, (ms) => wait(ms, signal), signal);

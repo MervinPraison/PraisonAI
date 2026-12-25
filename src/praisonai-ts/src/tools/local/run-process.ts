@@ -30,7 +30,7 @@ export interface ProcessResult {
 }
 
 /** Keeps the start and the end of a long output, and says what is left out. */
-class Output {
+export class Output {
   private head = '';
   private tail = '';
   private total = 0;
