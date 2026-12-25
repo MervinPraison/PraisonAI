@@ -2983,6 +2983,7 @@ class ToolExecutionMixin:
             return refusal
         manager_forces_approval = rule_action is not None
         mcp_risk = self._mcp_tool_approval_risk(tool_name)
+        action_risk = None if mcp_risk else self._action_approval_risk(tool_name, tool_args)
 
         backend = getattr(self, '_approval_backend', None)
         approve_all = getattr(self, '_approve_all_tools', False)
@@ -3005,6 +3006,7 @@ class ToolExecutionMixin:
                         return decision
                     return _allowed()
                 return decision
+        mcp_risk = mcp_risk or action_risk
 
         if backend is not None:
             # Also honour approval requirements registered through the public
@@ -3751,13 +3753,29 @@ class ToolExecutionMixin:
                         return "high"
         return None
 
+    def _action_approval_risk(self, tool_name: str, arguments: Optional[dict]) -> Optional[str]:
+        """Risk level of the action this call names, for a tool with ``approval_actions``."""
+        if not hasattr(self, "tools"):
+            return None
+        agent, tools = _checked_tools.get() or (None, None)
+        tools = tools if agent is self else None
+        tool = self._find_declared_tool(tool_name, tools)
+        if tool is None and tools is None and getattr(self, "_allow_global_tools", False):
+            from ..tools.registry import get_registry
+            tool = get_registry().get(tool_name)
+        if tool is None:
+            return None
+        from ..approval.utils import action_approval_risk
+        return action_approval_risk(tool, arguments)
+
     def _tool_would_prompt(self, function_name, arguments=None) -> bool:
         """Return ``True`` when *function_name* would trigger an approval prompt.
 
         Mirrors the ``needs_approval`` criteria in ``_resolve_approval_decision``
         so ``DONT_ASK`` and ``PLAN`` see the same set of prompt-worthy tools:
         an explicit ``ask`` rule, a built-in dangerous tool, a registry-required
-        tool, an MCP annotation/override requirement, or an ``external`` trust level.
+        tool, an MCP annotation/override requirement, an action that asks, or an
+        ``external`` trust level.
         """
         try:
             from ..approval.registry import DEFAULT_DANGEROUS_TOOLS
@@ -3765,7 +3783,7 @@ class ToolExecutionMixin:
                 return True
             if self._permission_manager_restriction(function_name, arguments, consume=False):
                 return True
-            if self._mcp_tool_approval_risk(function_name):
+            if self._mcp_tool_approval_risk(function_name) or self._action_approval_risk(function_name, arguments):
                 return True
             from ..approval import get_approval_registry
             if get_approval_registry().is_required(

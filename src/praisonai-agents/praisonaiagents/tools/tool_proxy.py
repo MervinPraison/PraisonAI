@@ -158,6 +158,11 @@ def _bind_kwargs(callable_tool: Callable[..., Any], args: tuple, kwargs: Dict[st
         signature = inspect.signature(callable_tool)
         bound = signature.bind_partial(*args, **kwargs)
         bound_args = dict(bound.arguments)
+        for p in signature.parameters.values():
+            if p.kind is p.VAR_KEYWORD:  # ``run(**kwargs)``: each under its own name
+                extra = bound_args.pop(p.name, {})
+                # ``def f(action, /, **kwargs)`` takes an ``action=`` as well, but runs the first.
+                bound_args.update((k, v) for k, v in extra.items() if k not in bound_args)
     except (TypeError, ValueError):
         for index, value in enumerate(args):
             bound_args.setdefault(f"arg{index}", value)

@@ -841,10 +841,30 @@ class ExecutionMixin:
             self.llm_instance.model if hasattr(self, "llm_instance") else DEFAULT_MODEL
         )
 
-    def _planning_text(self, prompt):
+    def _request_plan(self, ask, prompt):
+        """Send the plan request through ``ask`` with the BEFORE_LLM / AFTER_LLM hooks of any turn."""
+        request, model = {"prompt": prompt}, self._planning_model_name()
+        data = self._before_llm_input(self._custom_llm_hook_messages(request), None, model)
+        if data is not None:
+            results = self._hook_runner.execute_sync(data.event_name, data)
+            request, blocked = self._adopt_custom_llm_before(request, data, results)
+            if blocked:
+                self._mark_planned_turn_blocked()
+                return ""
+        start_time = time.time()
+        response = ask(request)
+        self._emit_after_llm_hook(self._custom_llm_hook_messages(request), response, start_time, model=model)
+        return response
+
+    def _ask_planner_agent(self, planner, request):
+        """Plan with the planner's own agent, which has the planning tools."""
+        messages = self._custom_llm_hook_messages(request)
+        return planner._get_agent().chat("\n\n".join(str(message.get("content") or "") for message in messages))
+
+    def _planning_text(self, request):
         """Plan through the same native client as a normal turn."""
         completion = self._chat_completion_with_retry(
-            messages=[{"role": "user", "content": prompt}],
+            messages=self._custom_llm_hook_messages(request),
             tools=[],
             stream=False,
             emit_events=False,
@@ -853,12 +873,12 @@ class ExecutionMixin:
             return completion
         return self._extract_llm_response_content(completion) or ""
 
-    def _ask_planner_model(self, planner, prompt):
+    def _ask_planner_model(self, planner, request):
         """Plan with the planner's own LLM, through this agent's model hooks."""
         from ..llm._model_middleware import adopt
         llm = planner._get_llm()
         with self._bind_model_middleware(), adopt(llm):
-            return llm.get_response(prompt)
+            return llm.get_response(**request)
 
     def _planning_model_options(self, model):
         options = dict(self._llm_init_params or {})
@@ -878,10 +898,12 @@ class ExecutionMixin:
 
     def _get_planning_agent(self):
         """Lazy load PlanningAgent for planning mode."""
+        model = self._planning_model_name()
+        if getattr(self, "_planning_agent_model", model) != model:
+            self._planning_agent = None  # built before switch_model()
         if self._planning_agent is None and self.planning:
             from ..planning import PlanningAgent
 
-            model = self._planning_model_name()
             planner = PlanningAgent(
                 llm=model,
                 tools=self.planning_tools,
@@ -889,11 +911,14 @@ class ExecutionMixin:
                 verbose=1 if self.verbose else 0,
             )
             planner._model_options = self._planning_model_options(model)
-            if not self._using_custom_llm and model == self.llm:
-                planner._completer = self._planning_text
+            if planner.tools:
+                ask = partial(self._ask_planner_agent, planner)
+            elif not self._using_custom_llm and model == self.llm:
+                ask = self._planning_text
             else:
-                planner._completer = partial(self._ask_planner_model, planner)
-            self._planning_agent = planner
+                ask = partial(self._ask_planner_model, planner)
+            planner._completer = partial(self._request_plan, ask)
+            self._planning_agent, self._planning_agent_model = planner, model
         return self._planning_agent
 
     @serial_aturn
@@ -1063,9 +1088,22 @@ class ExecutionMixin:
         show("\n[bold blue]📋 PLANNING PHASE[/bold blue]")
         show("[dim]Creating implementation plan...[/dim]\n")
         
+        # The input takes the same checks as in astart() before it is sent for a plan.
+        allowed, planning_prompt, error = self._validate_input_with_guardrail(prompt)
+        if not allowed:
+            logger.warning("Agent %s: input blocked by guardrail: %s", self.name, error)
+            self._last_guardrail_error = error
+            return self._fail_planning(
+                self._guardrail_blocked_message(error), "The planning input was blocked by a guardrail")
+        allowed, planning_prompt = self._prepare_before_agent_prompt(planning_prompt, kwargs.get("tools"))
+        if not allowed:
+            return self._fail_planning(None, "The planning input was blocked by a BEFORE_AGENT hook")
         planner = self._get_planning_agent()
-        plan = planner.create_plan_sync(request=prompt, agents=[self])
-        
+        with self._track_planned_turn() as turn:
+            plan = planner.create_plan_sync(request=planning_prompt, agents=[self])
+        if turn.blocked:
+            return self._fail_planning(None, "The planning model call was blocked by a hook")
+
         if not plan or not plan.steps:
             show("[yellow]⚠️ Planning failed, falling back to direct execution[/yellow]")
             return execute_prompt(prompt)

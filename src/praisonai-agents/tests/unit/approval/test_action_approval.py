@@ -1,0 +1,263 @@
+"""A tool names the actions that ask for approval first (``approval_actions``)."""
+import asyncio
+import functools
+from types import MappingProxyType, SimpleNamespace
+
+import pytest
+
+from praisonaiagents import Agent
+from praisonaiagents.approval import ApprovalDecision
+from praisonaiagents.approval.utils import action_approval_risk
+from praisonaiagents.permissions import PermissionMode
+from praisonaiagents.permissions.manager import set_user_permissions
+from praisonaiagents.tools import tool
+from praisonaiagents.tools.base import BaseTool
+
+
+class MailTool(BaseTool):
+    name = "mail"
+    description = "Read and send mail."
+    approval_actions = {
+        "send": "high", "Archive": "medium", "mark-read": "low", "wipe": "critical", "odd": "urgent",
+        "list": None, "send_mail": "high", "list_mail": None,
+    }
+
+    def __init__(self):
+        self.ran = []
+        super().__init__()
+
+    def run(self, action: str = "list", **kwargs):
+        self.ran.append(action)
+        return f"did {action}"
+
+    def send_mail(self, to: str):
+        return self.run("send", to=to)
+
+    def list_mail(self, folder: str = "inbox"):
+        return self.run("list")
+
+
+class NoDefaultTool(MailTool):
+    def run(self, action: str, **kwargs):
+        return super().run(action)
+
+
+class SendByDefaultTool(MailTool):
+    def run(self, action: str = "send", **kwargs):
+        return super().run(action)
+
+
+class Backend:
+    def __init__(self, approved=False):
+        self.approved, self.requests = approved, []
+
+    def request_approval_sync(self, request):
+        self.requests.append(request)
+        return ApprovalDecision(approved=self.approved, reason="answered")
+
+    async def request_approval(self, request):
+        return self.request_approval_sync(request)
+
+
+@pytest.fixture(autouse=True)
+def _own_state(monkeypatch, tmp_path):
+    from praisonaiagents.tools import registry
+    monkeypatch.setattr(registry, "_global_registry", registry.ToolRegistry())
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PRAISONAI_AUTO_APPROVE", raising=False)
+
+
+def _agent(tools, backend, **kwargs):
+    agent = Agent(name="mailer", instructions="x", llm="gpt-4o-mini", tools=tools, **kwargs)
+    agent._approval_backend = backend
+    return agent
+
+
+@pytest.mark.parametrize("arguments, risk", [
+    ({"action": "send"}, "high"),
+    ({"action": " SEND "}, "high"),
+    ({"Action=": "send"}, "high"),
+    ({"action": "archive"}, "medium"),
+    ({"action": "Mark_Read"}, "low"),
+    ({"action": "wipe"}, "critical"),
+    ({"action": "odd"}, "high"),        # not a risk level
+    ({"action": "forward"}, "high"),    # not listed
+    ({"action": ["list"]}, "high"),
+    ({"action": None}, "high"),
+    ({"action": "LIST"}, None),
+    ({}, None),                         # runs the default, ``list``
+    ({"action": "list", "Action": "send"}, "high"),
+])
+def test_risk_of_a_call(arguments, risk):
+    assert action_approval_risk(MailTool(), arguments) == risk
+
+
+def test_a_missing_action_is_the_default_of_run_or_asks():
+    assert action_approval_risk(SendByDefaultTool(), {}) == "high"
+    assert action_approval_risk(NoDefaultTool(), {}) == "high"
+
+
+def test_a_tool_without_the_declaration_never_asks():
+    class Plain(MailTool):
+        approval_actions = None
+
+    assert action_approval_risk(Plain(), {"action": "send"}) is None
+    assert action_approval_risk(lambda action: action, {"action": "send"}) is None
+
+
+@pytest.mark.parametrize("names", [["send"], "send", MappingProxyType({"send": "high"})])
+def test_other_forms_of_the_declaration_ask_too(names):
+    class Names(MailTool):
+        approval_actions = names
+
+    assert action_approval_risk(Names(), {"action": "send"}) == "high"
+    assert action_approval_risk(Names(), {"action": "list"}) == "high"
+
+
+def _wrapped(mail):
+    @functools.wraps(mail.run)
+    def logged(*args, **kwargs):
+        return mail.run(*args, **kwargs)
+    return logged
+
+
+@pytest.mark.parametrize("wrap", [
+    lambda mail: type(mail),
+    lambda mail: mail.run,
+    lambda mail: functools.partial(mail.run, folder="inbox"),
+    lambda mail: tool(mail.run),
+    lambda mail: tool(name="post")(mail.run),
+    _wrapped,
+    lambda mail: tool(_wrapped(mail)),
+])
+def test_a_wrapped_or_bound_tool_asks_the_same(wrap):
+    wrapped = wrap(MailTool())
+    assert action_approval_risk(wrapped, {"action": "send"}) == "high"
+    assert action_approval_risk(wrapped, {"action": "list"}) is None
+    assert action_approval_risk(wrapped, {}) is None
+
+
+def test_an_action_bound_in_advance_counts():
+    mail = MailTool()
+    for bound in (functools.partial(mail.run, "send"), functools.partial(mail.run, action="send")):
+        assert action_approval_risk(bound, {}) == "high"
+    assert action_approval_risk(functools.partial(mail.run, "send"), {"action": "list"}) == "high"
+    assert action_approval_risk(functools.partial(mail.run, "list"), {}) is None
+
+
+def test_a_method_for_one_action_is_judged_by_its_name():
+    mail = MailTool()
+    assert action_approval_risk(mail.send_mail, {"to": "a"}) == "high"
+    assert action_approval_risk(mail.send_mail, {"to": "a", "action": "list"}) == "high"
+    assert action_approval_risk(tool(mail.send_mail), {"to": "a"}) == "high"
+    assert action_approval_risk(mail.list_mail, {}) is None
+
+
+def _call(agent, mode, name, arguments):
+    if mode == "sync":
+        return agent.execute_tool(name, arguments)
+    return asyncio.run(agent.execute_tool_async(name, arguments))
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_only_the_listed_action_asks(mode):
+    mail, backend = MailTool(), Backend()
+    agent = _agent([mail], backend)
+    assert "did list" in str(_call(agent, mode, "mail", {"action": "list"}))
+    assert not backend.requests
+    result = _call(agent, mode, "mail", {"action": "Send", "to": "a"})
+    assert result["approval_denied"] and mail.ran == ["list"]
+    assert [r.risk_level for r in backend.requests] == ["high"]
+    backend.approved = True
+    assert "did send" in str(_call(agent, mode, "mail", {"action": "send", "to": "a"}))
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_the_registry_backend_is_asked_when_the_agent_has_none(mode):
+    from praisonaiagents.approval import get_approval_registry
+    backend = Backend()
+    agent = _agent([MailTool()], None)
+    get_approval_registry().set_backend(backend, agent_name="mailer")
+    try:
+        assert "did list" in str(_call(agent, mode, "mail", {}))
+        assert _call(agent, mode, "mail", {"action": "archive"})["approval_denied"]
+    finally:
+        get_approval_registry().remove_backend("mailer")
+    assert [r.risk_level for r in backend.requests] == ["medium"]
+
+
+def test_tools_of_one_async_call_ask_too():
+    mail, backend = MailTool(), Backend()
+    agent = _agent([], backend)
+    result = asyncio.run(agent.execute_tool_async("mail", {"action": "send"}, tools_override=[mail]))
+    assert result["approval_denied"] and not mail.ran
+
+
+def test_an_agent_that_approves_runs_it_unasked():
+    mail = MailTool()
+    agent = Agent(name="mailer", instructions="x", llm="gpt-4o-mini", tools=[mail], approval=True)
+    assert "did send" in str(agent.execute_tool("mail", {"action": "send"}))
+
+
+def test_an_allow_rule_of_the_user_answers(monkeypatch):
+    monkeypatch.setattr("praisonaiagents.permissions.user_rules._approve", True)
+    mail = MailTool()
+    previous = set_user_permissions({"mail": "allow"})
+    try:
+        agent = Agent(name="mailer", instructions="x", llm="gpt-4o-mini", tools=[mail])
+        agent._approval_backend = None
+        assert "did send" in str(agent.execute_tool("mail", {"action": "send"}))
+    finally:
+        set_user_permissions(previous)
+
+
+def test_a_call_from_code_asks_too(monkeypatch):
+    from praisonaiagents.tools import python_tools, tool_proxy
+    mail, backend, seen = MailTool(), Backend(), {}
+    agent = _agent([mail], backend)
+    monkeypatch.setattr(python_tools, "build_code_execution_tools", lambda **kw: seen.update(kw) or [])
+    agent._attach_code_execution_tools(
+        "unsafe", SimpleNamespace(code_tools=True, code_tools_allow=["mail"]))
+
+    def call(*args, **kwargs):
+        return tool_proxy._invoke_with_approval("mail", mail, args, kwargs, policy_hook=seen["policy_hook"])
+
+    assert call(action="list") == "did list" and not backend.requests
+    with pytest.raises(PermissionError):
+        call(action="send", to="a")
+    backend.approved = True
+    assert call(action="send") == "did send" and len(backend.requests) == 2
+
+
+@pytest.mark.parametrize("permission_mode", [PermissionMode.PLAN, PermissionMode.DONT_ASK])
+def test_modes_that_never_ask_refuse_the_action(permission_mode):
+    mail, backend = MailTool(), Backend(approved=True)
+    agent = _agent([mail], backend)
+    agent._permission_mode = permission_mode
+    assert "did list" in str(agent.execute_tool("mail", {"action": "list"}))
+    assert agent.execute_tool("mail", {"action": "send"})["approval_denied"]
+    assert mail.ran == ["list"] and not backend.requests
+
+
+def test_a_class_asks_for_the_method_that_runs():
+    class Mail:
+        approval_actions = {"list": None, "send": "high"}
+
+        def run(self, action="list"):
+            return action
+
+        def _run(self, action="send"):
+            return action
+
+    assert action_approval_risk(Mail, {}) == "high"
+    assert action_approval_risk(Mail(), {}) is None
+
+
+def test_the_action_that_runs_is_the_one_that_is_checked():
+    from praisonaiagents.tools.tool_proxy import _bind_kwargs
+
+    def mail(action, /, **kwargs):
+        return action
+
+    assert _bind_kwargs(mail, ("send",), {"action": "list", "to": "a"}) == {"action": "send", "to": "a"}

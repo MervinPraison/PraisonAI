@@ -2393,6 +2393,33 @@ class ChatMixin:
                 permitted.append(tool)
         return permitted
 
+    def _definitions_for_hook(self, tools):
+        """``tools`` as definitions when a BEFORE_TOOL_DEFINITIONS hook reads them, else None."""
+        from ..hooks import HookEvent
+        runner = getattr(self, "_hook_runner", None)
+        if not tools or runner is None or not runner.registry.has_hooks(HookEvent.BEFORE_TOOL_DEFINITIONS):
+            return None
+        formatter = getattr(self.llm_instance, "_format_tools_for_litellm", self._format_tools_for_completion)
+        return formatter(tools if isinstance(tools, (list, tuple)) else [tools])
+
+    def _tools_for_llm_instance(self, tools):
+        """The tools of a turn through ``llm_instance``: permitted, then shaped by the hooks.
+
+        Tools that a hook left as they were are passed on as given, for the
+        reason that ``_permitted_llm_tools`` names.
+        """
+        tools = self._permitted_llm_tools(tools)
+        definitions = self._definitions_for_hook(tools)
+        shaped = self._apply_before_tool_definitions_hook(definitions)
+        return tools if shaped == definitions else shaped
+
+    async def _atools_for_llm_instance(self, tools):
+        """Async variant of ``_tools_for_llm_instance``."""
+        tools = self._permitted_llm_tools(tools)
+        definitions = self._definitions_for_hook(tools)
+        shaped = await self._aapply_before_tool_definitions_hook(definitions)
+        return tools if shaped == definitions else shaped
+
     def _tool_name_allowed(self, name):
         """Return ``True`` if ``name`` is callable under the agent's permissions.
 
@@ -2765,7 +2792,8 @@ class ChatMixin:
         session_id = getattr(self, "_history_session_id", None) or getattr(
             self, "_session_id", None
         )
-        if store is None or session_id is None:
+        is_ephemeral = getattr(self, "_is_ephemeral", None)
+        if store is None or session_id is None or (is_ephemeral and is_ephemeral()):
             return
         summary = getattr(result, "summary", "") or ""
         if not summary.strip():
@@ -3873,7 +3901,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         def bind():
             token = _usage_sink.set((llm, record))
             try:
-                with bind_middleware(llm, middleware), _bind_deferred_tool_history(llm, self._append_deferred_tool_message):
+                with bind_middleware(llm, middleware), _bind_deferred_tool_history(llm, self._deferred_result_sink()):
                     yield
             finally:
                 _usage_sink.reset(token)
@@ -4879,7 +4907,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         # turn replays, not the loop copy.
         turn_agent, deferred_sink = _turn_deferred.get() or (None, None)
         if turn_agent is not self:
-            deferred_sink = self._append_deferred_tool_message
+            deferred_sink = self._deferred_result_sink()
         
         # Get or create unified dispatcher
         if not hasattr(self, '_unified_dispatcher') or self._unified_dispatcher is None:
@@ -5842,7 +5870,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                                 converted_tools.append(t)
                         tool_param = converted_tools
                         logger.debug(f"Converted {len(converted_tools)} tools from list")
-                tool_param = self._permitted_llm_tools(tool_param)
+                tool_param = self._tools_for_llm_instance(tool_param)
                 
                 # Store chat history length for potential rollback
                 chat_history_length = len(self.chat_history)
@@ -6037,8 +6065,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             # messages and corrupted the shared transcript.
             _turn_token = self._begin_turn_tracking()
             # The turn's tool calls are stored with its reply; their deferred results come after them.
+            _add_result = self._deferred_result_sink()
             _deferred = _DeferredResults(
-                lambda m: self._tool_call_is_stored(m["tool_call_id"]) and self._append_deferred_tool_message(m))
+                lambda m: self._tool_call_is_stored(m["tool_call_id"]) and _add_result(m))
             _deferred.hold()
             _deferred_token = _turn_deferred.set((self, _deferred))
 
@@ -6720,7 +6749,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         'system_prompt': _custom_system_prompt,
                         'chat_history': self._history_before_turn(effective_history, normalized_content),
                         'temperature': temperature,
-                        'tools': self._permitted_llm_tools(tools),
+                        'tools': await self._atools_for_llm_instance(tools),
                         'output_json': output_json,
                         'output_pydantic': output_pydantic,
                         'verbose': self.verbose,
@@ -7842,12 +7871,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         return _run_stream_tool(tool_executor, *args, **tool_kwargs)
 
                     from ..hooks import HookEvent as _HookEvent
-                    stream_tools = self._permitted_llm_tools(tool_param)
-                    if stream_tools and self._hook_runner.registry.has_hooks(_HookEvent.BEFORE_TOOL_DEFINITIONS):
-                        formatter = getattr(
-                            self.llm_instance, "_format_tools_for_litellm", self._format_tools_for_completion,
-                        )
-                        stream_tools = self._apply_before_tool_definitions_hook(formatter(stream_tools))
+                    stream_tools = self._tools_for_llm_instance(tool_param)
 
                     # Build the request once so BEFORE_LLM can inspect or
                     # rewrite exactly what get_response_stream() will send.
@@ -8033,10 +8057,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     append(message)
                     _own_messages.append(message)
 
+                _add_result = self._deferred_result_sink()
+
                 def _add_deferred(message):
                     with self._history_lock:  # a cut turn removes its messages before this or after it
                         if self._tool_call_is_stored(message["tool_call_id"]):
-                            _record_own(message, append=self._append_deferred_tool_message)
+                            _record_own(message, append=_add_result)
 
                 _deferred = _DeferredResults(_add_deferred)
 

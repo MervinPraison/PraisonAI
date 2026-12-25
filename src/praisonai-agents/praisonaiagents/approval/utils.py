@@ -8,6 +8,7 @@ across the approval system.
 import hashlib
 import json
 import os
+from collections.abc import Mapping
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, TypeVar
 
 T = TypeVar('T')
@@ -54,13 +55,27 @@ def hash_tool_args(arguments: Optional[Dict[str, Any]]) -> str:
     de-duplication (``ApprovalRegistry``) and doom-loop detection, so the two
     safety subsystems cannot silently diverge.
 
-    Falls back to ``"unhashable"`` if the arguments cannot be serialised.
+    Falls back to ``"unhashable"`` if the arguments cannot be serialised. That word
+    does not identify a call; approvals use :func:`approval_key`.
     """
     try:
         payload = json.dumps(arguments or {}, sort_keys=True, default=str)
         return hashlib.sha256(payload.encode()).hexdigest()[:16]
     except (TypeError, ValueError):
         return "unhashable"
+
+
+def approval_key(arguments: Optional[Dict[str, Any]]) -> str:
+    """The key under which an answer for these arguments is kept and found again.
+
+    Arguments that cannot be compared get a new key every time, so an answer
+    about one such call never covers another.
+    """
+    key = hash_tool_args(arguments)
+    if key != "unhashable":
+        return key
+    from uuid import uuid4
+    return f"unhashable-{uuid4().hex}"
 
 
 # Tool names that map to a shell-command permission target (``bash:<command>``)
@@ -246,7 +261,7 @@ def target_prefixes(tool_name: str) -> tuple:
 
 def build_call_target(tool_name: str, arguments: Optional[Dict[str, Any]] = None) -> str:
     """Target for one exact call: ``tool:<name>:<args-hash>`` (bare without arguments)."""
-    return f"tool:{tool_name}:{hash_tool_args(arguments)}" if arguments else f"tool:{tool_name}"
+    return f"tool:{tool_name}:{approval_key(arguments)}" if arguments else f"tool:{tool_name}"
 
 
 def patch_targets(tool_name: str, arguments: Optional[Dict[str, Any]] = None) -> List[str]:
@@ -379,6 +394,74 @@ def build_diff_preview(
         return None
 
     return None
+
+
+_RISK_LEVELS = ("low", "medium", "high", "critical")
+# Methods that run whichever action they are given. Any other method is one action.
+_RUN_METHODS = frozenset({"run", "_run", "arun", "_arun", "safe_run", "__call__"})
+
+
+def _called_actions(chain: List[Any], given: List[Any]) -> List[Any]:
+    """The actions a call runs: the *given* ones, a default, or a method passed as the tool."""
+    import functools
+    import inspect
+
+    any_name = True
+    for level in chain:
+        entry = level
+        if isinstance(level, functools.partial):
+            if level.args:  # ``partial(mail.run, "send")``
+                bound = inspect.signature(level.func).bind_partial(*level.args).arguments
+                if "action" in bound:
+                    return [bound["action"]]
+        elif not inspect.isroutine(level):
+            target = None if inspect.isclass(level) else getattr(level, "_signature_target", None)
+            # A class is run by the method that the agent picks for it, ``_run`` first.
+            first, second = ("_run", "run") if inspect.isclass(level) else ("run", "_run")
+            entry = target() if target else getattr(level, first, None) or getattr(level, second, level)
+        try:
+            params = inspect.signature(entry).parameters
+        except (TypeError, ValueError):
+            continue
+        if "action" in params:
+            return given or [params["action"].default]
+        if inspect.ismethod(entry) and entry.__name__ not in _RUN_METHODS:
+            return [entry.__name__]
+        any_name = any_name and any(p.kind is p.VAR_KEYWORD for p in params.values())
+    # Without a parameter that takes it, an ``action`` sent along never arrives.
+    return given if given and any_name else [None]
+
+
+def action_approval_risk(tool: Any, arguments: Optional[Dict[str, Any]] = None) -> Optional[str]:
+    """The risk level at which this call of *tool* asks for approval, or ``None`` if it does not ask.
+
+    Reads ``approval_actions``, described at :class:`~praisonaiagents.tools.base.BaseTool`,
+    from the tool or from the tool that a bound method, ``functools.partial``,
+    ``functools.wraps`` function or ``@tool`` wrapper stands for.
+    """
+    chain: List[Any] = []
+    while True:
+        chain.append(tool)
+        levels = getattr(tool, "approval_actions", None)
+        if isinstance(levels, str):  # one name
+            levels = (levels,)
+        if isinstance(levels, (Mapping, list, tuple, set, frozenset)):
+            break
+        inner = (getattr(tool, name, None) for name in ("__wrapped__", "func", "_func", "__self__"))
+        tool = next((t for t in inner if t is not None), None)
+        if tool is None or len(chain) > 8:
+            return None
+
+    def fold(action: Any) -> Any:
+        return action.strip().lower().replace("-", "_") if isinstance(action, str) else None
+
+    if not isinstance(levels, Mapping):  # names without a level
+        levels = dict.fromkeys(levels, "high")
+    levels = {fold(name): level for name, level in levels.items()}
+    given = [v for k, v in (arguments or {}).items() if bare_argument_name(k).lower() == "action"]
+    risks = [levels.get(fold(action), "high") for action in _called_actions(chain, given)]
+    risks = [r if r in _RISK_LEVELS else "high" for r in risks if r is not None]
+    return max(risks, key=_RISK_LEVELS.index, default=None)
 
 
 def run_coroutine_safely(

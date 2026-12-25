@@ -2795,6 +2795,17 @@ Your Role: {self.role}
         # Memory and knowledge are scoped to the user.
         clone.user_id, clone._user_named = self.user_id, self._user_named
         clone._team_named_user = self._team_named_user
+        # Settings made on the agent after it was built are not in its configuration.
+        if self._policy is not None:
+            clone._policy = self._policy  # one engine for all channels; else plugin policies stay
+        if self._permission_mode is not None:
+            clone._permission_mode = self._permission_mode
+        clone._auto_memory, clone._output_style = self._auto_memory, self._output_style
+        if self._reasoning_effort is not None:
+            clone.reasoning_effort = self._reasoning_effort
+        clone._thinking_budget = self._thinking_budget
+        clone._rules_enabled = self._rules_enabled
+        clone._rules_config = copy.deepcopy(self._rules_config)
         # Team autonomy and runtime registration can change the live hook list.
         clone._verification_hooks = list(self._verification_hooks or [])
         plugin_owners = getattr(self, "_plugin_tool_owners", None)
@@ -2823,17 +2834,12 @@ Your Role: {self.role}
         if memory is not None and self._memory_config is None:
             raise ValueError("Live agent memory does not support a bound channel session")
 
-        from copy import deepcopy
-
         clone = self.clone_for_channel()
         if clone is self or clone._rules_manager_initialized or clone.__hook_runner is not None:
             raise ValueError("Agent did not create a fresh channel clone")
         if clone._db is not self._db or (memory is not None and clone._memory_instance is memory):
             raise ValueError("Agent clone did not preserve configured memory isolation")
         clone._hooks_registry_param = self._hooks_registry_param
-        clone._rules_enabled = self._rules_enabled
-        clone._rules_config = deepcopy(self._rules_config)
-        clone._reasoning_effort = self._reasoning_effort
         clone._bind_channel_session(session_id)
         if session_store_factory is not None and clone._db is None:
             clone._session_store = session_store_factory()
@@ -2955,11 +2961,19 @@ Your Role: {self.role}
 
     @property
     def policy(self) -> Optional[Any]:
-        """PolicyEngine instance for execution control."""
+        """PolicyEngine instance for execution control. A ``PolicyConfig`` set here becomes one."""
         return self._policy
     
     @policy.setter
     def policy(self, value: Optional[Any]) -> None:
+        if value is not None and not (hasattr(value, "check_tool") or hasattr(value, "check_network")):
+            from ..policy import PolicyConfig, PolicyEngine
+            if not isinstance(value, PolicyConfig):
+                raise TypeError(
+                    f"agent.policy takes a PolicyEngine or a PolicyConfig, not {type(value).__name__}. "
+                    "Add a single Policy with engine.add_policy(policy)."
+                )
+            value = PolicyEngine(value)
         self._policy = value
 
     @property
@@ -3637,7 +3651,8 @@ Summary:"""
                 # The proxy itself asks for a tool that always needs approval.
                 action = self._permission_manager_restriction(name, arguments)
                 if action == PermissionAction.DENY or action == PermissionAction.ASK and (
-                        read_tool_paths(name) is not None or not is_approval_required(name)):
+                        read_tool_paths(name) is not None or not is_approval_required(name)) or (
+                        not is_approval_required(name) and self._action_approval_risk(name, arguments)):
                     decision = self._resolve_approval_decision(name, arguments, sticky=False)
                     if decision.approved is not True:
                         return (decision.reason or "approval denied") \
