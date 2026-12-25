@@ -5,7 +5,7 @@ Provides deterministic redaction of sensitive data in tool arguments
 and results. Uses only stdlib for zero dependencies.
 """
 
-from typing import Any, Dict, Optional, Set
+from typing import Any, Dict, List, Optional, Set
 import copy
 import json
 import re
@@ -94,6 +94,9 @@ _REDACT_FIELD_PATTERN = re.compile(
     r'|(?(k)[-+]?\d[\w.+-]*(?=\s*(?:[,}\])]|\Z))|(?!)))'
 )
 
+# The end of a string in JSON: its quote, and then what closes or goes on.
+_STRING_END = re.compile(r'(?<!\\)(\\{0,3}["\'])(?=\s*(?:[}\]]|,\s*\\{0,3}["\'{\[]|\Z))')
+
 # A name that ends in a key, as the text patterns above ask for. A list of sessions holds more than ids.
 _REDACT_KEY_PATTERN = re.compile(
     r'(?:' + '|'.join(re.escape(k) for k in sorted(REDACT_KEYS)) + r')(?:(?<!session)s)?\Z', re.IGNORECASE)
@@ -111,9 +114,25 @@ def _mask_item(raw: str, name: str) -> str:
     return re.sub(r"""(?s)\A(\w*(\\{0,3}["']))(?!\2).+?(\2?)\Z""", r'\1[REDACTED]\3', raw)
 
 
-def _mask_field(match: Any) -> str:
-    quote = match['q'] or match['k']  # a number becomes a string
-    return match[0][0] + match['head'] + quote + REDACTED_VALUE + quote
+def _mask_fields(text: str) -> str:
+    """Mask each match of ``_REDACT_FIELD_PATTERN``, and keep to the JSON string that holds it."""
+    out: List[str] = []
+    done = 0
+    while match := _REDACT_FIELD_PATTERN.search(text, done):
+        quote = close = match['q'] or match['k']  # a number becomes a string
+        end = match.end()
+        if match['q']:
+            start = match.end('q')
+            closed = text.endswith(quote, start, end)
+            # A value without a quote at its end stops where the string around it ends. So does
+            # one whose quote opens the value of the next name, as in ``"password='a", "token='b"``.
+            if not closed or text[start:end - len(quote)].rstrip().endswith((":", "=")):
+                around = _STRING_END.search(text, start, end)
+                if around and around[1] != quote:
+                    end, close = around.start(), ""
+        out += (text[done:match.end('head')], quote, REDACTED_VALUE, close)
+        done = end
+    return "".join(out) + text[done:]
 
 
 # URL-borne secrets: userinfo (``scheme://user:pass@host``) and bot-token
@@ -386,7 +405,7 @@ def redact_string(text: str, enabled: bool = True) -> str:
     text = mask_credential_items(text, _is_redact_name, _mask_item)
     if not _REDACT_KEY_END_PATTERN.search(text):
         return text
-    text = _REDACT_FIELD_PATTERN.sub(_mask_field, text)
+    text = _mask_fields(text)
     has_masked_url = '://[REDACTED]@' in text
     text = _REDACT_KV_PATTERN.sub(r'\1\2\3[REDACTED]', text)
     return _REDACT_KV_REST_PATTERN.sub(r'\1', text) if has_masked_url else text

@@ -92,3 +92,15 @@ def test_the_time_for_a_value_below_auth_grows_with_its_length():
     for unit in (".:", ".", "a ", " a"):
         redact_outbound('{"auth": ["' + unit * 1500 + '9"]}', assignments=True)
     assert time.perf_counter() - start < 2
+
+
+def test_a_quote_left_open_ends_with_the_json_string_around_it():
+    import json
+
+    from praisonaiagents.trace.redact import redact_string
+
+    text = json.dumps({"note": "password='first", "more": "token='second", "count": 1})
+    masked = redact_string(text)
+    assert json.loads(masked)["count"] == 1
+    assert "first" not in masked and "second" not in masked
+    assert redact_string("password='never closed, at all") == "password='[REDACTED]'"
