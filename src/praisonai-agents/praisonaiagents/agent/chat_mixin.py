@@ -9057,28 +9057,42 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         model = small_model or self.llm
         # A container's default model, set after this agent was built, may need an LLM.
         llm = None if small_model else self.llm_instance
-        if llm is None and not self._own_client_serves(model):
+        settings = None if llm is not None else self._judge_llm_settings(small_model)
+        if settings:
             from ..llm import LLM
-            llm = LLM(model=model)
+            llm = LLM(**settings)
         if llm is not None:
             with adopt(llm):
-                return llm.get_response(prompt, temperature=0.1)
-        client, token = self._openai_client.sync_client, self._turn_token()
+                return llm.get_response(prompt, temperature=0.1, verbose=False)
+        # ``create_completion`` picks the Responses API or Chat Completions, as for a turn.
+        client, token = self._openai_client, self._turn_token()
         response = send(
-            lambda **sent: _send_natively(client, client.chat.completions.create, token, sent),
-            model=model.removeprefix("openai/"), messages=[{"role": "user", "content": prompt}],
-            **self._reflection_parse_kwargs(model, 0.1))
+            lambda **sent: _send_natively(client.sync_client, client.create_completion, token, sent),
+            model=model, messages=[{"role": "user", "content": prompt}],
+            temperature=self._reflection_parse_kwargs(model, 0.1).get("temperature"))
         return response.choices[0].message.content or ""
 
-    def _own_client_serves(self, model):
-        """Whether a request for ``model`` belongs on this agent's OpenAI-compatible client."""
+    def _judge_llm_settings(self, small_model):
+        """Settings of the LLM a guardrail asks, or ``None`` to ask this agent's built-in client."""
+        by_name = {"model": small_model or self.llm}
         if any(getattr(self, name, None) is not None for name in ("backend", "_cli_backend", "_runtime_config")):
-            return False  # its turns run elsewhere, so the client may have no key
-        if model == self.llm or resolve_provider(model) in (None, "openai", resolve_provider(self.llm)):
-            return True
+            return by_name  # its turns run elsewhere, so the client may have no key
+        if small_model is None:
+            return None
+        client = self._openai_client
+        if client is None:
+            return by_name
+        # A small model goes where LiteLLM routes its name. The client takes the names LiteLLM
+        # does not know: those of a compatible server.
+        from ..llm.model_capabilities import litellm_provider
         from ..llm.openai_client import _is_openai_url
-        return ("/" not in model and not is_hosted_only_model(model)
-                and not _is_openai_url(self._openai_client.base_url))
+        known, family = litellm_provider(small_model), resolve_provider(small_model)
+        if known == "openai":
+            return {**by_name, "api_key": client.api_key}
+        if known or (family not in (None, "openai") and (
+                "/" in small_model or is_hosted_only_model(small_model) or _is_openai_url(client.base_url))):
+            return by_name
+        return None
 
     def _chat_completion_with_retry(self, messages, temperature=None, tools=None, stream=None, reasoning_steps=False, task_name=None, task_description=None, task_id=None, response_format=None, stream_callback=None, emit_events=True, cancel_token=None, _fallback_index=0, _recovery_state=None, _outer_accounting=False):
         """

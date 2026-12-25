@@ -91,9 +91,7 @@ def test_small_model_lookup_failure_is_logged_and_primary_model_used(monkeypatch
 
     monkeypatch.setattr(loader, "get_small_model", _boom)
     agent = Agent(instructions="test", model="gpt-4o-mini")
-    completions = types.SimpleNamespace(create=_create)
-    agent._Agent__openai_client = types.SimpleNamespace(
-        sync_client=types.SimpleNamespace(chat=types.SimpleNamespace(completions=completions)))
+    agent._Agent__openai_client = types.SimpleNamespace(sync_client=None, create_completion=_create)
 
     with caplog.at_level(logging.DEBUG, logger=chat_mixin.logger.name):
         task = task_mod.Task(description="d", agent=agent, guardrails="Reply must be polite")

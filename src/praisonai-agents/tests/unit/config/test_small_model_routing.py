@@ -12,11 +12,13 @@ Behaviour stays backward-compatible: when no ``small_model`` is configured the
 primary model is used, exactly as before.
 """
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from praisonaiagents.agent.agent import Agent
+from praisonaiagents.llm.openai_client import OpenAIClient
 
 
 class _StubDefaults:
@@ -86,31 +88,69 @@ class TestSummarizeFnRouting:
         assert captured["model"] == "primary-model"
 
 
-def _models_judging(agent, guardrail_fn):
+def _models_judging(agent, guardrail_fn, base_url="http://compatible.example/v1", api="chat"):
     """The models a text guardrail asks for on the agent's own client."""
-    client = MagicMock()
-    client.sync_client.chat.completions.create.return_value.choices[0].message.content = "PASS"
+    sdk = MagicMock()
+    sdk.chat.completions.create.return_value.choices[0].message.content = "PASS"
+    reply = SimpleNamespace(type="message", content=[SimpleNamespace(type="output_text", text="PASS")])
+    sdk.responses.create.return_value = SimpleNamespace(
+        id="r", model="m", status="completed", output=[reply], output_text="PASS", usage=None, error=None)
+    client = OpenAIClient(api_key="agent-key", base_url=base_url)
+    client._sync_client = sdk
     agent._Agent__openai_client = client
     assert guardrail_fn("hello") == (True, "hello")
-    return [call.kwargs["model"] for call in client.sync_client.chat.completions.create.call_args_list]
+    used, unused = (sdk.responses, sdk.chat.completions) if api == "responses" else (sdk.chat.completions, sdk.responses)
+    unused.create.assert_not_called()
+    return [call.kwargs["model"] for call in used.create.call_args_list]
+
+
+@pytest.fixture
+def llm_class():
+    with patch("praisonaiagents.llm.LLM") as cls:
+        cls.return_value.get_response.return_value = "PASS"
+        yield cls
+
+
+@pytest.fixture(autouse=True)
+def _no_env_endpoint(monkeypatch):
+    for name in ("OPENAI_BASE_URL", "OPENAI_API_BASE"):
+        monkeypatch.delenv(name, raising=False)
 
 
 class TestGuardrailRouting:
-    @pytest.mark.parametrize("small,asked", [
-        ("cheap-model", "cheap-model"), ("openai/gpt-4o-mini", "gpt-4o-mini"), (None, "primary-model")])
+    @pytest.mark.parametrize("small,asked", [("cheap-model", "cheap-model"), (None, "primary-model")])
     def test_agent_guardrail_model(self, monkeypatch, small, asked):
         _patch_small_model(monkeypatch, small)
         agent = Agent(instructions="test", llm="primary-model", guardrails="be nice")
         assert _models_judging(agent, agent._guardrail_fn) == [asked]
 
-    @pytest.mark.parametrize("small", ["claude-haiku-4-5", "anthropic/claude-haiku-4-5"])
-    def test_small_model_of_another_provider_keeps_its_route(self, monkeypatch, small):
+    def test_a_model_of_the_responses_api_is_asked_there(self, monkeypatch):
+        _patch_small_model(monkeypatch, None)
+        agent = Agent(instructions="test", llm="gpt-5-pro", guardrails="be nice")
+        assert _models_judging(agent, agent._guardrail_fn, base_url=None, api="responses") == ["gpt-5-pro"]
+
+    @pytest.mark.parametrize("agent_model", ["gpt-4o", "claude-compatible"])
+    @pytest.mark.parametrize("small,settings", [
+        ("claude-haiku-4-5", {}), ("anthropic/claude-haiku-4-5", {}),
+        ("gpt-5-pro", {"api_key": "agent-key"}), ("openai/gpt-4o-mini", {"api_key": "agent-key"})])
+    def test_small_model_goes_to_its_provider(self, monkeypatch, llm_class, agent_model, small, settings):
+        pytest.importorskip("litellm")
         _patch_small_model(monkeypatch, small)
-        agent = Agent(instructions="test", llm="gpt-4o", guardrails="be nice")
-        with patch("praisonaiagents.llm.LLM") as llm_class:
-            llm_class.return_value.get_response.return_value = "PASS"
-            assert _models_judging(agent, agent._guardrail_fn) == []
-        llm_class.assert_called_once_with(model=small)
+        agent = Agent(instructions="test", llm=agent_model, guardrails="be nice")
+        assert _models_judging(agent, agent._guardrail_fn) == []
+        llm_class.assert_called_once_with(model=small, **settings)
+
+    @pytest.mark.parametrize("key", ["env-key", None])
+    @pytest.mark.parametrize("small", ["anthropic/claude-haiku-4-5", "gpt-4o-mini"])
+    def test_small_model_keeps_its_route_when_a_container_sets_the_model(self, monkeypatch, llm_class, small, key):
+        pytest.importorskip("litellm")
+        _patch_small_model(monkeypatch, small)
+        monkeypatch.setenv("OPENAI_API_KEY", key) if key else monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+        agent = Agent(instructions="test", guardrails="be nice")
+        agent._apply_default_llm("anthropic/claude-sonnet-4-5")
+        assert agent._guardrail_fn("hello") == (True, "hello")
+        settings = {"api_key": key} if key and small == "gpt-4o-mini" else {}
+        llm_class.assert_called_once_with(model=small, **settings)
 
 
 class TestTaskGuardrailRouting:
