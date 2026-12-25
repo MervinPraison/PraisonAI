@@ -12499,35 +12499,26 @@ class WebSocketGateway:
                 # here so ``allow_shell: true`` also covers routed turns.
                 agent = gateway._apply_channel_shell(channel_name, agent)
                 bot.set_agent(agent)
-                # Per-route toolset scope (Issue #2298): the adapter's own
-                # on_message calls ``_session.chat()`` without a tool_policy
-                # arg, so stage the resolved policy on the session here — this
-                # handler runs synchronously right before that chat() in the
-                # same dispatch, so an untrusted Discord/Slack route never
-                # advertises dangerous tools. ``None`` clears any prior staging
-                # so a trusted route can't inherit an earlier untrusted scope.
-                session = getattr(bot, "_session", None)
-                if session is None:
-                    adapter = getattr(bot, "_adapter", None)
-                    session = getattr(adapter, "_session", None)
-                if session is not None and hasattr(session, "set_pending_tool_policy"):
-                    tool_policy = gateway._resolve_tool_policy_for_message(
-                        channel_name, facts=facts
-                    )
-                    session.set_pending_tool_policy(agent, tool_policy)
-                # Per-tenant profile scope (Issue #4341): enter the resolved
-                # route's profile namespace so this turn's memory/session state
-                # is keyed per tenant. Staged right before the adapter's own
-                # ``_session.chat()`` in the same synchronous dispatch. ``None``
-                # clears any prior scope so an unscoped route never inherits
-                # another tenant's namespace (fail-closed).
-                if session is not None and hasattr(session, "set_profile_namespace"):
-                    session.set_profile_namespace(
-                        gateway._resolve_profile_for_message(
+            # Bind the route to this message's own task: the adapter may wait
+            # (reaction, debounce, typing) before its ``chat()``, and another
+            # message can be routed meanwhile. A route without a tool policy
+            # (Issue #2298) or profile (Issue #4341) binds ``None``.
+            for owner in (bot, getattr(bot, "_adapter", None)):
+                session = getattr(owner, "_session", None) or getattr(
+                    owner, "_session_mgr", None
+                )
+                if hasattr(session, "bind_turn"):
+                    session.bind_turn(
+                        agent,
+                        gateway._resolve_tool_policy_for_message(
                             channel_name, facts=facts
                         ),
-                        agent,
+                        gateway._resolve_profile_for_message(channel_name, facts=facts),
                     )
+                    break
+
+        # Lets ``/retry`` resolve its route without calling other handlers.
+        _routed_message_handler.resolves_route = True
 
         logger.info(f"Injected routing handler for channel '{channel_name}'")
 
