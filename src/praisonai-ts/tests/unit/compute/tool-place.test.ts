@@ -82,7 +82,7 @@ describe('running a tool elsewhere', () => {
     const place = new ComputeToolPlace(new LocalCompute(), { slow: 'sleep 5' });
     const provider: any = (place as any).provider;
     const original = provider.execute.bind(provider);
-    provider.execute = async (id: string, cmd: string) => original(id, cmd, { timeoutSeconds: 1 });
+    provider.execute = async (id: string, cmd: string) => original(id, cmd, { timeoutSeconds: 0.2 });
     await expect(place.runTool('slow', {}, async () => 'x')).rejects.toThrow(/timed out/);
     await place.shutdown();
   });
