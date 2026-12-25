@@ -779,6 +779,8 @@ def _run_print_code(
     error_message = None
     agent = None
     try:
+        from praisonai_code.cli.commands.run import _start_agent
+
         workspace = os.environ.get("PRAISONAI_WORKSPACE") or os.getcwd()
         merged_tools = _get_headless_code_tools(
             groups=["acp", "edit", "search", "lsp", "mcp"],
@@ -823,7 +825,7 @@ def _run_print_code(
                 )
             except Exception:
                 pass
-        result = agent.start(prompt)
+        result = _start_agent(agent, prompt)
     except Exception as exc:  # noqa: BLE001 - surface any failure via exit code
         status = "error"
         error_message = str(exc)
@@ -908,6 +910,7 @@ def _run_profiled_code(
     max_steps: Optional[int] = None,
 ):
     """Run code assistant with profiling enabled."""
+    from praisonai_code.cli.commands.run import _start_agent
     from praisonai_code.cli.features.cli_profiler import (
         CLIProfileConfig,
         CLIProfiler,
@@ -959,7 +962,7 @@ def _run_profiled_code(
     
     # Execution phase
     profiler.mark_exec_start()
-    response = agent.start(prompt)
+    response = _start_agent(agent, prompt)
     profiler.mark_exec_end()
     
     profiler.stop()
