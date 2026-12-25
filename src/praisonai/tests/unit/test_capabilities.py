@@ -700,6 +700,10 @@ class TestVideoDefaultModelParity:
         from praisonai_code.cli.features.capabilities import CapabilitiesHandler
         with patch("litellm.videos.video_generation") as generate:
             assert CapabilitiesHandler.handle_videos(None, ["a cat", "-o", str(tmp_path / "no" / "cat.mp4")]) == 1
+            protected = tmp_path / "cat.mp4"
+            protected.write_bytes(b"old")
+            with patch("os.access", side_effect=lambda path, mode: str(path) != str(protected)):
+                assert CapabilitiesHandler.handle_videos(None, ["a cat", "-o", str(protected)]) == 1
         generate.assert_not_called()
 
     def test_videos_command_reports_a_failed_video(self, tmp_path, capsys):

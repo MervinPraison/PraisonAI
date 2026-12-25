@@ -37,6 +37,40 @@ def test_verb_receives_its_own_options(monkeypatch, argv):
     assert handler.call_args.args[1] == argv[1:]
 
 
+def test_argv_of_a_program_using_the_library_is_not_a_command(monkeypatch):
+    """``python app.py images`` runs the file given to PraisonAI, not ``praisonai images``."""
+    from praisonai_code.cli.legacy import praison_ai
+
+    class Generator:
+        def __init__(self, agent_file, *_args, **_kwargs):
+            self.agent_file = agent_file
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def generate_crew_and_kickoff(self):
+            return f"ran {self.agent_file}"
+
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setattr(sys, "argv", ["/srv/app.py", "images"])
+    monkeypatch.setattr(praison_ai, "_get_agents_generator", lambda: Generator)
+    monkeypatch.setattr(praison_ai.PraisonAI, "read_stdin_if_available", lambda self: None)
+    with mock.patch.object(CapabilitiesHandler, "handle_images", return_value=0) as handler:
+        result = praison_ai.PraisonAI(agent_file="team.yaml").run()
+    handler.assert_not_called()
+    assert result == "ran team.yaml"
+
+
+@pytest.mark.parametrize("switch", ["--verbose", "--quiet", "-q"])
+def test_display_switches_are_still_accepted(monkeypatch, switch):
+    with mock.patch.object(CapabilitiesHandler, "handle_completions", return_value=0) as handler:
+        assert _run(monkeypatch, "completions", "hi", switch, "--model", "m") == 0
+    assert handler.call_args.args[1] == ["hi", "--model", "m"]
+
+
 def test_exit_code_of_the_verb_is_kept(monkeypatch):
     with mock.patch.object(CapabilitiesHandler, "handle_embed", return_value=1):
         assert _run(monkeypatch, "embed", "hi") == 1

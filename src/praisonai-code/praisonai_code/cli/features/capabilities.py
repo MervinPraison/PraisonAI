@@ -1070,7 +1070,8 @@ class CapabilitiesHandler:
         import os
 
         folder = os.path.dirname(os.path.abspath(output))
-        if os.path.isdir(output) or not os.access(folder, os.W_OK):
+        target = output if os.path.exists(output) else folder
+        if os.path.isdir(output) or not os.access(target, os.W_OK):
             # Checked first: the provider bills the video before it can be saved.
             print(f"Error: cannot write to {output}")
             return 1
@@ -1394,6 +1395,8 @@ def run_capability(command: str, argv: List[str]) -> int:
     owns options with the same names (``--model``, ``--output``, ``--help``) and
     takes them away from the verb.
     """
+    # Display switches of the main parser: no verb has them, scripts may pass them.
+    argv = [token for token in argv if token not in ("--verbose", "--quiet", "-q")]
     wants_help = "--help" in argv or "-h" in argv
     if command in _SUBCOMMAND_VERBS and argv[:1] in (["--help"], ["-h"]):
         argv = []

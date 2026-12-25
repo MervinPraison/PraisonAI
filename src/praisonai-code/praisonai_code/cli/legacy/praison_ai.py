@@ -384,8 +384,14 @@ class PraisonAI:
         _load_env_once()
 
         # These verbs own --model, --output and the like. The parser below has
-        # options with the same names and would take them.
-        if sys.argv[1:2] and sys.argv[1] in CAPABILITY_HANDLERS:
+        # options with the same names and would take them. A program that uses this
+        # class as a library has its own argv, which is never read as a command
+        # (see parse_args).
+        if (
+            "praisonai" in sys.argv[0]
+            and sys.argv[1:2]
+            and sys.argv[1] in CAPABILITY_HANDLERS
+        ):
             try:
                 sys.exit(run_capability(sys.argv[1], sys.argv[2:]))
             except ImportError as e:
