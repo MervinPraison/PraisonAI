@@ -14,6 +14,7 @@ import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { extname } from 'node:path';
 import { JSDOM } from 'jsdom';
+import { pageReady, quiet } from './page.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
@@ -29,7 +30,8 @@ const SRV = createServer((req, res) => {
 await new Promise((r) => SRV.listen(0, r));
 SRV.unref();
 const ORIGIN = 'http://127.0.0.1:' + SRV.address().port;
-process.on('exit', () => SRV.close());
+// An idle keep-alive connection would hold the process open for seconds after the last test.
+test.after(() => SRV.closeAllConnections());
 
 /** Boot with the shell reporting that the engine could not start. */
 async function bootFailed() {
@@ -52,7 +54,7 @@ async function bootFailed() {
     },
   });
   const { window } = dom;
-  await new Promise((r) => setTimeout(r, 400));
+  await pageReady(window, (doc) => doc.querySelector('.err'));
   return { window, doc: window.document, rejections };
 }
 
@@ -69,7 +71,7 @@ for (const [id, label] of [['settings', 'Settings'], ['logsBtn', 'Engine log'], 
   test(`${label} explains itself instead of doing nothing`, async () => {
     const b = await bootFailed();
     click(b.doc.getElementById(id));
-    await new Promise((r) => setTimeout(r, 80));
+    await quiet();
     assert.ok(b.doc.getElementById('overlay').classList.contains('open'),
       `${label} produced no visible response at all`);
     assert.match(b.doc.getElementById('panel').textContent, /engine/i,
@@ -95,10 +97,10 @@ test('Export does not fake a backup when the engine is unreachable', async () =>
     },
   });
   const { window } = dom;
-  await new Promise((r) => setTimeout(r, 400));
+  await pageReady(window, (doc) => doc.querySelector('.err'));
 
   await window.runAction({ action: 'export' });
-  await new Promise((r) => setTimeout(r, 20));
+  await quiet();
 
   assert.deepEqual(writes, [],
     'the clipboard was written despite the export failing -- a stale paste would masquerade as a backup');
@@ -112,7 +114,7 @@ test('no unhandled rejection escapes any of the three', async () => {
   const b = await bootFailed();
   for (const id of ['settings', 'logsBtn', 'search']) {
     click(b.doc.getElementById(id));
-    await new Promise((r) => setTimeout(r, 60));
+    await quiet();
   }
   assert.deepEqual(b.rejections.length, 0,
     `unhandled: ${b.rejections.join(' | ')}`);

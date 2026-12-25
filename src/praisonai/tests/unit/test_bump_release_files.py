@@ -1,4 +1,4 @@
-"""bump_and_release.py keeps the MCP Registry manifest and Docker guide in step."""
+"""bump_and_release.py keeps the MCP Registry manifest, Docker guide and bot README in step."""
 
 import importlib.util
 import json
@@ -49,10 +49,21 @@ def test_agents_pin_left_alone_without_agents_version(bump, tmp_path):
     assert '"praisonaiagents==0.0.92"' in (tmp_path / "docker/README.md").read_text()
 
 
+def test_bot_readme_follows_the_bot_core_minimum(bump, tmp_path):
+    _tree(tmp_path)
+    bot = tmp_path / "src/praisonai-bot"
+    bot.mkdir()
+    (bot / "pyproject.toml").write_text('dependencies = ["praisonaiagents>=1.10.0"]\n')
+    (bot / "README.md").write_text("Requires `praisonaiagents>=1.9.3`. With rooms\n")
+    bump.bump_version("9.8.7", agents_version="1.10.1")
+    assert (bot / "README.md").read_text() == "Requires `praisonaiagents>=1.10.0`. With rooms\n"
+
+
 def test_release_stages_the_new_files():
     text = SCRIPT.read_text()
     assert '"src/praisonai/server.json",' in text
     assert '"docker/README.md",' in text
+    assert '"src/praisonai-bot/README.md",' in text
 
 
 def test_repo_server_json_matches_wrapper_version():
