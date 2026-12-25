@@ -389,6 +389,7 @@ class BotHandler:
                 agent_config_dict=agent_config_dict,
                 mode=channel.whatsapp_mode if hasattr(channel, 'whatsapp_mode') and channel.whatsapp_mode else "cloud",
                 creds_dir=channel.creds_dir if hasattr(channel, 'creds_dir') else None,
+                graph_api_version=getattr(channel, "graph_api_version", None),
                 allowed_numbers=[*channel.allowed_users, *channel.allowlist] or None,
                 allowed_groups=None,  # Could be extracted from allowlist
                 respond_to_all=not (
@@ -756,6 +757,7 @@ class BotHandler:
         allowed_numbers: Optional[List[str]] = None,
         allowed_groups: Optional[List[str]] = None,
         respond_to_all: bool = False,
+        graph_api_version: Optional[str] = None,
     ) -> None:
         """Start a WhatsApp bot.
         
@@ -767,6 +769,7 @@ class BotHandler:
             agent_file: Optional path to agent configuration file
             capabilities: Optional capabilities configuration
             agent_config_dict: Optional agent config dict from bot YAML
+            graph_api_version: Meta Graph API version (Cloud mode, or WHATSAPP_GRAPH_API_VERSION env var)
             mode: Connection mode — 'cloud' (default) or 'web' (experimental)
             creds_dir: Credentials directory for Web mode
             allowed_numbers: Phone numbers the bot may respond to (besides self)
@@ -827,6 +830,7 @@ class BotHandler:
             allowed_numbers=allowed_numbers,
             allowed_groups=allowed_groups,
             respond_to_all=respond_to_all,
+            graph_api_version=graph_api_version or "",
             config=self._policy_config(token, capabilities),
         )
         

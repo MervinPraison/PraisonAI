@@ -6,11 +6,11 @@ import { readFile } from 'fs/promises';
 import { Agent } from '../../agent';
 import { startWithoutHistory } from '../../agent/run-scope';
 import { resolveConfig } from '../config/resolve';
-import { printError, outputJson, formatSuccess, formatError } from '../output/json';
+import { outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
 import { EXIT_CODES, type SuccessOutput } from '../spec/cli-spec';
 import { closeTools, loadTools, savedTools } from '../runtime/tools';
-import { createError, ERROR_CODES, normalizeError } from '../output/errors';
+import { createError, ERROR_CODES, exitWithError, exitWithNormalizedError } from '../output/errors';
 
 export interface EvalOptions {
   /** A YAML file with the agent to test; its first agent is used. */
@@ -100,14 +100,11 @@ async function agentToTest(
 
 export async function execute(args: string[], options: EvalOptions): Promise<void> {
   const subcommand = args[0];
+  const outputFormat = options.json ? 'json' : (options.output || 'pretty');
   
   if (!subcommand || !SUBCOMMANDS.includes(subcommand)) {
-    if (options.json || options.output === 'json') {
-      printError(ERROR_CODES.INVALID_ARGS, `Please specify a subcommand: ${SUBCOMMANDS.join(', ')}`);
-    } else {
-      await pretty.error(`Please specify a subcommand: ${SUBCOMMANDS.join(', ')}`);
-    }
-    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
+    const message = `Please specify a subcommand: ${SUBCOMMANDS.join(', ')}`;
+    return exitWithError(outputFormat, message, { code: ERROR_CODES.INVALID_ARGS, exitCode: EXIT_CODES.INVALID_ARGUMENTS });
   }
 
   const config = resolveConfig({
@@ -116,8 +113,6 @@ export async function execute(args: string[], options: EvalOptions): Promise<voi
     model: options.model,
     verbose: options.verbose
   });
-
-  const outputFormat = options.json ? 'json' : (options.output || 'pretty');
 
   try {
     switch (subcommand) {
@@ -144,18 +139,7 @@ export async function execute(args: string[], options: EvalOptions): Promise<voi
     await closeTools();
   } catch (error) {
     await closeTools();
-    const cliError = normalizeError(error);
-    
-    if (outputFormat === 'json') {
-      outputJson(formatError(cliError.code, cliError.message, cliError.details));
-    } else {
-      await pretty.error(cliError.message);
-      if (config.verbose && error instanceof Error && error.stack) {
-        await pretty.dim(error.stack);
-      }
-    }
-    
-    process.exit(cliError.exitCode);
+    await exitWithNormalizedError(outputFormat, error, { verbose: config.verbose });
   }
 }
 

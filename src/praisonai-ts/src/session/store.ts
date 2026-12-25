@@ -53,13 +53,16 @@ export interface ISessionStore {
  * MemorySessionStore - In-memory session storage
  */
 export class MemorySessionStore implements ISessionStore {
-    private sessions: Map<string, StoredSession>;
-    private defaultTTL?: number;
+    protected sessions: Map<string, StoredSession>;
+    protected defaultTTL?: number;
 
     constructor(defaultTTL?: number) {
         this.sessions = new Map();
         this.defaultTTL = defaultTTL;
     }
+
+    /** Called after every change. */
+    protected changed(): void {}
 
     async get(id: string): Promise<StoredSession | null> {
         const session = this.sessions.get(id);
@@ -68,6 +71,7 @@ export class MemorySessionStore implements ISessionStore {
         // Check expiration
         if (session.expiresAt && Date.now() > session.expiresAt) {
             this.sessions.delete(id);
+            this.changed();
             return null;
         }
 
@@ -80,10 +84,13 @@ export class MemorySessionStore implements ISessionStore {
         }
         session.updatedAt = Date.now();
         this.sessions.set(session.id, session);
+        this.changed();
     }
 
     async delete(id: string): Promise<boolean> {
-        return this.sessions.delete(id);
+        const result = this.sessions.delete(id);
+        if (result) this.changed();
+        return result;
     }
 
     async list(): Promise<StoredSession[]> {
@@ -93,6 +100,7 @@ export class MemorySessionStore implements ISessionStore {
         for (const [id, session] of this.sessions) {
             if (session.expiresAt && now > session.expiresAt) {
                 this.sessions.delete(id);
+                this.changed();
             } else {
                 sessions.push(session);
             }
@@ -103,16 +111,15 @@ export class MemorySessionStore implements ISessionStore {
 
     async clear(): Promise<void> {
         this.sessions.clear();
+        this.changed();
     }
 }
 
 /**
  * FileSessionStore - File-based session storage
  */
-export class FileSessionStore implements ISessionStore {
+export class FileSessionStore extends MemorySessionStore {
     private filePath: string;
-    private sessions: Map<string, StoredSession>;
-    private defaultTTL?: number;
     private autoSaveInterval?: number;
     private saveTimer?: NodeJS.Timeout;
     private exitSave?: ExitFlush;
@@ -121,9 +128,8 @@ export class FileSessionStore implements ISessionStore {
     private pendingSaves: number = 0;
 
     constructor(filePath: string, config?: { defaultTTL?: number; autoSaveInterval?: number }) {
+        super(config?.defaultTTL);
         this.filePath = filePath;
-        this.sessions = new Map();
-        this.defaultTTL = config?.defaultTTL;
         this.autoSaveInterval = config?.autoSaveInterval;
 
         if (this.autoSaveInterval) {
@@ -142,7 +148,7 @@ export class FileSessionStore implements ISessionStore {
         }
     }
 
-    private changed(): void {
+    protected override changed(): void {
         this.dirty = true;
         this.exitSave?.arm();
     }
@@ -222,55 +228,6 @@ export class FileSessionStore implements ISessionStore {
         } finally {
             this.pendingSaves--;
         }
-    }
-
-    async get(id: string): Promise<StoredSession | null> {
-        const session = this.sessions.get(id);
-        if (!session) return null;
-
-        if (session.expiresAt && Date.now() > session.expiresAt) {
-            this.sessions.delete(id);
-            this.changed();
-            return null;
-        }
-
-        return session;
-    }
-
-    async set(session: StoredSession): Promise<void> {
-        if (!session.expiresAt && this.defaultTTL) {
-            session.expiresAt = Date.now() + this.defaultTTL;
-        }
-        session.updatedAt = Date.now();
-        this.sessions.set(session.id, session);
-        this.changed();
-    }
-
-    async delete(id: string): Promise<boolean> {
-        const result = this.sessions.delete(id);
-        if (result) this.changed();
-        return result;
-    }
-
-    async list(): Promise<StoredSession[]> {
-        const now = Date.now();
-        const sessions: StoredSession[] = [];
-
-        for (const [id, session] of this.sessions) {
-            if (session.expiresAt && now > session.expiresAt) {
-                this.sessions.delete(id);
-                this.changed();
-            } else {
-                sessions.push(session);
-            }
-        }
-
-        return sessions;
-    }
-
-    async clear(): Promise<void> {
-        this.sessions.clear();
-        this.changed();
     }
 
     async close(): Promise<void> {

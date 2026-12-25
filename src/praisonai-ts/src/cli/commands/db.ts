@@ -5,7 +5,8 @@
 import { outputJson, formatSuccess, formatError } from '../output/json';
 import * as pretty from '../output/pretty';
 import { EXIT_CODES } from '../spec/cli-spec';
-import { ERROR_CODES, handleCommandError } from '../output/errors';
+import { ERROR_CODES, exitWithError, handleCommandError } from '../output/errors';
+import { printCommandHelp } from '../output/help';
 import { randomUUID } from '../../utils/uuid';
 import { redactText } from '../../observability/redact';
 
@@ -88,12 +89,7 @@ async function connectDb(args: string[], options: DbOptions, outputFormat: strin
       await pretty.dim(`URL: ${redactText(dbUrl)}`);
     }
   } catch (error: any) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.UNKNOWN, `Connection failed: ${error.message}`));
-    } else {
-      await pretty.error(`Connection failed: ${error.message}`);
-    }
-    process.exit(EXIT_CODES.RUNTIME_ERROR);
+    await exitWithError(outputFormat, `Connection failed: ${error.message}`);
   }
 }
 
@@ -225,20 +221,13 @@ async function showHelp(outputFormat: string): Promise<void> {
     ]
   };
 
-  if (outputFormat === 'json') {
-    outputJson(formatSuccess(help));
-  } else {
-    await pretty.heading('Database Command');
-    await pretty.plain(help.description);
-    await pretty.newline();
-    await pretty.plain('Subcommands:');
-    for (const cmd of help.subcommands) {
-      await pretty.plain(`  ${cmd.name.padEnd(20)} ${cmd.description}`);
-    }
-    await pretty.newline();
-    await pretty.dim('Examples:');
-    await pretty.dim('  praisonai-ts db connect sqlite:./data.db');
-    await pretty.dim('  praisonai-ts db test');
-    await pretty.dim('  praisonai-ts db test postgres://user:pass@host:5432/db');
-  }
+  await printCommandHelp(outputFormat, help, {
+    heading: 'Database Command',
+    width: 20,
+    examples: [
+      'praisonai-ts db connect sqlite:./data.db',
+      'praisonai-ts db test',
+      'praisonai-ts db test postgres://user:pass@host:5432/db',
+    ],
+  });
 }

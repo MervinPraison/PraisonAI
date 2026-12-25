@@ -48,7 +48,7 @@ def test_compressor_masks_credentials(caplog):
     ("variation", "Error generating variations"),
     ("chat", "Failed to generate image"), ("achat", "Failed to generate image"),
 ])
-def test_image_agent_errors_are_masked(call, message, caplog, monkeypatch):
+def test_image_agent_errors_are_masked(call, message, caplog, monkeypatch, tmp_path):
     import litellm
     from praisonaiagents import ImageAgent
 
@@ -59,8 +59,10 @@ def test_image_agent_errors_are_masked(call, message, caplog, monkeypatch):
     monkeypatch.setattr(ImageAgent, "console", console)
     agent = ImageAgent(llm="openai/gpt-image-1")
     agent._litellm, agent.verbose = fail, True
+    photo = tmp_path / "cat.png"
+    photo.write_bytes(b"png")
     try:
-        result = getattr(agent, call)(*["cat.png", "add a hat"][:2 if call == "edit" else 1])
+        result = getattr(agent, call)(*[str(photo), "add a hat"][:2 if call == "edit" else 1])
         if call == "achat":
             asyncio.run(result)
     except RuntimeError:

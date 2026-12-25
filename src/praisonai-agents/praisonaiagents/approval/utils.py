@@ -8,7 +8,7 @@ across the approval system.
 import hashlib
 import json
 import os
-from typing import Any, Awaitable, Callable, Dict, List, Optional, TypeVar
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, TypeVar
 
 T = TypeVar('T')
 
@@ -157,6 +157,21 @@ def read_tool_paths(
     return paths
 
 
+def _texts(arguments: Optional[Dict[str, Any]], keys: Tuple[str, ...]) -> List[str]:
+    """The different texts passed under *keys*, in that order. Capitals and a trailing ``=`` do not count."""
+    given = [(str(k).strip().rstrip("=").strip().lower(), v.strip())
+             for k, v in (arguments or {}).items() if isinstance(v, str) and v.strip()]
+    return list(dict.fromkeys(v for key in keys for k, v in given if k == key))
+
+
+def named_targets(tool_name: str, arguments: Optional[Dict[str, Any]] = None) -> List[str]:
+    """A target for every command or path a shell or file tool call names; usually one."""
+    if tool_name in _SHELL_TOOLS:
+        return [f"bash:{text}" for text in _texts(arguments, _COMMAND_KEYS)]
+    prefix = _FILE_TOOL_PREFIXES.get(tool_name)
+    return [f"{prefix}:{text}" for text in _texts(arguments, _PATH_KEYS)] if prefix else []
+
+
 def build_permission_target(
     tool_name: str, arguments: Optional[Dict[str, Any]] = None
 ) -> str:
@@ -191,18 +206,9 @@ def build_permission_target(
     """
     args = arguments or {}
 
-    if tool_name in _SHELL_TOOLS:
-        for key in _COMMAND_KEYS:
-            value = args.get(key)
-            if isinstance(value, str) and value.strip():
-                return f"bash:{value.strip()}"
-
-    prefix = _FILE_TOOL_PREFIXES.get(tool_name)
-    if prefix is not None:
-        for key in _PATH_KEYS:
-            value = args.get(key)
-            if isinstance(value, str) and value.strip():
-                return f"{prefix}:{value.strip()}"
+    named = named_targets(tool_name, args)
+    if len(named) == 1:  # a call that names more than one is judged as that exact call
+        return named[0]
 
     if tool_name == "read_file" and args:
         paths = read_tool_paths(tool_name, args)
@@ -246,12 +252,12 @@ def build_diff_preview(
 
     args = arguments or {}
 
+    paths = _texts(args, _PATH_KEYS)
+    if len(paths) > 1:
+        return None  # the summary shows each of them
+
     def _path() -> str:
-        for key in _PATH_KEYS:
-            value = args.get(key)
-            if isinstance(value, str) and value.strip():
-                return value.strip()
-        return tool_name
+        return paths[0] if paths else tool_name
 
     def _read_existing(path: str) -> str:
         try:

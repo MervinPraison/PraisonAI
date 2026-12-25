@@ -108,6 +108,22 @@ export async function handleCommandError(outputFormat: string, error: unknown): 
   process.exit(EXIT_CODES.RUNTIME_ERROR);
 }
 
+/** Report what stopped a command, and exit with the code that fits the error. `verbose` shows the stack too. */
+export async function exitWithNormalizedError(
+  outputFormat: string,
+  error: unknown,
+  { verbose, details }: { verbose?: boolean; details?: Record<string, unknown> } = {}
+): Promise<never> {
+  const cliError = normalizeError(error);
+  if (outputFormat === 'json') {
+    outputJson(formatError(cliError.code, cliError.message, details ? { ...cliError.details, ...details } : cliError.details));
+  } else {
+    await pretty.error(cliError.message);
+    if (verbose && error instanceof Error && error.stack) await pretty.dim(error.stack);
+  }
+  process.exit(cliError.exitCode);
+}
+
 /** Report a problem the command found itself, in the chosen output format, and exit. */
 export async function exitWithError(
   outputFormat: string,
