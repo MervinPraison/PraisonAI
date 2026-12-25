@@ -159,8 +159,6 @@ OPERATOR = frozenset({
     "praisonai-train/praisonai_train/data/generate.py::_call::urlopen",
     "praisonai/praisonai/capabilities/passthrough.py::_get_async_client::httpx.AsyncClient",
     "praisonai/praisonai/capabilities/passthrough.py::_get_sync_client::httpx.Client",
-    "praisonai/praisonai/cli/features/endpoints.py::EndpointsHandler._make_request::urlopen",
-    "praisonai/praisonai/cli/features/endpoints.py::EndpointsHandler._stream_request::urlopen",
     "praisonai/praisonai/cli/features/tools.py::ToolsHandler.action_add::urlopen",
     "praisonai/praisonai/cli/langfuse_client.py::LangfuseClient.__init__::requests.Session",
     # `praisonai.computer` realtime & vision: operator-configured endpoint/base_url (default vendor/local).
