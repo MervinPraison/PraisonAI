@@ -519,12 +519,25 @@ _BILLING_CODES = frozenset({
 })
 
 
+def _has_billing_code(*values: object) -> bool:
+    return any(isinstance(value, str) and value.lower() in _BILLING_CODES for value in values)
+
+
 def _is_billing_error(error: BaseException) -> bool:
     """True when the provider's structured error code says the account cannot pay."""
-    return any(
-        isinstance(value, str) and value.lower() in _BILLING_CODES
-        for value in (getattr(error, "code", None), getattr(error, "type", None))
-    )
+    return _has_billing_code(getattr(error, "code", None), getattr(error, "type", None))
+
+
+def _is_billing_response(response) -> bool:
+    """:func:`_is_billing_error` for an HTTP response whose body has been read; False if it is not JSON."""
+    if response.status_code < 400:
+        return False
+    try:
+        body = response.json()
+    except (ValueError, RuntimeError):  # RuntimeError: not read yet, or nested too deep
+        return False
+    error = body.get("error", body) if isinstance(body, dict) else None  # as the SDK reads it
+    return isinstance(error, dict) and _has_billing_code(error.get("code"), error.get("type"))
 
 
 def _is_missing_scope_error(error: BaseException) -> bool:
