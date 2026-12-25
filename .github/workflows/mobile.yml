@@ -47,10 +47,11 @@ jobs:
           cache-dependency-path: |
             src/praisonai-ts/package-lock.json
             src/praisonai-mobile/package-lock.json
-      # Install the file: dependency first. npm runs its prepare build.
+      # Install the file: dependency first, without its build: the next `npm ci`
+      # runs the linked package's prepare build, and would run it a second time.
       - name: Install praisonai-ts
         working-directory: src/praisonai-ts
-        run: npm ci --no-audit --no-fund --legacy-peer-deps
+        run: npm ci --no-audit --no-fund --legacy-peer-deps --ignore-scripts
       - run: npm ci
       - name: Does the real Agent still satisfy PraisonAgent?
         if: matrix.node == '22.18'
@@ -74,7 +75,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, macos-15]
+        include:
+          - os: ubuntu-22.04
+            target: aarch64-linux-android
+          - os: macos-15
+            target: aarch64-apple-ios
     defaults:
       run:
         working-directory: src/praisonai-mobile/src-tauri
@@ -90,9 +95,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src/praisonai-mobile/src-tauri
+          key: ${{ matrix.target }}
       - name: Install the Linux build dependencies
         if: runner.os == 'Linux'
         working-directory: .
@@ -105,10 +112,11 @@ jobs:
       # crate cannot compile and neither test nor clippy below ever runs.
       # `praisonai` is a `file:` link to ../praisonai-ts (see praisonai-mobile's
       # package.json for why), so its dist/ must exist before this package can
-      # resolve `praisonai/mobile`. The npm prepare hook creates dist/.
+      # resolve `praisonai/mobile`. The npm prepare hook creates dist/; `npm ci`
+      # below runs it for the linked package, so it is skipped here.
       - name: Install praisonai-ts
         working-directory: src/praisonai-ts
-        run: npm ci --no-audit --no-fund --legacy-peer-deps
+        run: npm ci --no-audit --no-fund --legacy-peer-deps --ignore-scripts
       - name: Build the webview (creates ../dist for generate_context!)
         working-directory: src/praisonai-mobile
         run: |
@@ -120,66 +128,19 @@ jobs:
         run: cargo test
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
-
-  # ------------------------------------------------------------------
-  # The mobile targets, which nothing compiled.
-  #
-  # `src/lib.rs` is `#[cfg_attr(mobile, tauri::mobile_entry_point)]`, and
-  # `tauri_build::build()` emits `cargo:rustc-cfg=mobile` only for android and
-  # ios targets. Both legs of `rust shell` above are HOST targets, so that
-  # attribute -- the one that generates the Android JNI symbol and the iOS
-  # start_app symbol -- expanded exactly zero times in CI, and neither did the
-  # `#[cfg(target_os = "android")]` / `ios` arms of `commands.rs`. The job
-  # above says it covers cfg mistakes; it covers the ones in `shell/`, not
-  # these.
-  #
-  # `cargo check`, not `build`: it type-checks and macro-expands under the
-  # mobile cfg, which is the thing that was never done, and needs no NDK and no
-  # Xcode project. Verified at 18s for the android target.
-  # ------------------------------------------------------------------
-  cross-check:
-    name: cross-check (${{ matrix.target }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: aarch64-linux-android
-            os: ubuntu-22.04
-          - target: aarch64-apple-ios
-            os: macos-15
-    defaults:
-      run:
-        working-directory: src/praisonai-mobile/src-tauri
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22.18'
-          cache: npm
-          cache-dependency-path: |
-            src/praisonai-ts/package-lock.json
-            src/praisonai-mobile/package-lock.json
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src/praisonai-mobile/src-tauri
-          key: ${{ matrix.target }}
-      # generate_context! expands frontendDist at COMPILE time and dist/ is
-      # gitignored, so the crate cannot be checked without this -- the same
-      # reason the job above needs it.
-      # `praisonai` is a `file:` link to ../praisonai-ts (see praisonai-mobile's
-      # package.json for why), so its dist/ must exist before this package can
-      # resolve `praisonai/mobile`. The npm prepare hook creates dist/.
-      - name: Install praisonai-ts
-        working-directory: src/praisonai-ts
-        run: npm ci --no-audit --no-fund --legacy-peer-deps
-      - name: Build the webview (creates ../dist for generate_context!)
-        working-directory: src/praisonai-mobile
-        run: |
-          npm ci
-          npm run build
-      - name: Does the crate still expand and type-check for a phone?
+      # The mobile targets, which nothing compiled.
+      #
+      # `src/lib.rs` is `#[cfg_attr(mobile, tauri::mobile_entry_point)]`, and
+      # `tauri_build::build()` emits `cargo:rustc-cfg=mobile` only for android
+      # and ios targets. The steps above build for the HOST, so that attribute
+      # -- the one that generates the Android JNI symbol and the iOS start_app
+      # symbol -- expanded exactly zero times in CI, and neither did the
+      # `#[cfg(target_os = "android")]` / `ios` arms of `commands.rs`.
+      #
+      # `cargo check`, not `build`: it type-checks and macro-expands under the
+      # mobile cfg, which is the thing that was never done, and needs no NDK
+      # and no Xcode project. It shares this job because it needs the same
+      # toolchain and the same built webview.
+      - name: Cross-check (does the crate still expand and type-check for a phone?)
+        if: ${{ !cancelled() }}
         run: cargo check --lib --target ${{ matrix.target }}

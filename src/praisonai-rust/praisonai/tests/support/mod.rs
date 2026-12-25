@@ -483,6 +483,15 @@ pub struct Server {
 fn runtime() -> &'static Runtime {
     static RUNTIME: OnceLock<Runtime> = OnceLock::new();
     RUNTIME.get_or_init(|| {
+        // An HTTP client reads the root certificates of the system when it is built,
+        // which takes it longer than most tests (macOS: 0.25 s). The servers here
+        // speak plain HTTP, so give it an empty file. A server comes before its
+        // clients, as they need its address.
+        std::env::set_var(
+            "SSL_CERT_FILE",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        );
+        std::env::remove_var("SSL_CERT_DIR");
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()

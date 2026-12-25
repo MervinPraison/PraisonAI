@@ -13,6 +13,7 @@ needs ``node`` plus the ``typescript`` package, so those tests skip without it;
 the Python half and the comparator run unconditionally.
 """
 
+import copy
 import os
 import shutil
 import subprocess
@@ -370,14 +371,20 @@ class TestTheRealRepository:
     delete it then.
     """
 
-    def inventories(self):
+    @pytest.fixture(scope='class')
+    def shared_inventories(self):
         return {i.key: i for i in M.check_method_inventory(REPO_ROOT, C.load_surfaces())}
 
-    def test_session_is_missing_the_state_and_memory_api(self):
-        missing = {m.name for m in self.inventories()['Session'].unwaived}
+    @pytest.fixture
+    def inventories(self, shared_inventories):
+        # Reading the repository is slow, so it happens once; each test gets a copy.
+        return copy.deepcopy(shared_inventories)
+
+    def test_session_is_missing_the_state_and_memory_api(self, inventories):
+        missing = {m.name for m in inventories['Session'].unwaived}
         assert {'save_state', 'restore_state', 'add_memory', 'search_memory', 'chat'} <= missing
 
-    def test_function_tool_run_stays_present(self):
+    def test_function_tool_run_stays_present(self, inventories):
         """`run` was missing when this check was written and has since been ported.
 
         The assertion is turned around rather than deleted: it now guards the fix,
@@ -385,27 +392,27 @@ class TestTheRealRepository:
         silent return to the gap. `safe_run` and the validate helpers are still
         outstanding, and stay listed.
         """
-        missing = {m.name for m in self.inventories()['FunctionTool'].unwaived}
+        missing = {m.name for m in inventories['FunctionTool'].unwaived}
         assert 'run' not in missing, 'FunctionTool.run was ported; it must not go missing again'
         assert 'safe_run' in missing, 'the remaining gaps are still reported'
 
-    def test_agent_execute_counts_as_present_because_this_check_reads_names_only(self):
+    def test_agent_execute_counts_as_present_because_this_check_reads_names_only(self, inventories):
         """The documented limit, pinned so nobody reads a green Agent.execute as parity.
 
         Python `execute(task, context=None)` runs the task it is handed;
         TypeScript `execute(previousResult?)` runs the agent's own instructions.
         Same name, different job -- and this check, by design, cannot see it.
         """
-        agent = self.inventories()['Agent']
+        agent = inventories['Agent']
         assert 'execute' in agent.present
         assert 'execute' not in {m.name for m in agent.unwaived}
 
-    def test_classes_with_no_findings_are_reported_as_such(self):
-        clean = {k for k, i in self.inventories().items() if not i.skipped and not i.unwaived}
+    def test_classes_with_no_findings_are_reported_as_such(self, inventories):
+        clean = {k for k, i in inventories.items() if not i.skipped and not i.unwaived}
         assert {'GoalEngineer', 'DoomLoopDetector', 'EscalationPipeline', 'Knowledge'} <= clean
 
-    def test_every_python_side_class_resolves(self):
-        unresolved = {k: i.skipped for k, i in self.inventories().items() if i.skipped}
+    def test_every_python_side_class_resolves(self, inventories):
+        unresolved = {k: i.skipped for k, i in inventories.items() if i.skipped}
         assert unresolved == {}, unresolved
 
 

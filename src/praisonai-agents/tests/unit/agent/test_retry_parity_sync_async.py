@@ -89,6 +89,8 @@ def _turn(mode, **kwargs):
 @pytest.mark.parametrize("mode", ["chat", "achat"])
 def test_retryable_errors_are_retried_max_retries_times(stub, mode, kind):
     STATE["kind"] = kind
+    if kind == "timeout":
+        stub.setenv("OPENAI_TIMEOUT", "0.2")
     result, _, agent = _turn(mode, retry=FAST_RETRY)
     assert result is None and agent._last_error is not None
     assert len(HITS) == 1 + FAST_RETRY["max_retries"]

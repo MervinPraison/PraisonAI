@@ -14,7 +14,7 @@ const config: Config.InitialOptions = {
     '!src/types/**/*'
   ],
   transform: {
-    '^.+\\.ts$': 'ts-jest'
+    '^.+\\.ts$': ['ts-jest', { tsconfig: '<rootDir>/tsconfig.jest.json' }]
   },
   moduleNameMapper: {
     '^@/(.*)$': '<rootDir>/src/$1'

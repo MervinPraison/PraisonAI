@@ -34,6 +34,10 @@ os.environ.setdefault("HF_HUB_OFFLINE", "1")
 # that wait alone was most of the suite's run time.
 socketserver.BaseServer.serve_forever.__defaults__ = (0.01,)
 
+# These servers write headers and body separately. On a reused connection the
+# kernel holds the body back until the client's delayed ACK, about 40 ms per reply.
+socketserver.StreamRequestHandler.disable_nagle_algorithm = True
+
 # Add the local package to the path for development testing
 _package_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _package_root not in sys.path:

@@ -155,7 +155,7 @@ def setup_langfuse_context_observability() -> None:
     with _LANGFUSE_OBS_LOCK:
         if _LANGFUSE_CONTEXT_EMITTER is None:
             sink = LangfuseSink()
-            _LANGFUSE_CONTEXT_EMITTER = ContextTraceEmitter(sink=sink, enabled=True)
+            _LANGFUSE_CONTEXT_EMITTER = ContextTraceEmitter(sink=sink.context_sink(), enabled=True)
 
         set_context_emitter(_LANGFUSE_CONTEXT_EMITTER)
 

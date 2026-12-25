@@ -91,7 +91,7 @@ async fn jobs_rejects_invalid_request_timeout_values() {
     }
 }
 
-async fn wait_for_job(responses: &[(&'static str, u64)]) -> Output {
+async fn wait_for_job(seconds: &str, responses: &[(&'static str, u64)]) -> Output {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}", listener.local_addr().unwrap());
     let responses = responses.to_vec();
@@ -131,7 +131,7 @@ async fn wait_for_job(responses: &[(&'static str, u64)]) -> Output {
         "wait",
         "run_123",
         "--timeout",
-        "3",
+        seconds,
     ])
     .await;
     assert!(
@@ -148,17 +148,23 @@ async fn wait_for_job(responses: &[(&'static str, u64)]) -> Output {
 
 #[tokio::test]
 async fn jobs_wait_polls_and_reports_each_terminal_status() {
-    for (status, success) in [("succeeded", true), ("failed", false), ("cancelled", false)] {
-        let output = wait_for_job(&[("running", 1), (status, 60)]).await;
-        assert_eq!(output.status.success(), success);
+    let check = |status: &'static str, success: bool| async move {
+        let output = wait_for_job("3", &[("running", 1), (status, 60)]).await;
+        assert_eq!(output.status.success(), success, "{status}");
         let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(response["status"], status);
-    }
+    };
+    // Together, as each waits a second between its two polls.
+    tokio::join!(
+        check("succeeded", true),
+        check("failed", false),
+        check("cancelled", false)
+    );
 }
 
 #[tokio::test]
 async fn jobs_wait_times_out_during_server_suggested_delay() {
-    let output = wait_for_job(&[("queued", 60)]).await;
+    let output = wait_for_job("1", &[("queued", 60)]).await;
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("Timed out waiting for job run_123"));

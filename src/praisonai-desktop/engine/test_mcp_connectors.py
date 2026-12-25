@@ -19,7 +19,6 @@ import unittest
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
-from http.server import ThreadingHTTPServer
 from unittest import mock
 
 _HOME = tempfile.mkdtemp(prefix="praison-connectors-")
@@ -111,8 +110,8 @@ class ConnectorRoutes(unittest.TestCase):
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
-        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.httpd = server.EngineServer(("127.0.0.1", 0), server.Handler)
+        threading.Thread(target=self.httpd.serve_forever, args=(0.01,), daemon=True).start()
         self.addCleanup(self.httpd.server_close)
         self.addCleanup(self.httpd.shutdown)
         self.base = "http://127.0.0.1:%d" % self.httpd.server_address[1]

@@ -180,7 +180,7 @@ describe('EscalationPipeline', () => {
   });
 
   it('reports "Agent not configured" without an agent', async () => {
-    const pipeline = new EscalationPipeline({ config: { autoEscalate: false } });
+    const pipeline = new EscalationPipeline({ config: { autoEscalate: false }, doomLoopConfig: { initialBackoff: 0 } });
     const result = await pipeline.executeAtStage('x', EscalationStage.DIRECT);
     expect(result.response).toBe('Agent not configured');
   });

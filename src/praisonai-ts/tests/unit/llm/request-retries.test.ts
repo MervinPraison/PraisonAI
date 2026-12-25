@@ -7,6 +7,7 @@ import { Agent } from '../../../src/agent/simple';
 import { AnthropicProvider, GoogleProvider, OpenAIProvider } from '../../../src/llm/providers';
 import { AISDKBackend } from '../../../src/llm/providers/ai-sdk';
 import type { LLMProvider } from '../../../src/llm/providers/types';
+import { quickBackOff } from '../../helpers/quick-back-off';
 
 const soon = { 'retry-after-ms': '1' };
 const messages = [{ role: 'user' as const, content: 'hi' }];
@@ -52,11 +53,10 @@ describe.each(everyCall)('%s %s', (client, call) => {
 });
 
 it.each(Object.keys(clients))('%s recovers from a reset connection', async (client) => {
-  jest.spyOn(Math, 'random').mockReturnValue(1);
+  const restore = quickBackOff();
   server.setScript([{ reset: true }, { text: 'ok' }]);
-  await calls.streamText(clients[client]());
+  await calls.streamText(clients[client]()).finally(restore);
   expect(server.requests).toHaveLength(2);
-  jest.restoreAllMocks();
 });
 
 it.each(['openai', 'anthropic', 'google', 'ai-sdk'])('%s waits as long as the server asks', async (client) => {
