@@ -40,6 +40,7 @@ logger = get_logger("mcp-http-stream")
 # Import shared utilities for thread-safe event loop and schema fixing
 from ..trace.redact import redact_string
 from .mcp_schema_utils import RemoteMCPTool, ThreadLocalEventLoop, get_running_loop_or_none
+from .mcp_session import parse_sse_event
 from .mcp_utils import list_all_tools, wait_for_mcp_startup
 
 # Thread-local event loop for async operations (thread-safe)
@@ -340,6 +341,22 @@ class HTTPStreamTransport:
             logger.error(f"Error sending request: {e}")
             raise
     
+    def _read_event(self, event_text: str) -> List[Any]:
+        """Remember the event's id and retry delay for resumability; return its message, if any, in a list."""
+        event = parse_sse_event(event_text)
+        if event.get('id'):
+            self.last_event_id = event['id']
+        if 'retry' in event:
+            self._retry_delay_ms = event['retry']
+        data = event.get('data')
+        if not data:
+            return []
+        try:
+            return [json.loads(data)]
+        except json.JSONDecodeError:
+            logger.error(f"Failed to parse SSE event: {data}")
+            return []
+    
     async def _process_sse_response(self, response):
         """Process SSE response stream with resumability support."""
         buffer = ""
@@ -349,48 +366,13 @@ class HTTPStreamTransport:
             # Process complete SSE events
             while "\n\n" in buffer:
                 event, buffer = buffer.split("\n\n", 1)
-                lines = event.strip().split("\n")
-                
-                # Parse SSE event fields per spec
-                event_id = None
-                data_lines = []
-                retry_value = None
-                
-                for line in lines:
-                    if line.startswith("id:"):
-                        # Track event ID for resumability
-                        event_id = line[3:].strip()
-                    elif line.startswith("data:"):
-                        data_lines.append(line[5:].strip())
-                    elif line.startswith("retry:"):
-                        # Handle retry field per SSE spec
-                        try:
-                            retry_value = int(line[6:].strip())
-                        except ValueError:
-                            pass
-                
-                # Update last event ID for resumability
-                if event_id:
-                    self.last_event_id = event_id
-                
-                # Update retry delay if provided
-                if retry_value is not None:
-                    self._retry_delay_ms = retry_value
-                
-                # Process data if present
-                data = '\n'.join(data_lines) if data_lines else None
-                if data:
-                    try:
-                        message = json.loads(data)
-                        # Process the message
-                        if 'id' in message and message['id'] in self._pending_requests:
-                            # This is a response to a pending request
-                            self._pending_requests[message['id']].set_result(message)
-                        else:
-                            # This is a server-initiated message
-                            await self._message_queue.put(message)
-                    except json.JSONDecodeError:
-                        logger.error(f"Failed to parse SSE event: {data}")
+                for message in self._read_event(event):
+                    if 'id' in message and message['id'] in self._pending_requests:
+                        # This is a response to a pending request
+                        self._pending_requests[message['id']].set_result(message)
+                    else:
+                        # This is a server-initiated message
+                        await self._message_queue.put(message)
     
     async def terminate_session(self) -> bool:
         """
@@ -475,40 +457,8 @@ class HTTPStreamTransport:
                         # Process complete SSE events
                         while "\n\n" in buffer:
                             event, buffer = buffer.split("\n\n", 1)
-                            lines = event.strip().split("\n")
-                            
-                            # Parse SSE event fields
-                            event_id = None
-                            data_lines = []
-                            retry_value = None
-                            
-                            for line in lines:
-                                if line.startswith("id:"):
-                                    event_id = line[3:].strip()
-                                elif line.startswith("data:"):
-                                    data_lines.append(line[5:].strip())
-                                elif line.startswith("retry:"):
-                                    try:
-                                        retry_value = int(line[6:].strip())
-                                    except ValueError:
-                                        pass
-                            
-                            # Update last event ID for resumability
-                            if event_id:
-                                self.last_event_id = event_id
-                            
-                            # Update retry delay if provided
-                            if retry_value is not None:
-                                self._retry_delay_ms = retry_value
-                            
-                            # Process data
-                            data = '\n'.join(data_lines) if data_lines else None
-                            if data:
-                                try:
-                                    message = json.loads(data)
-                                    await self._message_queue.put(message)
-                                except json.JSONDecodeError:
-                                    logger.error(f"Failed to parse SSE event: {data}")
+                            for message in self._read_event(event):
+                                await self._message_queue.put(message)
                                 
             except asyncio.CancelledError:
                 # Proper shutdown
