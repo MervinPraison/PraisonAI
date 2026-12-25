@@ -212,6 +212,7 @@ class NovitaSandbox:
                     exit_code=exit_code,
                     stdout=getattr(exc, "stdout", None) or "",
                     stderr=getattr(exc, "stderr", None) or "",
+                    error=str(exc) or f"Command failed with exit code {exit_code}",
                     duration_seconds=time.time() - started_at,
                     started_at=started_at,
                     completed_at=time.time(),

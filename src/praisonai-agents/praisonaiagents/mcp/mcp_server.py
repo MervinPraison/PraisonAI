@@ -16,6 +16,7 @@ Usage:
 """
 
 import asyncio
+import functools
 import inspect
 from praisonaiagents._logging import get_logger
 from typing import Any, Callable, Dict, List, Optional
@@ -23,6 +24,33 @@ from typing import Any, Callable, Dict, List, Optional
 from .mcp_utils import function_to_mcp_schema
 
 logger = get_logger(__name__)
+
+def _hide_injected_params(func: Callable) -> Callable:
+    """``func`` without its ``Injected[...]`` parameters, which no client can send.
+
+    They are filled on each call, as in an agent run.
+    """
+    from ..tools.injected import get_injected_params, inject_into_plain_callable
+
+    hidden = get_injected_params(func)
+    if not hidden:
+        return func
+
+    if inspect.iscoroutinefunction(func):
+        @functools.wraps(func)
+        async def call(**kwargs):
+            return await func(**inject_into_plain_callable(func, kwargs))
+    else:
+        @functools.wraps(func)
+        def call(**kwargs):
+            return func(**inject_into_plain_callable(func, kwargs))
+
+    signature = inspect.signature(func)
+    call.__signature__ = signature.replace(
+        parameters=[p for name, p in signature.parameters.items() if name not in hidden]
+    )
+    return call
+
 
 class ToolsMCPServer:
     """MCP Server that exposes Python functions as MCP tools.
@@ -184,7 +212,15 @@ class ToolsMCPServer:
         
         # Register each tool with FastMCP
         for func in self.tools:
-            self._register_tool_with_fastmcp(mcp, func)
+            try:
+                self._register_tool_with_fastmcp(mcp, func)
+            except Exception as e:
+                # FastMCP refuses a parameter that has no JSON form. The other
+                # tools must stay reachable.
+                logger.warning(
+                    "Tool %r is not offered over MCP: %s",
+                    getattr(func, "__name__", func), e,
+                )
         
         return mcp
     
@@ -204,7 +240,7 @@ class ToolsMCPServer:
         
         # Register the function itself: FastMCP reads the parameters from its
         # signature at this moment, and awaits it when it is asynchronous.
-        mcp.add_tool(func, name=tool_name, description=description, structured_output=False)
+        mcp.add_tool(_hide_injected_params(func), name=tool_name, description=description, structured_output=False)
     
     def run(self, transport: str = "stdio") -> None:
         """Run the MCP server.

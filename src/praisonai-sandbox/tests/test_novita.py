@@ -128,6 +128,7 @@ async def test_failing_command_keeps_exit_code_and_output(running):
 
     assert (result.status, result.exit_code) == (SandboxStatus.FAILED, 3)
     assert (result.stdout, result.stderr) == ("2 failed\n", "connect timeout\n")
+    assert "code 3" in result.error  # what an agent is shown
 
 
 @pytest.mark.asyncio
