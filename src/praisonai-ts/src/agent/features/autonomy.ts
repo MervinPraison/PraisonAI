@@ -80,9 +80,12 @@ export interface AutonomyConfig {
   budgetAction: 'pause' | 'stop';
   /** Python `effective_track_changes`: defaults to true for `full_auto`. */
   trackChanges: boolean;
-  /** Save the files of the project before each run, for `agent.undo()`, `redo()` and `diff()`. Off by default: it reads every file. */
+  /** Save the files of the project before and after each run, for `agent.undo()`, `redo()` and `diff()`. Off by default: it reads every file. */
   snapshot: boolean;
-  /** Where the saved files are kept until the process ends. Default: the system's folder for temporary files. */
+  /**
+   * Where the saved files are kept until the process ends. Default: the system's folder for temporary files.
+   * What a process leaves behind that was stopped by a signal (Ctrl-C) is removed by the next one that saves files there.
+   */
   snapshotDir?: string;
   /** Added to the tools of the agent. */
   defaultTools: readonly unknown[];
@@ -203,6 +206,16 @@ export function isAutoApprovedByLevel(level: AutonomyLevel, toolName: string): b
   if (level === 'full_auto') return true;
   if (level === 'auto_edit') return AUTO_EDIT_TOOL_PATTERN.test(toolName);
   return false;
+}
+
+/** The same for one call: `auto_edit` still asks before a file of keys is read, or moved to another name. */
+export async function levelApproves(level: AutonomyLevel, { name, args }: { name: string; args: Record<string, any> }): Promise<boolean> {
+  if (level === 'full_auto' || !isAutoApprovedByLevel(level, name)) return level === 'full_auto';
+  const files = name === 'read_file' ? [args.filepath] : name === 'grep' ? [args.path]
+    : name === 'apply_patch' ? [...String(args.patch).matchAll(/^\*\*\* Move File:\s*(.*?)\s+->/gm)].map((move) => move[1]) : [];
+  if (!files.some(Boolean)) return true;
+  const { isSecretFile } = await import('../../tools/local/secret-files');
+  return !files.some((file) => typeof file === 'string' && isSecretFile(file));
 }
 
 export type DoomLoopRecovery = 'continue' | 'retry_different' | 'escalate_model' | 'request_help' | 'abort';

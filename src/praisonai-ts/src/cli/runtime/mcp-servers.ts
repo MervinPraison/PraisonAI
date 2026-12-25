@@ -23,9 +23,34 @@ const empty = (): Registry => Object.create(null);
 
 export const isRemote = ({ command }: Pick<SavedMcpServer, 'command'>) => /^https?:\/\//i.test(command);
 
+/** `KEY=VALUE` or `KEY: VALUE`. */
+export function readHeader(text = ''): [name: string, value: string] | undefined {
+  const [, name, value] = /^([^=:]+)[=:]([^]*)$/.exec(text) ?? [];
+  return name === undefined ? undefined : [name.trim(), value.trim()];
+}
+
+/** Version 1.12 kept the `--header KEY=VALUE` of a remote server among its arguments, and `mcp list` showed them. */
+function withHeaders({ headers, ...server }: Registry[string]): Registry[string] {
+  if (!isRemote(server) || !server.args) return { headers, ...server };
+  const found: Record<string, string> = {};
+  const args: string[] = [];
+  for (let i = 0; i < server.args.length; i++) {
+    const header = /^(--header|-H)$/.test(server.args[i]) ? readHeader(server.args[i + 1]) : undefined;
+    if (header) {
+      found[header[0]] = header[1];
+      i++;
+    } else {
+      args.push(server.args[i]);
+    }
+  }
+  return { ...server, args: args.length > 0 ? args : undefined, headers: Object.keys(found).length > 0 ? { ...found, ...headers } : headers };
+}
+
 export const listMcpServers = (): SavedMcpServer[] =>
-  Object.entries(readJson(file(), empty())).map(([name, { headers, ...server }]) =>
-    setHidden({ name, ...server }, headers ? { headers } : {}));
+  Object.entries(readJson(file(), empty())).map(([name, saved]) => {
+    const { headers, ...server } = withHeaders(saved);
+    return setHidden({ name, ...server }, headers ? { headers } : {});
+  });
 
 export const findMcpServer = (name: string): SavedMcpServer | undefined =>
   listMcpServers().find((server) => server.name === name);

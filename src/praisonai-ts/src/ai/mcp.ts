@@ -7,7 +7,7 @@
 import type { OAuthClientProvider as SDKOAuthClientProvider } from '@modelcontextprotocol/sdk/client/auth.js';
 import { connectTimeout, createTransport, defaultConnectTimeout, type OAuthClientProvider } from '../mcp/connect';
 import type { MCPOAuthOptions } from '../mcp/oauth';
-import { createToolDiscoveryClient, markMcpTool, moreTimeOnProgress } from '../utils/mcp-pagination';
+import { connectWithin, createToolDiscoveryClient, markMcpTool, moreTimeOnProgress } from '../utils/mcp-pagination';
 
 export interface MCPConfig {
   /** Transport configuration */
@@ -169,7 +169,7 @@ async function createNativeMCPClient(config: MCPConfig): Promise<MCPClient> {
 
   // No try/catch: a failure to connect is a real failure and must surface.
   const command = config.transport.type === 'stdio' ? config.transport.command : undefined;
-  await client.connect(transport, { timeout: connectTimeout(transport, defaultConnectTimeout(command)) });
+  await connectWithin(client, transport, connectTimeout(transport, defaultConnectTimeout(command)));
 
   const wrapTool = (tool: any): MCPTool => markMcpTool({
     name: tool.name,

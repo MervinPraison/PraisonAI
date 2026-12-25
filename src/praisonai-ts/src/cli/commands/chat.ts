@@ -22,9 +22,9 @@ export interface ChatOptions extends ExtrasOptions {
 }
 
 /** An answer from an agent, as in `run`: it reads the instruction files of the project, such as AGENTS.md. */
-async function ask(extras: AgentExtras | undefined, prompt: string, history: Turn[], model: string, onToken?: (token: string) => void) {
+async function ask(extras: AgentExtras | undefined, prompt: string, history: Turn[], model: string, markdown: boolean, onToken?: (token: string) => void) {
   const { Agent } = await import('../../agent/simple');
-  const agent = new Agent({ name: 'CLI Agent', instructions: 'You are a helpful AI assistant.', llm: model, verbose: false, stream: onToken !== undefined, ...extras?.config });
+  const agent = new Agent({ name: 'CLI Agent', instructions: 'You are a helpful AI assistant.', llm: model, verbose: false, markdown, stream: onToken !== undefined, ...extras?.config });
   if (history.length > 0) agent.setHistory(history);
   let input = 0;
   let output = 0;
@@ -59,6 +59,9 @@ export async function execute(args: string[], options: ChatOptions): Promise<voi
   const startTime = Date.now();
   const outputFormat = options.json ? 'json' : (options.output || 'pretty');
 
+  // A script that reads the answer wants plain text.
+  const markdown = outputFormat === 'pretty' && Boolean(process.stdout.isTTY);
+
   let extras: AgentExtras | undefined;
   try {
     extras = await openExtras(options);
@@ -72,14 +75,14 @@ export async function execute(args: string[], options: ChatOptions): Promise<voi
         process.stdout.write(token);
         responseText += token;
       };
-      const { text } = await ask(extras, prompt, conversation.history, config.model, onToken);
+      const { text } = await ask(extras, prompt, conversation.history, config.model, markdown, onToken);
       if (!responseText) process.stdout.write(text);
       responseText = text;
       console.log(); // New line after streaming
       await conversation.save(prompt, responseText);
     } else {
       // Non-streaming mode
-      const { text, input, output } = await ask(extras, prompt, conversation.history, config.model);
+      const { text, input, output } = await ask(extras, prompt, conversation.history, config.model, markdown);
       responseText = text;
       await conversation.save(prompt, responseText);
 

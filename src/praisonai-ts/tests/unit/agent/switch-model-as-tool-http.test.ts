@@ -39,6 +39,41 @@ describe('switchModel', () => {
     expect((agent as any)._baseURL).toBeUndefined();
   });
 
+  it('goes back to its own server, key and headers with a model of the first provider', async () => {
+    server.setScript(() => ({ text: 'ok' }));
+    process.env.OPENAI_BASE_URL = 'http://127.0.0.1:9/not-this-one';
+    process.env.OPENAI_API_KEY = 'env-key';
+    try {
+      const agent = make({ instructions: 'x' });
+      for (const [away, back] of [['anthropic/claude-sonnet-5-5', 'gpt-4o-mini'], ['google/gemini-3.8-flash', 'openai/gpt-6-luna']]) {
+        agent.switchModel(away);
+        agent.switchModel(away.replace(/-5-5$/, '-5'));
+        expect([(agent as any)._apiKey, (agent as any)._baseURL]).toEqual([undefined, undefined]);
+        expect(Object.keys(agent)).not.toContain('_home'); // holds the key, so it stays out of what is printed
+        agent.switchModel(back);
+        await expect(agent.chat('hi')).resolves.toBe('ok');
+      }
+      expect(server.requests.map((r) => r.headers.authorization)).toEqual(['Bearer k', 'Bearer k']);
+    } finally {
+      process.env.OPENAI_BASE_URL = server.url;
+      delete process.env.OPENAI_API_KEY;
+    }
+  });
+
+  it('uses the sign-in of `auth` again when it comes back', async () => {
+    const { registerAuthProvider } = await import('../../../src/llm/auth');
+    registerAuthProvider('switch-test', () => ({ apiKey: 'seat', baseURL: server.url, headers: { 'x-seat': '1' } }));
+    server.setScript(() => ({ text: 'ok' }));
+    const agent = make({ instructions: 'x', auth: 'switch-test', apiKey: undefined, baseURL: undefined });
+    for (let i = 0; i < 2; i++) {
+      agent.switchModel('anthropic/claude-sonnet-5-5');
+      expect(agent.auth).toBeUndefined();
+      agent.switchModel('gpt-4o-mini');
+      await agent.chat('hi');
+    }
+    expect(server.requests.map((r) => [r.headers.authorization, r.headers['x-seat']])).toEqual([['Bearer seat', '1'], ['Bearer seat', '1']]);
+  });
+
   it('refuses what is not a model name, and stays on its model', () => {
     const agent = make({ instructions: 'x' });
     expect(() => agent.switchModel('')).toThrow('must be a name');

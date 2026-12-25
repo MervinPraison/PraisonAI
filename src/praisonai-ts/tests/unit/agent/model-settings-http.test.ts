@@ -103,6 +103,17 @@ describe.each([false, true])('stream: %s', (stream) => {
     expect(unhonouredOptions()).toEqual(['Agent.llm.seed']);
   });
 
+  it.each([
+    ['anthropic/claude-sonnet-5-5', { topP: 0.5 }, {}],
+    ['anthropic/claude-haiku-4-5', { topP: 0.5, temperature: 0 }, { temperature: 0 }],
+    ['anthropic/claude-haiku-4-5', { topP: 0.5 }, { top_p: 0.5 }],
+  ])('sends %s with %j only what it takes, and says so', async (model, given, sent) => {
+    resetParityNotices();
+    const { temperature, top_p } = await ask({ llm: { model, ...given } });
+    expect({ temperature, top_p }).toEqual({ temperature: undefined, top_p: undefined, ...sent });
+    expect(unhonouredOptions()).toEqual('top_p' in sent ? [] : ['Agent.llm.topP']);
+  });
+
   it('prefers the seed of the call', async () => {
     expect((await ask({ llm: { model: 'gpt-4o', seed: 1 } }, { seed: 2 })).seed).toBe(2);
   });
@@ -153,6 +164,16 @@ it('takes the options of a call right after the prompt', async () => {
   expect(failed).toBeNull();
 });
 
+it("says that a model object does not use the agent's address", async () => {
+  resetParityNotices();
+  const { openai } = await import('../../../src/openai');
+  const llm = openai('gpt-4o', { apiKey: 'k', baseURL: server.url });
+  new Agent({ instructions: 'x', verbose: false, llm });
+  expect(unhonouredOptions()).toEqual([]);
+  new Agent({ instructions: 'x', verbose: false, llm, baseURL: 'http://127.0.0.1:9/v1' });
+  expect(unhonouredOptions()).toEqual(['Agent.baseURL']);
+});
+
 it('says where a model setting written on the Agent belongs', async () => {
   const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
   make({ model: 'gpt-4o', maxTokens: 10 });
@@ -181,6 +202,53 @@ describe('through the AI SDK', () => {
       expect(await ask({ ...model('anthropic', 'claude-opus-5-6'), reasoningEffort: 'high' })).toMatchObject({ output_config: { effort: 'high' } });
       expect((await ask({ ...model('google', 'gemini-3.5-flash'), reasoningEffort: 'low' })).generationConfig)
         .toMatchObject({ seed: 7, thinkingConfig: { thinkingLevel: 'low' } });
+    } finally {
+      delete process.env.PRAISONAI_BACKEND;
+    }
+  });
+
+  /** A provider with a request format of its own, which signs or answers for the exact body it wrote. */
+  const askVendor = async (provider: string, authorization: string, config: object) => {
+    const written: string[] = [];
+    const { registerCustomProvider, unregisterCustomProvider } = await import('../../../src/llm/providers/ai-sdk/provider-map');
+    registerCustomProvider(provider, (options) => (modelId: string) => ({
+      specificationVersion: 'v3', provider, modelId, supportedUrls: {},
+      doGenerate: async (call: any) => {
+        const body = JSON.stringify({ messages: call.prompt, inferenceConfig: { maxTokens: call.maxOutputTokens }, random_seed: call.seed });
+        written.push(body);
+        await options!.fetch!(`${server.url}/chat/completions`, { method: 'POST', body, headers: { authorization } });
+        return { content: [{ type: 'text', text: 'ok' }], finishReason: { unified: 'stop', raw: 'stop' }, usage: { inputTokens: {}, outputTokens: {} }, warnings: [] };
+      },
+    }));
+    try {
+      await ask({ apiKey: 'test', ...config });
+    } finally {
+      unregisterCustomProvider(provider);
+    }
+    return { written: written[0], sent: server.requests[0].rawBody };
+  };
+
+  it.each([
+    ['amazon-bedrock', 'AWS4-HMAC-SHA256 Credential=x'], ['amazon-bedrock', 'Bearer x'], ['my-aws', 'AWS4-HMAC-SHA256 Credential=x'],
+  ])('sends the body that %s wrote, with "%s"', async (provider, authorization) => {
+    const { written, sent } = await askVendor(provider, authorization, {
+      llm: { model: `${provider}/m`, seed: 7, maxTokens: 50 }, reasoningEffort: 'high', toolConfig: { parallel: false },
+    });
+    expect(sent).toBe(written);
+    expect(JSON.parse(sent)).toMatchObject({ inferenceConfig: { maxTokens: 50 }, random_seed: 7 });
+  });
+
+  it('sends a seed and a token limit once, under the name that the vendor has for them', async () => {
+    const { written, sent } = await askVendor('mistral', 'Bearer x', { llm: { model: 'mistral/m', maxTokens: 50 } });
+    expect(JSON.parse(sent)).toEqual(JSON.parse(written));
+  });
+
+  it('says that Claude 5 takes no topP', async () => {
+    process.env.PRAISONAI_BACKEND = 'ai-sdk';
+    try {
+      resetParityNotices();
+      expect(await ask({ llm: { model: 'anthropic/claude-sonnet-5-5', topP: 0.5 }, baseURL: server.url, apiKey: 'test' })).not.toHaveProperty('top_p');
+      expect(unhonouredOptions()).toContain('Agent.llm.topP');
     } finally {
       delete process.env.PRAISONAI_BACKEND;
     }

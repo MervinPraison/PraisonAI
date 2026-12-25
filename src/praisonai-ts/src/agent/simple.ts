@@ -31,7 +31,7 @@ import { hasNoEffect, notYetHonoured, unhonouredFor } from '../utils/parity-noti
 import { Handoff, promptWithHandoffInstructions } from './handoff';
 import { ambientHandoffChain } from './handoff-context';
 import { agentAsTool, type AgentAsTool } from './features/as-tool';
-import { pointAtModel, runWithFallback } from './features/fallback-models';
+import { pointAtModel, runWithFallback, type Home } from './features/fallback-models';
 import { loadNodeOnly } from './features/node-only';
 import type { FileDiff, FileHistory } from '../snapshot/file-history';
 import type { ProjectInstructions, ProjectInstructionsConfig } from './project-instructions';
@@ -46,7 +46,7 @@ import type { RAG, RAGQueryOptions } from '../rag/pipeline';
 import type { ContextPack, RAGResult } from '../rag/models';
 import { Guardrail, GuardrailRetry, expandGuardrails, type GuardrailSettings, type GuardrailConfig, type GuardrailContext, type GuardrailResult } from '../guardrails';
 import { LLMGuardrail } from '../guardrails/llm-guardrail';
-import type { HooksManager, HookEvent, HookHandler } from '../hooks/manager';
+import type { HooksManager, HookEvent, HookHandler, HookOptions } from '../hooks/manager';
 import { ContextManager, type ContextManagerConfig } from '../context/manager';
 import { RulesManager, createSafetyRules, type Rule, type RulesManagerConfig } from '../memory/rules-manager';
 import type { SkillsInput } from '../skills';
@@ -73,6 +73,7 @@ import {
   type ResolvedKnowledge,
 } from './features/knowledge-input';
 import type { ConfiguredKnowledge } from './features/knowledge-store';
+import type { EmbeddingOptions } from '../llm/embeddings';
 import { resolveLearnConfig, type LearnConfig } from './features/learn';
 import { resolveModelInput, type AgentModelInput } from './features/model-input';
 import { isAISDKModelObject } from '../llm/providers/ai-sdk/model-object-types';
@@ -108,7 +109,7 @@ import {
 import {
   doomLoopMessage,
   DoomLoopTracker,
-  isAutoApprovedByLevel,
+  levelApproves,
   resolveAutonomy,
   type AutonomyConfig,
 } from './features/autonomy';
@@ -450,12 +451,11 @@ export interface SimpleAgentConfig {
    */
   reflection?: boolean | string | Record<string, unknown>;
   /**
-   * `{ instructionFiles: true }` puts the instruction files of the project
-   * (`AGENTS.md`, `CLAUDE.md`, `.praisonai/rules/*.md`, ...) in the system
-   * prompt, on Node; `{ files, charBudget, workspacePath }` says which, and does
-   * so too. `PRAISONAI_INSTRUCTION_FILES=true` does it for every agent without
-   * `rules: false`. Python always does it: here an app has to ask, because the
-   * files cost tokens and may be private.
+   * On Node, the instruction files of the project (`AGENTS.md`, `CLAUDE.md`,
+   * `.praisonai/rules/*.md`, ...) are put in the system prompt when there are any.
+   * `false`, `{ instructionFiles: false }` or the environment variable
+   * `PRAISONAI_INSTRUCTION_FILES=false` leaves them out;
+   * `{ files, charBudget, workspacePath }` says which files, and how much of them.
    * Output rules are set here too: `true` enables the built-in safety rules, or
    * pass Rule[], a RulesManagerConfig or a RulesManager. Blocking rules throw.
    * Python parity: rules (Optional[Union[bool, 'RulesConfig']]).
@@ -512,7 +512,9 @@ export interface SimpleAgentConfig {
   /**
    * Lifecycle hooks: a HooksManager, `{ event: handler }` or a list of
    * `{ event, handler }`. When each event fires, and what a handler may change,
-   * is described on {@link HookEvent}. A `pre_` handler returning null blocks.
+   * is described on {@link HookEvent}. A `pre_` handler returning null blocks. One
+   * that throws is skipped with a warning, unless it was given with
+   * `blockOnFailure: true`: `[{ event: 'pre_tool_call', handler, blockOnFailure: true }]`.
    * Python parity: hooks (Optional[Union[List[Any], Dict[str, Any], 'HooksConfig']]).
    */
   hooks?: AgentHooksInput;
@@ -630,7 +632,7 @@ export type AgentGuardrailInput = boolean | AgentGuardrailEntry | AgentGuardrail
 /** Hooks as accepted by {@link SimpleAgentConfig.hooks}. */
 export type AgentHooksInput =
   | HooksManager
-  | Array<{ event: HookEvent | PythonHookEvent; handler: HookHandler }>
+  | Array<{ event: HookEvent | PythonHookEvent; handler: HookHandler } & HookOptions>
   | Partial<Record<HookEvent | PythonHookEvent, HookHandler | HookHandler[]>>
   | HooksConfig;
 
@@ -956,7 +958,9 @@ function wrapFetchWithBodyExtras(
         const url = String(input?.url ?? input);
         // The Responses API has other names for the same fields.
         const toResponses = /\/responses(?:\?|$)/.test(url);
-        if (parsed && (toResponses || Array.isArray(parsed.messages))) {
+        // A body that AWS has signed must stay as it is.
+        const signed = /^AWS4-/.test(new Headers(init.headers).get('authorization') ?? '');
+        if (parsed && !signed && (toResponses || Array.isArray(parsed.messages))) {
           const fields = extras(parsed.model);
           const isOpenAI = isOpenAIHost(url);
           const body = toResponses
@@ -1108,13 +1112,14 @@ export class Agent {
    */
   private _lastResult: string | null = null;
   private dbAdapter?: DbAdapter;
-  private sessionId: string;
+  // Made when first read: Cloudflare Workers allow no random values while a module loads, and an agent may be made there.
+  private _sessionId?: string;
+  private _runId?: string;
   /** Given a `sessionId` and no `db`: the conversation is kept in files. */
   /** `'say'`: kept in files without being asked to, so the user is told where. */
   private _sessionFiles: boolean | 'say';
   /** Set when no name was given. It differs in every process, so nothing saved may depend on it. */
   private _generatedName?: string;
-  private runId: string;
   private readonly attribution: boolean;
   /** No `runId` was given: each recorded turn is a run of its own. */
   private _ownRunId: boolean;
@@ -1158,6 +1163,8 @@ export class Agent {
   private _plainFetch?: typeof fetch;
   /** The caller's `fetch`, without the headers of `auth`. */
   private _ownFetch?: typeof fetch;
+  /** Set while the agent asks another provider than the one its key and address are for. */
+  private declare _home?: Home;
   /** True when the outgoing fetch is wrapped so body extras (seed, reasoning_effort) can be injected. */
   private _fetchWrapped: boolean = false;
   /** Whether the caller chose the model explicitly (AgentTeam only overrides an implicit default). */
@@ -1369,9 +1376,11 @@ export class Agent {
     this.maxToolCallsPerTurn = config.maxToolCallsPerTurn ?? 10;
     this._budget = resolveBudget(this.name, config.maxBudget, config.onBudgetExceeded ?? 'stop');
     this.dbAdapter = config.db;
-    this.sessionId = config.sessionId || this.generateSessionId();
-    this._sessionFiles = !!config.sessionId && !config.db && (config.autoPersist === undefined ? 'say' : true);
-    this.runId = config.runId || randomUUID();
+    // JavaScript may pass a number, and 0 is one.
+    const sessionId = String(config.sessionId ?? '');
+    this._sessionId = sessionId || undefined;
+    this._sessionFiles = !!sessionId && !config.db && (config.autoPersist === undefined ? 'say' : true);
+    this._runId = config.runId || undefined;
     this.attribution = config.attribution ?? false;
     this._ownRunId = !config.runId;
     this.historyLimit = config.historyLimit ?? 100;
@@ -1445,6 +1454,11 @@ export class Agent {
     this.initialiseParityOptions(config);
     registerScopedAgent(this);
   }
+
+  private get sessionId(): string { return this._sessionId ??= this.generateSessionId(); }
+  private set sessionId(id: string) { this._sessionId = id; }
+  private get runId(): string { return this._runId ??= randomUUID(); }
+  private set runId(id: string) { this._runId = id; }
 
   private ids(): { agentId: string; runId: string; sessionId: string } {
     return { agentId: this.name, runId: this.runId, sessionId: this.sessionId };
@@ -1607,6 +1621,10 @@ export class Agent {
       hasNoEffect('Agent', 'attribution', 'This model object makes its own requests, so it has to send the headers itself.');
     }
 
+    if (this._modelObject && this._baseURL && !config.runtime) {
+      hasNoEffect('Agent', 'baseURL', "The model object asks its own server. Give it the address: openai('gpt-6-luna', { baseURL }).");
+    }
+
     // Where does this run? Resolved before anything else is built so a
     // contradiction fails at the call site, with the parameter name the caller
     // actually wanted, instead of surfacing later as tools mysteriously
@@ -1706,23 +1724,20 @@ export class Agent {
 
   /** Extra JSON body fields for OpenAI-compatible requests (see wrapFetchWithBodyExtras). */
   private requestExtras(model = this.llm): Record<string, unknown> {
-    // Anthropic's own API rejects a request that carries OpenAI's field names;
-    // of these fields it only knows max_tokens.
-    if (this._useAISDKBackend && parseModelString(this.llm).providerId === 'anthropic') {
-      return this.defaultMaxTokens === undefined ? {} : { max_tokens: this.defaultMaxTokens };
-    }
+    // These refuse OpenAI's field names, and Bedrock signs the body as it is.
+    if (this._useAISDKBackend && /^(anthropic|claude|amazon-bedrock|bedrock|aws)$/.test(parseModelString(this.llm).providerId)) return {};
     const extras: Record<string, unknown> = {};
     // Most agents set none of it, and this is asked for each request.
     if (!this._llmConfig && !this._toolConfig && this.reasoningEffort === undefined && this.defaultMaxTokens === undefined
       && currentTurnSeed(this) === undefined) return extras;
     const bare = model.split('/').pop() ?? model;
     const nimReasoning = nvidiaNimReasoningKwargs(this.llm, this.reasoningEffort);
-    const { seed, reasoningEffort, ...sampling } = this.modelSettings();
+    const { reasoningEffort, ...sampling } = this.modelSettings();
     if (nimReasoning) extras.chat_template_kwargs = nimReasoning;
-    // The AI SDK writes the sampling settings into the request itself.
+    // The other clients write the sampling settings, the seed and the token limit themselves, in the vendor's words.
     const more = this._useAISDKBackend ? {} : { ...this._llmConfig, ...sampling };
-    Object.assign(extras, openaiSettings(model, { ...more, seed, reasoningEffort }));
-    if (this.defaultMaxTokens !== undefined) {
+    Object.assign(extras, openaiSettings(model, { ...more, reasoningEffort }));
+    if (this.defaultMaxTokens !== undefined && !this._useAISDKBackend) {
       if (/^(gpt-5|gpt-6|o1|o3|o4)(?:$|[.-])/i.test(bare)) {
         extras.max_completion_tokens = this.defaultMaxTokens;
       } else {
@@ -1836,7 +1851,14 @@ export class Agent {
   }
 
   private attachKnowledge(knowledge: SimpleAgentConfig['knowledge']): void {
-    const resolved = resolveKnowledgeInput(knowledge);
+    // The texts go to the server this agent talks to, not to another one that the environment has a key for.
+    const resolved = resolveKnowledgeInput(knowledge, {
+      embeddings: (own) => this.embeddingSettings(own),
+      ask: async (prompt, model) => {
+        await this.ensureAuthCredentials();
+        return this.completeOnce([{ role: 'user', content: prompt }], { model });
+      },
+    });
     if (!resolved) return;
     this.knowledge = resolved.store;
     this._knowledgeInput = resolved;
@@ -1884,22 +1906,7 @@ export class Agent {
       } else if (entry instanceof Guardrail) {
         this.guardrails.push(entry);
       } else if (typeof entry === 'function') {
-        const fn = entry;
-        this.guardrails.push(new Guardrail({
-          name: fn.name || `guardrail_${i + 1}`,
-          onFail,
-          check: async (content, ctx) => {
-            const result = await fn(content, ctx);
-            if (typeof result === 'boolean') return { status: result ? 'passed' : 'failed' };
-            if (Array.isArray(result)) {
-              const [ok, value] = result;
-              return ok
-                ? { status: 'passed', modifiedContent: typeof value === 'string' ? value : undefined }
-                : { status: 'failed', message: typeof value === 'string' ? value : undefined };
-            }
-            return result;
-          },
-        }));
+        this.guardrails.push(new Guardrail({ name: entry.name || `guardrail_${i + 1}`, onFail, check: entry as GuardrailConfig['check'] }));
       } else {
         this.guardrails.push(new Guardrail(entry as GuardrailConfig));
       }
@@ -1942,7 +1949,7 @@ export class Agent {
 
   private attachRules(rules: SimpleAgentConfig['rules']): void {
     // `null`: no instruction files. `undefined`: read them on the first turn.
-    this._projectInstructions = rules !== false && getEnv('PRAISONAI_INSTRUCTION_FILES') === 'true' ? undefined : null;
+    this._projectInstructions = rules === false || /^(false|0|no|off)$/i.test(getEnv('PRAISONAI_INSTRUCTION_FILES') ?? '') ? null : undefined;
     if (rules === undefined || rules === false) return;
     if (rules instanceof RulesManager) { this.rules = rules; return; }
     if (rules === true) { this.rules = new RulesManager({ rules: createSafetyRules() }); return; }
@@ -2407,7 +2414,7 @@ export class Agent {
   /** Python parity: a session id alone keeps the conversation (`_init_session_store`). */
   private async openSessionFiles(): Promise<void> {
     if (!this._sessionFiles || this.dbAdapter || !(this.autoRestore || this.autoPersist)) return;
-    this.dbAdapter = (await import('../session/file-store')).sessionFiles(this._sessionFiles === 'say');
+    this.dbAdapter = (await import('../session/file-store')).sessionFiles(this._sessionFiles === 'say', this.autoPersist);
   }
 
   /**
@@ -2440,7 +2447,8 @@ export class Agent {
         Logger.debug(`Restored ${history.length} messages from session ${this.sessionId}`);
       }
     } catch (error) {
-      Logger.warnAlways(`Agent ${this.name}: the saved chat ${this.sessionId} could not be read. Until it can, replies are given without it; the next try is made with the next turn:`, error);
+      // Said once, not with every try, until it could be read.
+      if (!saved) Logger.warnAlways(`Agent ${this.name}: the saved chat ${this.sessionId} could not be read. Until it can, replies are given without it; the next try is made with the next turn:`, error);
       // dbInitialized: setHistory() was called meanwhile, so there is nothing left to restore.
       if (!this.dbInitialized) this._savedUnrestored ??= new Set();
       return;
@@ -2579,8 +2587,8 @@ export class Agent {
   }
 
   /** Ask this agent's approval manager about a tool call; its autonomy level may answer. */
-  private approveCall(call: { id: string; name: string; args: Record<string, any> }, signal?: AbortSignal, turn?: ToolTurn) {
-    const approved = this._autonomyConfig?.enabled && isAutoApprovedByLevel(this._autonomyConfig.level, call.name);
+  private async approveCall(call: { id: string; name: string; args: Record<string, any> }, signal?: AbortSignal, turn?: ToolTurn) {
+    const approved = this._autonomyConfig?.enabled && await levelApproves(this._autonomyConfig.level, call);
     return askApproval(this.approvalManager!, this, call, signal, { approved, owner: turn?.owner });
   }
 
@@ -2611,7 +2619,7 @@ export class Agent {
       ? this.executeHandoff(handoff, args, turn, signal)
       : this.callToolFunction(fn, args, signal, callId);
     const placed = this._toolPlace
-      ? () => this._toolPlace!.runTool(name, args, local)
+      ? () => this._toolPlace!.runTool(name, args, local, toolObjects.get(fn))
       : local;
     if (!this._toolConfig) return placed();
     return executeWithToolConfig(this._toolConfig, name, placed, (ms) => wait(ms, signal), signal);
@@ -2699,7 +2707,8 @@ export class Agent {
           throw (signal as any).reason ?? error;
         }
         await Logger.error(`Error executing tool ${name}: ${error?.message ?? error}`, error);
-        const failure = `Error: ${error.message || 'Unknown error'}`;
+        // A tool can throw anything, also a text or nothing at all.
+        const failure = `Error: ${String(error?.message || (typeof error !== 'object' && error) || 'Unknown error')}`;
         // Malformed JSON or a non-object args value throws before the normal
         // tool_call emission. Announce it here (with empty args, since none
         // could be parsed) so this failure result still has a matching
@@ -2921,8 +2930,7 @@ export class Agent {
     // describe the job should not have to repeat them as a prompt.
     const [task, turnOptions] = readPromptParts(this.resolveStartPrompt(prompt), options);
     const run = async () => {
-      if (this._autonomyConfig?.snapshot) await this.saveFiles();
-      return this.startRun(task, previousResult, onToken, signal, onEvent, turnOptions);
+      return this.savingFiles(() => this.startRun(task, previousResult, onToken, signal, onEvent, turnOptions));
     };
     // The events of a cached run are gone, and a task or a handoff is not part of this conversation.
     if (!this.cache || onEvent || runScopeOf(options)) return run();
@@ -3035,15 +3043,15 @@ export class Agent {
       throw new Error("Autonomy must be enabled to use runAutonomous(). Create the agent with autonomy: true, 'full_auto' or { ... }.");
     }
     const { runAutonomousLoop } = await import('./autonomous-run');
-    if (this._autonomyConfig.snapshot) await this.saveFiles(); // once, so that one run is one undo
-    return Logger.duringRun(this.outputOf().logs, () => runAutonomousLoop(this.runHost(), prompt, options, this.runInternals()));
+    return this.savingFiles(() => // once, so that one run is one undo
+      Logger.duringRun(this.outputOf().logs, () => runAutonomousLoop(this.runHost(), prompt, options, this.runInternals())));
   }
 
   /**
    * Work on a task until an independent judge finds `goal` met (Python's
    * `run_goal_async`), at most `maxTurns` turns. Called again for the same goal,
    * a run that stopped earlier goes on; with `db` and a `sessionId` also in
-   * another process.
+   * another process, unless `autoPersist` is false.
    *
    * @example
    * const result = await agent.runGoal('Write the release notes', 'notes.md covers every change', {
@@ -3053,7 +3061,7 @@ export class Agent {
   async runGoal(task: string, goal: string, options: RunGoalOptions = {}): Promise<AutonomyResult> {
     const { memoryGoalStore, runGoalLoop, sessionGoalStore } = await import('../goal/loop');
     await this.openSessionFiles();
-    this._goalStore ??= this.dbAdapter ? sessionGoalStore(this.dbAdapter, this.sessionId) : memoryGoalStore();
+    this._goalStore ??= this.dbAdapter && this.autoPersist ? sessionGoalStore(this.dbAdapter, this.sessionId) : memoryGoalStore();
     return Logger.duringRun(this.outputOf().logs, () => runGoalLoop(this.runHost(), task, goal, options, { ...this.runInternals(), store: this._goalStore }));
   }
 
@@ -3428,7 +3436,12 @@ export class Agent {
       return response.content ?? '';
     }
     const { resolveBackend } = await import('../llm/backend-resolver');
-    const resolved = await resolveBackend(model, { attribution: this.attribution ? this.ids() : undefined });
+    // The agent's own key and server serve another model of its own provider as well.
+    const own = !this._modelObject && (this._apiKey !== undefined || this._baseURL) && parsed.providerId === parseModelString(this.llm).providerId;
+    const resolved = await resolveBackend(model, {
+      attribution: this.attribution ? this.ids() : undefined,
+      ...(own && { config: { ...(this._apiKey !== undefined && { apiKey: this._apiKey }), ...(this._baseURL && { baseUrl: this._baseURL }), ...(this._plainFetch && { fetch: this._plainFetch }) } }),
+    });
     const provider = hookedModel(this, model, tracedProvider(this.meteredProvider(this.withoutOwnRetries(resolved.provider), model)));
     if (opts.schema) {
       const structured = await provider.generateObject({
@@ -4375,8 +4388,7 @@ export class Agent {
       wake();
     };
 
-    const run = (this._autonomyConfig?.snapshot ? this.saveFiles() : Promise.resolve())
-      .then(() => this.runRecorded(prompt, opts?.previousResult, onToken, controller.signal, onEvent, opts))
+    const run = this.savingFiles(() => this.runRecorded(prompt, opts?.previousResult, onToken, controller.signal, onEvent, opts))
       .then((text) => ({ text } as { text: string }))
       .catch((error) => ({
         error: error instanceof Error ? error : new Error(String(error)),
@@ -4510,8 +4522,7 @@ export class Agent {
     // into the prompt before the model sees it, so a different chained context
     // is a different call and must miss the cache.
     const run = async () => {
-      if (this._autonomyConfig?.snapshot) await this.saveFiles();
-      return this.runRecorded(prompt, previousResult, undefined, signal, undefined, options);
+      return this.savingFiles(() => this.runRecorded(prompt, previousResult, undefined, signal, undefined, options));
     };
     if (!this.cache) return run();
     return this.fromCache(this.cacheKeyFor(prompt, previousResult, options, scope?.history), run);
@@ -4862,13 +4873,18 @@ export class Agent {
    * ```
    */
   async embed(text: string | string[], options?: { model?: string }): Promise<number[] | number[][]> {
-    const [{ settingsOfAgent }, { embed, embedMany }] = await Promise.all([import('../embeddings'), import('../llm/embeddings')]);
-    await this.ensureAuthCredentials();
-    const settings = settingsOfAgent({
-      provider: this._useAISDKBackend ? parseModelString(this.llm).providerId : 'openai',
-      apiKey: this._apiKey, baseUrl: this._baseURL, fetch: this._plainFetch,
-    }, { model: options?.model });
+    const [settings, { embed, embedMany }] = await Promise.all([this.embeddingSettings({ model: options?.model }), import('../llm/embeddings')]);
     return Array.isArray(text) ? (await embedMany(text, settings)).embeddings : (await embed(text, settings)).embedding;
+  }
+
+  /** `own`, with this agent's key and server where they fit and nothing else is set. */
+  private async embeddingSettings(own: EmbeddingOptions): Promise<EmbeddingOptions> {
+    const [{ settingsOfAgent }, { isNameOnOwnServer }] = await Promise.all([import('../embeddings'), import('../llm/backend-resolver')]);
+    await this.ensureAuthCredentials();
+    return settingsOfAgent({
+      provider: this._useAISDKBackend && !isNameOnOwnServer(this.llm, this._baseURL || undefined) ? parseModelString(this.llm).providerId : 'openai',
+      apiKey: this._apiKey, baseUrl: this._baseURL, fetch: this._plainFetch,
+    }, own);
   }
 
   /**
@@ -4880,7 +4896,8 @@ export class Agent {
 
   /**
    * Ask another model from the next request on. The conversation is kept; the
-   * key, the address and the headers are kept only for the same provider.
+   * key, the address and the headers are used only for the provider they were
+   * given for, also when the agent comes back to it.
    * Python parity: `Agent.switch_model`.
    */
   switchModel(newModel: string): void {
@@ -4896,9 +4913,17 @@ export class Agent {
     return (this._fileHistory ??= new FileHistory(undefined, snapshotDir));
   }
 
-  private async saveFiles(): Promise<void> {
-    await this.fileHistory().then((files) => files?.begin()).catch((error) =>
-      Logger.warnAlways(`Agent ${this.name}: the files could not be saved, so this run cannot be undone: ${error?.message ?? error}`));
+  /** A run between the two states of the files that {@link undo} compares. */
+  private async savingFiles<T>(run: () => Promise<T>): Promise<T> {
+    if (!this._autonomyConfig?.snapshot) return run();
+    const failed = (error: any) => void Logger.warnAlways(`Agent ${this.name}: the files could not be saved, so this run cannot be undone: ${error?.message ?? error}`);
+    const files = await this.fileHistory().catch(failed);
+    const saved = await files?.begin().catch(failed);
+    try {
+      return await run();
+    } finally {
+      if (files && saved) await files.end(saved).catch(failed);
+    }
   }
 
   private async fileChange<T>(run: (files: FileHistory) => Promise<T>, otherwise: T): Promise<T> {
@@ -4913,15 +4938,18 @@ export class Agent {
   }
 
   /**
-   * Put the project's files back as they were before the last run. False when
-   * there is no run to take back. Needs `autonomy: { snapshot: true }` and git;
-   * files that `.gitignore` names are left alone. Python parity: `Agent.undo`.
+   * Take back what changed in the project's files during the last run, also when
+   * somebody else changed it meanwhile. Files that were changed after the run stay
+   * as they are, and a warning names those that the run had changed too. False when
+   * there is no run, or nothing of it could be taken back. Needs
+   * `autonomy: { snapshot: true }` and git; files that `.gitignore` names are left
+   * alone. Python parity: `Agent.undo`, which puts every file back.
    */
   undo(): Promise<boolean> {
     return this.fileChange((files) => files.undo(), false);
   }
 
-  /** Bring back what the last {@link Agent.undo} took away. Python parity: `Agent.redo`. */
+  /** Bring back what the last {@link Agent.undo} took away, except files changed since. Python parity: `Agent.redo`. */
   redo(): Promise<boolean> {
     return this.fileChange((files) => files.redo(), false);
   }

@@ -7,6 +7,7 @@ import { Agent } from '../../../src/agent/simple';
 import { AutoRagAgent } from '../../../src/protocols';
 import { RAG, RetrievalPolicy, type RetrievedText } from '../../../src/rag';
 import { KnowledgeBase } from '../../../src/knowledge/rag';
+import { createRAGPipeline, createSimpleRAGPipeline } from '../../../src/knowledge/rag-pipeline';
 import { Knowledge } from '../../../src/knowledge/knowledge';
 import { createMemoryVectorStore } from '../../../src/integrations/vector';
 import { createCrossEncoderReranker } from '../../../src/knowledge/reranker';
@@ -65,6 +66,21 @@ describe('RAG', () => {
     const llm = jest.fn();
     expect(await new RAG({ knowledge: await shop(), llm }).query('zebra')).toMatchObject({ answer: 'No relevant information found.', citations: [] });
     expect(llm).not.toHaveBeenCalled();
+  });
+
+  it('names retrieve() when no model has a key, and retrieve() works without one', async () => {
+    for (const name of ['OPENAI_API_KEY', 'OPENAI_BASE_URL', 'ANTHROPIC_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_API_KEY']) delete process.env[name];
+    for (const options of [{}, { llm: 'gpt-4o-mini' }, { config: { model: 'anthropic/claude-sonnet-5-6' } }]) {
+      const rag = new RAG({ knowledge: await shop(), ...options });
+      await expect(rag.query('refunds')).rejects.toThrow(/retrieve\(\)/);
+      await expect(rag.query('refunds')).rejects.toThrow(/API_KEY/);
+      await expect(rag.stream('refunds').next()).rejects.toThrow(/retrieve\(\)/);
+      expect((await rag.retrieve('refunds')).citations.map((c) => c.text)).toEqual(['Refunds need a receipt.', 'Refunds take 5 days.']);
+    }
+    const late = new RAG({ knowledge: await shop() });
+    await expect(late.query('refunds')).rejects.toThrow(/llm/);
+    await model('Five days.');
+    expect((await late.query('refunds')).answer).toBe('Five days.');
   });
 
   it('throws the error of the model', async () => {
@@ -284,5 +300,31 @@ describe('an agent with knowledge', () => {
   it('does not show keys', () => {
     const agent = agentWith({ vectorStore: { provider: 'qdrant', apiKey: 'secret-key' }, embedderConfig: { apiKey: 'secret-key' } });
     expect(JSON.stringify(agent.getKnowledge())).not.toContain('secret-key');
+  });
+});
+
+describe('RAGPipeline', () => {
+  it('without embeddings it finds by the words of the question', async () => {
+    const rag = createSimpleRAGPipeline();
+    await rag.ingestMany([
+      { content: 'Refunds take 14 days', metadata: { source: 'p.md', lang: 'en' } },
+      { content: 'My dog is called Rex', metadata: { lang: 'en' } },
+      { content: 'The office is closed in August. No dog is there.', metadata: { lang: 'de' } },
+    ]);
+    const texts = async (query: string, options?: object) => (await rag.retrieve(query, options)).map((r) => r.content);
+    expect(await texts('dog called Rex', { topK: 1 })).toEqual(['My dog is called Rex']);
+    expect(await texts('zebra')).toEqual([]);
+    expect(await texts('dog', { filter: { lang: 'de' } })).toEqual(['The office is closed in August. No dog is there.']);
+    expect((await rag.retrieve('refunds'))[0]).toMatchObject({ source: 'p.md', score: expect.any(Number) });
+    expect(await rag.augment('refunds')).toBe('[1] Refunds take 14 days');
+    await rag.clear();
+    expect(await texts('dog')).toEqual([]);
+  });
+
+  it('keeps to the filter with the store in memory, before it cuts to topK', async () => {
+    const rag = createRAGPipeline({ embedder: async (text) => [text.length, 1] });
+    for (const lang of ['en', 'en', 'en', 'de']) await rag.ingest('dog', { lang });
+    expect((await rag.retrieve('dog', { topK: 1, filter: { lang: 'de' } })).map((r) => r.metadata?.lang)).toEqual(['de']);
+    expect(await rag.retrieve('dog')).toHaveLength(4);
   });
 });

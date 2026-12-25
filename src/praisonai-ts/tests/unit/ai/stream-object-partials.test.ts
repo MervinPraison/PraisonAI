@@ -57,3 +57,21 @@ it('streamObject() counts tokens under the documented names', async () => {
   for await (const _ of result.partialObjectStream); // to its end, where onFinish is called
   expect(onFinish).toHaveBeenCalledWith(expect.objectContaining({ usage: expect.objectContaining(counts) }));
 });
+
+it.each([true, false])('take a plain JSON Schema (strict: %s)', async (strict) => {
+  const plain = { type: 'object', properties: { story: { type: 'string' } }, ...(strict ? { required: ['story'], additionalProperties: false } : {}) };
+  const sent: any[] = [];
+  const answer = { type: 'message', id: 'm', role: 'assistant', content: [{ type: 'output_text', text: '{"story":"x"}', annotations: [] }] };
+  const { openai } = await import('@ai-sdk/openai').then(({ createOpenAI }) => ({ openai: createOpenAI({
+    apiKey: 'k',
+    fetch: async (_url, init) => {
+      sent.push(JSON.parse(String(init!.body)));
+      return Response.json({ id: 'r', created_at: 1, model: 'gpt-4o-mini', output: [answer], usage: { input_tokens: 1, output_tokens: 1 } });
+    },
+  }) }));
+  await expect(generateObject({ model: openai('gpt-4o-mini') as any, schema: plain, prompt: 'hi' })).resolves.toMatchObject({ object: { story: 'x' } });
+  // OpenAI refuses `strict: true` with a schema that is not.
+  expect(sent[0].text.format).toMatchObject({ type: 'json_schema', schema: plain, strict });
+  const streamed = await streamObject({ model: model(), schema: plain, prompt: 'hi', onPartialObject: () => {} });
+  await expect(streamed.object).resolves.toEqual({ story: 'Once upon' });
+});

@@ -1,4 +1,6 @@
 /** Every MCP client of this SDK against servers made with the official MCP SDK. */
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { createMCP } from '../../src/ai/mcp';
@@ -128,6 +130,86 @@ describe('MCPClient', () => {
   });
 });
 
+describe('over a WebSocket', () => {
+  const at = (base: string) => base.replace('http', 'ws') + '/ws';
+  const open = (serverUrl: string, extra: object = {}) => track(new MCPClient({ serverUrl, transport: 'websocket', ...extra }));
+
+  it.each([undefined, 'required', 'unknown'] as const)('MCPClient, MCP and createMCP connect to a server whose subprotocol is %s', async subprotocol => {
+    const { base, sockets } = await serve({ subprotocol });
+    const client = open(at(base));
+    await client.connect();
+    expect(client.getSession()).toMatchObject({ connected: true, serverInfo: { name: 'official', capabilities: { tools: {} } } });
+    expect((await client.callTool('add', { a: 2, b: 3 })).content[0].text).toBe('5');
+    const mcp = track(new MCP(at(base)));
+    await mcp.initialize();
+    expect(await byName(mcp).add.run({ a: 1, b: 2 })).toBe('3');
+    const created = track(await createMCP({ transport: { type: 'websocket', url: at(base) } }));
+    expect(await (await created.tools()).add.execute({ a: 1, b: 1 })).toMatchObject({ content: [{ text: '2' }] });
+    expect(sockets.size).toBe(3);
+    await client.disconnect();
+    await expect(new Promise(resolve => setTimeout(() => resolve(sockets.size), 50))).resolves.toBe(2);
+  });
+
+  it('sends the key and headers', async () => {
+    const { base, requests } = await serve({ token: 'dummy' });
+    await expect(open(at(base)).connect()).rejects.toThrow('401');
+    requests.length = 0;
+    const tokens = { tokens: async () => ({ access_token: 'dummy', token_type: 'bearer' }) } as any;
+    for (const config of [{ apiKey: 'dummy' }, { headers: { Authorization: 'Bearer dummy' } }, { authProvider: { getAccessToken: async () => 'dummy' } }, { authProvider: tokens }]) {
+      const client = open(at(base), { ...config, headers: { 'X-Team': 'a', ...(config as any).headers } });
+      expect((await client.callTool('add', { a: 1, b: 2 })).content[0].text).toBe('3');
+      expect(JSON.stringify(client)).not.toContain('dummy');
+    }
+    const mcp = track(new MCP(at(base), { headers: { Authorization: 'Bearer dummy', 'X-Team': 'a' } }));
+    await mcp.initialize();
+    expect(requests.map(({ headers }) => [headers.authorization, headers['x-team']])).toEqual(Array(5).fill(['Bearer dummy', 'a']));
+    await expect(open(at(base), { oauth: true }).connect()).rejects.toThrow('cannot sign in');
+  });
+
+  it('stays up after a frame it cannot read, stops waiting in time, and tells the server', async () => {
+    const cancelled = jest.fn();
+    const { base, sockets } = await serve({ setup: server => {
+      server.registerTool('slow', {}, ({ signal }: any) => new Promise(() => { signal.addEventListener('abort', cancelled); }));
+    } });
+    const client = open(at(base), { requestTimeout: 150 });
+    await client.connect();
+    for (const socket of sockets) for (const odd of ['not json', 'null', '7', '{"id":1}']) socket.send(odd);
+    await expect(client.callTool('slow')).rejects.toThrow(/timed out/i);
+    const controller = new AbortController();
+    const call = client.callTool('slow', {}, { signal: controller.signal });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    controller.abort();
+    await expect(call).rejects.toThrow(/abort/i);
+    expect((await client.callTool('add', { a: 1, b: 2 })).content[0].text).toBe('3');
+    expect(cancelled).toHaveBeenCalledTimes(2);
+  });
+
+  it('fails the calls of a connection that is lost, and connects again for the next', async () => {
+    const { base, sockets } = await serve({ setup: server => { server.registerTool('slow', {}, () => new Promise(() => {})); } });
+    const client = open(at(base));
+    const mcp = track(new MCP(at(base)));
+    await Promise.all([client.connect(), mcp.initialize()]);
+    const calls = [client.callTool('slow'), byName(mcp).slow.run()].map(call => call.catch(error => error.message));
+    await new Promise(resolve => setTimeout(resolve, 20));
+    sockets.forEach(socket => socket.terminate());
+    for (const message of await Promise.all(calls)) expect(message).toMatch(/closed/i);
+    expect((await client.callTool('add', { a: 1, b: 2 })).content[0].text).toBe('3');
+    expect(await byName(mcp).add.run({ a: 1, b: 2 })).toBe('3');
+  });
+});
+
+it.each(['websocket', 'sse', 'http'] as const)('stops waiting for a server that accepts the connection and says nothing, over %s', async transport => {
+  const silent = createServer((req, res) => { if (req.method === 'GET') res.writeHead(200, { 'content-type': 'text/event-stream' }).write(': hello\n\n'); });
+  silent.on('upgrade', (_req, socket) => socket.resume().on('end', () => socket.end()));
+  await new Promise<void>(resolve => silent.listen(0, '127.0.0.1', resolve));
+  cleanups.push(() => new Promise<void>(resolve => { silent.close(() => resolve()); silent.closeAllConnections(); }));
+  const address = `${transport === 'websocket' ? 'ws' : 'http'}://127.0.0.1:${(silent.address() as AddressInfo).port}/${transport}`;
+  const closed = new Promise(resolve => silent.on('connection', socket => socket.on('close', resolve)));
+  await expect(track(new MCPClient({ serverUrl: address, transport, timeout: 150 })).connect()).rejects.toThrow(/timed out/i);
+  await closed;
+  await expect(track(new MCP(address, { timeout: 150 })).initialize()).rejects.toThrow(/timed out/i);
+});
+
 describe('MCP', () => {
   it('starts a local server from a command line, with the variables it is given', async () => {
     process.env.GAP_FAKE_SECRET = 'not for the server';
@@ -242,14 +324,12 @@ it('gives a call more time as long as the server reports progress', async () => 
   expect(await (await created.tools()).steps.execute({})).toMatchObject({ content: [{ text: 'done' }] });
 });
 
-it('createMCP reports errors that belong to no call, and refuses what WebSocket cannot do', async () => {
+it('createMCP reports errors that belong to no call', async () => {
   const { base } = await serve();
   const onUncaughtError = jest.fn();
   const client = await createMCP({ transport: { type: 'http', url: `${base}/mcp` }, onUncaughtError });
   await client.close();
   expect(onUncaughtError).not.toHaveBeenCalled();
-  await expect(createMCP({ transport: { type: 'websocket', url: 'ws://127.0.0.1:1', headers: { A: 'b' } } }))
-    .rejects.toThrow('cannot send headers');
 });
 
 it('splits a command line as a shell does', () => {

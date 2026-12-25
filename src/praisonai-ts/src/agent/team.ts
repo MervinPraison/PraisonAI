@@ -974,14 +974,15 @@ export class AgentTeam extends TeamState {
       await followModel(this.contextManager, ...(this.agents.length > 0 ? this.agents.map((member) => member.getModel()) : ['default']));
       // After the last task nobody reads it.
       const isRead = this.tasks.some(({ status }) => status === 'not started');
+      let kept = result;
       if (agent && isRead && this.contextManager.requestLimits().summarize) {
         const { summarizeAnswers } = await import('./features/conversation-summary');
-        await summarizeAnswers(this.contextManager, this.contextRunOffset, [prompt, result], agent, run.signal);
+        kept = await summarizeAnswers(this.contextManager, this.contextRunOffset, prompt, result, agent, run.signal);
         throwIfCancelled(run.signal);
       }
       const answers = this.contextManager.getByRole('assistant');
       this.contextManager.add(prompt, 'user', { metadata: { task: entry.name } });
-      if (result) answers.push(this.contextManager.add(result, 'assistant', { metadata: { task: entry.name, agent: agentName } }));
+      if (result) answers.push(this.contextManager.add(kept, 'assistant', { metadata: { task: entry.name, agent: agentName } }));
       this.noteLostAnswers(this.contextManager, answers, isRead);
     }
 
@@ -1195,11 +1196,15 @@ export class AgentTeam extends TeamState {
   private noteLostAnswers(manager: ContextManager, answers: readonly ContextItem[], isRead: boolean): void {
     const kept = new Set(manager.getByRole('assistant').map(({ id }) => id));
     const isLost = ({ id }: ContextItem) => !kept.has(id);
-    const lost = answers.slice(this.contextRunOffset).filter(isLost).map(({ metadata }) => `'${metadata?.task ?? 'summary'}'`);
+    const lost = answers.slice(this.contextRunOffset).filter(isLost);
     this.contextRunOffset -= answers.slice(0, this.contextRunOffset).filter(isLost).length;
     if (lost.length === 0 || !isRead) return;
-    const { maxTokens, reservedTokens } = manager.getBudget();
-    void Logger.warnAlways(`AgentTeam: the shared context holds ${maxTokens - reservedTokens} tokens and is full, so later tasks do not get the answer of ${lost.join(', ')}. Raise context.maxTokens, or use context: 'summarize'`);
+    const { maxTokens, reservedTokens, usedTokens } = manager.getBudget();
+    const needed = lost.reduce((sum, { tokens }) => sum + tokens, usedTokens);
+    // The room kept free grows with a small limit, up to 1,000.
+    const enough = Math.ceil((needed + Math.max(reservedTokens, Math.min(1000, needed))) / 100) * 100;
+    const names = lost.map(({ metadata }) => `'${metadata?.task ?? 'summary'}'`).join(', ');
+    void Logger.warnAlways(`AgentTeam: the shared context holds ${Math.max(0, maxTokens - reservedTokens)} tokens and is full, so later tasks do not get the answer of ${names}. Raise context.maxTokens (now ${maxTokens}) to ${enough} or more${manager.requestLimits().summarize ? '' : ", or use context: 'summarize'"}`);
   }
 
   /**

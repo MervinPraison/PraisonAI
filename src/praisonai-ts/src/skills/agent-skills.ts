@@ -93,13 +93,14 @@ function readSkillFile(skill: Skill, file: string): string {
   return text;
 }
 
-const INTERPRETERS: Record<string, string> = {
+/** Read on use: a web page that only imports this file has no `process`. */
+const interpreters = (): Record<string, string> => ({
   '.py': process.platform === 'win32' ? 'python' : 'python3',
   '.sh': 'bash',
   '.js': process.execPath,
   '.mjs': process.execPath,
   '.cjs': process.execPath,
-};
+});
 
 function skillTools(skills: Skill[], withScripts: boolean) {
   const find = (name: string): Skill => {
@@ -135,7 +136,7 @@ function skillTools(skills: Skill[], withScripts: boolean) {
       if (!skill.path) throw new Error(`The skill "${skill_name}" has no scripts`);
       const script = resolveWorkspacePath(skill.path, script_path);
       if (!fs.statSync(script, { throwIfNoEntry: false })?.isFile()) throw new Error(`Script not found in the skill "${skill_name}": ${script_path}`);
-      const interpreter = INTERPRETERS[path.extname(script).toLowerCase()];
+      const interpreter = interpreters()[path.extname(script).toLowerCase()];
       const given = args.trim() ? splitCommand(args, buildChildEnv()) : [];
       const seconds = Math.min(600, timeout > 0 ? timeout : 60);
       const [program, ...rest] = [...(interpreter ? [interpreter] : []), script, ...given];

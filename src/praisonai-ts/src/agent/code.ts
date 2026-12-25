@@ -127,7 +127,8 @@ const DEFAULT_CODE_CONFIG: ResolvedCodeConfig = {
   timeout: 30,
   allowedLanguages: ['python'],
   maxOutputLength: 10000,
-  workingDirectory: process.cwd(),
+  // Read when an agent is made: a web page that only imports this file has no `process`.
+  get workingDirectory() { return process.cwd(); },
   environment: {},
 };
 
@@ -403,14 +404,14 @@ export function createCodeAgent(config: CodeAgentConfig = {}): CodeAgent {
 // ============================================================================
 
 /** Interpreter command used for each language by `createSubprocessExecutor`. */
-const SUBPROCESS_INTERPRETERS: Record<string, { command: string; args: string[] }> = {
+const subprocessInterpreters = (): Record<string, { command: string; args: string[] }> => ({
   python: { command: process.env.PRAISONAI_PYTHON ?? 'python3', args: ['-c'] },
   python3: { command: process.env.PRAISONAI_PYTHON ?? 'python3', args: ['-c'] },
   javascript: { command: process.execPath, args: ['-e'] },
   node: { command: process.execPath, args: ['-e'] },
   bash: { command: 'bash', args: ['-c'] },
   sh: { command: 'sh', args: ['-c'] },
-};
+});
 
 /**
  * Build an out-of-process code executor for {@link CodeConfig.executor}.
@@ -436,7 +437,7 @@ const SUBPROCESS_INTERPRETERS: Record<string, { command: string; args: string[] 
  * ```
  */
 export function createSubprocessExecutor(
-  interpreters: Record<string, { command: string; args: string[] }> = SUBPROCESS_INTERPRETERS,
+  interpreters: Record<string, { command: string; args: string[] }> = subprocessInterpreters(),
 ): CodeExecutor {
   return async (code, language, context) => {
     const startTime = Date.now();

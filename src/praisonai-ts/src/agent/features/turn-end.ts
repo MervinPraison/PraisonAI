@@ -43,7 +43,7 @@ function untilEnded<T>(turn: Promise<T>, signal: AbortSignal): Promise<T> {
     const stop = () => {
       timer = setTimeout(() => {
         // What the turn left behind may still fail because of it.
-        if (typeof signal.reason === 'object' && signal.reason !== null) expectAbort(signal.reason);
+        expectAbort(signal.reason);
         reject(cancelledOr(undefined, signal));
       }, GRACE_MS);
     };

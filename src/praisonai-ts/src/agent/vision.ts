@@ -151,6 +151,7 @@ Provide detailed and accurate descriptions.`;
       name: this.name,
       instructions: this.buildSystemPrompt(),
       llm: mediaModel(options.model || this.llm, this.connection, { maxTokens }),
+      rules: false,
       verbose: this.verbose,
     });
     const pictures = await Promise.all(images.map(image => toImagePart(image, options.detail ?? detail)));

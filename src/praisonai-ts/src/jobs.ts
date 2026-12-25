@@ -448,7 +448,7 @@ export class BackgroundRunner {
    * `updateProgress()`; or `args`, when they are given.
    */
   submit<T, A extends unknown[]>(fn: (...args: A) => T | Promise<T>, options: BackgroundTaskOptions<T> & { args: A }): BackgroundTask<T>;
-  submit<T>(fn: (task: BackgroundTask<T>) => T | Promise<T>, options?: BackgroundTaskOptions<T>): BackgroundTask<T>;
+  submit<T>(fn: (task: BackgroundTask<any>) => T | Promise<T>, options?: BackgroundTaskOptions<T>): BackgroundTask<T>;
   submit<T>(fn: (...args: any[]) => T | Promise<T>, options: BackgroundTaskOptions<T> & { args?: unknown[] } = {}): BackgroundTask<T> {
     if (typeof fn !== 'function') throw new TypeError('BackgroundRunner.submit() takes a function. For an agent, use submitAgent(agent, prompt).');
     const { args, name = fn.name || 'task', onComplete, onProgress } = options;

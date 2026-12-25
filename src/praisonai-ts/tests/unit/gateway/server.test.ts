@@ -3,7 +3,7 @@ import { createHmac } from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import WebSocket from 'ws';
+import WebSocket, { WebSocketServer } from 'ws';
 import { Agent, Bot } from '../../../src/index';
 import { GatewayClient } from '../../../src/gateway/client';
 import { WebSocketGateway } from '../../../src/gateway/server';
@@ -200,4 +200,196 @@ it('refuses a message it cannot read, and stays up', async () => {
   expect((await raw(gateway.url, {}, { type: 'hello', agent_id: odd }, hello)).frames[0]).toEqual({ type: 'error', message: 'Invalid message' });
   expect((await raw(gateway.url, {}, hello, { type: odd })).frames[1]).toEqual({ type: 'error', message: 'Invalid message' });
   expect(await (await connect()).send('hi')).toBe('heard hi');
+});
+
+describe('what must not wait for ever', () => {
+  /** A gateway of one agent that answers with the length of the message, and the connections it has seen. */
+  const plain = async (options: any = {}, chat = async (message: string) => `got ${message.length}`) => {
+    gateway = new WebSocketGateway({ port: 0, agents: { helper: { name: 'helper', chat } }, ...options });
+    await gateway.start();
+    let connections = 0;
+    const onConnection = (gateway as any).onConnection.bind(gateway);
+    (gateway as any).onConnection = (...args: unknown[]) => (connections++, onConnection(...args));
+    return () => connections;
+  };
+  const dropAll = () => [...(gateway as any).clients].forEach((client: any) => client.socket.terminate());
+  /** A server that is not our gateway. */
+  const fake = async (onFrame: (socket: WebSocket, frame: any) => void, options: any = {}) => {
+    const server = new WebSocketServer({ port: 0, host: '127.0.0.1', ...options });
+    await new Promise((resolve) => server.once('listening', resolve));
+    server.on('connection', (socket) => {
+      socket.on('error', () => undefined);
+      socket.on('message', (data) => onFrame(socket, JSON.parse(String(data))));
+    });
+    fakes.push(server);
+    return { server, url: `ws://127.0.0.1:${(server.address() as any).port}/ws` };
+  };
+  const fakes: WebSocketServer[] = [];
+  const greet = (socket: WebSocket) => socket.send(JSON.stringify({ type: 'hello_ok', session_id: 's', cursor: 0 }));
+  afterEach(() => fakes.splice(0).forEach((server) => {
+    server.clients.forEach((socket) => socket.terminate());
+    server.close();
+  }));
+
+  it.each(['/stop', 'stop', ' /STOP ', '/stop all', '/cancel'])('answers %p, and streams the next answer', async (word) => {
+    gateway = new WebSocketGateway({ port: 0, agents: { helper: makeAgent() } });
+    await gateway.start();
+    const client = await connect();
+    expect(await client.send(word)).toBe('Nothing was running.');
+    const tokens: string[] = [];
+    expect(await client.send('one two', (token) => tokens.push(token))).toBe('heard one two');
+    expect(tokens.join('')).toBe('heard one two');
+  });
+
+  it("'/stop' cancels the running answer, and '/stop all' also what waits", async () => {
+    model.setScript([{ hang: true }, { hang: true }]);
+    gateway = new WebSocketGateway({ port: 0, agents: [makeAgent()] });
+    await gateway.start();
+    const client = await connect();
+    const send = (text: string) => client.send(text).catch((error) => error.message);
+    const first = send('one');
+    await model.waitForRequests(1);
+    expect([await send('/stop'), await first]).toEqual(['Stopped.', 'Cancelled.']);
+    const waiting = [send('two'), send('three'), send('four')];
+    await model.waitForRequests(2);
+    expect(await send('/stop all')).toBe('Stopped.');
+    expect(await Promise.all(waiting)).toEqual(['Cancelled.', 'Cancelled.', 'Cancelled.']);
+    expect(model.requests).toHaveLength(2);
+  });
+
+  it('settles a stop that the gateway answers without its request_id, as Python does', async () => {
+    const { url } = await fake((socket, frame) => {
+      if (frame.type === 'hello') greet(socket);
+      if (frame.content === '/stop all') socket.send(JSON.stringify({ type: 'aborted', session_id: 's', turn_aborted: true, pending_cancelled: 1 }));
+    });
+    const client = await connect({ url });
+    const running = client.send('one');
+    const waiting = client.send('two');
+    expect(await Promise.all([client.send('/stop all'), waiting.catch((error) => error.message)])).toEqual(['Stopped.', 'Cancelled.']);
+    // The final frame of the running answer is still to come.
+    expect(await Promise.race([running.catch(() => 'settled'), new Promise((resolve) => setTimeout(resolve, 20, 'waits'))])).toBe('waits');
+    client.close();
+    await expect(running).rejects.toThrow('closed');
+  });
+
+  it('refuses a message over the limit of the gateway at once, also one that was sent while it was away', async () => {
+    const connections = await plain({ maxPayload: 2000 });
+    const client = await connect();
+    await expect(client.send('x'.repeat(2000))).rejects.toThrow(/too long for the gateway: \d+ bytes, and it takes 2000/);
+    await expect(client.send('é'.repeat(1000))).rejects.toThrow('too long');
+    expect(await client.send('small')).toBe('got 5');
+    expect(connections()).toBe(1);
+    dropAll();
+    await until(() => !client.isConnected);
+    const answers = [client.send('x'.repeat(2000)).catch((error) => error.message), client.send('later')];
+    expect(await Promise.all(answers)).toEqual([expect.stringContaining('too long'), 'got 5']);
+    expect(connections()).toBe(2);
+  });
+
+  it('refuses the longest message when a server that gave no limit closes with 1009', async () => {
+    const { url } = await fake((socket, frame) => {
+      if (frame.type === 'hello') greet(socket);
+      else if (frame.content !== 'short') socket.close(1009);
+      else socket.send(JSON.stringify({ type: 'response', status: 'final', content: 'fine', outcome: { status: 'ok' }, request_id: frame.request_id }));
+    });
+    const client = await connect({ url });
+    await expect(client.send('a longer message')).rejects.toThrow('too long');
+    expect(await client.send('short')).toBe('fine');
+  });
+
+  it('stops, and says why, when another client continues the session', async () => {
+    let end = (_answer: string) => {}; // An answer that never came would leave the gateway's async store on for later files.
+    const connections = await plain({}, () => new Promise<string>((resolve) => { end = resolve; }));
+    const paused: unknown[] = [];
+    const first = await connect({ sessionId: 'shared', onReconnectPaused: (...reason: unknown[]) => paused.push(reason) });
+    const answer = first.send('hello');
+    const second = await connect({ sessionId: 'shared' });
+    await expect(answer).rejects.toMatchObject({ name: 'GatewayConnectError', code: 'session_continued_elsewhere' });
+    await expect(first.send('again')).rejects.toThrow('Another client continued this session');
+    expect(paused).toEqual([['session_continued_elsewhere', 'do_not_retry']]);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect([first.isConnected, second.isConnected, connections()]).toEqual([false, true, 2]);
+    await first.connect(); // Asked for, so it takes the session back.
+    await until(() => !second.isConnected);
+    expect(first.isConnected).toBe(true);
+    end('late');
+  });
+
+  it('gives a client that takes a session over no pieces of the answer that was running', async () => {
+    let release = () => {};
+    model.setScript([{ text: 'old answer', waitFor: new Promise<void>((resolve) => (release = resolve)) }, { text: 'new answer' }]);
+    gateway = new WebSocketGateway({ port: 0, agents: [makeAgent()] });
+    await gateway.start();
+    const first = await connect({ sessionId: 'shared' });
+    const old = first.send('one').catch((error) => error.code);
+    await model.waitForRequests(1);
+    const second = await connect({ sessionId: 'shared' });
+    const tokens: string[] = [];
+    const answer = second.send('two', (token) => tokens.push(token));
+    await until(() => [...(gateway as any).sessions.values()][0].queue.length);
+    release();
+    expect([await old, await answer, tokens.join('')]).toEqual(['session_continued_elsewhere', 'new answer', 'new answer']);
+  });
+
+  it('without reconnect, refuses what is sent after the connection was lost, until connect()', async () => {
+    await plain();
+    const client = await connect({ reconnect: false });
+    dropAll();
+    await until(() => !client.isConnected);
+    await expect(client.send('hi')).rejects.toThrow('The connection to the gateway was lost.');
+    await client.connect();
+    expect(await client.send('hi')).toBe('got 2');
+  });
+
+  it('waits longer each time when the gateway drops it right after the greeting', async () => {
+    const greetings: number[] = [];
+    const { url } = await fake((socket) => (greetings.push(Date.now()), greet(socket), socket.close(1011)));
+    const random = jest.spyOn(Math, 'random').mockReturnValue(0); // 250 ms, then 500 ms
+    await connect({ url });
+    await until(() => greetings.length === 3);
+    random.mockRestore();
+    expect(greetings[2] - greetings[1]).toBeGreaterThan(400);
+  });
+
+  it('ignores a frame it cannot read', async () => {
+    const { url } = await fake((socket, frame) => {
+      if (frame.type === 'hello') return greet(socket);
+      ['not json', 'null', '7'].forEach((odd) => socket.send(odd));
+      socket.send(JSON.stringify({ type: 'response', status: 'final', content: 'fine', outcome: { status: 'ok' }, request_id: frame.request_id }));
+    });
+    expect(await (await connect({ url })).send('hi')).toBe('fine');
+  });
+
+  it('close() ends a connect() that has no answer yet', async () => {
+    let asked = 0;
+    const { server, url } = await fake(() => asked++);
+    const client = new GatewayClient({ url, agentId: 'helper' });
+    const connecting = client.connect().catch((error) => error.message);
+    await until(() => asked);
+    client.close();
+    expect(await connecting).toContain('closed');
+    await until(() => server.clients.size === 0);
+    expect(client.isConnected).toBe(false);
+  });
+
+  it('gives a client that was away every answer, also more than it may lag behind', async () => {
+    const big = 'y'.repeat(5 * 1024 * 1024);
+    let release = () => {};
+    const waited = new Promise<void>((resolve) => (release = resolve));
+    const connections = await plain({}, async () => (await waited, big));
+    const client = await connect();
+    const answers = ['one', 'two', 'three'].map((text) => client.send(text));
+    await until(() => [...(gateway as any).sessions.values()][0].queue.length === 2);
+    dropAll();
+    await until(() => !client.isConnected);
+    release();
+    expect((await Promise.all(answers)).map((text) => text.length)).toEqual([big.length, big.length, big.length]);
+    expect(connections()).toBe(2);
+  });
+
+  it('answers a message of a client that is in no session with its request_id', async () => {
+    await plain();
+    const { frames } = await raw(gateway.url, {}, { type: 'message', content: 'hi', request_id: 'r1' }, { type: 'ping' });
+    expect(frames[0]).toEqual({ type: 'error', message: 'Not joined to any session', request_id: 'r1' });
+  });
 });

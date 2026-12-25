@@ -26,16 +26,27 @@ export interface RunOptions extends ExtrasOptions {
 
 const TEXT_KEYS = ['name', 'instructions', 'role', 'goal', 'backstory'] as const;
 
+function parseAgentFile(file: string): any {
+  const text = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
+  if (!/\.json$/i.test(file) && !/^\s*\{/.test(text)) return parseYamlDocument(text);
+  try {
+    return JSON.parse(text);
+  } catch {
+    // What the parser says quotes the text, which may hold a key.
+    throw new Error(`${file} is not valid JSON`);
+  }
+}
+
 /** The agent that a YAML or JSON file describes: those keys, `llm` or `model`, and `tools`. */
 function readAgentFile(file: string) {
   if (!fs.existsSync(file)) throw new Error(`Agent file not found: ${file}`);
-  const data = parseYamlDocument(fs.readFileSync(file, 'utf8'));
+  const data = parseAgentFile(file);
   if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error(`${file} does not describe an agent`);
   const known = [...TEXT_KEYS, 'llm', 'model', 'tools'] as string[];
   const unknown = Object.keys(data).filter((key) => !known.includes(key));
   if (unknown.length > 0) throw new Error(`${file}: unknown key ${unknown.join(', ')}. An agent file has ${known.join(', ')}.`);
   const texts: Partial<Record<(typeof TEXT_KEYS)[number], string>> = {};
-  for (const key of TEXT_KEYS) if (data[key] !== undefined) texts[key] = String(data[key]);
+  for (const key of TEXT_KEYS) if (data[key] != null) texts[key] = String(data[key]);
   if (!texts.instructions && !texts.role && !texts.goal) throw new Error(`${file} needs instructions, or a role and a goal`);
   const tools = [data.tools ?? []].flat().map(String).join(',');
   return { texts, model: (data.model ?? data.llm) as string | undefined, tools };
@@ -101,7 +112,8 @@ export async function execute(args: string[], options: RunOptions): Promise<void
         },
         {
           duration_ms: duration,
-          model: config.model
+          // An agent file may give a block with a key in it: only the name is printed.
+          model: typeof config.model === 'string' ? config.model : agent['llm']
         }
       ));
     } else {

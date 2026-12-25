@@ -3,6 +3,9 @@
  * program that never imported `praisonai/compute`: from `praisonai/core`,
  * `praisonai/mobile`, or a bundle that dropped the unused exports.
  */
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import { Agent } from '../../../src/agent/simple';
 import { ApprovalManager, setApprovalManager } from '../../../src/ai/tool-approval';
 import { approvalDecision, setApprovalBackend, type ApprovalBackendRequest } from '../../../src/approval/backends';
@@ -76,6 +79,76 @@ describe('a place chosen by name, without importing compute', () => {
       expect(asked).toHaveLength(1);
     } finally {
       setApprovalManager(new ApprovalManager());
+      await server.close();
+    }
+  });
+});
+
+/** A `docker` command that writes down its arguments and runs what it is given here, with IN_BOX set. */
+describe('docker, through a stand-in for its command', () => {
+  const before = process.env.PATH;
+  let dir: string;
+  const calls = () => fs.readFileSync(path.join(dir, 'log'), 'utf8').trim().split('\n');
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'docker-stand-in-'));
+    fs.writeFileSync(path.join(dir, 'docker'), `#!/bin/sh
+printf '%s\\n' "$(printf '%s ' "$@" | tr '\\n' ' ')" >> '${dir}/log'
+case "$1" in
+  run) echo box1;;
+  info) echo 24;;
+  exec) shift 4; cd '${dir}'; IN_BOX=1 exec "$@";;
+esac
+`, { mode: 0o755 });
+    process.env.PATH = `${dir}${path.delimiter}${before}`;
+  });
+  afterEach(() => {
+    process.env.PATH = before;
+    setApprovalManager(new ApprovalManager());
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it.each([
+    ['nothing', undefined, '--cpus 1 --memory 512m --network none --pids-limit 128'],
+    ['memory', { memoryMb: 256 }, '--cpus 1 --memory 256m --network none --pids-limit 128'],
+    ['cpu', { cpu_percent: 50, memory_mb: null }, '--cpus 0.5 --memory 512m --network none --pids-limit 128'],
+    ['network', { networkEnabled: true }, '--cpus 1 --memory 512m --pids-limit 128'],
+  ])('a sandbox keeps the other limits when one is set: %s', async (_name, resourceLimits, flags) => {
+    const agent = new Agent({ instructions: 'x', verbose: false, sandbox: { sandboxType: 'docker', ...(resourceLimits && { resourceLimits }) } } as any);
+    expect(await agent.executeCode('echo $IN_BOX', { language: 'bash' })).toMatchObject({ success: true, stdout: '1\n' });
+    expect(calls().find((call) => call.startsWith('run'))).toContain(` -w /workspace ${flags} python:`);
+  });
+
+  it('execute_command runs in the container, and nowhere when there is none', async () => {
+    const server = await startModelServer();
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const yes = new ApprovalManager();
+    yes.onApprovalRequest(async () => true);
+    setApprovalManager(yes);
+    const run = async (args: object, tools: object = { toolsets: ['shell'] }) => {
+      server.setScript([{ tools: [{ name: 'execute_command', args }] }, { text: 'done' }]);
+      const agent = new Agent({ instructions: 'x', llm: 'gpt-4o-mini', apiKey: 'k', baseURL: server.url, verbose: false, stream: false, toolsRunOn: 'docker', ...tools } as any);
+      await agent.chat('go');
+      await (agent.getToolPlace() as unknown as Place).shutdown();
+      return String(server.requests[server.requests.length - 1].toolMessages[0].content);
+    };
+    try {
+      expect(JSON.parse(await run({ command: 'echo box=$IN_BOX' }))).toMatchObject({ stdout: 'box=1\n', exit_code: 0, success: true, ran_on: 'docker' });
+      fs.mkdirSync(path.join(dir, 'sub dir'));
+      expect(JSON.parse(await run({ command: "pwd; echo 'it''s'; exit 3", cwd: 'sub dir' })))
+        .toMatchObject({ stdout: `${fs.realpathSync(dir)}/sub dir\nits\n`, exit_code: 3, success: false });
+      expect(warn).not.toHaveBeenCalled();
+
+      // A tool of your own with that name is still your function.
+      const own = tool({ name: 'execute_command', description: 'x', parameters: { type: 'object', properties: {} }, execute: () => 'mine' } as any);
+      expect(await run({}, { tools: [own] })).toBe('mine');
+
+      fs.writeFileSync(path.join(dir, 'docker'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+      const told = await run({ command: `touch '${dir}/made'` });
+      expect(told).toMatch(/not available/);
+      expect(fs.existsSync(path.join(dir, 'made'))).toBe(false);
+    } finally {
+      warn.mockRestore();
       await server.close();
     }
   });

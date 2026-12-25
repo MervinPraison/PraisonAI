@@ -1,5 +1,6 @@
 import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
+import { timerDelay } from './timers';
 
 /** Progress from the server starts the time limit of a call again. Servers report it only to a client that listens. */
 export const moreTimeOnProgress = { onprogress: () => undefined, resetTimeoutOnProgress: true };
@@ -51,6 +52,23 @@ export function createToolDiscoveryClient(
   return client;
 }
 
+/** Connect within `timeout` ms. The SDK limits only the first request, not the wait for the connection before it. */
+export async function connectWithin(client: Client, transport: Parameters<Client['connect']>[0], timeout = 60_000): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      // As the SDK reports a request that timed out.
+      reject(Object.assign(new Error(`MCP error -32001: Request timed out. The server did not answer within ${timeout} ms.`), { code: -32001 }));
+      transport.close().catch(() => {});
+    }, timerDelay(timeout));
+  });
+  try {
+    await Promise.race([client.connect(transport, { timeout }), late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** Let close interrupt both connection setup and tool discovery. */
 export async function discoverMcpTools(
   client: Client, transport: Parameters<Client['connect']>[0], signal: AbortSignal, connectTimeout?: number,
@@ -62,7 +80,7 @@ export async function discoverMcpTools(
     signal.addEventListener('abort', cancel, { once: true });
   });
   try {
-    await Promise.race([client.connect(transport, { timeout: connectTimeout }), closed]);
+    await Promise.race([connectWithin(client, transport, connectTimeout), closed]);
     signal.throwIfAborted();
     return await Promise.race([client.listTools(), closed]);
   } finally {
