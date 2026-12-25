@@ -242,10 +242,15 @@ def _user_rules(flag_rules: Optional[dict] = None) -> Callable[[], dict]:
             try:  # own resolver: the shared one keeps the folder it was first used in
                 with warnings.catch_warnings():  # commands that use the config show its warnings
                     warnings.simplefilter("ignore")
-                    return _layer_flag_rules(ConfigResolver(folder, skip=skip).resolve(), flag_rules) or {}
+                    resolver = ConfigResolver(folder, skip=skip)
+                    rules = _layer_flag_rules(resolver.resolve(), flag_rules) or {}
             except Exception as e:  # noqa: BLE001 -- commands that need no config still run
                 if not skip:
                     logger.warning("No permission rules read from the config file that could not be loaded: %s", e)
+                continue
+            for source, problem in resolver.unread.items():
+                logger.warning("No permission rules read from %s, which could not be loaded: %s", source, problem)
+            return rules
         return dict(flag_rules or {})
 
     return load

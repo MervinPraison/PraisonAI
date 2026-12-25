@@ -253,6 +253,37 @@ def test_a_malformed_config_is_reported_and_flags_still_apply(tmp_path, caplog, 
     assert "could not be loaded" in caplog.text
 
 
+@pytest.mark.parametrize("source", ["home", "work", "PRAISONAI_CONFIG", "PRAISONAI_CONFIG_CONTENT"])
+def test_a_config_with_a_syntax_error_is_named_once(tmp_path, monkeypatch, caplog, source):
+    text = "permissions:\n  read:*.txt: deny\n key: [\n"
+    if source == "PRAISONAI_CONFIG_CONTENT":
+        name = source
+        monkeypatch.setenv(source, text)
+    else:
+        path = tmp_path / source / ".praisonai/config.yaml"
+        if source == "PRAISONAI_CONFIG":
+            path = tmp_path / "other.yaml"
+            monkeypatch.setenv(source, str(path))
+        path.write_text(text)
+        name = str(path)
+    apply_user_permissions({"write:*": "deny"})
+    assert get_user_permissions() == {"write:*": "deny"}
+    assert [r.getMessage().split(":", 1)[0] for r in caplog.records if name in r.getMessage()] == [
+        f"No permission rules read from {name}, which could not be loaded"]
+    assert "line 2" in caplog.text or "line 3" in caplog.text
+    assert "*.txt" not in caplog.text
+
+
+@pytest.mark.parametrize("command", ["run", "batch", "judge"])
+def test_the_help_of_tracker_says_what_an_ask_rule_does(command):
+    from typer.testing import CliRunner
+
+    from praisonai_code.cli.commands.tracker import app
+
+    help_text = " ".join(CliRunner().invoke(app, [command, "--help"]).output.replace("\u2502", " ").split())
+    assert "approved without a question, also those that an" in help_text
+
+
 def test_config_warnings_are_left_to_commands_that_use_the_config(tmp_path, recwarn):
     (tmp_path / "home/.praisonai/config.yaml").write_text("unknown_key: 1\n")
     apply_user_permissions()
