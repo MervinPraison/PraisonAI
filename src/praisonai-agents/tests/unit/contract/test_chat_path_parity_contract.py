@@ -194,7 +194,7 @@ def test_output_guardrail_rewrites_or_warns_on_stream(stub, mode, route, as_obje
 
 @pytest.mark.parametrize("as_object", [False, True], ids=["function", "object"])
 @pytest.mark.parametrize("entry", ["start", "astart"])
-@pytest.mark.parametrize("route", ["native", "litellm"])
+@pytest.mark.parametrize("route", ["openai_client", "litellm_chat"])
 def test_an_emptied_answer_completes_the_task(stub, route, entry, as_object):
     """The guardrail approved it: no second model call, and dependent tasks run."""
     from praisonaiagents import AgentTeam, Task
@@ -214,7 +214,7 @@ def test_direct_task_distinguishes_empty_model_output_and_approved_rewrite(stub,
     from praisonaiagents import AgentTeam, Task
 
     guard = _OutputGuard(lambda text: "") if rewritten else None
-    agent = _agent("native", stub, guardrails=guard)
+    agent = _agent("openai_client", stub, guardrails=guard)
     if not rewritten:
         async def empty_async(*args, **kwargs):
             return ""
@@ -242,7 +242,7 @@ def test_direct_task_distinguishes_empty_model_output_and_approved_rewrite(stub,
 
 def test_an_empty_model_answer_still_fails_the_task(stub):
     from praisonaiagents import AgentTeam, Task
-    agent = _agent("native", stub, guardrails=lambda output: (True, output))
+    agent = _agent("openai_client", stub, guardrails=lambda output: (True, output))
     agent.chat = lambda *args, **kwargs: ""
     task = Task(description="a", expected_output="b", agent=agent, max_retries=1)
     AgentTeam(agents=[agent], tasks=[task], output="silent").start()

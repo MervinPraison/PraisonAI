@@ -358,6 +358,22 @@ def test_start_timeout_keeps_an_answer_rewritten_as_the_time_ends(server, route,
 
 
 @routes
+def test_start_timeout_keeps_an_answer_that_begins_like_the_notice(server, route):
+    answer = "Task interrupted: timeout is what the log says."
+
+    def check(text):
+        agent._turn_token().deadline = time.monotonic() - 1
+        assert agent._turn_token().is_set()
+        time.sleep(TOOL_LIMIT)
+        return True, answer
+
+    agent = make(server, route, autonomy={"mode": "caller"})
+    agent._guardrail_fn = GuardrailChain([_Guard(check)])
+    result = agent.start("go", timeout=TOOL_LIMIT)
+    assert (result.success, result.output) == (True, answer)
+
+
+@routes
 def test_start_timeout_is_not_hidden_by_a_guardrail_that_empties(server, route):
     agent = make(server, route, autonomy={"mode": "caller"})
     agent._guardrail_fn = GuardrailChain([_Guard(lambda text: (True, ""))])

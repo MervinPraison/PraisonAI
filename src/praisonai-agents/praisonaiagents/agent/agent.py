@@ -6271,16 +6271,18 @@ Answer:"""
 
     def _validate_with_guardrail(self, response_text):
         """Validate response with guardrail. Returns (success, result, error)."""
-        if not self._guardrail_fn:
-            return True, response_text, None
-
         from .tool_execution import _active_turn_cancel
         turn = _active_turn_cancel.get()
         if turn is not None and turn[0] is not self:
             turn = None
-        if (turn and getattr(turn[1], "_observed", False) is True
-                and response_text == f"Task interrupted: {turn[1].reason or 'user'}"):
+        notice = getattr(turn[1], "notice", None) if turn else None
+        if notice is not None and response_text == notice:
             # The notice of a stopped turn is no answer: rewritten, it would pass for one.
+            if len(turn) > 2:
+                turn[2]["notice"] = notice
+            return True, response_text, None
+
+        if not self._guardrail_fn:
             return True, response_text, None
 
         from ..main import TaskOutput

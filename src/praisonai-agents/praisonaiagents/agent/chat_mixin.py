@@ -95,15 +95,15 @@ def _cut_by_limit(turns, agent, outcome):
     turn = _last_turn(turns, agent)
     return bool(turn and turn["timed_out"]) and (
         isinstance(outcome, InterruptedError) or not (outcome or _emptied(turn, outcome))
-        or str(outcome).startswith("Task interrupted: timeout"))
+        or turn["notice"] is not None)
 
 
 def _raise_if_cut(turns, agent, reply):
     """Return ``reply``, or raise ``InterruptedError`` if a limit or a cancel cut ``agent``'s turn."""
     turn = _last_turn(turns, agent)
-    cancelled = turn and turn["cancelled"] and str(reply).startswith("Task interrupted: ")
-    if cancelled or _cut_by_limit(turns, agent, reply):
-        raise InterruptedError(str(reply or "Task interrupted: timeout"))
+    notice = turn and turn["notice"]
+    if notice or _cut_by_limit(turns, agent, reply):
+        raise InterruptedError(notice or str(reply or "Task interrupted: timeout"))
     return reply
 
 
@@ -297,7 +297,8 @@ def _enter_turn(agent, cancel):
     outer = _active_turn_cancel.get()
     deadline = getattr(cancel, "deadline", None)
     limit = _run_deadline.set(deadline) if isinstance(deadline, (int, float)) else None
-    counters = {"tools": 0, "error": None, "timed_out": False, "cancelled": False, "emptied": False,
+    counters = {"tools": 0, "error": None, "timed_out": False, "emptied": False,
+                "notice": None,  # LiteLLM's reply for a stopped turn, once it gave one
                 "agent": agent,
                 "outer": outer[2] if outer and len(outer) > 2 else None}
     for turns in _turn_counters.get():
@@ -314,7 +315,6 @@ def _exit_turn(agent, ctx_token):
     turn = _active_turn_cancel.get()
     if turn and len(turn) > 2:
         turn[2]["timed_out"] = bool(getattr(turn[1], "timed_out", False))
-        turn[2]["cancelled"] = getattr(turn[1], "_observed", False) is True
     cancel_token, guard_token, limit = ctx_token
     bound = [(_active_turn_cancel, cancel_token), (_turn_loop_guard, guard_token)]
     if limit is not None:
@@ -451,31 +451,43 @@ class _TurnCancelToken:
         self.deadline = deadline
         self._stops = _run_stops.get()
         self.timed_out = False
-        self.stopped = False
+        self._reason = None
+
+    def _observe(self, reason, timed_out=False) -> None:
+        """Keep what stopped the turn first: a cancel stays one when its time runs out too."""
+        with _turns_lock:
+            if not self._observed:
+                self._reason, self.timed_out, self._observed = reason, timed_out, True
 
     def is_set(self) -> bool:
         if self.deadline is not None and time.monotonic() >= self.deadline:
-            self.timed_out = self._observed = True
+            self._observe("timeout", timed_out=True)
             return True
         if any(stop.is_set() for stop in self._stops):
-            self.stopped = self._observed = True
+            reasons = (getattr(s, "reason", None) for s in self._stops if s.is_set())
+            self._observe(next(filter(None, reasons), "run abandoned by caller"))
             return True
         turn_checker = getattr(self._source, "_turn_is_cancelled", None)
         if self._turn_id is not None and callable(turn_checker):
             is_set = bool(turn_checker(self._turn_id))
         else:
             is_set = bool(getattr(self._source, "is_set", lambda: False)())
-        self._observed = self._observed or is_set
+        if is_set:
+            self._observe(getattr(self._source, "reason", None), getattr(self._source, "timed_out", False) is True)
         return is_set
 
     @property
     def reason(self):
-        if self.timed_out or (self.deadline is not None and time.monotonic() >= self.deadline):
+        if self._observed:
+            return self._reason
+        if self.deadline is not None and time.monotonic() >= self.deadline:
             return "timeout"
-        if self.stopped:
-            reasons = (getattr(s, "reason", None) for s in self._stops if s.is_set())
-            return next(filter(None, reasons), "run abandoned by caller")
         return getattr(self._source, "reason", None)
+
+    @property
+    def notice(self) -> Optional[str]:
+        """What LiteLLM replies for this turn once it is stopped, else None."""
+        return f"Task interrupted: {self._reason or 'user'}" if self._observed else None
 
     def check(self) -> None:
         if self.is_set():

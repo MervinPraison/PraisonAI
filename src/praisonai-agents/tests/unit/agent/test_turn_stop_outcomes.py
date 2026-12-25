@@ -526,3 +526,66 @@ def test_the_guardrail_skips_only_the_notice_of_the_stopped_turn(reply, checked)
         assert agent._validate_with_guardrail(reply) == (True, "checked" if checked else reply, None)
     finally:
         _active_turn_cancel.reset(bound)
+
+
+def test_a_cancel_stays_a_cancel_when_the_time_runs_out_before_validation():
+    """The notice names the cancel: the guardrail must know it, and the turn did not time out."""
+    from praisonaiagents.agent.chat_mixin import _TurnCancelToken
+    from praisonaiagents.agent.tool_execution import _active_turn_cancel
+
+    agent = Agent(name="a", instructions="x", guardrails=lambda output: (True, "checked"), output="silent")
+    stop = Token()
+    stop._event.set()
+    turn = _TurnCancelToken(stop, deadline=time.monotonic() + 60)
+    assert turn.is_set()
+    turn.deadline = time.monotonic() - 1
+    assert turn.is_set()
+    assert (turn.reason, turn.timed_out) == ("user", False)
+    bound = _active_turn_cancel.set((agent, turn))
+    try:
+        assert agent._validate_with_guardrail("Task interrupted: user") == (True, "Task interrupted: user", None)
+    finally:
+        _active_turn_cancel.reset(bound)
+
+
+@pytest.mark.parametrize("ended_by", ["cancel", "limit"])
+@pytest.mark.parametrize("mode", ["chat", "achat"])
+@pytest.mark.parametrize("route", ROUTES)
+def test_an_answer_that_begins_like_the_notice_is_kept(server, route, mode, ended_by):
+    """The turn is stopped just after the model answered."""
+    from praisonaiagents.agent.chat_mixin import _achat_or_raise_if_cut, _chat_or_raise_if_cut
+
+    answer, token = "Task interrupted: timeout is what the log says.", Token()
+    agent = make(server, route)
+
+    def stop_now(output):
+        turn = agent._turn_token()
+        if ended_by == "cancel":
+            token._event.set()
+        else:
+            turn.deadline = time.monotonic() - 1
+        assert turn.is_set()
+        return True, answer
+
+    agent._guardrail_fn = stop_now
+    if mode == "chat":
+        assert _chat_or_raise_if_cut(agent, "go", cancel_token=token) == answer
+    else:
+        assert asyncio.run(_achat_or_raise_if_cut(agent, "go", cancel_token=token)) == answer
+
+
+@pytest.mark.parametrize("route", ROUTES)
+def test_a_hook_that_rewrites_the_notice_does_not_make_it_an_answer(server, route):
+    from praisonaiagents.agent.chat_mixin import _chat_or_raise_if_cut
+    from praisonaiagents.hooks import HookEvent, HookRegistry
+
+    hooks = HookRegistry()
+
+    @hooks.on(HookEvent.AFTER_AGENT)
+    def sign(data):
+        data.response = f"Reply: {data.response}"
+
+    agent = make(server, route, hooks=hooks)
+    server.mode = "silent"
+    with pytest.raises(InterruptedError, match="user"):
+        _chat_or_raise_if_cut(agent, "go", cancel_token=Token().later())
