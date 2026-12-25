@@ -114,6 +114,14 @@ def test_a_background_child_can_write_a_lot_after_the_report(tmp_path):
     assert (tmp_path / "written").exists()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell")
+@pytest.mark.parametrize("extra", [0, 1])
+def test_only_output_over_the_cap_is_called_truncated(monkeypatch, extra):
+    monkeypatch.setattr("praisonai_bot.scheduler.executor._MAX_COMMAND_OUTPUT_CHARS", 5)
+    output, code = _command("printf " + "x" * (5 + extra))
+    assert (output, code) == ("xxxxx" + "\n…[output truncated]" * extra, 0)
+
+
 def test_output_is_read_as_it_arrives_and_decoded_as_a_whole():
     read_end, write_end = os.pipe()
     stream = io.TextIOWrapper(os.fdopen(read_end, "rb"), encoding="utf-8")
