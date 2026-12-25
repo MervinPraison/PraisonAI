@@ -6,6 +6,7 @@ gate, agent construction or any LLM call.
 """
 
 import json
+import os
 import types
 
 import pytest
@@ -148,7 +149,8 @@ def test_preview_rejects_unsupported_modes_before_dispatch(env, monkeypatch, tmp
 def test_preview_shows_the_model_of_a_project_env_file(env, monkeypatch, tmp_path):
     from praisonai_code.cli.legacy import env_security
 
-    env.config = _config()
+    for name in ("praisonai_code.cli.configuration.resolver.resolve_config", f"{run_cmd.__name__}.resolve_config"):
+        monkeypatch.setattr(name, lambda *a, **k: _config(model=os.environ.get("PRAISONAI_MODEL")))
     (tmp_path / ".env").write_text("PRAISONAI_MODEL=gpt-4.1-nano\n")
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PRAISONAI_MODEL", "x")  # restored after the test
