@@ -119,7 +119,16 @@ async def test_variation_takes_a_prompt_of_its_own(server, photo):
     assert b"Same cat, at night" in body and b"variation of this image" not in body
 
 
-def test_a_server_that_still_has_dalle2_gets_a_variation_request(server, photo):
-    server.agent(llm="openai/dall-e-2").variation(photo)
+@pytest.mark.parametrize("llm,model", [("openai/dall-e-2", None), (None, "openai/dall-e-2")])
+def test_a_server_that_still_has_dalle2_gets_a_variation_request(server, photo, llm, model):
+    server.agent(llm=llm).variation(photo, **({"model": model} if model else {}))
     (path, body), = server.requests
     assert path == "/v1/images/variations" and PNG in body
+
+
+def test_a_model_for_one_variation_replaces_the_one_of_the_agent(server, photo):
+    server.agent(llm="openai/dall-e-2").variation(
+        photo, model="openai/gpt-image-2.5-flare", response_format="b64_json")
+    (path, body), = server.requests
+    assert path == "/v1/images/edits" and b"gpt-image-2.5-flare" in body
+    assert b"variation of this image" in body and b"response_format" not in body

@@ -412,7 +412,8 @@ class ImageAgent(Agent):
             import litellm
             litellm.telemetry = False
             
-            model_name = self._image_model(DEFAULT_IMAGE_MODEL)
+            # A model given for this call decides the endpoint too
+            model_name = kwargs.pop("model", None) or self._image_model(DEFAULT_IMAGE_MODEL)
             as_edit = not _has_variations_api(model_name)
             if as_edit:
                 _reject_markup(kwargs)
