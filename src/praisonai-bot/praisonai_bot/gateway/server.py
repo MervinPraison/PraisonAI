@@ -10519,7 +10519,10 @@ class WebSocketGateway:
 
         channels_cfg = migrated.get("channels")
         if not channels_cfg:
-            errors.append("Missing required 'channels' section")
+            errors.append(
+                "Missing required 'channels' section (to run without a "
+                "messaging app, add 'channels: {local: {}}' for the terminal)"
+            )
         elif not isinstance(channels_cfg, dict):
             errors.append("'channels' must be a non-empty dictionary")
         else:
