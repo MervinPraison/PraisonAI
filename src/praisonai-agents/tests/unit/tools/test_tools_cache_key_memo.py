@@ -134,3 +134,18 @@ def test_format_tools_still_caches_static_schema(format_tools):
     tools = [Pick()]
     assert format_tools(tools) == format_tools(tools)
     assert definitions == ["pick"]
+
+
+@pytest.mark.parametrize("change", [{"name": "Web Search"}, {"name": "x" * 65}, {"parameters": {"q": {"type": "string"}}}])
+def test_a_tool_that_openai_would_refuse_is_left_out_with_a_warning(change, caplog):
+    """One such definition makes OpenAI refuse the whole request."""
+    from praisonaiagents.tools import BaseTool
+    from praisonaiagents.tools.schema import build_tool_definition
+
+    def make(**attrs):
+        return type("Search", (BaseTool,), {
+            "name": "search", "description": "d", "run": lambda self, q: q, **attrs})()
+
+    assert build_tool_definition(make())["function"]["name"] == "search"
+    assert build_tool_definition(make(**change)) is None
+    assert "is not offered to the model" in caplog.text

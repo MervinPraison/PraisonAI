@@ -20,6 +20,7 @@ import dataclasses
 import enum
 import inspect
 import logging
+import re
 import types
 import weakref
 from typing import Any, Union, Literal, get_origin, get_args, get_type_hints, Callable, Dict, Optional, Set, Tuple
@@ -473,6 +474,18 @@ def _parse_docstring_args(docstring: Optional[str]) -> Dict[str, str]:
     return param_descriptions
 
 
+def _refused_by_openai(function: Any) -> Optional[str]:
+    """Why OpenAI would refuse the whole request over this declared tool, or None."""
+    if not isinstance(function, dict):
+        return None
+    name, parameters = function.get("name"), function.get("parameters")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", str(name)):
+        return "its name may only have letters, digits, '_' and '-', up to 64 of them"
+    if parameters and not (isinstance(parameters, dict) and parameters.get("type") == "object"):
+        return 'its parameters must be a JSON schema with "type": "object"'
+    return None
+
+
 def build_tool_definition(
     func: Callable,
     function_name: Optional[str] = None,
@@ -508,6 +521,10 @@ def build_tool_definition(
     ):
         tool_def = func.get_schema()
         function = tool_def.get("function") if isinstance(tool_def, dict) else None
+        problem = _refused_by_openai(function)
+        if problem:
+            logger.warning("Tool %r is not offered to the model: %s.", getattr(func, "name", None), problem)
+            return None
         if fix_array_items and isinstance(function, dict):
             parameters = fix_array_schemas(function.get("parameters"))
             tool_def = {**tool_def, "function": {**function, "parameters": parameters}}
