@@ -6279,7 +6279,7 @@ Answer:"""
         if turn is not None and turn[0] is not self:
             turn = None
         if (turn and getattr(turn[1], "_observed", False) is True
-                and str(response_text).startswith("Task interrupted: ")):
+                and response_text == f"Task interrupted: {turn[1].reason or 'user'}"):
             # The notice of a stopped turn is no answer: rewritten, it would pass for one.
             return True, response_text, None
 

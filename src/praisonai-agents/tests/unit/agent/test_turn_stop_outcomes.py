@@ -504,3 +504,25 @@ def test_a_cut_fallback_stores_its_prompt_and_steering_once(server, last, how):
     assert started == (["first"] if last == "tools" else [])
     assert len(stored) == 2 and stored[0] == "go" and "focus on cost" in stored[1]
     assert agent.chat_history == []
+
+
+@pytest.mark.parametrize("reply,checked", [
+    ("Task interrupted: user", False),
+    ("Task interrupted: s3cret", True),
+    ("Task interrupted: user, and here is more", True),
+])
+def test_the_guardrail_skips_only_the_notice_of_the_stopped_turn(reply, checked):
+    """A model can write a reply that starts like the notice."""
+    from praisonaiagents.agent.chat_mixin import _TurnCancelToken
+    from praisonaiagents.agent.tool_execution import _active_turn_cancel
+
+    agent = Agent(name="a", instructions="x", guardrails=lambda output: (True, "checked"), output="silent")
+    stop = Token()
+    stop._event.set()
+    turn = _TurnCancelToken(stop)
+    assert turn.is_set()
+    bound = _active_turn_cancel.set((agent, turn, {"emptied": False}))
+    try:
+        assert agent._validate_with_guardrail(reply) == (True, "checked" if checked else reply, None)
+    finally:
+        _active_turn_cancel.reset(bound)
