@@ -1119,6 +1119,27 @@ def _render_probe_results(results: dict, json_output: bool = False) -> bool:
     return all_ok
 
 
+def _run_turn(config, channels, channel, turn, probe_ok, payload, json_output) -> bool:
+    """Run ``--turn``, fill ``payload["turn"]`` and print the text form."""
+    import asyncio
+
+    target = channel or next(iter(channels)) or None
+    error = None
+    if not target:
+        error = "--turn requires at least one configured channel"
+    elif not probe_ok:
+        error = f"channel '{target}' probe failed — cannot run --turn"
+    ok, message = (False, error) if error else asyncio.run(
+        _run_gateway_turn_test(config, target, turn)
+    )
+    payload["turn"] = {"channel": target, "ok": ok, "response": message}
+    if not json_output:
+        if not error:
+            print(f"\nTurn test ({target}): {'OK' if ok else 'FAIL'}")
+        print(message if ok else f"Error: {message}")
+    return ok
+
+
 @app.command("doctor")
 def gateway_doctor(
     config: str = typer.Option("gateway.yaml", "--config", "-c", help="Path to gateway.yaml"),
@@ -1277,24 +1298,25 @@ def gateway_doctor(
                     f"{finding.message}{hint}"
                 )
 
+    findings: dict = {}
+    if gateway_secret_error:
+        findings["gateway_auth_token"] = "weak"
+    if auth_check_error:
+        findings["gateway_auth_token_check_error"] = auth_check_error
+    if config_migration:
+        findings["config_version"] = "out-of-date"
+    if config_version_error:
+        findings["config_version"] = "unsupported"
+        findings["config_version_error"] = config_version_error
+    if fix_report:
+        findings["fix"] = fix_report
+    if config_fix_report:
+        findings["config_fix"] = config_fix_report
+
     channels = _load_channels(config)
 
     if not channels:
-        payload: dict = {"probes": {}}
-        payload["health"] = _health_payload(health_results)
-        if gateway_secret_error:
-            payload["gateway_auth_token"] = "weak"
-        if auth_check_error:
-            payload["gateway_auth_token_check_error"] = auth_check_error
-        if config_migration:
-            payload["config_version"] = "out-of-date"
-        if config_version_error:
-            payload["config_version"] = "unsupported"
-            payload["config_version_error"] = config_version_error
-        if fix_report:
-            payload["fix"] = fix_report
-        if config_fix_report:
-            payload["config_fix"] = config_fix_report
+        payload: dict = {"probes": {}, "health": _health_payload(health_results), **findings}
         if json_output:
             print(json.dumps(payload, indent=2))
         else:
@@ -1318,19 +1340,7 @@ def gateway_doctor(
     }
     if availability:
         payload["secrets"] = availability
-    if gateway_secret_error:
-        payload["gateway_auth_token"] = "weak"
-    if auth_check_error:
-        payload["gateway_auth_token_check_error"] = auth_check_error
-    if config_migration:
-        payload["config_version"] = "out-of-date"
-    if config_version_error:
-        payload["config_version"] = "unsupported"
-        payload["config_version_error"] = config_version_error
-    if fix_report:
-        payload["fix"] = fix_report
-    if config_fix_report:
-        payload["config_fix"] = config_fix_report
+    payload.update(findings)
 
     if not json_output:
         _print_secret_availability(availability)
@@ -1355,38 +1365,10 @@ def gateway_doctor(
             print(json.dumps(payload, indent=2))
         raise typer.Exit(1)
 
-    if turn:
-        target = channel or (next(iter(channels.keys())) if channels else None)
-        if not target:
-            err = "--turn requires at least one configured channel"
-            payload["turn"] = {"channel": None, "ok": False, "response": err}
-            if json_output:
-                print(json.dumps(payload, indent=2))
-            else:
-                print(f"Error: {err}")
-            raise typer.Exit(1)
-        if not turn_gate_ok:
-            err = f"channel '{target}' probe failed — cannot run --turn"
-            payload["turn"] = {"channel": target, "ok": False, "response": err}
-            if json_output:
-                print(json.dumps(payload, indent=2))
-            else:
-                print(f"Error: {err}")
-            raise typer.Exit(1)
-        ok, message = asyncio.run(_run_gateway_turn_test(config, target, turn))
-        payload["turn"] = {"channel": target, "ok": ok, "response": message}
-        if json_output:
-            print(json.dumps(payload, indent=2))
-        else:
-            print(f"\nTurn test ({target}): {'OK' if ok else 'FAIL'}")
-            print(message if ok else f"Error: {message}")
-        if not ok or not all_ok:
-            raise typer.Exit(1)
-        return
-
+    turn_ok = not turn or _run_turn(config, channels, channel, turn, turn_gate_ok, payload, json_output)
     if json_output:
         print(json.dumps(payload, indent=2))
-    if not all_ok:
+    if not turn_ok or not all_ok:
         raise typer.Exit(1)
 
 
@@ -1554,29 +1536,7 @@ def gateway_test(
         failed = failed or not inbound_result.ok
 
     if turn:
-        target = channel or (next(iter(channels.keys())) if channels else None)
-        if not target:
-            err = "--turn requires at least one configured channel"
-            payload["turn"] = {"channel": None, "ok": False, "response": err}
-            if json_output:
-                print(json.dumps(payload, indent=2))
-            else:
-                print(f"Error: {err}")
-            raise typer.Exit(1)
-        if not turn_gate_ok:
-            err = f"channel '{target}' probe failed — cannot run --turn"
-            payload["turn"] = {"channel": target, "ok": False, "response": err}
-            if json_output:
-                print(json.dumps(payload, indent=2))
-            else:
-                print(f"Error: {err}")
-            raise typer.Exit(1)
-        ok, message = asyncio.run(_run_gateway_turn_test(config, target, turn))
-        payload["turn"] = {"channel": target, "ok": ok, "response": message}
-        if not json_output:
-            print(f"\nTurn test ({target}): {'OK' if ok else 'FAIL'}")
-            print(message if ok else f"Error: {message}")
-        failed = failed or not ok
+        failed = not _run_turn(config, channels, channel, turn, turn_gate_ok, payload, json_output) or failed
 
     if json_output:
         print(json.dumps(payload, indent=2))
