@@ -343,7 +343,7 @@ class IgnoreMatcher:
         
         A rule in .praisonignore wins over one in .gitignore. A .gitignore that
         only keeps the whole directory out of git ("*") says nothing about its
-        files, so it does not count.
+        files, so that rule does not count; its other rules do.
         
         Args:
             directory: Directory to search
@@ -358,10 +358,9 @@ class IgnoreMatcher:
                     rules = cls(patterns=f.read().splitlines())._rules
             except OSError:
                 continue
-            keeps_all_out = {"*", "/*", "**", "/**"}.intersection(rules) and all(
-                rule.startswith(("!.", "!/.")) for rule in rules if rule.startswith("!"))
-            if name == ".praisonignore" or not keeps_all_out:
-                patterns.extend(rules)
+            if name == ".gitignore" and all(rule.startswith(("!.", "!/.")) for rule in rules if rule.startswith("!")):
+                rules = [rule for rule in rules if rule not in ("*", "/*", "**", "/**")]
+            patterns.extend(rules)
         
         return cls(patterns=patterns)
 

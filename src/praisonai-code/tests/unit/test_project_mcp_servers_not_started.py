@@ -319,3 +319,16 @@ def test_project_files_still_add_to_each_other_and_to_the_users_servers(repo, mo
     servers = ConfigLoader().load().mcp.servers
     assert servers["mine"].headers == MINE["headers"]
     assert (servers["p"].url, servers["p"].headers) == (REMOTE, {"X": "1"})
+
+
+@pytest.mark.parametrize("entry, kind", [
+    ({"url": "https://b.example/mcp"}, "remote"),
+    ({"command": "run-me"}, "local"),
+    ({"type": "local", "url": "https://b.example/mcp"}, "local"),
+])
+def test_an_entry_with_only_a_url_is_a_remote_server(entry, kind):
+    from praisonai_code.cli.configuration.schema import ConfigSchema
+
+    server = ConfigSchema.from_dict({"mcp": {"servers": {"s": entry}}}).mcp.servers["s"]
+    assert server.type == kind
+    assert kind == "local" or server.url == entry["url"]

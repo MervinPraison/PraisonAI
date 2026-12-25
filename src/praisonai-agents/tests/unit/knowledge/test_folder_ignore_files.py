@@ -85,6 +85,7 @@ def test_text_stored_before_the_rule_is_reported(tmp_path, docs, caplog):
     # A folder that is only kept out of git ("*") was still given to the agent.
     ("*\n!.gitignore\n", None, ["build.txt", "guide.txt", "private/plan.txt", "sub/draft.txt", "sub/keep.txt"]),
     ("*\n", "private/\nsub\n", ["build.txt", "guide.txt"]),
+    ("*\n!.gitignore\nprivate/\n", None, ["build.txt", "guide.txt", "sub/draft.txt", "sub/keep.txt"]),
     ("*\n!guide.txt\n", None, ["guide.txt"]),
     # The last rule that matches decides, and .praisonignore comes after .gitignore.
     ("*.txt\n!guide.txt\n!sub/*\n", "sub/draft.txt\n", ["guide.txt", "sub/keep.txt"]),
