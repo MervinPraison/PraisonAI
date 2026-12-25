@@ -159,9 +159,9 @@ ENV = {"API_KEY": "sk-secret,DEBUG=true", "AT": "@home", "PEM": "-----BEGIN-----
 
 
 def _az_env(cmd, flag, files):
-    """The variables az sees: KEY=@file is replaced by the file, less its last line break."""
+    """The variables az sees: KEY=@file is replaced by the file, less line breaks at its end."""
     pairs = dict(a.split("=@", 1) for a in cmd[cmd.index(flag) + 1:])
-    return {key: files[path][:-1] for key, path in pairs.items()}
+    return {key: files[path].rstrip("\n") for key, path in pairs.items()}
 
 
 def _received(provider, cmd, files, kw):
@@ -214,7 +214,8 @@ def test_env_values_reach_the_cli_outside_its_arguments(provider, tmp_path, monk
     if provider == "fly":
         assert {k: v for got in received for k, v in got.items()} == ENV
     else:
-        assert received == [ENV] * (2 if provider == "azure" else 1)
+        expected = {**ENV, "PEM": ENV["PEM"].rstrip("\n")} if provider == "azure" else ENV
+        assert received == [expected] * (2 if provider == "azure" else 1)
     assert list(tmp_path.iterdir()) == []
 
 
@@ -228,3 +229,43 @@ def test_no_env_vars_adds_no_argument(provider, flag):
     with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout="{}", stderr="")) as run:
         get_provider(cfg).deploy()
     assert flag not in [arg for call in run.call_args_list for arg in call.args[0]]
+
+
+@pytest.mark.parametrize("provider, command", [("aws", "register-task-definition"), ("azure", "containerapp"),
+                                               ("gcp", "--env-vars-file")])
+def test_the_files_go_away_when_the_command_fails(provider, command, tmp_path, monkeypatch):
+    import subprocess
+    import tempfile
+
+    from praisonai_deploy.providers.base import get_provider
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    cfg = CloudConfig(provider=provider, region="r1", service_name="svc", project_id="proj",
+                      resource_group="rg", subscription_id="sub", env_vars=ENV)
+    seen = []
+
+    def fake_run(cmd, **kw):
+        files = list(tmp_path.rglob("*.yaml"))
+        if command in cmd and files:
+            seen.extend(files)
+            raise subprocess.TimeoutExpired(cmd, 1)
+        return mock.Mock(returncode=0, stdout="{}", stderr="")
+
+    with mock.patch("subprocess.run", side_effect=fake_run):
+        assert not get_provider(cfg).deploy().success
+    assert seen and list(tmp_path.iterdir()) == []
+
+
+def test_fly_names_a_value_that_was_not_stored(caplog):
+    from praisonai_deploy.providers.base import get_provider
+
+    cfg = CloudConfig(provider="fly", region="", service_name="svc", env_vars={"BIG": "sk-secret", "OK": "1"})
+
+    def fake_run(cmd, **kw):
+        failed = cmd[-1] == "BIG=-"
+        return mock.Mock(returncode=int(failed), stdout="{}", stderr="Input exceeded max length" if failed else "")
+
+    with mock.patch("subprocess.run", side_effect=fake_run):
+        get_provider(cfg).deploy()
+    assert "did not store BIG: Input exceeded max length" in caplog.text
+    assert "OK" not in caplog.text and "sk-secret" not in caplog.text

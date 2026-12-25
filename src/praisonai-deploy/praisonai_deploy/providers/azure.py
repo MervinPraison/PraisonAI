@@ -26,12 +26,12 @@ class AzureProvider(BaseProvider):
     def _run_with_env(self, cmd: list, flag: str) -> subprocess.CompletedProcess:
         """Run *cmd* with env_vars under *flag*, each value read from a file.
 
-        ``az`` replaces ``KEY=@path`` by the content of the file, without its
-        last line break. All pairs go under one flag, so that later pairs do
-        not override earlier ones.
+        ``az`` replaces ``KEY=@path`` by the content of the file, without the
+        line breaks at its end. All pairs go under one flag, so that later
+        pairs do not override earlier ones.
         """
         env_vars = self.config.env_vars or {}
-        with private_files(*(f"{value}\n" for value in env_vars.values())) as paths:
+        with private_files(*env_vars.values()) as paths:
             if env_vars:
                 cmd = cmd + [flag, *(f"{key}=@{path}" for key, path in zip(env_vars, paths))]
             return subprocess.run(cmd, capture_output=True, text=True, timeout=180)

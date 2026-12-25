@@ -133,18 +133,24 @@ class FlyProvider(BaseProvider):
         """Push env_vars through `fly secrets set`, each value on stdin.
 
         The arguments of a command are visible to other processes on the host.
-        flyctl reads the value of `KEY=-` from stdin instead, one per call, and
-        keeps line breaks in it. `--stage` records the secrets without
-        triggering a second deploy; the subsequent `flyctl deploy` applies them.
+        flyctl reads the value of `KEY=-` from stdin instead (at most 64 KiB, one
+        per call) and drops spaces and line breaks around it, not inside.
+        `--stage` records the secrets without triggering a second deploy; the
+        subsequent `flyctl deploy` applies them.
         """
         for key, value in (self.config.env_vars or {}).items():
-            subprocess.run(
+            result = subprocess.run(
                 ["flyctl", "secrets", "set", "--app", app, "--stage", f"{key}=-"],
                 input=value,
                 capture_output=True,
                 text=True,
                 timeout=120,
             )
+            if result.returncode != 0:
+                logger.warning(
+                    "flyctl did not store %s: %s", key,
+                    (result.stderr or result.stdout or "").strip(),
+                )
 
     def deploy(self) -> DeployResult:
         app = self.config.service_name

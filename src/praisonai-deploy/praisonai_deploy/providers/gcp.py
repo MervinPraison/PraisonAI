@@ -12,7 +12,6 @@ from ..models import DeployResult, DeployStatus, DestroyResult, ServiceState
 from ..doctor import DoctorReport, DoctorCheckResult, check_gcp_cli
 
 
-
 class GCPProvider(BaseProvider):
     """GCP deployment provider using Cloud Run."""
     
