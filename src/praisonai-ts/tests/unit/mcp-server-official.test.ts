@@ -315,6 +315,34 @@ describe('access', () => {
     expect(JSON.stringify(security)).not.toContain('key-1');
   });
 
+  it('asks for one of the `apiKeys` when no policy checks the caller', async () => {
+    const security = new MCPSecurity({ apiKeys: ['key-1'], policies: [createRateLimitPolicy({ requests: 2, window: 60_000 })] });
+    expect(security.requiresAuthentication).toBe(true);
+    const server = await serve({ tools: [add], security });
+    const status = async (headers: Record<string, string>) => (await send(server, 'POST', rpc('ping'), headers)).status;
+    // Strangers do not use up the rate limit.
+    expect([await status({}), await status({ 'x-api-key': 'key-2' }), await status({ authorization: 'Bearer key-2' })]).toEqual([401, 401, 401]);
+    expect([await status({ 'x-api-key': 'key-1' }), await status({ authorization: 'Bearer key-1' })]).toEqual([200, 200]);
+    security.removeApiKey('key-1');
+    expect(await status({ 'x-api-key': 'key-1' })).toBe(401);
+  });
+
+  it('leaves the `apiKeys` to a policy that checks the caller', async () => {
+    const allowed = async (config: ConstructorParameters<typeof MCPSecurity>[0], headers = {}) =>
+      (await new MCPSecurity({ apiKeys: ['k'], ...config }).check({ headers, path: '/mcp' })).allowed;
+    const own = (type: 'authentication' | 'ip-filter', context?: { authenticated: boolean }) =>
+      ({ policies: [{ name: 'own', type, validate: () => ({ allowed: true, context }) }] });
+    expect(await allowed(own('authentication'))).toBe(true);
+    expect(await allowed(own('ip-filter', { authenticated: true }))).toBe(true);
+    expect(await allowed(own('ip-filter'))).toBe(false);
+    expect(await allowed(own('ip-filter'), { 'x-api-key': 'k' })).toBe(true);
+    expect(await allowed({ policies: [{ name: 'admin', type: 'authenticate', auth: { method: 'api-key' }, match: { path: '/admin' } }] })).toBe(true);
+    expect(await allowed({ apiKeys: [] })).toBe(true);
+    const added = new MCPSecurity();
+    added.addApiKey('k');
+    expect(await added.check({})).toMatchObject({ allowed: false, code: 401 });
+  });
+
   it('runs the documented custom policy, and refuses one that checks nothing', async () => {
     const security = new MCPSecurity();
     security.addPolicy({ name: 'office', type: 'ip-filter', validate: async ({ ip }) => (ip === '10.0.0.1' ? { allowed: true } : { allowed: false, reason: 'IP not whitelisted' }) });
