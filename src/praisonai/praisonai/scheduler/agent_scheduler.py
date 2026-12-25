@@ -5,6 +5,7 @@ This module provides scheduling capabilities for running PraisonAI agents
 at regular intervals, enabling 24/7 autonomous agent operations.
 """
 
+import contextvars
 import threading
 import logging
 from datetime import datetime
@@ -384,24 +385,26 @@ class AgentScheduler(_BaseAgentScheduler):
                 # pool. A worker stuck past the timeout cannot be cancelled once
                 # running, so it is accounted as leaked and the pool recycles
                 # once enough workers are stuck (see _get_timeout_executor).
-                if self.timeout:
-                    executor = self._get_timeout_executor()
-                    future = executor.submit(self._executor.execute, self.task)
-                    try:
-                        result = future.result(timeout=self.timeout)
-                    except FuturesTimeout as e:
-                        cancelled = future.cancel()
-                        if not cancelled:
-                            with self._timeout_executor_lock:
-                                self._leaked_workers += 1
-                            logger.warning(
-                                "Scheduler task exceeded %.1fs; worker may "
-                                "continue running in the background.",
-                                float(self.timeout),
-                            )
-                        raise TimeoutError(f"Execution exceeded {self.timeout}s timeout") from e
-                else:
-                    result = self._executor.execute(self.task)
+                with self._attempt():
+                    if self.timeout:
+                        executor = self._get_timeout_executor()
+                        run = contextvars.copy_context().run  # so that _attempt() sees its tools
+                        future = executor.submit(run, self._executor.execute, self.task)
+                        try:
+                            result = future.result(timeout=self.timeout)
+                        except FuturesTimeout as e:
+                            cancelled = future.cancel()
+                            if not cancelled:
+                                with self._timeout_executor_lock:
+                                    self._leaked_workers += 1
+                                logger.warning(
+                                    "Scheduler task exceeded %.1fs; worker may "
+                                    "continue running in the background.",
+                                    float(self.timeout),
+                                )
+                            raise TimeoutError(f"Execution exceeded {self.timeout}s timeout") from e
+                    else:
+                        result = self._executor.execute(self.task)
                 
                 logger.debug(f"Agent execution successful on attempt {attempt + 1}")
                 logger.debug(f"Result: {result}")
@@ -459,8 +462,8 @@ class AgentScheduler(_BaseAgentScheduler):
 
                 if attempt < max_retries - 1 and not self._rerun_is_replay_safe(e):
                     logger.error(
-                        "Not retrying: the agent was stopped, or has an effectful tool "
-                        "(restart_safe=False) that may already have run"
+                        "Not retrying: the agent was stopped, or a tool that is not "
+                        "marked restart_safe=True may already have run"
                     )
                     break
 

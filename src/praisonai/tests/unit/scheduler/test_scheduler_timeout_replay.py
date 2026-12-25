@@ -1,0 +1,188 @@
+"""A scheduled run that started a tool is not run again; one that did nothing is.
+
+Real agents against a local stub model. No clock decides anything: an attempt
+times out when ``over`` is set, and whatever hangs does so until ``release`` is.
+"""
+
+import asyncio
+import json
+import threading
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib import import_module
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from praisonaiagents import Agent, AgentTeam, Task
+
+from praisonai.scheduler.agent_scheduler import AgentScheduler, RecipeExecutorAgent
+from praisonai.scheduler.async_agent_scheduler import AsyncAgentScheduler, AsyncRecipeExecutorAgent
+
+TIMEOUT = 1234  # the scheduler's; tells its wait_for() from all others
+CALL = {"role": "assistant", "content": None, "tool_calls": [
+    {"id": "c1", "type": "function", "function": {"name": "pay", "arguments": "{}"}}]}
+HELLO = {"role": "assistant", "content": "hello"}
+
+
+@pytest.fixture
+def world(monkeypatch):
+    """The stub model, the tool ``pay`` and the events that drive them."""
+    w = SimpleNamespace(over=threading.Event(), release=threading.Event(), paid=[], requests=0,
+                        tool_hangs=True, first_request_hangs=False)
+    lock = threading.Lock()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["content-length"])))
+            with lock:
+                w.requests += 1
+                first = w.requests == 1
+            if w.first_request_hangs:
+                message = CALL if first else HELLO
+                if first:
+                    w.over.set()
+                    w.release.wait(10)
+            else:
+                message = HELLO if request["messages"][-1]["role"] == "tool" else CALL
+            body = json.dumps({
+                "id": "x", "object": "chat.completion", "created": 1, "model": "gpt-4o-mini",
+                "choices": [{"index": 0, "message": message,
+                             "finish_reason": "tool_calls" if message is CALL else "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}}).encode()
+            try:
+                self.send_response(200)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except OSError:
+                pass  # the abandoned run has hung up
+
+    def pay():
+        """Pay the bill."""
+        w.paid.append(1)
+        if w.tool_hangs:
+            w.over.set()
+            w.release.wait(10)
+        return "paid"
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-x")
+    monkeypatch.setenv("OPENAI_BASE_URL", f"http://127.0.0.1:{server.server_port}/v1")
+    w.pay = pay
+    w.agent = lambda cls=Agent: cls(name="a", instructions="hi", output="silent", llm="gpt-4o-mini", tools=[pay])
+    yield w
+    w.release.set()
+    server.shutdown()
+    server.server_close()
+
+
+def _run_sync(w, agent, timeout):
+    scheduler = AgentScheduler(agent, "task", timeout=timeout)
+    scheduler._stop_event = SimpleNamespace(wait=lambda seconds: False)  # no backoff
+    with ThreadPoolExecutor(3) as pool:
+        def submit(*call):
+            future = pool.submit(*call)
+            future.add_done_callback(lambda _: ended.set())
+            ended = threading.Event()
+
+            def result(timeout):
+                while not (w.over.is_set() or ended.wait(0.01)):
+                    pass
+                if w.over.is_set():
+                    w.over.clear()
+                    raise FuturesTimeout
+                return type(future).result(future)
+            future.result = result
+            return future
+
+        scheduler._get_timeout_executor = lambda: SimpleNamespace(submit=submit)
+        try:
+            scheduler._execute_with_retry(3)
+        finally:
+            w.release.set()
+    return scheduler  # the abandoned runs have ended too
+
+
+def _run_async(w, agent, timeout, monkeypatch):
+    scheduler = AsyncAgentScheduler(agent, "task", timeout=timeout)
+    scheduler._sleep_or_stop = AsyncMock(return_value=False)
+    real = asyncio.wait_for
+
+    async def wait_for(awaitable, timeout):
+        if timeout != TIMEOUT:
+            return await real(awaitable, timeout)
+        task = asyncio.ensure_future(awaitable)
+        while not (w.over.is_set() or task.done()):
+            await asyncio.sleep(0.01)
+        if w.over.is_set():
+            w.over.clear()
+            task.cancel()
+            raise asyncio.TimeoutError
+        return task.result()
+
+    async def run():
+        try:
+            await scheduler._execute_with_retry(3)
+        finally:
+            w.release.set()
+
+    monkeypatch.setattr(asyncio, "wait_for", wait_for)
+    asyncio.run(run())
+    return scheduler
+
+
+@pytest.fixture(params=["sync", "async"])
+def schedule(request, world, monkeypatch):
+    def run(agent, timeout=TIMEOUT):
+        if request.param == "sync":
+            return _run_sync(world, agent, timeout)
+        return _run_async(world, agent, timeout, monkeypatch)
+    run.kind = request.param
+    return run
+
+
+@pytest.mark.parametrize("kind", ["agent", "team", "recipe"])
+def test_a_run_that_timed_out_in_a_tool_is_not_run_again(schedule, world, monkeypatch, kind):
+    target = world.agent()
+    if kind == "team":
+        target = AgentTeam(agents=[target], output="silent",
+                           tasks=[Task(description="t", expected_output="o", agent=target)])
+    elif kind == "recipe":
+        monkeypatch.setattr(import_module("praisonai.recipe.bridge"), "execute_resolved_recipe",
+                            lambda resolved, agent=target: agent.start("task"))
+        wrapper = RecipeExecutorAgent if schedule.kind == "sync" else AsyncRecipeExecutorAgent
+        target = wrapper(SimpleNamespace(name="r"))
+    scheduler = schedule(target)
+    assert len(world.paid) == 1
+    assert (scheduler._failure_count, scheduler._success_count) == (1, 0)
+
+
+def test_a_run_that_timed_out_before_any_tool_is_run_again(schedule, world):
+    """And the first run, whose model answers late, starts no tool any more."""
+    world.first_request_hangs = True
+    scheduler = schedule(world.agent())
+    assert world.requests == 2
+    assert (scheduler._failure_count, scheduler._success_count) == (0, 1)
+    assert world.paid == []
+
+
+@pytest.mark.parametrize("restart_safe, runs", [(None, 1), (True, 3)])
+def test_a_run_that_failed_after_a_tool_needs_the_mark_to_run_again(schedule, world, restart_safe, runs):
+    class Failing(Agent):
+        async def astart(self, *args, **kwargs):
+            await super().astart(*args, **kwargs)
+            raise RuntimeError("the answer was unusable")
+
+    world.tool_hangs = False
+    if restart_safe is not None:
+        world.pay.restart_safe = restart_safe
+    scheduler = schedule(world.agent(Failing), timeout=None)
+    assert len(world.paid) == runs
+    assert scheduler._failure_count == 1
