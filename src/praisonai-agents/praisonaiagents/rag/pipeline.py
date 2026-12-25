@@ -15,7 +15,8 @@ from .context import DefaultContextBuilder, build_context, search_knowledge
 
 logger = get_logger(__name__)
 
-_SEARCH_ONLY_OPTIONS = ("top_k", "rerank", "filters")
+# Named options of retrieve() and of a store's search(): never sent to the model
+_SEARCH_ONLY_OPTIONS = ("top_k", "limit", "hybrid", "rerank", "filters", "visible_to")
 
 
 class DefaultCitationFormatter:
