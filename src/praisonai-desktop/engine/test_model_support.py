@@ -23,7 +23,6 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
-from http.server import ThreadingHTTPServer
 from unittest.mock import patch
 
 _HOME = tempfile.mkdtemp(prefix="praison-model-support-")
@@ -65,8 +64,8 @@ class ModelSupportOverTheWire(unittest.TestCase):
         server.SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
         if server.SETTINGS_PATH.exists():
             server.SETTINGS_PATH.unlink()
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
-        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.httpd = server.EngineServer(("127.0.0.1", 0), server.Handler)
+        threading.Thread(target=self.httpd.serve_forever, args=(0.01,), daemon=True).start()
         self.base = "http://127.0.0.1:%d" % self.httpd.server_address[1]
 
     def tearDown(self):

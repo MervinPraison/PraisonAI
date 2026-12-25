@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -302,10 +303,17 @@ class WhatsAppWebAdapter:
     def _normalize_jid(phone_or_jid: str) -> str:
         """Normalize a phone number to WhatsApp JID format."""
         jid = phone_or_jid.strip()
+        # Older versions stored the field dump of a JID in schedules and queues.
+        dump = re.search(r'User:\s*"([^"]+)".*Server:\s*"([^"]+)"', jid, re.DOTALL)
+        if dump:
+            return "@".join(dump.groups())
         if "@" in jid:
             return jid
         # Remove + prefix and non-digits
         digits = "".join(c for c in jid if c.isdigit())
+        if not digits or any(c.isalpha() for c in jid):
+            # The digits of a name would be the number of somebody else.
+            raise ValueError("a WhatsApp recipient is a phone number or a JID")
         return f"{digits}@s.whatsapp.net"
 
     @staticmethod

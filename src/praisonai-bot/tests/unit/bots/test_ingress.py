@@ -37,7 +37,7 @@ class TestInboundJournalReceive:
         with journal.claim(key):
             assert journal.receive("slack", "bot1", "chan1", "msg42", {}) is None
 
-    def test_duplicate_stale_claim_returns_key(self, tmp_path):
+    def test_duplicate_stale_claim_returns_key(self, tmp_path, advance_time):
         from praisonai_bot.bots import InboundJournal
 
         journal = InboundJournal(path=tmp_path / "ingress.sqlite", claim_timeout=1)
@@ -47,13 +47,13 @@ class TestInboundJournalReceive:
         with journal.claim(key):
             pass
 
-        time.sleep(1.1)
+        advance_time(1.1)
         retry = journal.receive("discord", "bot1", "chan1", "msg99", {})
         assert retry == key
 
 
 class TestInboundJournalQuarantine:
-    def test_replay_caps_attempts_and_quarantines(self, tmp_path):
+    def test_replay_caps_attempts_and_quarantines(self, tmp_path, advance_time):
         from praisonai_bot.bots import InboundJournal
 
         journal = InboundJournal(
@@ -67,7 +67,7 @@ class TestInboundJournalQuarantine:
         # entry left in a stale 'claimed' state as after a SIGTERM).
         for _ in range(3):
             journal._claim_entry(key)
-        time.sleep(1.1)
+        advance_time(1.1)
 
         # attempts now >= max_attempts and entry is stale-claimed.
         replayed = journal.replay()
@@ -75,7 +75,7 @@ class TestInboundJournalQuarantine:
         assert journal.quarantined_count() == 1
         assert journal.pending_count() == 0
 
-    def test_replay_resets_when_under_cap(self, tmp_path):
+    def test_replay_resets_when_under_cap(self, tmp_path, advance_time):
         from praisonai_bot.bots import InboundJournal
 
         journal = InboundJournal(
@@ -85,14 +85,14 @@ class TestInboundJournalQuarantine:
         assert key is not None
 
         journal._claim_entry(key)  # attempts = 1
-        time.sleep(1.1)
+        advance_time(1.1)
 
         replayed = journal.replay()
         assert replayed == 1
         assert journal.quarantined_count() == 0
         assert journal.pending_count() == 1
 
-    def test_replay_routes_to_dlq(self, tmp_path):
+    def test_replay_routes_to_dlq(self, tmp_path, advance_time):
         from praisonai_bot.bots import InboundDLQ, InboundJournal
 
         dlq = InboundDLQ(path=tmp_path / "dlq.sqlite")
@@ -110,7 +110,7 @@ class TestInboundJournalQuarantine:
         assert key is not None
 
         journal._claim_entry(key)  # attempts = 1 >= max_attempts
-        time.sleep(1.1)
+        advance_time(1.1)
 
         assert journal.replay() == 0
         assert journal.quarantined_count() == 1
@@ -120,7 +120,7 @@ class TestInboundJournalQuarantine:
         assert entry.prompt == "boom"
         assert "Max inbound attempts exceeded" in entry.error
 
-    def test_quarantined_not_reoffered_on_redelivery(self, tmp_path):
+    def test_quarantined_not_reoffered_on_redelivery(self, tmp_path, advance_time):
         from praisonai_bot.bots import InboundJournal
 
         journal = InboundJournal(
@@ -131,14 +131,14 @@ class TestInboundJournalQuarantine:
         assert key is not None
 
         journal._claim_entry(key)
-        time.sleep(1.1)
+        advance_time(1.1)
         journal.replay()
         assert journal.quarantined_count() == 1
 
         # Webhook redelivery must not reprocess a quarantined poison message.
         assert journal.receive("telegram", "bot1", "chat1", "poison", {"text": "x"}) is None
 
-    def test_redelivery_stale_claim_over_cap_routes_to_dlq(self, tmp_path):
+    def test_redelivery_stale_claim_over_cap_routes_to_dlq(self, tmp_path, advance_time):
         """A stale-claimed poison message quarantined via receive() must
         still reach the DLQ (not only via replay())."""
         from praisonai_bot.bots import InboundDLQ, InboundJournal
@@ -158,7 +158,7 @@ class TestInboundJournalQuarantine:
         assert key is not None
 
         journal._claim_entry(key)  # attempts = 1 >= max_attempts, still 'claimed'
-        time.sleep(1.1)  # claim goes stale
+        advance_time(1.1)  # claim goes stale
 
         # Redelivery before replay() runs — receive() must quarantine AND
         # route to the DLQ so operator alerting still fires.
@@ -220,7 +220,7 @@ class TestInboundJournalQuarantine:
         assert journal.quarantined_count() == 0
         assert journal.pending_count() >= 2
 
-    def test_quarantined_entries_evicted_by_ttl(self, tmp_path):
+    def test_quarantined_entries_evicted_by_ttl(self, tmp_path, advance_time):
         """Quarantined entries older than ttl_seconds are aged out."""
         from praisonai_bot.bots import InboundJournal
 
@@ -237,7 +237,7 @@ class TestInboundJournalQuarantine:
             conn.commit()
         assert journal.quarantined_count() == 1
 
-        time.sleep(1.1)
+        advance_time(1.1)
         # Any receive() runs _evict_expired_locked first.
         journal.receive("telegram", "bot1", "chat1", "fresh", {})
         assert journal.quarantined_count() == 0

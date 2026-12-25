@@ -212,6 +212,8 @@ async fn logs_go_to_stderr_and_rust_log_decides_about_them() {
     let model = Model::start().await;
     let mut command = model.cli(&["hello"]);
     command.env("RUST_LOG", "trace");
+    // This one reads the certificates of the system, as users do.
+    command.env_remove("SSL_CERT_FILE");
     let output = finish(command.spawn().unwrap()).await;
     assert!(err(&output).contains("TRACE"), "{}", err(&output));
     assert!(!err(&output).contains('\u{1b}'), "colour codes in a pipe");
