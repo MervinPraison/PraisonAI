@@ -128,23 +128,29 @@ export interface HooksManagerConfig {
     workspacePath?: string;
 }
 
+let hookCount = 0;
+
 /**
  * HooksManager - Central hook orchestration
  */
 export class HooksManager {
-    readonly id: string;
+    private _id?: string;
     private hooks: Map<HookEvent, HookConfig[]> = new Map();
     private config: Required<HooksManagerConfig>;
     private loaded: boolean = false;
 
     constructor(config: HooksManagerConfig = {}) {
-        this.id = randomUUID();
         this.config = {
             timeout: config.timeout ?? 30000,
             enabled: config.enabled ?? true,
             logging: config.logging ?? false,
-            workspacePath: config.workspacePath ?? process.cwd(),
+            workspacePath: config.workspacePath ?? globalThis.process?.cwd?.() ?? '', // A page and a Worker have no folder.
         };
+    }
+
+    /** Made when first read: Cloudflare Workers allow no random values where an agent at module level is made. */
+    get id(): string {
+        return this._id ??= randomUUID();
     }
 
     /**
@@ -156,7 +162,7 @@ export class HooksManager {
         options: Partial<Omit<HookConfig, 'id' | 'event' | 'handler'>> = {}
     ): string {
         const hookConfig: HookConfig = {
-            id: randomUUID(),
+            id: `hook-${++hookCount}`,
             event,
             handler,
             enabled: options.enabled ?? true,

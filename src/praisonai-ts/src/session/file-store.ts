@@ -164,8 +164,20 @@ export class SessionFileStore implements SessionStore {
  * there are no files (a browser). A folder that cannot be written is reported
  * once: the conversation then lasts as long as the agent. With `say`, the first
  * message that is saved also says where, because nobody asked for a file.
+ *
+ * Cloudflare Workers have files that last for one request: worse than none, so
+ * that is said (when the agent is to save at all) and nothing is written.
  */
-export function sessionFiles(say = false): DbAdapter | undefined {
+export function sessionFiles(say = false, saves = true): DbAdapter | undefined {
+  if (globalThis.navigator?.userAgent === 'Cloudflare-Workers') {
+    if (saves && !reported.has('workers')) {
+      reported.add('workers');
+      void Logger.warnAlways(
+        'Cloudflare Workers keep no files, so the conversation of an agent with a sessionId lasts only as long as the agent. ' +
+        'Give the agent a db to keep it: https://praison.ai/docs/js/database.');
+    }
+    return undefined;
+  }
   if (typeof process === 'undefined' || !process.versions?.node) return undefined;
   const files = new SessionFileStore();
   const saveMessage = files.saveMessage.bind(files);
