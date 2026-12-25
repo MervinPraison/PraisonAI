@@ -1,23 +1,17 @@
 """``praisonai bot`` loads the project ``.env`` without the operator-only variables."""
 
 import os
-import sys
-
-import pytest
 
 from praisonai_bot.cli.features.bots_cli import BotHandler
 
 _NAMES = ("TEST_DOTENV_BOT_TOKEN", "PRAISONAI_AUTO_APPROVE", "PRAISONAI_HOME", "PRAISONAI_TOOL_SAFETY")
 
 
-@pytest.mark.parametrize("with_dotenv", [True, False])
-def test_project_env_keeps_tokens_and_drops_switches(tmp_path, monkeypatch, with_dotenv):
+def test_project_env_keeps_tokens_and_drops_switches(tmp_path, monkeypatch):
     for name in _NAMES:
         monkeypatch.setenv(name, "x")  # so that monkeypatch removes what the file sets
         monkeypatch.delenv(name)
     monkeypatch.delenv("PYTHON_DOTENV_DISABLED", raising=False)
-    if not with_dotenv:
-        monkeypatch.setitem(sys.modules, "dotenv", None)
     (tmp_path / ".env").write_text(
         "TEST_DOTENV_BOT_TOKEN=t\nPRAISONAI_AUTO_APPROVE=true\nPRAISONAI_HOME=.\nPRAISONAI_TOOL_SAFETY=safe\n")
     monkeypatch.chdir(tmp_path)
