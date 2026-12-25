@@ -5263,14 +5263,28 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         # Fast path: no context management
         if not self.context_manager:
             return messages, None
-        
+
+        from collections.abc import Sized
+
+        context_tools = tools
         try:
+            # Materialize only reusable unsized providers; preserve one-shot payloads.
+            if tools is None:
+                context_tools = []
+            elif not isinstance(tools, Sized):
+                try:
+                    tool_iterator = iter(tools)
+                except TypeError:
+                    context_tools = [tools]
+                else:
+                    context_tools = [] if tool_iterator is tools else list(tool_iterator)
+
             # First check if compression will be needed
             self.context_manager._ledger.reset()
             if system_prompt:
                 self.context_manager._ledger.track_system_prompt(system_prompt)
-            if tools:
-                self.context_manager._ledger.track_tools(tools or [])
+            if context_tools:
+                self.context_manager._ledger.track_tools(context_tools)
             self.context_manager._ledger.track_history(messages)
             
             utilization = self.context_manager._ledger.get_utilization()
@@ -5308,7 +5322,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             result = self.context_manager.process(
                 messages=messages,
                 system_prompt=system_prompt,
-                tools=tools or [],
+                tools=context_tools,
                 trigger="turn",
             )
             
@@ -5332,7 +5346,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                 # Count the whole request (history + system prompt + tool schemas),
                 # otherwise a large prompt/tool block can push the call over the
                 # window while the history alone stays under the threshold.
-                overhead = self._estimate_request_overhead_tokens(system_prompt, tools)
+                overhead = self._estimate_request_overhead_tokens(system_prompt, context_tools)
                 current_tokens = estimate_messages_tokens(optimized) + overhead
                 
                 # If over 95% of limit, apply emergency truncation
@@ -5367,7 +5381,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                 # Include the system prompt and tool schemas in the budget: the
                 # request can exceed the window on those alone even when the
                 # history is under the threshold.
-                overhead = self._estimate_request_overhead_tokens(system_prompt, tools)
+                overhead = self._estimate_request_overhead_tokens(system_prompt, context_tools)
                 if estimate_messages_tokens(messages) + overhead > model_limit * 0.95:
                     target = max(1, int(model_limit * 0.8) - overhead)
                     truncated = self.context_manager.emergency_truncate(messages, target)
