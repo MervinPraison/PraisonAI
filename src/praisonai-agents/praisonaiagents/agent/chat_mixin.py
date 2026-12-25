@@ -53,6 +53,11 @@ _turn_loop_guard = contextvars.ContextVar("praisonai_turn_loop_guard", default=N
 # One list per enclosing ``_record_turns`` block. Copied contexts share the lists.
 _turn_counters = contextvars.ContextVar("praisonai_turn_counters", default=())
 
+# Retrieved context handed to one chat_with_context() turn. It is injected into
+# that turn's model prompt only and is never stored in chat history; the reader
+# clears it so a nested agent invoked from a tool does not inherit it.
+_turn_context_pack = contextvars.ContextVar("praisonai_turn_context", default=None)
+
 
 @contextlib.contextmanager
 def _record_turns():
@@ -1004,28 +1009,9 @@ class ChatMixin:
             logger.debug("Memory prefetch failed; continuing without recalled context: %s", exc)
             return ""
 
-    def _add_knowledge_context(self, prompt: Any, llm_prompt: Any, *, force: bool = False, skip: bool = False) -> Any:
-        """Return ``llm_prompt`` plus the knowledge the retrieval policy asks for.
-
-        Shared by chat(), achat() and the streams. It may ingest sources and
-        search a vector store, so async callers run it in a thread. The input is
-        not modified: retrieved text is for this request, not the transcript.
-        """
-        if not self._knowledge_sources and self.knowledge is None:
-            return llm_prompt
-        self._ensure_knowledge_processed()
-        # Search for what the user wrote, never the repr of image parts.
-        query = prompt if isinstance(prompt, str) else self._memory_prefetch_query(prompt)
-        if not query.strip():  # an image alone: nothing to search for
-            return llm_prompt
-        config = self._retrieval_config
-        # Without a config, knowledge is always searched unless skipped.
-        wanted = config.should_retrieve(query, force=force, skip=skip) if config is not None else not skip
-        if not wanted or not self.knowledge:
-            return llm_prompt
-        context, _ = self._get_knowledge_context(query, use_rag=True)
-        if not context:
-            return llm_prompt
+    def _inject_knowledge_context(self, llm_prompt: Any, context: str) -> Any:
+        """Append a retrieved context block to a string or multimodal prompt."""
+        config = getattr(self, "_retrieval_config", None)
         template = (config.context_template if config is not None else "") or (
             "<retrieved_context>\n{context}\n</retrieved_context>"
         )
@@ -1041,6 +1027,38 @@ class ChatMixin:
                 parts[i] = dict(parts[i], text=f"{parts[i].get('text', '')}\n\n{block}")
                 return parts
         return [*parts, {"type": "text", "text": block}]
+
+    def _add_knowledge_context(self, prompt: Any, llm_prompt: Any, *, force: bool = False, skip: bool = False) -> Any:
+        """Return ``llm_prompt`` plus the knowledge the retrieval policy asks for.
+
+        Shared by chat(), achat() and the streams. It may ingest sources and
+        search a vector store, so async callers run it in a thread. The input is
+        not modified: retrieved text is for this request, not the transcript.
+        """
+        turn_context = _turn_context_pack.get()
+        if turn_context is not None:
+            # Consume once: a nested agent called from a tool must not inherit
+            # the outer turn's retrieved context.
+            _turn_context_pack.set(None)
+            if not turn_context:
+                return llm_prompt
+            return self._inject_knowledge_context(llm_prompt, turn_context)
+        if not self._knowledge_sources and self.knowledge is None:
+            return llm_prompt
+        self._ensure_knowledge_processed()
+        # Search for what the user wrote, never the repr of image parts.
+        query = prompt if isinstance(prompt, str) else self._memory_prefetch_query(prompt)
+        if not query.strip():  # an image alone: nothing to search for
+            return llm_prompt
+        config = self._retrieval_config
+        # Without a config, knowledge is always searched unless skipped.
+        wanted = config.should_retrieve(query, force=force, skip=skip) if config is not None else not skip
+        if not wanted or not self.knowledge:
+            return llm_prompt
+        context, _ = self._get_knowledge_context(query, use_rag=True)
+        if not context:
+            return llm_prompt
+        return self._inject_knowledge_context(llm_prompt, context)
 
     async def _aprefetch_memory(self, prompt: Any) -> str:
         """Best-effort asynchronous turn-start retrieval."""
@@ -6360,7 +6378,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # Async adapters are awaited (sync adapters are offloaded by
         # AsyncMemoryMixin), so turn-start retrieval never blocks the loop.
         memory_prefetch_context = await self._aprefetch_memory(prompt)
-        if self._knowledge_sources or self.knowledge is not None:
+        if self._knowledge_sources or self.knowledge is not None or _turn_context_pack.get() is not None:
             # Ingestion, embedding and vector-store I/O stay off the event loop.
             # A failed search raises, as in chat(): it is not a failed model call.
             llm_prompt = await asyncio.to_thread(

@@ -19,7 +19,7 @@ Usage:
 
 from praisonaiagents._logging import get_logger
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Optional, Set, Dict, Any, TYPE_CHECKING
 
@@ -140,7 +140,7 @@ class AutoRagAgent:
         top_k: Optional[int] = None,
         hybrid: Optional[bool] = None,
         rerank: Optional[bool] = None,
-        citations: bool = True,
+        citations: Optional[bool] = None,
     ):
         """
         Initialize AutoRagAgent.
@@ -157,22 +157,24 @@ class AutoRagAgent:
         """
         self.agent = agent
         self._rag = rag
+        self._rag_provided = rag is not None
         
-        # Build config from kwargs or use provided
+        # Build config from kwargs, or overlay explicit shorthands onto provided config
+        overrides: Dict[str, Any] = {}
+        if retrieval_policy is not None:
+            overrides["retrieval_policy"] = RetrievalPolicy(retrieval_policy)
+        if top_k is not None:
+            overrides["top_k"] = top_k
+        if hybrid is not None:
+            overrides["hybrid"] = hybrid
+        if rerank is not None:
+            overrides["rerank"] = rerank
+        if citations is not None:
+            overrides["include_citations"] = citations
         if config is not None:
-            self.config = config
+            self.config = replace(config, **overrides) if overrides else config
         else:
-            config_kwargs = {}
-            if retrieval_policy is not None:
-                config_kwargs["retrieval_policy"] = RetrievalPolicy(retrieval_policy)
-            if top_k is not None:
-                config_kwargs["top_k"] = top_k
-            if hybrid is not None:
-                config_kwargs["hybrid"] = hybrid
-            if rerank is not None:
-                config_kwargs["rerank"] = rerank
-            config_kwargs["include_citations"] = citations
-            self.config = AutoRagConfig(**config_kwargs)
+            self.config = AutoRagConfig(**overrides)
         
         # Lazy RAG initialization flag
         self._rag_initialized = False
@@ -263,12 +265,62 @@ class AutoRagAgent:
         else:  # AUTO
             return self._needs_retrieval(query)
     
+    def _uses_agent_retrieve(self) -> bool:
+        """Whether retrieval should go through the wrapped Agent's own retrieve()."""
+        if self._rag_provided:
+            return False
+        from praisonaiagents.agent import Agent
+        return isinstance(self.agent, Agent) and callable(getattr(self.agent, "retrieve", None))
+
+    def _retrieve_context(
+        self,
+        message: str,
+        *,
+        top_k: Optional[int],
+        hybrid: Optional[bool],
+        rerank: Optional[bool],
+        user_id: Optional[str],
+    ) -> "ContextPack":
+        """Retrieve context, honouring Agent scope, config overrides and context budget."""
+        kwargs: Dict[str, Any] = {
+            "top_k": self.config.top_k if top_k is None else top_k,
+            "hybrid": self.config.hybrid if hybrid is None else hybrid,
+            "rerank": self.config.rerank if rerank is None else rerank,
+        }
+        if self._uses_agent_retrieve():
+            if user_id is not None:
+                kwargs["user_id"] = user_id
+            context_pack = self.agent.retrieve(message, **kwargs)
+        else:
+            effective_user_id = user_id or getattr(self.agent, "user_id", None)
+            kwargs["user_id"] = effective_user_id
+            context_pack = self.rag.retrieve(query=message, **kwargs)
+        return self._fit_context_budget(context_pack)
+
+    def _fit_context_budget(self, context_pack: "ContextPack") -> "ContextPack":
+        """Trim retrieved context to ``max_context_tokens`` for this call."""
+        context = getattr(context_pack, "context", None)
+        budget = self.config.max_context_tokens
+        if not isinstance(context, str) or not budget:
+            return context_pack
+        from praisonaiagents.rag.context import truncate_context
+        trimmed = truncate_context(context, budget)
+        if trimmed == context:
+            return context_pack
+        try:
+            return replace(context_pack, context=trimmed)
+        except TypeError:
+            context_pack.context = trimmed
+            return context_pack
+
     def _format_response_with_citations(
         self,
         response: str,
         context_pack: Optional["ContextPack"],
     ) -> str:
         """Format response with citations based on config."""
+        if not isinstance(response, str):
+            return response
         if context_pack is None or not context_pack.has_citations:
             return response
         
@@ -330,24 +382,22 @@ class AutoRagAgent:
         if should_retrieve and self.rag is not None:
             logger.debug(f"AutoRagAgent: Performing retrieval for: {message[:50]}...")
             
-            # Get user_id from parameter or agent
-            effective_user_id = user_id or getattr(self.agent, 'user_id', None)
-            
-            # Retrieve context
-            context_pack = self.rag.retrieve(
-                query=message,
-                top_k=top_k or self.config.top_k,
-                hybrid=hybrid if hybrid is not None else self.config.hybrid,
-                rerank=rerank if rerank is not None else self.config.rerank,
-                user_id=effective_user_id,
+            # Retrieve context (through Agent.retrieve() when using the agent's own knowledge)
+            context_pack = self._retrieve_context(
+                message,
+                top_k=top_k,
+                hybrid=hybrid,
+                rerank=rerank,
+                user_id=user_id,
             )
             
             # Use agent's chat_with_context if available
             if hasattr(self.agent, 'chat_with_context'):
+                citations_mode = self.config.citations_mode if self.config.include_citations else "none"
                 response = self.agent.chat_with_context(
                     message=message,
                     context=context_pack,
-                    citations_mode=self.config.citations_mode,
+                    citations_mode=citations_mode,
                     **kwargs,
                 )
             else:

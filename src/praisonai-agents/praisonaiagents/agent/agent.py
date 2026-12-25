@@ -14,7 +14,7 @@ import inspect
 import uuid
 
 # Decomposed agent functionality - real implementations in mixin files
-from .chat_mixin import ChatMixin, _TurnCancelToken, _deadline_scope
+from .chat_mixin import ChatMixin, _TurnCancelToken, _deadline_scope, _turn_context_pack
 from .execution_mixin import ExecutionMixin
 from .memory_mixin import MemoryMixin, _memory_write_metadata
 from .async_memory_mixin import AsyncMemoryMixin
@@ -5964,26 +5964,24 @@ Summary:"""
             context_pack = rag.retrieve("What are the key findings?")
             response = agent.chat_with_context("What are the key findings?", context_pack)
         """
-        # Build augmented prompt with context
-        augmented_prompt = f"""Based on the following context, answer the question.
+        # Keep the user's message verbatim in history; the retrieved context is
+        # injected into this turn's model prompt only (once, then cleared).
+        token = _turn_context_pack.set(context.context)
+        try:
+            response = self.chat(message, **kwargs)
+        finally:
+            _turn_context_pack.reset(token)
 
-Context:
-{context.context}
+        if not isinstance(response, str):
+            return response
 
-Question: {message}
-
-Answer:"""
-        
-        # Call chat with augmented prompt
-        response = self.chat(augmented_prompt, **kwargs)
-        
         # Add citations if configured
         if citations_mode == "append" and context.has_citations:
             sources = "\n\nSources:\n"
             for citation in context.citations:
                 sources += f"  [{citation.id}] {citation.source}\n"
             response = response + sources
-        
+
         return response
     
     def _process_knowledge(self, knowledge_item, stored):
