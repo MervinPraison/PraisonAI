@@ -8032,7 +8032,8 @@ class WebSocketGateway:
                 "session": session_key,
                 "rejected": True,
             }
-        except _HookTurnInterrupted as exc:
+        except (_HookTurnInterrupted, InterruptedError) as exc:
+            # A limit or a cancel ended the turn and its tools may have run: a sender's retry must not repeat them.
             return {"ok": False, "error": str(exc), "session": session_key, "state": "uncertain"}
         except _HookSessionBindingError as exc:
             return {"ok": False, "error": str(exc), "session": session_key}
