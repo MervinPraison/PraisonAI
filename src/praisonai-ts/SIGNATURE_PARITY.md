@@ -220,7 +220,7 @@ TS-only members: `previousResult`?, `onToken`?, `signal`?, `onEvent`?, `options`
 
 ### `Agent.chat`
 
-- Python: `src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5589`
+- Python: `src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5614`
 - TypeScript: `src/praisonai-ts/src/agent/simple.ts:2683`
 - Counts: 17 python params: 7 exact, 9 camelCase, 1 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 4 TS-only of 21
 
@@ -262,7 +262,7 @@ TS-only members: `options`?, `returnResult`?, `signal`?, `rerun`?
 
 ### `Handoff.__init__`
 
-- Python: `src/praisonai-agents/praisonaiagents/agent/handoff.py:606`
+- Python: `src/praisonai-agents/praisonaiagents/agent/handoff.py:613`
 - TypeScript: `src/praisonai-ts/src/agent/handoff.ts:525` (ctor `src/praisonai-ts/src/agent/handoff.ts:764`)
 - Counts: 7 python params: 2 exact, 2 camelCase, 3 alias, 0 flattened, 0 missing; 2 mismatches; 2 waived; 14 TS-only of 22
 
@@ -437,7 +437,7 @@ TS-only members: `options`?
 
 ### `FileTracker.__init__`
 
-- Python: `src/praisonai-agents/praisonaiagents/knowledge/indexing.py:401`
+- Python: `src/praisonai-agents/praisonaiagents/knowledge/indexing.py:383`
 - TypeScript: `src/praisonai-ts/src/knowledge/indexing.ts:627`
 - Counts: 1 python params: 0 exact, 1 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 0 TS-only of 1
 

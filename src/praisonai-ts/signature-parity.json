@@ -1852,7 +1852,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5589",
+        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5614",
         "resolved_class": "ChatMixin"
       },
       "ts_only": [
@@ -3492,7 +3492,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/knowledge/indexing.py:401",
+        "location": "src/praisonai-agents/praisonaiagents/knowledge/indexing.py:383",
         "resolved_class": "FileTracker"
       },
       "ts_only": [],
@@ -3929,7 +3929,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/handoff.py:606",
+        "location": "src/praisonai-agents/praisonaiagents/agent/handoff.py:613",
         "resolved_class": "Handoff"
       },
       "ts_only": [
