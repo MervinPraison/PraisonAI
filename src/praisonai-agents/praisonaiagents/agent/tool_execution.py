@@ -891,15 +891,15 @@ class ToolExecutionMixin:
 
     def _resolve_tool_names(self, tool_names):
         """Resolve tool names via the canonical resolver chain."""
-        from ..tools.resolver import resolve_tool_names
+        from ..tools import resolver  # the package first: see _lazy._import_module
 
-        return resolve_tool_names(tool_names)
+        return resolver.resolve_tool_names(tool_names)
 
     def _resolve_tools_list(self, tools):
         """Resolve any tool-name strings inside a mixed ``tools=`` list."""
-        from ..tools.resolver import resolve_tools_list
+        from ..tools import resolver
 
-        return resolve_tools_list(tools)
+        return resolver.resolve_tools_list(tools)
 
     @staticmethod
     def _tool_name_for_plugin_merge(tool):

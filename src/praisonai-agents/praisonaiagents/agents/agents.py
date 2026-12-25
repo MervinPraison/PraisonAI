@@ -1029,7 +1029,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         from ..utils.model_alias import resolve_model_name
         self.llm = resolve_model_name(llm, model, type(self).__name__)
         if llm is not None and model is None:
-            from ..utils.deprecation import warn_deprecated_param
+            from ..utils import warn_deprecated_param
             warn_deprecated_param(
                 "llm", since="1.0.0", removal="2.0.0", stacklevel=3,
                 alternative="use 'model' instead. Example: AgentTeam(agents=[...], model='gpt-6-luna')")

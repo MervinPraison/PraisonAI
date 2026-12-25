@@ -169,7 +169,7 @@ from ..config.agent_init import (
 #   provider registry validated loudly at use time).
 def _approval_preset_names():
     """Accepted approval= strings: deny-set presets + PermissionMode aliases."""
-    from ..approval.registry import PERMISSION_PRESETS
+    from ..approval import PERMISSION_PRESETS  # the package first: see resolve_agent_approval
     from ..permissions.rules import _MODE_ALIASES
     # "true"/"false" are legacy stringified bools accepted by the branch below.
     return set(PERMISSION_PRESETS) | set(_MODE_ALIASES) | {"true", "false"}
@@ -1072,7 +1072,7 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         # DEPRECATION WARNINGS for params consolidated into configs
         # Old params still work but emit warnings pointing to new API
         # ============================================================
-        from ..utils.deprecation import warn_deprecated_param
+        from ..utils import warn_deprecated_param
         
         if allow_delegation:
             warn_deprecated_param(
@@ -2327,7 +2327,7 @@ Your Role: {self.role}
         # CLI Backend - external CLI backend for delegating full turns (DEPRECATED)
         self._cli_backend = None
         if cli_backend is not None:
-            from ..utils.deprecation import warn_deprecated_param
+            from ..utils import warn_deprecated_param
             warn_deprecated_param(
                 "cli_backend",
                 since="1.0.0",
@@ -5344,7 +5344,7 @@ Summary:"""
                 "to persist/share memory across runs.", mem_user_id,
             )
         
-        from ..memory.adapters.registry import resolve_memory_adapter_name as _resolve_memory_adapter_name
+        from ..memory.adapters import resolve_memory_adapter_name as _resolve_memory_adapter_name
 
         if memory is True or memory == "file":
             # Use FileMemory (zero dependencies)
