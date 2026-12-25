@@ -9197,10 +9197,15 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         state: Dict[str, Any] = {"text": StringIO(), "tools": {}, "final": None, "ended": False}
         _emit = emit_events and stream_callback is not None
 
-        def submit(**provider_params):
-            self._acquire_responses_request_limits()
-            return self._send_in_turn(litellm.responses, **provider_params)
+        def send(**provider_params):
+            try:
+                return litellm.responses(**provider_params)
+            except Exception as exc:
+                self._raise_if_responses_missing(exc, provider_params)
+                raise
 
+        # Repeats a request that got no reply, as for one that does not stream.
+        submit = partial(self._call_with_retry, send)
         request = self._prepare_responses_continuation(params)
         response_stream = None
         try:
@@ -9214,8 +9219,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
         except Exception as exc:
             from .error_classifier import _unverified_stream_fallback_params
-            if not state["text"].tell():
-                self._raise_if_responses_missing(exc, params)
             fb = None if state["text"].tell() else _unverified_stream_fallback_params(exc, logger, params.get("model", self.model), self, params)
             if fb is None:
                 raise
@@ -9272,10 +9275,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         state: Dict[str, Any] = {"text": StringIO(), "tools": {}, "final": None, "ended": False}
         _emit = emit_events and stream_callback is not None
 
-        async def submit(**provider_params):
-            await self._acquire_responses_request_limits_async()
-            return await self._asend_in_turn(litellm.aresponses, **provider_params)
+        async def send(**provider_params):
+            try:
+                return await litellm.aresponses(**provider_params)
+            except Exception as exc:
+                self._raise_if_responses_missing(exc, provider_params)
+                raise
 
+        submit = partial(self._call_with_retry_async, send)
         request = self._prepare_responses_continuation(params)
         response_stream = None
         try:
@@ -9285,8 +9292,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
         except Exception as exc:
             from .error_classifier import _unverified_stream_fallback_params
-            if not state["text"].tell():
-                self._raise_if_responses_missing(exc, params)
             fb = None if state["text"].tell() else _unverified_stream_fallback_params(exc, logger, params.get("model", self.model), self, params)
             if fb is None:
                 raise

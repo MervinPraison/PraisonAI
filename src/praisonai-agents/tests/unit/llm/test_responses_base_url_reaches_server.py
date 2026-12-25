@@ -221,8 +221,7 @@ def test_custom_base_url_falls_back_when_responses_missing(missing, mode):
     assert llm._supports_responses_api()
     result = _run(llm, mode)
     assert result == "hello"
-    assert hits[0] == "/v1/responses"
-    assert "/v1/chat/completions" in hits
+    assert hits == ["/v1/responses", "/v1/chat/completions"]  # the missing route is not tried again
     assert llm._responses_fallback_marked(base)
     before = len(hits)
     again = _run(llm, mode)
