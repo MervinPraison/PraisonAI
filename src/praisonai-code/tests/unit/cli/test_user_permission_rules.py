@@ -62,6 +62,40 @@ def test_project_config_keeps_the_users_restrictions(tmp_path, user, project, ad
     assert get_user_permissions() == {"bash:rm *": "deny", "*": "ask", **added}
 
 
+@pytest.mark.parametrize("text", [
+    '  "bash:rm *": DENY\n  "read:*": Allow\n  default: " Ask "\n',
+    '  default: ASK\n  rules:\n    - {pattern: "bash:rm *", action: Deny}\n    - {pattern: "read:*", action: ALLOW}\n',
+])
+def test_the_case_of_an_action_in_the_config_does_not_matter(tmp_path, text):
+    _config(tmp_path, "home", text)
+    _config(tmp_path, "work", '  "bash:*": ALLOW\n  "bash:rm *": ASK\n')  # still may not allow or weaken
+    apply_user_permissions()
+    assert get_user_permissions() == {"bash:rm *": "deny", "read:*": "allow", "*": "ask"}
+
+
+@pytest.mark.parametrize("rule", ['"bash:rm *": denied', '"bash:rm *": {action: deny}',
+                                  'rules: [{pattern: "bash:rm *", action: denied}]'])
+def test_a_config_rule_with_an_unknown_action_is_reported_once(tmp_path, caplog, rule):
+    from praisonai_code.cli.commands import run
+
+    run._warn_ignored_rule.cache_clear()
+    _config(tmp_path, "home", f'  "read:*": allow\n  {rule}\n')
+    for _ in range(2):
+        apply_user_permissions()
+        assert get_user_permissions() == {"read:*": "allow"}
+    assert [r.getMessage().count("bash:rm *") for r in caplog.records] == [1]
+
+
+def test_the_permission_default_flag_takes_any_case_and_no_other_word():
+    import typer
+
+    from praisonai_code.cli.commands.run import _parse_permissions
+
+    assert _parse_permissions(None, None, None, "DENY") == {"*": "deny"}
+    with pytest.raises(typer.BadParameter, match="allow, deny or ask"):
+        _parse_permissions(None, None, None, "denied")
+
+
 def test_rules_last_for_one_command(tmp_path, monkeypatch):
     from typer.testing import CliRunner
 

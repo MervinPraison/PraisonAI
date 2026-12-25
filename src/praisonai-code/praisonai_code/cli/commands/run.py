@@ -4,7 +4,9 @@ Run command group for PraisonAI CLI.
 Provides agent execution commands.
 """
 
+import logging
 from contextlib import contextmanager
+from functools import lru_cache
 from typing import Any, Dict, Optional, List
 
 import typer
@@ -580,8 +582,11 @@ def _parse_permissions(allow: Optional[List[str]], deny: Optional[List[str]], pe
             config[pattern] = "deny"
     
     # Add default pattern if specified
-    if default and default in ("allow", "deny", "ask"):
-        config["*"] = default
+    if default:
+        action = default.strip().lower()
+        if action not in _RULE_ACTIONS:
+            raise typer.BadParameter(f"--permission-default must be allow, deny or ask, got {default!r}")
+        config["*"] = action
     
     return config if config else None
 
@@ -886,6 +891,16 @@ def _auto_discover_project_tools(existing: list, verbose: bool = False) -> list:
     return merged
 
 
+_RULE_ACTIONS = ("allow", "deny", "ask")
+
+
+@lru_cache(maxsize=None)  # a command reads its config several times
+def _warn_ignored_rule(pattern: str, action: str) -> None:
+    logging.getLogger(__name__).warning(
+        "Ignoring the permission rule for %r in the config: the action must be allow, deny or ask, got %s.",
+        pattern, action)
+
+
 def _permissions_from_config(config) -> Optional[dict]:
     """Convert a resolved ``permissions`` config section to a pattern->action dict.
 
@@ -896,7 +911,8 @@ def _permissions_from_config(config) -> Optional[dict]:
           rules:
             - { pattern: "bash:git *", action: allow }
 
-    and a flat ``pattern: action`` mapping. The flat mapping mirrors the format
+    and a flat ``pattern: action`` mapping. Actions may be in any case; a rule with
+    an unknown one is reported and left out. The flat mapping mirrors the format
     produced by ``_parse_permissions`` (used by ``--allow``/``--deny`` and
     ``--permissions``), so both paths converge on the same structure.
     """
@@ -906,25 +922,25 @@ def _permissions_from_config(config) -> Optional[dict]:
 
     result: dict = {}
 
+    def add(pattern, value) -> None:
+        action = value.strip().lower() if isinstance(value, str) else value
+        if action in _RULE_ACTIONS:
+            result[pattern] = action
+        elif value is not None:
+            _warn_ignored_rule(str(pattern), repr(value))
+
     rules = permissions.get("rules")
     if isinstance(rules, list):
         for rule in rules:
-            if isinstance(rule, dict):
-                pattern = rule.get("pattern")
-                action = rule.get("action")
-                if pattern and action in ("allow", "deny", "ask"):
-                    result[pattern] = action
+            if isinstance(rule, dict) and rule.get("pattern"):
+                add(rule["pattern"], rule.get("action"))
 
-    default = permissions.get("default")
-    if default in ("allow", "deny", "ask"):
-        result["*"] = default
+    add("*", permissions.get("default"))
 
     # Allow a flat pattern->action mapping alongside the structured form.
     for key, value in permissions.items():
-        if key in ("rules", "default"):
-            continue
-        if isinstance(value, str) and value in ("allow", "deny", "ask"):
-            result[key] = value
+        if key not in ("rules", "default"):
+            add(key, value)
 
     return result or None
 
