@@ -1304,8 +1304,8 @@
         },
         {
           "canonical": "sessionId",
-          "default": "undefined",
-          "default_kind": "expr",
+          "default": "",
+          "default_kind": "literal",
           "kind": "property",
           "name": "sessionId",
           "required": false,
@@ -1889,7 +1889,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/agent/simple.ts:4453",
+        "location": "src/praisonai-ts/src/agent/simple.ts:4455",
         "options_interfaces": [
           "options: AgentChatOptions"
         ],
@@ -2158,7 +2158,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/agent/simple.ts:2917",
+        "location": "src/praisonai-ts/src/agent/simple.ts:2919",
         "options_interfaces": [
           "options: AgentChatOptions"
         ],
