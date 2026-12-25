@@ -183,12 +183,15 @@ class SmartRetriever:
     ) -> tuple:
         """Perform search on knowledge store. Returns ``(results, error)``."""
         try:
-            return self._knowledge.search(
+            results = self._knowledge.search(
                 query,
                 user_id=user_id,
                 agent_id=agent_id,
                 limit=top_k,
-            ), None
+            )
+            # mem0's adapter reports a failure in the result instead of raising.
+            failure = (getattr(results, "metadata", None) or {}).get("error")
+            return results, str(failure) if failure else None
         except Exception as e:
             # Record the failure rather than returning a bare [] that is
             # indistinguishable from "nothing matched". Knowledge.search itself
@@ -209,6 +212,8 @@ class SmartRetriever:
     
     def _normalize_results(self, results: Any) -> List[Dict[str, Any]]:
         """Normalize search results to list of dicts."""
+        if hasattr(results, 'to_dict'):  # SearchResult, as the built-in stores return
+            results = results.to_dict()
         if not results:
             return []
         
@@ -227,6 +232,8 @@ class SmartRetriever:
         for item in items:
             if item is None:
                 continue
+            if not isinstance(item, dict) and hasattr(item, 'to_dict'):
+                item = item.to_dict()
             if isinstance(item, dict):
                 text = item.get('text') or item.get('memory', '')
                 metadata = item.get('metadata') or {}

@@ -521,6 +521,28 @@ class FileTracker:
                 pass
 
 
+def load_file_tracker(knowledge: Any, state_dir: str, scope: Dict[str, Any]) -> FileTracker:
+    """The state of the folder's files as indexed for one scope (user, agent, run).
+
+    Older versions kept one state for all scopes. The files in it count for this
+    scope only if the store holds their chunks here.
+    """
+    shared = FileTracker(os.path.join(state_dir, ".index_state.json"))
+    if not any(scope.values()):
+        shared.load()
+        return shared
+    key = hashlib.sha256(json.dumps(scope, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+    tracker = FileTracker(os.path.join(state_dir, f".index_state-{key}.json"))
+    tracker.load()
+    if not tracker._tracked and not os.path.exists(tracker._state_file):
+        shared.load()
+        if shared._tracked:
+            stored = {entry.id for entry in _list_entries(knowledge, scope) or []}
+            tracker._tracked = {path: record for path, record in shared._tracked.items()
+                                if stored.intersection(record.get("memory_ids") or [])}
+    return tracker
+
+
 def _content_hash(path: str) -> str:
     """Digest of the whole file, read in blocks: about 4 ms per MB, far less than embedding it.
 
@@ -547,26 +569,35 @@ def partition_key(name: Optional[str], sources: List[Any]) -> str:
     return f"kb-{hashlib.sha256(key.encode('utf-8')).hexdigest()[:32]}"
 
 
-def stored_entries(knowledge: Any, scope: Dict[str, Any]) -> Optional[Dict[str, Optional[list]]]:
-    """Group the entries that ``index_source`` stored in ``scope`` by source id.
-
-    Returns None when the store failed to list them, which does not mean it is empty.
-    """
+def _list_entries(knowledge: Any, scope: Dict[str, Any]) -> Optional[list]:
+    """All entries in ``scope``; None when the store failed to list them."""
     from .models import SearchResult, normalize_search_result
-    stored: Dict[str, Optional[list]] = {}
     try:
         found = knowledge.memory.get_all(**scope, limit=1_000_000)
     except (AttributeError, TypeError, NotImplementedError) as e:
         logger.debug("The knowledge store cannot list its entries: %s", e)
-        return stored
+        return []
     except Exception as e:
         found = SearchResult(metadata={"error": str(e)})
     if not isinstance(found, SearchResult):
         found = normalize_search_result(found)
     if (found.metadata or {}).get("error"):
-        logger.warning("Could not list the stored knowledge, so nothing is indexed now: %s", found.metadata["error"])
+        logger.warning("Could not list the stored knowledge: %s", found.metadata["error"])
         return None
-    for entry in found.results:
+    return found.results
+
+
+def stored_entries(knowledge: Any, scope: Dict[str, Any]) -> Optional[Dict[str, Optional[list]]]:
+    """Group the entries that ``index_source`` stored in ``scope`` by source id.
+
+    Returns None when the store failed to list them, which does not mean it is empty.
+    """
+    entries = _list_entries(knowledge, scope)
+    if entries is None:
+        logger.warning("The stored knowledge is unknown, so nothing is indexed now")
+        return None
+    stored: Dict[str, Optional[list]] = {}
+    for entry in entries:
         source_id = (entry.metadata or {}).get("knowledge_source")
         if source_id:
             stored.setdefault(source_id, []).append(entry)

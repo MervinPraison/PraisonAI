@@ -909,6 +909,17 @@ class Knowledge:
         )
         return {'results': all_results, 'relations': []}
 
+    def _delete_stale_chunks(self, ids, filepath):
+        """Delete ``ids``; returns those that failed, to be tried again next time."""
+        failed = []
+        for old_id in ids:
+            try:
+                self.delete(old_id)
+            except Exception as e:
+                failed.append(old_id)
+                logger.warning(f"Failed to delete stale chunk {old_id} for {filepath}: {e}")
+        return failed
+
     def index(
         self,
         path: str,
@@ -928,7 +939,8 @@ class Knowledge:
         Args:
             path: Directory or file path to index
             incremental: If True, only index changed files (default: True)
-            force: If True, re-index all files regardless of changes
+            force: If True, re-index all files regardless of changes. Either way
+                the new chunks of a file replace those of its last indexing.
             include_glob: List of glob patterns to include (e.g., ["*.py", "*.md"])
             exclude_glob: List of glob patterns to exclude (e.g., ["*.log", "test_*"])
             user_id: Optional user ID for scoping
@@ -938,7 +950,7 @@ class Knowledge:
         Returns:
             IndexResult with indexing statistics
         """
-        from .indexing import IndexResult, CorpusStats, IgnoreMatcher, FileTracker
+        from .indexing import IndexResult, CorpusStats, IgnoreMatcher, load_file_tracker
         import time as time_module
         import fnmatch as fnmatch_module
         
@@ -950,11 +962,10 @@ class Knowledge:
         from ..paths import DEFAULT_DIR_NAME
         state_dir = os.path.join(os.path.dirname(path) if os.path.isfile(path) else path, DEFAULT_DIR_NAME)
         os.makedirs(state_dir, exist_ok=True)
-        state_file = os.path.join(state_dir, ".index_state.json")
-        
-        tracker = FileTracker(state_file=state_file)
-        if incremental and not force:
-            tracker.load()
+        stored_user, stored_agent = self._stored_ids(user_id, agent_id)
+        tracker = load_file_tracker(
+            self, state_dir, {"user_id": stored_user, "agent_id": stored_agent, "run_id": run_id}
+        )
         
         # Initialize ignore matcher
         ignore_matcher = IgnoreMatcher.from_directory(path if os.path.isdir(path) else os.path.dirname(path))
@@ -1008,19 +1019,15 @@ class Knowledge:
                     result.files_skipped += 1
                     continue
 
-                # Remove the previous version's chunks before re-adding a changed
-                # file, otherwise the vector store grows unbounded and stale,
-                # now-incorrect chunks stay retrievable alongside current content.
-                # IDs whose deletion fails are carried forward so the next
-                # re-index retries their cleanup instead of orphaning them.
-                undeleted_ids = []
-                if incremental:
-                    for old_id in tracker.get_memory_ids(filepath):
-                        try:
-                            self.delete(old_id)
-                        except Exception as e:
-                            undeleted_ids.append(old_id)
-                            logger.warning(f"Failed to delete stale chunk {old_id} for {filepath}: {e}")
+                # The new chunks replace the previous ones, which otherwise stay
+                # retrievable next to them. They go last, so that a failed
+                # indexing keeps them; mem0 may merge new text into an old
+                # entry, so there they go first.
+                old_ids = tracker.get_memory_ids(filepath)
+                delete_first = bool(old_ids) and getattr(self.memory, "merges_entries", False)
+                if delete_first:
+                    old_ids = self._delete_stale_chunks(old_ids, filepath)
+                    tracker.mark_indexed(filepath, {"hash": None, "mtime": None}, memory_ids=old_ids)
 
                 # Index the file
                 add_result = self.add(
@@ -1052,11 +1059,14 @@ class Knowledge:
                             f"chunk(s) failed to index"
                         )
                 
+                if not delete_first:
+                    old_ids = self._delete_stale_chunks(old_ids, filepath)
+
                 # Mark as indexed (with memory IDs for future stale-chunk
                 # cleanup). Any old IDs that failed to delete are retained so the
                 # next re-index retries them rather than leaving orphaned chunks.
                 file_info = tracker.get_file_info(filepath)
-                tracker.mark_indexed(filepath, file_info, memory_ids=undeleted_ids + new_memory_ids)
+                tracker.mark_indexed(filepath, file_info, memory_ids=old_ids + new_memory_ids)
                 
                 result.files_indexed += 1
                 
@@ -1064,8 +1074,7 @@ class Knowledge:
                 result.errors.append(f"{filepath}: {str(e)}")
         
         # Save tracker state
-        if incremental:
-            tracker.save()
+        tracker.save()
         
         # Calculate stats
         result.chunks_created = total_chunks
