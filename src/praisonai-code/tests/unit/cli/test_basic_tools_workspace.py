@@ -117,15 +117,10 @@ def test_an_approved_command_is_asked_about_once(dirs, monkeypatch, shell, argum
             asked.append(request.arguments)
             return ApprovalDecision(approved=len(asked) == 1)
 
-    registry = get_approval_registry()
-    previous = registry.get_backend()
-    registry.set_backend(Backend())
-    try:
-        agent = Agent(name="Runner", approval=Backend(),
-                      tools=get_interactive_tools(groups=["basic"], workspace=str(workspace)))
-        result = agent.execute_tool("execute_command", dict(arguments))
-    finally:
-        registry.set_backend(previous) if previous else registry.remove_backend()
+    monkeypatch.setattr(get_approval_registry(), "_global_backend", Backend())
+    agent = Agent(name="Runner", approval=Backend(),
+                  tools=get_interactive_tools(groups=["basic"], workspace=str(workspace)))
+    result = agent.execute_tool("execute_command", dict(arguments))
 
     assert result["stdout"].strip() == str(workspace.resolve() / arguments.get("cwd", ""))
     assert asked == [arguments]
