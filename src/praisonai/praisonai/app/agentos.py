@@ -33,6 +33,8 @@ def _failure_text(what: str, error: BaseException) -> str:
     import logging
     import uuid
 
+    if isinstance(error, InterruptedError):  # a limit or a cancel cut the turn: the text is our own
+        return str(error)
     error_id = uuid.uuid4().hex
     logging.getLogger(__name__).error(
         "AgentOS %s failed [%s]", what, error_id, exc_info=(type(error), error, error.__traceback__),
