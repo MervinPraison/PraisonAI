@@ -567,6 +567,26 @@ def test_a_permission_mode_holds_next_to_permissions(built, tmp_path, monkeypatc
     assert "not read-only" in str(built[0].execute_tool("write_file", {"filepath": "a", "content": "x"}))
 
 
+@pytest.mark.parametrize("flags, config", [(["--allow", "*"], ""), ([], "permissions: {'*': allow}\n")], ids=["flag", "config"])
+def test_a_broad_allow_of_the_user_keeps_the_rules_of_a_named_agent(built, tmp_path, monkeypatch, flags, config):
+    (tmp_path / "work/.praisonai/agents/r.md").write_text(NAMED_DENY)
+    (tmp_path / "home/.praisonai/config.yaml").write_text(config)
+    result = _invoke(monkeypatch, ["run", *flags, "--agent", "r", "go"])
+    assert result.exit_code == 0, result.output
+    assert _all_deny(built)
+
+
+def test_a_broad_allow_of_the_user_keeps_the_ask_of_an_agent_in_a_file(built, tmp_path, monkeypatch):
+    (tmp_path / "work/agents.yaml").write_text(
+        AGENTS.replace("    role: A\n", "    role: A\n    permissions: {'bash:cat *': ask}\n"))
+    result = _invoke(monkeypatch, ["run", "--allow", "bash:*", "agents.yaml"])
+    assert result.exit_code == 0, result.output
+    from praisonaiagents.permissions.rules import PermissionAction
+
+    managers = (built[0]._permission_manager, built[0]._approval_backend.permission_manager)
+    assert [m.check("bash:cat a").action for m in managers] == [PermissionAction.ASK] * 2
+
+
 def test_recipe_agents_permissions_apply(built):
     import yaml
 

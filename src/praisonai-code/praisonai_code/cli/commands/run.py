@@ -984,7 +984,7 @@ def _policy_asks(policy: dict, pattern: str, action: Any) -> bool:
     if pattern == "*" or str(getattr(action, "get", lambda *_: action)("action", action)).lower() != "allow":
         return False
     try:
-        from praisonaiagents.approval.utils import _READ_LISTING_TOOLS, target_prefixes
+        from praisonaiagents.approval.utils import READ_LISTING_TOOLS, target_prefixes
     except ImportError:  # older core
         return False
     start = re.split(r"[*?\[]", pattern, maxsplit=1)[0]  # the text before the first wildcard
@@ -1010,7 +1010,7 @@ def _policy_asks(policy: dict, pattern: str, action: Any) -> bool:
         a, b = (re.split(r"[*?\[]", text, maxsplit=1)[0] for text in (argument, rest))
         return bool(rest) and (a.startswith(b) or b.startswith(a))
 
-    return any(meets(tool, name) for name in asked for tool in tools | _READ_LISTING_TOOLS)
+    return any(meets(tool, name) for name in asked for tool in tools | READ_LISTING_TOOLS)
 
 
 def _apply_config_defaults(
@@ -3783,8 +3783,7 @@ def _run_custom_agent(
         # Resolve per-agent permissions (from definition) under ``config_permissions``, the
         # config's rules with the flags. For the same pattern: flags > config > definition.
         agent_permissions = agent_config.pop("permissions", None) or {}
-        merged_permissions = dict(config_permissions or invocation_permissions or {})
-        merged_permissions.update({p: a for p, a in agent_permissions.items() if p not in merged_permissions})
+        merged_permissions = {**agent_permissions, **(config_permissions or invocation_permissions or {})}
         # Calls that the config's rules leave open are asked about as in a run without rules.
         config_only = approval is None and not (agent_permissions or invocation_permissions)
         
@@ -3870,7 +3869,8 @@ def _run_custom_agent(
         except ImportError:  # older core: ``approval`` above carries the rules
             pass
         else:
-            attach_file_permissions(agent, {"permissions": merged_permissions}, {})
+            # The user's own rules hold for the process; of the two, the stricter counts.
+            attach_file_permissions(agent, {"permissions": agent_permissions}, {})
         if session_id:
             from ..state.project_sessions import apply_cli_session_continuity
 

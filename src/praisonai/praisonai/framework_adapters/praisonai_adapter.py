@@ -787,7 +787,9 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
                         )
 
             agent = PraisonAgent(**agent_kwargs)
-            attach_file_permissions(agent, details, config)
+            # With options of the user, ``approval`` holds their rules and not the file's.
+            by_file = {**details, 'approval': None} if cli_approval(cli_config or {}) else details
+            attach_file_permissions(agent, by_file, config)
             if getattr(agent, "_approval_backend", True) is None:  # e.g. ``--approval bypass``
                 apply_file_approval(agent, cli_approval(cli_config or {}), chosen_by_user=True)
             

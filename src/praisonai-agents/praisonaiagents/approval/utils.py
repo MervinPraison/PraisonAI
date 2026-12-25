@@ -103,7 +103,7 @@ READ_CONTENT_TOOLS = frozenset({
     "grep", "grep_search", "grep_count", "search_files",
     "ast_grep_search", "ast_grep_scan",
 })
-_READ_LISTING_TOOLS = frozenset({
+READ_LISTING_TOOLS = frozenset({
     "list_files", "code_list_files", "list_directory", "list_skill_scripts",
     "glob", "glob_search", "glob_files", "get_file_info", "copy_file", "move_file",
 })
@@ -126,7 +126,7 @@ def read_tool_paths(
     are ignored). A call without a path reads the current directory. A workspace
     argument, or the tool's own workspace *root*, adds each path as seen from there.
     """
-    if tool_name not in READ_CONTENT_TOOLS and tool_name not in _READ_LISTING_TOOLS \
+    if tool_name not in READ_CONTENT_TOOLS and tool_name not in READ_LISTING_TOOLS \
             and not str(tool_name).startswith("lsp_"):
         return None
     args = {str(k).strip().rstrip("=").strip().lower(): v for k, v in (arguments or {}).items()}
