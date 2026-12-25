@@ -49,7 +49,10 @@ def test_an_image_variable_reaches_the_agent(chats, place):
     assert chats[0][2]["attachments"] == ["https://example.com/a.png"]
 
 
-def test_a_loop_over_images_attaches_each_one(chats):
+def test_a_loop_over_images_attaches_each_one(chats, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for name in ("a.png", "b.png"):
+        (tmp_path / name).write_bytes(b"x")
     agent = Agent(name="a", instructions="x", model="gpt-4o-mini")
     Workflow(steps=[loop(Task(name="t", agent=agent, action="describe"), over="files", var_name="image")],
              variables={"files": ["a.png", "b.png"]}).start("go")
@@ -57,7 +60,7 @@ def test_a_loop_over_images_attaches_each_one(chats):
 
 
 @pytest.mark.parametrize("place", PLACES)
-@pytest.mark.parametrize("value", ["nginx:latest", {"id": 7}])
+@pytest.mark.parametrize("value", ["nginx:latest", "output.png", {"id": 7}])
 def test_an_image_variable_that_names_no_file_stays_text(chats, place, value):
     agent = Agent(name="a", instructions="x", model="gpt-4o-mini")
     _run(place, Task(name="t", agent=agent, action="scan {{image}}"), {"image": value})
@@ -66,11 +69,11 @@ def test_an_image_variable_that_names_no_file_stays_text(chats, place, value):
     assert prompt.startswith(f"scan {value}")
 
 
-def test_a_missing_image_file_still_reaches_the_agent(chats):
-    """So that the agent can report it."""
+def test_a_missing_image_file_is_named_in_the_log(chats, caplog):
     agent = Agent(name="a", instructions="x", model="gpt-4o-mini")
     _run("top", Task(name="t", agent=agent, action="describe"), {"image_path": "missing.png"})
-    assert chats[0][2]["attachments"] == ["missing.png"]
+    assert "attachments" not in chats[0][2]
+    assert "'image_path' names no existing file" in caplog.text
 
 
 @pytest.mark.parametrize("place", PLACES)

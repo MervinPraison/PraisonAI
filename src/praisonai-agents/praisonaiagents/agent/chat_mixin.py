@@ -1414,7 +1414,7 @@ class ChatMixin:
             from ..tools.schema import _is_tool_available
             tool_names = []
             for tool in tools_to_use:
-                if not _is_tool_available(tool, self._declared_tool):
+                if not _is_tool_available(tool, getattr(self, "_declared_tool", None)):
                     continue
                 try:
                     if callable(tool) and hasattr(tool, '__name__'):
@@ -2003,7 +2003,7 @@ class ChatMixin:
         # Asked on every request, before the cache: a tool may become available later.
         if isinstance(tools, (list, tuple)):
             from ..tools.schema import _is_tool_available
-            tools = [tool for tool in tools if _is_tool_available(tool, self._declared_tool)]
+            tools = [tool for tool in tools if _is_tool_available(tool, getattr(self, "_declared_tool", None))]
         
         if not tools:
             return []

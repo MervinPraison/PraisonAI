@@ -312,22 +312,20 @@ def _raise_if_stopped() -> None:
 
 
 def _names_a_file(value: Any) -> bool:
-    """Whether ``value`` is a file, a URL, a content part, or a path that ends like a file's."""
+    """Whether ``value`` is an existing file, a URL or a content part."""
     if isinstance(value, dict):
         return "type" in value
     if not isinstance(value, (str, os.PathLike)):
         return False
-    import mimetypes
     path = os.fspath(value)
-    return path.startswith(("http://", "https://", "data:")) or os.path.isfile(path) or bool(
-        mimetypes.guess_type(path)[0])
+    return path.startswith(("http://", "https://", "data:")) or os.path.isfile(path)
 
 
 def _variable_images(variables: Dict[str, Any]) -> Optional[list]:
     """The images that a workflow variable names for a step without images of its own.
 
-    ``image`` can also be a word of the task, such as a container image or a
-    record. Such a value stays text for the prompt.
+    Such a variable can also be a word of the task: a container image, a record,
+    or a file that a later step writes. Such a value stays text for the prompt.
     """
     for name in ("image_path", "image_url", "image"):
         value = variables.get(name)
@@ -335,6 +333,7 @@ def _variable_images(variables: Dict[str, Any]) -> Optional[list]:
             images = list(value) if isinstance(value, (list, tuple)) else [value]
             if all(_names_a_file(image) for image in images):
                 return images
+            logger.warning("Workflow variable %r names no existing file or URL; no image is attached", name)
     return None
 
 
