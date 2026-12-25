@@ -15,6 +15,7 @@ from praisonaiagents._process import end_async_process, ends_with_program
 import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from typing import List, Optional, Dict, Any
 
 from .types import (
@@ -233,10 +234,12 @@ class HookRunner:
         # (e.g. a blocking C call on the worker loop) can never pin the caller's
         # thread forever. Each hook already enforces ``default_timeout``
         # internally; we give the whole chain headroom of one timeout per hook
-        # so legitimately slow sequential chains are not cut short, while still
-        # providing a hard backstop instead of ``timeout=None``.
+        # (its own, where that is longer) so legitimately slow sequential chains
+        # are not cut short, while still providing a hard backstop instead of
+        # ``timeout=None``.
         from ..utils.async_bridge import run_coroutine_from_any_context
-        bridge_timeout = max(self._default_timeout, 1.0) * (len(hooks) + 1)
+        step = max(self._default_timeout, 1.0)
+        bridge_timeout = step + sum(max(step, hook.timeout or 0) for hook in hooks)
         return run_coroutine_from_any_context(
             self.execute(event, input_data, target, _hooks=hooks),
             timeout=bridge_timeout,
@@ -282,11 +285,18 @@ class HookRunner:
             result = await self._execute_single(hook, event, current_input)
             results.append(result)
             
+            if result.output and result.output.modified_input:
+                self._drop_unusable_rewrite(hook, event, result)
+            
             # If hook modified the input, use it for next hook
             if result.success and result.output and result.output.modified_input:
                 # Update input with modifications
                 for key, value in result.output.modified_input.items():
                     if hasattr(current_input, key):
+                        if event in _TEXT_REWRITE_EVENTS and isinstance(
+                            getattr(current_input, key), str
+                        ):
+                            value = str(value)  # hooks are promised text
                         setattr(current_input, key, value)
             
             # Stop if hook blocked
@@ -295,6 +305,23 @@ class HookRunner:
         
         return results
     
+    @staticmethod
+    def _drop_unusable_rewrite(
+        hook: HookDefinition, event: HookEvent, result: HookExecutionResult
+    ) -> None:
+        """Take a ``modified_input`` that nobody can apply out of ``result``.
+
+        One that is not a dict would end the chain and lose the verdicts of the
+        other hooks. A ``None`` on a text event would hide an earlier rewrite.
+        """
+        modified = result.output.modified_input
+        usable = modified if isinstance(modified, dict) else {}
+        if event in _TEXT_REWRITE_EVENTS:
+            usable = {k: v for k, v in usable.items() if v is not None}
+        if usable != modified:
+            logger.warning("Hook '%s' returned a modified_input that cannot be used", hook.name)
+            result.output = replace(result.output, modified_input=usable or None)
+
     async def _execute_single(
         self,
         hook: HookDefinition,

@@ -1618,7 +1618,8 @@ def _adapt_plugin_hooks(plugin: Plugin) -> Iterator[Tuple["HookEvent", Callable]
             decision = _as_decision(new)
             if decision is not None:
                 return decision
-            if isinstance(new, dict) and "content" in new and hasattr(data, "content"):
+            if (isinstance(new, dict) and isinstance(new.get("content"), str)
+                    and hasattr(data, "content")):
                 data.content = new["content"]
                 # Bot delivery reads the canonical rewrite field on the result,
                 # not just the mutated event payload.

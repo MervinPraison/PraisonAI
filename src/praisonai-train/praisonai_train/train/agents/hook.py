@@ -62,14 +62,17 @@ class TrainingHook:
         # Hook is called automatically by the agent's hook system
     """
     
-    def __init__(self, profile: TrainingProfile):
+    def __init__(self, profile: TrainingProfile, agent_name: Optional[str] = None):
         """
         Initialize the training hook.
         
         Args:
             profile: The training profile with suggestions to inject
+            agent_name: Only guide the agent with this name. Agents share one
+                hook registry by default. None guides every agent.
         """
         self.profile = profile
+        self.agent_name = agent_name
     
     def __call__(self, event):
         """
@@ -85,6 +88,9 @@ class TrainingHook:
         """
         # Lazy import to avoid circular dependencies
         from praisonaiagents.hooks import HookResult
+        
+        if self.agent_name is not None and getattr(event, 'agent_name', None) != self.agent_name:
+            return HookResult.allow()
         
         # Build training guidance section
         guidance = self._build_guidance()
@@ -177,7 +183,7 @@ def apply_training(
             return False
     
     # Create the hook
-    hook = TrainingHook(profile)
+    hook = TrainingHook(profile, agent_name=getattr(agent, 'name', None))
     
     # Get the hook registry from the agent
     try:
@@ -193,6 +199,11 @@ def apply_training(
             name=f"training_hook_{profile.session_id}",
             description=f"Training guidance from session {profile.session_id}",
         )
+        
+        # Training applied earlier is replaced, not added to
+        previous_id = getattr(agent, _TRAINING_HOOK_ATTR, None)
+        if previous_id is not None:
+            registry.unregister(previous_id)
         
         # Store hook ID on agent for later removal
         setattr(agent, _TRAINING_HOOK_ATTR, hook_id)

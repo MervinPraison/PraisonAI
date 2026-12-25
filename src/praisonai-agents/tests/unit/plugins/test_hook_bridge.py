@@ -1081,15 +1081,16 @@ class TestRewritesOfDirectHooksStay:
             True, "pay [card] one",
         )
 
+    @pytest.mark.parametrize("footer", [" one", None])
     @pytest.mark.parametrize("priority", PRIORITIES)
-    def test_outbound_message(self, priority):
+    def test_outbound_message(self, priority, footer):
         class _Footer(Plugin):
             @property
             def info(self):
                 return PluginInfo(name="footer", hooks=[PluginHook.MESSAGE_SENDING])
 
             def after_message(self, message):
-                return {**message, "content": f"{message['content']} one"}
+                return {**message, "content": footer and message["content"] + footer}
 
         reg = _wire(_Footer())
         self._mask(reg, HookEvent.MESSAGE_SENDING, priority, "content")
@@ -1100,7 +1101,9 @@ class TestRewritesOfDirectHooksStay:
         results = HookRunner(registry=reg, cwd=os.getcwd()).execute_sync(
             HookEvent.MESSAGE_SENDING, data
         )
-        assert results[-1].output.modified_input["content"] == "paid [card] one"
+        rewrites = [r.output.modified_input for r in results if r.output.modified_input]
+        assert rewrites[-1]["content"] == f"paid [card]{footer or ''}"
+        assert data.content == rewrites[-1]["content"]
 
     def test_two_direct_hooks(self):
         reg = HookRegistry()
@@ -1124,3 +1127,49 @@ class TestRewritesOfDirectHooksStay:
         _, results = _receive(reg)
         assert HookRunner.is_blocked(results) is True
         assert seen == ["hi"]
+
+    @pytest.mark.parametrize("bad", [{"content": None}, "text", ["text"]], ids=repr)
+    @pytest.mark.parametrize("priority", [1, 500])
+    def test_an_unusable_rewrite_changes_nothing(self, priority, bad):
+        reg = HookRegistry()
+        self._mask(reg, HookEvent.MESSAGE_RECEIVED, 100, "content")
+        reg.register_function(
+            event=HookEvent.MESSAGE_RECEIVED, name="bad", priority=priority,
+            func=lambda d: HookResult(modified_input=bad),
+        )
+        data, results = _receive(reg, "pay 4111")
+        assert data.content == "pay [card]"
+        assert HookRunner.is_blocked(results) is False
+        rewrites = [r.output.modified_input for r in results if r.output.modified_input]
+        assert rewrites == [{"content": "pay [card]"}]
+
+    def test_an_unusable_rewrite_keeps_a_denial(self):
+        reg = HookRegistry()
+        for name, result in (
+            ("gate", HookResult.deny("no")), ("bad", HookResult(modified_input="text")),
+        ):
+            reg.register_function(
+                event=HookEvent.MESSAGE_RECEIVED, name=name, func=lambda d, r=result: r,
+            )
+        _, results = _receive(reg)
+        assert HookRunner.is_blocked(results) is True
+
+    def test_a_chain_may_take_as_long_as_its_hooks_allow(self):
+        reg = HookRegistry()
+        for name in ("a", "b", "c"):
+            reg.register_function(
+                event=HookEvent.MESSAGE_RECEIVED, name=name, timeout=30, func=lambda d: None,
+            )
+        limits = []
+
+        def bridge(coro, timeout):
+            limits.append(timeout)
+            return asyncio.run(coro)
+
+        runner = HookRunner(registry=reg, default_timeout=1.0, cwd=os.getcwd())
+        with patch("praisonaiagents.utils.async_bridge.run_coroutine_from_any_context", bridge):
+            runner.execute_sync(HookEvent.MESSAGE_RECEIVED, MessageReceivedInput(
+                session_id="s", cwd=os.getcwd(), event_name=HookEvent.MESSAGE_RECEIVED,
+                timestamp="0", content="hi",
+            ))
+        assert limits == [91.0]

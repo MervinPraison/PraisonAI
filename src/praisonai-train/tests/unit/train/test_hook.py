@@ -300,6 +300,58 @@ class TestTrainingHook:
         assert "Use examples" in result.modified_input.get("prompt", "")
 
 
+class TestSharedRegistry:
+    """Agents use one hook registry by default."""
+
+    @staticmethod
+    def _prompt(registry, agent_name):
+        from praisonaiagents.hooks import BeforeAgentInput, HookEvent, HookRunner
+
+        event = BeforeAgentInput(
+            session_id="s", cwd="/tmp", event_name="before_agent",
+            timestamp="0", agent_name=agent_name, prompt="Hello",
+        )
+        HookRunner(registry=registry).execute_sync(HookEvent.BEFORE_AGENT, event)
+        return event.prompt
+
+    @staticmethod
+    def _train(agent, suggestion):
+        from praisonai_train.train.agents.hook import apply_training
+        from praisonai_train.train.agents.models import TrainingProfile
+
+        assert apply_training(agent, profile=TrainingProfile(
+            agent_name=agent.name, suggestions=[suggestion], quality_score=8.0,
+            summary="", iteration_num=1, session_id="train-123",
+        ))
+
+    @staticmethod
+    def _agent(registry, name):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(name=name, _hook_runner=SimpleNamespace(registry=registry))
+
+    def test_training_applied_again_replaces_the_earlier_one(self):
+        from praisonaiagents.hooks import HookRegistry
+
+        registry = HookRegistry()
+        agent = self._agent(registry, "a")
+        self._train(agent, "old rule")
+        self._train(agent, "new rule")
+        prompt = self._prompt(registry, "a")
+        assert "new rule" in prompt and "old rule" not in prompt
+
+    def test_each_agent_gets_only_its_own_guidance(self):
+        from praisonaiagents.hooks import HookRegistry
+
+        registry = HookRegistry()
+        self._train(self._agent(registry, "a"), "rule a")
+        self._train(self._agent(registry, "b"), "rule b")
+        assert "rule a" in self._prompt(registry, "a")
+        assert "rule b" not in self._prompt(registry, "a")
+        assert "rule b" in self._prompt(registry, "b")
+        assert self._prompt(registry, "c") == "Hello"
+
+
 class TestCLIApplyCommand:
     """Tests for CLI apply command."""
     
