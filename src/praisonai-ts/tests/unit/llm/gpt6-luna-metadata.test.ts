@@ -82,7 +82,7 @@ describe('gpt-6-luna metadata', () => {
     expect(tracker.calculateCost('gemini-3.5-flash-lite', 1_000_000, 1_000_000)).toBeCloseTo(2.8, 8);
   });
 
-  it('includes gpt-6-luna in OpenAI provider models while preserving gpt-4o at index 0', async () => {
+  it('includes gpt-6-luna in OpenAI provider models as the first one', async () => {
     const logs: string[] = [];
     const spy = jest.spyOn(console, 'log').mockImplementation((...args: any[]) => {
       logs.push(args.map(String).join(' '));
@@ -94,7 +94,7 @@ describe('gpt-6-luna metadata', () => {
     }
     const payload = JSON.parse(logs.join('\n'));
     expect(payload.success).toBe(true);
-    expect(payload.data.models[0]).toBe('gpt-4o');
+    expect(payload.data.models[0]).toBe('gpt-6-luna');
     expect(payload.data.models).toContain('gpt-6-luna');
   });
 

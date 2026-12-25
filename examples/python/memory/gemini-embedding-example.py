@@ -39,7 +39,7 @@ def main():
         role="Information Researcher",
         goal="Research and store important information about topics",
         backstory="Expert at analyzing and documenting information with semantic understanding",
-        model="gpt-4o-mini"  # Using GPT for chat, Gemini for embeddings
+        model="gpt-6-luna"  # Using GPT for chat, Gemini for embeddings
     )
     
     retriever = Agent(
@@ -47,7 +47,7 @@ def main():
         role="Information Retriever",
         goal="Retrieve relevant information from memory using semantic search",
         backstory="Specialist in finding and presenting stored information",
-        model="gpt-4o-mini"
+        model="gpt-6-luna"
     )
     
     # Task 1: Store information with semantic meaning

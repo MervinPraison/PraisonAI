@@ -55,6 +55,8 @@ export interface HierarchicalOptions {
   /** Iteration ceiling. Python parity: max_iter. */
   maxIter: number;
   verbose: boolean;
+  /** Cancels the manager's own model calls. */
+  signal?: AbortSignal;
   /** A fresh view of every delegable task, read once per iteration. */
   snapshot: () => ManagerTaskView[];
   /** Names of the agents the manager may delegate to. */
@@ -71,10 +73,15 @@ export interface HierarchicalOptions {
 }
 
 /** Why the loop stopped. Useful to callers and to tests. */
-export type HierarchicalOutcome = 'completed' | 'stopped' | 'max-iterations' | 'invalid-selections' | 'manager-error';
+export type HierarchicalOutcome = 'completed' | 'stopped' | 'max-iterations';
+
+/** A manager that cannot do its job ends the run: tasks nobody handed out must not look like empty answers. */
+function managerFailed(reason: string, cause?: unknown): Error {
+  return Object.assign(new Error(`The manager of the team failed: ${reason}`), cause !== undefined && { cause });
+}
 
 /** Build the Manager agent Python creates for a hierarchical run. */
-async function createManagerAsk(managerLlm: string, verbose: boolean): Promise<(prompt: string) => Promise<string>> {
+async function createManagerAsk(managerLlm: string, verbose: boolean, signal?: AbortSignal): Promise<(prompt: string) => Promise<string>> {
   const { Agent } = await import('./simple');
   const manager = new Agent({
     name: 'Manager',
@@ -87,7 +94,9 @@ async function createManagerAsk(managerLlm: string, verbose: boolean): Promise<(
     markdown: true,
     stream: false,
   });
-  return (prompt: string) => manager.chat(prompt, undefined, undefined, { outputJson: MANAGER_INSTRUCTIONS_SCHEMA as unknown as Record<string, any> });
+  return (prompt: string) => manager.chat(prompt, undefined, signal, { outputJson: MANAGER_INSTRUCTIONS_SCHEMA as unknown as Record<string, any> })
+    // parseManagerInstructions() also reads a reply that only comes close to the schema.
+    .catch((error) => { if (error?.code === 'INVALID_OUTPUT') return error.partialText; throw error; });
 }
 
 /** Pull the manager's JSON out of a reply that may be fenced or padded with prose. */
@@ -116,9 +125,11 @@ export function parseManagerInstructions(reply: string): ManagerInstructions | n
 /**
  * Run the tasks under manager supervision. Returns why the loop ended; task
  * results are left on the team through the `runTask` callback.
+ *
+ * @throws when the manager's model call fails, or it keeps giving answers that cannot be used.
  */
 export async function runHierarchical(options: HierarchicalOptions): Promise<HierarchicalOutcome> {
-  const ask = options.ask ?? (await createManagerAsk(options.managerLlm, options.verbose));
+  const ask = options.ask ?? (await createManagerAsk(options.managerLlm, options.verbose, options.signal));
 
   const excluded = new Set<number>();
   const counted = new Set<number>();
@@ -151,17 +162,15 @@ Provide a JSON with the structure:
 }
 ` + errorContext;
 
-    let instructions: ManagerInstructions | null;
+    let reply: string;
     try {
-      instructions = parseManagerInstructions(await ask(prompt));
+      reply = await ask(prompt);
     } catch (error) {
-      await Logger.error(`Manager parse error: ${(error as Error)?.message ?? String(error)}`);
-      return 'manager-error';
+      if (options.signal?.aborted || (error as Error | undefined)?.name === 'BudgetExceededError') throw error;
+      throw managerFailed((error as Error | undefined)?.message ?? String(error), error);
     }
-    if (!instructions) {
-      await Logger.error('Manager parse error: the reply was not the requested JSON.');
-      return 'manager-error';
-    }
+    const instructions = parseManagerInstructions(reply);
+    if (!instructions) throw managerFailed('its reply was not the requested JSON.');
 
     if (instructions.action.toLowerCase() === 'stop') {
       await Logger.debug('Manager decided to stop task execution');
@@ -173,8 +182,7 @@ Provide a JSON with the structure:
     if (!known) {
       invalidSelections += 1;
       if (invalidSelections > MAX_INVALID_SELECTIONS) {
-        await Logger.error(`Manager produced ${invalidSelections} invalid task selections; aborting.`);
-        return 'invalid-selections';
+        throw managerFailed(`it chose a task that does not exist ${invalidSelections} times in a row.`);
       }
       const validIds = summary.map((view) => view.task_id);
       errorContext =

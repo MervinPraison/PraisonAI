@@ -59,7 +59,7 @@ pub(crate) use output::without_fence;
 pub use output::OutputSchema;
 pub use route::provider_for;
 pub(crate) use route::{provider_of, takes_temperature};
-pub(crate) use reply::parse_reply;
+pub(crate) use reply::{invalid, parse_reply};
 pub use responses::OpenAiResponsesProvider;
 pub(crate) use retry::{jittered, with_retries, DEFAULT_MAX_RETRIES, MAX_RETRY_AFTER};
 
@@ -269,6 +269,9 @@ pub struct LlmConfig {
     /// Base URL (optional, for custom endpoints). When absent, `OPENAI_BASE_URL`
     /// is used by the providers for OpenAI. [`provider_for`] asks any server but
     /// OpenAI itself through Chat Completions.
+    ///
+    /// A user and password in the URL are sent only if there is no API key at all,
+    /// see [`api_key`](Self::api_key). [`GeminiProvider`] sends both.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
     /// Temperature (0.0 - 2.0)
@@ -292,8 +295,9 @@ pub struct LlmConfig {
     /// by itself with a custom temperature, and with tools in Chat Completions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
-    /// Whether `temperature` was explicitly set by the caller (distinguishes explicit `0.7` from default)
-    #[serde(skip)]
+    /// Whether `temperature` was explicitly set by the caller (distinguishes explicit `0.7` from default).
+    /// A plain `temperature: 0.7` in a file counts as the default without this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub temperature_explicit: bool,
     /// Longest wait for one attempt: the whole reply, or the response headers
     /// when streaming. Written as seconds in config files.
@@ -444,7 +448,10 @@ impl LlmConfig {
         self
     }
 
-    /// Set the temperature
+    /// Set the temperature. Claude refuses one other than 1. OpenAI's reasoning
+    /// models take none while they reason, and a warning is logged. GPT-5.1 and
+    /// later take one with the reasoning effort "none", which `gpt-6-luna` gets by
+    /// itself for a temperature, unless an effort is set.
     pub fn temperature(mut self, temp: f32) -> Self {
         self.temperature = temp;
         self.temperature_explicit = true;
@@ -681,6 +688,19 @@ mod tests {
             serde_json::to_value(&config).unwrap()["api_key"],
             "sk-secret"
         );
+    }
+
+    #[test]
+    fn a_chosen_temperature_survives_saving() {
+        for (config, chosen) in [
+            (LlmConfig::new("m").temperature(0.7), true),
+            (LlmConfig::new("m"), false),
+        ] {
+            let saved = serde_json::to_string(&config).unwrap();
+            assert_eq!(saved.contains("temperature_explicit"), chosen, "{saved}");
+            let loaded: LlmConfig = serde_json::from_str(&saved).unwrap();
+            assert_eq!(loaded.has_custom_temperature(), chosen);
+        }
     }
 
     #[test]

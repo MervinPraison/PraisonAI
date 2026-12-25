@@ -15,6 +15,9 @@ import type {
   PraisonStreamChunk
 } from './types';
 import { isSchemaObject } from '../../../schema/to-json-schema';
+import { toolCallInput } from '../../tool-arguments';
+import { pictureOf, withoutEmptyText } from '../image-parts';
+import { importAISDK } from './import-ai';
 
 /**
  * AI SDK prompt message types (simplified for compatibility)
@@ -57,16 +60,19 @@ export type AISDKMessage =
   | AISDKAssistantMessage 
   | AISDKToolMessage;
 
-/** Text, or the text and pictures of a turn with attachments (OpenAI's part format). */
+/** Text, or the text and pictures of a turn with attachments. */
 function toAISDKUserContent(content: unknown): AISDKUserMessage['content'] {
   if (!Array.isArray(content)) return [{ type: 'text', text: (content as string) || '' }];
-  return content.map(part => part?.type === 'image_url'
-    ? {
-        type: 'image',
-        image: part.image_url.url,
-        ...(part.image_url.detail ? { providerOptions: { openai: { imageDetail: part.image_url.detail } } } : {}),
-      }
-    : part);
+  return withoutEmptyText(content).map(part => {
+    const picture = pictureOf(part);
+    return picture
+      ? {
+          type: 'image',
+          image: picture.url,
+          ...(picture.detail ? { providerOptions: { openai: { imageDetail: picture.detail } } } : {}),
+        }
+      : part;
+  });
 }
 
 /**
@@ -93,16 +99,19 @@ export function toAISDKPrompt(messages: Message[]): AISDKMessage[] {
           // ai@5+ ones; both are sent so either major accepts the follow-up.
           return {
             role: 'assistant' as const,
-            content: msg.tool_calls.map(tc => {
-              const args = safeParseJSON(tc.function.arguments);
-              return {
-                type: 'tool-call' as const,
-                toolCallId: tc.id,
-                toolName: tc.function.name,
-                args,
-                input: args
-              };
-            })
+            content: [
+              ...(msg.content ? [{ type: 'text' as const, text: msg.content }] : []),
+              ...msg.tool_calls.map(tc => {
+                const args = toolCallInput(tc.function.arguments);
+                return {
+                  type: 'tool-call' as const,
+                  toolCallId: tc.id,
+                  toolName: tc.function.name,
+                  args,
+                  input: args
+                };
+              })
+            ]
           };
         }
         return {
@@ -159,7 +168,7 @@ export async function toAISDKTools(tools: ToolDefinition[]): Promise<Record<stri
   let toolHelper: any;
   let jsonSchemaHelper: any;
   try {
-    const aiPkg: any = await import('ai' as string);
+    const aiPkg: any = await importAISDK();
     toolHelper = aiPkg.tool ?? null;
     jsonSchemaHelper = aiPkg.jsonSchema ?? null;
   } catch {
@@ -168,7 +177,8 @@ export async function toAISDKTools(tools: ToolDefinition[]): Promise<Record<stri
   }
   if (!toolHelper || !jsonSchemaHelper) {
     try {
-      const providerUtils: any = await import('@ai-sdk/provider-utils');
+      const names = ['@ai-sdk/provider-utils']; // not a plain string, see importAISDK()
+      const providerUtils: any = await import(/* webpackIgnore: true */ /* turbopackIgnore: true */ /* @vite-ignore */ names[0]);
       toolHelper = toolHelper ?? providerUtils.tool ?? null;
       jsonSchemaHelper = jsonSchemaHelper ?? providerUtils.jsonSchema ?? null;
     } catch {
@@ -287,10 +297,11 @@ export function extractToolCallsFromContent(content: unknown[]): ToolCall[] {
 /**
  * Normalize AI SDK usage to praisonai-ts token counts. AI SDK v5+ reports
  * `inputTokens`/`outputTokens`; v4 reported `promptTokens`/`completionTokens`.
+ * The model objects of v6+ give each count as `{ total, ... }`.
  */
 export function toPraisonUsage(usage: any): PraisonTokenUsage | undefined {
   if (!usage) return undefined;
-  const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+  const num = (v: any): number => (typeof v === 'number' && Number.isFinite(v) ? v : v?.total ? num(v.total) : 0);
   const promptTokens = num(usage.inputTokens ?? usage.promptTokens);
   const completionTokens = num(usage.outputTokens ?? usage.completionTokens);
   return { promptTokens, completionTokens, totalTokens: promptTokens + completionTokens };

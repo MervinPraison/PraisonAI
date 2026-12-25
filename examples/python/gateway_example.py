@@ -24,13 +24,13 @@ gateway_config = GatewayConfig(
 researcher = Agent(
     name="researcher",
     instructions="You research topics thoroughly and provide detailed information.",
-    model="gpt-4o-mini"
+    model="gpt-6-luna"
 )
 
 writer = Agent(
     name="writer",
     instructions="You write clear, engaging content based on research.",
-    model="gpt-4o-mini"
+    model="gpt-6-luna"
 )
 
 # Example: Simple agent interaction

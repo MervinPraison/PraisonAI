@@ -443,7 +443,7 @@ impl FastContext {
 /// Auto agents configuration
 #[derive(Debug, Clone, Default)]
 pub struct AutoAgentsConfig {
-    /// Task description
+    /// Task description, for your own use: `generate_with` takes the task
     pub task: String,
     /// Number of agents to create. The model decides if it is not set.
     pub num_agents: Option<usize>,

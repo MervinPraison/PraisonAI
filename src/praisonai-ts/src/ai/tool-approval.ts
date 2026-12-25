@@ -470,6 +470,8 @@ export function withApproval<TInput, TOutput>(options: {
         toolName: options.name,
         input,
         reason: options.description,
+        // A manager passed in is answered by its owner; the shared one may have nobody to ask.
+        fallback: options.approvalManager ? undefined : createCLIApprovalPrompt(),
       });
 
       if (!approved) {
@@ -536,8 +538,12 @@ function refuseWithoutTerminal(toolName: string): false {
   return false;
 }
 
+/** The question being asked on each input stream: two at once would share one answer. */
+const asking = new WeakMap<object, Promise<unknown>>();
+
 /**
- * Create a CLI-based approval prompt.
+ * Create a CLI-based approval prompt. Questions on the same input are asked one
+ * after the other.
  *
  * Without a terminal on stdin it refuses instead of waiting for an answer that
  * cannot come. Pass `input` to read answers from another stream, or from a pipe
@@ -557,10 +563,7 @@ export function createCLIApprovalPrompt(options?: {
   /** Output stream (default: process.stdout) */
   output?: NodeJS.WritableStream;
 }): ApprovalHandler {
-  return async (request, context): Promise<boolean> => {
-    if (!options?.input && !(typeof process !== 'undefined' && process.stdin?.isTTY)) {
-      return refuseWithoutTerminal(request.toolName);
-    }
+  const ask: ApprovalHandler = async (request, context) => {
     const readline = await import('readline');
     const rl = readline.createInterface({
       input: options?.input || process.stdin,
@@ -588,6 +591,16 @@ export function createCLIApprovalPrompt(options?: {
         console.log(approved ? '✅ Approved' : '❌ Denied');
       });
     }).finally(() => signal?.removeEventListener('abort', close));
+  };
+
+  return async (request, context): Promise<boolean> => {
+    if (!options?.input && !(typeof process !== 'undefined' && process.stdin?.isTTY)) {
+      return refuseWithoutTerminal(request.toolName);
+    }
+    const input = options?.input ?? process.stdin;
+    const answer = (asking.get(input) ?? Promise.resolve()).then(() => ask(request, context));
+    asking.set(input, answer.catch(() => undefined));
+    return answer;
   };
 }
 

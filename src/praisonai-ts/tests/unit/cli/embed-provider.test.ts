@@ -3,12 +3,6 @@
  * of the default model. Fetch is replaced, so nothing leaves the machine.
  */
 jest.unmock('openai');
-// The OpenAI client sends with node-fetch, the AI SDK with the global fetch.
-jest.mock('node-fetch', () => ({
-  __esModule: true,
-  ...jest.requireActual('node-fetch'),
-  default: (url: string, init: RequestInit) => globalThis.fetch(url, init),
-}));
 
 import fs from 'node:fs';
 import os from 'node:os';

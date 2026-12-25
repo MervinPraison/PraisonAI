@@ -1,8 +1,11 @@
 import { stopReasonFor } from './finish-reason';
-import { cancelledOr } from '../llm/answer-outcome';
-import { isSchemaObject, toJsonSchema as convertSchema, toToolParameters } from '../schema/to-json-schema';
-import { OpenAIService } from '../llm/openai';
+import { cancelledOr, cutObjectError, invalidOutputError } from '../llm/answer-outcome';
+import { isSchemaObject, jsonSchemaOf, looksLikeJsonSchema } from '../schema/to-json-schema';
+import { functionTool, normalizeTools, parseToolArguments, type AgentTools } from '../tools/agent-tools';
+import { OpenAIService } from '../llm/openai-service';
+import { isTransientError, requestedDelayMs, wait } from '../llm/retry';
 import { timerDelay } from '../utils/timers';
+import { setHidden } from '../utils/hidden';
 import { Logger } from '../utils/logger';
 import { expectAbort, logErrorOnce } from '../utils/log-once';
 import type { ChatCompletionTool } from 'openai/resources/chat/completions';
@@ -11,7 +14,10 @@ import type { LLMProvider } from '../llm/providers/types';
 import type { BackendResolutionResult } from '../llm/backend-resolver';
 import { ApprovalManager } from '../ai/tool-approval';
 import { createDefaultApprovalManager, resolveApprovalOption } from './features/approval-gate';
-import { TurnTranscript } from './features/turn-transcript';
+import { settledEvents, TurnTranscript } from './features/turn-transcript';
+import { planToolRound, runToolRound } from './features/tool-round';
+import { answerAtLimit, RepeatGuard, roundToolChoice, wrapUpMessage } from './features/step-limit';
+import { completeToolRounds, ConversationWindow, replayedMessages, restoredMessages } from './features/conversation-window';
 import { linkAbortSignal } from '../utils/abort-link';
 import { getEnv } from '../llm/openaiClientOptions';
 import { resolveDefaultModel } from '../llm/default-model';
@@ -35,8 +41,10 @@ import type { LLMConfig } from '../llm';
 import type { Task, TaskOutput } from './types';
 import {
   buildMultimodalPrompt,
+  readPromptParts,
   resolveTaskContext,
   withTaskContext,
+  type AgentPromptParts,
   type PromptPart,
   type TaskContext,
 } from './features/chat-options';
@@ -89,11 +97,13 @@ import {
   resolveAutonomy,
   type AutonomyConfig,
 } from './features/autonomy';
-import { resolveBudget, type AgentBudget, type BudgetExceededAction } from './features/budget';
+import type { ToolContext } from '../tools/decorator';
+import { resolveBudget, type AgentBudget, type AgentCostSummary, type BudgetExceededAction } from './features/budget';
 // Type-only: the learn stores import fs/os/path at their top level, and a
 // value import would put them on this file's graph, which the webview gate
 // rejects. The manager is constructed on first use instead.
 import type { LearnManager } from '../memory/learn';
+import { traced, tracedProvider, tracedTurn } from '../trace/active';
 import {
   assembleToolDefs,
   dispatchToolDescribe,
@@ -136,30 +146,6 @@ export function writeTokenToStdout(token: string): void {
   if (typeof process !== 'undefined' && process.stdout) {
     process.stdout.write(token);
   }
-}
-
-/**
- * Earlier messages as they are sent again. Tool context is kept, so a restored
- * tool-calling conversation replays intact: `tool_calls` (their message may have
- * no content), the `tool_call_id` of each result, and its `name`, which the AI
- * SDK path needs. An answer without any text is left out: Anthropic refuses the
- * whole request over one, and then every later turn would fail.
- */
-function replayedMessages(history: readonly any[]): any[] {
-  const replayed: any[] = [];
-  for (const msg of history) {
-    if (!msg.role) continue;
-    if (!msg.tool_calls) {
-      if (msg.content == null) continue;
-      if (msg.role === 'assistant' && typeof msg.content === 'string' && !/\S/.test(msg.content)) continue;
-    }
-    const replay: any = { role: msg.role, content: msg.content };
-    if (msg.tool_calls) replay.tool_calls = msg.tool_calls;
-    if (msg.tool_call_id) replay.tool_call_id = msg.tool_call_id;
-    if (msg.name) replay.name = msg.name;
-    replayed.push(replay);
-  }
-  return replayed;
 }
 
 /**
@@ -225,12 +211,13 @@ export interface SimpleAgentConfig {
   pretty?: boolean;
   /** 
    * LLM model to use. Accepts:
-   * - Model name: "gpt-4o-mini", "claude-3-sonnet"
-   * - Provider/model: "openai/gpt-4o", "anthropic/claude-3"
-   * Default: "gpt-4o-mini"
+   * - Model name: "gpt-6-luna", "claude-3-sonnet"
+   * - Provider/model: "openai/gpt-6-luna", "anthropic/claude-3"
+   * Default: "gpt-6-luna"
    * Also accepts an LLMConfig object ({ model, temperature, maxTokens,
-   * apiKey, baseURL }) or a model object that answers by itself (any
-   * LLMProvider, such as ScriptedModel). Python parity: llm (Optional[Union[str, Any]]).
+   * apiKey, baseURL }), an AI SDK model object such as openai("gpt-6-luna"), or a
+   * model object that answers by itself (any LLMProvider, such as
+   * ScriptedModel). Python parity: llm (Optional[Union[str, Any]]).
    */
   llm?: AgentModelInput;
   /**
@@ -261,9 +248,11 @@ export interface SimpleAgentConfig {
   stream?: boolean;
   /**
    * Tools available to the agent.
-   * Can be plain functions (auto-schema) or OpenAI tool definitions.
+   * Plain functions, `tool()` and `createTool()` tools, AI SDK tools, MCP tools
+   * or OpenAI tool definitions, in a list; or a named set, `{ weather: tool }`.
+   * Anything else throws.
    */
-  tools?: any[] | Function[];
+  tools?: AgentTools;
   /**
    * JSON Schema for structured output (mirrors Python's output_json /
    * output_pydantic). When set, responses are constrained via OpenAI's
@@ -285,16 +274,16 @@ export interface SimpleAgentConfig {
    */
   approval?: boolean | ApprovalManager;
   /**
-   * Maximum number of tool-call round-trips before the loop is aborted
-   * (default: 20, matching Python's `ExecutionConfig.max_iter`). When the cap
-   * is reached the run sets `lastStopReason = 'max_steps'` and throws instead
-   * of silently returning an empty string, so exhaustion is observable.
+   * Maximum number of tool-call round-trips (default: 20, matching Python's
+   * `ExecutionConfig.max_iter`). When they are used up, the model is asked once
+   * more, without tools, for the best answer it can give, and the run ends with
+   * `lastStopReason = 'max_steps'`. It throws only when there is no text at all.
    */
   maxIterations?: number;
   /**
    * Maximum number of tool calls executed within a single round-trip
    * (default: 10, matching Python's `ExecutionConfig.max_tool_calls_per_turn`).
-   * Extra tool calls beyond this cap in one turn are ignored.
+   * Calls beyond this cap are not run, and the model is told so.
    */
   maxToolCallsPerTurn?: number;
   /**
@@ -416,8 +405,11 @@ export interface SimpleAgentConfig {
    */
   web?: boolean | string | AgentWebConfig;
   /**
-   * Context budgeting: `true`, a ContextManagerConfig or a ContextManager.
-   * Every turn is recorded into it; read it back via getContextManager().
+   * Bounds how much of a long conversation is sent: `true` (the context window
+   * of the model), a ContextManagerConfig, a ContextManager, or "sliding_window"
+   * / "truncate". At 80% of the limit the oldest turns are left out of the
+   * request, down to 60%; getHistory() and the saved chat keep everything.
+   * Every turn is also recorded; read it back via getContextManager().
    * Python parity: context (Optional[Union[bool, str, Dict[str, Any], 'ContextConfig', 'ContextManager']]).
    */
   context?: boolean | string | ContextManagerConfig | ContextManager;
@@ -505,8 +497,9 @@ export interface SimpleAgentConfig {
    */
   sandbox?: boolean | Record<string, unknown>;
   /**
-   * Retry transient provider failures (429, 5xx, ECONNRESET, ETIMEDOUT) with
-   * jittered exponential backoff. `true` uses the Python defaults.
+   * Retry transient provider failures (429, 5xx, lost connections) with jittered
+   * exponential backoff, `maxRetries` times in all. `true` uses the Python
+   * defaults. Default: the model client itself tries three times, quickly.
    * Python parity: retry (Optional[Union[bool, Dict[str, Any], 'RetryBackoffConfig']]).
    */
   retry?: boolean | AgentRetryConfig;
@@ -571,7 +564,7 @@ export interface AgentRetryConfig {
   baseDelay?: number;
   maxDelay?: number;
   jitterRatio?: number;
-  /** Override the retryable-error test (default: 429, 5xx, ECONNRESET, ETIMEDOUT). */
+  /** Override the retryable-error test (default: 408, 409, 429, 5xx and lost connections, unless the account is out of credit). */
   shouldRetry?: (error: unknown) => boolean;
 }
 
@@ -654,7 +647,7 @@ export interface AgentChatOptions {
   /** Python parity: temperature (Optional[float]). Sampling temperature for this call. */
   temperature?: number;
   /** Python parity: tools (Optional[List[Any]]). Tools for this call only (replaces the agent's). */
-  tools?: any[];
+  tools?: AgentTools;
   /** Python parity: output_json (Optional[Any]). JSON Schema for structured output on this call. */
   outputJson?: Record<string, any>;
   /**
@@ -726,7 +719,18 @@ export interface AgentChatCallOptions extends AgentChatOptions {
  * response; `error` carries a thrown error.
  */
 export type AgentEvent =
-  | { type: 'text'; delta: string }
+  /**
+   * A piece of the answer. `provisional` marks text that may still be replaced:
+   * by a `retry` (reflection, or guardrails with `maxGuardrailRetries`), or by the
+   * structured answer in `finish` (`outputSchema`, `outputJson`).
+   */
+  | { type: 'text'; delta: string; provisional?: true }
+  /**
+   * The answer shown so far is withdrawn and a new one follows: a guardrail
+   * rejected it, or reflection improved it. Drop the text since the last tool
+   * result. `text` is what stays: all the text shown before that.
+   */
+  | { type: 'retry'; reason: string; text: string }
   /**
    * A tool is about to run. `callId` is the provider's id for this invocation
    * and is the ONLY key that may pair a result to its call -- matching by
@@ -768,10 +772,16 @@ interface PreparedTurn {
   /** The caller's prompt, as recorded in memory/context/hooks. */
   userPrompt: string;
   extraSystem: string[];
-  temperature: number;
+  temperature: number | undefined;
   tools?: any[];
   streaming: boolean;
   outputSchema?: Record<string, any>;
+  /** What the answer is checked against. */
+  answerSchema?: Record<string, any>;
+  /** The provider has checked the answer already. */
+  answerFits?: boolean;
+  /** The provider has read the answer as JSON and found a string. */
+  answerDecoded?: boolean;
   toolChoice?: 'auto' | 'none' | 'required' | { type: 'function'; function: { name: string } };
   seed?: number;
   /**
@@ -796,6 +806,8 @@ interface PreparedTurn {
   sentPrompt: string;
   /** Tool names used in this run (the skill review's input). */
   toolsUsed: string[];
+  /** Notices when the model repeats one call without getting further. */
+  repeats: RepeatGuard;
   /** How this run ended; published as `lastStopReason`. */
   stopReason: StopReason | null;
 }
@@ -817,6 +829,15 @@ const WEB_SEARCH_PROVIDERS: Record<string, { module: string; entry: string }> = 
   perplexity: { module: 'perplexity', entry: 'perplexitySearch' },
   parallel: { module: 'parallel', entry: 'parallelSearch' },
 };
+
+/** The Handoff behind each transfer tool, so the call can be given its run. The function belongs to one agent. */
+const handoffTools = new WeakMap<Function, Handoff>();
+/** The tool object behind each registered `execute`, which also takes a call context. */
+const toolObjects = new WeakMap<Function, { parallel?: boolean; needsApproval?: unknown }>();
+
+// Loaded with the first turn that needs them, and kept: `import()` of a loaded module still costs a few microseconds.
+let recall: typeof import('./features/recall') | undefined;
+let answerCheck: typeof import('../schema/check-answer') | undefined;
 
 /** Load one web-search provider, keeping its SDK off every bundle's graph. */
 async function loadWebSearchProvider(name: string): Promise<(config?: any) => any> {
@@ -874,13 +895,6 @@ function wrapFetchWithBodyExtras(
   return wrapped as typeof fetch;
 }
 
-function isRetryableError(error: any): boolean {
-  const status = error?.status ?? error?.statusCode ?? error?.response?.status;
-  if (status === 429 || (typeof status === 'number' && status >= 500)) return true;
-  const code = error?.code ?? error?.cause?.code;
-  return code === 'ECONNRESET' || code === 'ETIMEDOUT';
-}
-
 type ResolvedRetryConfig = Required<Omit<AgentRetryConfig, 'shouldRetry'>> & Pick<AgentRetryConfig, 'shouldRetry'>;
 
 function resolveRetryConfig(retry: boolean | AgentRetryConfig | undefined): ResolvedRetryConfig | undefined {
@@ -893,20 +907,6 @@ function resolveRetryConfig(retry: boolean | AgentRetryConfig | undefined): Reso
     jitterRatio: cfg.jitterRatio ?? 0.5,
     shouldRetry: cfg.shouldRetry,
   };
-}
-
-/** Wait for `ms`, or until `signal` aborts. */
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
-  return new Promise((resolve) => {
-    if (signal?.aborted) return resolve();
-    const wake = () => {
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', wake);
-      resolve();
-    };
-    const timer = setTimeout(wake, timerDelay(ms));
-    signal?.addEventListener('abort', wake, { once: true });
-  });
 }
 
 function normaliseToolChoice(
@@ -923,12 +923,8 @@ function normaliseToolChoice(
  * with zod-to-json-schema (or zod v4's own `toJSONSchema`). Anything else is
  * reported as not honoured and ignored.
  */
-async function toJsonSchema(schema: any): Promise<Record<string, any> | undefined> {
-  if (!schema || typeof schema !== 'object') return undefined;
-  if (isSchemaObject(schema)) return convertSchema(schema);
-  if ('type' in schema || 'properties' in schema || '$schema' in schema || 'anyOf' in schema || 'oneOf' in schema) {
-    return schema as Record<string, any>;
-  }
+function toJsonSchema(schema: any): Record<string, any> | undefined {
+  if (isSchemaObject(schema) || looksLikeJsonSchema(schema)) return jsonSchemaOf(schema);
   notYetHonoured('Agent.chat', 'outputPydantic', 'Pass a JSON Schema, an object with toJSONSchema(), or a zod schema.');
   return undefined;
 }
@@ -994,8 +990,8 @@ export class Agent {
   private approvalManager?: ApprovalManager;
   private maxIterations: number;
   private maxToolCallsPerTurn: number;
-  /** Resolved from `maxBudget`/`onBudgetExceeded`; meters every model call. */
-  private _budget?: AgentBudget;
+  /** Counts every model call's usage; capped by `maxBudget`/`onBudgetExceeded`. */
+  private _budget!: AgentBudget;
   /**
    * Terminal reason for the most recent run (mirrors Python's
    * `Agent.last_stop_reason`). `null` until the agent has run at least once.
@@ -1044,14 +1040,14 @@ export class Agent {
   private _apiKey?: string;
   private _baseURL?: string;
   private _fetch?: typeof fetch;
+  /** `_fetch` without this agent's own body fields, for another agent that uses its credentials. */
+  private _plainFetch?: typeof fetch;
   /** True when the outgoing fetch is wrapped so body extras (seed, reasoning_effort) can be injected. */
   private _fetchWrapped: boolean = false;
   /** Whether the caller chose the model explicitly (AgentTeam only overrides an implicit default). */
   private _llmExplicit: boolean;
-  private defaultTemperature: number = 0.7;
+  private defaultTemperature: number | undefined = 0.7;
   private defaultMaxTokens?: number;
-  /** The Handoff behind each transfer tool, so the call can be given its run. */
-  private _handoffTools = new WeakMap<Function, Handoff>();
   /** Python `task_name`/`task_description`/`task_id` of the most recent turn. */
   private _taskContext?: TaskContext;
   /** Resolved from `backend`/`runOn`: the managed runtime the whole agent runs on. */
@@ -1118,6 +1114,8 @@ export class Agent {
   private rules?: RulesManager;
   private hooks?: HooksManager;
   private contextManager?: ContextManager;
+  /** Set with `context`, and once the provider refused a request as too long. */
+  private _window?: ConversationWindow;
   private _skillsInput?: string | string[] | SkillDiscoveryOptions | SkillManager;
   private _webInput?: SimpleAgentConfig['web'];
   private _webAttached = false;
@@ -1190,8 +1188,9 @@ export class Agent {
     // `model` is the canonical name (Python parity); `llm` may be a string or an
     // LLMConfig whose apiKey/baseURL/temperature/maxTokens are honoured too.
     // Either may also be a model object, which then answers every turn itself.
-    const fromModel = resolveModelInput('model', config.model);
-    const fromLlm = resolveModelInput('llm', config.llm);
+    const maxTokens = () => this.defaultMaxTokens;
+    const fromModel = resolveModelInput('model', config.model, maxTokens);
+    const fromLlm = resolveModelInput('llm', config.llm, maxTokens);
     const llmConfig: LLMConfig | undefined = fromModel.config ?? fromLlm.config;
     const llmName = fromLlm.name;
     this._modelObject = fromModel.name ? fromModel.provider : fromLlm.provider;
@@ -1212,14 +1211,16 @@ export class Agent {
     this.llm = fromModel.name || llmName || authModel || resolveDefaultModel();
     // auth= pins the vendor too, so it counts as an explicit choice.
     this._llmExplicit = config.model !== undefined || config.llm !== undefined || config.auth !== undefined;
-    if (llmConfig?.temperature !== undefined) this.defaultTemperature = llmConfig.temperature;
+    if (llmConfig?.temperature !== undefined || (fromModel.name ? fromModel : fromLlm).ownTemperature) {
+      this.defaultTemperature = llmConfig?.temperature;
+    }
     this.defaultMaxTokens = llmConfig?.maxTokens;
     this.markdown = config.markdown ?? true;
     this.streamEnabled = config.stream ?? true;
     // NOTE: this.tools is rebuilt below from a snapshot of config.tools —
-    // aliasing the caller's array while addAutoGeneratedToolDefinition pushes
-    // into it corrupted the list (raw functions + duplicate definitions were
-    // sent to the API).
+    // aliasing the caller's array while definitions are pushed into it
+    // corrupted the list (raw functions + duplicate definitions were sent to
+    // the API).
     this.tools = undefined;
     this.outputSchema = config.outputSchema;
     this.outputSchemaName = config.outputSchemaName || 'response';
@@ -1261,13 +1262,15 @@ export class Agent {
     // (also used by AgentTeam's default model) sees them.
     // (Plain assignments, not `??`: an LLMConfig fallback is not a default the
     // parity checker should read as one.)
-    this._apiKey = config.apiKey;
+    setHidden(this, { _apiKey: config.apiKey });
     if (this._apiKey === undefined) this._apiKey = llmConfig?.apiKey;
     this._baseURL = config.baseURL;
     if (this._baseURL === undefined) this._baseURL = llmConfig?.baseURL;
     this._fetch = wrapFetchWithBodyExtras(config.fetch, () => this.requestExtras());
     this._fetchWrapped = this._fetch !== undefined;
     if (!this._fetchWrapped) this._fetch = config.fetch;
+    this.retryConfig = resolveRetryConfig(config.retry);
+    this._plainFetch = config.fetch;
     this.configureModel(this.llm);
 
     // Configure logging
@@ -1275,11 +1278,10 @@ export class Agent {
     Logger.setPretty(this.pretty);
 
     // Process tools array - handle both tool definitions and functions.
-    if (config.tools && Array.isArray(config.tools)) {
+    if (config.tools) {
       const processed = this.processToolInputs(config.tools, []);
       if (processed.length > 0) {
-        this.tools = this.tools || [];
-        this.tools.push(...processed);
+        (this.tools ??= []).push(...processed);
       }
     }
 
@@ -1290,7 +1292,7 @@ export class Agent {
 
         // Auto-generate tool definition if not already provided
         if (!this.hasToolDefinition(name)) {
-          this.addAutoGeneratedToolDefinition(name, func);
+          (this.tools ??= []).push(functionTool(name, func).definition);
         }
       }
     }
@@ -1335,30 +1337,37 @@ export class Agent {
     this._backendPromise = null;
     if (this._modelObject) {
       this._useAISDKBackend = true;
-      this._backend = this.meteredProvider(this._modelObject, modelName);
+      this._backend = this.meteredProvider(this.withoutOwnRetries(this._modelObject), modelName);
       this._backendSource = 'custom';
     }
     this.llmService = this.openAIService(modelId);
   }
 
-  /** An OpenAIService on this agent's credentials (or on `apiKey`), metered by `maxBudget` when set. */
+  /** An OpenAIService on this agent's credentials (or on `apiKey`), counted and capped by the budget. */
   private openAIService(modelId: string, { apiKey }: { apiKey?: string } = { apiKey: this._apiKey }): OpenAIService {
     const budget = this._budget;
     const service = new OpenAIService(modelId, {
       apiKey,
       baseURL: this._baseURL,
       fetch: this._fetch,
+      ...(this.retryConfig ? { maxRetries: 0 } : {}),
       // Each turn reads the finish reason of its own calls (`lastStopReason`).
       onFinish: () => {},
-      ...(budget ? { onUsage: (usage: unknown) => budget.add(modelId, usage) } : {}),
+      onUsage: (usage) => budget.add(modelId, usage),
+      warnUncounted: budget.capped,
     });
     // Usage arrives through onUsage; the proxy only refuses and settles.
-    return budget ? budget.meter(service, modelId, { readUsage: false }) : service;
+    return budget.capped ? budget.meter(service, modelId, { readUsage: false }) : service;
   }
 
-  /** Meter an AI SDK provider's calls against `maxBudget` when set. */
+  /** With `retry` set the agent counts the tries, so a client must not add its own. */
+  private withoutOwnRetries(provider: LLMProvider): LLMProvider {
+    return (this.retryConfig && provider.withMaxRetries?.(0)) || provider;
+  }
+
+  /** Count a provider's calls, and cap them by `maxBudget` when set. */
   private meteredProvider(provider: LLMProvider, model: string): LLMProvider {
-    return this._budget ? this._budget.meter(provider, parseModelString(model).modelId) : provider;
+    return this._budget.meter(provider, parseModelString(model).modelId);
   }
 
   /**
@@ -1373,53 +1382,16 @@ export class Agent {
   }
 
   /**
-   * Convert a tools array (plain functions, FunctionTool-like objects with
-   * `execute`, or OpenAI tool definitions) into OpenAI tool definitions pushed
-   * into `sink`, registering the implementations on this agent. Iterates a
-   * SNAPSHOT of the input: an auto-generated definition must never be
-   * re-processed into a duplicate.
+   * Push the OpenAI definition of each tool into `sink` and register what it runs.
+   * The input list is only read, so it may be the caller's own.
    */
-  private processToolInputs(tools: any[], sink: any[]): any[] {
-    const inputTools = [...tools];
-
-    for (let i = 0; i < inputTools.length; i++) {
-      const tool = inputTools[i];
-
-      if (typeof tool === 'function') {
-        // If it's a function, extract its name and register it
-        const funcName = tool.name || `function_${i}`;
-
-        // Skip functions with empty names
-        if (funcName && funcName.trim() !== '') {
-          this.registerPlainFunction(funcName, tool, sink);
-        } else {
-          // Generate a random name for functions without names
-          const randomName = `function_${Math.random().toString(36).substring(2, 9)}`;
-          this.registerPlainFunction(randomName, tool, sink);
-        }
-      } else if (tool && typeof tool === 'object' && typeof tool.execute === 'function' && tool.name) {
-        // If it's a FunctionTool instance (has execute method and name)
-        const funcName = tool.name;
-
-        // Register the execute function with args as object (not spread)
-        this.registerToolFunction(funcName, async (args: any) => {
-          return tool.execute(args);
-        });
-
-        // Add the tool definition from FunctionTool
-        sink.push(tool.toOpenAITool ? tool.toOpenAITool() : {
-          type: 'function',
-          function: {
-            name: tool.name,
-            description: tool.description || `Function ${tool.name}`,
-            // MCP clients name the schema `inputSchema`.
-            parameters: toToolParameters(tool.parameters ?? tool.inputSchema, `Tool '${tool.name}'`),
-          }
-        });
-      } else {
-        // If it's already a tool definition, add it as is
-        sink.push(tool);
+  private processToolInputs(tools: AgentTools, sink: any[]): any[] {
+    for (const { name, definition, run, tool } of normalizeTools(tools)) {
+      if (run) {
+        if (tool) toolObjects.set(run, tool);
+        this.registerToolFunction(name, run);
       }
+      sink.push(definition);
     }
     return sink;
   }
@@ -1482,20 +1454,8 @@ export class Agent {
     this._sandboxConfig = resolveSandbox(config.sandbox);
     this._selfImprove = resolveSelfImprove(config.selfImprove, (message) => { void Logger.warn(`Agent ${this.name}: ${message}`); });
     this._toolConfig = resolveToolConfig(config.toolConfig);
-    // `parallel` is Python's deprecated alias for
-    // ExecutionConfig.parallel_tool_calls, which is forwarded to the model as
-    // the `parallel_tool_calls` request field -- it decides whether the MODEL
-    // may batch tool calls, not how this process runs them. It therefore
-    // travels the same way `seed` does, and is unavailable for the same reason.
-    if (this._toolConfig?.parallel !== undefined && (this._useAISDKBackend || !this._fetchWrapped)) {
-      notYetHonoured(
-        'Agent',
-        'toolConfig',
-        this._useAISDKBackend
-          ? '`parallel` is only forwarded on the OpenAI-compatible path; non-OpenAI backends do not receive it yet.'
-          : 'No fetch implementation is available to carry `parallel`.'
-      );
-    }
+    // `parallel` decides here whether the calls of a round overlap. On the
+    // OpenAI-compatible path the model is told as well (`parallel_tool_calls`).
     this._learnConfig = resolveLearnConfig(config.learn, (message) => { void Logger.warn(`Agent ${this.name}: ${message}`); });
     if (this._learnConfig) {
       // `scope: 'global'` is accepted by the resolver (Python's enum has it)
@@ -1514,7 +1474,6 @@ export class Agent {
     this.attachContext(config.context);
     this._webInput = config.web;
     if (config.skills !== undefined) this._skillsInput = config.skills;
-    this.retryConfig = resolveRetryConfig(config.retry);
 
     const nimReasoning = this._fetchWrapped && nvidiaNimReasoningKwargs(this.llm, config.reasoningEffort);
     if (config.reasoningEffort !== undefined && !nimReasoning && (this._useAISDKBackend || !this._fetchWrapped)) {
@@ -1570,7 +1529,7 @@ export class Agent {
       this.handoffs.push(h);
       const def = h.getToolDefinition();
       const transfer = async (args: Record<string, unknown>) => this.executeHandoff(h, args);
-      this._handoffTools.set(transfer, h);
+      handoffTools.set(transfer, h);
       this.registerToolFunction(def.name, transfer);
       if (!this.hasToolDefinition(def.name)) {
         this.tools = this.tools || [];
@@ -1621,6 +1580,10 @@ export class Agent {
     this.memory = new Memory(memory as MemoryConfig);
   }
 
+  private hasMemory(): boolean {
+    return Boolean(this.memory || this._memoryFile);
+  }
+
   private async ensureMemory(): Promise<AgentMemoryStore | undefined> {
     if (!this.memory && this._memoryFile) {
       const { FileMemory } = await import('../memory/file-memory');
@@ -1635,8 +1598,8 @@ export class Agent {
     const store = await this.ensureMemory();
     if (!store) return '';
     try {
-      const hits = await store.search(prompt, 5);
-      return hits.map((h) => `- (${h.entry.role}) ${h.entry.content}`).join('\n');
+      recall ??= await import('./features/recall');
+      return await recall.recallFor(store, prompt);
     } catch (error) {
       await Logger.warn('Memory recall failed:', error);
       return '';
@@ -1667,6 +1630,7 @@ export class Agent {
     this._knowledgeLoaded = true;
     const fs = await import('fs');
     const path = await import('path');
+    const { addKnowledgeFile } = await import('./features/knowledge-files');
     for (const source of this._knowledgeSources) {
       if (/^https?:\/\//.test(source)) {
         notYetHonoured('Agent', 'knowledge', `URL sources are not fetched yet (${source}); load the page yourself and pass a KnowledgeBase.`);
@@ -1680,7 +1644,7 @@ export class Agent {
         ? fs.readdirSync(source).map((f) => path.join(source, f)).filter((f) => fs.statSync(f).isFile())
         : [source];
       for (const file of files) {
-        await (this.knowledge as KnowledgeBase).add({ id: file, content: fs.readFileSync(file, 'utf-8'), metadata: { source: file } });
+        await addKnowledgeFile(this.knowledge as KnowledgeBase, file, fs.readFileSync(file, 'utf-8'));
       }
     }
   }
@@ -1810,12 +1774,16 @@ export class Agent {
 
   private attachContext(context: SimpleAgentConfig['context']): void {
     if (context === undefined || context === false) return;
+    this._window = new ConversationWindow();
     if (context instanceof ContextManager) { this.contextManager = context; return; }
+    // Python CONTEXT_PRESETS; "summarize" needs a summary step that is not here yet.
+    if (context === 'sliding_window' || context === 'truncate') context = true;
     if (typeof context === 'string') {
       notYetHonoured('Agent', 'context', `Preset "${context}" is not available; pass true, a ContextManagerConfig or a ContextManager.`);
       return;
     }
     this.contextManager = new ContextManager(context === true ? {} : context);
+    this.contextManager.followsModel = context === true || context.maxTokens === undefined;
     this.contextManager.addSystem(this.instructions);
   }
 
@@ -1832,7 +1800,10 @@ export class Agent {
         const credentials = await resolveAgentAuth(this.auth as string);
         if (credentials.apiKey !== undefined) this._apiKey = credentials.apiKey;
         if (credentials.baseURL !== undefined) this._baseURL = credentials.baseURL;
-        if (credentials.headers) this._fetch = withAuthHeaders(this._fetch, credentials.headers);
+        if (credentials.headers) {
+          this._fetch = withAuthHeaders(this._fetch, credentials.headers);
+          this._plainFetch = withAuthHeaders(this._plainFetch, credentials.headers);
+        }
         // Rebuild the transport so the resolved key, endpoint and headers are
         // the ones the request actually carries.
         this.configureModel(this.llm);
@@ -1958,12 +1929,15 @@ export class Agent {
 
   private async applyPlanning(prompt: string): Promise<string> {
     if (!this.planning) return prompt;
-    this._budget?.ensureAvailable();
+    this._budget.ensureAvailable();
     const { PlanningAgent } = await import('../planning');
     const cfg: PlanningAgentConfig = typeof this.planning === 'object' ? this.planning : {};
+    const { plannerCredentials } = await import('./features/planner-credentials');
+    const llm = typeof this.planning === 'string' ? this.planning : (cfg.llm ?? this._modelObject ?? this.llm);
     const planner = new PlanningAgent({
+      ...plannerCredentials(this.llm, llm, { apiKey: this._apiKey, baseURL: this._baseURL, fetch: this._plainFetch }, cfg),
       ...cfg,
-      llm: typeof this.planning === 'string' ? this.planning : (cfg.llm ?? this._modelObject ?? this.llm),
+      llm,
       // The planner builds its own Agent, whose constructor sets the global
       // logger verbosity: keep it aligned with this agent.
       verbose: cfg.verbose ?? this.verbose,
@@ -2159,51 +2133,6 @@ export class Agent {
     return this.rules;
   }
 
-  /**
-   * Extract declared parameter names from a plain function.
-   * Returns [] when parameters can't be parsed reliably (e.g. destructuring),
-   * in which case callers fall back to passing the raw args object.
-   */
-  private extractParamNames(func: Function): string[] {
-    const funcStr = func.toString();
-    // Match the parenthesized param list first; fall back to the
-    // unparenthesized single-parameter arrow form (`city => ...`), which the
-    // parenthesis-only regex previously missed — leaving the raw args object
-    // in the first positional slot ("[object Object]").
-    const paramSource =
-      funcStr.match(/^[^(]*\(([^)]*)\)/)?.[1] ??
-      funcStr.match(/^\s*(?:async\s+)?([A-Za-z_$][\w$]*)\s*=>/)?.[1] ??
-      '';
-    const params = paramSource
-      ? paramSource.split(',').map(p => p.trim()).filter(p => p)
-      : [];
-    if (params.some(p => p.includes('{') || p.includes('[') || p.includes('...'))) {
-      return [];
-    }
-    return params.map(p => p.split(':')[0].split('=')[0].trim()).filter(p => p);
-  }
-
-  /**
-   * Register a plain (positional-argument) function as a tool.
-   * The model returns named args ({city: "Paris"}); plain functions like
-   * (city) => ... need them mapped back to positional order — previously the
-   * whole object landed in the first parameter ("Weather in [object Object]").
-   */
-  private registerPlainFunction(name: string, func: Function, sink?: any[]): void {
-    const paramNames = this.extractParamNames(func);
-    if (paramNames.length > 0) {
-      this.registerToolFunction(name, (args: any) => {
-        if (args && typeof args === 'object' && !Array.isArray(args)) {
-          return func(...paramNames.map(p => (args as Record<string, any>)[p]));
-        }
-        return func(args);
-      });
-    } else {
-      this.registerToolFunction(name, func);
-    }
-    this.addAutoGeneratedToolDefinition(name, func, sink);
-  }
-
   /** Build the OpenAI response_format payload when outputSchema is set. */
   private getResponseFormat(schema: Record<string, any> | undefined = this.outputSchema):
     | { type: 'json_schema'; json_schema: { name: string; schema: Record<string, any>; strict?: boolean } }
@@ -2213,7 +2142,7 @@ export class Agent {
       type: 'json_schema',
       json_schema: {
         name: this.outputSchemaName,
-        schema: isSchemaObject(schema) ? convertSchema(schema) : schema,
+        schema: jsonSchemaOf(schema),
       },
     };
   }
@@ -2275,16 +2204,15 @@ export class Agent {
         // Turns taken since a failed read are in memory, and may be saved as well.
         const first = saved ? history.findIndex(m => saved.has(m.id)) : -1;
         const split = first < 0 ? history.length : first;
-        const plain = (rows: DbMessage[]) => rows.map(m => ({ role: m.role, content: m.content }));
         this.messages = [
-          ...plain(history.slice(0, split)),
+          ...restoredMessages(history.slice(0, split), history.length >= this.historyLimit),
           ...(saved ? this.messages : []),
-          ...plain(history.slice(split).filter(m => !saved!.has(m.id))),
+          ...restoredMessages(history.slice(split).filter(m => !saved!.has(m.id))),
         ];
         Logger.debug(`Restored ${history.length} messages from session ${this.sessionId}`);
       }
     } catch (error) {
-      Logger.warn('Failed to initialize DB session, the next turn tries again:', error);
+      Logger.warnAlways(`Agent ${this.name}: the saved chat ${this.sessionId} could not be read. Until it can, replies are given without it; the next try is made with the next turn:`, error);
       // dbInitialized: setHistory() was called meanwhile, so there is nothing left to restore.
       if (!this.dbInitialized) this._savedUnrestored ??= new Set();
       return;
@@ -2401,62 +2329,10 @@ export class Agent {
     });
   }
   
-  /**
-   * Auto-generate a tool definition based on the function
-   * @param name Function name
-   * @param func Function implementation
-   */
-  private addAutoGeneratedToolDefinition(name: string, func: Function, sink?: any[]): void {
-    if (!sink && !this.tools) {
-      this.tools = [];
-    }
-    const target: any[] = sink ?? this.tools!;
-    
-    // Ensure we have a valid function name
-    const functionName = name || func.name || `function_${Math.random().toString(36).substring(2, 9)}`;
-    
-    // Extract parameter names from function
-    const funcStr = func.toString();
-    const paramMatch = funcStr.match(/\(([^)]*)\)/);
-    const params = paramMatch ? paramMatch[1].split(',').map(p => p.trim()).filter(p => p) : [];
-    
-    // Create a basic tool definition
-    const toolDef = {
-      type: "function",
-      function: {
-        name: functionName,
-        description: `Auto-generated function for ${functionName}`,
-        parameters: {
-          type: "object",
-          properties: {},
-          required: [] as string[]
-        }
-      }
-    };
-    
-    // Add parameters to the definition
-    if (params.length > 0) {
-      const properties: Record<string, any> = {};
-      const required: string[] = [];
-      
-      params.forEach(param => {
-        // Remove type annotations if present
-        const paramName = param.split(':')[0].trim();
-        if (paramName) {
-          properties[paramName] = {
-            type: "string",
-            description: `Parameter ${paramName} for function ${name}`
-          };
-          required.push(paramName);
-        }
-      });
-      
-      toolDef.function.parameters.properties = properties;
-      toolDef.function.parameters.required = required;
-    }
-    
-    target.push(toolDef);
-    Logger.debug(`Auto-generated tool definition for ${functionName}`);
+  private invokeTool(
+    name: string, args: Record<string, unknown>, turn?: PreparedTurn, signal?: AbortSignal, callId?: string,
+  ): Promise<unknown> {
+    return traced('tool', name, () => ({ input: args }), () => this._runTool(name, args, turn, signal, callId));
   }
 
   /**
@@ -2466,21 +2342,41 @@ export class Agent {
    * execution have one seam rather than several: `toolsRunOn` decides WHERE
    * it runs (Python `tools_placement.ensure_tools_placed`).
    */
-  private async invokeTool(
+  private async _runTool(
     name: string,
     args: Record<string, unknown>,
     turn?: PreparedTurn,
     signal?: AbortSignal,
+    callId?: string,
   ): Promise<unknown> {
-    const handoff = this._handoffTools.get(this.toolFunctions[name]);
+    const handoff = handoffTools.get(this.toolFunctions[name]);
     const local = () => handoff
       ? this.executeHandoff(handoff, args, turn, signal)
-      : Promise.resolve(this.toolFunctions[name](args));
+      : this.callToolFunction(name, args, signal, callId);
     const placed = this._toolPlace
       ? () => this._toolPlace!.runTool(name, args, local)
       : local;
     if (!this._toolConfig) return placed();
-    return executeWithToolConfig(this._toolConfig, name, placed);
+    return executeWithToolConfig(this._toolConfig, name, placed, (ms) => wait(ms, signal), signal);
+  }
+
+  /** Tool objects also get `{ agentName, sessionId, signal }`, so that a cancelled run can stop their work. */
+  private async callToolFunction(name: string, args: Record<string, unknown>, signal?: AbortSignal, callId?: string): Promise<unknown> {
+    const fn = this.toolFunctions[name];
+    if (!toolObjects.has(fn)) return fn(args);
+    const context: ToolContext = { agentName: this.name, sessionId: this.sessionId, signal };
+    // The AI SDK's names for the same things.
+    return fn(args, { ...context, abortSignal: signal, toolCallId: callId });
+  }
+
+  /** Whether calls of this tool never overlap another call: it says so, asks a person, or is an ordinary handoff. */
+  private toolRunsAlone(name: string): boolean {
+    const fn = this.toolFunctions[name];
+    if (!fn) return false;
+    const handoff = handoffTools.get(fn);
+    if (handoff) return !handoff.config.allowParallel;
+    const tool = toolObjects.get(fn);
+    return tool?.parallel === false || Boolean(tool?.needsApproval);
   }
 
   /**
@@ -2489,7 +2385,6 @@ export class Agent {
    * it for the rest of the run. Returns whether one was found.
    */
   private async resolveGlobalTool(name: string): Promise<boolean> {
-    if (this.toolFunctions[name]) return true;
     if (!this._toolConfig?.allowGlobalTools) return false;
     try {
       // Loaded lazily through a computed specifier: the registry pulls in every
@@ -2500,9 +2395,11 @@ export class Agent {
         /* @vite-ignore */ ['..', 'tools', 'registry', 'registry'].join('/')
       );
       const { getTool } = registry;
-      const tool = getTool(name) as { execute?: (input: unknown) => unknown } | null;
+      const tool = getTool(name) as { execute?: (input: unknown, context?: ToolContext) => unknown } | null;
       if (!tool || typeof tool.execute !== 'function') return false;
-      this.registerToolFunction(name, (input: unknown) => tool.execute!(input));
+      const execute = (input: unknown, context?: ToolContext) => tool.execute!(input, context);
+      toolObjects.set(execute, tool as object);
+      this.registerToolFunction(name, execute);
       return true;
     } catch {
       return false;
@@ -2510,18 +2407,27 @@ export class Agent {
   }
 
   /**
-   * Process tool calls from the model
+   * Process the tool calls of one model reply. They are checked in order and
+   * then run together, unless `toolConfig.parallel` is false or a call must run
+   * alone (see features/tool-round.ts).
    * @param toolCalls Tool calls from the model
-   * @param signal Optional AbortSignal; if already aborted, no tool is invoked
-   * @returns Array of tool results
+   * @param signal Optional AbortSignal; when it aborts, this rejects at once
+   * @returns One tool result for every call, in the order of the calls
    */
   private async processToolCalls(toolCalls: Array<any>, signal?: AbortSignal, onEvent?: (event: AgentEvent) => void, turn?: PreparedTurn): Promise<Array<{role: string, tool_call_id: string, name: string, content: string}>> {
-    const results = [];
+    const answers: Array<{role: string, tool_call_id: string, name: string, content: string}> = new Array(toolCalls.length);
+    // Python `split_at_tool_limit`: calls over the cap are answered, not run.
+    const asked = toolCalls.slice(0, this.maxToolCallsPerTurn);
     // Counted for the learning nudge, which only fires once the agent has
     // actually done some work (Python `_recent_tool_calls_count`).
-    this._recentToolCalls += toolCalls.length;
-    
-    for (const toolCall of toolCalls) {
+    this._recentToolCalls += asked.length;
+
+    const begin = async (position: number): Promise<(() => Promise<void>) | undefined> => {
+      const toolCall = asked[position];
+      const answer = (ok: boolean, content: string) => {
+        answers[position] = { role: 'tool', tool_call_id: id, name, content };
+        onEvent?.({ type: 'tool_result', callId: id, name, ok, output: content });
+      };
       const { id, function: { name: calledName, arguments: argsString } } = toolCall;
       // `tool_call` is unwrapped below, so `name` is rebound to the REAL tool
       // for every observer after that point (Python invariant 6).
@@ -2533,6 +2439,28 @@ export class Agent {
       // normal emission point -- otherwise that path emits an orphan
       // tool_result with no matching tool_call to pair by callId.
       let toolCallEmitted = false;
+      const refusal = turn?.repeats.refuse(toolCall);
+
+      const failed = async (error: any): Promise<void> => {
+        // Cancellation is terminal: surface it to the caller instead of
+        // burying it in a tool result (which would let the loop continue).
+        if (signal?.aborted) {
+          throw (signal as any).reason ?? error;
+        }
+        await Logger.error(`Error executing tool ${name}: ${error?.message ?? error}`, error);
+        const failure = `Error: ${error.message || 'Unknown error'}`;
+        // Malformed JSON or a non-object args value throws before the normal
+        // tool_call emission. Announce it here (with empty args, since none
+        // could be parsed) so this failure result still has a matching
+        // tool_call by callId rather than orphaning it.
+        if (!toolCallEmitted) {
+          onEvent?.({ type: 'tool_call', callId: id, name, args: {} });
+        }
+        // The case the whole `ok` field exists for: a tool that failed WITH a
+        // message is byte-identical to one that succeeded with a message, so
+        // success can never be inferred from a non-empty output.
+        answer(false, failure);
+      };
 
       try {
         // Cancellation reaches the side-effecting boundary: if the caller
@@ -2548,7 +2476,7 @@ export class Agent {
         // AgentEvent.args declares Record<string, unknown>, and a tool wrapper
         // expecting named arguments cannot use any of those. Reject them here
         // so the contract holds for both the event and the invocation.
-        const parsedArgs: unknown = JSON.parse(argsString);
+        const parsedArgs: unknown = parseToolArguments(argsString);
         if (parsedArgs === null || typeof parsedArgs !== 'object' || Array.isArray(parsedArgs)) {
           throw new Error(`Invalid arguments for tool ${name}: expected a JSON object`);
         }
@@ -2573,9 +2501,8 @@ export class Agent {
             const content = JSON.stringify(payload);
             onEvent?.({ type: 'tool_call', callId: id, name, args });
             toolCallEmitted = true;
-            results.push({ role: 'tool', tool_call_id: id, name, content });
-            onEvent?.({ type: 'tool_result', callId: id, name, ok: true, output: content });
-            continue;
+            answer(true, content);
+            return undefined;
           }
           if (name === 'tool_call') {
             const unwrapped = resolveUnderlyingCall(name, args);
@@ -2600,8 +2527,13 @@ export class Agent {
           throw new Error(`Tool ${name} is not available in this handoff`);
         }
 
+        if (refusal) {
+          answer(false, refusal);
+          return undefined;
+        }
+
         // Check if function exists (allowGlobalTools may still find it).
-        if (!(await this.resolveGlobalTool(name))) {
+        if (!this.toolFunctions[name] && !(await this.resolveGlobalTool(name))) {
           throw new Error(`Function ${name} not registered`);
         }
 
@@ -2610,9 +2542,8 @@ export class Agent {
         const preHook = await this.runHook('pre_tool_call', { agent: this.name, name, args });
         if (preHook === null) {
           const blocked = `Error: Tool call "${name}" was blocked by a pre_tool_call hook.`;
-          results.push({ role: 'tool', tool_call_id: id, name, content: blocked });
-          onEvent?.({ type: 'tool_result', callId: id, name, ok: false, output: blocked });
-          continue;
+          answer(false, blocked);
+          return undefined;
         }
         const effectiveArgs = (preHook.args as Record<string, unknown>) ?? args;
 
@@ -2630,12 +2561,10 @@ export class Agent {
           if (signal?.aborted) throw signal.reason ?? new Error('The operation was aborted');
           if (!approved) {
             await Logger.debug(`Tool call denied by approval gate: ${name}`);
-            const denial = `Error: Tool call "${name}" was denied by the approval gate.`;
-            results.push({ role: 'tool', tool_call_id: id, name, content: denial });
             // ok:false -- a denied tool did not run, and rendering it as a
             // success tells the user something happened that did not.
-            onEvent?.({ type: 'tool_result', callId: id, name, ok: false, output: denial });
-            continue;
+            answer(false, `Error: Tool call "${name}" was denied by the approval gate.`);
+            return undefined;
           }
         }
 
@@ -2647,71 +2576,69 @@ export class Agent {
           this._doomLoop.record(name, effectiveArgs, undefined, false);
           const recovery = this._doomLoop.getRecoveryAction();
           const message = doomLoopMessage(name, repeats, recovery);
-          if (recovery === 'abort') {
-            this.lastStopReason = 'error';
-            if (turn) turn.stopReason = 'error';
-            throw new Error(`Agent ${this.name}: ${message}`);
+          // Out of recovery steps: no more tools, the model has to answer.
+          if (recovery === 'abort' && turn) turn.repeats.stopped = true;
+          answer(false, message);
+          return undefined;
+        }
+        // Before the call, so that equal calls of one round and failing calls count.
+        this._doomLoop?.record(name, effectiveArgs, undefined, true);
+
+        // Everything above happens in call order; from here calls may overlap.
+        return async () => {
+          try {
+            // Call the function - registered wrappers handle positional mapping.
+            // Routed through invokeTool so `toolsRunOn` (where it runs) and
+            // `toolConfig` (timeout/retry) apply to every path that runs a tool.
+            let result = await this.invokeTool(name, effectiveArgs, turn, signal, id);
+            // The run is over: nobody is waiting for this result any more.
+            if (signal?.aborted) throw signal.reason;
+            const postHook = await this.runHook('post_tool_call', { agent: this.name, name, args: effectiveArgs, result });
+            if (postHook && 'result' in postHook) result = postHook.result;
+
+            // Serialize faithfully: .toString() rendered objects as
+            // "[object Object]" and threw on null/undefined results. Preserve a
+            // real null result as JSON "null" (result ?? '' collapsed it to "");
+            // only undefined becomes empty content.
+            const rawContent = typeof result === 'string'
+              ? result
+              : result === undefined
+                ? ''
+                : JSON.stringify(result);
+            const content = this._toolConfig ? truncateToolOutput(this._toolConfig, rawContent) : rawContent;
+
+            // `name` is part of the answer so the AI SDK adapter
+            // (toAISDKPrompt) can set a non-empty toolName on the tool-result part —
+            // without it, non-OpenAI providers reject the tool follow-up.
+            answer(true, content);
+
+            await Logger.debug(`Tool call result for ${name}:`, { result });
+          } catch (error) {
+            await failed(error);
           }
-          results.push({ role: 'tool', tool_call_id: id, name, content: message });
-          onEvent?.({ type: 'tool_result', callId: id, name, ok: false, output: message });
-          continue;
-        }
-
-        // Call the function - registered wrappers handle positional mapping.
-        // Routed through invokeTool so `toolsRunOn` (where it runs) and
-        // `toolConfig` (timeout/retry) apply to every path that runs a tool.
-        let result = await this.invokeTool(name, effectiveArgs, turn, signal);
-        this._doomLoop?.record(name, effectiveArgs, result, true);
-        const postHook = await this.runHook('post_tool_call', { agent: this.name, name, args: effectiveArgs, result });
-        if (postHook && 'result' in postHook) result = postHook.result;
-
-        // Serialize faithfully: .toString() rendered objects as
-        // "[object Object]" and threw on null/undefined results. Preserve a
-        // real null result as JSON "null" (result ?? '' collapsed it to "");
-        // only undefined becomes empty content.
-        const rawContent = typeof result === 'string'
-          ? result
-          : result === undefined
-            ? ''
-            : JSON.stringify(result);
-        const content = this._toolConfig ? truncateToolOutput(this._toolConfig, rawContent) : rawContent;
-
-        // Add result to messages. `name` is required so the AI SDK adapter
-        // (toAISDKPrompt) can set a non-empty toolName on the tool-result part —
-        // without it, non-OpenAI providers reject the tool follow-up.
-        results.push({
-          role: 'tool',
-          tool_call_id: id,
-          name,
-          content
-        });
-        onEvent?.({ type: 'tool_result', callId: id, name, ok: true, output: content });
-
-        await Logger.debug(`Tool call result for ${name}:`, { result });
-      } catch (error: any) {
-        // Cancellation is terminal: surface it to the caller instead of
-        // burying it in a tool result (which would let the loop continue).
-        if (signal?.aborted) {
-          throw (signal as any).reason ?? error;
-        }
-        await Logger.error(`Error executing tool ${name}: ${error?.message ?? error}`, error);
-        const failure = `Error: ${error.message || 'Unknown error'}`;
-        results.push({ role: 'tool', tool_call_id: id, name, content: failure });
-        // Malformed JSON or a non-object args value throws before the normal
-        // tool_call emission. Announce it here (with empty args, since none
-        // could be parsed) so this failure result still has a matching
-        // tool_call by callId rather than orphaning it.
-        if (!toolCallEmitted) {
-          onEvent?.({ type: 'tool_call', callId: id, name, args: {} });
-        }
-        // The case the whole `ok` field exists for: a tool that failed WITH a
-        // message is byte-identical to one that succeeded with a message, so
-        // success can never be inferred from a non-empty output.
-        onEvent?.({ type: 'tool_result', callId: id, name, ok: false, output: failure });
+        };
+      } catch (error) {
+        await failed(error);
+        return undefined;
       }
+    };
+
+    const together = asked.length > 1 && this._toolConfig?.parallel !== false;
+    const alone = together ? planToolRound(asked, (name) => this.toolRunsAlone(name)) : () => true;
+    await runToolRound(asked.length, alone, begin, signal);
+    turn?.repeats.record(asked, answers);
+
+    for (let i = asked.length; i < toolCalls.length; i++) {
+      const { id, function: { name } } = toolCalls[i];
+      const content = `Error: Tool call limit reached (${this.maxToolCallsPerTurn} calls in one round); "${name}" was not run.`;
+      answers[i] = { role: 'tool', tool_call_id: id, name, content };
+      onEvent?.({ type: 'tool_call', callId: id, name, args: {} });
+      onEvent?.({ type: 'tool_result', callId: id, name, ok: false, output: content });
     }
-    
-    return results;
+    if (asked.length < toolCalls.length) {
+      await Logger.warn(`Agent ${this.name}: ${toolCalls.length} tool calls in one round; only the first ${asked.length} ran (maxToolCallsPerTurn).`);
+    }
+    return answers;
   }
 
   /**
@@ -2775,6 +2702,7 @@ export class Agent {
     onEvent: ((event: AgentEvent) => void) | undefined,
     options?: AgentChatOptions,
   ): Promise<string> {
+    [prompt, options] = readPromptParts(prompt, options);
     const scope = runScopeOf(options);
     if (scope && !scope.branch) return this.runTurn(prompt, previousResult, onToken, signal, onEvent, options);
     await this.initDbSession();
@@ -2784,18 +2712,23 @@ export class Agent {
     // runTurn() replays this.messages AND appends the prompt itself, so the
     // user message goes into history only AFTER the call — pushing it first
     // sent every prompt to the model twice.
-    const response = await this.runTurn(prompt, previousResult, onToken, signal, onEvent, options);
-    if (!scope) this.messages.push({ role: 'user', content: prompt }, { role: 'assistant', content: response });
+    const toolRounds: any[] = scope?.toolRounds ?? [];
+    const response = await this.runTurn(prompt, previousResult, onToken, signal, onEvent, options, toolRounds);
+    if (!scope) this.messages.push({ role: 'user', content: prompt }, ...toolRounds, { role: 'assistant', content: response });
 
     // Saved together once there is an answer: a question saved on its own would
     // come back with the next restore as if it still had to be answered.
     if (persist) {
       const saved = scope ? undefined : this._savedUnrestored;
       // Rows are read back by time. Of turns that overlap, the later answer's question
-      // is dated after the earlier answer, so that each pair stays together.
-      const questionAt = askedAt < this._lastSavedAt ? this._lastSavedAt + 1 : askedAt;
-      const answerAt = (this._lastSavedAt = Math.max(Date.now(), questionAt));
+      // is dated after the earlier answer, so that each pair stays together. No two
+      // rows share a time: not every store keeps such rows in the order they came.
+      const questionAt = askedAt <= this._lastSavedAt ? this._lastSavedAt + 1 : askedAt;
+      const answerAt = (this._lastSavedAt = Math.max(Date.now(), questionAt + toolRounds.length + 1));
       await this.persistMessage('user', prompt, questionAt, saved);
+      for (const [i, { role, content, tool_calls, tool_call_id, name }] of toolRounds.entries()) {
+        await this.persistMessage(role, content, questionAt + 1 + i, saved, { toolCalls: tool_calls, toolCallId: tool_call_id, name });
+      }
       await this.persistMessage('assistant', response, answerAt, saved);
     }
     return response;
@@ -2813,6 +2746,7 @@ export class Agent {
     signal: AbortSignal | undefined,
     onEvent: ((event: AgentEvent) => void) | undefined,
     options?: AgentChatOptions,
+    toolRounds?: any[],
   ): Promise<string> {
     // One place to record what the agent produced, so `getResult()` cannot
     // drift away from the turn machinery as entry points are added. A turn
@@ -2823,7 +2757,8 @@ export class Agent {
     this.lastStopReason = null;
     try {
       const result = await Logger.duringRun(this.verbose, () =>
-        this.runTurnUnrecorded(prompt, previousResult, onToken, link?.signal, onEvent, options));
+        tracedTurn(this, prompt, onEvent, link?.signal, (sink) =>
+          this.runTurnUnrecorded(prompt, previousResult, onToken, link?.signal, sink, options, toolRounds)));
       this._lastResult = result;
       return result;
     } catch (error) {
@@ -2845,6 +2780,7 @@ export class Agent {
     signal: AbortSignal | undefined,
     onEvent: ((event: AgentEvent) => void) | undefined,
     options?: AgentChatOptions,
+    toolRounds?: any[],
   ): Promise<string> {
     // Steering guidance is folded in first, exactly where Python injects it at
     // the top of `chat()` -- before the backend/runtime branches, so a turn
@@ -2872,7 +2808,7 @@ export class Agent {
     const sink = onToken ?? (this.verbose ? writeTokenToStdout : undefined);
     const countingSink = (token: string) => {
       if (!sink) return;
-      turn.transcript.noteEmitted();
+      turn.transcript.noteEmitted(token);
       sink(token);
     };
     const abortSignal = signal ?? this.signal;
@@ -2883,7 +2819,12 @@ export class Agent {
     // previous behaviour).
     for (let attempt = 0; ; attempt++) {
       const response = await this.withRetry(
-        () => withTurnSeed(this, turn.seed, () => this.runTurnOnce(turn.prompt, undefined, countingSink, signal, onEvent, turn)),
+        () => ConversationWindow.attempt(
+          () => withTurnSeed(this, turn.seed, () => this.runTurnOnce(turn.prompt, undefined, countingSink, signal, onEvent, turn)),
+          turn.transcript,
+          () => !abortSignal?.aborted && turn.transcript.canRepeatModelCall(),
+          (from, to) => Logger.warn(`Agent ${this.name}: the request was too long for ${this.llm}. Trying again with less of the conversation (about ${from} -> ${to} tokens).`),
+        ),
         // The retry repeats the failed model call only. A cancelled run is not
         // a transient failure.
         () => !abortSignal?.aborted && turn.transcript.canRepeatModelCall(),
@@ -2891,8 +2832,19 @@ export class Agent {
       );
       let reflected = response;
       try {
-        reflected = await this.applyReflection(turn, response, signal);
-        return await this.finishTurn(turn.userPrompt, reflected, turn, abortSignal);
+        const fitted = turn.answerSchema && !turn.answerFits ? await this.fitAnswer(turn, response) : response;
+        reflected = await this.applyReflection(turn, fitted, signal);
+        // Reflection rewrites as free text. What no longer fits the schema is not an improvement.
+        if (turn.answerSchema && reflected !== fitted) reflected = await this.fitAnswer(turn, reflected).catch(() => fitted);
+        if (onEvent && reflected !== fitted && turn.transcript.withdrawAnswer()) {
+          onEvent({ type: 'retry', reason: this.lastReflections[0]?.reflection ?? '', text: turn.transcript.shownText });
+          countingSink(reflected);
+        }
+        const final = await this.finishTurn(turn.userPrompt, reflected, turn, abortSignal);
+        toolRounds?.push(...turn.transcript.toolRounds());
+        if (turn.transcript.accepted !== undefined) this._window ??= new ConversationWindow();
+        this._window?.commit(turn.transcript);
+        return final;
       } catch (e) {
         if (abortSignal?.aborted) {
           this.lastStopReason = 'cancelled';
@@ -2903,13 +2855,45 @@ export class Agent {
           // Budget spent (or never granted): report it the way this agent
           // always has, so callers and existing tests see the same error.
           if (isRetry) {
+            const { cause } = e as { cause?: unknown };
+            if (cause) throw cause;
             throw new Error((e as GuardrailRetry).toBlockedMessage(this.name));
           }
           throw e;
         }
+        turn.transcript.withdrawAnswer();
+        onEvent?.({ type: 'retry', reason: (e as GuardrailRetry).feedback, text: turn.transcript.shownText });
         turn.transcript.reject(reflected, (e as GuardrailRetry).feedback);
+        // A forced tool has had its round: correcting the answer must not run it again.
+        turn.toolChoice = roundToolChoice(turn.toolChoice, 2, undefined);
       }
     }
+  }
+
+  /** The structured answer as text. One that is no JSON comes back as it is, for `fitAnswer()` to reject. */
+  private async askForObject(backend: LLMProvider, messages: any[], turn: PreparedTurn, signal?: AbortSignal): Promise<string> {
+    const { outputSchema: schema, temperature } = turn;
+    try {
+      const { object } = await backend.generateObject({ messages, schema, temperature, signal });
+      // The AI SDK checks a schema object itself, and gives the parsed value: that need not fit the schema again.
+      turn.answerFits = this._backendSource === 'ai-sdk' && isSchemaObject(schema);
+      turn.answerDecoded = typeof object === 'string';
+      return turn.answerDecoded ? object : JSON.stringify(object) ?? '';
+    } catch (error) {
+      const { code, partialText } = error as { code?: string; partialText?: string };
+      if (code !== 'INVALID_OUTPUT' || partialText === undefined) throw error;
+      turn.answerFits = turn.answerDecoded = false;
+      return partialText;
+    }
+  }
+
+  /** A structured answer that fits its schema. One that does not goes back to the model like a rejected guardrail. */
+  private async fitAnswer(turn: PreparedTurn, answer: string): Promise<string> {
+    answerCheck ??= await import('../schema/check-answer');
+    const checked = await answerCheck.checkAnswer(turn.answerSchema, answer, turn.answerDecoded);
+    if ('text' in checked) return checked.text;
+    if (turn.stopReason === 'length_truncated') throw cutObjectError(answer);
+    throw Object.assign(new GuardrailRetry(checked.problem), { cause: invalidOutputError(checked.problem, answer) });
   }
 
   /**
@@ -2921,7 +2905,11 @@ export class Agent {
    * per-feature `llm`), routed the same way the constructor routes the agent's
    * model so a `claude-*` critique model does not get sent to OpenAI.
    */
-  private async completeOnce(
+  private completeOnce(...request: Parameters<Agent['sendOnce']>): Promise<string> {
+    return this.withRetry(() => this.sendOnce(...request), undefined, request[1]?.signal);
+  }
+
+  private async sendOnce(
     messages: Array<{ role: string; content: any; [key: string]: unknown }>,
     opts: { model?: string; schema?: Record<string, any>; temperature?: number; signal?: AbortSignal } = {},
   ): Promise<string> {
@@ -2967,7 +2955,7 @@ export class Agent {
     }
     const { resolveBackend } = await import('../llm/backend-resolver');
     const resolved = await resolveBackend(model, { attribution: { agentId: this.name } });
-    const provider = this.meteredProvider(resolved.provider, model);
+    const provider = tracedProvider(this.meteredProvider(this.withoutOwnRetries(resolved.provider), model));
     if (opts.schema) {
       const structured = await provider.generateObject({
         messages: messages as any, schema: opts.schema, temperature, signal: opts.signal,
@@ -2991,9 +2979,8 @@ export class Agent {
     if (!config) return response;
 
     const messages: Array<{ role: string; content: any; [key: string]: unknown }> = [
-      ...this.systemMessages(turn.extraSystem),
-      ...replayedMessages(turn.scope?.history ?? this.messages),
-      { role: 'user', content: turn.promptContent },
+      // What the turn was asked with: the part of the conversation that fits, and the prompt.
+      ...(turn.transcript.sent as any[]).slice(0, turn.transcript.promptAt + 1),
       { role: 'assistant', content: response },
     ];
 
@@ -3101,7 +3088,7 @@ export class Agent {
     }
   }
 
-  private async withRetry<T>(fn: () => Promise<T>, canRetry: () => boolean, signal?: AbortSignal): Promise<T> {
+  private async withRetry<T>(fn: () => Promise<T>, canRetry: () => boolean = () => true, signal?: AbortSignal): Promise<T> {
     const cfg = this.retryConfig;
     if (!cfg) return fn();
     let attempt = 0;
@@ -3109,14 +3096,16 @@ export class Agent {
       try {
         return await fn();
       } catch (error) {
-        const retryable = cfg.shouldRetry ? cfg.shouldRetry(error) : isRetryableError(error);
+        const retryable = cfg.shouldRetry ? cfg.shouldRetry(error) : isTransientError(error);
         if (!retryable || attempt >= cfg.maxRetries || !canRetry()) throw error;
         const delay = Math.min(cfg.baseDelay * 2 ** attempt, cfg.maxDelay);
         const jitter = delay * cfg.jitterRatio * Math.random();
+        // Never sooner than the server asked, within `maxDelay` (as in Python).
+        const asked = Math.min((requestedDelayMs(error) ?? 0) / 1000, cfg.maxDelay);
         attempt++;
         await Logger.warn(`Agent ${this.name}: retrying after a transient error (attempt ${attempt}/${cfg.maxRetries})`);
         // Cancelled while waiting: the next try reports it without calling the model.
-        await sleep((delay + jitter) * 1000, signal);
+        await wait(Math.max(delay + jitter, asked) * 1000, signal);
       }
     }
   }
@@ -3128,9 +3117,8 @@ export class Agent {
     }
     const opts = options ?? {};
     // The ledger in utils/parity-notice.ts is the single list; see it for why.
-    const accepted: Array<[string, unknown]> = unhonouredFor('Agent.chat')
-      .map((name) => [name, (opts as Record<string, unknown>)[name]] as [string, unknown]);
-    for (const [name, value] of accepted) {
+    for (const name of unhonouredFor('Agent.chat')) {
+      const value = (opts as Record<string, unknown>)[name];
       if (value !== undefined && value !== false) notYetHonoured('Agent.chat', name);
     }
     if (opts.seed !== undefined && (this._useAISDKBackend || !this._fetchWrapped)) {
@@ -3159,26 +3147,27 @@ export class Agent {
     if (started === null) throw new Error(`Agent ${this.name}: run blocked by an agent_start hook`);
     if (typeof started.prompt === 'string') prompt = started.prompt;
 
+    // Only what the agent was given is waited for: most have none of it.
     const extraSystem: string[] = [];
-    await this.ensureAuthCredentials();
-    await this.ensureSkillsPrompt();
+    if (this.auth !== undefined) await this.ensureAuthCredentials();
+    if (this._skillsInput !== undefined) await this.ensureSkillsPrompt();
     await this.loadConfiguredTools();
     if (!opts.skipRetrieval) {
-      const knowledgeContext = await this.retrieveKnowledge(prompt);
+      const knowledgeContext = this.knowledge && await this.retrieveKnowledge(prompt);
       if (knowledgeContext) extraSystem.push(`Relevant knowledge:\n${knowledgeContext}`);
-      const memoryContext = await this.recallMemory(prompt);
+      const memoryContext = this.hasMemory() && await this.recallMemory(prompt);
       if (memoryContext) extraSystem.push(`Relevant memories:\n${memoryContext}`);
     }
     // What the agent has learned so far, injected the way Python's
     // LearnManager.to_system_prompt_context() is.
-    await this.ensureLearnManager();
+    if (this._learnConfig) await this.ensureLearnManager();
     if (this._learnManager) {
       const learned = this._learnManager.toSystemPromptContext();
       if (learned) extraSystem.push(learned);
       const nudge = this.maybeEmitNudge(previousToolCalls);
       if (nudge) extraSystem.push(nudge);
     }
-    prompt = await this.applyPlanning(prompt);
+    if (this.planning) prompt = await this.applyPlanning(prompt);
     // `templates.prompt` wraps the user prompt; a `templates.response` with no
     // {response} placeholder is a formatting INSTRUCTION appended to the
     // prompt (Python `_chat_impl`) -- appending it to the system prompt would
@@ -3189,8 +3178,12 @@ export class Agent {
     }
 
     const outputSchema = opts.outputJson
-      ?? (opts.outputPydantic ? await toJsonSchema(opts.outputPydantic) : undefined)
+      ?? (opts.outputPydantic ? toJsonSchema(opts.outputPydantic) : undefined)
       ?? this.outputSchema;
+    // A zod schema that converted for `outputPydantic` still checks the answer itself.
+    const answerSchema = !opts.outputJson && opts.outputPydantic && outputSchema && outputSchema !== this.outputSchema
+      ? opts.outputPydantic as Record<string, any>
+      : outputSchema;
     const requestedTools = opts.tools ? this.processToolInputs(opts.tools, []) : this.tools;
     // Progressive disclosure: a large deferrable tool list is replaced by the
     // three bridge tools, and the model searches for what it needs.
@@ -3208,9 +3201,13 @@ export class Agent {
 
     // Attachments are ephemeral: the multimodal content is sent, the plain
     // text is what history, memory and the context manager keep.
-    const promptContent = await buildMultimodalPrompt(prompt, opts.attachments, {
-      onWarning: (message) => { void Logger.warn(`Agent ${this.name}: ${message}`); },
-    });
+    const promptContent = opts.attachments?.length
+      ? await buildMultimodalPrompt(prompt, opts.attachments, {
+        onWarning: (message) => { void Logger.warn(`Agent ${this.name}: ${message}`); },
+      })
+      : prompt;
+
+    if (this._window) await this._window.prepare(this.contextManager, this.llm);
 
     return {
       prompt,
@@ -3220,6 +3217,7 @@ export class Agent {
       tools,
       streaming,
       outputSchema,
+      answerSchema,
       toolChoice: normaliseToolChoice(opts.toolChoice),
       seed: opts.seed,
       promptContent,
@@ -3229,6 +3227,7 @@ export class Agent {
       scope: runScopeOf(options),
       sentPrompt: prompt,
       toolsUsed: [],
+      repeats: new RepeatGuard(),
       stopReason: null,
     };
   }
@@ -3289,7 +3288,7 @@ export class Agent {
     // A `templates.response` that DOES carry {response} is a wrapper around
     // the answer rather than an instruction to the model.
     let final = this.applyRules(applyResponseTemplate(this._templates, response));
-    final = await this.applyOutputGuardrails(final);
+    if (this.guardrails.length > 0) final = await this.applyOutputGuardrails(final);
     if (signal?.aborted) throw cancelledOr(undefined, signal, response);
     const completed = await this.runHook(
       'agent_complete',
@@ -3303,9 +3302,9 @@ export class Agent {
       this.contextManager.addUser(prompt);
       this.contextManager.addAssistant(final);
     }
-    await this.rememberTurn(prompt, final);
-    await this.captureLearnings(prompt, final);
-    await this.runSkillReview(prompt, final, toolsUsed);
+    if (this.hasMemory()) await this.rememberTurn(prompt, final);
+    if (this._learnManager) await this.captureLearnings(prompt, final);
+    if (this._selfImprove) await this.runSkillReview(prompt, final, toolsUsed);
     return final;
   }
 
@@ -3331,7 +3330,7 @@ export class Agent {
         this.lastSkillProposals = await runSkillReviewTurn(
           config,
           trajectory,
-          (reviewPrompt, tool) => this.askWithSingleTool(reviewPrompt, tool),
+          (reviewPrompt, tool) => this.withRetry(() => this.askWithSingleTool(reviewPrompt, tool)),
           (error) => { void Logger.debug(`Agent ${this.name}: skill review failed`, error); },
         );
       } finally {
@@ -3400,12 +3399,18 @@ export class Agent {
       }
 
       // Initialize messages array with system prompt and conversation history
-      const messages: Array<any> = [...this.systemMessages(turn.extraSystem), ...replayedMessages(history)];
+      if (!turn.transcript.history) {
+        turn.transcript.history = history;
+        turn.transcript.sentFrom = this._window?.startOf(history) ?? 0;
+      }
+      const messages: Array<any> = [...this.systemMessages(turn.extraSystem), ...replayedMessages(history, turn.transcript.sentFrom)];
 
       // Add current user prompt. `promptContent` is the plain prompt unless the
       // call carried attachments, in which case it is the multimodal array.
       messages.push({ role: 'user', content: turn.promptContent });
       const roundsDone = turn.transcript.begin(messages);
+      const fitContext = () => this._window?.fit(turn.transcript, this.contextManager, tools);
+      fitContext();
       
       let finalResponse = '';
       // Reset per run; set to a terminal value before returning/throwing so
@@ -3430,8 +3435,12 @@ export class Agent {
           let iterations = roundsDone;
           const maxIterations = this.maxIterations;
 
-          while (continueConversation && iterations < maxIterations) {
+          while (continueConversation) {
             iterations++;
+            // Set when no tool may run any more: this request asks for the answer.
+            const wrapUp = wrapUpMessage(iterations, maxIterations, turn.repeats);
+            const request = wrapUp ? [...messages, wrapUp] : messages;
+            const roundChoice = roundToolChoice(toolChoice, iterations, wrapUp) ?? 'auto';
 
             // Stop between round-trips if cancelled (before another model call
             // or another batch of tool executions).
@@ -3451,38 +3460,47 @@ export class Agent {
             // StreamChunk carries text AND toolCalls, and StreamTextOptions
             // extends GenerateTextOptions, so one shape covers both.
             let result: { text: string; toolCalls?: any[] };
-            if (streaming) {
-              const stream = await backend.streamText({
-                messages,
-                temperature,
-                tools: toolDefinitions,
-                toolChoice: toolChoice ?? 'auto',
-                signal: abortSignal,
-              });
-              let streamedText = '';
-              const streamedCalls: any[] = [];
-              for await (const chunk of stream) {
-                if (chunk.finishReason) finishReason = chunk.finishReason;
-                if (chunk.text) {
-                  emitToken(chunk.text);
-                  streamedText += chunk.text;
+            let streamedText = '';
+            try {
+              if (streaming) {
+                const stream = await backend.streamText({
+                  messages: request,
+                  temperature,
+                  tools: toolDefinitions,
+                  toolChoice: roundChoice,
+                  signal: abortSignal,
+                });
+                const streamedCalls: any[] = [];
+                for await (const chunk of stream) {
+                  if (chunk.finishReason) finishReason = chunk.finishReason;
+                  if (chunk.text) {
+                    emitToken(chunk.text);
+                    streamedText += chunk.text;
+                  }
+                  if (chunk.toolCalls && chunk.toolCalls.length > 0) {
+                    streamedCalls.push(...chunk.toolCalls);
+                  }
                 }
-                if (chunk.toolCalls && chunk.toolCalls.length > 0) {
-                  streamedCalls.push(...chunk.toolCalls);
-                }
+                result = { text: streamedText, toolCalls: streamedCalls.length > 0 ? streamedCalls : undefined };
+              } else {
+                const reply = await backend.generateText({
+                  messages: request,
+                  temperature,
+                  tools: toolDefinitions,
+                  toolChoice: roundChoice,
+                  signal: abortSignal,
+                });
+                finishReason = reply.finishReason;
+                result = reply;
               }
-              result = { text: streamedText, toolCalls: streamedCalls.length > 0 ? streamedCalls : undefined };
-            } else {
-              const reply = await backend.generateText({
-                messages,
-                temperature,
-                tools: toolDefinitions,
-                toolChoice: toolChoice ?? 'auto',
-                signal: abortSignal,
-              });
-              finishReason = reply.finishReason;
-              result = reply;
+            } catch (error) {
+              // `ai` 7 refuses a reply that calls a tool when none may run. Its text still counts.
+              const refused = (error as { cause?: { name?: string; content?: { type: string; text?: string }[] } })?.cause;
+              if (!wrapUp || refused?.name !== 'AI_ToolChoiceViolationError') throw error;
+              result = { text: (refused.content ?? []).map((part) => (part.type === 'text' ? part.text : '')).join('') };
+              if (streaming && !streamedText && result.text) emitToken(result.text);
             }
+            if (wrapUp) result = { text: result.text };
 
             messages.push({
               role: 'assistant',
@@ -3493,6 +3511,7 @@ export class Agent {
             if (result.toolCalls && result.toolCalls.length > 0) {
               const toolResults = await this.processToolCalls(result.toolCalls, abortSignal, onEvent, turn);
               messages.push(...toolResults);
+              fitContext();
               continueConversation = true;
             } else {
               // Tool loop is done. When outputSchema is also configured, honor
@@ -3501,43 +3520,20 @@ export class Agent {
               // mirrors the OpenAI native path threading responseFormat through
               // the loop.
               if (outputSchema) {
-                const structured = await backend.generateObject({
-                  // Without the draft just added: Claude refuses a structured
-                  // request that ends with an assistant message.
-                  messages: messages.slice(0, -1),
-                  schema: outputSchema,
-                  temperature,
-                  signal: abortSignal,
-                });
-                finalResponse = typeof structured.object === 'string'
-                  ? structured.object
-                  : JSON.stringify(structured.object);
+                // Without the draft just added: Claude refuses a structured
+                // request that ends with an assistant message.
+                finalResponse = await this.askForObject(backend, messages.slice(0, -1), turn, abortSignal);
+                finishReason = undefined; // the draft's, which is not the answer
               } else {
                 finalResponse = result.text || '';
               }
+              if (wrapUp) finalResponse = answerAtLimit(this.name, maxIterations, finalResponse, finishReason, messages, turn);
               continueConversation = false;
             }
           }
-
-          if (continueConversation && iterations >= maxIterations) {
-            turn.stopReason = 'max_steps';
-            await Logger.warn(`Reached maximum iterations (${maxIterations}) for tool calls`);
-            throw new Error(
-              `Agent ${this.name}: reached maximum tool-call iterations (${maxIterations}) without a final answer. ` +
-              `Increase maxIterations in the agent config if the task legitimately needs more tool round-trips.`
-            );
-          }
         } else if (outputSchema) {
           // Structured output via the AI SDK backend's generateObject.
-          const result = await backend.generateObject({
-            messages,
-            schema: outputSchema,
-            temperature,
-            signal: abortSignal,
-          });
-          finalResponse = typeof result.object === 'string'
-            ? result.object
-            : JSON.stringify(result.object);
+          finalResponse = await this.askForObject(backend, messages, turn, abortSignal);
         } else if (streaming) {
           // Streaming with AI SDK backend
           const stream = await backend.streamText({
@@ -3574,8 +3570,12 @@ export class Agent {
         let iterations = roundsDone;
         const maxIterations = this.maxIterations; // Prevent infinite loops (configurable)
 
-        while (continueConversation && iterations < maxIterations) {
+        while (continueConversation) {
           iterations++;
+          // Set when no tool may run any more: this request asks for the answer.
+          const wrapUp = wrapUpMessage(iterations, maxIterations, turn.repeats);
+          const request = wrapUp ? [...messages, wrapUp] : messages;
+          const roundChoice = roundToolChoice(toolChoice, iterations, wrapUp);
 
           // Stop between round-trips if cancelled (before another model call
           // or another batch of tool executions).
@@ -3591,46 +3591,33 @@ export class Agent {
           // final request with the schema applied to shape the answer.
           const response = streaming
             ? await this.llmService.streamChatWithTools(
-                messages,
+                request,
                 temperature,
                 tools,
                 (token: string) => emitToken(token),
-                toolChoice,
+                roundChoice,
                 undefined,
                 abortSignal
               )
             : await this.llmService.generateChat(
-                messages, temperature, tools, toolChoice, undefined, abortSignal
+                request, temperature, tools, roundChoice, undefined, abortSignal
               );
 
-          // Cap tool calls executed per turn (Python parity:
-          // ExecutionConfig.max_tool_calls_per_turn). Extra calls beyond the cap
-          // in a single round are dropped. The assistant message must list ONLY
-          // the executed calls, because every tool_call_id in an assistant
-          // message needs a matching tool result message or the next request 400s.
-          const perTurn = response.tool_calls
-            ? response.tool_calls.slice(0, this.maxToolCallsPerTurn)
-            : undefined;
+          const calls = wrapUp ? undefined : response.tool_calls;
 
-          // Add assistant response to messages (only the executed tool calls)
+          // Add assistant response to messages
           messages.push({
             role: 'assistant',
             content: response.content || '',
-            tool_calls: perTurn
+            tool_calls: calls
           });
 
           // Check if there are tool calls to process
-          if (perTurn && perTurn.length > 0) {
-            if (response.tool_calls!.length > this.maxToolCallsPerTurn) {
-              await Logger.warn(
-                `Agent ${this.name}: ${response.tool_calls!.length} tool calls in one turn exceeds ` +
-                `maxToolCallsPerTurn (${this.maxToolCallsPerTurn}); executing the first ${this.maxToolCallsPerTurn}.`
-              );
-            }
-
+          if (calls && calls.length > 0) {
             // Process tool calls and add results to messages
-            const toolResults = await this.processToolCalls(perTurn, abortSignal, onEvent, turn);
+            const toolResults = await this.processToolCalls(calls, abortSignal, onEvent, turn);
             messages.push(...toolResults);
+            fitContext();
 
             // Continue conversation to get final response
             continueConversation = true;
@@ -3651,18 +3638,7 @@ export class Agent {
             finishReason = response.finishReason;
             continueConversation = false;
           }
-        }
-
-        if (continueConversation && iterations >= maxIterations) {
-          // Exhaustion is observable: returning finalResponse here would be
-          // '' (unresolved tool calls left no text answer), indistinguishable
-          // from the model saying nothing. Mark the stop reason and throw.
-          turn.stopReason = 'max_steps';
-          await Logger.warn(`Reached maximum iterations (${maxIterations}) for tool calls`);
-          throw new Error(
-            `Agent ${this.name}: reached maximum tool-call iterations (${maxIterations}) without a final answer. ` +
-            `Increase maxIterations in the agent config if the task legitimately needs more tool round-trips.`
-          );
+          if (wrapUp) finalResponse = answerAtLimit(this.name, maxIterations, finalResponse, finishReason, messages, turn);
         }
       } else if (streaming && !outputSchema) {
         // Use streaming with full conversation history (OpenAI, no tools)
@@ -3727,7 +3703,7 @@ export class Agent {
         finalResponse = response;
       }
 
-      // A run that reaches here finished normally (max_steps throws earlier).
+      // A run that reaches here finished normally (a step limit has set its own reason).
       this.lastStopReason = turn.stopReason ??= stopReasonFor(finishReason, finalResponse);
       return finalResponse;
     } catch (error) {
@@ -3735,7 +3711,7 @@ export class Agent {
       // A user-initiated abort is not a failure: distinguish 'cancelled'
       // from 'error' so a Stop button and a genuine crash aren't conflated.
       this.lastStopReason = turn.stopReason ??= abortSignal?.aborted ? 'cancelled' : 'error';
-      await logErrorOnce('Error in agent execution', error);
+      await logErrorOnce('Error in agent execution', error, abortSignal);
       throw error;
     }
   }
@@ -3750,10 +3726,14 @@ export class Agent {
    * breaking out of the `for await` runs the iterator's `return()`, which
    * detaches the token sink so no further tokens are queued.
    *
-   * When the underlying execution path does not stream (e.g. `stream: false`,
-   * tools, or a structured `outputSchema`), no text deltas are produced; in
-   * that case the full response from the terminal `finish` event is yielded as
-   * a single token so callers always receive the answer.
+   * When the underlying execution path does not stream (e.g. `stream: false`),
+   * and for a structured answer, whose streamed text is only a draft, the full
+   * response from the terminal `finish` event is yielded as a single token, so
+   * callers always receive the answer.
+   *
+   * Text that was yielded cannot be taken back. So with reflection, or with
+   * guardrails and `maxGuardrailRetries`, each answer is held until it is final;
+   * {@link Agent.streamEvents} shows it live and says when it is withdrawn.
    *
    * @param prompt - The user prompt to send to the agent.
    * @param opts - Optional {@link AgentStreamOptions} (e.g. `previousResult`).
@@ -3767,8 +3747,11 @@ export class Agent {
    */
   async *stream(prompt: string, opts?: AgentStreamOptions): AsyncIterable<string> {
     let sawDelta = false;
-    for await (const event of this.streamEvents(prompt, opts)) {
+    const structured = this.answersInSchema(opts);
+    const events = this.streamEvents(prompt, opts);
+    for await (const event of !structured && this.answersMayChange(opts) ? settledEvents(events) : events) {
       if (event.type === 'text') {
+        if (structured) continue;
         sawDelta = true;
         yield event.delta;
       } else if (event.type === 'finish') {
@@ -3781,6 +3764,17 @@ export class Agent {
         throw event.error;
       }
     }
+  }
+
+  /** Whether an answer that was already streamed may be replaced by another. */
+  private answersMayChange(opts?: AgentChatOptions): boolean {
+    return this._reflectionConfig !== undefined
+      || this.answersInSchema(opts)
+      || (this.maxGuardrailRetries > 0 && this.guardrails.length > 0);
+  }
+
+  private answersInSchema(opts?: AgentChatOptions): boolean {
+    return Boolean(opts?.outputJson ?? opts?.outputPydantic ?? this.outputSchema);
   }
 
   /**
@@ -3814,9 +3808,10 @@ export class Agent {
     const controller = linkAbortSignal(opts?.signal ?? this.signal);
 
     const wake = () => { const n = notify; notify = null; n?.(); };
+    const provisional = this.answersMayChange(opts);
     const onToken = (token: string) => {
       if (cancelled) return;
-      queue.push({ type: 'text', delta: token });
+      queue.push(provisional ? { type: 'text', delta: token, provisional } : { type: 'text', delta: token });
       wake();
     };
     // Structured events share the SAME queue as the text, which is what keeps
@@ -3900,6 +3895,13 @@ export class Agent {
     signal?: AbortSignal,
     options?: AgentChatOptions,
   ): Promise<string>;
+  /** The same with pictures: `agent.chat([{ type: 'text', text: 'What is this?' }, createImagePart(url)])`. */
+  async chat(
+    prompt: AgentPromptParts,
+    previousResult?: string,
+    signal?: AbortSignal,
+    options?: AgentChatOptions,
+  ): Promise<string>;
   // `errorsAsNull: false` is the default contract spelled out -- still a
   // rejection, still `Promise<string>`. It needs its own overload because the
   // one above types `options` as AgentChatOptions, which does not know the key.
@@ -3916,13 +3918,13 @@ export class Agent {
     options: AgentChatCallOptions & { errorsAsNull: true },
   ): Promise<string | null>;
   async chat(
-    prompt: string,
+    prompt: string | AgentPromptParts,
     previousResult?: string,
     signal?: AbortSignal,
     options?: AgentChatCallOptions,
   ): Promise<string | null> {
     try {
-      return await this.chatOrThrow(prompt, previousResult, signal, options);
+      return await this.chatOrThrow(prompt as string, previousResult, signal, options);
     } catch (error) {
       // Default: reject, as this SDK always has. Only a caller that asked for
       // Python's contract (`errorsAsNull`) gets `null`, and only for the
@@ -3942,6 +3944,7 @@ export class Agent {
     signal?: AbortSignal,
     options?: AgentChatCallOptions,
   ): Promise<string> {
+    [prompt, options] = readPromptParts(prompt, options);
     // Not this agent's conversation: its cached answers do not apply either.
     const scope = runScopeOf(options);
     if (scope && !scope.branch) return this.runTurn(prompt, previousResult, undefined, signal, undefined, options);
@@ -4013,7 +4016,7 @@ export class Agent {
    *
    * @param saved - gets the id of the row, when the message is in memory too
    */
-  private async persistMessage(role: 'user' | 'assistant' | 'system' | 'tool', content: string, createdAt: number, saved?: Set<string>): Promise<void> {
+  private async persistMessage(role: 'user' | 'assistant' | 'system' | 'tool', content: string, createdAt: number, saved?: Set<string>, tool?: Pick<DbMessage, 'toolCalls' | 'toolCallId' | 'name'>): Promise<void> {
     if (!this.dbAdapter) return;
     
     try {
@@ -4023,12 +4026,13 @@ export class Agent {
         runId: this.runId,
         role,
         content,
+        ...tool,
         createdAt
       };
       saved?.add(message.id);
       await this.dbAdapter.saveMessage(message);
     } catch (error) {
-      await Logger.warn('Failed to persist message:', error);
+      await Logger.warnAlways(`Agent ${this.name}: a message of chat ${this.sessionId} could not be saved:`, error);
     }
   }
 
@@ -4065,6 +4069,21 @@ export class Agent {
     return this._lastResult;
   }
 
+  /**
+   * Tokens, cost in USD and model calls of this agent so far, over all its
+   * runs (Python's `cost_summary`). Counted from the usage each provider
+   * reports; planning and LLM guardrails use their own connections and are
+   * not included.
+   */
+  get costSummary(): AgentCostSummary {
+    return this._budget.summary();
+  }
+
+  /** `costSummary.cost`: USD spent by this agent so far (Python's `total_cost`). */
+  get totalCost(): number {
+    return this._budget.totalCost;
+  }
+
   getInstructions(): string {
     return this.instructions;
   }
@@ -4098,6 +4117,9 @@ export class Agent {
    * - an unknown `role` is rejected
    * - a `tool` message whose `tool_call_id` matches no preceding `tool_calls`
    *   entry is rejected (an orphaned tool result is a 400 from every provider)
+   *
+   * What is left of a tool round that was cut in two, or filtered, is left out:
+   * results at the very start, and calls that lack a result.
    *
    * `system` messages: a leading `system` message is accepted and stripped.
    * `start()` prepends the agent's own instructions as the system prompt on
@@ -4134,6 +4156,7 @@ export class Agent {
         throw new Error(`setHistory: unexpected system message at index ${i} (only a leading system message is allowed)`);
       }
       if (msg.role === 'tool') {
+        if (restored.length === 0) continue;
         if (!msg.tool_call_id || !knownToolCallIds.has(msg.tool_call_id)) {
           throw new Error(`setHistory: tool message at index ${i} has orphaned tool_call_id "${msg.tool_call_id}" (no preceding assistant tool call matches it)`);
         }
@@ -4148,7 +4171,7 @@ export class Agent {
       restored.push(this.copyMessage(msg));
     }
 
-    this.messages = restored;
+    this.messages = completeToolRounds(restored);
     // The history given here is the conversation: a later restore must not replace it.
     this.dbInitialized = true;
     this._savedUnrestored = undefined;
@@ -4165,11 +4188,8 @@ export class Agent {
   private copyMessage(m: AgentMessage | { role: string; content: string | null; tool_calls?: any[]; tool_call_id?: string; name?: string }): any {
     const copy: any = { role: m.role, content: m.content };
     if (m.tool_calls) {
-      copy.tool_calls = m.tool_calls.map((c: any) => ({
-        id: c.id,
-        type: c.type,
-        function: c.function ? { name: c.function.name, arguments: c.function.arguments } : c.function
-      }));
+      // Whole: Gemini wants the signature back that it put on a call.
+      copy.tool_calls = m.tool_calls.map((c: any) => ({ ...c, function: c.function && { ...c.function } }));
     }
     if (m.tool_call_id) {
       copy.tool_call_id = m.tool_call_id;
@@ -4197,7 +4217,7 @@ export class Agent {
         await this.dbAdapter.deleteMessages(this.sessionId);
         Logger.debug(`Cleared history for session ${this.sessionId}`);
       } catch (error) {
-        Logger.warn('Failed to clear DB history:', error);
+        Logger.warnAlways(`Agent ${this.name}: the saved chat ${this.sessionId} could not be cleared:`, error);
       }
     }
   }
@@ -4210,12 +4230,12 @@ export class Agent {
   }
 
   /**
-   * Get the resolved backend (AI SDK preferred, native fallback)
+   * The client for this agent's model: a built-in one where there is one, else the AI SDK
    * Lazy initialization - backend is only resolved on first use
    */
   async getBackend(): Promise<LLMProvider> {
     if (this._backend) {
-      return this._backend;
+      return tracedProvider(this._backend);
     }
 
     if (!this._backendPromise) {
@@ -4227,11 +4247,12 @@ export class Agent {
         // is the wrapped fetch that carries `auth` provider headers (user
         // agent, beta flags); without forwarding it, a subscription route on
         // the AI SDK path would omit the headers the provider requires.
-        const config = (this._apiKey || this._baseURL || this._fetch)
+        const config = (this._apiKey || this._baseURL || this._fetch || this.defaultMaxTokens)
           ? {
               ...(this._apiKey ? { apiKey: this._apiKey } : {}),
               ...(this._baseURL ? { baseUrl: this._baseURL } : {}),
               ...(this._fetch ? { fetch: this._fetch } : {}),
+              ...(this.defaultMaxTokens ? { maxTokens: this.defaultMaxTokens } : {}),
             }
           : undefined;
         const result = await resolveBackend(this.llm, {
@@ -4242,7 +4263,7 @@ export class Agent {
             sessionId: this.sessionId,
           },
         });
-        const provider = this.meteredProvider(result.provider, this.llm);
+        const provider = this.meteredProvider(this.withoutOwnRetries(result.provider), this.llm);
         this._backend = provider;
         this._backendSource = result.source;
         Logger.debug(`Agent ${this.name} using ${result.source} backend for ${this.llm}`);
@@ -4251,7 +4272,7 @@ export class Agent {
     }
 
     const result = await this._backendPromise;
-    return result.provider;
+    return tracedProvider(result.provider);
   }
 
   /**
@@ -4262,7 +4283,7 @@ export class Agent {
   }
 
   /**
-   * Embed text using AI SDK (preferred) or native provider
+   * Embed text: OpenAI models with the built-in client, others with the AI SDK
    * 
    * @param text - Text to embed (string or array of strings)
    * @param options - Embedding options

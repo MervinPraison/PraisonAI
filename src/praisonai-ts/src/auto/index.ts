@@ -5,6 +5,12 @@
 import { type LLMProvider, type Message } from '../llm/providers';
 import { resolveBackend } from '../llm/backend-resolver';
 import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
+import { cancelledOr } from '../llm/answer-outcome';
+import { Logger } from '../utils/logger';
+import type {
+  AgentTeam, AgentTeamStartDictOptions, AgentTeamStartOptions, AgentTeamStartOptionsInput, AgentTeamStartResultOptions,
+} from '../agent/team';
+import type { TeamResult } from '../agent/team-run';
 
 export interface AgentConfig {
   name: string;
@@ -32,6 +38,18 @@ export interface AutoAgentsConfig {
   pattern?: 'sequential' | 'parallel' | 'routing' | 'orchestrator-workers' | 'evaluator-optimizer';
   singleAgent?: boolean;
   verbose?: boolean;
+  /** Tools the plan may give to its agents. An agent gets the ones the plan names for it. Python parity: tools. */
+  tools?: any[];
+}
+
+/** The name a model calls a tool by: a function, a `tool({ ... })` or an OpenAI tool definition. */
+const toolName = (tool: any): string | undefined => tool?.function?.name ?? tool?.name;
+
+/** True when a team can be built from `plan`. */
+function isUsable(plan: any): plan is TeamStructure {
+  const list = (items: unknown, field: string) =>
+    Array.isArray(items) && items.length > 0 && items.every((item) => typeof item?.[field] === 'string' && item[field].trim());
+  return list(plan?.agents, 'name') && list(plan?.tasks, 'description');
 }
 
 /**
@@ -44,12 +62,14 @@ export class AutoAgents {
   private pattern: string;
   private singleAgent: boolean;
   private verbose: boolean;
+  private tools: any[];
 
   constructor(config: AutoAgentsConfig = {}) {
     this.llmModel = config.llm || `openai/${FALLBACK_DEFAULT_MODEL}`;
     this.pattern = config.pattern || 'sequential';
     this.singleAgent = config.singleAgent ?? false;
     this.verbose = config.verbose ?? false;
+    this.tools = config.tools ?? [];
   }
 
   /**
@@ -74,19 +94,67 @@ export class AutoAgents {
   }
 
   /**
-   * Generate agent configuration from task description
+   * Plan a team for the task and run it (Python parity: start).
+   *
+   * @example
+   * ```typescript
+   * const [article] = await new AutoAgents().start('Write a short article about tea');
+   * ```
    */
-  async generate(taskDescription: string): Promise<TeamStructure> {
+  async start(taskDescription: string, options?: AgentTeamStartOptions): Promise<string[]>;
+  async start(taskDescription: string, options: AgentTeamStartDictOptions): Promise<Record<string, string>>;
+  async start(taskDescription: string, options: AgentTeamStartResultOptions): Promise<TeamResult>;
+  async start(taskDescription: string, options?: AgentTeamStartOptionsInput): Promise<string[] | Record<string, string> | TeamResult> {
+    const team = await this.createTeam(await this.generate(taskDescription, options?.signal));
+    return team.start(undefined, options);
+  }
+
+  /** The team a plan from {@link generate} describes, ready to `start()` or `streamEvents()`. */
+  async createTeam(plan: TeamStructure): Promise<AgentTeam> {
+    const [{ Agent }, { AgentTeam: Team }] = await Promise.all([import('../agent/simple'), import('../agent/team')]);
+    const agents = plan.agents.map((agent) => {
+      const tools = this.tools.filter((tool) => agent.tools?.includes(toolName(tool) as string));
+      return new Agent({
+        name: agent.name,
+        role: agent.role,
+        goal: agent.goal,
+        backstory: agent.backstory,
+        instructions: agent.instructions,
+        llm: this.llmModel,
+        verbose: this.verbose,
+        ...(tools.length > 0 && { tools }),
+      });
+    });
+    return new Team({
+      agents,
+      tasks: plan.tasks.map((task) => ({
+        description: task.description,
+        expected_output: task.expectedOutput,
+        agent: agents.find((agent) => agent.name === task.agent),
+      })),
+      process: plan.pattern === 'parallel' || plan.pattern === 'hierarchical' ? plan.pattern : 'sequential',
+      managerLlm: this.llmModel,
+      verbose: this.verbose,
+    });
+  }
+
+  /**
+   * Generate agent configuration from task description
+   *
+   * @param signal - cancels the request to the model.
+   */
+  async generate(taskDescription: string, signal?: AbortSignal): Promise<TeamStructure> {
     const prompt = this.buildPrompt(taskDescription);
     const provider = await this.getProvider();
     const result = await provider.generateText({
       messages: [
         { role: 'system', content: this.getSystemPrompt() },
         { role: 'user', content: prompt }
-      ]
-    });
+      ],
+      signal,
+    }).catch((error) => { throw cancelledOr(error, signal); });
 
-    return this.parseResponse(result.text);
+    return this.parseResponse(result.text, taskDescription);
   }
 
   /**
@@ -169,23 +237,25 @@ Guidelines:
 
 Complexity: ${complexity}
 Recommended Pattern: ${this.pattern || recommendedPattern}
-Single Agent Mode: ${this.singleAgent}
+Single Agent Mode: ${this.singleAgent}${this.tools.length > 0 ? `
+Available tools (use only these names): ${this.tools.map(toolName).join(', ')}` : ''}
 
 Generate an optimal agent configuration for this task.`;
   }
 
-  private parseResponse(response: string): TeamStructure {
+  private async parseResponse(response: string, taskDescription: string): Promise<TeamStructure> {
     try {
       // Extract JSON from response
       const jsonMatch = response.match(/\{[\s\S]*\}/);
       if (jsonMatch) {
-        return JSON.parse(jsonMatch[0]);
+        const plan = JSON.parse(jsonMatch[0]);
+        if (isUsable(plan)) return plan;
       }
     } catch (error) {
-      // Fallback to default structure
+      // Not JSON: told below.
     }
 
-    // Default fallback
+    await Logger.warn('AutoAgents: the model did not answer with a usable plan, so one general agent gets the whole task.');
     return {
       agents: [{
         name: 'GeneralAgent',
@@ -194,7 +264,7 @@ Generate an optimal agent configuration for this task.`;
         instructions: 'Follow the task description carefully'
       }],
       tasks: [{
-        description: 'Complete the task',
+        description: taskDescription,
         agent: 'GeneralAgent'
       }],
       pattern: 'sequential'

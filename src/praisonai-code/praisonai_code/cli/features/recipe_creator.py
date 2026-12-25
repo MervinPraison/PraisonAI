@@ -63,6 +63,7 @@ class RecipeCreator:
     def _get_litellm(self):
         """Lazy import litellm."""
         try:
+            import praisonaiagents.agent  # noqa: F401  (applies the project .env rule before litellm loads a .env)
             import litellm
             return litellm
         except ImportError:
@@ -257,7 +258,7 @@ SPECIALIZED AGENT TYPES (Use `agent:` field to specify type)
 
 ### AudioAgent - Text-to-Speech (TTS) and Speech-to-Text (STT)
 Keywords: "audio", "speech", "voice", "tts", "stt", "transcribe", "speak", "narrate", "read aloud"
-- TTS models: openai/tts-1, openai/tts-1-hd, elevenlabs/eleven_multilingual_v2
+- TTS models: openai/gpt-audio-1.5, elevenlabs/eleven_multilingual_v2
 - STT models: openai/gpt-transcribe, groq/whisper-large-v3, deepgram/nova-2
 - Use `agent: AudioAgent` in the agent definition
 - Action for TTS: "Convert the text to speech and save as audio file"
@@ -265,17 +266,17 @@ Keywords: "audio", "speech", "voice", "tts", "stt", "transcribe", "speak", "narr
 
 ### VideoAgent - Video Generation
 Keywords: "video", "generate video", "create video", "animation", "sora"
-- Models: openai/sora-2, gemini/veo-3.1-generate-preview
+- Models: vertex_ai/veo-3.1-generate-001 (needs GOOGLE_APPLICATION_CREDENTIALS and VERTEXAI_PROJECT)
 - Use `agent: VideoAgent` in the agent definition
 - Action: "Generate a video based on the prompt"
 
 ### ImageAgent - Image Generation
 Keywords: "generate image", "create image", "dall-e", "illustration", "draw"
-- Models: openai/dall-e-3, openai/dall-e-2, stability/stable-diffusion
+- Models: openai/gpt-image-2.5-flare, openai/gpt-image-2.6-sunburst, stability/stable-diffusion
 - Use `agent: ImageAgent` in the agent definition
 - Action: "Generate an image based on the description"
 - YAML supports `output:` field to save image to a file path
-- Generated image URL is stored in `_last_image_url` variable for next steps
+- With `output:`, the saved file path is stored in `_last_image_file` variable for next steps
 
 ### Image Analysis (Vision) - Analyzing/Understanding Images
 Keywords: "analyze image", "describe image", "understand image", "what's in the image", "image analysis"
@@ -508,9 +509,9 @@ CRITICAL: TOOL USAGE RULES
 - **writer**: Gets `tools: []` - uses LLM to create reports
 
 4. **SPECIALIZED AGENT TASKS** → Use specialized agent types
-   - Audio/Speech tasks → Use `agent: AudioAgent` with llm: openai/tts-1 or openai/gpt-transcribe
-   - Image generation → Use `agent: ImageAgent` with llm: openai/dall-e-3
-   - Video generation → Use `agent: VideoAgent` with llm: openai/sora-2
+   - Audio/Speech tasks → Use `agent: AudioAgent` with llm: openai/gpt-audio-1.5 or openai/gpt-transcribe
+   - Image generation → Use `agent: ImageAgent` with llm: openai/gpt-image-2.5-flare
+   - Video generation → Use `agent: VideoAgent` with llm: vertex_ai/veo-3.1-generate-001 (needs GOOGLE_APPLICATION_CREDENTIALS and VERTEXAI_PROJECT)
    - OCR/Document extraction → Use `agent: OCRAgent` with llm: mistral/mistral-ocr-latest (needs MISTRAL_API_KEY)
 
 **TOOL CALL RELIABILITY (CRITICAL):**
@@ -578,11 +579,11 @@ NOW GENERATE THE RECIPE FOR: "{goal}"
 2. Does the goal involve searching/finding current information? YES → researcher gets search_web
 3. Does the goal mention "save to file"? NO → Do NOT add write_file, approve field, or TAVILY_API_KEY
 4. Do NOT include version, description, author, license fields
-5. Only include: metadata.name, metadata.requires.env (just OPENAI_API_KEY), process, manager_llm, agents, steps
+5. Only include: metadata.name, metadata.requires.env (OPENAI_API_KEY, plus any key that points 9 and 10 name), process, manager_llm, agents, steps
 6. Writer should NOT save to file unless explicitly requested - just return the report as output
 7. Does the goal involve audio/speech? YES → Use `agent: AudioAgent` with appropriate llm
-8. Does the goal involve image generation? YES → Use `agent: ImageAgent` with llm: openai/dall-e-3
-9. Does the goal involve video generation? YES → Use `agent: VideoAgent` with llm: openai/sora-2
+8. Does the goal involve image generation? YES → Use `agent: ImageAgent` with llm: openai/gpt-image-2.5-flare
+9. Does the goal involve video generation? YES → Use `agent: VideoAgent` with llm: vertex_ai/veo-3.1-generate-001 and add GOOGLE_APPLICATION_CREDENTIALS and VERTEXAI_PROJECT
 10. Does the goal involve OCR/document extraction? YES → Use `agent: OCRAgent` with llm: mistral/mistral-ocr-latest and add MISTRAL_API_KEY
 """
         
@@ -610,6 +611,8 @@ NOW GENERATE THE RECIPE FOR: "{goal}"
                 completion_kwargs["temperature"] = self.temperature
                 completion_kwargs["reasoning_effort"] = "none"
                 completion_kwargs["allowed_openai_params"] = ["reasoning_effort"]
+                # A LiteLLM whose model list predates Luna refuses the temperature.
+                completion_kwargs["drop_params"] = True
                 completion_kwargs["max_completion_tokens"] = 2000
             elif is_reasoning_model(self.model):
                 completion_kwargs["max_completion_tokens"] = 2000

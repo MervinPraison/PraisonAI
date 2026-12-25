@@ -14,7 +14,7 @@ import { notYetHonoured } from '../utils/parity-notice';
 import type { Task } from './types';
 
 /** Lifecycle status of a task inside a team run (Python parity: Task.status). */
-export type TeamTaskStatus = 'not started' | 'in progress' | 'completed' | 'failed';
+export type TeamTaskStatus = 'not started' | 'in progress' | 'completed' | 'failed' | 'cancelled';
 
 /**
  * What a team hook is handed. When the team was given a {@link Task} object the

@@ -41,7 +41,11 @@ export function writeTaskOutputFile(task: Task, file: string, output: TaskOutput
     if (inside === '' || inside === '..' || inside.startsWith(`..${path.sep}`) || path.isAbsolute(inside) || isLink) {
         throw new Error(`${asked} is outside the project folder ${root}. Set PRAISONAI_PROJECT_ROOT to a folder that contains it`);
     }
-    if (task.createDirectory) fs.mkdirSync(path.dirname(target), { recursive: true });
+    const folder = path.dirname(target);
+    if (task.createDirectory) fs.mkdirSync(folder, { recursive: true });
+    else if (!fs.existsSync(folder)) {
+        throw new Error(`the folder ${folder} does not exist. Set \`createDirectory: true\` on the task to have it made`);
+    }
     fs.writeFileSync(target, textOf(output), 'utf8');
     return target;
 }

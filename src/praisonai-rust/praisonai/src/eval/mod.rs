@@ -309,7 +309,7 @@ pub trait Evaluator {
     fn evaluate(&self) -> Self::Result;
 }
 
-/// Configuration for evaluators.
+/// Configuration for evaluators. Those of this crate use only the threshold.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvaluatorConfig {
     /// Passing threshold
@@ -768,7 +768,8 @@ impl CriteriaEvaluatorBuilder {
 pub struct JudgeConfig {
     /// Model to use
     pub model: String,
-    /// Temperature. The default, 0.0, is left out for Claude, which takes none.
+    /// Temperature. The default, 0.0, is left out for models that take none:
+    /// Claude and most reasoning models.
     pub temperature: f64,
     /// What to judge by, in place of the usual accuracy, completeness and
     /// relevance. The answer format is added to it.

@@ -125,6 +125,7 @@ export {
 } from './server';
 
 // Re-export React/Next.js utilities (lazy loaded)
+export type { RouteAgentSource } from './request-agent';
 export {
   createRouteHandler,
   createPagesHandler,
@@ -157,6 +158,7 @@ export {
   getToolsNeedingApproval,
   createApprovalResponse,
   toUIMessageStreamResponse,
+  type UIMessageStreamSource,
   pipeUIMessageStreamToResponse,
   type UIMessage,
   type UIMessagePart,

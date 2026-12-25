@@ -26,7 +26,7 @@ export interface AgentLoopConfig {
 export interface AgentTool {
   description: string;
   parameters: any;
-  execute: (args: any, options?: { toolCallId?: string; abortSignal?: AbortSignal }) => Promise<any>;
+  execute: (args: any, options?: { toolCallId?: string; abortSignal?: AbortSignal }) => unknown;
 }
 
 export interface AgentStep {
@@ -69,7 +69,7 @@ export interface AgentLoopResult {
  * @example Basic usage
  * ```typescript
  * const loop = createAgentLoop({
- *   model: 'gpt-4o',
+ *   model: 'gpt-6-luna',
  *   system: 'You are a helpful assistant',
  *   tools: {
  *     search: {
@@ -87,7 +87,7 @@ export interface AgentLoopResult {
  * @example With approval
  * ```typescript
  * const loop = createAgentLoop({
- *   model: 'gpt-4o',
+ *   model: 'gpt-6-luna',
  *   tools: { ... },
  *   onToolCall: async (toolCall) => {
  *     const approved = await askUserForApproval(toolCall);
@@ -98,7 +98,7 @@ export interface AgentLoopResult {
  * 
  * @example Step-by-step control
  * ```typescript
- * const loop = createAgentLoop({ model: 'gpt-4o', tools: { ... } });
+ * const loop = createAgentLoop({ model: 'gpt-6-luna', tools: { ... } });
  * 
  * // Initialize with a prompt
  * loop.addMessage({ role: 'user', content: 'Hello' });

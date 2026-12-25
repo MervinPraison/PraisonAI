@@ -39,6 +39,7 @@ class PolicyConfig:
             ``rules_file``. Only writes when user explicitly approves.
         rules: Inline list of rule dicts or PolicyRule objects for static
             policy. Each dict should have at minimum ``resource`` and ``action``.
+            Policies added with ``PolicyEngine.add_policy`` are checked first.
         rules_file: Path to persistent rules file. Defaults to
             ``~/.praisonai/rules/default.rules``.
     

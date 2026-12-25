@@ -292,7 +292,7 @@ fn is_object(text: &str) -> bool {
         && serde_json::from_str::<serde_json::Map<String, Value>>(text).is_ok()
 }
 
-pub(super) fn invalid(message: impl Into<String>) -> LlmFailure {
+pub(crate) fn invalid(message: impl Into<String>) -> LlmFailure {
     LlmFailure::new(LlmErrorKind::InvalidResponse, message)
 }
 

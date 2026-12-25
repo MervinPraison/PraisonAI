@@ -52,6 +52,37 @@ import type { AgentOSConfig } from './config';
 import { AGENTOS_BIND, DEFAULT_AGENTOS_CONFIG, mergeConfig } from './config';
 import { requireBindToken, tokenMatches } from '../utils/bind-guard';
 import { AgentSessions } from './agent-sessions';
+import { nodeRequire } from '../utils/node-require';
+import { isMissingPackage, MissingPackageError, optionalImport } from '../utils/optional-import';
+
+type ServerPackages = { express: any; cors: any };
+
+/** For serve(): a bundler can include these. `cors` may be missing; the app then sets the headers itself. */
+async function importServerPackages(): Promise<ServerPackages> {
+    const [express, cors] = await Promise.all([
+        // @ts-ignore - optional dependency
+        optionalImport('express', () => import('express'), { neededBy: 'AgentOS' }),
+        // @ts-ignore - optional dependency
+        optionalImport('cors', () => import('cors')).catch(() => null),
+    ]);
+    return { express: express.default ?? express, cors: cors && (cors.default ?? cors) };
+}
+
+/** For getApp(), which is not async. */
+function loadServerPackages(): ServerPackages {
+    const load = nodeRequire();
+    let cors: any = null;
+    try {
+        cors = load('cors');
+    } catch {
+        // Optional: the app sets the headers itself.
+    }
+    try {
+        return { express: load('express'), cors };
+    } catch (error) {
+        throw isMissingPackage(error, 'express') ? new MissingPackageError('express', { neededBy: 'AgentOS' }, error) : error;
+    }
+}
 
 /** Longest accepted `session_id`. */
 const MAX_SESSION_ID_LENGTH = 512;
@@ -147,6 +178,7 @@ export class AgentOS implements AgentOSProtocol {
 
     /** Express app instance (lazy initialized) */
     private _app: any = null;
+    private _serverPackages?: ServerPackages;
 
     /** One conversation per agent and session_id. */
     private readonly _sessions: AgentSessions;
@@ -178,26 +210,7 @@ export class AgentOS implements AgentOSProtocol {
      * @returns Express app instance
      */
     private _createApp(): any {
-        // Lazy import express
-        let express: any;
-        let cors: any;
-
-        try {
-            express = require('express');
-        } catch {
-            throw new Error(
-                'Express is required for AgentOS. ' +
-                'Install with: npm install express'
-            );
-        }
-
-        try {
-            cors = require('cors');
-        } catch {
-            // cors is optional, we'll handle manually if not available
-            cors = null;
-        }
-
+        const { express, cors } = this._serverPackages ??= loadServerPackages();
         const app = express();
 
         // Parse JSON bodies
@@ -389,6 +402,7 @@ export class AgentOS implements AgentOSProtocol {
         // Re-check here: serve({ host }) can differ from the constructor's host.
         requireBindToken(host, this.config.apiKey, AGENTOS_BIND);
 
+        if (!this._app) this._serverPackages ??= await importServerPackages();
         const app = this.getApp();
 
         return new Promise((resolve, reject) => {

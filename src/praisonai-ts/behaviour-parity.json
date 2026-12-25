@@ -32,11 +32,6 @@
     },
     {
       "file": "src/praisonai-ts/src/agent/simple.ts",
-      "option": "toolConfig",
-      "surface": "Agent"
-    },
-    {
-      "file": "src/praisonai-ts/src/agent/simple.ts",
       "option": "web",
       "surface": "Agent"
     },

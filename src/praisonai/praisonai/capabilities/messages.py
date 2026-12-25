@@ -216,7 +216,7 @@ async def amessages_create(
 
 def count_tokens(
     messages: List[Dict[str, Any]],
-    model: str = "gpt-4o-mini",
+    model: str = "gpt-6-luna",
     system: Optional[str] = None,
     api_key: Optional[str] = None,
     metadata: Optional[Dict[str, Any]] = None,
@@ -271,7 +271,7 @@ def count_tokens(
 
 async def acount_tokens(
     messages: List[Dict[str, Any]],
-    model: str = "gpt-4o-mini",
+    model: str = "gpt-6-luna",
     system: Optional[str] = None,
     api_key: Optional[str] = None,
     metadata: Optional[Dict[str, Any]] = None,

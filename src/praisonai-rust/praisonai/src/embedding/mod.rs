@@ -229,7 +229,7 @@ impl EmbeddingAgentBuilder {
         self
     }
 
-    /// Set verbose mode
+    /// Set verbose mode. Has no effect.
     pub fn verbose(mut self, verbose: bool) -> Self {
         self.verbose = verbose;
         self

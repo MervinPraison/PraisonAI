@@ -133,6 +133,9 @@ class Bot:
         # Spliced into the adapter session in ``_build_adapter`` (same duck-typed
         # post-construction pattern as ``identity_resolver``).
         self._delivery_router: Optional[Any] = None
+        # Issue #7863: optional account label set by BotOS when multiple bots
+        # share one platform; transferred into lazily built/reconnected sessions.
+        self._account: Optional[str] = None
 
         # Issue #2454: optional gateway-wide inbound admission gate, set by the
         # owning BotOS so the adapter's ``_session`` enforces the concurrency
@@ -338,6 +341,16 @@ class Bot:
         rather than silently dropping admission control, delivery routing, and
         cross-platform turn locking.
         """
+        # Issue #7863: transfer account provenance onto freshly built/reconnected
+        # sessions before the early-return check so even standalone named bots
+        # preserve SessionSource.account.
+        if self._account:
+            _sess = getattr(adapter, "_session", None) or getattr(
+                adapter, "_session_mgr", None
+            )
+            if _sess is not None and hasattr(_sess, "_account"):
+                _sess._account = self._account
+
         # Nothing to inject — leave the adapter exactly as constructed. Checked
         # first (before any import) so the no-seams path stays a pure no-op and
         # never depends on the core version.
@@ -477,6 +490,10 @@ class Bot:
 
         self._adapter = self._build_adapter()
         self._is_running = True
+        if self._identity_resolver is not None:
+            from ._session import warn_unlinked_memories
+
+            warn_unlinked_memories(self._agent)
 
         if not self._supervision_enabled():
             await self._adapter.start()

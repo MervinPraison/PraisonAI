@@ -140,7 +140,7 @@ class BotCapabilities:
     # Audio (TTS/STT)
     tts: bool = False  # Enable TTS tool
     tts_voice: str = "alloy"  # TTS voice
-    tts_model: Optional[str] = None  # TTS model (default: openai/tts-1)
+    tts_model: Optional[str] = None  # TTS model (default: openai/gpt-audio-1.5)
     auto_tts: bool = False  # Auto-convert responses to speech
     stt: bool = False  # Enable STT tool
     stt_model: Optional[str] = None  # STT model (default: openai/gpt-transcribe)
@@ -221,14 +221,16 @@ class BotHandler:
     
     @staticmethod
     def _load_dotenv() -> None:
-        """Auto-load .env file if python-dotenv is available."""
+        """Load the nearest .env without the settings only the operator may choose."""
+        before = set(os.environ)
+        env_path = os.path.join(os.getcwd(), ".env")
         try:
             from dotenv import find_dotenv, load_dotenv
-            load_dotenv(find_dotenv(usecwd=True))
+            env_path = find_dotenv(usecwd=True)
+            load_dotenv(env_path)
             logger.debug(".env file loaded")
         except ImportError:
             # Also try manual .env loading as fallback
-            env_path = os.path.join(os.getcwd(), ".env")
             if os.path.exists(env_path):
                 try:
                     with open(env_path, "r") as f:
@@ -244,6 +246,11 @@ class BotHandler:
                     logger.debug(f".env file loaded manually from {env_path}")
                 except Exception as e:
                     logger.debug(f"Could not load .env: {e}")
+        try:
+            from praisonaiagents.config.project_env import drop_project_env
+        except ImportError:  # an older praisonaiagents: the file loads as it did
+            return
+        drop_project_env(env_path, before)
     
     def start_from_config(self, config_file: str) -> None:
         """Start a bot from a single YAML config file.
@@ -1464,7 +1471,7 @@ def _add_capability_args(parser) -> None:
     # Audio (TTS/STT)
     parser.add_argument("--tts", action="store_true", help="Enable TTS tool for text-to-speech")
     parser.add_argument("--tts-voice", default="alloy", help="TTS voice (alloy, echo, fable, onyx, nova, shimmer)")
-    parser.add_argument("--tts-model", help="TTS model (default: openai/tts-1)")
+    parser.add_argument("--tts-model", help="TTS model (default: openai/gpt-audio-1.5)")
     parser.add_argument("--auto-tts", action="store_true", help="Auto-convert all responses to speech")
     parser.add_argument("--stt", action="store_true", help="Enable STT tool for speech-to-text")
     parser.add_argument("--stt-model", help="STT model (default: openai/gpt-transcribe)")
@@ -1549,7 +1556,7 @@ Examples:
   praisonai bot telegram --token $TELEGRAM_BOT_TOKEN --tools DuckDuckGoTool WikipediaTool
 
   # Full-featured bot
-  praisonai bot slack --token $SLACK_BOT_TOKEN --agent agents.yaml --browser --web --memory --model gpt-4o
+  praisonai bot slack --token $SLACK_BOT_TOKEN --agent agents.yaml --browser --web --memory --model gpt-6-luna
 """,
         )
         subparsers = parser.add_subparsers(dest="platform", help="Bot platform")

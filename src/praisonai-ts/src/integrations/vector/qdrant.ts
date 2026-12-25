@@ -3,6 +3,7 @@
  */
 
 import { BaseVectorStore, CreateIndexParams, UpsertParams, QueryParams, DeleteParams, QueryResult, IndexStats } from './base';
+import { setHidden } from '../../utils/hidden';
 
 export interface QdrantConfig {
   url: string;
@@ -11,12 +12,12 @@ export interface QdrantConfig {
 
 export class QdrantVectorStore extends BaseVectorStore {
   private url: string;
-  private apiKey?: string;
+  private apiKey!: string | undefined;
 
   constructor(config: QdrantConfig & { id?: string }) {
     super({ id: config.id || 'qdrant', name: 'QdrantVectorStore' });
     this.url = config.url.replace(/\/$/, '');
-    this.apiKey = config.apiKey;
+    setHidden(this, { apiKey: config.apiKey });
   }
 
   private async request(path: string, options: RequestInit = {}): Promise<any> {

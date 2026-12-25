@@ -87,7 +87,10 @@ export interface ProviderConfig {
   apiKey?: string;
   baseUrl?: string;
   maxRetries?: number;
+  /** Milliseconds to wait for an answer to start. */
   timeout?: number;
+  /** Most tokens to write in an answer, for calls that do not say. */
+  maxTokens?: number;
   defaultModel?: string;
   /**
    * Custom fetch implementation. Lets a host route provider egress through
@@ -112,6 +115,8 @@ export interface LLMProvider {
   generateText(options: GenerateTextOptions): Promise<GenerateTextResult>;
   streamText(options: StreamTextOptions): Promise<AsyncIterable<StreamChunk>>;
   generateObject<T = any>(options: GenerateObjectOptions<T>): Promise<GenerateObjectResult<T>>;
+  /** The same client with another number of retries. An Agent with `retry` asks for 0, as it counts the tries itself. */
+  withMaxRetries?(maxRetries: number): LLMProvider;
 }
 
 /**

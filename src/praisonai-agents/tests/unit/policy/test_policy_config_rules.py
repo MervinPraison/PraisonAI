@@ -5,6 +5,7 @@ import json
 import pytest
 
 from praisonaiagents.policy import (
+    Policy,
     PolicyAction,
     PolicyConfig,
     PolicyEngine,
@@ -67,6 +68,18 @@ def test_learned_allow_never_overrides_a_deny_policy(tmp_path):
     assert engine.check_tool("run_shell").allowed is True
 
     engine.add_policy(create_deny_tools_policy(["run_*"]))
+    assert engine.check_tool("run_shell").allowed is False
+    assert engine.check_tool("read_file").allowed is True
+
+
+@pytest.mark.parametrize("priority", [5, 0, -1])
+def test_inline_allow_never_overrides_a_deny_policy(priority):
+    engine = PolicyEngine(PolicyConfig(rules=[
+        {"action": "allow", "resource": "tool:*"},
+    ]))
+    engine.add_policy(Policy(name="p", priority=priority, rules=[
+        PolicyRule(action="deny", resource="tool:run_shell"),
+    ]))
     assert engine.check_tool("run_shell").allowed is False
     assert engine.check_tool("read_file").allowed is True
 

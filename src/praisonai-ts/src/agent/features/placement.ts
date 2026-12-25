@@ -61,7 +61,35 @@ export const LOCAL_TOOL_PLACE: ToolPlaceLike = Object.freeze({
 });
 
 const managedRuntimes = new Map<string, () => ManagedBackendLike>();
-const toolPlaces = new Map<string, () => ToolPlaceLike>([['local', () => LOCAL_TOOL_PLACE]]);
+const toolPlaces = new Map<string, () => ToolPlaceLike>([
+  ['local', () => builtinToolPlace('local')],
+  ['docker', () => builtinToolPlace('docker')],
+]);
+
+/**
+ * A compute place known by name without `praisonai/compute` being imported. It
+ * loads the real one when a tool first needs it, through a dynamic import, so
+ * nothing of compute/ is on the static graph that a phone or browser loads.
+ */
+function builtinToolPlace(placeName: 'local' | 'docker') {
+  const commands: Record<string, string> = {};
+  let real: Promise<import('../../compute/tool-place').ComputeToolPlace> | undefined;
+  return {
+    placeName,
+    /** Declare the shell command that runs a tool there. */
+    setCommand(toolName: string, command: string): void {
+      commands[toolName] = command;
+    },
+    async runTool(toolName: string, args: Record<string, unknown>, localImplementation: () => Promise<unknown>): Promise<unknown> {
+      if (placeName === 'local' && !commands[toolName]) return localImplementation();
+      real ??= import('../../compute/tool-place').then((compute) => compute.builtinComputePlace(placeName, commands));
+      return (await real).runTool(toolName, args, localImplementation);
+    },
+    async shutdown(): Promise<void> {
+      await (await real)?.shutdown();
+    },
+  };
+}
 
 /**
  * Register a runtime that `runOn: "<name>"` may name (Python's backend
@@ -93,49 +121,7 @@ export function unregisterToolPlace(name: string): boolean {
 }
 
 /** Every place name `toolsRunOn=` accepts right now. */
-/**
- * Register the built-in compute places on first use.
- *
- * `toolsRunOn` is VALIDATED now rather than accepted-and-ignored, so 'local'
- * and 'docker' must be KNOWN NAMES without the caller having imported
- * `praisonai/compute`.
- *
- * These are thin placeholders: the real provider is loaded inside runTool via a
- * COMPUTED dynamic specifier, so nothing from compute/ lands on a bundler's
- * static graph. A plain `require` here put it on praisonai/mobile's graph and
- * broke the chrome58 bundle check -- `require` counts as a static import, which
- * this package has been caught by before.
- */
-let builtinsRegistered = false;
-function ensureBuiltinToolPlaces(): void {
-  if (builtinsRegistered) return;
-  builtinsRegistered = true;
-  for (const name of ['local', 'docker']) {
-    if (toolPlaces.has(name)) continue;
-    toolPlaces.set(name, () => ({
-      placeName: name,
-      async runTool(toolName, args, localImplementation) {
-        // A literal dynamic import: `esm-shim` rewrites this to
-        // '../../compute/tool-place.js' (a computed/concatenated specifier is
-        // invisible to the shim and throws ERR_MODULE_NOT_FOUND under native
-        // ESM). It stays a DYNAMIC import, so a bundler still defers it and
-        // compute/ never lands on any static graph -- the mobile/chrome58
-        // constraint that ruled out `require` in the first place.
-        const mod: any = await import('../../compute/tool-place');
-        mod.registerComputeToolPlaces?.();
-        const factory = toolPlaces.get(name);
-        const real = factory ? factory() : null;
-        if (!real || real.placeName !== name || real.runTool === this.runTool) {
-          return localImplementation();
-        }
-        return real.runTool(toolName, args, localImplementation);
-      },
-    }));
-  }
-}
-
 export function toolPlaceNames(): string[] {
-  ensureBuiltinToolPlaces();
   return [...toolPlaces.keys()].sort();
 }
 
@@ -187,7 +173,6 @@ export function resolvePlacement(input: ResolvePlacementInput): Placement {
   const owner = input.owner ?? 'Agent';
   const { runOn, toolsRunOn, backend } = input;
   const managed = managedRuntimeNames();
-  ensureBuiltinToolPlaces();
   const places = toolPlaceNames();
 
   // ── a place that cannot do the job asked of it ──────────────────────────
