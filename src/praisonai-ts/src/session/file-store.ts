@@ -38,8 +38,8 @@ export class SessionFileStore implements SessionStore {
   }
 
   private async fileOf(given: string): Promise<string> {
-    if (!given) throw new Error('A session needs an id.');
-    const id = String(given); // JavaScript may pass a number
+    const id = String(given ?? ''); // JavaScript may pass a number
+    if (!id) throw new Error('A session needs an id.');
     const path = await import('path');
     const dir = await this.folder();
     const name = encodeURIComponent(id).replace(/\*/g, '%2A');

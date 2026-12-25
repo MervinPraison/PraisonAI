@@ -193,9 +193,11 @@ it('an approval with changed arguments does not cover the call that was changed'
   const wiped: unknown[] = [];
   const wipe = { description: 'd', parameters: { type: 'object', properties: { area: { type: 'string' }, options: { type: 'object' } } }, execute: async (args: any) => { wiped.push(args.area); return 'ok'; } };
   const write_file = { description: 'd', parameters: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } } }, execute: async (args: any) => { wiped.push(args.content); return 'ok'; } };
-  for (const [name, asked, changed] of [
+  for (const [name, asked, changed, later = asked] of [
     ['wipe', { area: 'all', options: { a: 1, b: 2 } }, { area: 'one', options: { b: 2, a: 1 } }],
     ['write_file', { path: 'a.txt', content: 'all' }, { path: 'a.txt', content: 'one' }],
+    // The place and the text were changed: the approved place with the first text was not approved.
+    ['write_file', { path: 'a.txt', content: 'all' }, { path: 'b.txt', content: 'one' }, { path: 'b.txt', content: 'all' }],
   ] as const) {
     for (const scope of ['session', 'always'] as const) {
       let questions = 0;
@@ -205,7 +207,7 @@ it('an approval with changed arguments does not cover the call that was changed'
         requestApprovalSync: () => approvalDecision({ approved: false }),
       });
       const reordered = Object.fromEntries(Object.entries(changed).reverse());
-      server.setScript([...[asked, asked, reordered].map((args) => ({ tools: [{ name, args }] })), { text: 'done' }]);
+      server.setScript([...[asked, later, reordered].map((args) => ({ tools: [{ name, args }] })), { text: 'done' }]);
       const bot = new Agent({ name: 'Bot', instructions: 'x', llm: 'gpt-4o-mini', apiKey: 'k', baseURL: server.url, verbose: false, approval: true, tools: { wipe, write_file } } as any);
       await bot.chat('go');
       expect({ name, scope, wiped, questions }).toEqual({ name, scope, wiped: ['one', 'one'], questions: 2 });

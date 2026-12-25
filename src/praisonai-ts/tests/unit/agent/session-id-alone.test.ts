@@ -116,6 +116,13 @@ describe('an agent with a sessionId and no db', () => {
     }
   });
 
+  it('takes 0 as an id', async () => {
+    await agent({ sessionId: 0 }).chat('One.');
+    await agent({ sessionId: 0 }).chat('Two.');
+    expect(texts(server.requests[1])).toEqual(['One.', 'Noted.', 'Two.']);
+    expect(files()).toEqual(['0.jsonl']);
+  });
+
   it('writes nothing without a sessionId', async () => {
     await agent().chat('Hello.');
     expect(files()).toEqual([]);

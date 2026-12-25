@@ -1376,8 +1376,10 @@ export class Agent {
     this.maxToolCallsPerTurn = config.maxToolCallsPerTurn ?? 10;
     this._budget = resolveBudget(this.name, config.maxBudget, config.onBudgetExceeded ?? 'stop');
     this.dbAdapter = config.db;
-    this._sessionId = config.sessionId || undefined;
-    this._sessionFiles = !!config.sessionId && !config.db && (config.autoPersist === undefined ? 'say' : true);
+    // JavaScript may pass a number, and 0 is one.
+    const sessionId = String(config.sessionId ?? '');
+    this._sessionId = sessionId || undefined;
+    this._sessionFiles = !!sessionId && !config.db && (config.autoPersist === undefined ? 'say' : true);
     this._runId = config.runId || undefined;
     this.attribution = config.attribution ?? false;
     this._ownRunId = !config.runId;

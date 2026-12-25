@@ -900,8 +900,8 @@ function backendHandler(slot: () => BackendSlot): ApprovalHandler {
       const allowed = buildPermissionTarget(asked.toolName, args);
       const pattern = scope === 'always' && scopePattern ? scopePattern : allowed;
       const entry: RememberedTarget = { text: pattern, isPattern: pattern !== allowed, rest: unnamedArguments(allowed, args) };
-      // The change is in none of what an entry names, so it would also let through the call that was not approved.
-      if (!entry.isPattern && allowed === target && entry.rest === rest && stableStringify(args) !== stableStringify(asked.arguments)) {
+      // An entry does not name such a change, so it would also let through what was not approved.
+      if (!entry.isPattern && argumentsBeside(allowed, args) !== argumentsBeside(allowed, asked.arguments)) {
         entry.args = stableStringify(args);
       }
       remembered.set(owner, [...(remembered.get(owner) ?? []), entry]);
@@ -918,6 +918,13 @@ interface RememberedTarget {
   rest: string;
   /** All arguments, when only a call with exactly these was approved. */
   args?: string;
+}
+
+/** The arguments that no entry for `target` names, such as the text to write. */
+function argumentsBeside(target: string, args: Record<string, unknown>): string {
+  if (target.startsWith('tool:')) return stableStringify(args);
+  const named = new Set([...COMMAND_KEYS, ...PATH_KEYS, ...PLACE_KEYS]);
+  return stableStringify(Object.fromEntries(Object.entries(args).filter(([key]) => !named.has(key))));
 }
 
 /**
