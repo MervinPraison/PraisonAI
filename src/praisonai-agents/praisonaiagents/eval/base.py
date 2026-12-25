@@ -14,6 +14,18 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
+def agent_output(agent: Any, input_text: str) -> str:
+    """Run ``agent`` on ``input_text`` and return its answer as text."""
+    if hasattr(agent, 'chat'):
+        return str(agent.chat(input_text))
+    elif hasattr(agent, 'start'):
+        result = agent.start(input_text)
+        if hasattr(result, 'raw'):
+            return str(result.raw)
+        return str(result)
+    else:
+        raise ValueError("Agent must have 'chat' or 'start' method")
+
 class BaseEvaluator(ABC):
     """
     Abstract base class for all evaluators in PraisonAI Agents.
