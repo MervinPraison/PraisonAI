@@ -68,7 +68,8 @@ def register_mcp_resources() -> None:
             agents = []
             for f in ["agents.yaml", "agents.yml"]:
                 if os.path.exists(f):
-                    with open(f, 'r') as file:
+                    from praisonaiagents.utils.text_file import open_text
+                    with open_text(f) as file:
                         config = yaml.safe_load(file)
                         if config and "roles" in config:
                             agents.extend(list(config["roles"].keys()))

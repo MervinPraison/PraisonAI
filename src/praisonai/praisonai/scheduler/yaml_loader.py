@@ -51,7 +51,8 @@ def load_agent_yaml_with_schedule(yaml_path: str) -> Tuple[Dict[str, Any], Dict[
         raise FileNotFoundError(f"YAML file not found: {yaml_path}")
     
     try:
-        with open(yaml_path, 'r') as f:
+        from praisonaiagents.utils.text_file import open_text
+        with open_text(yaml_path) as f:
             config = yaml.safe_load(f)
     except yaml.YAMLError as e:
         raise ValueError(f"Invalid YAML file: {e}")

@@ -400,7 +400,8 @@ def tools_validate(
         raise typer.Exit(1)
     
     try:
-        with open(yaml_path) as f:
+        from praisonaiagents.utils.text_file import open_text
+        with open_text(yaml_path) as f:
             config = yaml.safe_load(f)
     except Exception as e:
         console.print(f"[red]Error parsing YAML: {e}[/red]")

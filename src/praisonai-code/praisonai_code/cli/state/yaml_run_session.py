@@ -151,7 +151,8 @@ def _load_yaml_mapping(file_path: str) -> Dict[str, Any]:
     if not path.is_file():
         return {}
     try:
-        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+        from praisonaiagents.utils.text_file import read_text
+        raw = yaml.safe_load(read_text(path))
     except (OSError, yaml.YAMLError):
         return {}
     return raw if isinstance(raw, dict) else {}

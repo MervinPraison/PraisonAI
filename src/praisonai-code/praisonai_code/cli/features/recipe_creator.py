@@ -1008,11 +1008,11 @@ safety:
             tools=tools,
             agent_types=agent_types,
         )
-        (recipe_path / "agents.yaml").write_text(agents_yaml)
+        (recipe_path / "agents.yaml").write_text(agents_yaml, encoding="utf-8")
         
         # Generate and write tools.py
         tools_py = self.generate_tools_py(task_tools)
-        (recipe_path / "tools.py").write_text(tools_py)
+        (recipe_path / "tools.py").write_text(tools_py, encoding="utf-8")
         
         # Note: TEMPLATE.yaml is no longer generated (simplified 2-file structure)
         # Metadata is now embedded in agents.yaml via the 'metadata' block

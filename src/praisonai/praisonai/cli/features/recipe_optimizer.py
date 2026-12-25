@@ -15,6 +15,8 @@ import logging
 from pathlib import Path
 from typing import Optional, List, Tuple, Any, Dict
 
+from praisonaiagents.utils.text_file import read_text
+
 # DRY: Reuse image reading and URL crawling from the canonical judge module
 # instead of maintaining verbatim copies here.
 from praisonai.replay.judge import (
@@ -337,7 +339,7 @@ class RecipeOptimizer:
             List of improvement suggestions
         """
         # Read current agents.yaml
-        agents_yaml = (recipe_path / "agents.yaml").read_text()
+        agents_yaml = read_text(recipe_path / "agents.yaml")
         
         # Extract detailed agent issues
         agent_issues = self._extract_agent_issues(report)
@@ -668,7 +670,7 @@ IMPORTANT: The AFTER value must be the EXACT text to use in the YAML file.
         """
         # Read current agents.yaml
         agents_yaml_path = recipe_path / "agents.yaml"
-        current_yaml = agents_yaml_path.read_text()
+        current_yaml = read_text(agents_yaml_path)
         
         prompt = f"""You are an expert at modifying PraisonAI agent YAML files.
 
@@ -752,10 +754,10 @@ Output the complete, updated agents.yaml file now:
             
             # Create backup before writing
             backup_path = agents_yaml_path.with_suffix('.yaml.bak')
-            backup_path.write_text(current_yaml)
+            backup_path.write_text(current_yaml, encoding="utf-8")
             
             # Write updated YAML
-            agents_yaml_path.write_text(new_yaml)
+            agents_yaml_path.write_text(new_yaml, encoding="utf-8")
             logger.info(f"Applied improvements to {agents_yaml_path}")
             logger.info(f"Backup saved to {backup_path}")
             
