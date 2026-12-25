@@ -96,7 +96,11 @@ export interface SecurityResult {
 
 export interface MCPSecurityConfig {
     policies?: SecurityPolicy[];
-    /** Keys that `api-key` and `bearer` policies without their own `validate` accept */
+    /**
+     * Keys that callers may use. Every request needs one, unless a policy of the
+     * type `authenticate` or `authentication` says who may call: `api-key` and
+     * `bearer` policies without their own `validate` accept these keys.
+     */
     apiKeys?: string[];
     logging?: boolean;
     /** Told about every request that a policy refuses */
@@ -125,6 +129,9 @@ export class MCPSecurity {
     readonly id: string;
     private policies: SecurityPolicy[] = [];
     private apiKeys!: Set<string>;
+    /** Stays when the last key is removed: that must not open the server. */
+    private usesKeys: boolean;
+    private readonly keyPolicy = createApiKeyPolicy('api-key');
     private rateLimits: Map<string, RateLimitState>;
     private logging: boolean;
     private onViolation: MCPSecurityConfig['onViolation'];
@@ -132,6 +139,7 @@ export class MCPSecurity {
     constructor(config?: MCPSecurityConfig) {
         this.id = randomUUID();
         setHidden(this, { apiKeys: new Set(config?.apiKeys ?? []) });
+        this.usesKeys = this.apiKeys.size > 0;
         this.onViolation = config?.onViolation;
         this.rateLimits = new Map();
         this.logging = config?.logging ?? false;
@@ -143,6 +151,7 @@ export class MCPSecurity {
      */
     addApiKey(key: string): void {
         this.apiKeys.add(key);
+        this.usesKeys = true;
     }
 
     /**
@@ -180,8 +189,14 @@ export class MCPSecurity {
         // Find matching policies
         const matchingPolicies = this.policies.filter(p => this.matchPolicy(p, request));
         let authenticated = false;
+        if (this.asksForKey) {
+            // Before a stranger counts towards a rate limit; but after your own checks, which may know the caller.
+            if (this.policies.some(policy => policy.validate)) matchingPolicies.push(this.keyPolicy);
+            else matchingPolicies.unshift(this.keyPolicy);
+        }
 
         for (const policy of matchingPolicies) {
+            if (policy === this.keyPolicy && authenticated) continue;
             const result = await this.evaluatePolicy(policy, request);
             authenticated ||= result.context?.authenticated ?? false;
             if (!result.allowed) {
@@ -202,9 +217,14 @@ export class MCPSecurity {
         return this.check(request);
     }
 
+    /** Whether there are keys and no policy that checks the caller, so that every request needs one of the keys */
+    private get asksForKey(): boolean {
+        return this.usesKeys && !this.policies.some(({ type }) => type === 'authenticate' || type === 'authentication');
+    }
+
     /** Whether every request has to show credentials */
     get requiresAuthentication(): boolean {
-        return this.policies.some(policy =>
+        return this.asksForKey || this.policies.some(policy =>
             policy.type === 'authenticate' && !policy.match && !policy.validate);
     }
 
