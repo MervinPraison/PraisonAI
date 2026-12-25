@@ -291,8 +291,7 @@ def test_whatsapp_cloud_voice_reply(http_calls, fake_synth, monkeypatch, tmp_pat
     bot._cache_inbound_media = AsyncMock(return_value=None)
 
     async def use(url, session):
-        monkeypatch.setattr(whatsapp, "GRAPH_API_BASE", url)
-        bot._http_session = session
+        bot._graph_api_base, bot._http_session = url, session
         await bot._handle_incoming_message(
             {"type": kind, "from": "1555", "id": "m", kind: {"body": "hi", "id": "a"}}, {}, {})
 

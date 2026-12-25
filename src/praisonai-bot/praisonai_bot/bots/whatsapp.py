@@ -1032,7 +1032,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
 
             async def _post(endpoint: str, **body: Any) -> dict:
                 async with self._http_session.post(
-                    f"{GRAPH_API_BASE}/{self._phone_number_id}/{endpoint}",
+                    f"{self._graph_api_base}/{self._phone_number_id}/{endpoint}",
                     headers={"Authorization": f"Bearer {self._token}"},
                     timeout=aiohttp.ClientTimeout(total=30), **body,
                 ) as resp:
