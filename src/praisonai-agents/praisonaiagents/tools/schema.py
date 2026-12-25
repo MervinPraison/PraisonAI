@@ -665,6 +665,46 @@ def _has_dynamic_tool_schema(tools: _cabc.Iterable[Any]) -> bool:
     return any(callable(getattr(tool, "_schema_override", None)) for tool in tools)
 
 
+def _is_tool_available(tool: Any, find: Optional[_cabc.Callable[[str], Any]] = None) -> bool:
+    """Whether to offer ``tool`` to the model now (``ToolAvailabilityProtocol``).
+
+    ``find`` returns the tool that a name stands for, or None.
+    """
+    if isinstance(tool, str) and find is not None:
+        tool = find(tool)
+    check = getattr(tool, "check_availability", None)
+    if not callable(check) or isinstance(tool, type):
+        return True
+    try:
+        result = check()
+        available, reason = result if isinstance(result, tuple) else (result, None)  # a plain bool will do
+    except Exception as e:
+        available, reason = False, f"availability check failed: {e}"
+    if not available:
+        logger.info("Tool %r is not offered to the model: %s", getattr(tool, "name", tool), reason)
+    return bool(available)
+
+
+def _settle_tool_choice(params: Dict[str, Any]) -> None:
+    """Keep only a ``tool_choice`` in request ``params`` that fits its formatted ``tools``.
+
+    Providers reject a choice without tools, or of a function that is not among
+    them, for example because it is not available now.
+    """
+    tools, choice = params.get("tools"), params.get("tool_choice")
+    if not tools:
+        params.pop("tool_choice", None)
+    elif isinstance(choice, dict) and choice.get("type") in ("function", "tool"):
+        # Chat Completions nests the name under "function", Responses and Anthropic do not.
+        name, *offered = [
+            (entry["function"] if isinstance(entry.get("function"), dict) else entry).get("name")
+            for entry in (choice, *(tool for tool in tools if isinstance(tool, dict)))
+        ]
+        if name not in offered:
+            logger.warning("tool_choice names %r, which is not offered to the model; using 'auto'", name)
+            params["tool_choice"] = "auto"
+
+
 def tools_cache_key(tools: Any) -> str:
     """Cache key for a tools list, keyed on tool *content*, not just name.
 
