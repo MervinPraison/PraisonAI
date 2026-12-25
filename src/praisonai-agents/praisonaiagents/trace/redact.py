@@ -72,7 +72,8 @@ _REDACT_KV_PATTERN = re.compile(
     r'(["\']?\s*[:=]\s*["\']?)'
     r'(?:(?:Bearer|Basic|Token|Digest)\s+)?'
     r'(?!(?:[\[({]\s*)+["\'\\\])}])'  # a list or mapping: ``mask_credential_items`` has read it
-    r'([^"\'\s,}\]]+)(?:(?<=\[REDACTED)\])?',
+    r'(?!(?-i:null|true|false|None|True|False)["\'\s,}\]])'  # a field without a value, or a switch
+    r'((?:(?!\\{1,3}["\'])[^"\'\s,}\]])+)(?:(?<=\[REDACTED)\])?',  # up to a quote, also an escaped one
     re.IGNORECASE
 )
 # What is left of a value that held a URL with userinfo: the part behind the mask.
@@ -84,11 +85,18 @@ _REDACT_KV_REST_PATTERN = re.compile(
 # The last letter of a key, before the separator: text without one has no such pair.
 _REDACT_KEY_END_PATTERN = re.compile(
     '[' + ''.join(sorted({c for k in REDACT_KEYS for c in (k[-1], k[-1].upper())})) + '\u0131\u0130\u017f\u212a]'
-    r'(?=["\']?\s*[:=])(?i:' + '|'.join(f'(?<={re.escape(k)})' for k in sorted(REDACT_KEYS)) + ')'
+    r'(?=\\{0,3}["\']?\s*[:=])(?i:' + '|'.join(f'(?<={re.escape(k)})' for k in sorted(REDACT_KEYS)) + ')'
+)
+# A whole quoted value, or a number behind a quoted name, so that JSON stays valid, also JSON inside JSON.
+_REDACT_FIELD_PATTERN = re.compile(
+    _REDACT_KEY_END_PATTERN.pattern + r'(?P<head>(?P<k>\\{0,3}["\'])?\s*[:=]\s*[bruf]{0,2})'
+    r'(?:(?P<q>\\{0,3}["\'])(?![\s,;:)\]}])(?:(?!(?P=q))(?:\\.|[^\\\r\n]))+(?:(?P=q)|\Z)'
+    r'|(?(k)[-+]?\d[\w.+-]*(?=\s*(?:[,}\])]|\Z))|(?!)))'
 )
 
-# A name that ends in a key, as the text patterns above ask for.
-_REDACT_KEY_PATTERN = re.compile(r'(?:' + '|'.join(re.escape(k) for k in sorted(REDACT_KEYS)) + r')s?\Z', re.IGNORECASE)
+# A name that ends in a key, as the text patterns above ask for. A list of sessions holds more than ids.
+_REDACT_KEY_PATTERN = re.compile(
+    r'(?:' + '|'.join(re.escape(k) for k in sorted(REDACT_KEYS)) + r')(?:(?<!session)s)?\Z', re.IGNORECASE)
 
 
 def _is_redact_name(name: str) -> bool:
@@ -100,7 +108,12 @@ def _mask_item(raw: str, name: str) -> str:
     """Mask a string or number below such a name; numbers of tokens are counts."""
     if raw[0] in "+-0123456789":
         return raw if re.search(r'(?i)tokens?\Z', name) else REDACTED_VALUE
-    return re.sub(r"""(?s)\A(\w*(\\{0,3}["'])).+?(\2|\Z)""", r'\1[REDACTED]\3', raw)
+    return re.sub(r"""(?s)\A(\w*(\\{0,3}["']))(?!\2).+?(\2?)\Z""", r'\1[REDACTED]\3', raw)
+
+
+def _mask_field(match: Any) -> str:
+    quote = match['q'] or match['k']  # a number becomes a string
+    return match[0][0] + match['head'] + quote + REDACTED_VALUE + quote
 
 
 # URL-borne secrets: userinfo (``scheme://user:pass@host``) and bot-token
@@ -226,7 +239,9 @@ def _scrub_arguments(value: Any) -> Any:
     """Scrub tool-call arguments, given as JSON text or as the parsed value."""
     if isinstance(value, dict):
         field, name = credential_pair(value)
-        return {k: REDACTED_VALUE if v and not isinstance(v, bool) and _is_redact_name(name if k == field else str(k))
+        names = {k: name if k == field else str(k) for k in value}
+        return {k: REDACTED_VALUE if v and not isinstance(v, bool) and _is_redact_name(names[k])
+                and not (isinstance(v, (int, float)) and names[k].lower().endswith("tokens"))  # a count
                 else _scrub_arguments(v) for k, v in value.items()}
     if isinstance(value, list):
         return [_scrub_arguments(item) for item in value]
@@ -371,6 +386,7 @@ def redact_string(text: str, enabled: bool = True) -> str:
     text = mask_credential_items(text, _is_redact_name, _mask_item)
     if not _REDACT_KEY_END_PATTERN.search(text):
         return text
+    text = _REDACT_FIELD_PATTERN.sub(_mask_field, text)
     has_masked_url = '://[REDACTED]@' in text
     text = _REDACT_KV_PATTERN.sub(r'\1\2\3[REDACTED]', text)
     return _REDACT_KV_REST_PATTERN.sub(r'\1', text) if has_masked_url else text

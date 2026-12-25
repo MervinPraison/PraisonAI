@@ -120,3 +120,43 @@ def test_scrubbed_text_holds_no_key_and_stays_the_same(key):
     text = scrub_pii_text(f"use {key} with password: {WORD} and {MAIL}")
     assert text == "use [REDACTED] with password: [REDACTED] and [REDACTED-EMAIL]"
     assert scrub_pii_text(text) == text
+
+
+FIELDS = {"session_id": 12, "token": None, "password": 'a "quoted" pass word', "auth": True, "secret": -4.5,
+          "secret_string": {"api_key": '{"user": "x", "n": ["y"]}', "note": ""}, "max_tokens": 100,
+          "sessions": [{"title": "Fix login"}], "database_url": "postgres://a:b@h/db"}
+MASKED = {**FIELDS, "session_id": "[REDACTED]", "password": "[REDACTED]", "secret": "[REDACTED]",
+          "secret_string": {"api_key": "[REDACTED]", "note": ""}, "database_url": "[REDACTED]"}
+
+
+@pytest.mark.parametrize("indent", [None, 2])
+def test_scrubbed_json_can_be_loaded_and_keeps_other_fields(indent):
+    text = json.dumps(FIELDS, indent=indent)
+    assert json.loads(scrub_pii_text(text)) == MASKED
+    nested = json.loads(scrub_pii_text(json.dumps({"out": json.dumps({"password": "a b", "token": 5, "n": 1})})))
+    assert json.loads(nested["out"]) == {"password": "[REDACTED]", "token": "[REDACTED]", "n": 1}
+    code = json.dumps({"code": 'api_key = os.getenv("NAME")\n'})
+    assert json.loads(scrub_pii_text(code)) == {"code": 'api_key = [REDACTED]"NAME")\n'}
+
+
+@pytest.mark.parametrize("mode,route", _cells())
+def test_the_tool_gets_its_real_arguments_and_the_model_keeps_counts(redaction, mode, route, monkeypatch):
+    from tests.unit.contract import test_chat_path_contract as contract
+    sent = {"query": PRIVATE, "token": WORD, "max_tokens": 100, "sessions": ["Fix login"]}
+    for name in ("_chat_reply", "_responses_output"):
+        def reply(req, original=getattr(contract, name)):
+            return json.loads(json.dumps(original(req)).replace(
+                json.dumps('{"query": "x"}'), json.dumps(json.dumps(sent))))
+        monkeypatch.setattr(contract, name, reply)
+    got = []
+
+    def lookup(query: str, token: str, max_tokens: int, sessions: list) -> str:
+        """Look something up."""
+        got.append({"query": query, "token": token, "max_tokens": max_tokens, "sessions": sessions})
+        return "found"
+
+    assert _turn(_agent(route, redaction, tools=[lookup]), mode) == "hello"
+    assert got == [sent]
+    _assert_clean(2)
+    call = str(REQUESTS[-1])
+    assert '"max_tokens": 100' in call and "Fix login" in call
