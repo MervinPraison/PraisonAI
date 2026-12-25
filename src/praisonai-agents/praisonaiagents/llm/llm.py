@@ -2086,13 +2086,16 @@ Respond with ONLY a valid JSON tool call in this format:
         if token is None:
             return _answered(await func(*args, **params), params)
         from ..utils.turn_limit import aopen
+
+        async def send():
+            return _answered(await func(*args, **params), params)
+
         late = self._count_late_reply if getattr(token, "counts_cut_request", False) is True else None
         # A request that may outlive the turn is not sent again by the SDK then, but here.
         retries = self._take_retries(params) if late else 0
         for attempt in range(retries + 1):
             try:
-                return _answered(await aopen(self._check_bound_request_cancelled, func(*args, **params),
-                                             params.get("stream"), late), params)
+                return await aopen(self._check_bound_request_cancelled, send(), params.get("stream"), late)
             except Exception as error:
                 delay = _sdk_retry_delay(error, attempt) if attempt < retries else None
                 if delay is None:
