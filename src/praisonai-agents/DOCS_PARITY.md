@@ -18,21 +18,21 @@ This report compares **Python SDK feature categories** against **Python document
 | Category | Features | Docs | Lines |
 |----------|----------|------|-------|
 | ✅ AGUI | 1 | 2 | 640 |
-| ✅ Agent | 22 | 65 | 20366 |
+| ✅ Agent | 22 | 65 | 20370 |
 | ✅ Agent-to-Agent (A2A) | 1 | 7 | 3183 |
 | ✅ Agent-to-User (A2U) | 1 | 3 | 711 |
-| ✅ Approval | 1 | 10 | 4886 |
+| ✅ Approval | 1 | 10 | 4889 |
 | ✅ Audio | 2 | 12 | 1043 |
 | ✅ Auto Generation | 5 | 12 | 4066 |
 | ✅ Autonomy | 3 | 7 | 3099 |
-| ✅ Bots | 7 | 42 | 17394 |
+| ✅ Bots | 7 | 42 | 17427 |
 | ✅ Budget | 1 | 1 | 287 |
-| ✅ CLI | 5 | 128 | 39277 |
+| ✅ CLI | 5 | 128 | 39272 |
 | ✅ Chunking | 2 | 1 | 295 |
 | ✅ Citations | 2 | 1 | 202 |
 | ✅ Code Execution | 2 | 14 | 4673 |
 | ✅ Conditions | 1 | 3 | 1444 |
-| ✅ Configuration | 3 | 8 | 3465 |
+| ✅ Configuration | 3 | 8 | 3469 |
 | ✅ Context Management | 16 | 37 | 13863 |
 | ✅ Deep Research | 8 | 2 | 591 |
 | ✅ Display | 6 | 3 | 854 |
@@ -43,7 +43,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Failover | 2 | 1 | 576 |
 | ✅ Files | 2 | 7 | 2720 |
 | ✅ Flow | 1 | 3 | 811 |
-| ✅ Gateway | 7 | 112 | 42170 |
+| ✅ Gateway | 7 | 112 | 42174 |
 | ✅ Guardrails | 5 | 5 | 2973 |
 | ✅ Handoffs | 11 | 6 | 3007 |
 | ✅ Hooks | 2 | 9 | 5577 |
@@ -59,7 +59,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Output | 3 | 6 | 1575 |
 | ✅ Parallel Execution | 3 | 2 | 546 |
 | ✅ Planning | 6 | 7 | 2002 |
-| ✅ Plugins | 8 | 8 | 5189 |
+| ✅ Plugins | 8 | 8 | 5190 |
 | ✅ Prompts | 2 | 9 | 2165 |
 | ✅ Providers | 1 | 52 | 8924 |
 | ✅ Query | 1 | 2 | 736 |
@@ -69,13 +69,13 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Retrieval | 2 | 4 | 999 |
 | ✅ Routing | 1 | 2 | 430 |
 | ✅ Sandbox | 5 | 7 | 3753 |
-| ✅ Security | 1 | 3 | 3410 |
+| ✅ Security | 1 | 3 | 3412 |
 | ✅ Sessions | 4 | 20 | 8630 |
 | ✅ Skills | 6 | 15 | 5983 |
 | ✅ Tasks | 2 | 10 | 3627 |
 | ✅ Telemetry | 1 | 2 | 681 |
 | ✅ Templates | 1 | 8 | 1800 |
-| ✅ Tools | 12 | 135 | 44922 |
+| ✅ Tools | 12 | 135 | 44924 |
 | ✅ Tracing | 3 | 2 | 139 |
 | ✅ Vector Store | 1 | 12 | 1227 |
 | ✅ Video | 2 | 11 | 1474 |
