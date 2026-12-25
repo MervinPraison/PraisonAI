@@ -6,6 +6,8 @@ Langfuse instances for observability and evaluation of agent workflows.
 
 import os
 import json
+import re
+import socket
 import subprocess
 import sys
 import time
@@ -20,6 +22,33 @@ from rich.panel import Panel
 from rich import box
 
 app = typer.Typer(name="langfuse", help="Langfuse observability platform")
+
+
+# The `ports` entry of the web UI: anything published to port 3000 of the container.
+_UI_PORT_LINE = re.compile(r"""(?m)^(\s*-\s*)(["']?)(?:[^\s"'#]*:)?\d+:3000\2(?=\s*(?:#.*)?$)""")
+
+
+def _publish_ui_on(compose_file: Path, host: str, port: int) -> bool:
+    """Write *host* and *port* into the web UI's port mapping; False if there is none.
+
+    Docker takes an address there, so a name is looked up. Raises OSError for
+    a name that has none.
+    """
+    address = f"[{host.strip('[]')}]" if ":" in host else socket.gethostbyname(host)
+    if not compose_file.exists():
+        return False
+    content, found = _UI_PORT_LINE.subn(
+        lambda m: f'{m.group(1)}"{address}:{port}:3000"', compose_file.read_text())
+    if found:
+        compose_file.write_text(content)
+    return bool(found)
+
+
+def _write_private(path: Path, content: str) -> None:
+    """Write a file that holds credentials: only the user may read it."""
+    with open(path, "w", opener=lambda p, flags: os.open(p, flags, 0o600)) as f:
+        os.chmod(path, 0o600)  # also for a file from an earlier version
+        f.write(content)
 
 
 def _format_publishers(publishers):
@@ -109,6 +138,9 @@ def langfuse_start(
     else:
         console.print("[green]✅ Langfuse repository already exists[/green]")
     
+    if ":" in host:
+        host = f"[{host.strip('[]')}]"  # an IPv6 address in a URL
+
     # Check if containers are already running
     try:
         result = subprocess.run([
@@ -122,13 +154,18 @@ def langfuse_start(
     except subprocess.CalledProcessError:
         pass
     
-    # Update docker-compose.yml port if different from default
-    if port != 3000:
-        compose_file = repo_path / "docker-compose.yml"
-        if compose_file.exists():
-            content = compose_file.read_text()
-            content = content.replace("3000:3000", f"{port}:3000")
-            compose_file.write_text(content)
+    # Publish the web UI on the chosen address and port, also on a later start
+    compose_file = repo_path / "docker-compose.yml"
+    try:
+        published = _publish_ui_on(compose_file, host, port)
+    except OSError:
+        console.print(f"[red]❌ --host {host} is not an address of this machine[/red]")
+        raise typer.Abort()
+    if not published:
+        console.print(
+            f"[yellow]⚠️  No port mapping for the web UI in {compose_file}: "
+            "--host and --port are not applied, check its address[/yellow]"
+        )
     
     # Set up initial credentials via .env file
     env_file = repo_path / ".env"
@@ -161,7 +198,7 @@ def langfuse_start(
     env_content += f"LANGFUSE_INIT_ORG_NAME=Default Org\n"
     env_content += f"LANGFUSE_INIT_PROJECT_NAME=Default Project\n"
     env_content += "LANGFUSE_INIT_PROJECT_ID=default-project\n"
-    env_file.write_text(env_content)
+    _write_private(env_file, env_content)
     
     console.print(f"[dim]📄 Initial user: {default_email}[/dim]")
     
@@ -528,7 +565,7 @@ def langfuse_config(
     for key, value in config_data.items():
         content_lines.append(f"{key}={value}")
     
-    config_file.write_text('\n'.join(content_lines) + '\n')
+    _write_private(config_file, '\n'.join(content_lines) + '\n')
     
     console.print(f"[green]✅ Configuration saved to {config_file}[/green]")
     console.print("\n[blue]💡 To use this configuration, either:[/blue]")

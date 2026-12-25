@@ -4,7 +4,7 @@ Azure provider for cloud deployment (Container Apps).
 import subprocess
 import json
 from typing import Dict, Any
-from .base import BaseProvider
+from .base import BaseProvider, private_files
 from ..models import DeployResult, DeployStatus, DestroyResult, ServiceState
 from ..doctor import DoctorReport, DoctorCheckResult, check_azure_cli
 
@@ -23,6 +23,19 @@ class AzureProvider(BaseProvider):
             return ['--subscription', self.config.subscription_id]
         return []
     
+    def _run_with_env(self, cmd: list, flag: str) -> subprocess.CompletedProcess:
+        """Run *cmd* with env_vars under *flag*, each value read from a file.
+
+        ``az`` replaces ``KEY=@path`` by the content of the file, without the
+        line breaks at its end. All pairs go under one flag, so that later
+        pairs do not override earlier ones.
+        """
+        env_vars = self.config.env_vars or {}
+        with private_files(*env_vars.values()) as paths:
+            if env_vars:
+                cmd = cmd + [flag, *(f"{key}=@{path}" for key, path in zip(env_vars, paths))]
+            return subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+
     def doctor(self) -> DoctorReport:
         """Run Azure-specific health checks."""
         checks = [check_azure_cli(self.config.subscription_id)]
@@ -150,18 +163,7 @@ class AzureProvider(BaseProvider):
                 '--max-replicas', str(self.config.max_instances)
             ] + sub_args
             
-            # Add environment variables (space-separated under a single flag so
-            # later pairs do not override earlier ones).
-            if self.config.env_vars:
-                cmd.append('--env-vars')
-                cmd.extend(f"{k}={v}" for k, v in self.config.env_vars.items())
-            
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=180
-            )
+            result = self._run_with_env(cmd, '--env-vars')
             
             if result.returncode != 0:
                 # Container App already exists — build a dedicated update command.
@@ -177,15 +179,7 @@ class AzureProvider(BaseProvider):
                     '--min-replicas', str(self.config.min_instances),
                     '--max-replicas', str(self.config.max_instances),
                 ] + sub_args
-                if self.config.env_vars:
-                    update_cmd.append('--set-env-vars')
-                    update_cmd.extend(f"{k}={v}" for k, v in self.config.env_vars.items())
-                result = subprocess.run(
-                    update_cmd,
-                    capture_output=True,
-                    text=True,
-                    timeout=180
-                )
+                result = self._run_with_env(update_cmd, '--set-env-vars')
             
             if result.returncode == 0:
                 # Get app URL
