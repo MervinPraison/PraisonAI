@@ -1170,3 +1170,73 @@ def test_a_narrower_deny_of_the_user_counts_after_a_wildcard(tmp_path):
     set_user_permissions({"write:*": "allow", "write:?": "deny"})
     manager = _manager(tmp_path)
     assert [manager.check(f"write:{p}").action.value for p in ("a", "ab")] == ["deny", "allow"]
+
+
+@pytest.mark.parametrize("rules, arguments, runs", [
+    ({"bash:cat *": "allow"}, {"command": "cat a.txt"}, True),
+    ({"bash:cat *": "allow"}, {"command": "cat a.txt", "cwd": "sub"}, True),
+    ({"bash:cat *": "allow"}, {"command": "cat ../a.txt", "cwd": "sub"}, True),
+    ({"bash:cat *": "allow"}, {"command": "cat a.txt", "cwd": "../outside"}, False),
+    ({"execute_command": "allow"}, {"command": "cat a.txt", "cwd": "../outside"}, False),
+    ({"bash:cat *": "allow", "external_dir:*": "allow"}, {"command": "cat a.txt", "cwd": "../outside"}, True),
+    ({"*": "allow"}, {"command": "cat a.txt", "cwd": "../outside"}, True),
+    ({"bash:cat *": "allow"}, {"command": "cat a.txt", "env": {}}, True),
+    ({"bash:cat *": "allow"}, {"command": "cat a.txt", "env": {"A": "b"}}, False),
+    ({"execute_command": "allow"}, {"command": "cat a.txt", "env": {"A": "b"}}, False),
+    ({"bash:cat *": "allow", "tool:execute_command:*": "allow"}, {"command": "cat a.txt", "env": {"A": "b"}}, True),
+    ({"*": "allow"}, {"command": "cat a.txt", "env": {"A": "b"}}, True),
+    ({"bash:cat *": "allow"}, {"command": "env cat a.txt"}, True),
+    ({"bash:cat *": "allow"}, {"command": "env A=b cat a.txt"}, False),
+    ({"bash:cat *": "allow", "bash:env A=b cat *": "allow"}, {"command": "env A=b cat a.txt"}, True),
+    ({"execute_command": "allow"}, {"command": "env A=b cat a.txt"}, True),
+])
+@pytest.mark.parametrize("is_async", [False, True])
+def test_a_user_allow_covers_what_it_shows_of_a_command(tmp_path, monkeypatch, rules, arguments, runs, is_async):
+    import asyncio
+
+    from praisonaiagents.tools import execute_command
+
+    for folder in ("work/sub", "outside"):
+        (tmp_path / folder).mkdir(parents=True)
+    for folder in ("work", "work/sub", "outside"):
+        (tmp_path / folder / "a.txt").write_text("text")
+    monkeypatch.chdir(tmp_path / "work")
+    set_user_permissions(rules)
+    agent = Agent(name="a", instructions="i", tools=[execute_command])
+    agent._approval_backend = None
+    monkeypatch.setattr("sys.stdin", None)
+    result = asyncio.run(agent.execute_tool_async("execute_command", arguments)) if is_async \
+        else agent.execute_tool("execute_command", arguments)
+    assert ("text" in str(result.get("stdout"))) is runs, result
+
+
+@pytest.mark.parametrize("command, parts", [
+    ("git status", []),
+    ("env git status", []),
+    ("sudo -u me git status", []),
+    ("echo A=1", []),
+    ("git status && A=1 git push", ["A=1 git push"]),
+    ("A=1; git status", ["A=1"]),
+    ("> out A=1 git status", ["> out A=1 git status"]),
+    ("env -i git status", ["env -i git status"]),
+    ("env -S 'A=1 git' status", ["env -S 'A=1 git' status"]),
+    ("sudo A=1 git status", ["sudo A=1 git status"]),
+    ("nohup env A=1 git status", ["nohup env A=1 git status"]),
+    ("sh -c 'ls; A=1 git status'", ["A=1 git status"]),
+    ("echo $(A=1 git status)", ["A=1 git status"]),
+])
+def test_an_allow_needs_a_rule_for_the_variables_a_command_sets(tmp_path, command, parts):
+    from praisonaiagents.permissions import derive_pattern
+    from praisonaiagents.permissions.command_parser import variable_settings
+
+    assert variable_settings(command) == parts
+    if parts:
+        assert derive_pattern(f"bash:{command}") == f"bash:{command}"
+    rules = {f"bash:{w} *": "allow" for w in ("git", "echo", "ls", "status")}
+    manager = _manager(tmp_path, {**rules, "write:*": "allow"})
+    manager.workspace_root = os.getcwd()
+    call = ("execute_command", f"bash:{command}", None, {"command": command})
+    assert (manager.check_call(*call).action == PermissionAction.ALLOW) is (not parts)
+    manager.load_rules_from_config({"bash:git *": "deny"}, priority_base=90)
+    if "git" in command.split():  # a deny still matches the command itself
+        assert manager.check_call(*call).action == PermissionAction.DENY

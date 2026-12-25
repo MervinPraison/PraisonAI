@@ -14,7 +14,6 @@ import os
 import sys
 import threading
 import uuid
-from types import SimpleNamespace
 from typing import Optional, Dict, Any
 
 from praisonaiagents.approval import ApprovalRequest, ApprovalDecision
@@ -100,18 +99,54 @@ class InteractiveCLIApprovalBackend:
         if permissions_config:
             self.permission_manager.load_rules_from_config(permissions_config, priority_base=75)
     
+    @staticmethod
+    def _subject(request: ApprovalRequest) -> Any:
+        """What a rule ``<tool>:<text>`` names: the command, the file, else the first argument.
+
+        The core sends the arguments in the order the tool declares them.
+        """
+        from praisonaiagents.approval.utils import build_permission_target
+
+        args = request.arguments or {}
+        if "command" in args:
+            command = args["command"]
+            return command.strip() if isinstance(command, str) else command
+        kind, _, path = build_permission_target(request.tool_name, args).partition(":")
+        return path if kind != "tool" else next(iter(args.values()), None)
+
     def _build_target_string(self, request: ApprovalRequest) -> str:
         """Build target string for permission check."""
-        if "command" in request.arguments:
-            return f"{request.tool_name}:{request.arguments['command']}"
-        elif request.arguments:
-            # Include first arg value for more specific matching
-            first_arg = next(iter(request.arguments.values()), "")
-            if isinstance(first_arg, str) and len(first_arg) < 100:
-                return f"{request.tool_name}:{first_arg}"
+        subject = self._subject(request)
+        if "command" in (request.arguments or {}) or isinstance(subject, str) and len(subject) < 100:
+            return f"{request.tool_name}:{subject}"
         # Use wildcard for consistency with permission patterns
         return f"{request.tool_name}:*"
-    
+
+    @staticmethod
+    def _call_target(request: ApprovalRequest) -> Optional[str]:
+        """Target for a command with its ``cwd`` and ``env``, ``None`` where it has neither."""
+        from praisonaiagents.approval.utils import build_call_target
+        from praisonaiagents.tools import shell_tools
+
+        args = {str(k).strip().rstrip("=").strip().lower(): v for k, v in (request.arguments or {}).items()}
+        run = {k: args[k] for k in ("cwd", "env") if args.get(k)}
+        if "cwd" in run:
+            env = run.get("env")
+            cwd = shell_tools._resolve_cwd(
+                str(run["cwd"]), shell_tools._build_subprocess_env(env if isinstance(env, dict) else None))
+            run["cwd"] = os.path.realpath(cwd)
+            if run["cwd"] == os.path.realpath(os.getcwd()):
+                del run["cwd"]
+        if not run:
+            return None
+        subject = InteractiveCLIApprovalBackend._subject(request)
+        return build_call_target(request.tool_name, {"command": subject, **run})
+
+    def _allow_pattern(self, request: ApprovalRequest, scope: str = "command") -> str:
+        """The pattern that "always allow" saves: with a ``cwd`` or ``env``, this very call."""
+        call = self._call_target(request) if scope == "command" else None
+        return call or self._create_pattern(request, scope=scope)
+
     def _format_tool_call(self, request: ApprovalRequest) -> str:
         """Format a tool call for display."""
         tool_name = request.tool_name
@@ -168,7 +203,7 @@ class InteractiveCLIApprovalBackend:
 
         # Compute the narrow pattern once so the user can see exactly what a
         # persisted "always" will grant.
-        narrow_pattern = self._create_pattern(request, scope="command")
+        narrow_pattern = self._allow_pattern(request)
 
         print("\nOptions:")
         print("  [a] Allow once (or o)")
@@ -298,8 +333,8 @@ class InteractiveCLIApprovalBackend:
         # core helper so declarative (YAML/--allow) and interactive rules scope
         # identically. Unknown/compound commands stay literal (fail-closed).
         if tool_name in ("bash", "shell") and "command" in request.arguments:
-            command = request.arguments["command"]
-            if isinstance(command, str) and command.strip():
+            command = self._subject(request)
+            if isinstance(command, str) and command:
                 from praisonaiagents.permissions import derive_pattern
 
                 return derive_pattern(f"{tool_name}:{command}")
@@ -307,17 +342,11 @@ class InteractiveCLIApprovalBackend:
             # single-use target rather than the blanket ``tool:*`` grant.
             return f"{tool_name}:{command}"
 
-        # Non-shell tools: scope to the first argument value when it is a short
-        # string, otherwise fall back to a literal single-use target. This never
-        # over-grants beyond the specific invocation the user approved (and, on
-        # the deny path, never over-denies the entire tool).
+        # Other tools: the literal value that rules name, whatever its type or
+        # length. This never over-grants beyond the specific invocation the user
+        # approved (and, on the deny path, never over-denies the entire tool).
         if request.arguments:
-            first_arg = next(iter(request.arguments.values()), "")
-            if isinstance(first_arg, str) and first_arg and len(first_arg) < 100:
-                return f"{tool_name}:{first_arg}"
-            # Non-string / empty / oversized first argument: keep it literal so
-            # the rule matches only this exact value, not every use of the tool.
-            return f"{tool_name}:{first_arg}"
+            return f"{tool_name}:{self._subject(request)}"
 
         # No arguments at all: match only the bare (argument-less) invocation,
         # never the wildcard. ``scope="tool"`` above remains the sole path to
@@ -393,67 +422,114 @@ class InteractiveCLIApprovalBackend:
 
         return await asyncio.get_running_loop().run_in_executor(None, _prompt)
 
-    def _check_call(self, request: ApprovalRequest, first: PermissionResult) -> PermissionResult:
+    def _rules_for(self, request: ApprovalRequest) -> PermissionManager:
+        """The manager whose rules answer *request*.
+
+        An "always allow" of a command was given for the call that was shown. It is
+        left out for the same command with another ``cwd`` or with ``env``.
+        """
+        call = self._call_target(request)
+        if call is None:
+            return self.permission_manager
+        manager = copy.copy(self.permission_manager)
+        manager._rules = [
+            r for r in manager._rules
+            if r.pattern in (call, f"{request.tool_name}:*") or r.action != PermissionAction.ALLOW
+            or r.description != f"User allowed {request.tool_name}"
+        ]
+        return manager
+
+    def _check_call(
+        self, request: ApprovalRequest, first: PermissionResult, manager: PermissionManager
+    ) -> PermissionResult:
         """Refine the *first* result with the other ways rules name a call.
 
         Rules are usually written for ``bash:<command>``, ``read:<path>`` or just the
         tool. The narrowest one that matches decides, and ``*`` only if no other does.
-        A call that only these forms allow must stay inside the project.
+        An allow of a command must stay inside the project; what else it does not
+        cover is decided by :meth:`PermissionManager.uncovered`.
         """
         from praisonaiagents.approval.utils import build_permission_target, read_tool_paths
 
         name, agent = request.tool_name, request.agent_name
+        call = self._call_target(request)
+        if call and any(r.pattern == call for r in manager._rules):
+            saved = manager.check(call, agent_name=agent)
+            if saved.rule is not None and saved.rule.pattern == call:
+                return saved
         # Spelled as dispatch reads them.
         args = {str(k).strip().rstrip("=").strip().lower(): v for k, v in (request.arguments or {}).items()}
         target = build_permission_target(name, args)
         if target.startswith("tool:"):  # holds a hash of the arguments as they were sent
             target = build_permission_target(name, request.arguments)
         allowed = first.action == PermissionAction.ALLOW
+        shell = next((t for t in (target, first.target) if t.startswith(("bash:", "shell:"))), None)
+        stored = first.rule is None and first.approved is not None or first.rule is not None and any(
+            r is first.rule for r in manager._rules if r.id not in manager._declared_ids)
+        bounded = copy.copy(manager)
+        bounded.workspace_root = os.path.realpath(self.project_dir)
+
+        def covered(result: PermissionResult) -> PermissionResult:
+            """An allow, unless it leaves a question about a command open."""
+            if shell is None or result.action != PermissionAction.ALLOW or (
+                    stored and first.rule is not None and first.rule.pattern == f"{name}:*"):
+                return result
+            # An answer that was saved for a command also covers the paths in it.
+            return bounded.uncovered(name, shell.partition(":")[2], args, agent, paths=not stored) or result
+
         if not first.needs_approval if first.rule is None else not (
                 first.rule.matches(target) or allowed and first.rule.matches(name)):
-            if allowed and first.rule and first.rule.id in self.permission_manager._declared_ids:
-                own = self.permission_manager.user_rules_only()  # a file does not lift the user's ``ask``
+            if allowed and first.rule and first.rule.id in manager._declared_ids:
+                own = manager.user_rules_only()  # a file does not lift the user's ``ask``
                 rule = own.check(first.target, agent).rule is None and (
                     own.check_call(name, target, agent).rule
                     or own._user_rule(agent, lambda r: r.matches(name) or r.matches(f"tool:{name}")))
                 if rule and rule.action == PermissionAction.ASK:
                     return PermissionResult(
                         action=rule.action, rule=rule, target=target, reason=rule.description)
-            return first  # a saved answer, or a rule on ``<tool>:<first argument>``
-
-        manager, cwd = self.permission_manager, None
-        if not allowed:
-            manager = copy.copy(manager)
-            manager.workspace_root = os.path.realpath(self.project_dir)
-            if target.startswith("bash:"):
-                from praisonaiagents.tools import shell_tools
-
-                cwd = os.getcwd()
-                if args.get("cwd"):
-                    cwd = shell_tools._resolve_cwd(str(args["cwd"]), shell_tools._build_subprocess_env(None))
-                cwd = os.path.realpath(cwd)
-                manager._call = SimpleNamespace(run=(cwd, {}))  # where relative paths start
+            if allowed and first.rule and not stored:
+                earlier = self._check_earlier_rules(manager, first.rule, name, target, agent)
+                if earlier is not None:
+                    return earlier
+            return covered(first)  # a saved answer, or a rule on ``<tool>:<first argument>``
 
         # For a read, the rules on its paths count and not those on its name.
-        result = (manager.check_call(name, target, agent) if read_tool_paths(name) is None
-                  else manager.check(target, agent_name=agent))
+        result = (bounded.check_call(name, target, agent, args) if read_tool_paths(name) is None
+                  else (manager if allowed else bounded).check(target, agent_name=agent))
         if allowed:
-            if result.rule is None and not first.rule.matches(target) and self.permission_manager.resolve_tool_action(
+            if result.rule is None and not first.rule.matches(target) and manager.resolve_tool_action(
                     name, agent, consume=False) == PermissionAction.ASK:  # another rule on the name is stricter
                 return PermissionResult(action=PermissionAction.ASK, target=target, reason=f"A rule asks about {name}")
             result = result if result.rule or first.rule.matches(target) else first
             paths = read_tool_paths(name, args) if result.rule and result.rule.pattern == "*" else None
-            if paths and self.permission_manager.resolve_read_action(
+            if paths and manager.resolve_read_action(
                     paths, agent, call_targets=(name, f"tool:{name}"), consume=False) == PermissionAction.ASK:
                 return PermissionResult(action=PermissionAction.ASK, target=target,
                                         reason="Reading a secret file requires approval")
-            return result
-        if result.action != PermissionAction.ALLOW:
-            return result
-        if self.permission_mode == PermissionMode.PLAN or cwd and args.get("env"):
-            return first  # plan mode asks, and the rule does not show the variables
-        outside = manager.check_path_boundary(os.path.join(cwd, "_"), agent) if cwd else None
-        return outside if outside and outside.action != PermissionAction.ALLOW else result
+            return covered(result)
+        if result.action == PermissionAction.ALLOW and self.permission_mode == PermissionMode.PLAN:
+            return first  # plan mode asks
+        return result
+
+    @staticmethod
+    def _check_earlier_rules(
+        manager: PermissionManager, rule: PermissionRule, name: str, target: str, agent: Optional[str]
+    ) -> Optional[PermissionResult]:
+        """An ask or deny about ``bash:<command>`` that is listed before *rule*.
+
+        *rule* allows the same call under another name (``execute_command:<command>``),
+        and the first rule that names a call decides.
+        """
+        view = copy.copy(manager)
+        view._approvals = []
+        for kind in ("_user_rules", "_rules"):
+            rules = [r for r in getattr(manager, kind) if kind == "_user_rules" or r.id in manager._declared_ids]
+            place = next((i for i, r in enumerate(rules) if r.pattern == rule.pattern), len(rules))
+            setattr(view, kind, rules[:place])
+        if not (view._user_rules or view._rules):
+            return None
+        result = view.check(target, agent)
+        return result if result.rule is not None and result.action != PermissionAction.ALLOW else None
 
     def _stays_denied(self, request: ApprovalRequest, result: PermissionResult) -> bool:
         """Whether nobody can be asked about a call that a run without these rules refuses."""
@@ -483,10 +559,11 @@ class InteractiveCLIApprovalBackend:
         target = self._build_target_string(request)
         
         # Check existing permissions
-        result = self.permission_manager.check(target, agent_name=request.agent_name)
+        manager = self._rules_for(request)
+        result = manager.check(target, agent_name=request.agent_name)
         # An older core matches rules against ``<tool>:<first argument>`` only.
-        if hasattr(self.permission_manager, "check_call"):
-            result = self._check_call(request, result)
+        if hasattr(manager, "check_call"):
+            result = self._check_call(request, result, manager)
 
         if result.action == PermissionAction.ALLOW and not self._plan_forbids(request):
             return ApprovalDecision(
@@ -513,7 +590,7 @@ class InteractiveCLIApprovalBackend:
         
         # If user wants to persist the decision
         if persist:
-            pattern = self._create_pattern(request, scope=scope)
+            pattern = (self._allow_pattern if approved else self._create_pattern)(request, scope=scope)
             action = PermissionAction.ALLOW if approved else PermissionAction.DENY
             
             # Create and add the rule
@@ -669,7 +746,7 @@ class StreamApprovalBackend(InteractiveCLIApprovalBackend):
             "tool": request.tool_name,
             "args": request.arguments,
             "risk_level": request.risk_level,
-            "pattern": self._create_pattern(request, scope="command"),
+            "pattern": self._allow_pattern(request),
             "preview": preview.strip() if preview else None,
         })
         out = self._events or sys.stdout

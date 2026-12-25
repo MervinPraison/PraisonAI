@@ -19,6 +19,7 @@ import os
 import threading
 from functools import lru_cache
 from operator import methodcaller
+from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from .rules import PermissionRule, PermissionAction, PermissionResult, PersistentApproval, _literal_start
@@ -188,6 +189,21 @@ _HIDDEN_MOVE_RE = re.compile(
     r"[$`*?\[{]|~[-+]|[^\s=:;&|()<>,`/]\.\.|\(\s*\)\s*[\w{(\[#]|(?:^|[\s;&|(])\.\s|\.chdir|pardir"
     r"|\b(?:while|until|for|select|function|eval|source|trap|alias|xargs|(?:exec|ok)dir)\b"
 )
+
+
+def _call_argument(arguments: Dict[str, Any], name: str) -> Any:
+    """The argument *name* of a call, spelled as dispatch reads it."""
+    return {str(k).strip().rstrip("=").strip().lower(): v for k, v in arguments.items()}.get(name)
+
+
+def _run_context(arguments: Dict[str, Any]) -> "tuple[str, Dict[str, str]]":
+    """The real directory a shell call with these *arguments* runs in, and its own variables."""
+    cwd, env = _call_argument(arguments, "cwd"), _call_argument(arguments, "env")
+    env = {k: v for k, v in env.items() if isinstance(k, str) and isinstance(v, str)} if isinstance(env, dict) else {}
+    if cwd:
+        from ..tools import shell_tools
+        cwd = shell_tools._resolve_cwd(str(cwd), shell_tools._build_subprocess_env(env))
+    return os.path.realpath(cwd or os.getcwd()), env
 
 
 class _RunDirs:
@@ -958,23 +974,31 @@ class PermissionManager:
 
         return self._check_flat(target, agent)
 
-    def check_call(self, tool_name: str, target: str, agent_name: Optional[str] = None) -> PermissionResult:
+    def check_call(
+        self, tool_name: str, target: str, agent_name: Optional[str] = None,
+        arguments: Optional[Dict[str, Any]] = None,
+    ) -> PermissionResult:
         """:meth:`check` the *target* of a call (``bash:<command>``) next to the rules on the tool's name.
 
         The action for the name covers what no rule on the arguments matches: an
         allow each part of a command, but no secret file and no path outside the
-        workspace.
+        workspace. With the *arguments* of a shell call, an allow is also held
+        against :meth:`uncovered`.
         """
         from ..approval.utils import target_prefixes
 
         agent = agent_name or self.agent_name
         view, aside = self, self._defaults(tool_name, agent, False)
+        shell = arguments is not None and target.startswith(self._SHELL_PREFIXES)
+        if shell:
+            view = copy.copy(self)
+            view._call = SimpleNamespace(run=_run_context(arguments))  # where relative paths start
         named = self._name_action(tool_name, agent, aside, consume=False)
         if named == PermissionAction.ALLOW:
-            view = copy.copy(self)
+            view = copy.copy(view)
             view._user_rules = self._user_rules + [
                 PermissionRule(pattern=f"{kind}*", action=named, description=f"Rule for {tool_name}")
-                for kind in (*target_prefixes(tool_name), "write:", f"tool:{tool_name}")]
+                for kind in (*target_prefixes(tool_name), "write:", *(() if shell else (f"tool:{tool_name}",)))]
         elif named:  # stricter than an allow that is not about the arguments
             aside = aside | {r.id for r in self._user_rules + self._rules
                              if r.action == PermissionAction.ALLOW and r.matches(tool_name)}
@@ -997,10 +1021,56 @@ class PermissionManager:
             aside = ()
         with view._set_aside(aside):
             result = view.check(target, agent)
+            if shell and result.action == PermissionAction.ALLOW:
+                result = view.uncovered(tool_name, target.partition(":")[2], arguments, agent) or result
         if named == PermissionAction.DENY and result.needs_approval and (
                 result.rule is None or result.rule.matches(tool_name)):
             result.action, result.reason = named, f"Denied by a rule for {tool_name}"
         return result
+
+    def uncovered(
+        self, tool_name: str, command: str, arguments: Dict[str, Any],
+        agent_name: Optional[str] = None, paths: bool = False,
+    ) -> Optional[PermissionResult]:
+        """The question that an allow for *command* leaves open, else ``None``.
+
+        An allow does not cover the ``env`` of the call, unless its pattern matches
+        the whole call (``*``, ``tool:<name>:*``), nor variables set in the command
+        (``A=1 x``, ``env A=1 x``), unless a rule matches that part as written. A
+        ``cwd`` outside the workspace needs an allow for ``external_dir:``, and so do
+        the *paths* in the command, which :meth:`check` has judged otherwise.
+        """
+        from ..approval.utils import build_call_target
+        from .command_parser import parse_command, variable_settings
+
+        agent = agent_name or self.agent_name
+
+        def allowed(target: str) -> bool:
+            rule = self._first_rule(agent, methodcaller("matches", target))
+            return rule is not None and rule.action == PermissionAction.ALLOW
+
+        cwd, env = _run_context(arguments)
+        reason = None
+        if _call_argument(arguments, "env") and not allowed(build_call_target(tool_name, arguments)):
+            reason = "The rule does not cover the 'env' of this call"
+        for part in variable_settings(command):
+            if not any(allowed(f"{kind}:{part}") for kind in ("bash", "shell", tool_name)):
+                reason = reason or f"No rule covers the variables set in '{part}'"
+        if reason is None and self.workspace_root is not None:
+            outside = [self._external_dir_target(os.path.join(cwd, "_"))]
+            if paths:
+                from ..tools.shell_tools import _build_subprocess_env, _expandvars
+                env = _build_subprocess_env(env)
+                run = _RunDirs(_expandvars(command, env), cwd, self.workspace_root, env)
+                for op in parse_command(command):
+                    for path in self._boundary_paths(op):
+                        outside += self._external_dirs(path, run.of(path))
+                outside += self._moved_outside(run)
+            with self.preview():
+                reason = next((f"Outside the workspace: '{ext}' requires approval" for ext in filter(None, outside)
+                               if self.check(ext, agent).action != PermissionAction.ALLOW), None)
+        return reason and PermissionResult(
+            action=PermissionAction.ASK, target=f"bash:{command}", reason=reason)
 
     def _check_file_boundary(
         self, prefix: str, path: str, original_target: str, agent: Optional[str]

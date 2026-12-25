@@ -659,9 +659,24 @@ def test_an_allowed_read_tool_does_not_answer_for_its_paths(tmp_path, tool, argu
     ({"execute_command": "allow", "*": "deny"}, {"command": "cat ../outside.txt"}, False),
     ({"execute_command": "allow", "bash:rm *": "ask"}, {"command=": "rm x"}, False),
     ({"bash:ls *": "allow"}, {"command": "ls -l", "env": {"PATH": "bin"}}, False),
-    ({"execute_command:*": "allow"}, {"command": "cat ../outside.txt"}, True),
-    ({"execute_command:*": "allow", "external_dir:*": "ask"}, {"command": "ls", "cwd": ".."}, True),
+    ({"bash:*": "allow"}, {"command": "ls", "env": {}}, True),
+    ({"bash:*": "allow", "tool:execute_command:*": "allow"}, {"command": "ls", "env": {"A": "b"}}, True),
+    ({"bash:ls *": "allow"}, {"command": "env A=b ls -l"}, False),
+    ({"bash:ls *": "allow", "bash:env A=b ls *": "allow"}, {"command": "env A=b ls -l"}, True),
+    ({"bash:*": "allow"}, {"command": "env A=b ls -l"}, True),
+    ({"execute_command": "allow"}, {"command": "ls -l", "env": {"A": "b"}}, False),
+    ({"exec*": "allow"}, {"command": "ls -l", "env": {"A": "b"}}, False),
+    ({"exec*": "allow"}, {"command": "ls", "cwd": ".."}, False),
+    ({"execute_command:ls *": "allow"}, {"command": "ls -l", "env": {"PATH": "bin"}}, False),
+    ({"execute_command:ls *": "allow"}, {"command": "ls -l", "cwd": "sub"}, True),
+    ({"execute_command:ls *": "allow"}, {"command": "ls -l", "cwd": ".."}, False),
+    ({"execute_command:ls *": "allow", "external_dir:*": "allow"}, {"command": "ls -l", "cwd": ".."}, True),
+    ({"execute_command:*": "allow"}, {"command": "cat ../outside.txt"}, False),
+    ({"execute_command:*": "allow", "external_dir:*": "ask"}, {"command": "ls", "cwd": ".."}, False),
     ({"*": "allow"}, {"command": "cat ../outside.txt"}, True),
+    ({"*": "allow"}, {"command": "ls", "cwd": "..", "env": {"A": "b"}}, True),
+    ({"external_dir:*": "ask", "*": "allow"}, {"command": "cat ../outside.txt"}, False),
+    ({"external_dir:*": "ask", "*": "allow"}, {"command": "ls", "cwd": ".."}, False),
 ])
 def test_a_command_allowed_by_its_text_stays_inside_the_project(tmp_path, rules, arguments, approved):
     (tmp_path / "work" / "sub").mkdir()
@@ -675,6 +690,90 @@ def test_a_saved_answer_still_covers_a_path_outside_the_project(tmp_path):
     backend.permission_manager.add_rule(PermissionRule(
         pattern="execute_command:cat ../outside.txt", action=PermissionAction.ALLOW, priority=100))
     assert _decide(backend, "execute_command", command="cat ../outside.txt").approved is True
+
+
+@pytest.mark.parametrize("tool", ["execute_command", "bash"])
+@pytest.mark.parametrize("saved, covered, others", [
+    ({}, [{}, {"cwd": "."}, {"timeout": 5}], [{"cwd": "sub"}, {"cwd": ".."}, {"env": {"PATH": "bin"}}]),
+    ({"cwd": "sub"}, [{"cwd": "sub"}, {"cwd": "./sub"}], [{}, {"cwd": "other"}, {"cwd": "sub", "env": {"A": "b"}}]),
+    ({"cwd": ".."}, [{"cwd": ".."}], [{}, {"cwd": "sub"}]),
+    ({"env": {"A": "b"}}, [{"env": {"A": "b"}}], [{}, {"env": {"A": "c"}}, {"env": {"A": "b"}, "cwd": "sub"}]),
+])
+def test_always_allow_covers_the_folder_and_variables_of_the_call(
+        tmp_path, monkeypatch, tool, saved, covered, others):
+    for folder in ("sub", "other"):
+        (tmp_path / "work" / folder).mkdir()
+    backend = _backend(tmp_path, {})
+
+    async def always(request):
+        return True, True, "command", None
+
+    monkeypatch.setattr(backend, "_ask", always)
+    assert _decide(backend, tool, command="ls -l", **saved).approved is True
+    again = _backend(tmp_path, {})  # reads the saved rule
+    assert [_decide(again, tool, command="ls -l", **c).approved for c in covered] == [True] * len(covered)
+    assert [_decide(again, tool, command="ls -l", **c).approved for c in others] == [False] * len(others)
+
+
+@pytest.mark.parametrize("scope, approved, context, denied", [
+    ("tool", True, {"cwd": "..", "env": {"A": "b"}}, False),
+    ("command", False, {"cwd": "sub", "env": {"A": "b"}}, True),
+])
+def test_all_uses_and_always_deny_cover_any_folder(tmp_path, monkeypatch, scope, approved, context, denied):
+    (tmp_path / "work" / "sub").mkdir()
+    backend = _backend(tmp_path, {})
+
+    async def answer(request):
+        return approved, True, scope, None
+
+    monkeypatch.setattr(backend, "_ask", answer)
+    _decide(backend, "execute_command", command="ls -l")
+    decision = _decide(_backend(tmp_path, {}), "execute_command", command="ls -l", **context)
+    assert decision.approved is approved and decision.reason == ("Denied by rule" if denied else "Allowed by rule")
+
+
+@pytest.mark.parametrize("rules, tool, arguments, approved", [
+    ({"write_file:a.txt": "allow"}, "write_file", {"filepath": "a.txt", "content": "x"}, True),
+    ({"write_file:a.txt": "allow"}, "write_file", {"filepath": "b.txt", "content": "a.txt"}, False),
+    ({"write_file:b.txt": "deny", "write_file:*": "allow"}, "write_file", {"filepath": "b.txt", "content": "x"}, False),
+    ({"execute_command:ls *": "allow"}, "execute_command", {"command": "ls -l", "cwd": "."}, True),
+])
+def test_the_order_of_the_arguments_does_not_change_what_a_rule_names(tmp_path, rules, tool, arguments, approved):
+    backend = _backend(tmp_path, rules)
+    for names in (list(arguments), list(arguments)[::-1]):
+        call = {n: arguments[n] for n in names}
+        assert _decide(backend, tool, **call).approved is approved, names
+
+
+@pytest.mark.parametrize("call, runs", [
+    ({"to": "a", "body": "b"}, True), ({"body": "b", "to": "a"}, True),
+    ({"to": "b", "body": "a"}, False), ({"body": "a", "to": "b"}, False),
+])
+def test_a_rule_on_the_first_argument_reads_the_one_the_tool_declares_first(tmp_path, call, runs):
+    from praisonaiagents import Agent
+    from praisonaiagents.approval.protocols import ApprovalConfig
+
+    def send(to: str, body: str = "") -> str:
+        """Send."""
+        return "RAN"
+
+    rules = {"send:a": "allow", "send": "ask"}
+    agent = Agent(name="a", instructions="i", tools=[send], approval=ApprovalConfig(
+        backend=_backend(tmp_path, rules), permissions=rules))
+    assert (agent.execute_tool("send", call) == "RAN") is runs
+
+
+@pytest.mark.parametrize("rules, command, approved", [
+    ({"bash:git *": "ask", "execute_command: git *": "allow"}, " git status", False),
+    ({"bash:git *": "ask", "execute_command:env git *": "allow"}, "env git status", False),
+    ({"bash:git *": "ask", "execute_command:git status": "allow"}, "git status", False),
+    ({"execute_command:git status": "allow", "bash:git *": "ask"}, "git status", True),
+    ({"bash:git *": "ask", "execute_command:ls *": "allow"}, " ls -l", True),
+])
+@pytest.mark.parametrize("from_user", [True, False])
+def test_an_earlier_ask_counts_for_every_name_of_a_command(tmp_path, rules, command, approved, from_user):
+    set_user_permissions(rules if from_user else None)
+    assert _decide(_backend(tmp_path, rules), "execute_command", command=command).approved is approved
 
 
 @pytest.mark.parametrize("rules, tool, arguments, approved", [
