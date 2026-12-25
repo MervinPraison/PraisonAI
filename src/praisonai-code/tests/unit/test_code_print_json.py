@@ -584,9 +584,9 @@ def test_a_cut_turn_is_no_answer(monkeypatch, tmp_path, capsys, surface, cut, li
         "chat --profile": lambda: _run_profiled_chat("go"),
     }.get(surface, lambda: code_module._run_print_code("go", output_format=surface))
     if cut:
-        with pytest.raises((typer.Exit, InterruptedError)) as error:
+        with pytest.raises(typer.Exit) as error:
             run()
-        assert getattr(error.value, "exit_code", 1) == 1
+        assert error.value.exit_code == 1
     else:
         run()
     out = capsys.readouterr().out
@@ -595,3 +595,5 @@ def test_a_cut_turn_is_no_answer(monkeypatch, tmp_path, capsys, surface, cut, li
         assert (payload["result"], payload["status"]) == ((None, "error") if cut else (notice, "ok"))
     else:
         assert (notice in out) is not cut
+    if "--profile" in surface:
+        assert " Profiling " in out  # also when the turn was cut
