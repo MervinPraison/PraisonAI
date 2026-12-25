@@ -242,14 +242,13 @@ def merge_adjacent_chunks(
     
     merged_results = []
 
-    # Group by document ID. Results without one can't be tied to a document,
-    # so they are passed through unmerged rather than pooled together.
-    doc_groups: Dict[str, List[RetrievalResult]] = {}
+    # Group by document ID. A result without one can't be tied to a document,
+    # so it gets a group of its own. 0 is a valid id.
+    doc_groups: Dict[Any, List[RetrievalResult]] = {}
     for result in results:
-        if result.doc_id is None or result.doc_id == "":  # 0 is a valid id
-            merged_results.append(result)
-            continue
-        doc_groups.setdefault(result.doc_id, []).append(result)
+        missing = result.doc_id is None or result.doc_id == ""
+        key = ("", len(doc_groups)) if missing else result.doc_id
+        doc_groups.setdefault(key, []).append(result)
     
     for chunks in doc_groups.values():
         # Sort by chunk index

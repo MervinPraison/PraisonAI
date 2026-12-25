@@ -55,3 +55,12 @@ def test_fused_results_without_doc_id_stay_apart_when_merged():
     merged = merge_adjacent_chunks(reciprocal_rank_fusion([[a, b], [a]]))
 
     assert [r.text for r in merged] == [a.text, b.text]
+
+
+def test_equal_scores_keep_the_order_of_the_store():
+    results = [
+        RetrievalResult(text="First", score=0.9, doc_id="a.md", chunk_index=0),
+        RetrievalResult(text="Second", score=0.9, chunk_index=0),
+    ]
+
+    assert [r.text for r in merge_adjacent_chunks(results)] == ["First", "Second"]
