@@ -209,8 +209,9 @@ def _search_exa(query: str, max_results: int = 5, full_text: bool = True) -> Lis
     client = Exa(os.environ.get("EXA_API_KEY"))
     # Exa.search() takes no text= option, so ask for the page contents through
     # search_and_contents(), as ExaTools does. Highlights are only returned when
-    # requested.
-    contents = {"text": True} if full_text else {"highlights": True}
+    # requested, and text has to be turned off explicitly or the SDK adds its
+    # default text request.
+    contents = {"text": True} if full_text else {"highlights": True, "text": False}
     response = client.search_and_contents(query=query, num_results=max_results, **contents)
     
     results = []

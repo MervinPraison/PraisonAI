@@ -56,7 +56,7 @@ def test_exa_highlights_only_requests_highlights(fake_exa):
     results = web_search._search_exa("python", max_results=2, full_text=False)
 
     assert results[0]["snippet"] == "a highlight"
-    assert fake_exa.calls == [{"num_results": 2, "highlights": True}]
+    assert fake_exa.calls == [{"num_results": 2, "highlights": True, "text": False}]
 
 
 def test_search_web_uses_exa_results(fake_exa, monkeypatch):
