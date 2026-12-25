@@ -38,7 +38,7 @@ export interface ContextBudget {
 export interface ContextManagerConfig {
     /** Maximum context tokens */
     maxTokens?: number;
-    /** Reserved tokens for response */
+    /** Reserved tokens for response (default: 1000, at most half of `maxTokens`) */
     reservedTokens?: number;
     /** Token estimation ratio (chars per token) */
     tokenRatio?: number;
@@ -114,7 +114,7 @@ export class ContextManager {
         this.id = randomUUID();
         this.items = [];
         this.maxTokens = config.maxTokens ?? 8000;
-        this.reservedTokens = config.reservedTokens ?? config.outputReserve ?? 1000;
+        this.reservedTokens = config.reservedTokens ?? config.outputReserve ?? Math.min(1000, Math.floor(this.maxTokens / 2));
         this.tokenRatio = config.tokenRatio ?? 4;
         this.evictionThreshold = config.evictionThreshold ?? 0.3;
         this.policy = config.policy ?? null;
