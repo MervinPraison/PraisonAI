@@ -220,6 +220,14 @@ def _get_handoff_chain() -> List[str]:
         _handoff_chain_var.set(chain)
     return chain
 
+def _with_the_conversation(source: 'Agent') -> 'Agent':
+    """``source``, or the fork of it whose turn calls the handoff now: that one has the messages."""
+    from .tool_execution import _active_turn_cancel
+
+    turn = _active_turn_cancel.get()
+    return turn[0] if turn and getattr(turn[0], "_fork_of", None) is source else source
+
+
 def _get_handoff_depth() -> int:
     """Get current handoff depth."""
     return len(_get_handoff_chain())
@@ -1385,7 +1393,7 @@ class Handoff:
                 self._execute_callback(self.config.on_handoff or self.on_handoff, source_agent, kwargs)
                 
                 # Prepare handoff data with context policy
-                handoff_data = self._prepare_context(source_agent, kwargs)
+                handoff_data = self._prepare_context(_with_the_conversation(source_agent), kwargs)
                 
                 # Get the last user message or context to pass to target agent.
                 # Track the index of the message chosen for ``prompt`` so exactly

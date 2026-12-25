@@ -2592,6 +2592,7 @@ Your Role: {self.role}
         # Its own turn locks too: with the source's, the branches would run one by one.
         for lock in ("_turn_lock", "_turn_loop_locks"):
             fork.__dict__.pop(lock, None)
+        fork.__dict__.setdefault("_fork_of", self)  # a handoff tool is bound to the source
         # Memory connections and approvals stay the source's: a collected fork must not release them.
         fork._closed = True
         fork.__chat_history_state = AsyncSafeState(list(self.chat_history))

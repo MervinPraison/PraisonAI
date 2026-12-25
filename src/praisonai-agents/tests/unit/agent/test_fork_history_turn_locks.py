@@ -67,3 +67,26 @@ def test_a_collected_fork_leaves_the_resources_of_its_agent_alone(agent, monkeyp
     del fork
     gc.collect()
     assert "memory" not in released and agent._approval_scope_id not in released
+
+
+def test_a_handoff_in_a_fork_passes_on_the_forks_own_conversation(monkeypatch):
+    litellm = pytest.importorskip("litellm")
+    asked = []
+
+    def completion(messages, tools=None, **kwargs):
+        message = {"role": "assistant", "content": "done"}
+        if messages[0]["content"].startswith("TARGET"):
+            asked.append(messages[-1]["content"])
+        elif messages[-1]["role"] == "user":
+            message["tool_calls"] = [{"id": "c1", "type": "function", "function": {
+                "name": tools[0]["function"]["name"], "arguments": "{}"}}]
+        return litellm.ModelResponse(choices=[{"index": 0, "finish_reason": "stop", "message": message}])
+
+    monkeypatch.setattr(litellm, "completion", completion)
+    target = Agent(name="target", instructions="TARGET", model="anthropic/claude-x")
+    source = Agent(name="source", instructions="SOURCE", model="anthropic/claude-x", handoffs=[target])
+
+    result = Workflow(steps=[parallel([source] * 2)]).start("sort the mail")
+
+    assert result["status"] == "completed"
+    assert len(asked) == 2 and all("sort the mail" in prompt for prompt in asked)
