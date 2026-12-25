@@ -70,10 +70,12 @@ def test_release_scope_from_finalizer_leaves_the_contextvar_alone(registry):
 @pytest.fixture
 def no_stray_finalizers():
     """Keep agents left behind by earlier tests from being collected mid-test."""
+    enabled = gc.isenabled()
     gc.collect()
     gc.disable()
     yield
-    gc.enable()
+    if enabled:
+        gc.enable()
 
 
 def test_release_scope_from_finalizer_never_blocks_on_a_held_lock(registry, no_stray_finalizers):

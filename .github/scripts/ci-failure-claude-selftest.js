@@ -66,8 +66,8 @@ const packagesComment = ciFix.buildCiFixComment({
 });
 assert('packages shard comment names the package', packagesComment.includes('src/praisonai-deploy/tests/'));
 assert(
-  'suggested command uses the test id',
-  packagesComment.includes('pytest tests/test_docker.py::test_build -q')
+  'suggested command runs the test id from its package',
+  packagesComment.includes('`cd src/praisonai-deploy && pytest tests/test_docker.py::test_build -q`')
 );
 
 const headSha = 'dfb81bb0ae7f36bf8d66d8f45053464c18c005a3';

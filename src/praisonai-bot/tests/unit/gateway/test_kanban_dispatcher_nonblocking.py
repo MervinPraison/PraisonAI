@@ -111,14 +111,17 @@ async def test_shutdown_terminates_worker_descendants(tmp_path, monkeypatch, is_
             # Worker exits on SIGTERM, but its child ignores SIGTERM and
             # would leave a marker if it outlived shutdown.
             return ["sh", "-c",
-                    f"(trap '' TERM; sleep 1; touch {marker}) & echo $! > {pid_file}; wait"]
+                    "(trap '' TERM; sleep 1; touch \"$1\") & echo $! > \"$2\"; wait",
+                    "sh", str(marker), str(pid_file)]
 
     class _Task:
         id, board, title, body = "t1", "default", "t1", ""
 
     d = _Spawner()
     assert await d._spawn_worker(_Task(), store=None)
+    deadline = time.monotonic() + 10
     while not (pid_file.exists() and pid_file.read_text().strip()):
+        assert time.monotonic() < deadline, "the worker did not start"
         await asyncio.sleep(0.01)
     descendant = int(pid_file.read_text())
     await asyncio.sleep(0.2)                     # let it start ignoring SIGTERM

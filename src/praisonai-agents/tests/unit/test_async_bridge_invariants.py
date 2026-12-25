@@ -86,8 +86,8 @@ def test_no_handrolled_async_bridges_outside_helper():
         except UnicodeDecodeError:
             pass  # another source encoding: leave it to the parser
         else:
-            # The shape needs all three names (see _hand_rolls_bridge).
-            if not all(name in text for name in ("get_running_loop", "ThreadPoolExecutor", "asyncio")):
+            # The shape needs both names (see _hand_rolls_bridge).
+            if not all(name in text for name in ("get_running_loop", "ThreadPoolExecutor")):
                 continue
         tree = parse(source, filename=str(path))
         for func in ast.walk(tree):
