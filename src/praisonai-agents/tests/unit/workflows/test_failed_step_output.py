@@ -144,3 +144,26 @@ def test_a_loop_over_none_that_no_failure_explains_is_an_error():
     flow = AgentFlow(steps=[loop(fake("in_loop"), over="items")], variables={"items": None})
     with pytest.raises(WorkflowStepError, match="expected a list"):
         flow.start("go")
+
+
+def test_a_loop_over_none_is_an_error_when_only_another_step_failed():
+    in_loop = fake("in_loop")
+    flow = AgentFlow(
+        steps=[failing("handler", output_variable="other"), loop(in_loop, over="items")],
+        variables={"items": None},
+        output="silent",
+    )
+    with pytest.raises(WorkflowStepError, match="expected a list"):
+        flow.start("go")
+    assert in_loop.prompts == []
+
+
+def test_an_included_loop_over_a_failed_step_of_the_parent_runs_no_item():
+    in_loop, after = fake("in_loop"), fake("after")
+    sub = AgentFlow(name="sub", steps=[loop(in_loop, over="items"), after], output="silent")
+
+    result = run(failing("handler", output_variable="items"), include(workflow=sub))
+
+    assert in_loop.prompts == []
+    assert len(after.prompts) == 1
+    assert (result["status"], result["error"]) == ("failed", "bad: kaboom")

@@ -4270,6 +4270,22 @@ CONCISE SUMMARY:"""
         task = self._normalize_single_step(step, index)
         return [task.output_variable or f"{task.name}_output"]
 
+    def _failed_outputs(self) -> List[str]:
+        """Output variables of failed steps, those of an including flow too."""
+        return getattr(self, "_parent_failed_outputs", []) + self._failed_output_names(self.steps)
+
+    def _failed_output_names(self, step: Any, index: int = 0) -> List[str]:
+        """Output variables whose own step failed, so they hold no value."""
+        if isinstance(step, (Include, Discussion)):
+            return []
+        children = _child_steps(step)
+        if children is not None:
+            return [n for i, child in enumerate(children) for n in self._failed_output_names(child, i)]
+        names = self._output_names(step, index)
+        if names and self.step_statuses.get(self._normalize_single_step(step, index).name) != "failed":
+            return []
+        return names
+
     @staticmethod
     def _branch_variable_delta(
         branch_variables: Optional[Dict[str, Any]]
@@ -4761,7 +4777,7 @@ CONCISE SUMMARY:"""
                 )
             items = all_variables[loop_step.over]
             if items is None:
-                if not (self._has_failed(all_variables) or "failed" in self.step_statuses.values()):
+                if loop_step.over not in self._failed_outputs():
                     raise WorkflowStepError(
                         f"loop(over={loop_step.over!r}): the variable is None, expected a list"
                     )
@@ -5617,6 +5633,7 @@ CONCISE SUMMARY:"""
             included_workflow.variables.update(all_variables)
             included_workflow.variables["previous_output"] = previous_output
             included_workflow._parent_missing_outputs = self._missing_outputs(all_variables)
+            included_workflow._parent_failed_outputs = self._failed_outputs()
             
             # Execute the included workflow
             result = included_workflow.run(
@@ -5699,6 +5716,7 @@ CONCISE SUMMARY:"""
             **all_variables, "previous_output": previous_output,
         }
         run_copy._parent_missing_outputs = self._missing_outputs(all_variables)
+        run_copy._parent_failed_outputs = self._failed_outputs()
         result = run_copy.run(
             input=recipe_input or "", llm=model, verbose=verbose, stream=stream
         )
