@@ -23,7 +23,8 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, NoReturn, Optional
 
 from praisonai_bot.bots._channel_access import (
-    ACCESS_KEYS, channel_access_kwargs, denies_unknown, split_ids, whatsapp_filter,
+    ACCESS_KEYS, channel_access_kwargs, denies_unknown, split_ids, user_ids,
+    whatsapp_filter,
 )
 from praisonai_bot.bots._streaming import StreamingConfig
 
@@ -378,6 +379,8 @@ class BotHandler:
             )
         elif platform == "whatsapp":
             only = whatsapp_filter(dict(channel))
+            only["allowed_numbers"] = [
+                *(only["allowed_numbers"] or []), *user_ids(dict(channel))] or None
             self.start_whatsapp(
                 token=token or None,
                 phone_number_id=channel.phone_number_id or None,
