@@ -2467,7 +2467,7 @@ class RouteBinding:
         if self.trust == "untrusted":
             deny_substrings = list(UNTRUSTED_DENY_SUBSTRINGS)
 
-        allow = set(self.allow_tools) if self.allow_tools else None
+        allow = set(self.allow_tools) if self.allow_tools is not None else None
         deny = set(self.deny_tools) if self.deny_tools else set()
 
         if allow is None and not deny and not deny_substrings:
@@ -2564,8 +2564,9 @@ def _as_opt_str_list(value: Any) -> Optional[List[str]]:
     """Coerce a YAML scalar or sequence into ``Optional[List[str]]``.
 
     Accepts a single string (wrapped into a one-element list) or any iterable
-    of values; returns ``None`` for ``None``/empty so an absent key stays
-    unconstrained.
+    of values; returns ``None`` for ``None`` or an empty string so an absent
+    key stays unconstrained. An empty sequence stays ``[]``, so
+    ``allow_tools: []`` exposes no tools.
     """
     if value is None:
         return None
@@ -2575,7 +2576,7 @@ def _as_opt_str_list(value: Any) -> Optional[List[str]]:
         items = [str(v) for v in value]
     except TypeError:
         return [str(value)]
-    return items or None
+    return items
 
 
 def resolve_route(
