@@ -9,12 +9,12 @@ import logging
 from typing import Any
 from urllib.parse import urlparse
 
-from ._sql_base import _SQLConversationStoreBase
+from ._sql_base import _MySQLConversationStoreBase
 
 logger = logging.getLogger(__name__)
 
 
-class MySQLConversationStore(_SQLConversationStoreBase):
+class MySQLConversationStore(_MySQLConversationStoreBase):
     """
     MySQL-based conversation store using the unified SQL template.
 
@@ -23,12 +23,6 @@ class MySQLConversationStore(_SQLConversationStoreBase):
             url="mysql://user:password@localhost:3306/praisonai"
         )
     """
-
-    # Dialect-specific settings
-    _json_type = "JSON"
-    _float_type = "DOUBLE"
-    _param = "%s"
-    _auto_touch_updated_at = False
 
     def __init__(
         self,
@@ -65,7 +59,7 @@ class MySQLConversationStore(_SQLConversationStoreBase):
                 "Install with: pip install mysql-connector-python"
             )
 
-        self._mysql = mysql.connector
+        self._driver = mysql.connector
         self._pooling = pooling
         self.url = url
         self.pool_size = pool_size
@@ -90,16 +84,6 @@ class MySQLConversationStore(_SQLConversationStoreBase):
             auto_create_tables=auto_create_tables,
             url=url,
         )
-
-    @property
-    def _transient_errors(self) -> tuple:
-        """MySQL connection errors that should trigger retry."""
-        errors = []
-        for attr in ("OperationalError", "InterfaceError"):
-            err = getattr(self._mysql, attr, None)
-            if isinstance(err, type) and issubclass(err, Exception):
-                errors.append(err)
-        return tuple(errors)
 
     @property
     def _sessions_ddl(self) -> str:
@@ -139,16 +123,6 @@ class MySQLConversationStore(_SQLConversationStoreBase):
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
         """
 
-    @property
-    def _session_indexes(self) -> list[str]:
-        """Indexes are declared inline in MySQL CREATE TABLE DDL."""
-        return []
-
-    @property
-    def _message_indexes(self) -> list[str]:
-        """Indexes are declared inline in MySQL CREATE TABLE DDL."""
-        return []
-
     def _connect(self) -> Any:
         """Establish MySQL connection pool."""
         self._pool = self._pooling.MySQLConnectionPool(
@@ -169,17 +143,6 @@ class MySQLConversationStore(_SQLConversationStoreBase):
     def _put_conn(self, conn: Any, close: bool = False) -> None:
         """Return a connection to the pool (closing releases it back to the pool)."""
         conn.close()
-
-    def _execute(self, conn: Any, sql: str, params: tuple = ()) -> Any:
-        """Execute SQL statement."""
-        cur = conn.cursor()
-        try:
-            cur.execute(sql, params)
-            if sql.strip().upper().startswith(("INSERT", "UPDATE", "DELETE")):
-                return cur.rowcount
-            return None
-        finally:
-            cur.close()
 
     def _fetchone(self, conn: Any, sql: str, params: tuple = ()) -> dict[str, Any] | None:
         """Execute SELECT and return one row as dict."""

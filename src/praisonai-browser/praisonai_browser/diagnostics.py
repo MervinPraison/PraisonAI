@@ -8,7 +8,7 @@ Provides utilities to test each component of the browser automation system:
 - Environment configuration
 
 Usage:
-    from praisonai.browser.diagnostics import run_all_diagnostics
+    from praisonai_browser.diagnostics import run_all_diagnostics
     results = run_all_diagnostics()
 """
 

@@ -7,12 +7,11 @@ import pytest
 
 import praisonaiagents.storage.base as base
 import praisonaiagents.storage.sqlite as sq
-
-from ..test_silent_except_ratchet import _silent_handlers
+from tests.source_scan import silent_handlers
 
 
 def test_storage_has_no_silent_broad_handlers():
-    assert [h for h in _silent_handlers("storage") if h.startswith("storage/")] == []
+    assert silent_handlers("storage") == []
 
 
 class _Conn:

@@ -32,22 +32,8 @@ class AgentsAPIProvider(BaseProvider):
     def list_endpoints(self, tags: Optional[List[str]] = None) -> List[EndpointInfo]:
         """List available agent endpoints."""
         # Try unified discovery first
-        result = self._make_request("GET", "/__praisonai__/discovery")
-        
-        if not result.get("error") and result.get("data"):
-            data = result.get("data", {})
-            endpoints = []
-            for ep in data.get("endpoints", []):
-                if ep.get("provider_type") == self.provider_type:
-                    endpoints.append(EndpointInfo(
-                        name=ep.get("name", ""),
-                        description=ep.get("description", ""),
-                        provider_type=self.provider_type,
-                        tags=ep.get("tags", []),
-                        version=ep.get("version", "1.0.0"),
-                        streaming=ep.get("streaming", ["none"]),
-                        auth_modes=ep.get("auth_modes", ["none"]),
-                    ))
+        endpoints = self._discovered("none", "version")
+        if endpoints is not None:
             return endpoints
         
         # Fallback: try root endpoint for endpoint list
@@ -136,11 +122,7 @@ class AgentsAPIProvider(BaseProvider):
             )
         
         if result.get("error"):
-            return InvokeResult(
-                ok=False,
-                status="error",
-                error=result["error"].get("message", str(result["error"])),
-            )
+            return self._failed(result)
         
         data = result.get("data", {})
         return InvokeResult(
@@ -154,12 +136,7 @@ class AgentsAPIProvider(BaseProvider):
         result = self._make_request("GET", "/health")
         
         if result.get("error"):
-            return HealthResult(
-                healthy=False,
-                status="unhealthy",
-                provider_type=self.provider_type,
-                metadata={"error": result["error"].get("message", str(result["error"]))},
-            )
+            return self._unhealthy(result)
         
         data = result.get("data", {})
         return HealthResult(

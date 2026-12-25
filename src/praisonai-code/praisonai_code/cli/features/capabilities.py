@@ -31,6 +31,13 @@ def _print_fine_tuning_error(error: Exception) -> None:
 
 class CapabilitiesHandler:
     """Handler for capabilities CLI commands."""
+
+    # Commands that accept --model.
+    MODEL_COMMANDS = frozenset({
+        "audio", "embed", "embedding", "images", "moderate", "rerank", "ocr",
+        "assistants", "fine-tuning", "completions", "messages", "guardrails",
+        "rag", "videos", "responses", "realtime-api",
+    })
     
     @staticmethod
     def handle_audio(args, unknown_args):
@@ -199,6 +206,7 @@ class CapabilitiesHandler:
         parser = argparse.ArgumentParser(prog="praisonai images edit")
         parser.add_argument("image", help="Image file to edit")
         parser.add_argument("prompt", help="Edit description")
+        parser.add_argument("--model", "-m", help="Model to use (default: gpt-image-2.5-flare)")
         parser.add_argument("--mask", help="Mask image file")
         parser.add_argument("--output", "-o", default="output.png", help="Output file path")
         
@@ -212,6 +220,7 @@ class CapabilitiesHandler:
                 image=parsed.image,
                 prompt=parsed.prompt,
                 mask=parsed.mask,
+                **({"model": parsed.model} if parsed.model else {}),
             )
             
             for i, result in enumerate(results):

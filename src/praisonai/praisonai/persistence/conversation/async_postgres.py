@@ -13,6 +13,7 @@ import time
 from typing import List, Optional
 
 from .base import AsyncConversationStore, ConversationSession, ConversationMessage, validate_identifier
+from ._rows import message_from_row, session_from_row
 
 logger = logging.getLogger(__name__)
 
@@ -170,16 +171,7 @@ class AsyncPostgresConversationStore(AsyncConversationStore):
             """, session_id)
         
         if row:
-            return ConversationSession(
-                session_id=row['session_id'],
-                user_id=row['user_id'],
-                agent_id=row['agent_id'],
-                name=row['name'],
-                state=json.loads(row['state']) if row['state'] else None,
-                metadata=json.loads(row['metadata']) if row['metadata'] else None,
-                created_at=row['created_at'],
-                updated_at=row['updated_at']
-            )
+            return session_from_row(row)
         return None
     
     
@@ -254,19 +246,7 @@ class AsyncPostgresConversationStore(AsyncConversationStore):
                 LIMIT ${param_idx} OFFSET ${param_idx + 1}
             """, *params)
         
-        return [
-            ConversationSession(
-                session_id=row['session_id'],
-                user_id=row['user_id'],
-                agent_id=row['agent_id'],
-                name=row['name'],
-                state=json.loads(row['state']) if row['state'] else None,
-                metadata=json.loads(row['metadata']) if row['metadata'] else None,
-                created_at=row['created_at'],
-                updated_at=row['updated_at']
-            )
-            for row in rows
-        ]
+        return [session_from_row(row) for row in rows]
     
     
     async def add_message(self, session_id: str, message: ConversationMessage) -> ConversationMessage:
@@ -327,19 +307,7 @@ class AsyncPostgresConversationStore(AsyncConversationStore):
                 ORDER BY created_at ASC {limit_clause}
             """, *params)
         
-        return [
-            ConversationMessage(
-                id=row['id'],
-                session_id=row['session_id'],
-                role=row['role'],
-                content=row['content'],
-                tool_calls=json.loads(row['tool_calls']) if row['tool_calls'] else None,
-                tool_call_id=row['tool_call_id'],
-                metadata=json.loads(row['metadata']) if row['metadata'] else None,
-                created_at=row['created_at']
-            )
-            for row in rows
-        ]
+        return [message_from_row(row) for row in rows]
     
     
     async def delete_messages(self, session_id: str, message_ids: Optional[List[str]] = None) -> int:
