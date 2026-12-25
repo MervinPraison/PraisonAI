@@ -12526,6 +12526,8 @@ class WebSocketGateway:
         # /new strictly one at a time, as PTB's sequential dispatch did before,
         # so staged profiles, debounce batches and resets never interleave.
         turn_lock = asyncio.Lock()
+        # Messages that ``bot.drain()`` has to answer if it cuts their turn.
+        unanswered = getattr(bot, "_unanswered", {})
         # Bumped when ``/new`` arrives; ``resets_done`` records it once it has
         # run under ``turn_lock``. A message that was buffered in the debounce
         # window before the reset must not run its turn afterwards: it would
@@ -12563,7 +12565,10 @@ class WebSocketGateway:
             # ``debounce()`` before any of them runs a turn, otherwise the
             # lock serialises the wait itself and every buffered message
             # dispatches its own turn (Issue #6717).
-            await _handle_message(update, context)
+            try:
+                await _handle_message(update, context)
+            finally:
+                unanswered.pop(id(update), None)
 
         async def _accept_inbound(update: Update, command: str = ""):
             from praisonai_bot.bots.telegram import process_inbound_telegram_message
@@ -12581,6 +12586,7 @@ class WebSocketGateway:
             message = await _accept_inbound(update)
             if not message:
                 return  # Message was dropped by security checks
+            unanswered[id(update)] = update.message
 
             user_id = message.sender.user_id if message.sender else "unknown"
             # Render any resolved reply/quote context (Issue #5223) so gateway
