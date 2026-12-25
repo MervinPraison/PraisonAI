@@ -38,9 +38,41 @@ def assert_external_bind_safe(config: GatewayConfig) -> None:
     Raises:
         GatewayStartupError: If binding to external interface without auth token
     """
-    auth_mode = resolve_auth_mode(config.bind_host)
+    configured_mode = getattr(config, "auth_mode", None)
+    trusted_proxy_enabled = bool(getattr(config, "is_trusted_proxy_auth", False))
+    auth_mode = resolve_auth_mode(
+        config.bind_host,
+        configured=configured_mode,
+        trusted_proxy_enabled=trusted_proxy_enabled,
+    )
     auth_token = config.auth_token.strip() if config.auth_token else ""
-    
+
+    if auth_mode == "trusted-proxy":
+        trusted_proxies = [
+            str(p).strip()
+            for p in (getattr(config, "trusted_proxies", None) or [])
+            if str(p).strip()
+        ]
+        if not trusted_proxies:
+            raise GatewayStartupError(
+                "trusted-proxy auth mode requires non-empty gateway.trusted_proxies "
+                "so only declared fronting proxies can assert operator identities."
+            )
+        if getattr(config, "trusted_proxy_auth", None) is None:
+            raise GatewayStartupError(
+                "trusted-proxy auth mode requires gateway.auth.trusted_proxy "
+                "(TrustedProxyAuthConfig) with operator scope policy."
+            )
+        if auth_token and not is_loopback(config.bind_host):
+            try:
+                assert_gateway_secret_strong(auth_token, field="gateway.auth_token")
+            except WeakGatewaySecretError as exc:
+                raise GatewayStartupError(str(exc)) from exc
+        logger.info(
+            f"Gateway binding to {config.bind_host} with trusted-proxy authentication"
+        )
+        return
+
     if auth_mode == "local":
         # Loopback bind is always safe
         if not auth_token:

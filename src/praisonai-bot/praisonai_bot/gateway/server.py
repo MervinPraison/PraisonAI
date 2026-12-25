@@ -86,14 +86,18 @@ def _is_droppable(frame: Dict[str, Any]) -> bool:
     return frame.get("seq") is not None or frame.get("sequence") is not None
 
 
-try:  # Trusted-proxy ingress attribution (Issue #5312); optional at import time.
+try:  # Trusted-proxy ingress attribution (Issue #5312) and auth (Issue #8279); optional at import time.
     from praisonaiagents.gateway.protocols import (
         resolve_ingress_attribution,
         parse_forwarded_for,
+        resolve_trusted_proxy_auth,
+        TrustedProxyPrincipal,
     )
 except ImportError:  # pragma: no cover - core predates ingress attribution
     resolve_ingress_attribution = None  # type: ignore[assignment]
     parse_forwarded_for = None  # type: ignore[assignment]
+    resolve_trusted_proxy_auth = None  # type: ignore[assignment]
+    TrustedProxyPrincipal = None  # type: ignore[assignment]
 
 try:  # Server→client interactive request/reply over the transport (Issue #5351).
     from praisonaiagents.gateway.protocols import (
@@ -1338,6 +1342,9 @@ class WebSocketGateway:
         )
         # Forward the fields supported by this entry point so upgrading Core
         # does not activate unrelated settings in existing Bot files.
+        for extra_key in ("trusted_proxies", "auth_mode", "trusted_proxy_auth", "auth"):
+            if extra_key in gateway_config:
+                config_values[extra_key] = gateway_config[extra_key]
         from_dict = getattr(GatewayConfig, "from_dict", None)
         if from_dict is not None:
             config = from_dict({**config_values, "session_config": session_values})
@@ -1537,7 +1544,11 @@ class WebSocketGateway:
         self.config.bind_host = self.config.host
         self._temporary_auth_generation = None
         
-        if hasattr(self.config, 'auth_token') and not self.config.auth_token:
+        if (
+            hasattr(self.config, 'auth_token')
+            and not self.config.auth_token
+            and not getattr(self.config, "is_trusted_proxy_auth", False)
+        ):
             # Prefer a user-configured token (persisted by `praisonai onboard`
             # to ~/.praisonai/.env as GATEWAY_AUTH_TOKEN) so the dashboard
             # URL stays stable across daemon restarts. Only fall back to
@@ -2098,10 +2109,61 @@ class WebSocketGateway:
             _operator_auth_rate.allow("operator_token", key)  # record failure
             return False, 0.0
 
+        def _active_trusted_proxy_auth():
+            """Return live :class:`TrustedProxyAuthConfig` when trusted-proxy auth is active."""
+            loaded = getattr(self, "_loaded_config", None) or {}
+            gw = loaded.get("gateway", {}) if isinstance(loaded, dict) else {}
+            if isinstance(gw, dict):
+                auth_block = gw.get("auth")
+                if isinstance(auth_block, dict) and "trusted_proxy" in auth_block:
+                    from praisonaiagents.gateway.config import TrustedProxyAuthConfig
+                    return TrustedProxyAuthConfig.from_dict(auth_block.get("trusted_proxy"))
+                if "trusted_proxy_auth" in gw:
+                    from praisonaiagents.gateway.config import TrustedProxyAuthConfig
+                    return TrustedProxyAuthConfig.from_dict(gw.get("trusted_proxy_auth"))
+            return getattr(self.config, "trusted_proxy_auth", None)
+
+        def _is_trusted_proxy_mode() -> bool:
+            return (
+                getattr(self.config, "auth_mode", None) == "trusted-proxy"
+                or _active_trusted_proxy_auth() is not None
+            )
+
+        def _authenticate_trusted_proxy(peer_ip: str, headers):
+            """Authenticate a request/WebSocket via a declared trusted proxy's identity header."""
+            tp_cfg = _active_trusted_proxy_auth()
+            if tp_cfg is None or resolve_trusted_proxy_auth is None:
+                return None
+            return resolve_trusted_proxy_auth(
+                peer_ip=peer_ip or "",
+                headers=headers,
+                trusted_proxies=_trusted_proxy_list(),
+                identity_header=tp_cfg.identity_header,
+                authenticate=tp_cfg.authenticate,
+            )
+
+        def _has_trusted_proxy_identity_header(peer_ip: str, headers) -> bool:
+            """Return True when a declared trusted proxy supplied a non-empty identity header."""
+            tp_cfg = _active_trusted_proxy_auth()
+            if tp_cfg is None or not peer_ip:
+                return False
+            try:
+                from praisonaiagents.gateway.protocols import _is_trusted_hop
+            except ImportError:
+                return False
+            if not _is_trusted_hop(peer_ip, _trusted_proxy_list()):
+                return False
+            header_val = headers.get(tp_cfg.identity_header.lower()) or headers.get(
+                tp_cfg.identity_header
+            )
+            return bool(header_val and str(header_val).strip())
+
         async def _check_auth(request) -> Optional[JSONResponse]:
-            """Validate auth token if configured. Returns error response or None.
+            """Validate auth token or trusted-proxy identity. Returns error response or None.
 
             Accepts either:
+              - Trusted-proxy identity header (when ``trusted-proxy`` mode is
+                active and the socket peer is a declared trusted proxy)
               - ``Authorization: Bearer <token>`` header (preferred for APIs)
               - ``?token=<token>`` query parameter (so the dashboard URL from
                 ``praisonai onboard`` is clickable in a browser)
@@ -2119,6 +2181,23 @@ class WebSocketGateway:
                     origin_ok = False
                 if not origin_ok:
                     return JSONResponse({"error": "Origin not allowed"}, status_code=403)
+
+            if _is_trusted_proxy_mode():
+                peer_ip = request.client.host if request.client else ""
+                principal = _authenticate_trusted_proxy(peer_ip, request.headers)
+                if principal is not None:
+                    return None
+                if not self.config.auth_token:
+                    if _has_trusted_proxy_identity_header(peer_ip, request.headers):
+                        return JSONResponse(
+                            {"error": "Operator identity is not authorized"},
+                            status_code=403,
+                        )
+                    return JSONResponse(
+                        {"error": "Trusted-proxy authentication required"},
+                        status_code=401,
+                    )
+
             if not self.config.auth_token:
                 return None
             
@@ -2203,10 +2282,19 @@ class WebSocketGateway:
             """Resolve the operator scopes for an HTTP request.
 
             Backward compatible: when no scope policy is configured the client
-            is granted all scopes (identical to today's binary auth). When the
-            development loopback bypass applies the client is likewise granted
-            all scopes, matching the auth-bypass intent.
+            is granted all scopes (identical to today's binary auth). When
+            ``trusted-proxy`` mode authenticates the request, the principal's
+            per-operator scope ceiling applies. When the development loopback
+            bypass applies the client is likewise granted all scopes, matching
+            the auth-bypass intent.
             """
+            if _is_trusted_proxy_mode():
+                peer_ip = request.client.host if request.client else ""
+                principal = _authenticate_trusted_proxy(peer_ip, request.headers)
+                if principal is not None:
+                    return list(principal.scopes)
+                if not self.config.auth_token:
+                    return []
             if not self.config.has_scope_policy:
                 return [s.value for s in OperatorScope.all()]
             if _loopback_bypass_active(request):
@@ -2214,11 +2302,18 @@ class WebSocketGateway:
             return self.config.resolve_scopes(_extract_request_token(request))
 
         def _resolve_operator_agents(request) -> Optional[List[str]]:
-            """Agent ids the request's token is limited to; ``None`` is every agent.
+            """Agent ids the request's token or proxy principal is limited to; ``None`` is every agent.
 
             The HTTP twin of ``_client_agents`` on ``/ws``, and like the scopes
             above not applied to a local request that needs no token.
             """
+            if _is_trusted_proxy_mode():
+                peer_ip = request.client.host if request.client else ""
+                principal = _authenticate_trusted_proxy(peer_ip, request.headers)
+                if principal is not None:
+                    return list(principal.agents) if principal.agents is not None else None
+                if not self.config.auth_token:
+                    return []
             resolve = getattr(self.config, "resolve_agents", None)  # older core: unconfined
             if resolve is None or not self.config.has_scope_policy or _loopback_bypass_active(request):
                 return None
@@ -2344,6 +2439,11 @@ class WebSocketGateway:
             3. The client IP, then ``"gateway"`` when nothing else is available
                (e.g. loopback bypass).
             """
+            if _is_trusted_proxy_mode():
+                peer_ip = request.client.host if request.client else ""
+                principal = _authenticate_trusted_proxy(peer_ip, request.headers)
+                if principal is not None:
+                    return f"operator:{principal.identity[:64]}"
             explicit = request.headers.get("x-operator-id", "").strip()
             if explicit and _trust_operator_header(request):
                 # Bound + sanitised so a header value can't bloat or corrupt the
@@ -2507,26 +2607,37 @@ class WebSocketGateway:
                 logger.error(f"WebSocket connection failed due to configuration error: {e}")
                 return
 
-            # Authenticate WebSocket via session cookie or query param
+            # Authenticate WebSocket via trusted-proxy identity, session cookie, bearer, or query param
             operator_token: Optional[str] = None
-            if self.config.auth_token:
+            ws_proxy_principal = None
+            ws_trusted_proxy_mode = _is_trusted_proxy_mode()
+            if ws_trusted_proxy_mode or self.config.auth_token:
                 authenticated = False
-                
-                # First try cookie-based authentication
-                try:
-                    from .cookie_auth import CookieAuthManager
-                    auth_manager = CookieAuthManager(secret_key=self.config.auth_token)
-                    cookie_header = websocket.headers.get("cookie", "")
-                    token_from_cookie = auth_manager.extract_token_from_cookies(cookie_header)
-                    if token_from_cookie and auth_manager.is_token_valid(token_from_cookie):
+
+                if ws_trusted_proxy_mode:
+                    ws_peer = websocket.client.host if websocket.client else ""
+                    ws_proxy_principal = _authenticate_trusted_proxy(
+                        ws_peer, websocket.headers
+                    )
+                    if ws_proxy_principal is not None:
                         authenticated = True
-                        operator_token = token_from_cookie
-                except ImportError:
-                    pass
+
+                # Try cookie-based authentication when bearer token auth is also configured
+                if not authenticated and self.config.auth_token:
+                    try:
+                        from .cookie_auth import CookieAuthManager
+                        auth_manager = CookieAuthManager(secret_key=self.config.auth_token)
+                        cookie_header = websocket.headers.get("cookie", "")
+                        token_from_cookie = auth_manager.extract_token_from_cookies(cookie_header)
+                        if token_from_cookie and auth_manager.is_token_valid(token_from_cookie):
+                            authenticated = True
+                            operator_token = token_from_cookie
+                    except ImportError:
+                        pass
                 
                 # Then ``Authorization: Bearer`` (bundled client, Issue #6307),
                 # falling back to the legacy ``?token=`` query param.
-                if not authenticated:
+                if not authenticated and self.config.auth_token:
                     auth_header = websocket.headers.get("authorization", "")
                     ws_token = (
                         auth_header[7:] if auth_header.startswith("Bearer ") else ""
@@ -2573,14 +2684,26 @@ class WebSocketGateway:
             client_id = str(uuid.uuid4())
             self._clients[client_id] = websocket
             self._register_client_conn(client_id, websocket)
-            # Resolve operator scopes for this connection (all scopes if no policy).
-            self._client_scopes[client_id] = self.config.resolve_scopes(operator_token)
-            _resolve_agents = getattr(self.config, "resolve_agents", None)  # older core: unconfined
-            self._client_agents[client_id] = (
-                _resolve_agents(operator_token) if _resolve_agents else None
-            )
-            if self.config.has_scope_policy:
-                self._client_principals[client_id] = _token_principal(operator_token)
+            # Resolve operator scopes for this connection (per-principal under
+            # trusted-proxy mode, or token policy / all scopes otherwise).
+            if ws_proxy_principal is not None:
+                self._client_scopes[client_id] = list(ws_proxy_principal.scopes)
+                self._client_agents[client_id] = (
+                    list(ws_proxy_principal.agents)
+                    if ws_proxy_principal.agents is not None
+                    else None
+                )
+                self._client_principals[client_id] = (
+                    f"operator:{ws_proxy_principal.identity[:64]}"
+                )
+            else:
+                self._client_scopes[client_id] = self.config.resolve_scopes(operator_token)
+                _resolve_agents = getattr(self.config, "resolve_agents", None)  # older core: unconfined
+                self._client_agents[client_id] = (
+                    _resolve_agents(operator_token) if _resolve_agents else None
+                )
+                if self.config.has_scope_policy:
+                    self._client_principals[client_id] = _token_principal(operator_token)
             # Issue #2661: stamp the session with the active secret's generation
             # so a later rotation can force-close it (instant revocation).
             self._client_auth_generation[client_id] = self._auth_generation()
@@ -14586,6 +14709,14 @@ class WebSocketGateway:
         _policy = self._yaml_operator_policy(gw_cfg)
         if _policy is not None:
             self.config.auth_scopes = _policy
+        # Issue #8279: apply YAML trusted-proxy auth settings when declared.
+        _auth_block = gw_cfg.get("auth") if isinstance(gw_cfg.get("auth"), dict) else {}
+        if "auth_mode" in gw_cfg or "mode" in _auth_block:
+            from praisonaiagents.gateway.config import _parse_auth_mode
+            self.config.auth_mode = _parse_auth_mode(gw_cfg)
+        if "trusted_proxy_auth" in gw_cfg or "trusted_proxy" in _auth_block:
+            from praisonaiagents.gateway.config import _parse_trusted_proxy_auth
+            self.config.trusted_proxy_auth = _parse_trusted_proxy_auth(gw_cfg)
         # Issue #3593: the multi-bot CLI builds this gateway with a *default*
         # session config, so ``__init__`` already picked a store before this
         # YAML loaded. Re-read the ``session:`` block here and re-select the
