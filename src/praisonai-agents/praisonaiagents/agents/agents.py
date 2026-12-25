@@ -661,6 +661,9 @@ def _build_execution_context(agents_instance, task_id, skip_memory_init=False):
     if task.context:
         context_results = []  # Collect contexts then de-duplicate
         for context_item in task.context:
+            result = getattr(context_item, "result", None)
+            if extra_context and result and f"\n{context_item.name}: {result.raw}" in extra_context:
+                continue  # the workflow process already added this output
             # Use the centralized helper function
             context_str = process_task_context(context_item, agents_instance.verbose, agents_instance.user_id)
             # Only add non-empty context strings
@@ -1433,7 +1436,19 @@ class AgentTeam(SpawnAnnounceProtocol):
             # workflows alone so unnamed graph nodes keep their IDs and labels.
             if process == "workflow":
                 used_names = {task.name for task in tasks if task.name}
+                first_by_name = {}
                 for task in tasks:
+                    if task.name and first_by_name.setdefault(task.name, task) is not task:
+                        # A shared name would lead back to the first task, again and again.
+                        base, number = task.name, 2
+                        while f"{base} ({number})" in used_names:
+                            number += 1
+                        task.name = f"{base} ({number})"
+                        used_names.add(task.name)
+                        logger.warning(
+                            "process='workflow' runs tasks by name, and two of its tasks are named "
+                            "%r. The later one is now %r. Give each task its own name.", base, task.name,
+                        )
                     if not task.name:
                         name = f"task_{task.id}"
                         while name in used_names:

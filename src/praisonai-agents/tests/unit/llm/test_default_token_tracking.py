@@ -398,6 +398,43 @@ def test_scoped_summary_keeps_idless_openai_usage(monkeypatch):
     assert summary["by_agent"]["Researcher"]["input_tokens"] == 21
 
 
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("name", ["Worker", None])
+def test_teams_with_same_named_agents_report_their_own_openai_usage(monkeypatch, tmp_path, asynchronous, name):
+    """Two teams whose agents share a name, or have none, stay apart (#7913)."""
+    from openai.types.chat import ChatCompletion
+    from praisonaiagents import Agent, AgentTeam, Task
+    from praisonaiagents.llm.openai_client import OpenAIClient
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    get_token_collector().reset()
+
+    async def reply(self, *args, **kwargs):
+        return ChatCompletion.model_validate({
+            "id": "x", "object": "chat.completion", "created": 1, "model": "gpt-4o-mini",
+            "choices": [{"index": 0, "finish_reason": "stop",
+                         "message": {"role": "assistant", "content": "done"}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+        })
+
+    monkeypatch.setattr(OpenAIClient, "acreate_completion", reply)
+
+    def run_team():
+        agent = Agent(name=name, instructions="Work", model="gpt-4o-mini")
+        task = Task(name="t", description="Do it", expected_output="x", agent=agent)
+        team = AgentTeam(agents=[agent], tasks=[task], output="silent")
+        asyncio.run(team.astart()) if asynchronous else team.start()
+        return team
+
+    teams = [run_team(), run_team()]
+    for team in teams:
+        summary = team.get_token_usage_summary()
+        assert (summary["total_tokens"], summary["total_interactions"]) == (15, 1)
+        assert list(summary["by_agent"]) == [team.agents[0].display_name]
+    assert get_token_collector().get_session_summary()["total_tokens"] == 30
+
+
 async def test_concurrent_agents_sharing_one_llm_do_not_misattribute_tokens(monkeypatch):
     """current_agent_name lives on the shared LLM instance, so a second agent's
     set_current_agent() can overwrite it while the first agent is still
