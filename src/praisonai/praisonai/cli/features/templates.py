@@ -597,6 +597,7 @@ class TemplatesHandler:
             if "agents" in workflow_config and "tasks" in workflow_config:
                 # Agents format (agents + tasks)
                 from praisonaiagents import Agent, Task, AgentTeam
+                from praisonai.framework_adapters.praisonai_adapter import PraisonAIAdapter
                 
                 # Build agents
                 agents_config = workflow_config.get("agents", [])
@@ -651,10 +652,12 @@ class TemplatesHandler:
                     process=workflow_config.get("process", "sequential"),
                     output=_output_mode
                 )
-                praison_agents.start()
+                output = praison_agents.start()
+                error = PraisonAIAdapter._run_failure(output, tasks, ())
             elif "steps" in workflow_config:
                 # Workflow format (steps) - resolve tools in each step's agent
                 from praisonaiagents import Workflow
+                from praisonai.recipe.core import _workflow_failure
                 
                 # Resolve tools for each step's agent if specified
                 steps = workflow_config.get("steps", [])
@@ -669,10 +672,13 @@ class TemplatesHandler:
                             )
                 
                 workflow = Workflow(**workflow_config)
-                workflow.run()
+                error = _workflow_failure(workflow.run())
             else:
                 raise ValueError("Invalid workflow config: must have 'agents'+'tasks' or 'steps'")
             
+            if error:
+                print(f"\n✗ Template '{template.name}' failed: {error}")
+                return 1
             print(f"\n✓ Template '{template.name}' completed successfully")
             return 0
             

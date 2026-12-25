@@ -23,6 +23,7 @@ from .exceptions import (
     RecipeError,
     RecipeNotFoundError,
     RecipeDependencyError,
+    RecipeExecutionError,
     RecipePolicyError,
     RecipeTimeoutError,
 )
@@ -403,6 +404,7 @@ def _run_impl(
             recipe=name,
             version="unknown",
             status=RecipeStatus.FAILED,
+            output=e.details.get("output") if isinstance(e, RecipeExecutionError) else None,
             error=str(e),
             metrics={"duration_sec": time.time() - start_time},
             trace=trace,
@@ -583,7 +585,8 @@ def run_stream(
         )
         
     except Exception as e:
-        _record(name, "unknown", RecipeStatus.FAILED, error=str(e))
+        output = e.details.get("output") if isinstance(e, RecipeExecutionError) else None
+        _record(name, "unknown", RecipeStatus.FAILED, error=str(e), output=output)
         yield RecipeEvent(
             event_type="error",
             data={"code": "execution_error", "message": str(e)},
@@ -1055,10 +1058,22 @@ def _execute_recipe(
                 workflow_config, merged_config, tool_registry, options
             )
             
+    except RecipeExecutionError:
+        raise
     except ImportError as e:
         raise RecipeError(f"Missing dependency for recipe execution: {e}")
     except Exception as e:
         raise RecipeError(f"Recipe execution failed: {e}")
+
+
+def _checked(output: Any, error: Optional[str]) -> Any:
+    """Return ``output``, or raise when the run failed, so it is not reported
+    as a success. The error keeps the output for the ``RecipeResult``."""
+    if error:
+        raise RecipeExecutionError(
+            f"Recipe execution failed: {error}", details={"output": output}
+        )
+    return output
 
 
 def _execute_praisonai_workflow(
@@ -1069,6 +1084,7 @@ def _execute_praisonai_workflow(
 ) -> Any:
     """Execute a PraisonAI agents/tasks workflow."""
     from praisonaiagents import Agent, Task, AgentTeam
+    from praisonai.framework_adapters.praisonai_adapter import PraisonAIAdapter
     from praisonai.templates.tool_override import resolve_tools
     
     agents = []
@@ -1138,7 +1154,11 @@ def _execute_praisonai_workflow(
         process=workflow_config.get("process", "sequential"),
     )
     
-    return praison.start()
+    output = praison.start()
+    error = PraisonAIAdapter._run_failure(output, tasks, ())
+    if error and isinstance(output, dict) and output.get("task_errors"):
+        error += f" ({'; '.join(output['task_errors'].values())})"
+    return _checked(output, error)
 
 
 def _execute_steps_workflow(
@@ -1173,7 +1193,8 @@ def _execute_steps_workflow(
         workflow.allow_dangerous_tools = options.get("allow_dangerous_tools", False)
         # The input goes in as the run's input: start() sets ``{{input}}`` from
         # its argument, over a variable of that name.
-        return workflow.start(workflow.variables.get("input", ""))
+        output = workflow.start(workflow.variables.get("input", ""))
+        return _checked(output, _workflow_failure(output))
     
     # Fallback: Create workflow from config dict using parser
     from praisonaiagents import Workflow
@@ -1187,7 +1208,15 @@ def _execute_steps_workflow(
         steps=workflow_config.get("steps", []),
         variables=merged_vars,
     )
-    return workflow.start(merged_vars.get("input", ""))
+    output = workflow.start(merged_vars.get("input", ""))
+    return _checked(output, _workflow_failure(output))
+
+
+def _workflow_failure(output: Any) -> Optional[str]:
+    """Why a steps workflow failed, or ``None`` when it did not."""
+    if isinstance(output, dict) and output.get("status") == "failed":
+        return output.get("error") or "the workflow failed"
+    return None
 
 
 
@@ -1215,6 +1244,7 @@ def _execute_simple_agent(
     
     prompt = config.get("input", config.get("prompt", ""))
     if prompt:
-        return agent.chat(prompt)
+        output = agent.chat(prompt)
+        return _checked(output, "the agent gave no answer" if output is None else None)
     
     return {"message": "Recipe executed", "config": config}
