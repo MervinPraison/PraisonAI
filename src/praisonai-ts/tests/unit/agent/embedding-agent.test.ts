@@ -2,7 +2,7 @@
 import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
 import { EmbeddingAgent } from '../../../src/agent/embedding';
 import { Agent } from '../../../src/agent/simple';
-import { embed, embedMany, setEmbeddingConfig } from '../../../src';
+import { embed, embedMany, registerAuthProvider, setEmbeddingConfig } from '../../../src';
 
 const VECTORS: Record<string, number[]> = { cat: [1, 0], kitten: [0.9, 0.1], car: [0, 1], nothing: [0, 0] };
 let server: ModelServer;
@@ -86,5 +86,57 @@ describe('setEmbeddingConfig()', () => {
     process.env.OPENAI_API_KEY = 'env-key';
     await new EmbeddingAgent({ verbose: false, baseUrl: server.url }).embed('cat');
     expect(asked()).toEqual([['mine', undefined, 'Bearer k'], ['shared', undefined, 'Bearer env-key']]);
+  });
+});
+
+describe('agent.embed()', () => {
+  const quiet = { instructions: 'x', verbose: false };
+  const sent = () => server.requests.map(({ body, headers }) => [body.model, headers.authorization]);
+  let elsewhere: jest.Mock;
+  beforeEach(() => {
+    Object.assign(process.env, { OPENAI_API_KEY: 'env-key', MISTRAL_API_KEY: 'env-mistral' });
+    // Requests that leave this computer end here.
+    const real = globalThis.fetch;
+    elsewhere = jest.fn(async (_url: string, _key: string | null) => new Response(JSON.stringify({ data: [{ index: 0, embedding: [1] }] }), { headers: { 'content-type': 'application/json' } }));
+    jest.spyOn(globalThis, 'fetch').mockImplementation((url: any, init: any) => (
+      String(url).startsWith(server.url) ? real(url, init) : elsewhere(new URL(String(url)).host, new Headers(init.headers).get('authorization'))
+    ));
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
+    setEmbeddingConfig({ model: undefined, apiKey: undefined, baseUrl: undefined });
+  });
+
+  it('uses the key, the address and the fetch of the agent', async () => {
+    const own = jest.fn((url: any, init: any) => fetch(url, init));
+    const agent = new Agent({ ...quiet, apiKey: 'mine', baseURL: server.url, fetch: own as any });
+    expect(await agent.embed('cat')).toEqual([1, 0]);
+    expect(await agent.embed(['cat', 'car'], { model: 'BAAI/bge-m3' })).toHaveLength(2);
+    registerAuthProvider('embed-seat', () => ({ apiKey: 'seat', baseURL: server.url }));
+    await new Agent({ ...quiet, llm: 'gpt-4o-mini', auth: 'embed-seat' }).embed('cat');
+    expect(sent()).toEqual([['text-embedding-3-small', 'Bearer mine'], ['bge-m3', 'Bearer mine'], ['text-embedding-3-small', 'Bearer seat']]);
+    expect(own).toHaveBeenCalledTimes(2);
+    expect(elsewhere).not.toHaveBeenCalled();
+  });
+
+  it('gives them to no other provider', async () => {
+    const own = jest.fn();
+    await new Agent({ ...quiet, apiKey: 'mine', baseURL: server.url, fetch: own }).embed('cat', { model: 'mistral/mistral-embed' });
+    await new Agent({ ...quiet, llm: 'mistral/mistral-small', apiKey: 'mine' }).embed('cat', { model: 'mistral-embed' });
+    await new Agent({ ...quiet, llm: 'mistral/mistral-small', apiKey: 'mine' }).embed('cat');
+    await new Agent({ ...quiet, llm: 'anthropic/claude-sonnet-5-5', apiKey: 'mine', baseURL: server.url }).embed('cat');
+    expect(elsewhere.mock.calls).toEqual([
+      ['api.mistral.ai', 'Bearer env-mistral'], ['api.mistral.ai', 'Bearer mine'], ['api.openai.com', 'Bearer env-key'], ['api.openai.com', 'Bearer env-key'],
+    ]);
+    expect(own).not.toHaveBeenCalled();
+    expect(server.requests).toHaveLength(0);
+  });
+
+  it('takes the model of setEmbeddingConfig(), and a key or an address there comes first', async () => {
+    setEmbeddingConfig({ model: 'shared' });
+    await new Agent({ ...quiet, apiKey: 'mine', baseURL: server.url }).embed('cat');
+    setEmbeddingConfig({ apiKey: 'shared-key', baseUrl: server.url });
+    await new Agent({ ...quiet, apiKey: 'mine', baseURL: 'http://127.0.0.1:9/v1' }).embed('cat');
+    expect(sent()).toEqual([['shared', 'Bearer mine'], ['shared', 'Bearer shared-key']]);
   });
 });

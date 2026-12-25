@@ -27,6 +27,18 @@ it.each([
   [2, 'providers info'],
   [2, 'observability test nosuch'],
   [2, 'observability doctor nosuch'],
+  [2, 'chat hi --profile nosuch'],
+  [2, 'agents run hi --profile nosuch'],
+  [2, 'memory list --profile constructor'],
+  [2, 'session list --profile'],
+  [2, 'agents run hi --process nosuch'],
+  [2, 'eval accuracy --input hi'],
+  [2, 'eval accuracy --input hi --expected yes --iterations none'],
+  [2, 'eval reliability --input hi'],
+  [2, 'eval judge'],
+  [2, 'agent hi --session-id'],
+  [2, 'mcp add far http://127.0.0.1:1/mcp --token x'],
+  [2, 'mcp add far http://127.0.0.1:1/mcp --header x'],
   [1, 'jobs add'],
   [1, 'jobs get'],
   [1, 'checkpoints export nosuch'],
@@ -44,6 +56,20 @@ it.each([
   expect(asJson).toMatchObject({ code, err: '' });
   expect(asJson.json).toMatchObject({ success: false, error: expect.anything() });
   expect(await runCli(...line.split(' '))).toMatchObject({ code, err: expect.stringMatching(/\S/) });
+});
+
+it('names the profiles there are, and goes on without an unknown one of the environment', async () => {
+  fs.writeFileSync('.praisonai.yaml', 'profiles:\n  fast:\n    model: quick\n');
+  expect(await runCli('memory', 'list', '--profile', 'fast')).toMatchObject({ code: 0, err: '' });
+  expect((await runCli('memory', 'list', '--profile', 'fsat')).err).toContain('Unknown profile: fsat. The config file has: fast.');
+  process.env.PRAISONAI_PROFILE = 'fsat';
+  expect(await runCli('guardrail', 'help')).toMatchObject({ code: 0, err: expect.stringContaining('PRAISONAI_PROFILE names an unknown profile') });
+});
+
+it('observability list says which package has to be installed', async () => {
+  const { json } = await runCli('observability', 'list', '--json');
+  const needed = json.data.providers.filter((tool: any) => tool.needsPackage).map((tool: any) => tool.name);
+  expect(needed).toEqual(['langfuse']);
 });
 
 it('llm validate ends with 1 when a check failed, also with --json', async () => {

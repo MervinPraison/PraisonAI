@@ -51,7 +51,7 @@ export async function execute(args: string[], options: AutoOptions): Promise<voi
       llm: config.model,
       pattern: options.pattern as any,
       ...(options.agents !== undefined && { maxAgents: Number(options.agents) }),
-      verbose: options.verbose
+      verbose: options.verbose && outputFormat !== 'json'
     });
 
     const result = await autoAgents.generate(topic);

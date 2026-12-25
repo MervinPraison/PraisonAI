@@ -5054,6 +5054,8 @@ class ToolExecutionMixin:
         for tool in tools if isinstance(tools, (list, tuple)) else [tools]:
             if isinstance(tool, str):
                 names.add(tool)
+            elif isinstance(tool, (list, tuple)):  # e.g. the definitions of a whole MCP server
+                names |= self._turn_tool_names(tool)
             elif isinstance(tool, dict):
                 fn = tool.get('function') if isinstance(tool.get('function'), dict) else tool
                 if isinstance(fn.get('name'), str):
@@ -5070,6 +5072,9 @@ class ToolExecutionMixin:
                 name = self._get_tool_display_name(tool)
                 if name:
                     names.add(name)
+        # A call is checked under the name of the tool it runs, see _canonical_tool_name().
+        names.update([name for name, tool in self._iter_active_named_tools()
+                      if getattr(tool, '__name__', None) in names])
         return frozenset(names)
 
     def _resolve_callable_signature_target(self, func):

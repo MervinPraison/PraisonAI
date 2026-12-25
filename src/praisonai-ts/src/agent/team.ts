@@ -20,7 +20,8 @@ import { Task, type TaskOutput } from './types';
 import { resolveAutonomy } from './features/autonomy';
 import { onTerminal } from './features/output';
 import { resolvePlacement } from './features/placement';
-import type { ContextManager } from '../context/manager';
+import type { ContextItem, ContextManager } from '../context/manager';
+import { followModel } from './features/conversation-window';
 import type { Plan, TodoList } from '../planning';
 import {
   assertTeamPlacement,
@@ -170,7 +171,8 @@ export interface AgentTeamConfig {
    * Python parity: context (Optional[Any], default false). One shared
    * ContextManager for the run: every task's prompt and result is recorded on
    * it, and each task is handed the accumulated context of all the tasks before
-   * it rather than only the previous result.
+   * it rather than only the previous result. It holds as much as the smallest
+   * context window of the members' models, or `{ maxTokens }`.
    */
   context?: TeamContextInput;
   /**
@@ -969,14 +971,18 @@ export class AgentTeam extends TeamState {
 
     if (this.sharedMemory && completed) await this.sharedMemory.remember(prompt, result, entry.name);
     if (this.contextManager) {
+      await followModel(this.contextManager, ...(this.agents.length > 0 ? this.agents.map((member) => member.getModel()) : ['default']));
       // After the last task nobody reads it.
-      if (agent && this.contextManager.requestLimits().summarize && this.tasks.some(({ status }) => status === 'not started')) {
+      const isRead = this.tasks.some(({ status }) => status === 'not started');
+      if (agent && isRead && this.contextManager.requestLimits().summarize) {
         const { summarizeAnswers } = await import('./features/conversation-summary');
         await summarizeAnswers(this.contextManager, this.contextRunOffset, [prompt, result], agent, run.signal);
         throwIfCancelled(run.signal);
       }
+      const answers = this.contextManager.getByRole('assistant');
       this.contextManager.add(prompt, 'user', { metadata: { task: entry.name } });
-      if (result) this.contextManager.add(result, 'assistant', { metadata: { task: entry.name, agent: agentName } });
+      if (result) answers.push(this.contextManager.add(result, 'assistant', { metadata: { task: entry.name, agent: agentName } }));
+      this.noteLostAnswers(this.contextManager, answers, isRead);
     }
 
     if (this.onTaskComplete) {
@@ -1183,6 +1189,17 @@ export class AgentTeam extends TeamState {
       entry.task?.markCancelled();
       this.reportEnd(entry);
     }
+  }
+
+  /** Say which of `answers` the shared context had no room for, so that later tasks do not miss them unseen. */
+  private noteLostAnswers(manager: ContextManager, answers: readonly ContextItem[], isRead: boolean): void {
+    const kept = new Set(manager.getByRole('assistant').map(({ id }) => id));
+    const isLost = ({ id }: ContextItem) => !kept.has(id);
+    const lost = answers.slice(this.contextRunOffset).filter(isLost).map(({ metadata }) => `'${metadata?.task ?? 'summary'}'`);
+    this.contextRunOffset -= answers.slice(0, this.contextRunOffset).filter(isLost).length;
+    if (lost.length === 0 || !isRead) return;
+    const { maxTokens, reservedTokens } = manager.getBudget();
+    void Logger.warnAlways(`AgentTeam: the shared context holds ${maxTokens - reservedTokens} tokens and is full, so later tasks do not get the answer of ${lost.join(', ')}. Raise context.maxTokens, or use context: 'summarize'`);
   }
 
   /**

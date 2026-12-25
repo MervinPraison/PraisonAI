@@ -7,6 +7,7 @@
 
 import { composeMiddleware } from './middleware';
 import { isMissingPackage } from '../../utils/optional-import';
+import { missingEnv } from './types';
 
 import type {
   ToolMetadata,
@@ -246,17 +247,7 @@ export class ToolsRegistry {
    */
   checkEnvVars(id: string): string[] {
     const registered = this.tools.get(id);
-    if (!registered) {
-      return [];
-    }
-
-    const missing: string[] = [];
-    for (const envVar of registered.metadata.requiredEnv) {
-      if (!process.env[envVar]) {
-        missing.push(envVar);
-      }
-    }
-    return missing;
+    return registered ? missingEnv(registered.metadata) : [];
   }
 
   /**

@@ -209,7 +209,7 @@ export class AgentOS implements AgentOSProtocol {
         });
         this._timeoutSeconds = options.config?.timeout;
         this._corsChosen = options.config?.corsOrigins !== undefined;
-        if (options.config?.logLevel) Logger.setLevel(options.config.logLevel);
+        if (options.config?.logLevel || options.config?.debug) Logger.setLevel(this.config.logLevel);
         if (this.config.workers > 1) {
             this._warn('AgentOS: `workers` is not supported. Run several processes behind a load balancer instead.');
         }

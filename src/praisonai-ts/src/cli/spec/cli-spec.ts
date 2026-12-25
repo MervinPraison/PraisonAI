@@ -164,7 +164,8 @@ export const COMMANDS: Record<string, Command> = {
     },
     flags: [
       { name: 'model', short: 'm', type: 'string', description: 'With test: the model to ask' },
-      { name: 'provider', type: 'string', description: 'With test and doctor: the provider, the same as the argument' }
+      { name: 'provider', type: 'string', description: 'With test and doctor: the provider, the same as the argument' },
+      { name: 'base-url', type: 'string', description: 'With test: the address of the server, such as http://localhost:8000/v1' }
     ]
   },
   llm: {
@@ -193,7 +194,8 @@ export const COMMANDS: Record<string, Command> = {
       { name: 'model', short: 'm', type: 'string', description: 'Model to use (provider/model format)' },
       { name: 'stream', short: 's', type: 'boolean', default: false, description: 'Enable streaming output' },
       { name: 'timeout', type: 'integer', description: 'Request timeout in milliseconds' },
-      { name: 'provider', type: 'string', description: 'Provider ID' }
+      { name: 'provider', type: 'string', description: 'Provider ID' },
+      { name: 'base-url', type: 'string', description: 'With test: the address of the server, such as http://localhost:8000/v1' }
     ]
   },
   tools: {
@@ -263,7 +265,7 @@ export const COMMANDS: Record<string, Command> = {
     subcommands: {
       list: { description: 'List registered MCP servers' },
       add: {
-        description: 'Add an MCP server',
+        description: 'Add an MCP server: a program with its arguments, or an address with --header KEY=VALUE',
         literalFrom: 2,
         args: [
           { name: 'name', type: 'string', required: true, position: 0 },
@@ -501,6 +503,18 @@ export const COMMANDS: Record<string, Command> = {
       connect: { description: 'Connect to a database', args: [{ name: 'url', type: 'string', required: true, position: 0 }] },
       test: { description: 'Test a database connection', args: [{ name: 'url', type: 'string', required: true, position: 0 }] }
     }
+  },
+  gateway: {
+    description: 'Run the agents and chat bots of a gateway.yaml',
+    subcommands: {
+      start: { description: 'Run the gateway until it is stopped' },
+      doctor: { description: 'Check the file, the address and the token of each bot' }
+    },
+    flags: [
+      { name: 'config', type: 'string', description: 'The gateway.yaml' },
+      { name: 'host', type: 'string', description: 'Address to listen on, in place of the one in the file' },
+      { name: 'port', type: 'integer', description: 'Port, in place of the one in the file' }
+    ]
   },
   scheduler: {
     description: 'Agent task scheduling',
@@ -753,7 +767,7 @@ export const COMMANDS: Record<string, Command> = {
     flags: [
       { name: 'instructions', short: 'i', type: 'string', description: 'Agent instructions' },
       { name: 'stream', short: 's', type: 'boolean', default: false, description: 'Enable streaming output' },
-      { name: 'session-id', type: 'string', description: 'Session ID of the agent, as shown with --json' },
+      { name: 'session-id', type: 'string', description: 'Session ID: continue and save this conversation' },
       { name: 'model', short: 'm', type: 'string', description: 'Model to use' },
       { name: 'tools', short: 't', type: 'string', description: 'Comma-separated list of tools' }
     ]

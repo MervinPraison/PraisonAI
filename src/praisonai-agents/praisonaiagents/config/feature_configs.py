@@ -1280,7 +1280,7 @@ class ToolConfig:
     timeout: Optional[int] = None
     
     # Retry policy for tool execution with exponential backoff
-    retry_policy: Optional[Any] = None  # RetryPolicy instance
+    retry_policy: Optional[Any] = None  # RetryPolicy, or a dict of its fields
     
     # DEPRECATED ALIAS for ExecutionConfig.parallel_tool_calls, which is the
     # single source of truth for "run batched LLM tool calls in parallel".
@@ -1307,6 +1307,9 @@ class ToolConfig:
 
     def __post_init__(self) -> None:
         """Validate configuration after initialization."""
+        if isinstance(self.retry_policy, dict):
+            from ..tools.retry import RetryPolicy
+            self.retry_policy = RetryPolicy.from_dict(self.retry_policy)
         if self.output_limit <= 0:
             raise ValueError("tool_config.output_limit must be > 0")
         if self.output_max_lines is not None and self.output_max_lines <= 0:
@@ -1339,18 +1342,9 @@ class ToolConfig:
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "ToolConfig":
         """Create ToolConfig from dictionary."""
-        retry_policy = data.get("retry_policy")
-        if isinstance(retry_policy, dict):
-            try:
-                from ..tools.retry import RetryPolicy
-                retry_policy = RetryPolicy.from_dict(retry_policy)
-            except ImportError:
-                # Keep as dict if RetryPolicy not available
-                pass
-                
         return cls(
             timeout=data.get("timeout"),
-            retry_policy=retry_policy,
+            retry_policy=data.get("retry_policy"),
             parallel=data.get("parallel"),
             output_limit=data.get("output_limit", DEFAULT_TOOL_OUTPUT_LIMIT),
             output_max_lines=data.get("output_max_lines"),

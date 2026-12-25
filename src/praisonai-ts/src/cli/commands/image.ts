@@ -64,7 +64,7 @@ async function generateImage(args: string[], options: ImageOptions, config: any,
 
   const agent = createImageAgent({
     llm: config.model,
-    verbose: options.verbose
+    verbose: options.verbose && outputFormat !== 'json'
   });
 
   const result = await agent.generate({
@@ -120,7 +120,7 @@ async function analyzeImage(args: string[], options: ImageOptions, config: any, 
 
   const agent = createImageAgent({
     llm: config.model,
-    verbose: options.verbose
+    verbose: options.verbose && outputFormat !== 'json'
   });
 
   const result = await agent.analyze({

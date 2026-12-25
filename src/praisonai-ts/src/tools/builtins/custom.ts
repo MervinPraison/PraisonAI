@@ -8,6 +8,7 @@ import type { ToolMetadata, PraisonTool, ToolExecutionContext, ToolParameterSche
 import { getToolsRegistry } from '../registry/registry';
 import { toToolParameters } from '../../schema/to-json-schema';
 import { nodeRequire } from '../../utils/node-require';
+import { functionTool } from '../agent-tools';
 
 export interface CustomToolConfig<TInput = unknown, TOutput = unknown> {
   /** Unique tool identifier */
@@ -144,8 +145,54 @@ export async function registerNpmTool(
   }
 }
 
+const isTool = (value: any): value is PraisonTool<unknown, unknown> => Boolean(value?.name && typeof value.execute === 'function');
+
+/** Texts, which are emptied, and comments: words in them say nothing about the code. */
+const NOT_CODE = /(["'`])(?:\\[^]|(?!\1)[^\\])*\1|\/\*[^]*?\*\/|\/\/.*/g;
+/** An object with `execute` in it: `execute: ...`, `async execute() {}` or `{ name, execute }`. */
+const HAS_EXECUTE = /[{,]\s*(?:async\s+)?execute\s*(?:[:(,]|\}(?!\s*=))/;
+/** Nothing but `() => weather`, `() => new Weather()` or `() => weatherTool(settings)`. */
+const GIVES_A_TOOL = /^(?:function\b[^(]*)?\([^)]*\)\s*(?:=>\s*)?(?:\{\s*return\s+)?(?:new\s+[\w$.]+\s*(?:\([^()]*\))?|[\w$.]*tool\w*\)?\s*\([^;]*\)|[\w$]+)\s*;?\s*\}?$/i;
+/** A tool named as one, inside a longer function: `createWeatherTool`, or `new WeatherTool()`. */
+const NAMES_A_TOOL = /(?:\bnew\s+|\b(?:create|make|build))[\w$.]*[tT]ool\b/;
+
+/** Whether `value` makes a tool. Any other function is the tool itself, and must not run before a model asks for it. */
+function makesATool(value: Function): boolean {
+  const code = String(value).replace(NOT_CODE, (_, quote?: string) => (quote ? quote + quote : ''));
+  return code.startsWith('class') || HAS_EXECUTE.test(code) || (
+    value.length === 0 && (GIVES_A_TOOL.test(code.trim()) || NAMES_A_TOOL.test(`${value.name} ${code}`)));
+}
+
+/** The tool that a file exports: a tool, a function that makes one, or a plain function. */
+function exportedTool(exported: Record<string, any>, filePath: string, toolName?: string): PraisonTool<unknown, unknown> {
+  // `exports.weather = ...` of a CommonJS file arrives inside `default`, and so does `exports.default`.
+  const { default: main } = exported;
+  const all = main && typeof main === 'object' && !isTool(main) ? { ...main, ...exported, default: main.default } : exported;
+  const key = toolName ?? ['default', 'tool', ...Object.keys(all)].find((name) => all[name] && name !== '__esModule');
+  const value = key === undefined ? undefined : all[key];
+  if (!value) throw new Error(`Could not find tool export in file "${filePath}"`);
+  if (typeof value !== 'function') {
+    if (!isTool(value)) throw new Error(`Invalid tool structure in file "${filePath}": export a function, or an object with name and execute`);
+    return value;
+  }
+  const made = makesATool(value) ? value() : undefined;
+  if (isTool(made)) return made;
+  // A function without a name of its own goes by its export, or by its file.
+  const own = [value.name, key].find((name) => name && !['default', 'tool'].includes(name));
+  const name = own ?? filePath.replace(/^.*[\\/]|\.\w+$/g, '').replace(/\W/g, '_');
+  const { definition, run } = functionTool(name, value);
+  return {
+    ...definition.function,
+    execute: async (input: unknown) => {
+      const result = await run!(input);
+      if (isTool(result)) throw new Error(`"${name}" in ${filePath} returns a tool, not a result. Export the tool itself.`);
+      return result;
+    },
+  };
+}
+
 /**
- * Register a tool from a local file path
+ * Register a tool from a local file path. The file exports a tool, or a plain function.
  */
 export async function registerLocalTool(
   filePath: string,
@@ -154,21 +201,7 @@ export async function registerLocalTool(
   try {
     // Resolve the path
     const resolvedPath = nodeRequire().resolve(filePath, { paths: [process.cwd()] });
-    const pkg = await import(resolvedPath);
-    
-    const toolExport = toolName 
-      ? pkg[toolName] 
-      : pkg.default || pkg.tool || pkg[Object.keys(pkg)[0]];
-
-    if (!toolExport) {
-      throw new Error(`Could not find tool export in file "${filePath}"`);
-    }
-
-    const tool = typeof toolExport === 'function' ? toolExport() : toolExport;
-
-    if (!tool.name || !tool.execute) {
-      throw new Error(`Invalid tool structure in file "${filePath}"`);
-    }
+    const tool = exportedTool(await import(resolvedPath), filePath, toolName);
 
     const metadata: ToolMetadata = {
       id: `local:${filePath}${toolName ? `:${toolName}` : ''}`,

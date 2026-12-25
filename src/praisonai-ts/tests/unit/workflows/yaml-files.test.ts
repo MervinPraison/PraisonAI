@@ -131,6 +131,40 @@ steps:
   expect(results[0].status).toBe('skipped');
 });
 
+it('`condition: false` skips a step, a pattern and a task of a role; `if:` needs no braces', async () => {
+  const parser = new YAMLWorkflowParser({ add: (text: string) => `${text}a`, no: () => 'never' });
+  const { output } = await parser.parseString(`
+variables: { level: 3 }
+steps:
+  - { name: one, tool: add, condition: true }
+  - { name: two, tool: no, condition: false }
+  - { name: three, tool: no, condition: off }
+  - { name: four, tool: no, condition: "{{previous_output}} contains z" }
+  - { repeat: { max_iterations: 2 }, steps: [{ name: five, tool: no }], condition: level > 5 }
+  - if: { condition: level == 3, then: [{ name: six, tool: add }], else: [{ name: seven, tool: no }] }
+  - if: { condition: false, then: [{ name: eight, tool: no }] }
+`).run('x');
+  expect(output).toBe('xaa');
+  const { results } = await new YAMLWorkflowParser().parseString(`
+topic: tea
+roles: { writer: { role: Writer, goal: Write, backstory: You write, tasks: { draft: { description: Write, condition: false } } } }
+`).run('x');
+  expect(results[0].status).toBe('skipped');
+  expect(server.requests).toHaveLength(0);
+});
+
+it('`timeout:` counts in seconds, and says so when it is not a number', async () => {
+  const slow = () => new Promise((resolve) => setTimeout(() => resolve('late'), 2000).unref());
+  const parser = new YAMLWorkflowParser({ slow, quick: () => 'quick' });
+  const started = Date.now();
+  const { results } = await parser.parseString('steps:\n  - { name: a, tool: slow, timeout: 0.05, on_error: continue }\n  - { name: b, tool: quick, timeout: soon }\n').run('x');
+  expect(results.map(({ status }) => status)).toEqual(['skipped', 'completed']);
+  expect(results[0].error?.message).toBe('Step a timed out after 50ms');
+  expect(warnings()).toContain("Step 'b': timeout 'soon' is not a number of seconds");
+  await expect(parser.parseString('steps:\n  - { parallel: [{ name: a, tool: slow }], timeout: 0.05 }\n').run('x')).rejects.toThrow('timed out after 50ms');
+  expect(Date.now() - started).toBeLessThan(1500);
+});
+
 it('writes `output_file` and reads `output_json`', async () => {
   const folder = process.env.PRAISONAI_PROJECT_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'yaml-flow-'));
   server.setScript([{ text: '{"n":1}' }]);

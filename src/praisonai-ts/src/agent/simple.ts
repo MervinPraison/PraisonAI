@@ -18,16 +18,16 @@ import { settledEvents, TurnTranscript } from './features/turn-transcript';
 import { keepTurn, ranOutOfTime, resolveTimeLimit, runTurnUntil } from './features/turn-end';
 import { planToolRound, runToolRound } from './features/tool-round';
 import { answerAtLimit, RepeatGuard, roundToolChoice, wrapUpMessage } from './features/step-limit';
-import { completeToolRounds, ConversationWindow, replayedMessages, restoredMessages } from './features/conversation-window';
+import { completeToolRounds, ConversationWindow, followModel, replayedMessages, restoredMessages } from './features/conversation-window';
 import { linkAbortSignal } from '../utils/abort-link';
 import { connectionOf, getEnv, isOpenAIHost } from '../llm/openaiClientOptions';
 import { openaiSettings, withOpenAISettings } from '../llm/openai-settings';
 import { resolveDefaultModel } from '../llm/default-model';
 import { randomUUID } from '../utils/uuid';
 import { ignoresTemperature, parseModelString } from '../llm/model-string';
-import { fetchWithAttribution } from '../llm/attribution';
+import { attributionHeaders, fetchWithAttribution } from '../llm/attribution';
 import { nvidiaNimReasoningKwargs } from '../llm/providers/ai-sdk/nvidia-nim';
-import { notYetHonoured, unhonouredFor } from '../utils/parity-notice';
+import { hasNoEffect, notYetHonoured, unhonouredFor } from '../utils/parity-notice';
 import { Handoff, promptWithHandoffInstructions } from './handoff';
 import { ambientHandoffChain } from './handoff-context';
 import { agentAsTool, type AgentAsTool } from './features/as-tool';
@@ -75,6 +75,7 @@ import {
 import type { ConfiguredKnowledge } from './features/knowledge-store';
 import { resolveLearnConfig, type LearnConfig } from './features/learn';
 import { resolveModelInput, type AgentModelInput } from './features/model-input';
+import { isAISDKModelObject } from '../llm/providers/ai-sdk/model-object-types';
 import { checkModelSettings, modelSettingsOf, withModelSettings } from './features/model-settings';
 import { executeWithToolConfig, resolveToolConfig, truncateToolOutput, type ToolConfig } from './features/tool-config';
 import {
@@ -363,7 +364,8 @@ export interface SimpleAgentConfig {
   /**
    * Send the agent's name, run id and session id with each model request, as the
    * headers `X-Agent-Id`, `X-Run-Id` and `X-Session-Id`, for a gateway or proxy
-   * of yours (default: false). A model object of your own sends its own headers.
+   * of yours (default: false). A model object of your own, other than one of the
+   * AI SDK, sends its own headers.
    */
   attribution?: boolean;
   /** Max messages to restore from history (default: 100) */
@@ -975,6 +977,18 @@ function wrapFetchWithBodyExtras(
   return wrapped as typeof fetch;
 }
 
+let saidBuiltIn = false;
+
+/** Said once. An option that seems to work and does not is worse than one that is missing. */
+function warnAboutAISDKSetting(): void {
+  if (saidBuiltIn || !/^ai-?sdk$/i.test(getEnv('PRAISONAI_BACKEND') ?? '')) return;
+  saidBuiltIn = true;
+  void Logger.warnAlways(
+    'PRAISONAI_BACKEND=ai-sdk does not change an Agent on an OpenAI model: it keeps its built-in client. ' +
+    "To use the AI SDK, pass a model object: llm: openai('gpt-6-luna'), with openai from '@ai-sdk/openai'."
+  );
+}
+
 type ResolvedRetryConfig = Required<Omit<AgentRetryConfig, 'shouldRetry'>> & Pick<AgentRetryConfig, 'shouldRetry'>;
 
 function resolveRetryConfig(retry: boolean | AgentRetryConfig | undefined): ResolvedRetryConfig | undefined {
@@ -1129,6 +1143,8 @@ export class Agent {
   private _backendPromise: Promise<BackendResolutionResult> | null = null;
   /** The model object passed as `llm`/`model`, used instead of resolving a backend. */
   private _modelObject?: LLMProvider;
+  /** The model object as it was given, for the agent that the built-in `runtime` makes. */
+  private declare _modelInput?: AgentModelInput;
   private _backendSource: 'ai-sdk' | 'native' | 'custom' | 'legacy' = 'legacy';
   private _useAISDKBackend: boolean = false;
   // Per-agent credentials. When a bare claude-*/gemini-* name routes to the
@@ -1309,12 +1325,12 @@ export class Agent {
     // `model` is the canonical name (Python parity); `llm` may be a string or an
     // LLMConfig whose apiKey/baseURL/temperature/maxTokens are honoured too.
     // Either may also be a model object, which then answers every turn itself.
-    const maxTokens = () => this.defaultMaxTokens;
-    const fromModel = resolveModelInput('model', config.model, maxTokens);
-    const fromLlm = resolveModelInput('llm', config.llm, maxTokens);
+    const fromModel = resolveModelInput('model', config.model, () => this.modelObjectSettings());
+    const fromLlm = resolveModelInput('llm', config.llm, () => this.modelObjectSettings());
     const llmConfig: LLMConfig | undefined = fromModel.config ?? fromLlm.config;
     const llmName = fromLlm.name;
     this._modelObject = fromModel.name ? fromModel.provider : fromLlm.provider;
+    if (this._modelObject) setHidden(this, { _modelInput: fromModel.name ? config.model : config.llm });
     // Python parity (`Agent._resolve_default_model`): an unnamed model is
     // resolved from whichever provider credential is actually present, so a
     // user holding only ANTHROPIC_API_KEY gets a Claude model rather than an
@@ -1434,8 +1450,29 @@ export class Agent {
     return { agentId: this.name, runId: this.runId, sessionId: this.sessionId };
   }
 
+  private attributedFetch(): typeof fetch | undefined {
+    return this.attribution ? fetchWithAttribution(this._plainFetch, () => this.ids()) : this._plainFetch;
+  }
+
+  private modelObjectSettings() {
+    return {
+      maxTokens: () => this.defaultMaxTokens,
+      headers: () => this.attribution ? attributionHeaders(this.ids()) : undefined,
+    };
+  }
+
+  /** @internal The clients of a copy are those of the original, which send the ids of the original. */
+  attributeOwnRequests(): void {
+    if (!this.attribution) return;
+    if (this._modelObject && isAISDKModelObject(this._modelInput)) {
+      this._modelObject = resolveModelInput('model', this._modelInput, () => this.modelObjectSettings()).provider;
+    }
+    this.wrapFetch();
+    this.configureModel(this.llm);
+  }
+
   private wrapFetch(): void {
-    const base = this.attribution ? fetchWithAttribution(this._plainFetch, () => this.ids()) : this._plainFetch;
+    const base = this.attributedFetch();
     this._fetch = wrapFetchWithBodyExtras(base, (model) => this.requestExtras(model));
     this._fetchWrapped = this._fetch !== undefined;
     if (!this._fetchWrapped) this._fetch = this._plainFetch;
@@ -1566,7 +1603,9 @@ export class Agent {
       if (value !== undefined && value !== false) notYetHonoured('Agent', name);
     }
 
-    if (this.attribution && this._modelObject) notYetHonoured('Agent', 'attribution', 'A model object makes its own requests.');
+    if (this.attribution && this._modelObject && (config.runtime || !isAISDKModelObject(this._modelInput))) {
+      hasNoEffect('Agent', 'attribution', 'This model object makes its own requests, so it has to send the headers itself.');
+    }
 
     // Where does this run? Resolved before anything else is built so a
     // contradiction fails at the call site, with the parameter name the caller
@@ -1590,6 +1629,11 @@ export class Agent {
         'Agent(runtime, backend/runOn) sets where the loop runs twice. A runtime and a managed ' +
         'backend both take the whole turn; pass one or the other.'
       );
+    }
+    if (this._runtime) {
+      for (const name of ['maxBudget', 'maxIterations', 'planning', 'reflection', 'learn', 'context', 'toolSearch', 'retry'] as const) {
+        if (config[name] !== undefined && config[name] !== false) hasNoEffect('Agent', name, 'The `runtime` runs the whole turn.');
+      }
     }
     this._reflectionConfig = resolveReflection(config.reflection);
     this._templates = resolveTemplates(config.templates);
@@ -2025,7 +2069,7 @@ export class Agent {
     const tool = await loadWebSearchTool(web);
     if (!tool) {
       const provider = typeof web === 'object' ? web.provider ?? web.searchProvider : web;
-      notYetHonoured('Agent', 'web', `Unknown web search provider "${provider}" (available: ${WEB_SEARCH_PROVIDERS.join(', ')}).`);
+      console.warn(`[praisonai] Agent ${this.name}: unknown web search provider "${provider}", so the agent has no search. Available: ${WEB_SEARCH_PROVIDERS.join(', ')}.`);
       return;
     }
     this.tools = this.tools || [];
@@ -3217,8 +3261,7 @@ export class Agent {
     // Same for a model-scoped runtime: it owns the turn (Python
     // `unified_execution_mixin`: runtime routing precedes the local loop).
     if (this._runtime) {
-      const asked = await startHooks(this, prompt);
-      return completeHooks(this, prompt, await this.delegateTurnToRuntime(this._runtime, asked, previousResult, onToken, signal, onEvent, options));
+      return this.delegateTurnToRuntime(this._runtime, prompt, previousResult, onToken, signal, onEvent, options);
     }
     const turn = await this.prepareTurn(prompt, previousResult, options, signal);
     if (signal?.aborted) throw cancelledOr(undefined, signal);
@@ -3272,12 +3315,7 @@ export class Agent {
         if (!isRetry || attempt >= this.maxGuardrailRetries) {
           // Budget spent (or never granted): report it the way this agent
           // always has, so callers and existing tests see the same error.
-          if (isRetry) {
-            const { cause } = e as { cause?: unknown };
-            if (cause) throw cause;
-            throw new Error((e as GuardrailRetry).toBlockedMessage(this.name));
-          }
-          throw e;
+          throw this.notAskedAgain(e);
         }
         turn.transcript.withdrawAnswer();
         onEvent?.({ type: 'retry', reason: (e as GuardrailRetry).feedback, text: turn.transcript.shownText });
@@ -3305,8 +3343,14 @@ export class Agent {
     }
   }
 
+  /** The error of a turn whose answer was rejected for the last time. */
+  private notAskedAgain(error: unknown): unknown {
+    if (!(error instanceof GuardrailRetry)) return error;
+    return (error as { cause?: unknown }).cause || new Error(error.toBlockedMessage(this.name));
+  }
+
   /** A structured answer that fits its schema. One that does not goes back to the model like a rejected guardrail. */
-  private async fitAnswer(turn: PreparedTurn, answer: string): Promise<string> {
+  private async fitAnswer(turn: Pick<PreparedTurn, 'answerSchema' | 'answerDecoded' | 'stopReason'>, answer: string): Promise<string> {
     answerCheck ??= await import('../schema/check-answer');
     const checked = await answerCheck.checkAnswer(turn.answerSchema, answer, turn.answerDecoded);
     if ('text' in checked) return checked.text;
@@ -3495,14 +3539,33 @@ export class Agent {
   ): Promise<string> {
     if (previousResult) prompt = prompt.replace('{{previous}}', () => previousResult);
     const opts = options ?? {};
-    this._taskContext = resolveTaskContext(opts);
+    const task = resolveTaskContext(opts);
+    this._taskContext = task;
     this.lastStopReason = null;
+    const asked = await startHooks(this, prompt, withTaskContext({}, task));
     try {
-      const response = await runTurnOnRuntime(resolved, prompt, {
-        systemPrompt: this.systemMessages()[0]?.content ?? null,
+      await this.ensureAuthCredentials();
+      if (this._instructionFiles) await this.ensureProjectInstructions(); // says that they are not read here
+      await this.ensureSkills();
+      await this.loadConfiguredTools();
+      const { outputSchema, answerSchema } = this.schemasOf(opts);
+      const { configOverrides } = resolved.config;
+      const response = await runTurnOnRuntime(resolved, this.inTemplate(asked), {
+        temperature: this.defaultTemperature,
+        ...(this.defaultMaxTokens !== undefined && { maxTokens: this.defaultMaxTokens }),
+        ...configOverrides,
+        ...(opts.temperature !== undefined && { temperature: opts.temperature }),
+        agentConfig: setHidden({}, {
+          model: this._modelInput, llm: this._llmConfig, apiKey: this._apiKey, baseURL: this._baseURL,
+          fetch: this.attributedFetch(), reasoningEffort: this.reasoningEffort, stream: opts.stream ?? this.streamEnabled,
+        }),
+        systemPrompt: this.systemMessages(opts.skipRetrieval ? [] : await this.retrieveFor(asked))[0]?.content ?? null,
         modelRef: this.llm,
-        tools: this.toolsForRuntime(prompt, signal, onEvent, options),
-        temperature: opts.temperature ?? this.defaultTemperature,
+        tools: this.toolsForRuntime(asked, signal, onEvent, options),
+        ...(opts.toolChoice !== undefined && { toolChoice: opts.toolChoice }),
+        ...(outputSchema && { outputJson: outputSchema }),
+        ...(opts.seed !== undefined && { seed: opts.seed }),
+        ...(opts.attachments?.length && { attachments: opts.attachments }),
         taskName: opts.taskName,
         taskDescription: opts.taskDescription,
         taskId: opts.taskId,
@@ -3510,13 +3573,15 @@ export class Agent {
         ...(signal && { signal }),
       });
       if (signal?.aborted) throw cancelledOr(undefined, signal, response);
+      const answer = answerSchema ? await this.fitAnswer({ answerSchema, stopReason: null }, response) : response;
+      const final = await this.finishTurn(prompt, answer, { task, toolsUsed: [] }, signal);
       // The builtin runtime answers in one piece, so a streaming caller still
       // gets its text rather than nothing at all.
-      if (response) onToken?.(response);
+      if (final) onToken?.(final);
       this.lastStopReason = 'completed';
-      return response;
+      return final;
     } catch (error) {
-      throw cancelledOr(error, signal);
+      throw cancelledOr(this.notAskedAgain(error), signal);
     }
   }
 
@@ -3573,6 +3638,35 @@ export class Agent {
     }
   }
 
+  /** What the knowledge and the memory hold about `prompt`, for the system prompt. */
+  private async retrieveFor(prompt: string): Promise<string[]> {
+    const knowledge = this.knowledge && this.knowledge.autoRetrieve !== false && await this.retrieveKnowledge(prompt);
+    const memories = this.hasMemory() && await this.recallMemory(prompt);
+    return [...(knowledge ? [`Relevant knowledge:\n${knowledge}`] : []), ...(memories ? [`Relevant memories:\n${memories}`] : [])];
+  }
+
+  /**
+   * `templates.prompt` wraps the user prompt; a `templates.response` with no
+   * {response} placeholder is a formatting INSTRUCTION appended to the
+   * prompt (Python `_chat_impl`) -- appending it to the system prompt would
+   * lose it entirely under `useSystemPrompt: false`.
+   */
+  private inTemplate(prompt: string): string {
+    const filled = applyPromptTemplate(this._templates, prompt);
+    if (!this._templates?.response || responseTemplateIsWrapper(this._templates)) return filled;
+    return `${filled}\n\nIMPORTANT: Format your response according to this template:\n${this._templates.response}`;
+  }
+
+  /** The schema that the model is given for the answer of a call, and the one that the answer is checked against. */
+  private schemasOf(opts: AgentChatOptions): Pick<PreparedTurn, 'outputSchema' | 'answerSchema'> {
+    const outputSchema = opts.outputJson ?? (opts.outputPydantic ? toJsonSchema(opts.outputPydantic) : undefined) ?? this.outputSchema;
+    // A zod schema that converted for `outputPydantic` still checks the answer itself.
+    const answerSchema = !opts.outputJson && opts.outputPydantic && outputSchema && outputSchema !== this.outputSchema
+      ? opts.outputPydantic as Record<string, any>
+      : outputSchema;
+    return { outputSchema, answerSchema };
+  }
+
   private async prepareTurn(prompt: string, previousResult: string | undefined, options?: AgentChatOptions, signal?: AbortSignal): Promise<PreparedTurn> {
     // Replace placeholder with previous result if available
     if (previousResult) {
@@ -3615,12 +3709,7 @@ export class Agent {
     }
     if (this._skillsInput !== undefined) await this.ensureSkills();
     await this.loadConfiguredTools();
-    if (!opts.skipRetrieval) {
-      const knowledgeContext = this.knowledge && this.knowledge.autoRetrieve !== false && await this.retrieveKnowledge(prompt);
-      if (knowledgeContext) extraSystem.push(`Relevant knowledge:\n${knowledgeContext}`);
-      const memoryContext = this.hasMemory() && await this.recallMemory(prompt);
-      if (memoryContext) extraSystem.push(`Relevant memories:\n${memoryContext}`);
-    }
+    if (!opts.skipRetrieval) extraSystem.push(...await this.retrieveFor(prompt));
     // What the agent has learned so far, injected the way Python's
     // LearnManager.to_system_prompt_context() is.
     if (this._learnConfig) await this.ensureLearnManager();
@@ -3631,22 +3720,8 @@ export class Agent {
       if (nudge) extraSystem.push(nudge);
     }
     if (this.planning && !runStepOf(options)?.planned) prompt = await this.applyPlanning(prompt, signal);
-    // `templates.prompt` wraps the user prompt; a `templates.response` with no
-    // {response} placeholder is a formatting INSTRUCTION appended to the
-    // prompt (Python `_chat_impl`) -- appending it to the system prompt would
-    // lose it entirely under `useSystemPrompt: false`.
-    prompt = applyPromptTemplate(this._templates, prompt);
-    if (this._templates?.response && !responseTemplateIsWrapper(this._templates)) {
-      prompt += `\n\nIMPORTANT: Format your response according to this template:\n${this._templates.response}`;
-    }
-
-    const outputSchema = runStepOf(options)?.draft ? undefined : opts.outputJson
-      ?? (opts.outputPydantic ? toJsonSchema(opts.outputPydantic) : undefined)
-      ?? this.outputSchema;
-    // A zod schema that converted for `outputPydantic` still checks the answer itself.
-    const answerSchema = !opts.outputJson && opts.outputPydantic && outputSchema && outputSchema !== this.outputSchema
-      ? opts.outputPydantic as Record<string, any>
-      : outputSchema;
+    prompt = this.inTemplate(prompt);
+    const { outputSchema, answerSchema } = runStepOf(options)?.draft ? {} as Partial<PreparedTurn> : this.schemasOf(opts);
     // Turns that overlap may each bring a tool of the same name.
     const functions: Record<string, Function> = opts.tools ? Object.create(this.toolFunctions) : this.toolFunctions;
     const requestedTools = opts.tools ? this.processToolInputs(opts.tools, [], functions) : this.tools;
@@ -3672,7 +3747,8 @@ export class Agent {
       })
       : prompt;
 
-    if (this._window) await this._window.prepare(this.contextManager, this.llm);
+    if (!this._useAISDKBackend) warnAboutAISDKSetting();
+    if (this._window) await followModel(this.contextManager, this.llm);
 
     return {
       prompt,
@@ -3752,7 +3828,7 @@ export class Agent {
   private async finishTurn(
     prompt: string,
     response: string,
-    { task, toolsUsed }: PreparedTurn,
+    { task, toolsUsed }: Pick<PreparedTurn, 'task' | 'toolsUsed'>,
     signal: AbortSignal | undefined,
   ): Promise<string> {
     // A `templates.response` that DOES carry {response} is a wrapper around
@@ -4767,7 +4843,9 @@ export class Agent {
   }
 
   /**
-   * Embed text: OpenAI models with the built-in client, others with the AI SDK
+   * Embed text: OpenAI models with the built-in client, others with the AI SDK.
+   * The agent's key and address are used for the embedding models of its own provider,
+   * unless `setEmbeddingConfig()` has a key or an address.
    * 
    * @param text - Text to embed (string or array of strings)
    * @param options - Embedding options
@@ -4784,15 +4862,13 @@ export class Agent {
    * ```
    */
   async embed(text: string | string[], options?: { model?: string }): Promise<number[] | number[][]> {
-    const { embed, embedMany } = await import('../embeddings');
-    
-    if (Array.isArray(text)) {
-      const result = await embedMany(text, { model: options?.model });
-      return result.embeddings;
-    } else {
-      const result = await embed(text, { model: options?.model });
-      return result.embedding;
-    }
+    const [{ settingsOfAgent }, { embed, embedMany }] = await Promise.all([import('../embeddings'), import('../llm/embeddings')]);
+    await this.ensureAuthCredentials();
+    const settings = settingsOfAgent({
+      provider: this._useAISDKBackend ? parseModelString(this.llm).providerId : 'openai',
+      apiKey: this._apiKey, baseUrl: this._baseURL, fetch: this._plainFetch,
+    }, { model: options?.model });
+    return Array.isArray(text) ? (await embedMany(text, settings)).embeddings : (await embed(text, settings)).embedding;
   }
 
   /**

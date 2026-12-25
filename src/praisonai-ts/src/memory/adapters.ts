@@ -32,7 +32,8 @@ import { AdapterRegistry, BackendNotAvailableError } from '../utils/adapter-regi
 import type { AdapterClass, AdapterFactory, AdapterKwargs } from '../utils/adapter-registry';
 import { ChromaVectorStore } from '../integrations/vector/chroma';
 import type { ChromaConfig } from '../integrations/vector/chroma';
-import { getDimensions } from '../embeddings';
+import { DEFAULT_EMBEDDING_MODELS, embedderOptions, getDimensions, mergeSettings, settingsOf, vendorOf } from '../embeddings';
+import type { EmbeddingOptions } from '../llm/embeddings';
 import { createKeywordSearch } from '../search/keyword';
 import { embedOnce } from './memory';
 import { notYetHonoured } from '../utils/parity-notice';
@@ -398,7 +399,7 @@ export interface ChromaMemoryConfig extends ChromaConfig {
   ragDbPath?: string;
   /** Collection (index) name. Default `"memory_store"`. */
   collectionName?: string;
-  /** Embedding model. Default `"text-embedding-3-small"`. */
+  /** Embedding model. Default: that of `setEmbeddingConfig()`, else `"text-embedding-3-small"`. */
   embeddingModel?: string;
   /** Injectable vector store (defaults to a `ChromaVectorStore` built from `host`/`port`/`path`). */
   store?: ChromaVectorStore;
@@ -430,12 +431,15 @@ export function nextMemoryId(): string {
 /**
  * How a store with vectors embeds: `embedder` as a function, Python's
  * `embedder: { provider, config: { model } }`, an `embeddingProvider`, or a model name.
+ * What it does not say comes from `setEmbeddingConfig()`.
  */
-export function embeddingOf(config: Record<string, unknown>): { model: string; embed: MemoryEmbedder } {
+export function embeddingOf(config: Record<string, unknown>): { model: string; dimensions?: number; embed: MemoryEmbedder } {
   const { embedder, embeddingProvider } = config;
-  const block = embedder && typeof embedder === 'object' ? embedder as { provider?: string; config?: { model?: string } } : undefined;
-  const named = block?.config?.model && (block.provider && block.provider !== 'openai' ? `${block.provider}/${block.config.model}` : block.config.model);
-  const model = pick<string>(config, 'embeddingModel', 'embedding_model') ?? named ?? 'text-embedding-3-small';
+  const named = pick<string>(config, 'embeddingModel', 'embedding_model');
+  const own: EmbeddingOptions = mergeSettings(typeof embedder === 'function' ? {} : embedderOptions(embedder), { model: named });
+  const { provider: vendor, dimensions, ...settings } = settingsOf(own);
+  const bare = settings.model ?? DEFAULT_EMBEDDING_MODELS[vendorOf({ provider: vendor }) ?? 'openai'] ?? DEFAULT_EMBEDDING_MODELS.openai;
+  const model = vendor && vendor !== 'openai' && !bare.includes('/') ? `${vendor}/${bare}` : bare;
   if (typeof embedder === 'function') {
     const own = embedder as MemoryEmbedder;
     return { model, embed: (text, name) => embedOnce(own, async (one) => own(one, name), text, name) };
@@ -446,7 +450,11 @@ export function embeddingOf(config: Record<string, unknown>): { model: string; e
   const kept = {};
   return {
     model,
-    embed: (text, name) => embedOnce(kept, async (one) => (await (await import('../llm/embeddings')).embed(one, { model: name })).embedding, text, name),
+    dimensions,
+    embed: (text, name) => embedOnce(kept, async (one) => {
+      const { embed } = await import('../llm/embeddings');
+      return (await embed(one, settingsOf(mergeSettings(own, { model: name })))).embedding;
+    }, text, name),
   };
 }
 
@@ -469,6 +477,7 @@ export class ChromaMemory implements MemoryProtocol {
   /** Both tiers are one collection. */
   readonly sharedTiers = true;
   private readonly embedder: MemoryEmbedder;
+  private readonly dimensions: number;
   private ready: Promise<void> | null = null;
 
   constructor(config: ChromaMemoryConfig = {}) {
@@ -477,8 +486,9 @@ export class ChromaMemory implements MemoryProtocol {
       notYetHonoured('ChromaMemory', 'ragDbPath', 'The TypeScript Chroma client is HTTP-only; configure host/port/path instead.');
     }
     this.collectionName = pick<string>(config, 'collectionName', 'collection_name') ?? 'memory_store';
-    const { model, embed } = embeddingOf(config);
+    const { model, dimensions, embed } = embeddingOf(config);
     this.embeddingModel = model;
+    this.dimensions = dimensions ?? getDimensions(model);
     const { host, port, path, tenant, database, apiKey, fetchImpl } = config;
     this.store = config.store ?? new ChromaVectorStore({ host, port, path, tenant, database, apiKey, fetchImpl });
     this.embedder = embed;
@@ -498,7 +508,7 @@ export class ChromaMemory implements MemoryProtocol {
         } catch {
           await this.store.createIndex({
             indexName: this.collectionName,
-            dimension: getDimensions(this.embeddingModel),
+            dimension: this.dimensions,
             metric: 'cosine',
           });
         }

@@ -3,6 +3,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
+import { startOfficialServer } from '../../helpers/official-mcp-server';
 import { runCli } from '../../helpers/run-cli';
 
 const saved = { ...process.env };
@@ -71,6 +72,35 @@ it('MCP servers answer commands, and run uses their tools without giving them th
   const wrong = await runCli('chat', 'hi', '--mcp', 'other');
   expect(wrong.code).not.toBe(0);
   expect(wrong.out + wrong.err).toMatch(/not found: other/);
+});
+
+it.each(['/mcp', '/sse'])('a remote MCP server at %s gets the saved headers, and no command prints them', async (address) => {
+  const remote = await startOfficialServer({ token: 'example-token-1' });
+  try {
+    await runCli('mcp', 'add', 'open', remote.base + address);
+    expect((await runCli('mcp', 'tools', 'open')).code).not.toBe(0);
+
+    const added = await runCli('mcp', 'add', 'far', remote.base + address, '--header', 'Authorization=Bearer example-token-1', '-H', 'X-Team: a=b', '--json');
+    expect(added.json.data.server).toEqual({ name: 'far', command: remote.base + address, headers: ['Authorization', 'X-Team'] });
+    expect((await runCli('mcp', 'tools', 'far', '--json')).json.data.count).toBe(3);
+    expect(remote.requests[remote.requests.length - 1].headers['x-team']).toBe('a=b');
+    const lists = [await runCli('mcp', 'list'), await runCli('mcp', 'list', '--json')];
+    for (const { out } of [added, ...lists]) {
+      expect(out).toContain('Authorization');
+      expect(out).not.toContain('example-token');
+    }
+  } finally {
+    await remote.close();
+  }
+});
+
+it.each([[[]], [['--db', 'sqlite:./data.db']]])('agent --session-id goes on with the conversation of chat --session %j', async (db) => {
+  await runCli('chat', 'I am Ann', '--session', 's', ...db);
+  const { code, err } = await runCli('agent', 'Who am I?', '--session-id', 's', '--json', ...db);
+  expect({ code, err }).toEqual({ code: 0, err: '' });
+  await runCli('chat', 'Sure?', '--session', 's', ...db);
+  expect(server.requests[2].body.messages.filter((m: any) => m.role !== 'system').map((m: any) => m.content))
+    .toEqual(['I am Ann', 'Fine.', 'Who am I?', 'Fine.', 'Sure?']);
 });
 
 it('run goes on with a session, and chat reads the same one', async () => {

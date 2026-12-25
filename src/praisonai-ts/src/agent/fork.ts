@@ -81,6 +81,7 @@ export function forkAgent(template: any, sessionId?: string): any {
     fork['_dbRestore'] = undefined;
     fork['_savedUnrestored'] = undefined;
 
+    fork.attributeOwnRequests();
     registerScopedAgent(fork);
     shareTurnSeed(fork, template);
     return fork;

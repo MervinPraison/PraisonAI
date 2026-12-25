@@ -97,7 +97,9 @@ class DoctorEngine:
         
         try:
             # Run with timeout using ThreadPoolExecutor
-            with ThreadPoolExecutor(max_workers=1) as executor:
+            # (no ``with`` block: leaving it waits for a check that timed out)
+            executor = ThreadPoolExecutor(max_workers=1)
+            try:
                 future = executor.submit(implementation, self.config)
                 try:
                     result = future.result(timeout=timeout)
@@ -117,6 +119,8 @@ class DoctorEngine:
                         duration_ms=(time.time() - start_time) * 1000,
                         severity=CheckSeverity.HIGH,
                     )
+            finally:
+                executor.shutdown(wait=False)
         except Exception as e:
             # Capture exception details but redact potential secrets
             tb = traceback.format_exc()

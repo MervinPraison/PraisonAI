@@ -125,6 +125,24 @@ export interface RunTurnOptions {
   systemPrompt?: string | null;
   /** Optional model reference. Default `null`. */
   modelRef?: string | null;
+  /** Python `temperature`. */
+  temperature?: number;
+  /** Python `max_tokens`. */
+  maxTokens?: number;
+  /** Python `tool_choice` of the call: `auto`, `none`, `required` or a tool name. */
+  toolChoice?: string;
+  /** Python `output_json`: the JSON Schema that the answer must fit, of the call or of the agent. The agent checks the answer. */
+  outputJson?: Record<string, any>;
+  /** The `seed` of the call. */
+  seed?: number;
+  /** Python `attachments` of the call: paths and addresses of pictures and files. */
+  attachments?: string[];
+  /**
+   * How the agent that hands over the turn reaches its model: `apiKey`, `baseURL`, `fetch`,
+   * `reasoningEffort`, `stream`, its `llm` settings and, when it was made with a model object, `model`.
+   * The fields hold keys, so they are not enumerable: read them by name.
+   */
+  agentConfig?: Record<string, unknown>;
   /** Additional runtime-specific options (Python `**kwargs`). */
   [key: string]: unknown;
 }

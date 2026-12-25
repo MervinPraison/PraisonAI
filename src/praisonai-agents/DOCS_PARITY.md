@@ -33,7 +33,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Code Execution | 2 | 14 | 4673 |
 | ✅ Conditions | 1 | 3 | 1444 |
 | ✅ Configuration | 3 | 8 | 3469 |
-| ✅ Context Management | 16 | 37 | 13863 |
+| ✅ Context Management | 16 | 37 | 13869 |
 | ✅ Deep Research | 8 | 2 | 582 |
 | ✅ Display | 6 | 3 | 854 |
 | ✅ Embeddings | 6 | 23 | 2078 |
@@ -43,13 +43,13 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Failover | 2 | 1 | 576 |
 | ✅ Files | 2 | 7 | 2720 |
 | ✅ Flow | 1 | 3 | 815 |
-| ✅ Gateway | 7 | 112 | 42174 |
-| ✅ Guardrails | 5 | 5 | 2973 |
+| ✅ Gateway | 7 | 112 | 42180 |
+| ✅ Guardrails | 5 | 5 | 3043 |
 | ✅ Handoffs | 11 | 6 | 3007 |
 | ✅ Hooks | 2 | 9 | 5577 |
 | ✅ Image | 1 | 12 | 1850 |
-| ✅ Knowledge | 4 | 17 | 5494 |
-| ✅ LLM | 3 | 19 | 7648 |
+| ✅ Knowledge | 4 | 17 | 5528 |
+| ✅ LLM | 3 | 19 | 7650 |
 | ✅ Loops | 4 | 5 | 1650 |
 | ✅ MCP | 1 | 70 | 18263 |
 | ✅ Memory | 6 | 17 | 6823 |
@@ -63,25 +63,25 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Prompts | 2 | 9 | 2165 |
 | ✅ Providers | 1 | 52 | 8903 |
 | ✅ Query | 1 | 2 | 736 |
-| ✅ RAG | 5 | 14 | 3061 |
+| ✅ RAG | 5 | 14 | 3100 |
 | ✅ Realtime | 2 | 5 | 709 |
 | ✅ Reflection | 3 | 3 | 748 |
 | ✅ Retrieval | 2 | 4 | 999 |
 | ✅ Routing | 1 | 2 | 430 |
 | ✅ Sandbox | 5 | 7 | 3753 |
 | ✅ Security | 1 | 3 | 3418 |
-| ✅ Sessions | 4 | 20 | 8630 |
+| ✅ Sessions | 4 | 20 | 8672 |
 | ✅ Skills | 6 | 15 | 5983 |
 | ✅ Tasks | 2 | 10 | 3627 |
 | ✅ Telemetry | 1 | 2 | 681 |
 | ✅ Templates | 1 | 8 | 1800 |
-| ✅ Tools | 12 | 135 | 44989 |
+| ✅ Tools | 12 | 136 | 45185 |
 | ✅ Tracing | 3 | 2 | 139 |
 | ✅ Vector Store | 1 | 12 | 1227 |
 | ✅ Video | 2 | 11 | 1526 |
 | ✅ Vision | 2 | 1 | 335 |
 | ✅ Web | 3 | 10 | 2909 |
-| ✅ Workflows | 5 | 22 | 10077 |
+| ✅ Workflows | 5 | 22 | 10101 |
 
 ## Documentation Without Features
 

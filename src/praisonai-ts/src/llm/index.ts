@@ -331,6 +331,7 @@ export interface LLMConfig {
    * Python parity: auth (Optional[str], default None). Credentials resolved
    * through {@link resolveAuth}: `{ apiKey, baseURL, headers }`, a function
    * returning that, or a name registered with {@link registerAuthProvider}.
+   * `OPENAI_API_KEY` is never used in place of an `apiKey` that it leaves out.
    */
   auth?: LLMAuthSource;
   /** Python parity: max_iter (Optional[int], default None -> 20). Tool-calling loop budget for {@link BaseLLM.generateWithTools}. */
@@ -535,7 +536,8 @@ export class BaseLLM implements LLM {
     const apiKey = profile?.apiKey ?? this.resolvedAuth?.apiKey ?? this.config.apiKey;
     const baseURL = profile?.baseURL || this.resolvedAuth?.baseURL || this.config.baseURL;
     const options: Record<string, unknown> = {
-      apiKey: resolveOpenAIApiKey(apiKey, baseURL || undefined),
+      // `auth` says who pays, so OPENAI_API_KEY never takes the place of a key it does not give.
+      apiKey: this.config.auth === undefined ? resolveOpenAIApiKey(apiKey, baseURL || undefined) : apiKey ?? 'not-needed',
     };
     if (baseURL) options.baseURL = baseURL;
     if (this.config.api) options.api = this.config.api;
@@ -544,7 +546,9 @@ export class BaseLLM implements LLM {
       options.defaultQuery = { 'api-version': this.config.apiVersion };
     }
     const headers: Record<string, string> = {};
-    if (this.resolvedAuth) {
+    // A profile with a server and a key of its own gets nothing from `auth`.
+    const home = this.resolvedAuth?.baseURL || this.config.baseURL;
+    if (this.resolvedAuth && !(profile?.apiKey && profile.baseURL && profile.baseURL !== home)) {
       Object.assign(headers, this.resolvedAuth.headers ?? {});
     }
     if (profile) {
@@ -567,7 +571,11 @@ export class BaseLLM implements LLM {
   /** Resolve `config.auth` once (Python caches subscription credentials too). */
   private async ensureAuth(): Promise<void> {
     if (this.config.auth === undefined || this.resolvedAuth) return;
-    this.resolvedAuth = await resolveAuth(this.config.auth);
+    const auth = await resolveAuth(this.config.auth);
+    if (!auth.apiKey && !auth.baseURL && !auth.headers && !this.config.apiKey) {
+      throw new Error('LLM option "auth" gave no apiKey, headers or baseURL. The request was not sent: OPENAI_API_KEY does not take their place.');
+    }
+    this.resolvedAuth = auth;
   }
 
   /**

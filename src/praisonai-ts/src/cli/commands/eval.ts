@@ -9,8 +9,8 @@ import { resolveConfig } from '../config/resolve';
 import { printError, outputJson, formatSuccess, formatError } from '../output/json';
 import * as pretty from '../output/pretty';
 import { EXIT_CODES, type SuccessOutput } from '../spec/cli-spec';
-import { loadTools, savedTools } from '../runtime/tools';
-import { ERROR_CODES, normalizeError } from '../output/errors';
+import { closeTools, loadTools, savedTools } from '../runtime/tools';
+import { createError, ERROR_CODES, normalizeError } from '../output/errors';
 
 export interface EvalOptions {
   /** A YAML file with the agent to test; its first agent is used. */
@@ -58,11 +58,15 @@ const SUBCOMMANDS = ['accuracy', 'performance', 'reliability', 'judge', 'list-ju
 
 const names = (list: string | undefined) => (list ?? '').split(',').map((name) => name.trim()).filter(Boolean);
 
+/** For an option that was left out, or has a value it cannot have. */
+const wrongOption = (message: string, code: typeof ERROR_CODES.MISSING_ARG | typeof ERROR_CODES.INVALID_ARGS = ERROR_CODES.MISSING_ARG) =>
+  createError(code, message, EXIT_CODES.INVALID_ARGUMENTS);
+
 /** A numeric flag. The parser leaves what is no positive whole number as text. */
 function numeric(flag: string, value: number | string | undefined, fallback: number, valid: (n: number) => boolean, wanted: string): number {
   if (value === undefined) return fallback;
   const number = typeof value === 'string' && value.trim() ? Number(value) : value;
-  if (typeof number !== 'number' || !valid(number)) throw new Error(`--${flag} must be ${wanted}`);
+  if (typeof number !== 'number' || !valid(number)) throw wrongOption(`--${flag} must be ${wanted}`, ERROR_CODES.INVALID_ARGS);
   return number;
 }
 const wholeNumber = (options: EvalOptions, flag: 'iterations' | 'warmup', fallback: number, least: number) =>
@@ -79,7 +83,7 @@ function printVerdict(passed: boolean, data: Record<string, unknown>, meta?: Suc
 async function agentToTest(
   options: EvalOptions, config: { model: string; verbose: boolean }, standIn: { name: string; instructions: string; tools?: any[] }
 ): Promise<Agent> {
-  if (!options.agent) return new Agent({ ...standIn, llm: options.llm ?? config.model, verbose: config.verbose });
+  if (!options.agent) return new Agent({ ...standIn, llm: options.llm ?? config.model, verbose: config.verbose && !options.json && options.output !== 'json' });
   const { YAMLWorkflowParser, parseYamlDocument } = await import('../../workflows/yaml-parser');
   const parser = new YAMLWorkflowParser();
   const { agents = {} } = parser.normalizeYamlConfig(parseYamlDocument(await readFile(options.agent, 'utf8')));
@@ -137,7 +141,9 @@ export async function execute(args: string[], options: EvalOptions): Promise<voi
         break;
       }
     }
+    await closeTools();
   } catch (error) {
+    await closeTools();
     const cliError = normalizeError(error);
     
     if (outputFormat === 'json') {
@@ -160,10 +166,10 @@ async function runAccuracyEval(
 ): Promise<void> {
   const input = options.input ?? options.prompt;
   if (!input) {
-    throw new Error('--input is required for accuracy evaluation');
+    throw wrongOption('--input is required for accuracy evaluation');
   }
-  if (!options.expected) {
-    throw new Error('--expected is required for accuracy evaluation');
+  if (!options.expected || typeof options.expected !== 'string') {
+    throw wrongOption('--expected is required for accuracy evaluation');
   }
 
   const iterations = wholeNumber(options, 'iterations', 1, 1);
@@ -299,12 +305,12 @@ async function runReliabilityEval(
   const forbiddenTools = names(options['forbidden-tools']);
 
   if (expectedTools.length + forbiddenTools.length === 0) {
-    throw new Error('--expected-tools is required for reliability evaluation (or --forbidden-tools)');
+    throw wrongOption('--expected-tools is required for reliability evaluation (or --forbidden-tools)');
   }
 
   const input = options.input ?? options.prompt;
   if (!input) {
-    throw new Error('--input is required for reliability evaluation: the question that should make the model call the tools');
+    throw wrongOption('--input is required for reliability evaluation: the question that should make the model call the tools');
   }
 
   const { reliabilityEval } = await import('../../eval');
@@ -359,7 +365,7 @@ async function runJudgeEval(
 
   const output = options.file ? await readFile(options.file, 'utf8') : options.input;
   if (!output) {
-    throw new Error('--input or --file is required for judge evaluation (the output to judge)');
+    throw wrongOption('--input or --file is required for judge evaluation (the output to judge)');
   }
 
   const startTime = Date.now();

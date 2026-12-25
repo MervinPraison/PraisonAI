@@ -263,6 +263,42 @@ describe('with a model', () => {
     expect(server.requests[1].toolMessages[0].content).toContain('found x');
   });
 
+  it.each([
+    ['tool.js', 'module.exports = function lookup(q, times = 1) { calls++; return `${q} ${times} ${calls}`; };', 'lookup'],
+    ['tool.js', 'exports.lookup = async (q, times = 1) => { calls++; return `${q} ${times} ${calls}`; };', 'lookup'],
+    ['tool.js', 'module.exports = async function lookup(q, times = 1) { calls++; // execute the query, (once)\n return `${q} ${times} ${calls}`; };', 'lookup'],
+    ['look-up.js', 'module.exports = (q, times = 1) => { calls++; return `${q} ${times} ${calls}`; };', 'look_up'],
+  ])('a file that exports a plain function is a tool, and runs only when asked (%s: %s)', async (file, code, name) => {
+    fs.writeFileSync(file, `let calls = 0;\n${code}`);
+    await start([{ tools: [{ name, args: { q: 7 } }] }, { text: 'done' }]);
+    expect((await json('run', 'go', '--tools', `./${file}`)).data.result).toBe('done');
+    expect(server.requests[0].body.tools[0].function).toMatchObject({ name, parameters: { required: ['q'] } });
+    expect(server.requests[1].toolMessages[0].content).toBe('7 1 1');
+  });
+
+  it('a file may export a function that makes the tool', async () => {
+    fs.writeFileSync('tool.js', "module.exports = (config = {}) => ({ name: 'made', description: 'd', execute: async () => 'x' });");
+    expect((await json('tools', 'add', './tool.js')).data.tool.name).toBe('made');
+    fs.writeFileSync('new.js', "class Made { name = 'made2'; async execute() { return 'x'; } }\nmodule.exports = () => new Made();");
+    expect((await json('tools', 'add', './new.js')).data.tool.name).toBe('made2');
+    // Whether this one does something or makes a tool shows only when it runs.
+    fs.writeFileSync('unclear.js', "const make = () => ({ name: 'made3', execute: async () => 'x' });\nmodule.exports = () => make();");
+    await start([{ tools: [{ name: 'unclear', args: {} }] }, { text: 'done' }]);
+    await json('run', 'go', '--tools', './unclear.js');
+    expect(server.requests[1].toolMessages[0].content).toContain('Export the tool itself');
+    // The tool is made elsewhere, so the function shows it by a name only.
+    fs.writeFileSync('lib.js', "class WeatherTool { name = 'weather'; execute() { return 'sun'; } }\nmodule.exports = { WeatherTool, createWeatherTool: () => new WeatherTool(), other: () => new WeatherTool() };");
+    for (const [i, made] of ["require('./lib').createWeatherTool", "() => require('./lib').createWeatherTool()", "() => { const { WeatherTool } = require('./lib'); return new WeatherTool(); }"].entries()) {
+      fs.writeFileSync(`made${i}.js`, `module.exports = ${made};`);
+      expect((await json('tools', 'add', `./made${i}.js`)).data.tool.name).toBe('weather');
+    }
+    fs.writeFileSync('hidden.js', "module.exports = () => require('./lib').other();");
+    await json('tools', 'add', './hidden.js');
+    await fails(['tools', 'test', 'hidden', '--live'], /returns a tool, not a result/);
+    fs.writeFileSync('bad.js', 'module.exports = { a: 1 };');
+    await fails(['tools', 'add', './bad.js'], /export a function, or an object with name and execute/);
+  });
+
   it('context chat sends the saved context and adds the answer', async () => {
     await start([{ text: 'Paris.' }]);
     await json('context', 'add', 'We talk about France');

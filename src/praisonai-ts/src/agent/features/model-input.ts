@@ -7,7 +7,7 @@
  */
 import type { LLMConfig } from '../../llm';
 import type { LLMProvider } from '../../llm/providers/types';
-import { isAISDKModelObject, type AISDKModelObject } from '../../llm/providers/ai-sdk/model-object-types';
+import { isAISDKModelObject, type AISDKModelObject, type ModelObjectSettings } from '../../llm/providers/ai-sdk/model-object-types';
 import { warnUnknownFields } from '../../utils/parity-notice';
 
 /** Accepted by the `llm` and `model` options of an Agent. */
@@ -59,11 +59,11 @@ function toLLMConfig(option: string, value: object): LLMConfig | undefined {
   return Object.fromEntries(known.map((key) => [fieldOf(key)!, settings[fieldOf(key)!] ?? settings[key]])) as unknown as LLMConfig;
 }
 
-/** An AI SDK model object as an `LLMProvider`. Its code loads with the first call; `maxTokens` is read for each. */
-function fromAISDKModel(model: AISDKModelObject, maxTokens?: () => number | undefined): LLMProvider {
+/** An AI SDK model object as an `LLMProvider`. Its code loads with the first call; `settings` is read for each. */
+function fromAISDKModel(model: AISDKModelObject, settings?: ModelObjectSettings): LLMProvider {
   let loading: Promise<LLMProvider> | undefined;
   const load = () => loading ??= import('../../llm/providers/ai-sdk/model-object')
-    .then(({ AISDKModelProvider }) => new AISDKModelProvider(model, maxTokens));
+    .then(({ AISDKModelProvider }) => new AISDKModelProvider(model, settings));
   return {
     providerId: model.provider,
     modelId: model.modelId,
@@ -77,7 +77,7 @@ function fromAISDKModel(model: AISDKModelObject, maxTokens?: () => number | unde
 export function resolveModelInput(
   option: 'llm' | 'model',
   value: unknown,
-  maxTokens?: () => number | undefined
+  settings?: () => ModelObjectSettings
 ): ResolvedModelInput {
   if (value === undefined || value === null || value === '') return {};
   if (typeof value === 'string') return { name: value };
@@ -96,7 +96,7 @@ export function resolveModelInput(
       const id = value.modelId || 'model';
       // `openai.responses` and `google.generative-ai` name the vendor first.
       const vendor = value.provider?.split('.')[0] || 'custom';
-      return { name: id.includes('/') ? id : `${vendor}/${id}`, provider: fromAISDKModel(value, maxTokens), ownTemperature: true };
+      return { name: id.includes('/') ? id : `${vendor}/${id}`, provider: fromAISDKModel(value, settings?.()), ownTemperature: true };
     }
     const config = toLLMConfig(option, value);
     if (config) return { name: config.model || undefined, config };

@@ -156,7 +156,8 @@ export function resolveAutonomy(
     throw new Error(`Invalid autonomy budgetAction "${String(budgetAction)}". Valid actions: pause, stop`);
   }
   const extra = unknownFields(raw, FIELDS);
-  warnUnknownFields('autonomy', raw, [...FIELDS, ...Object.keys(NO_EFFECT)]);
+  const works = (name: string) => !(name in NO_EFFECT);
+  warnUnknownFields('autonomy', Object.fromEntries(Object.entries(raw).filter(([key]) => works(key))), FIELDS.filter(works));
   for (const [key, hint] of Object.entries(NO_EFFECT)) if (raw[key]) notYetHonoured('Agent', `autonomy.${key}`, hint);
   const verification = (raw.verification ?? []) as Array<CommandCheck | FileCheck>;
   if (!Array.isArray(verification) || verification.some((entry) => !entry || !('command' in entry || 'file' in entry))) {

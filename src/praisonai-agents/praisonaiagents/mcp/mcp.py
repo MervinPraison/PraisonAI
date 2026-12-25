@@ -1,4 +1,5 @@
 import asyncio
+import atexit
 import threading
 import queue
 import time
@@ -9,6 +10,7 @@ from praisonaiagents._logging import get_logger
 import os
 import re
 import platform
+import weakref
 from typing import Any, Dict, List, Optional, Callable, Iterable, Union
 from functools import wraps, partial
 from .mcp_utils import _MCPStartupError, list_all_tools
@@ -65,6 +67,18 @@ def _is_transport_closed(exc):
     except ImportError:
         pass
     return False
+
+
+# Runners that stop() has told to end their server. It may give up waiting for them.
+_stopping: "weakref.WeakSet" = weakref.WeakSet()
+
+
+@atexit.register
+def _finish_stopping():
+    """Let them finish: daemon threads die at exit and would leave the server running."""
+    deadline = time.monotonic() + 5
+    for runner in list(_stopping):
+        runner.join(max(0, deadline - time.monotonic()))
 
 
 class MCPToolRunner(threading.Thread):
@@ -457,6 +471,7 @@ class MCPToolRunner(threading.Thread):
         if timeout is None:
             timeout = getattr(self, "timeout", 60)
         if self.is_alive():
+            _stopping.add(self)
             self.join(timeout=timeout)
 
 class MCP:
@@ -1455,14 +1470,15 @@ class MCP:
         Returns:
             dict or list: OpenAI-compatible tool definition(s)
         """
-        if self.is_sse and hasattr(self, 'sse_client') and self.sse_client.tools:
-            # Return all tools from SSE client
-            return self._apply_prefix_to_openai_tools(self._permitted_openai_tools(self.sse_client.to_openai_tools()))
-        
-        if self.is_http_stream and hasattr(self, 'http_stream_client') and self.http_stream_client.tools:
-            # Return all tools from HTTP Stream client
-            return self._apply_prefix_to_openai_tools(self._permitted_openai_tools(self.http_stream_client.to_openai_tools()))
-            
+        for remote, name in (
+            (self.is_sse, "sse_client"),
+            (self.is_http_stream, "http_stream_client"),
+            (getattr(self, "is_websocket", False), "websocket_client"),
+        ):
+            client = getattr(self, name, None) if remote else None
+            if client is not None and client.tools:
+                return self._apply_prefix_to_openai_tools(self._permitted_openai_tools(client.to_openai_tools()))
+
         # Synthetic resource/prompt tools (if the server advertises them) are
         # captured up front so resource-only servers still expose something.
         synthetic_tools = self._synthetic_resource_openai_tools()

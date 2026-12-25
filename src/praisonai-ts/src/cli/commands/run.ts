@@ -42,7 +42,7 @@ function readAgentFile(file: string) {
 }
 
 export async function execute(args: string[], options: RunOptions): Promise<void> {
-  const task = args[0];
+  const task = args.join(' ');
   
   if (!task) {
     if (options.json || options.output === 'json') {
@@ -77,7 +77,7 @@ export async function execute(args: string[], options: RunOptions): Promise<void
       ...(file ? file.texts : { instructions: 'You are a helpful AI assistant.' }),
       llm: config.model,
       ...extras?.config,
-      verbose: config.verbose
+      verbose: config.verbose && outputFormat !== 'json'
     });
     if (conversation.history.length > 0) agent.setHistory(conversation.history);
 

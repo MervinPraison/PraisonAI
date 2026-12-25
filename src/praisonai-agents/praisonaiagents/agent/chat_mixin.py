@@ -7420,9 +7420,25 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             _note_stopped_turn(self, _stream_cancel_token)
             reason = getattr(_stream_cancel_token, "reason", None) or "cancelled before LLM call"
             raise InterruptedError(f"Agent stream cancelled: {reason}")
+        # An empty tools= list inherits the agent's tools.
+        tools = kwargs.get('tools')
+        if isinstance(tools, list) and not tools:
+            tools = None
+        tool_param = self.tools if tools is None else tools
         # Once the caller sees text or a local tool starts, replay is unsafe.
         _yielded_text = False
         _tools_ran = False
+
+        def _run_stream_tool(executor, *args, **tool_kwargs):
+            """Run one tool of this stream, looking it up in this turn's tools as chat() does."""
+            nonlocal _tools_ran
+            _tools_ran = True
+            scope_token = self._enter_turn_tool_scope(tools)
+            try:
+                return _run_in_turn(self, _stream_cancel_token, executor, *args, **tool_kwargs)
+            finally:
+                self._exit_turn_tool_scope(scope_token)
+
         _round_open = False  # a round's calls have run without all their replies stored
         _own_prompt = None  # the user message this stream added to the history
         _prompt_stored = False  # that message is also in the session store
@@ -7460,13 +7476,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
             # For custom LLM path, use the new get_response_stream generator
             if self._using_custom_llm:
-                # Handle tools properly
-                tools = kwargs.get('tools', self.tools)
-                if tools is None or (isinstance(tools, list) and len(tools) == 0):
-                    tool_param = self.tools
-                else:
-                    tool_param = tools
-                
                 # Convert MCP tools if needed
                 if tool_param is not None:
                     from .tool_execution import _loaded_mcp_class
@@ -7528,9 +7537,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                     @wraps(tool_executor)
                     def execute_stream_tool(*args, **tool_kwargs):
-                        nonlocal _tools_ran
-                        _tools_ran = True
-                        return _run_in_turn(self, _stream_cancel_token, tool_executor, *args, **tool_kwargs)
+                        return _run_stream_tool(tool_executor, *args, **tool_kwargs)
 
                     from ..hooks import HookEvent as _HookEvent
                     stream_tools = tool_param
@@ -7678,13 +7685,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     
             else:
                 # For OpenAI-style models, implement proper streaming without display
-                # Handle tools properly
-                tools = kwargs.get('tools', self.tools)
-                if tools is None or (isinstance(tools, list) and len(tools) == 0):
-                    tool_param = self.tools
-                else:
-                    tool_param = tools
-                
                 # Build messages using the helper method
                 model_prompt = self._apply_prompt_templates(actual_prompt)
                 messages, original_prompt = self._build_messages(model_prompt, kwargs.get('temperature', 1.0),
@@ -8078,10 +8078,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                         )
                                         _check_chat_cancelled(_stream_cancel_token)
                                         _tool_started = time_module.perf_counter()
-                                        _tools_ran = True
                                         try:
-                                            tool_result = _run_in_turn(
-                                                self, _stream_cancel_token, executor,
+                                            tool_result = _run_stream_tool(
+                                                executor,
                                                 tool_call['function']['name'],
                                                 parsed_args,
                                                 tool_call_id=tool_call.get('id'),

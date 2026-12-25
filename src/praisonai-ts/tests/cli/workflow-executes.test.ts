@@ -193,6 +193,14 @@ steps:
     expect(startMock.mock.calls.map(([prompt]) => prompt)).toEqual(['first', 'ok\n\none\ntwo']);
   });
 
+  it('means the declared dependency with previous_output and result', async () => {
+    startMock.mockResolvedValueOnce('A-out').mockResolvedValueOnce('B-out').mockResolvedValue('ok');
+    const code = await run(writeWorkflow('steps:\n  - name: a\n    task: first\n  - name: b\n    task: second\n'
+      + '  - name: c\n    task: "about {{previous_output}} and {{result}}"\n    depends_on: [a]\n    condition: "{{previous_output}} == A-out"\n'));
+    expect(code).toBe(0);
+    expect(startMock.mock.calls[2][0]).toContain('about A-out and A-out');
+  });
+
   it('rejects a dependency on a step that is not there', async () => {
     const code = await run(writeWorkflow('steps:\n  - name: a\n    task: first\n    depends_on: [b]\n'));
     expect(code).not.toBe(0);

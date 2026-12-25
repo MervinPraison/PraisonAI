@@ -13,7 +13,7 @@ import * as pretty from '../output/pretty';
 import { ERROR_CODES } from '../output/errors';
 import { printCommandHelp } from '../output/help';
 import { FALLBACK_DEFAULT_MODEL } from '../../llm/default-model';
-import { nameAModel, whyNoChat } from '../runtime/provider-check';
+import { nameAModel, OWN_SERVER, OWN_SERVER_ADDRESS, serverAddress, whyNoChat } from '../runtime/provider-check';
 import { nodeRequire } from '../../utils/node-require';
 import { resolveConfig } from '../config/resolve';
 
@@ -27,6 +27,7 @@ export interface LLMOptions {
   stream?: boolean;
   timeout?: number;
   provider?: string;
+  'base-url'?: string;
   schema?: string;
   tool?: string;
 }
@@ -120,12 +121,13 @@ async function providersCommand(args: string[], options: LLMOptions, outputForma
     const providerDetails = providers.map((id: string) => {
       const info = AISDK_PROVIDERS[id as keyof typeof AISDK_PROVIDERS];
       const hasApiKey = validateProviderApiKey(id);
+      const noAddress = id === OWN_SERVER && !serverAddress(id);
       return {
         id,
         package: info?.package || 'custom',
         envKey: info?.envKey || 'N/A',
         hasApiKey,
-        status: hasApiKey ? 'ready' : 'missing_key'
+        status: noAddress ? 'missing_base_url' : hasApiKey ? 'ready' : 'missing_key'
       };
     });
 
@@ -149,8 +151,8 @@ async function providersCommand(args: string[], options: LLMOptions, outputForma
       await pretty.plain('  Available Providers:');
 
       for (const p of providerDetails) {
-        const status = p.hasApiKey ? '✅' : '⚠️';
-        const keyInfo = p.hasApiKey ? '🔑' : `Missing ${p.envKey}`;
+        const status = p.status === 'ready' ? '✅' : '⚠️';
+        const keyInfo = p.status === 'ready' ? '🔑' : `Missing ${p.status === 'missing_base_url' ? OWN_SERVER_ADDRESS : p.envKey}`;
         await pretty.plain(`    ${status} ${p.id.padEnd(20)} ${keyInfo}`);
 
         if (options.verbose) {
@@ -248,6 +250,7 @@ async function testCommand(args: string[], options: LLMOptions, outputFormat: st
     const backend = createAISDKBackend(modelString, {
       timeout: options.timeout || 30000,
       maxRetries: 0, // No retries for test
+      ...(options['base-url'] ? { providers: { [provider]: { baseURL: options['base-url'] } } } : {}),
     });
 
     const result = await backend.generateText({
@@ -255,7 +258,6 @@ async function testCommand(args: string[], options: LLMOptions, outputFormat: st
         { role: 'user', content: 'Say "OK" and nothing else.' }
       ],
       maxTokens: 512,
-      temperature: 0,
     });
 
     const duration = Date.now() - startTime;
@@ -307,7 +309,7 @@ async function validateCommand(args: string[], options: LLMOptions, outputFormat
       isAISDKAvailable
     } = await import('../../llm/providers/ai-sdk');
 
-    const { getInstallHint, getProviderEnvKey, getProviderKeyVariables } = await import('../../llm/providers/ai-sdk/provider-map');
+    const { getInstallHint, getProviderEnvKey, getProviderKeyVariables, resolveProviderAlias, usesCloudSignIn } = await import('../../llm/providers/ai-sdk/provider-map');
 
     const checks: Array<{ name: string; passed: boolean; message: string }> = [];
 
@@ -351,8 +353,13 @@ async function validateCommand(args: string[], options: LLMOptions, outputFormat
       checks.push({
         name: 'API Key',
         passed: hasApiKey,
-        message: !hasApiKey ? `${getProviderEnvKey(providerId)} is not set` : set ? `${set} is set` : 'No key is needed'
+        message: !hasApiKey ? `${getProviderEnvKey(providerId)} is not set` : set ? `${set} is set`
+          : usesCloudSignIn(providerId) ? 'The sign-in of your cloud is used' : 'No key is needed'
       });
+      if (resolveProviderAlias(providerId) === OWN_SERVER) {
+        const address = serverAddress(OWN_SERVER);
+        checks.push({ name: 'Server Address', passed: !!address, message: address ?? `${OWN_SERVER_ADDRESS} is not set` });
+      }
     }
 
     const allPassed = checks.every(c => c.passed);

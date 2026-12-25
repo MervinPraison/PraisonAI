@@ -37,7 +37,7 @@ class MockWebSocket extends EventEmitter {
   }
 }
 
-jest.mock('ws', () => ({ __esModule: true, default: MockWebSocket }), { virtual: true });
+jest.mock('ws', () => ({ __esModule: true, default: MockWebSocket }));
 
 describe('MCP tools/list pagination', () => {
   beforeEach(() => {

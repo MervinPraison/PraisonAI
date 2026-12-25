@@ -17,14 +17,14 @@ import { streamRun } from '../utils/event-stream';
 import { expectAbort } from '../utils/log-once';
 import type { FlowEvent, FlowHistoryEntry, FlowHooks, FlowResult } from './flow-run';
 import type { WorkflowGraph } from './flow-graph';
-import { agentStepPrompt, flowVariables, inputPrompt, textOf, withChoice, withItem } from './step-prompt';
+import { agentStepPrompt, flowCondition, inputPrompt, textOf, withChoice, withItem } from './step-prompt';
 import { Repeat, type RepeatConfig } from './repeat';
 import { tracedStep } from './step-trace';
 import { traced } from '../trace/active';
 import {
   If, Parallel, Route, Include,
   MAX_NESTING_DEPTH,
-  WorkflowStepError, NestingDepthError, evaluateWorkflowCondition, substituteWorkflowVariables,
+  WorkflowStepError, NestingDepthError, substituteWorkflowVariables,
   getRecipeResolver, isControlFlowPattern,
   type FlowStep, type AgentLikeStep, type IncludableWorkflow, type ParallelBranchError, type ParallelOnFailure,
 } from './patterns';
@@ -141,7 +141,8 @@ export interface StepRoutingConfig {
 export interface TaskConfig<TInput = any, TOutput = any> {
   name: string;
   execute: StepFunction<TInput, TOutput>;
-  condition?: (context: WorkflowContext) => boolean;
+  /** `false` skips the step. `input` is what the step would be given. */
+  condition?: (context: WorkflowContext, input?: any) => boolean;
   /** What a failure does once `maxRetries` is used up: `skip` goes on with the next step. `fail` does not retry. */
   onError?: 'fail' | 'skip' | 'retry';
   maxRetries?: number;
@@ -160,7 +161,7 @@ export class Task<TInput = any, TOutput = any> {
   readonly id: string;
   readonly name: string;
   readonly execute: StepFunction<TInput, TOutput>;
-  readonly condition?: (context: WorkflowContext) => boolean;
+  readonly condition?: (context: WorkflowContext, input?: any) => boolean;
   readonly onError: 'fail' | 'skip' | 'retry';
   readonly maxRetries: number;
   readonly timeout?: number;
@@ -286,7 +287,7 @@ export class Task<TInput = any, TOutput = any> {
     const startedAt = Date.now();
 
     // Check condition
-    if (this.condition && !this.condition(context)) {
+    if (this.condition && !this.condition(context, input)) {
       return {
         stepId: this.id,
         stepName: this.name,
@@ -955,14 +956,6 @@ export class AgentFlow<TInput = any, TOutput = any> {
     throw new Error(`Unsupported workflow step at index ${index}: ${describeStep(step)}`);
   }
 
-  /** Variables visible to `If` conditions: step outputs by name, then metadata, then the specials. */
-  private conditionVariables(context: WorkflowContext, previousOutput: any, state: RunState): Record<string, any> {
-    const variables = flowVariables(context);
-    variables['previous_output'] = previousOutput;
-    variables['input'] = state.originalInput;
-    return variables;
-  }
-
   /** Python: _execute_route */
   private async executeRoute(
     route: Route,
@@ -985,9 +978,7 @@ export class AgentFlow<TInput = any, TOutput = any> {
     depth: number,
     state: RunState
   ): Promise<NestedStepResult> {
-    const variables = this.conditionVariables(context, previousOutput, state);
-    const conditionResult = evaluateWorkflowCondition(ifStep.condition, variables, previousOutput);
-    const branch = conditionResult ? ifStep.thenSteps : ifStep.elseSteps;
+    const branch = flowCondition(ifStep.condition, context, previousOutput) ? ifStep.thenSteps : ifStep.elseSteps;
     const run = () => this.executeSequence(branch, previousOutput, context, depth + 1, state);
     return /previous_output/.test(ifStep.condition) ? withChoice(previousOutput, context, run) : run();
   }

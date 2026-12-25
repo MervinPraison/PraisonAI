@@ -7,7 +7,9 @@
 import { AISDKModelProvider } from '../llm/providers/ai-sdk/model-object';
 import { isAISDKModelObject, type AISDKModelObject } from '../llm/providers/ai-sdk/model-object-types';
 import type { GenerateTextOptions, LLMProvider } from '../llm/providers/types';
+import { redactText } from '../observability/redact';
 import { isSchemaObject, toJsonSchema } from '../schema/to-json-schema';
+import { randomUUID } from '../utils/uuid';
 
 export interface Middleware {
   /** Middleware name */
@@ -22,6 +24,8 @@ export interface Middleware {
 
 export interface MiddlewareRequest {
   model: string;
+  /** The provider and the address the request goes to. Set by `wrapModel()`. */
+  server?: string;
   prompt?: string;
   messages?: any[];
   system?: string;
@@ -61,14 +65,15 @@ const responseCache = new Map<string, { response: any; timestamp: number }>();
  * Create a caching middleware: the same request gets the same answer for `ttl` seconds.
  *
  * Without a `keyGenerator` the key is the whole request as text, so that every message,
- * setting and tool counts; `apiKey` and `headers` are left out. A request that has no
+ * setting, tool and server counts; `apiKey` and `headers` are left out. A request that has no
  * complete text form, one with a `Blob` for example, is not cached.
  * 
  * @example
  * ```typescript
  * const cachingMiddleware = createCachingMiddleware({
  *   ttl: 3600, // 1 hour
- *   keyGenerator: (request) => `${request.model}:${request.prompt}`
+ *   // `wrapModel()` sets `messages`, your own `applyMiddleware()` calls often `prompt`.
+ *   keyGenerator: ({ model, prompt, messages }) => JSON.stringify([model, prompt, messages])
  * });
  * ```
  */
@@ -164,6 +169,30 @@ export function createLoggingMiddleware(options?: {
   };
 }
 
+/** What `serverOf` found, so that a model keeps its server when it is wrapped or copied. */
+const servers = new WeakMap<object, string>();
+
+/**
+ * The provider of a model object and the address it asks. When the address
+ * cannot be read from it, a name that no other model has.
+ */
+function serverOf(model: any): string {
+  const known = servers.get(model);
+  if (known) return known;
+  let address: unknown;
+  try {
+    // The providers of this package, then those of `@ai-sdk/...` packages.
+    const { client, baseUrl, config } = model;
+    address = client?.baseURL ?? baseUrl ?? config?.baseURL ?? config?.baseUrl ?? config?.url?.({ path: '', modelId: model.modelId });
+    if (typeof address === 'function') address = address();
+  } catch {
+    // Not one of them.
+  }
+  const server = `${model.providerId ?? model.provider} ${typeof address === 'string' && address ? redactText(address) : randomUUID()}`;
+  servers.set(model, server);
+  return server;
+}
+
 /**
  * Put middleware around every request of a model object: one of `praisonai/openai`,
  * `/anthropic` and so on, or of an `@ai-sdk/...` package. The result is for the `llm`
@@ -187,14 +216,15 @@ export function wrapModel(model: LLMProvider | AISDKModelObject, middlewares: Mi
   if (typeof provider?.generateText !== 'function') {
     throw new TypeError('wrapModel() needs a model object, such as openai("gpt-6-luna") from "praisonai/openai", not a model name.');
   }
+  const server = serverOf(model);
   const run = <T>(options: object, call: (request: any) => Promise<T>): Promise<T> => applyMiddleware(
     middlewares,
-    { ...options, model: provider.modelId },
-    ({ model: _, ...request }) => call(request) as Promise<MiddlewareResponse>,
+    { ...options, model: provider.modelId, server },
+    ({ model: _, server: __, ...request }) => call(request) as Promise<MiddlewareResponse>,
   ) as Promise<T>;
   const generateText = (options: GenerateTextOptions) => run(options, (request) => provider.generateText(request));
 
-  return {
+  const wrapped: LLMProvider = {
     providerId: provider.providerId,
     modelId: provider.modelId,
     generateText,
@@ -208,9 +238,17 @@ export function wrapModel(model: LLMProvider | AISDKModelObject, middlewares: Mi
       })();
     },
     ...(provider.withMaxRetries
-      ? { withMaxRetries: (retries: number) => wrapModel(provider.withMaxRetries!(retries), middlewares) }
+      ? {
+        withMaxRetries: (retries: number) => {
+          const copy = provider.withMaxRetries!(retries);
+          servers.set(copy, server);
+          return wrapModel(copy, middlewares);
+        },
+      }
       : {}),
   };
+  servers.set(wrapped, server);
+  return wrapped;
 }
 
 /**

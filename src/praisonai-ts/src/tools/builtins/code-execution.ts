@@ -8,7 +8,7 @@
 import { isMissingPackage } from '../../utils/optional-import';
 
 import type { ToolMetadata, PraisonTool, ToolExecutionContext } from '../registry/types';
-import { MissingDependencyError, MissingEnvVarError } from '../registry/types';
+import { MissingDependencyError, MissingEnvVarError, missingEnv } from '../registry/types';
 
 export const CODE_EXECUTION_METADATA: ToolMetadata = {
   id: 'code-execution',
@@ -17,6 +17,7 @@ export const CODE_EXECUTION_METADATA: ToolMetadata = {
   tags: ['sandbox', 'code', 'python', 'execution'],
   requiredEnv: [], // VERCEL_OIDC_TOKEN is auto-provided in Vercel, or use alternative auth
   optionalEnv: ['VERCEL_OIDC_TOKEN', 'VERCEL_TOKEN', 'VERCEL_TEAM_ID', 'VERCEL_PROJECT_ID'],
+  loginEnv: [['VERCEL_OIDC_TOKEN'], ['VERCEL_TOKEN', 'VERCEL_TEAM_ID', 'VERCEL_PROJECT_ID']],
   install: {
     npm: 'npm install @vercel/sandbox',
     pnpm: 'pnpm add @vercel/sandbox',
@@ -58,7 +59,7 @@ export interface CodeExecutionOutput {
 
 /** Whether Vercel's credentials are set: its own token, or a token with team and project. */
 export function hasSandboxCredentials(env: NodeJS.ProcessEnv = process.env): boolean {
-  return Boolean(env.VERCEL_OIDC_TOKEN || (env.VERCEL_TOKEN && env.VERCEL_TEAM_ID && env.VERCEL_PROJECT_ID));
+  return missingEnv(CODE_EXECUTION_METADATA, env).length === 0;
 }
 
 const cut = (text: string) => (text.length > 100_000 ? `${text.slice(0, 100_000)}\n... [cut, ${text.length} characters]` : text);

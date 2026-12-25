@@ -117,7 +117,7 @@ async function newBrowser(): Promise<BrowserClient> {
 }
 
 /** One browser for each conversation, so that a click finds the page that was opened before. */
-const browsers = new Map<string, { client: BrowserClient; timer?: ReturnType<typeof setTimeout> }>();
+const browsers = new Map<string, { client: BrowserClient; opener: object; timer?: ReturnType<typeof setTimeout> }>();
 
 async function closeBrowser(key: string): Promise<void> {
   const open = browsers.get(key);
@@ -129,17 +129,18 @@ async function closeBrowser(key: string): Promise<void> {
 async function useBrowser(
   context: ToolExecutionContext | undefined,
   config: BrowserConfig | undefined,
-  opens: boolean,
   act: (browser: BrowserClient) => Promise<void>,
+  /** The tool that may open a browser, and closes it with its `close()`. */
+  opener?: object,
 ): Promise<BrowserResult> {
   // An Agent gives its name and session.
   const { agentName, sessionId } = (context ?? {}) as { agentName?: string; sessionId?: string };
   const key = JSON.stringify([agentName ?? context?.agentId, sessionId ?? context?.runId]);
   const isNew = !browsers.has(key);
   if (isNew) {
-    if (!opens) return { success: false, error: 'No page is open. Open one with bedrockBrowserNavigate first.' };
+    if (!opener) return { success: false, error: 'No page is open. Open one with bedrockBrowserNavigate first.' };
     const client = await newBrowser();
-    if (!browsers.has(key)) browsers.set(key, { client });
+    if (!browsers.has(key)) browsers.set(key, { client, opener });
   }
   const open = browsers.get(key)!;
   clearTimeout(open.timer);
@@ -194,10 +195,11 @@ export function bedrockCodeInterpreter(config?: CodeInterpreterConfig): PraisonT
 }
 
 /**
- * Create a Bedrock Browser Navigate tool
+ * Create a Bedrock Browser Navigate tool. Its `close()` closes the browsers it
+ * opened: until then, or until `timeout`, they keep the program running.
  */
 export function bedrockBrowserNavigate(config?: BrowserConfig): PraisonTool<BrowserNavigateInput, BrowserResult> {
-  return {
+  const tool: PraisonTool<BrowserNavigateInput, BrowserResult> = {
     name: 'bedrockBrowserNavigate',
     parallel: false,
     description: 'Navigate to a URL using cloud-based browser automation.',
@@ -211,8 +213,13 @@ export function bedrockBrowserNavigate(config?: BrowserConfig): PraisonTool<Brow
       },
       required: ['url'],
     },
-    execute: (input, context) => useBrowser(context, config, true, (browser) => browser.navigate({ url: input.url })),
+    execute: (input, context) => useBrowser(context, config, (browser) => browser.navigate({ url: input.url }), tool),
+    close: async () => {
+      const own = [...browsers].filter(([, { opener }]) => opener === tool);
+      await Promise.all(own.map(([key]) => closeBrowser(key)));
+    },
   };
+  return tool;
 }
 
 /**
@@ -233,7 +240,7 @@ export function bedrockBrowserClick(config?: BrowserConfig): PraisonTool<Browser
       },
       required: ['selector'],
     },
-    execute: (input, context) => useBrowser(context, config, false, (browser) => browser.click({ selector: input.selector })),
+    execute: (input, context) => useBrowser(context, config, (browser) => browser.click({ selector: input.selector })),
   };
 }
 
@@ -259,7 +266,7 @@ export function bedrockBrowserFill(config?: BrowserConfig): PraisonTool<BrowserF
       },
       required: ['selector', 'value'],
     },
-    execute: (input, context) => useBrowser(context, config, false, (browser) => browser.fill({ selector: input.selector, value: input.value })),
+    execute: (input, context) => useBrowser(context, config, (browser) => browser.fill({ selector: input.selector, value: input.value })),
   };
 }
 

@@ -21,7 +21,7 @@ describe('toSDKPrompt', () => {
     const user = { role: 'user', content: 'Hi' };
     const system = [{ role: 'system', content: 'Be brief' }, marked];
     expect(toSDKPrompt('Be brief', [marked, user], ai6)).toEqual({ system, messages: [user] });
-    expect(toSDKPrompt('Be brief', [marked, user], ai5)).toEqual({ messages: [...system, user] });
+    expect(toSDKPrompt('Be brief', [marked, user], ai5)).toEqual({ messages: [...system, user], allowSystemInMessages: true });
     expect(toSDKPrompt('Be brief', [{ role: 'system', content: 'Be kind' }, user], ai5))
       .toEqual({ system: 'Be brief\n\nBe kind', messages: [user] });
   });

@@ -13,7 +13,7 @@
 import { getRegistry } from '../../tools/decorator';
 import { getToolsRegistry } from '../../tools/registry/registry';
 import { getAllBuiltinMetadata } from '../../tools/builtins';
-import type { ToolMetadata, ToolParameterSchema } from '../../tools/registry/types';
+import { missingEnv as missingEnvOf, type ToolMetadata, type ToolParameterSchema } from '../../tools/registry/types';
 import { outputJson, formatSuccess, formatError } from '../output/json';
 import * as pretty from '../output/pretty';
 import { nodeRequire } from '../../utils/node-require';
@@ -180,6 +180,7 @@ async function toolInfo(args: string[], options: ToolsOptions, outputFormat: str
         tags: metadata.tags,
         packageName: packageOf(metadata),
         requiredEnv: metadata.requiredEnv,
+        ...(metadata.loginEnv && { loginEnv: metadata.loginEnv }),
         optionalEnv: metadata.optionalEnv,
         install: packageOf(metadata) && metadata.install,
         ...(service && { tools: service.tools }),
@@ -206,12 +207,13 @@ async function toolInfo(args: string[], options: ToolsOptions, outputFormat: str
       
       await pretty.newline();
       await pretty.plain('Required Environment Variables:');
+      if (metadata.loginEnv) await pretty.plain(`  One of: ${metadata.loginEnv.map((names) => names.join(' + ')).join(' or ')}`);
       if (metadata.requiredEnv.length > 0) {
         for (const env of metadata.requiredEnv) {
           const isSet = !!process.env[env];
           await pretty.plain(`  ${isSet ? '✓' : '✗'} ${env}`);
         }
-      } else {
+      } else if (!metadata.loginEnv) {
         await pretty.dim('  None');
       }
       
@@ -262,7 +264,7 @@ async function toolDoctor(options: ToolsOptions, outputFormat: string): Promise<
 
   for (const meta of builtinMetadata) {
     // Check env vars
-    const missingEnv = meta.requiredEnv.filter(env => !process.env[env]);
+    const missingEnv = missingEnvOf(meta);
     
     const packageName = packageOf(meta);
     const installed = packageName === null || isInstalled(packageName);
@@ -376,7 +378,6 @@ const agent = new Agent({
   tools: [
     tools.guard(),   // Check for prompt injection
     tools.redact(),  // Remove PII
-    tools.verify(),  // Verify claims
   ],
 });
 
@@ -513,22 +514,28 @@ async function toolTest(args: string[], options: ToolsOptions, outputFormat: str
   }
 
   // Check dependencies
-  const missingEnv = metadata.requiredEnv.filter(env => !process.env[env]);
-  
-  if (missingEnv.length > 0 && !options.live) {
+  const missingEnv = missingEnvOf(metadata);
+  const packageName = packageOf(metadata);
+  // A saved tool was loaded above.
+  const install = saved || !packageName || isInstalled(packageName) ? undefined : metadata.install.npm;
+  const lacks = [...(install ? ['package'] : []), ...(missingEnv.length > 0 ? ['env vars'] : [])].join(' and ');
+
+  if (lacks && !options.live) {
     if (outputFormat === 'json') {
       outputJson(formatSuccess({
         toolId,
         status: 'dry_run',
-        message: 'Dry run completed. Missing env vars for live test.',
+        message: `Dry run completed. Missing ${lacks} for live test.`,
         missingEnv,
+        ...(install && { missingPackage: packageName, install }),
       }));
     } else {
       await pretty.info(`Dry run for ${toolId}:`);
       await pretty.plain(`  Tool ID: ${metadata.id}`);
-      await pretty.plain(`  Package: ${packageOf(metadata) ?? 'none needed'}`);
-      await pretty.warn(`  Missing env vars: ${missingEnv.join(', ')}`);
-      await pretty.dim('\nUse --live flag to run actual test (requires env vars)');
+      await pretty.plain(`  Package: ${packageName ?? 'none needed'}`);
+      if (install) await pretty.warn(`  Package not installed: ${install}`);
+      if (missingEnv.length > 0) await pretty.warn(`  Missing env vars: ${missingEnv.join(', ')}`);
+      await pretty.dim(`\nUse --live flag to run actual test (requires the ${lacks})`);
     }
     return;
   }
@@ -546,7 +553,10 @@ async function toolTest(args: string[], options: ToolsOptions, outputFormat: str
     try {
       const tool = registry.create(toolId);
       if (outputFormat !== 'json') await pretty.info(`Live test for ${toolId}...`);
-      const result = await tool.execute(sampleInput(tool.parameters));
+      const result = await tool.execute(sampleInput(tool.parameters)).finally(() => tool.close?.());
+      // Some tools answer with their error, so that a model can read it.
+      const { success, error, stderr } = (result ?? {}) as { success?: boolean; error?: string; stderr?: string };
+      if (success === false) throw new Error(error || stderr || 'the tool answered with success: false');
       
       if (outputFormat === 'json') {
         outputJson(formatSuccess({
@@ -580,7 +590,7 @@ async function toolTest(args: string[], options: ToolsOptions, outputFormat: str
       }));
     } else {
       await pretty.info(`Dry run for ${toolId}: OK`);
-      await pretty.plain(`  Tool is registered and ready`);
+      await pretty.plain(`  What it needs is in place, as far as can be told without a request`);
       await pretty.dim('\nUse --live flag to run actual API test');
     }
   }

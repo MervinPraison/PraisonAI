@@ -79,6 +79,26 @@ describe('Repeat', () => {
     expect((await repeat([add('a'), add('b')], { maxIterations: 1 }).run('x')).result).toBe('xab');
   });
 
+  it('lets a task name the answer of an earlier task, also outside a flow', async () => {
+    const seen: string[] = [];
+    const answer = async (prompt: string) => { seen.push(prompt); return `answer ${seen.length}`; };
+    const agent = { name: 'a', chat: answer, start: answer } as any;
+    await repeat([
+      new Task({ name: 'one', description: 'Write', agent, outputVariable: 'draft' } as any), new Task({ name: 'two', description: 'Check {{draft}}', agent } as any),
+    ] as any, { maxIterations: 1 }).run('x');
+    expect(seen[1]).toContain('Check answer 1');
+  });
+
+  it('shows `until` what the tasks stored, also outside a flow', async () => {
+    let round = 0;
+    const answer = async () => (++round === 2 ? 'yes' : 'no');
+    const agent = { name: 'a', chat: answer, start: answer } as any;
+    const ran = await repeat(new Task({ name: 'check', description: 'Check', agent, outputVariable: 'done' } as any) as any, {
+      maxIterations: 5, until: ({ workflowContext }) => workflowContext?.get('done') === 'yes',
+    }).run('x');
+    expect(ran).toMatchObject({ count: 2, conditionMet: true });
+  });
+
   it('waits `delayMs` between rounds in a flow, not after the last', async () => {
     const at: number[] = [];
     const start = Date.now();

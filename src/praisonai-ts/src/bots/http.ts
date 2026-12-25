@@ -36,12 +36,12 @@ export type WebhookHandler = (request: Request, context?: WebhookContext) => Pro
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 
 /** The raw body, which signatures are made over, or null when it is too large. */
-export async function readRawBody(req: IncomingMessage): Promise<string | null> {
+export async function readRawBody(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<string | null> {
   const parts: Buffer[] = [];
   let size = 0;
   for await (const part of req) {
     size += (part as Buffer).length;
-    if (size > MAX_BODY_BYTES) return null;
+    if (size > maxBytes) return null;
     parts.push(part as Buffer);
   }
   return Buffer.concat(parts).toString('utf8');

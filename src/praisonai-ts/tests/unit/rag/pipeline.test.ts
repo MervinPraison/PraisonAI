@@ -113,6 +113,16 @@ describe('RAG', () => {
     expect((await rag.getCitations('refunds five days', { rerank: false }))[0].text).toBe('refunds');
   });
 
+  it('compares minScore with the score of the search, not with that of the reranker', async () => {
+    const knowledge = new Knowledge({ rerankerInstance: { name: 'low', rerank: async (_q: string, docs: any[]) => docs.map(({ id, content }) => ({ id, content, score: 0.01 })) } as any });
+    await knowledge.store('Refunds take 5 days');
+    await knowledge.store('Parking is free');
+    const lowest = (await knowledge.search('refunds', { rerank: false })).results[0].score;
+    const texts = async (minScore: number) => (await new RAG({ knowledge, config: { rerank: true, minScore } }).getCitations('refunds')).map((c) => c.text);
+    expect(await texts(lowest)).toEqual(['Refunds take 5 days']);
+    expect(await texts(lowest + 1)).toEqual([]);
+  });
+
   it('keeps the order of the search when the reranker fails', async () => {
     const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
     const reranker = { name: 'broken', rerank: async () => { throw new Error('down'); } };
@@ -203,6 +213,33 @@ describe('an agent with knowledge', () => {
     const vectorStore = { provider: 'sqlite', dbPath: path.join(folder, 'k.db') };
     await agentWith({ sources: [path.join(folder, 'docs')], vectorStore }).retrieve('refunds');
     expect((await agentWith({ vectorStore }).retrieve('refunds')).citations.map((c) => c.text)).toEqual(['Refunds take 5 days.']);
+  });
+
+  it("takes Python's names of the settings, and names a setting that nothing reads", async () => {
+    const db = path.join(folder, 'k.db');
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const silent = process.env.PRAISONAI_PARITY_SILENT;
+    delete process.env.PRAISONAI_PARITY_SILENT;
+    try {
+      await agentWith({ sources: ['Refunds take 5 days.', 'Refunds need a receipt.'], vector_store: { provider: 'sqlite', config: { db_path: db } } }).retrieve('refunds');
+      expect(warn).not.toHaveBeenCalled();
+      const again = agentWith({ vector_store: { provider: 'sqlite', config: { db_path: db } }, retrieval_k: 1, vectorstore: 'qdrant' });
+      expect((await again.retrieve('refunds')).citations).toHaveLength(1);
+      expect(warn.mock.calls.flat()).toEqual([expect.stringMatching(/knowledge: nothing reads vectorstore\. Valid fields: .*vectorStore/)]);
+    } finally {
+      if (silent !== undefined) process.env.PRAISONAI_PARITY_SILENT = silent;
+      warn.mockRestore();
+    }
+  });
+
+  it.each([{}, { embeddingProvider }, { vectorStore: createMemoryVectorStore(), embeddingProvider }])('keeps a text once that is in the list twice (%#)', async (settings) => {
+    const sources = ['Refunds take 5 days.', 'Parking is free.', 'Refunds take 5 days.'];
+    const { citations } = await agentWith({ sources, ...settings }).retrieve('refunds');
+    expect(citations.filter((c) => c.text === 'Refunds take 5 days.')).toHaveLength(1);
+    const agent = agentWith({ sources, ...settings });
+    await agent.retrieve('refunds');
+    const store: any = agent.getKnowledge();
+    expect('size' in store ? store.size : (await (await store.open()).agetAll()).results.length).toBe(2);
   });
 
   it('reranks what it found, and returns retrievalK texts', async () => {

@@ -1836,6 +1836,8 @@ class AgentTeam(SpawnAnnounceProtocol):
                     task_output = result
                 elif isinstance(result, str):
                     task_output.raw = result
+                elif result is not None:
+                    error = f"Guardrail returned {type(result).__name__}, expected text or a TaskOutput"
 
                 if task_output is not original_output or task_output.raw != original_raw:
                     if task.output_json or task.output_pydantic:

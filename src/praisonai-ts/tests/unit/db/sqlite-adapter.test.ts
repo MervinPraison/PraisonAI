@@ -591,7 +591,7 @@ describe('db() controls', () => {
       constructor() {
         throw new Error('Could not locate the bindings file. Tried:');
       }
-    }, { virtual: true });
+    });
     const file = tmpFile('missing-native-binding');
     const adapter = new SqliteDbAdapter({ filename: file, driver: 'better-sqlite3' });
 

@@ -111,7 +111,7 @@ export function toSDKPrompt(
   system: string | undefined,
   messages: readonly any[] | undefined,
   sdk: object
-): { system?: unknown; messages?: any[] } {
+): { system?: unknown; messages?: any[]; allowSystemInMessages?: true } {
   if (!messages) return { system };
   const systemMessages: any[] = system ? [{ role: 'system', content: system }] : [];
   const toolNames = new Map<string, string>();
@@ -144,7 +144,7 @@ export function toSDKPrompt(
   if (systemMessages.some(message => message.providerOptions)) {
     // ai 4 and 5, the versions with `convertToCoreMessages`, take only text as `system`.
     return 'convertToCoreMessages' in sdk
-      ? { messages: [...systemMessages, ...converted] }
+      ? { messages: [...systemMessages, ...converted], allowSystemInMessages: true }
       : { system: systemMessages, messages: converted };
   }
   return { system: systemMessages.map(message => message.content).join('\n\n'), messages: converted };

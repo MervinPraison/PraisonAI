@@ -5,7 +5,7 @@
  * Generates embeddings for text using embedding models.
  */
 
-import { getEmbeddingConfig } from '../embeddings';
+import { getEmbeddingConfig, mergeSettings } from '../embeddings';
 import { connectionOf, getEnv } from '../llm/openaiClientOptions';
 import type { EmbeddingOptions } from '../llm/embeddings';
 import { setHidden } from '../utils/hidden';
@@ -144,12 +144,9 @@ export class EmbeddingAgent {
   private embedOptions(own: EmbeddingOptions): EmbeddingOptions {
     const { dimensions, apiKey, apiBase, timeout } = this.embeddingConfig;
     const signals = [own.abortSignal, timeout ? AbortSignal.timeout(timeout * 1000) : undefined].filter((each) => each !== undefined);
+    const named = mergeSettings({ model: this.model, dimensions, apiKey: apiKey || undefined, baseUrl: apiBase || undefined }, own);
     return {
-      ...(this.model || own.model ? { model: this.model } : this.sharedSettings(Boolean(apiKey || apiBase || own.apiKey || own.baseUrl))),
-      ...(dimensions === undefined ? {} : { dimensions }),
-      ...(apiKey ? { apiKey } : {}),
-      ...(apiBase ? { baseUrl: apiBase } : {}),
-      ...own,
+      ...(named.model ? named : mergeSettings(this.sharedSettings(Boolean(named.apiKey || named.baseUrl)), named)),
       ...(signals.length > 0 ? { abortSignal: signals.length > 1 ? AbortSignal.any(signals) : signals[0] } : {}),
     };
   }
