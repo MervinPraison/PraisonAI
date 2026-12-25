@@ -156,13 +156,7 @@ pub enum ExpandStrategy {
 
 impl std::fmt::Display for ExpandStrategy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ExpandStrategy::Basic => write!(f, "basic"),
-            ExpandStrategy::Detailed => write!(f, "detailed"),
-            ExpandStrategy::Structured => write!(f, "structured"),
-            ExpandStrategy::Creative => write!(f, "creative"),
-            ExpandStrategy::Auto => write!(f, "auto"),
-        }
+        self.serialize(f)
     }
 }
 
@@ -495,15 +489,7 @@ pub enum RewriteStrategy {
 
 impl std::fmt::Display for RewriteStrategy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            RewriteStrategy::Basic => write!(f, "basic"),
-            RewriteStrategy::Hyde => write!(f, "hyde"),
-            RewriteStrategy::StepBack => write!(f, "step_back"),
-            RewriteStrategy::SubQueries => write!(f, "sub_queries"),
-            RewriteStrategy::MultiQuery => write!(f, "multi_query"),
-            RewriteStrategy::Contextual => write!(f, "contextual"),
-            RewriteStrategy::Auto => write!(f, "auto"),
-        }
+        self.serialize(f)
     }
 }
 
