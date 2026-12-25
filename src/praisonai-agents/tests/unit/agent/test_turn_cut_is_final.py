@@ -1035,3 +1035,47 @@ def test_wait_for_loses_nothing_on_an_older_python(loses):
             asyncio.run(main())
     else:
         assert asyncio.run(main()) == ("done", 1)
+
+
+@pytest.mark.parametrize("failing, counted", [(False, ["usage"]), (True, [])])
+def test_a_stream_that_outlives_its_turn_is_counted_and_closed(failing, counted):
+    """A caller such as the scheduler gives up on the turn, but still wants to know the cost."""
+    over, seen = [], []
+
+    class Stream:
+        chunks = [SimpleNamespace(usage=None), SimpleNamespace(usage=None), SimpleNamespace(usage="usage")]
+
+        def __init__(self):
+            self.closed = asyncio.Event()
+            self.left = list(self.chunks)
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if failing and len(self.left) == 1:
+                raise ConnectionError
+            if not self.left:
+                raise StopAsyncIteration
+            return self.left.pop(0)
+
+        async def aclose(self):
+            self.closed.set()
+
+    def check():
+        if over:
+            raise InterruptedError
+
+    async def main():
+        stream = Stream()
+        limited = turn_limit.LimitedStream(check, stream, lambda reply: seen.append(reply.usage))
+        await limited.__anext__()
+        over.append(1)
+        with pytest.raises(InterruptedError):
+            await limited.__anext__()
+        await asyncio.wait_for(stream.closed.wait(), 10)
+        await asyncio.sleep(0)  # the reply is handed over right after
+        await asyncio.sleep(0)
+
+    asyncio.run(main())
+    assert seen == counted
