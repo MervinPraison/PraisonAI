@@ -5,6 +5,15 @@ import pytest
 from praisonaiagents.session.title import generate_title, generate_title_async
 
 
+@pytest.fixture(autouse=True)
+def _model_is_down(monkeypatch):
+    """The title request is refused at once instead of being retried until its 10 s limit."""
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-local-fake")
+    monkeypatch.setenv("OPENAI_MAX_RETRIES", "0")
+    for name in ("OPENAI_BASE_URL", "OPENAI_API_BASE"):
+        monkeypatch.setenv(name, "http://127.0.0.1:9/v1")
+
+
 @pytest.mark.parametrize("max_length", [0, 1, 2, 3, 4, 60])
 @pytest.mark.parametrize("user_msg", ["", "?!.", "A long user request about debugging code"])
 @pytest.mark.asyncio

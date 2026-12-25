@@ -4,6 +4,8 @@ Test script to verify gateway session persistence and graceful drain functionali
 """
 
 import asyncio
+
+import pytest
 import sys
 import os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'src/praisonai'))
@@ -100,6 +102,7 @@ def test_session_deserialization_with_pending_messages():
     print("✓ Session deserialization test passed")
 
 
+@pytest.mark.usefixtures("skip_waits")
 async def test_graceful_drain():
     """Test graceful drain functionality."""
     print("Testing graceful drain on shutdown...")
@@ -140,6 +143,7 @@ async def test_graceful_drain():
     print("✓ Graceful drain test completed (would persist 2 active sessions)")
 
 
+@pytest.mark.usefixtures("skip_waits")
 async def test_stop_with_drain():
     """Test that stop() method calls drain."""
     print("Testing stop with drain timeout...")

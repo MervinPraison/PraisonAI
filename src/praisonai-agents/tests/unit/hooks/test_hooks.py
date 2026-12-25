@@ -902,7 +902,7 @@ class TestCommandHooks:
         registry = HookRegistry()
         registry.register_command(
             event=HookEvent.BEFORE_TOOL,
-            command="sleep 10",
+            command="sleep 1",
             timeout=0.1
         )
         

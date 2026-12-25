@@ -124,8 +124,8 @@ class ComputerRoutesTests(unittest.TestCase):
         server.DATA_DIR.mkdir(parents=True, exist_ok=True)
         computer_mod._MANAGERS.clear()
 
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
-        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.httpd = server.EngineServer(("127.0.0.1", 0), server.Handler)
+        threading.Thread(target=self.httpd.serve_forever, args=(0.01,), daemon=True).start()
         self.port = self.httpd.server_address[1]
         self.base = f"http://127.0.0.1:{self.port}"
 
@@ -294,7 +294,7 @@ class ComputerRoutesTests(unittest.TestCase):
 
     def test_doctor_returns_structured_hardware_ollama_and_sandbox_status(self):
         ollama_srv = ThreadingHTTPServer(("127.0.0.1", 0), _FakeOllamaHandler)
-        threading.Thread(target=ollama_srv.serve_forever, daemon=True).start()
+        threading.Thread(target=ollama_srv.serve_forever, args=(0.01,), daemon=True).start()
         try:
             os.environ["OLLAMA_HOST"] = f"http://127.0.0.1:{ollama_srv.server_address[1]}"
             with mock.patch.object(
@@ -436,7 +436,7 @@ class ComputerRoutesTests(unittest.TestCase):
     def test_ollama_pull_streams_progress_and_handles_offline_503(self):
         # 1) Mocked local Ollama pull stream -> 200 NDJSON with pct
         ollama_srv = ThreadingHTTPServer(("127.0.0.1", 0), _FakeOllamaHandler)
-        threading.Thread(target=ollama_srv.serve_forever, daemon=True).start()
+        threading.Thread(target=ollama_srv.serve_forever, args=(0.01,), daemon=True).start()
         try:
             os.environ["OLLAMA_HOST"] = f"http://127.0.0.1:{ollama_srv.server_address[1]}"
             status, raw, hdrs = self._call_raw(
@@ -1236,7 +1236,7 @@ class ComputerRoutesTests(unittest.TestCase):
     def test_provider_test_route_ollama_and_cloud_byok_with_ssrf_guards(self):
         # 1) Ollama reachable on loopback
         ollama_srv = ThreadingHTTPServer(("127.0.0.1", 0), _FakeOllamaHandler)
-        threading.Thread(target=ollama_srv.serve_forever, daemon=True).start()
+        threading.Thread(target=ollama_srv.serve_forever, args=(0.01,), daemon=True).start()
         try:
             loopback_url = f"http://127.0.0.1:{ollama_srv.server_address[1]}"
             st_ol, body_ol, _ = self._call_json(
@@ -1653,7 +1653,7 @@ class ComputerRoutesTests(unittest.TestCase):
                 self.end_headers()
 
         redir_srv = ThreadingHTTPServer(("127.0.0.1", 0), _RedirectingOllamaHandler)
-        threading.Thread(target=redir_srv.serve_forever, daemon=True).start()
+        threading.Thread(target=redir_srv.serve_forever, args=(0.01,), daemon=True).start()
         try:
             loopback_url = f"http://127.0.0.1:{redir_srv.server_address[1]}"
             os.environ["OLLAMA_HOST"] = loopback_url

@@ -122,8 +122,10 @@ def _nothing_left_behind(monkeypatch, tmp_path):
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))  # no settings of the developer
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(turn_lock, "_owners", type(turn_lock._owners)(), raising=False)
+    gc.freeze()  # collections in the test look only at what the test made: 0.25 s less each
     yield
     gc.collect()
+    gc.unfreeze()
     deadline = time.monotonic() + LIMIT
     while turn_lock._owners and time.monotonic() < deadline:
         time.sleep(0.01)  # a call that was given up may still be ending on its thread
