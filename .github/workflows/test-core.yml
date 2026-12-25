@@ -89,7 +89,6 @@ jobs:
 
   test-core-unit:
     name: test-core (${{ matrix.shard }})
-    needs: test-core-collect
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -180,7 +179,7 @@ jobs:
         PYTEST_ARGS=(
           -m "not slow and not network and not local_service and not provider_anthropic and not provider_google and not provider_ollama and not provider_grok_xai and not provider_groq and not provider_cohere"
           -q --tb=line --disable-warnings
-          --timeout=60 -n 2 --dist loadfile --durations=10
+          --timeout=60 -n 4 --dist loadfile --durations=10
           --ignore=tests/fixtures
           --ignore=tests/e2e
           --ignore=tests/live
@@ -222,7 +221,6 @@ jobs:
 
   test-core-integration:
     name: test-core-integration
-    needs: test-core-collect
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
