@@ -4769,8 +4769,12 @@ CONCISE SUMMARY:"""
         
         # Get items from variable, CSV, or file
         if loop_step.over:
-            failed_writer = (
-                all_variables.get(loop_step.over) is None and loop_step.over in self._failed_outputs()
+            failed_writer = all_variables.get(loop_step.over) is None and (
+                loop_step.over in self._failed_outputs()
+                # Parallel siblings share the step statuses, so one that succeeded
+                # may have replaced the failure of this branch.
+                or isinstance(all_variables, _WriteTrackingDict) and all_variables.failed
+                and loop_step.over in self._output_names(self.steps)
             )
             if loop_step.over not in all_variables and not failed_writer:
                 # A typo in over= used to run zero iterations and report success.

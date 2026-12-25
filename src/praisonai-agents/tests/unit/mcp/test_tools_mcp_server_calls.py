@@ -1,6 +1,7 @@
 """A client sees the parameters of the tools of ``ToolsMCPServer`` and can call them."""
 
 import asyncio
+import types
 from typing import Callable
 
 import pytest
@@ -80,6 +81,23 @@ def test_a_client_is_not_asked_for_an_injected_parameter():
     for item in asyncio.run(server.list_tools()):
         assert set(item.inputSchema["properties"]) == {"text"}
         assert _call(server, item.name, {"text": "note"}) == "note dict"
+
+
+def test_postponed_annotations_resolve_in_the_module_of_the_tool():
+    module = types.ModuleType("trip_tools")
+    exec(
+        "from __future__ import annotations\n"
+        "from typing_extensions import TypedDict\n"
+        "from praisonaiagents.tools.injected import Injected\n"
+        "class Place(TypedDict):\n"
+        "    city: str\n"
+        "def visit(place: Place, state: Injected[dict]) -> str:\n"
+        "    return place['city']\n",
+        module.__dict__,
+    )
+    server = ToolsMCPServer(tools=[module.visit]).get_fastmcp()
+
+    assert _call(server, "visit", {"place": {"city": "Rome"}}) == "Rome"
 
 
 def on_event(callback: Callable) -> str:

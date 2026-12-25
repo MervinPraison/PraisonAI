@@ -1,5 +1,7 @@
 """The error text of a failed step is not handed on as that step's output."""
 
+import threading
+
 import pytest
 
 from praisonaiagents import Agent, AgentFlow, Task
@@ -179,3 +181,39 @@ def test_a_nested_loop_over_the_output_of_a_failed_step_runs_no_item():
     assert result["status"] == "failed"
     assert "no such workflow variable" not in str(result)
     assert "kaboom" in str(result["error"])
+
+
+def test_a_parallel_sibling_does_not_hide_the_failure_from_the_inner_loop():
+    failed, passed = threading.Event(), threading.Event()
+    seen = []
+
+    def make_items(ctx):
+        if ctx.variables["item"] == "bad":
+            failed.set()
+            raise ValueError("kaboom")
+        failed.wait(5)
+        return '["one"]'
+
+    def wait(ctx):
+        # "bad" goes on only after its sibling has reported success.
+        if ctx.variables["item"] == "bad":
+            passed.wait(5)
+        else:
+            passed.set()
+        return "ok"
+
+    def use(ctx):
+        seen.append(ctx.variables["part"])
+        return "ok"
+
+    maker = Task(name="maker", handler=make_items, output_variable="items", on_error="continue", max_retries=0)
+    body = [maker, Task(name="wait", handler=wait), loop(use, over="items", var_name="part")]
+    flow = AgentFlow(
+        steps=[loop(steps=body, over="outer", parallel=True)],
+        variables={"outer": ["bad", "good"]}, output="silent",
+    )
+
+    result = flow.start("go")
+
+    assert seen == ["one"]
+    assert result["status"] == "failed" and "kaboom" in str(result["error"])

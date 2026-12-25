@@ -46,7 +46,8 @@ def _hide_injected_params(func: Callable) -> Callable:
         def call(**kwargs):
             return func(**inject_into_plain_callable(func, kwargs))
 
-    signature = inspect.signature(func)
+    # Names in postponed annotations belong to the module of ``func``.
+    signature = inspect.signature(func, eval_str=True)
     call.__signature__ = signature.replace(
         parameters=[p for name, p in signature.parameters.items() if name not in hidden]
     )
