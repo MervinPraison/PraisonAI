@@ -36,8 +36,8 @@ from ..tools.call_executor import (
 )
 from ..tools.schema import build_tool_definition
 from ._helpers import (
-    _captured_tool_turns, inject_steering, notify_tool_call, split_at_tool_limit,
-    tool_parse_error_message, usage_detail, usage_value,
+    _captured_tool_turns, inject_steering, notify_tool_call, release_tool_choice,
+    responses_tool_choice, split_at_tool_limit, tool_parse_error_message, usage_detail, usage_value,
 )
 from .error_classifier import is_hook_failure
 from .openai_client import _field, parse_tool_arguments, response_failed
@@ -4329,6 +4329,7 @@ Respond with ONLY a valid JSON tool call in this format:
 
                         # ── Handle tool calls ───────────────────────────────
                         if tool_calls and execute_tool_fn:
+                            release_tool_choice(kwargs)
                             # G2: Second cancel check immediately before dispatching
                             # tools so a /stop mid-iteration skips running them.
                             if _is_cancelled():
@@ -5030,6 +5031,7 @@ Respond with ONLY a valid JSON tool call in this format:
 
                     # Handle tool calls - Sequential tool calling logic
                     if tool_calls and execute_tool_fn:
+                        release_tool_choice(kwargs)
                         # G2: Second cancel check immediately before dispatching
                         # tools so a /stop mid-iteration skips running them.
                         if _is_cancelled():
@@ -5896,6 +5898,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                     # After streaming completes, handle tool calls if present
                     if tool_calls and execute_tool_fn:
+                        release_tool_choice(kwargs)
                         # Guardrail: Check tool call limit to prevent infinite loops
                         if max_tool_calls_per_turn <= 0:
                             logger.warning(f"Tool call limit reached ({max_tool_calls_per_turn}). Stopping to prevent infinite loop.")
@@ -6410,6 +6413,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             stall_reason = "repeated tool call"
                             break
                         last_tool_call_fingerprint = fingerprint
+                        release_tool_choice(kwargs)
 
                         # Any prose the model emitted alongside the calls is
                         # still part of the answer -- yield it before the cap
@@ -6858,6 +6862,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                     # ── Handle tool calls ────────────────────────────
                     if tool_calls and execute_tool_fn:
+                        release_tool_choice(kwargs)
                         # G2: Second cancel check immediately before dispatching
                         # tools so a /stop mid-iteration skips running them.
                         if _is_cancelled():
@@ -7152,6 +7157,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 
                 # Now handle tools if we have them (either from streaming or non-streaming)
                 if tools and execute_tool_fn and tool_calls:
+                    release_tool_choice(kwargs)
                     # G2: Second cancel check immediately before dispatching
                     # tools so a /stop mid-iteration skips running them.
                     if _is_cancelled():
@@ -8422,6 +8428,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 extra_headers["anthropic-beta"] = ",".join(betas)
                 params["extra_headers"] = extra_headers
 
+        if not params.get("tools"):
+            params.pop("tool_choice", None)  # providers reject it without tools
         self._guard_format_with_tools(params)
         return params
 
@@ -8783,6 +8791,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                           'frequency_penalty', 'logit_bias'):
                 params.pop(param, None)
 
+        if not params.get("tools"):
+            params.pop("tool_choice", None)
+        elif "tool_choice" in params:
+            params["tool_choice"] = responses_tool_choice(params["tool_choice"])
         return params
 
     def _prepare_responses_continuation(self, params: Dict[str, Any]) -> Any:

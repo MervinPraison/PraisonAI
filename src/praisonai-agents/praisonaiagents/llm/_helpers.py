@@ -151,6 +151,23 @@ def inject_steering(msgs: List[Dict[str, Any]], steering_drain: Optional[Callabl
     return msgs[start:]
 
 
+def release_tool_choice(params: Dict[str, Any]) -> None:
+    """After a tool round, let the model answer: a forcing ``tool_choice`` ("required"
+    or a named function) is for the first request only, or the turn never ends. One that
+    only limits the choice, such as ``allowed_tools`` with the mode "auto", stays."""
+    choice = params.get("tool_choice")
+    if isinstance(choice, dict):
+        choice = (choice.get("allowed_tools") or choice).get("mode") or choice.get("type")
+    if choice not in (None, "auto", "none"):
+        params["tool_choice"] = "auto"
+
+
+def responses_tool_choice(choice: Any) -> Any:
+    """``choice`` for the Responses API, which has the name of a forced function one level up."""
+    named = choice.get("function") if isinstance(choice, dict) else None
+    return {"type": "function", "name": named.get("name")} if isinstance(named, dict) else choice
+
+
 def split_at_tool_limit(calls: List[Any], limit: Optional[int], used: int) -> tuple:
     """Split one reply's calls into (to run, over ``limit``), after ``used`` calls this turn."""
     if limit is None:
