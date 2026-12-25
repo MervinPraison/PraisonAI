@@ -1,0 +1,9 @@
+{
+  // What ts-jest compiles with. `isolatedModules` turns each file into
+  // JavaScript on its own, instead of type-checking the whole program again in
+  // every jest worker. The types are checked once, by tsconfig.test.json.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "isolatedModules": true
+  }
+}
