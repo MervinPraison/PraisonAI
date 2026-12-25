@@ -3435,7 +3435,9 @@ class ToolExecutionMixin:
                 context = {}
                 if arguments and getattr(manager, "is_call_denied", None):
                     from ..approval.utils import build_permission_target
-                    context["call_target"] = "read:" if is_read else build_permission_target(function_name, arguments)
+                    # A copy or move also has its own rules (``copy:<path>``).
+                    context["call_target"] = "read:" if is_read and function_name not in (
+                        "copy_file", "move_file") else build_permission_target(function_name, arguments)
                 action = self._permission_manager_tool_action(
                     function_name, consume=consume and not is_read, **context)
                 if is_read and action not in restricting:

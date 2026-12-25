@@ -440,3 +440,128 @@ def test_auto_approve_lifts_a_default_denial_only_for_a_rule_about_the_tool(rule
     monkeypatch.setenv("PRAISONAI_AUTO_APPROVE", "true")
     agent = Agent(name="a", instructions="i", approval=ApprovalConfig(backend=Refuses(), permissions=rules))
     assert agent._resolve_approval_decision(*STATUS).approved is runs
+
+
+
+def _outcome(agent, call):
+    denied = agent._check_permission_manager_deny(*call)
+    action = agent._permission_manager_restriction(*call)
+    return "deny" if denied else action and action.value
+
+
+def _agent(source, rules):
+    set_user_permissions(rules if source == "user" else {})
+    return Agent(name="a", instructions="i", approval=ApprovalConfig(permissions=rules if source == "agent" else {}))
+
+
+DELETE_REPO = ("github_delete_repo", {"repo": "r"})
+COPY = ("copy_file", {"src": "notes.txt", "dst": "b.txt"})
+MOVE = ("move_file", {"src": "notes.txt", "dst": "b.txt"})
+
+
+@pytest.mark.parametrize("source", ["user", "agent"])
+@pytest.mark.parametrize("rules, call, expected", [
+    ({"github_*": "allow", "*delete*": "deny"}, DELETE_REPO, "deny"),
+    ({"github_*": "allow", "*_repo": "deny"}, DELETE_REPO, "deny"),
+    ({"github_*": "allow", "*delete*": "ask"}, DELETE_REPO, "ask"),
+    ({"github_*": "allow", "*": "deny"}, DELETE_REPO, None),
+    ({"read_*": "allow", "*_file": "deny"}, READ, "deny"),
+    ({"tool:*": "allow", "*_file": "deny"}, READ, "deny"),
+    ({"read_file": "allow", "*_file": "deny"}, READ, None),
+    ({"*_file": "allow", "*": "deny"}, READ, None),
+])
+def test_only_a_broader_rule_yields_to_an_earlier_one(source, rules, call, expected):
+    agent = _agent(source, rules)
+    assert _outcome(agent, call) == expected
+    assert agent._tool_name_allowed(call[0]) is (expected != "deny")
+
+
+@pytest.mark.parametrize("source", ["user", "agent"])
+@pytest.mark.parametrize("rules, call, expected", [
+    ({"bash:git *": "ask"}, STATUS, "ask"),
+    ({"bash:rm *": "ask"}, STATUS, None),
+    ({"bash:rm *": "ask"}, STATUS_RM, "ask"),
+    ({"bash:echo *": "ask"}, ("execute_command", {"command": "echo $HOME"}), "ask"),
+    ({"execute_command": "allow", "bash:git *": "ask"}, STATUS, "ask"),
+    ({"write:out*": "ask"}, WRITE, "ask"),
+    ({"bash:git *": "deny"}, STATUS, "deny"),
+    ({"copy:*": "allow", "read:*": "allow", "*": "deny"}, COPY, None),
+    ({"move:*": "allow", "read:*": "allow", "*": "ask"}, MOVE, None),
+    ({"move:*": "ask", "read:*": "allow"}, MOVE, "ask"),
+    ({"read:*": "allow", "*": "deny"}, COPY, "deny"),
+])
+def test_rules_on_the_arguments_decide_without_a_catch_all(source, rules, call, expected):
+    assert _outcome(_agent(source, rules), call) == expected
+
+
+@pytest.mark.parametrize("command, runs", [("git status", True), ("ls", False)])
+def test_auto_approve_settles_an_ask_rule_on_the_arguments(command, runs, monkeypatch):
+    from praisonaiagents.approval.protocols import ApprovalDecision
+
+    class Refuses:
+        implied_by_rules = True
+
+        def request_approval_sync(self, request, timeout=None):
+            return ApprovalDecision(approved=False, reason="nobody to ask")
+
+    monkeypatch.setenv("PRAISONAI_AUTO_APPROVE", "true")
+    agent = Agent(name="a", instructions="i", approval=ApprovalConfig(
+        backend=Refuses(), permissions={"bash:git *": "ask"}))
+    assert agent._resolve_approval_decision("execute_command", {"command": command}).approved is runs
+
+
+def test_looking_at_the_arguments_keeps_saved_answers(tmp_path):
+    ask = _manager(tmp_path, {"bash:git *": "ask"})
+    ask.approve("bash:git status", True, scope="once")
+    target = {"call_target": "bash:git status"}
+    assert ask.resolve_tool_action("execute_command", **target) is None
+    assert len(ask._approvals) == 1  # ``is_call_denied`` uses it up
+    ask.approve("bash:git status", True, scope="session")
+    assert not ask.is_call_denied(["execute_command", "bash:git status"])
+    assert ask.resolve_tool_action("execute_command", **target) is None
+
+    # An approval of the tool answers a rule that names the tool, on its arguments too.
+    named = PermissionManager(storage_dir=str(tmp_path / "named"))
+    named.load_rules_from_config({"execute_*": "ask", "*": "ask"})
+    for name in ("execute_command", "tool:execute_command"):
+        named.approve(name, True, scope="session")
+    assert named.resolve_tool_action("execute_command", **target) == PermissionAction.ALLOW
+
+
+@pytest.mark.parametrize("source", ["user", "agent"])
+def test_an_ask_rule_counts_for_other_spellings_of_a_path(source, tmp_path):
+    rules = {"bash:cat a.txt": "ask", "bash:cat ~/b": "ask", "bash:*": "allow"}
+    set_user_permissions(rules if source == "user" else {})
+    manager = _manager(tmp_path, rules if source == "agent" else {})
+    commands = ["cat a.txt", "cat ./a.txt", "ls && cat ./a.txt", "cat " + os.path.expanduser("~/b"), "cat c.txt", "cat ./c.txt"]
+    assert [manager.check("bash:" + c).action.value for c in commands] == ["ask"] * 4 + ["allow"] * 2
+    assert not manager.is_call_denied(["execute_command", "bash:cat ./a.txt"])
+    # A deny elsewhere in the command, and a saved approval, still come first.
+    manager.approve("bash:rm *", False, scope="session")
+    assert manager.check("bash:cat ./a.txt && rm x").action == PermissionAction.DENY
+    manager.approve("bash:cat ./a.txt", True, scope="session")
+    assert manager.check("bash:cat ./a.txt").action == PermissionAction.ALLOW
+
+
+@pytest.mark.parametrize("pattern", [123, True, None])
+def test_a_pattern_of_a_file_must_be_text(pattern):
+    with pytest.raises(ValueError, match="must be text, got .*quotes"):
+        attach_file_permissions(Agent(name="a", instructions="i"), {}, {"permissions": {pattern: "deny"}})
+
+
+@pytest.mark.parametrize("rule", ["DENY", {"action": "Deny"}])
+def test_the_case_of_an_action_does_not_matter(rule):
+    agent = Agent(name="a", instructions="i")
+    attach_file_permissions(agent, {}, {"permissions": {"read:*.txt": rule}})
+    assert _denied(agent)
+
+
+@pytest.mark.parametrize("source", ["user", "agent"])
+def test_many_rules_are_matched_once_per_name(source, monkeypatch):
+    """Looking for catch-all rules does not match every rule again."""
+    agent = _agent(source, {f"bash:tool{i} *": "deny" for i in range(200)})
+    matched = []
+    matches = PermissionRule.matches
+    monkeypatch.setattr(PermissionRule, "matches", lambda self, target: matched.append(target) or matches(self, target))
+    assert not agent._permission_manager.is_call_denied(["my_tool"])
+    assert len(matched) == 400  # ``my_tool`` and ``tool:my_tool``

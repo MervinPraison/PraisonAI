@@ -179,7 +179,7 @@ class PermissionRule:
         """
         return cls(
             pattern=pattern,
-            action=PermissionAction(action),
+            action=PermissionAction(action.lower() if isinstance(action, str) else action),
             description=kwargs.get("description", f"Rule for {pattern}"),
             is_regex=kwargs.get("is_regex", False),
             priority=kwargs.get("priority", 0),
