@@ -7,7 +7,7 @@ import { cliPath, readJson, updateJson } from '../runtime/local-store';
 import { outputJson, formatSuccess, formatError } from '../output/json';
 import * as pretty from '../output/pretty';
 import { EXIT_CODES } from '../spec/cli-spec';
-import { ERROR_CODES, handleCommandError } from '../output/errors';
+import { ERROR_CODES, exitWithError, handleCommandError } from '../output/errors';
 
 export interface PlanningOptions {
   verbose?: boolean;
@@ -116,8 +116,9 @@ async function manageTodo(args: string[], outputFormat: string): Promise<void> {
         await pretty.success(`Todo added: ${content}`);
       }
       break;
+    case 'help':
+      return showHelp(outputFormat);
     case 'list':
-    default:
       const items = readJson(file(), nothing()).todos;
       if (outputFormat === 'json') {
         outputJson(formatSuccess({ items, count: items.length }));
@@ -133,6 +134,8 @@ async function manageTodo(args: string[], outputFormat: string): Promise<void> {
         }
       }
       break;
+    default:
+      await exitWithError(outputFormat, `Unknown subcommand: planning todo ${subAction}. Available: add, list`, { code: ERROR_CODES.INVALID_ARGS, exitCode: EXIT_CODES.INVALID_ARGUMENTS });
   }
 }
 

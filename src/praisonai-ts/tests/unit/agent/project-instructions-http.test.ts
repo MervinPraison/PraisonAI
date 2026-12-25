@@ -150,6 +150,23 @@ it('includes @files of the project, and none from outside', async () => {
   expect(warned.mock.calls.join()).toContain('is outside the project');
 });
 
+it('sends no file that holds keys, whatever its name in the project', async () => {
+  const secret = ['.env', '.env.local', '.envrc', 'prod.env', 'config/.ENV', 'server.pem', 'keys/id_rsa', 'keys/id_ed25519', 'tls.key', '.npmrc', 'credentials.json'];
+  for (const path of secret) write(path, 'SECRET');
+  symlinkSync(join(dir, '.env'), join(dir, 'notes.md'));
+  symlinkSync(join(dir, '.env'), join(dir, 'CLAUDE.md'));
+  mkdirSync(join(dir, '.praisonai/rules'), { recursive: true });
+  symlinkSync(join(dir, '.env'), join(dir, '.praisonai/rules/all.md'));
+  write('.env.example', 'NAME=example');
+  write('docs/env.md', 'About the environment.');
+  write('AGENTS.md', `${[...secret, 'notes.md'].map((path) => `@${path}`).join('\n')}\n@.env.example\n@docs/env.md`);
+  const text = await system();
+  expect(text).not.toContain('SECRET');
+  expect(text).toContain('@.env\n@.env.local');
+  expect(text).toContain('NAME=example\nAbout the environment.');
+  for (const path of [...secret, 'notes.md']) expect(warned.mock.calls.join('\n')).toContain(`@${path} was not included: it may hold keys`);
+});
+
 it('keeps to the budget', async () => {
   write('AGENTS.md', 'a'.repeat(50_000));
   const all = await system();

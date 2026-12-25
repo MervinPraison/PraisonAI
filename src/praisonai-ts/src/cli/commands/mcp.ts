@@ -2,7 +2,7 @@
  * MCP command - Model Context Protocol management
  */
 
-import { connectMcp, findMcpServer, isRemote, listMcpServers, openMcpTools, removeMcpServer, saveMcpServer, type SavedMcpServer } from '../runtime/mcp-servers';
+import { connectMcp, findMcpServer, isRemote, listMcpServers, openMcpTools, readHeader, removeMcpServer, saveMcpServer, type SavedMcpServer } from '../runtime/mcp-servers';
 import { isRunning, runInForeground, stopRunning } from '../runtime/foreground';
 import { outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
@@ -108,13 +108,13 @@ async function readHeaders(args: string[], outputFormat: string): Promise<Record
   const headers: Record<string, string> = {};
   for (let i = 0; i < args.length; i += 2) {
     if (args[i] !== '--header' && args[i] !== '-H') return refuse(`A remote server does not take ${args[i]}. After the address only --header KEY=VALUE is possible.`);
-    const [, name, value] = /^([^=:]+)[=:]([^]*)$/.exec(args[i + 1] ?? '') ?? [];
+    const [name, value] = readHeader(args[i + 1]) ?? [''];
     try {
-      new Headers([[name.trim(), value.trim()]]);
+      new Headers([[name, value!]]);
     } catch {
       return refuse(`${args[i]} needs KEY=VALUE, such as "Authorization=Bearer ...".`);
     }
-    headers[name.trim()] = value.trim();
+    headers[name] = value!;
   }
   return args.length > 0 ? headers : undefined;
 }
