@@ -5,7 +5,6 @@ Wraps existing debug functionality from features/debug.py.
 Provides debug commands for testing interactive flows.
 """
 
-import sys
 from typing import List, Optional
 
 import typer
@@ -13,6 +12,18 @@ import typer
 from ..output.console import get_output_controller
 
 app = typer.Typer(help="Debug and test interactive flows")
+
+
+def _run(args: List[str]) -> None:
+    """Hand ``args`` to run_debug_command and exit with its code."""
+    try:
+        from praisonai_code.cli.features.debug import run_debug_command
+        exit_code = run_debug_command(args)
+        raise typer.Exit(exit_code)
+    except ImportError as e:
+        output = get_output_controller()
+        output.print_error(f"Debug module not available: {e}")
+        raise typer.Exit(4)
 
 
 @app.command("interactive")
@@ -28,8 +39,6 @@ def debug_interactive(
     model: Optional[str] = typer.Option(None, "--model", "-m", help="LLM model to use"),
 ):
     """Run single interactive turn non-interactively."""
-    output = get_output_controller()
-    
     # Build args for existing handler
     args = [
         "interactive",
@@ -50,14 +59,7 @@ def debug_interactive(
     if model:
         args.extend(["--model", model])
     
-    # Delegate to existing handler
-    try:
-        from praisonai_code.cli.features.debug import run_debug_command
-        exit_code = run_debug_command(args)
-        raise typer.Exit(exit_code)
-    except ImportError as e:
-        output.print_error(f"Debug module not available: {e}")
-        raise typer.Exit(4)
+    _run(args)
 
 
 @app.command("lsp")
@@ -73,14 +75,7 @@ def debug_lsp(
     if json_output:
         args.append("--json")
     
-    try:
-        from praisonai_code.cli.features.debug import run_debug_command
-        exit_code = run_debug_command(args)
-        raise typer.Exit(exit_code)
-    except ImportError as e:
-        output = get_output_controller()
-        output.print_error(f"Debug module not available: {e}")
-        raise typer.Exit(4)
+    _run(args)
 
 
 @app.command("acp")
@@ -93,14 +88,7 @@ def debug_acp(
     if json_output:
         args.append("--json")
     
-    try:
-        from praisonai_code.cli.features.debug import run_debug_command
-        exit_code = run_debug_command(args)
-        raise typer.Exit(exit_code)
-    except ImportError as e:
-        output = get_output_controller()
-        output.print_error(f"Debug module not available: {e}")
-        raise typer.Exit(4)
+    _run(args)
 
 
 @app.command("trace")
@@ -116,14 +104,7 @@ def debug_trace(
     if json_output:
         args.append("--json")
     
-    try:
-        from praisonai_code.cli.features.debug import run_debug_command
-        exit_code = run_debug_command(args)
-        raise typer.Exit(exit_code)
-    except ImportError as e:
-        output = get_output_controller()
-        output.print_error(f"Debug module not available: {e}")
-        raise typer.Exit(4)
+    _run(args)
 
 
 @app.callback(invoke_without_command=True)
