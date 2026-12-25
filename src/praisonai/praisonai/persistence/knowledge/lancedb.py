@@ -8,9 +8,20 @@ Install: pip install lancedb
 import logging
 from typing import Any, Dict, List, Optional
 
-from .base import KnowledgeStore, KnowledgeDocument
+from .base import KnowledgeStore, KnowledgeDocument, validate_identifier
 
 logger = logging.getLogger(__name__)
+
+
+def _quote(value: Any) -> str:
+    """A value as a SQL string literal: a quote inside it is doubled."""
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _where(filters: Dict[str, Any]) -> str:
+    return " AND ".join(
+        f"{validate_identifier(k, 'filter name')} = {_quote(v)}" for k, v in filters.items()
+    )
 
 
 class LanceDBKnowledgeStore(KnowledgeStore):
@@ -140,8 +151,7 @@ class LanceDBKnowledgeStore(KnowledgeStore):
         query = table.search(query_embedding).limit(limit)
         
         if filters:
-            where_clauses = [f"{k} = '{v}'" for k, v in filters.items()]
-            query = query.where(" AND ".join(where_clauses))
+            query = query.where(_where(filters))
         
         results = query.to_pandas()
         
@@ -170,7 +180,7 @@ class LanceDBKnowledgeStore(KnowledgeStore):
         """Get documents by IDs."""
         table = self._get_table(collection)
         
-        id_list = ", ".join([f"'{i}'" for i in ids])
+        id_list = ", ".join(_quote(i) for i in ids)
         results = table.search().where(f"id IN ({id_list})").to_pandas()
         
         documents = []
@@ -197,12 +207,11 @@ class LanceDBKnowledgeStore(KnowledgeStore):
         table = self._get_table(collection)
         
         if ids:
-            id_list = ", ".join([f"'{i}'" for i in ids])
+            id_list = ", ".join(_quote(i) for i in ids)
             table.delete(f"id IN ({id_list})")
             return len(ids)
         elif filters:
-            where_clauses = [f"{k} = '{v}'" for k, v in filters.items()]
-            table.delete(" AND ".join(where_clauses))
+            table.delete(_where(filters))
             return -1
         return 0
     
