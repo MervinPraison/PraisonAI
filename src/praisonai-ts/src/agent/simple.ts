@@ -46,7 +46,7 @@ import type { RAG, RAGQueryOptions } from '../rag/pipeline';
 import type { ContextPack, RAGResult } from '../rag/models';
 import { Guardrail, GuardrailRetry, expandGuardrails, type GuardrailSettings, type GuardrailConfig, type GuardrailContext, type GuardrailResult } from '../guardrails';
 import { LLMGuardrail } from '../guardrails/llm-guardrail';
-import type { HooksManager, HookEvent, HookHandler } from '../hooks/manager';
+import type { HooksManager, HookEvent, HookHandler, HookOptions } from '../hooks/manager';
 import { ContextManager, type ContextManagerConfig } from '../context/manager';
 import { RulesManager, createSafetyRules, type Rule, type RulesManagerConfig } from '../memory/rules-manager';
 import type { SkillsInput } from '../skills';
@@ -512,7 +512,9 @@ export interface SimpleAgentConfig {
   /**
    * Lifecycle hooks: a HooksManager, `{ event: handler }` or a list of
    * `{ event, handler }`. When each event fires, and what a handler may change,
-   * is described on {@link HookEvent}. A `pre_` handler returning null blocks.
+   * is described on {@link HookEvent}. A `pre_` handler returning null blocks. One
+   * that throws is skipped with a warning, unless it was given with
+   * `blockOnFailure: true`: `[{ event: 'pre_tool_call', handler, blockOnFailure: true }]`.
    * Python parity: hooks (Optional[Union[List[Any], Dict[str, Any], 'HooksConfig']]).
    */
   hooks?: AgentHooksInput;
@@ -630,7 +632,7 @@ export type AgentGuardrailInput = boolean | AgentGuardrailEntry | AgentGuardrail
 /** Hooks as accepted by {@link SimpleAgentConfig.hooks}. */
 export type AgentHooksInput =
   | HooksManager
-  | Array<{ event: HookEvent | PythonHookEvent; handler: HookHandler }>
+  | Array<{ event: HookEvent | PythonHookEvent; handler: HookHandler } & HookOptions>
   | Partial<Record<HookEvent | PythonHookEvent, HookHandler | HookHandler[]>>
   | HooksConfig;
 
@@ -2440,7 +2442,8 @@ export class Agent {
         Logger.debug(`Restored ${history.length} messages from session ${this.sessionId}`);
       }
     } catch (error) {
-      Logger.warnAlways(`Agent ${this.name}: the saved chat ${this.sessionId} could not be read. Until it can, replies are given without it; the next try is made with the next turn:`, error);
+      // Said once, not with every try, until it could be read.
+      if (!saved) Logger.warnAlways(`Agent ${this.name}: the saved chat ${this.sessionId} could not be read. Until it can, replies are given without it; the next try is made with the next turn:`, error);
       // dbInitialized: setHistory() was called meanwhile, so there is nothing left to restore.
       if (!this.dbInitialized) this._savedUnrestored ??= new Set();
       return;
@@ -2699,7 +2702,8 @@ export class Agent {
           throw (signal as any).reason ?? error;
         }
         await Logger.error(`Error executing tool ${name}: ${error?.message ?? error}`, error);
-        const failure = `Error: ${error.message || 'Unknown error'}`;
+        // A tool can throw anything, also a text or nothing at all.
+        const failure = `Error: ${String(error?.message || (typeof error !== 'object' && error) || 'Unknown error')}`;
         // Malformed JSON or a non-object args value throws before the normal
         // tool_call emission. Announce it here (with empty args, since none
         // could be parsed) so this failure result still has a matching

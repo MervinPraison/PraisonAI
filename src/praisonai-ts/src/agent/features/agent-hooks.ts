@@ -4,7 +4,7 @@
  * either, each point below costs one check; with one, `hook-points.ts` is loaded
  * and does the work. When each event fires is described on `HookEvent`.
  */
-import { HOOK_EVENTS, HooksManager, sharedHooks, type HookEvent, type HookHandler } from '../../hooks/manager';
+import { HOOK_EVENTS, HooksManager, sharedHooks, type HookEvent, type HookHandler, type HookOptions } from '../../hooks/manager';
 import { Logger } from '../../utils/logger';
 
 type Context = Record<string, any>;
@@ -43,10 +43,10 @@ export function resolveAgentHooks(hooks: unknown, agentName: string): HooksManag
     return manager;
   }
   const manager = new HooksManager();
-  const pairs: Array<[string, unknown]> = Array.isArray(hooks)
-    ? hooks.map(({ event, handler }) => [event, handler])
+  const pairs: Array<[string, unknown, HookOptions?]> = Array.isArray(hooks)
+    ? hooks.map(({ event, handler, ...options }) => [event, handler, options])
     : Object.entries(hooks as object);
-  for (const [name, handlers] of pairs) {
+  for (const [name, handlers, options] of pairs) {
     const config = Object.prototype.hasOwnProperty.call(CONFIG_HOOKS, name) ? CONFIG_HOOKS[name] : undefined;
     const event = config?.event ?? (PYTHON_HOOK_EVENTS as Record<string, HookEvent>)[name] ?? (name as HookEvent);
     if (!HOOK_EVENTS.includes(event)) {
@@ -57,7 +57,7 @@ export function resolveAgentHooks(hooks: unknown, agentName: string): HooksManag
       if (typeof handler !== 'function') continue;
       manager.register(event, config
         ? async (context) => { await handler(...config.args(context)); }
-        : handler as HookHandler);
+        : handler as HookHandler, options);
     }
   }
   return manager;
@@ -68,6 +68,7 @@ export interface HookedAgent {
   name: string;
   getHooks(): HooksManager | undefined;
   getSessionId(): string;
+  lastStopReason?: unknown;
 }
 
 function managersOf(own: HooksManager | undefined): HooksManager[] {

@@ -41,6 +41,11 @@ import { Logger } from '../utils/logger';
  * operation: a tool call is refused and the model is told so, anything else fails
  * the run. From the other events `null` changes nothing.
  *
+ * A handler that throws, or takes longer than its `timeout`, is skipped: a warning
+ * is logged and the operation goes on. One that guards something should stop it
+ * instead. Give it `blockOnFailure: true`, in the third argument of
+ * {@link HooksManager.register} or beside `handler` in an Agent's `hooks` list.
+ *
  * One turn, in order:
  *
  * | Event | When | Context | A handler can |
@@ -111,8 +116,12 @@ export interface HookConfig {
     enabled: boolean;
     priority: number;
     timeout: number;
+    /** Whether a failure of the handler blocks, at the events that can block (default: false). */
     blockOnFailure: boolean;
 }
+
+/** What {@link HooksManager.register} takes besides the event and its handler. */
+export type HookOptions = Partial<Omit<HookConfig, 'id' | 'event' | 'handler'>>;
 
 /**
  * HooksManager configuration
@@ -153,7 +162,7 @@ export class HooksManager {
     register(
         event: HookEvent,
         handler: HookHandler,
-        options: Partial<Omit<HookConfig, 'id' | 'event' | 'handler'>> = {}
+        options: HookOptions = {}
     ): string {
         const hookConfig: HookConfig = {
             id: randomUUID(),
