@@ -5517,6 +5517,7 @@ CONCISE SUMMARY:"""
             # Parse and execute the included workflow
             from .yaml_parser import YAMLWorkflowParser
             parser = YAMLWorkflowParser(tool_registry=tool_registry)
+            parser._including_permissions = getattr(self, "_file_permissions", None)
             # Match parse_file's decoding policy, but read only once: the cache
             # namespace must describe the same snapshot that the parser saw.
             with open(recipe_yaml, 'r') as recipe_file:

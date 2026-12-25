@@ -597,6 +597,7 @@ class TemplatesHandler:
             if "agents" in workflow_config and "tasks" in workflow_config:
                 # Agents format (agents + tasks)
                 from praisonaiagents import Agent, Task, AgentTeam
+                from praisonai._approval_spec import attach_file_permissions
                 
                 # Build agents
                 agents_config = workflow_config.get("agents", [])
@@ -621,6 +622,7 @@ class TemplatesHandler:
                         llm=agent_cfg.get("llm"),
                         output="verbose" if agent_cfg.get("verbose", True) else "silent"
                     )
+                    attach_file_permissions(agent, agent_cfg, workflow_config)
                     agents.append(agent)
                     agent_map[agent_cfg.get("name", "Agent")] = agent
                 

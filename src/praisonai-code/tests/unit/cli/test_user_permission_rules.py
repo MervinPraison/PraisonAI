@@ -62,6 +62,35 @@ def test_project_config_keeps_the_users_restrictions(tmp_path, user, project, ad
     assert get_user_permissions() == {"bash:rm *": "deny", "*": "ask", **added}
 
 
+@pytest.mark.parametrize("user", ['  "*": deny\n', "  default: deny\n"])
+@pytest.mark.parametrize("project", [
+    'permissions:\n  rules: [{pattern: "read:*", action: ask}]\n', 'permissions: {"read:*": ask}\n'])
+def test_the_users_rules_come_before_those_of_a_project(tmp_path, user, project):
+    """The order decides which rule a catch-all gives way to."""
+    _config(tmp_path, "home", user)
+    (tmp_path / "work" / ".praisonai" / "config.yaml").write_text(project)
+    apply_user_permissions()
+    assert list(get_user_permissions().items()) == [("*", "deny"), ("read:*", "ask")]
+
+
+@pytest.mark.parametrize("enforce", [True, False])
+def test_flags_do_not_replace_the_rules_of_a_managed_policy(tmp_path, monkeypatch, enforce):
+    from praisonai_code.cli.commands.run import _apply_config_defaults
+
+    (tmp_path / "managed").mkdir()
+    (tmp_path / "managed" / "config.yaml").write_text(
+        f'enforce: {str(enforce).lower()}\n'
+        'permissions:\n  default: deny\n  rules: [{pattern: "read:*", action: allow}, {pattern: "bash:*", action: deny}]\n')
+    monkeypatch.setenv("PRAISONAI_MANAGED_CONFIG_DIR", str(tmp_path / "managed"))
+    monkeypatch.setattr("praisonai_code.cli.configuration.resolver._default_resolver", None)
+    flags = {"bash:*": "allow", "*": "allow", "write:*": "deny"}
+    expected = {"read:*": "allow", "bash:*": "deny", "*": "deny", "write:*": "deny"} if enforce \
+        else {"read:*": "allow", **flags}
+    apply_user_permissions(flags)
+    assert get_user_permissions() == expected
+    assert _apply_config_defaults(None, None, flags)[2] == expected
+
+
 @pytest.mark.parametrize("text", [
     '  "bash:rm *": DENY\n  "read:*": Allow\n  default: " Ask "\n',
     '  default: ASK\n  rules:\n    - {pattern: "bash:rm *", action: Deny}\n    - {pattern: "read:*", action: ALLOW}\n',
@@ -784,3 +813,28 @@ def test_an_older_core_keeps_the_rules_for_tool_and_argument(tmp_path, monkeypat
     backend = module.InteractiveCLIApprovalBackend(
         non_interactive=True, permissions_config={"execute_command:echo *": "allow", "bash:*": "allow"})
     assert [_decide(backend, "execute_command", command=c).approved for c in ("echo hi", "ls")] == [True, False]
+
+
+def test_a_permissions_file_must_hold_a_mapping(tmp_path, capsys):
+    from praisonai_code.cli.commands.run import _parse_permissions
+
+    (tmp_path / "list.yaml").write_text('- "bash:*"\n')
+    assert _parse_permissions(None, None, str(tmp_path / "list.yaml"), None, "json") is None
+    assert "must map patterns" in capsys.readouterr().err
+
+
+def test_resuming_a_session_applies_the_config(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from typer.testing import CliRunner
+
+    from praisonai_code.cli.commands import run, session
+
+    _config(tmp_path, "home", '  "bash:echo *": allow\n')
+    monkeypatch.setattr("praisonai_code.cli.configuration.resolver._default_resolver", None)
+    calls = []
+    monkeypatch.setattr(run, "_run_prompt", lambda **kwargs: calls.append(kwargs))
+    monkeypatch.setattr("praisonai_code.cli.session.resume.rehydrate_session",
+                        lambda session_id: SimpleNamespace(found=True, model=None))
+    result = CliRunner().invoke(session.app, ["resume", "s1", "go on"])
+    assert calls and calls[0]["permissions_config"] == {"bash:echo *": "allow"}, result.output

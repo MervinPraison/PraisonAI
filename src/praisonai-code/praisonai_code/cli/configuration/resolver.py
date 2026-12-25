@@ -358,6 +358,8 @@ class ResolvedConfig:
     
     # Permission policy declared in project config (single source of truth)
     permissions: Dict[str, Any] = field(default_factory=dict)
+    # Whether they are a managed policy, which command-line flags do not replace
+    permissions_enforced: bool = False
     
     # Model allow-list (enforceable policy key; may be set by a managed source)
     model_allowlist: List[str] = field(default_factory=list)
@@ -427,17 +429,18 @@ class ResolvedConfig:
 
 
 def _keep_restrictions(user: Dict[str, Any], merged: Dict[str, Any]) -> Dict[str, Any]:
-    """``merged`` permissions, in which a project left no ``deny`` or ``ask`` of ``user`` weaker."""
+    """``merged`` permissions, in which a project left no ``deny`` or ``ask`` of ``user`` weaker.
+
+    The user's rules come first, in their order: a catch-all counts for less behind a narrower rule.
+    """
     from ..commands.run import _permissions_from_config
 
     strength = {"ask": 1, "deny": 2}
-    now = _permissions_from_config(ResolvedConfig(permissions=merged)) or {}
-    kept = {
-        pattern: action
-        for pattern, action in (_permissions_from_config(ResolvedConfig(permissions=user)) or {}).items()
-        if strength.get(action, 0) > strength.get(now.get(pattern), 0)
-    }
-    return {**merged, **kept}
+    rules = _permissions_from_config(ResolvedConfig(permissions=user)) or {}
+    for pattern, action in (_permissions_from_config(ResolvedConfig(permissions=merged)) or {}).items():
+        if pattern not in rules or strength.get(action, 0) > strength.get(rules[pattern], 0):
+            rules[pattern] = action
+    return rules
 
 
 class ConfigResolver:
@@ -1222,6 +1225,7 @@ class ConfigResolver:
 
         result = ResolvedConfig.from_dict(base_dict)
         result.sources = base.sources
+        result.permissions_enforced = "permissions" in policy
         return result
 
     def _merge_configs(

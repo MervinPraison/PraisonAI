@@ -2064,7 +2064,7 @@ class AgentsGenerator:
         # Convert config back to YAML string for parser
         # Note: YAMLWorkflowParser handles 'roles' to 'agents' conversion internally
         import yaml as yaml_module
-        yaml_content = yaml_module.dump(config, default_flow_style=False)
+        yaml_content = yaml_module.dump(config, default_flow_style=False, sort_keys=False)
 
         parser = YAMLWorkflowParser()
         workflow = parser.parse_string(yaml_content)

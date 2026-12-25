@@ -222,6 +222,7 @@ def require_approval(risk_level: RiskLevel = "high"):
     """Decorator to mark a tool as requiring human approval."""
     def decorator(func):
         tool_name = getattr(func, '__name__', str(func))
+        defaults = _call_defaults(func)
         reg = get_approval_registry()
         reg.add_requirement(tool_name, risk_level)
         reg._required_tools.add(tool_name)
@@ -234,7 +235,7 @@ def require_approval(risk_level: RiskLevel = "high"):
             # (e.g. read_file("/etc/passwd")) would all collapse to the same
             # empty-argument key, letting one approval unlock any later value.
             approval_args = _bind_call_args(func, args, kwargs)
-            if is_already_approved(tool_name, approval_args, defaults=_call_defaults(func)):
+            if is_already_approved(tool_name, approval_args, defaults=defaults):
                 return func(*args, **kwargs)
             if is_yaml_approved(tool_name):
                 mark_approved(tool_name, approval_args)
@@ -268,7 +269,7 @@ def require_approval(risk_level: RiskLevel = "high"):
         @wraps(func)
         async def async_wrapper(*args, **kwargs):
             approval_args = _bind_call_args(func, args, kwargs)
-            if is_already_approved(tool_name, approval_args, defaults=_call_defaults(func)):
+            if is_already_approved(tool_name, approval_args, defaults=defaults):
                 return await func(*args, **kwargs)
             if is_yaml_approved(tool_name):
                 mark_approved(tool_name, approval_args)

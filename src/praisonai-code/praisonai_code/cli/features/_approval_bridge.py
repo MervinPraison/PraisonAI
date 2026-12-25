@@ -233,17 +233,16 @@ def _user_rules(flag_rules: Optional[dict] = None) -> Callable[[], dict]:
 
     @lru_cache(maxsize=None)
     def load() -> dict:
-        from praisonai_code.cli.commands.run import _permissions_from_config
+        from praisonai_code.cli.commands.run import _layer_flag_rules
         from praisonai_code.cli.configuration.resolver import ConfigResolver
 
-        config_rules = None
         try:  # own resolver: the shared one keeps the folder it was first used in
             with warnings.catch_warnings():  # commands that use the config show its warnings
                 warnings.simplefilter("ignore")
-                config_rules = _permissions_from_config(ConfigResolver(folder).resolve())
+                return _layer_flag_rules(ConfigResolver(folder).resolve(), flag_rules) or {}
         except Exception as e:  # noqa: BLE001 -- commands that need no config still run
             logger.warning("No permission rules read from the config, which could not be loaded: %s", e)
-        return {**(config_rules or {}), **(flag_rules or {})}
+        return dict(flag_rules or {})
 
     return load
 

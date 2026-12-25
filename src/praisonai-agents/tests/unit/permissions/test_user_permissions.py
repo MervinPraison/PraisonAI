@@ -863,3 +863,38 @@ def test_another_manager_type_keeps_its_own_lock():
     thread.start()
     thread.join(10)
     assert found == [PermissionAction.ASK]
+
+
+@pytest.mark.parametrize("load_again", [False, True])
+def test_a_config_rule_does_not_remove_the_saved_rule_it_stands_in_for(tmp_path, load_again):
+    def patterns():
+        return sorted((r.pattern, r.action.value) for r in _manager(tmp_path, {}).get_rules())
+
+    saved = PermissionRule(pattern="bash:rm *", action=PermissionAction.DENY)
+    _manager(tmp_path, {}).add_rule(saved)
+    manager = _manager(tmp_path, {"bash:rm *": "ask"})
+    if load_again:
+        manager.load_rules_from_config({"bash:rm *": "allow"})
+    manager.add_rule(PermissionRule(pattern="bash:git *", action=PermissionAction.ALLOW))
+    assert patterns() == [("bash:git *", "allow"), ("bash:rm *", "deny")]
+    manager.clear_rules()
+    assert patterns() == []
+
+
+@pytest.mark.parametrize("call", [COPY, MOVE])
+def test_a_piped_answer_counts_for_a_copy_or_move(call, monkeypatch):
+    import io
+
+    monkeypatch.setattr("sys.stdin", io.StringIO("o\n"))
+    agent = Agent(name="a", instructions="i", approval=ApprovalConfig(permissions={"copy:*": "ask", "move:*": "ask"}))
+    assert _decide(agent, call, False)
+
+
+def test_a_manager_without_user_rules_of_its_own_type_decides_as_before():
+    class Own(PermissionManager):
+        def __init__(self):
+            """Does not call the base class."""
+
+    agent = Agent(name="a", instructions="i")
+    agent._permission_manager = Own()
+    assert agent._manager_with_user_rules() is None

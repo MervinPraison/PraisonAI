@@ -564,7 +564,9 @@ def _parse_permissions(allow: Optional[List[str]], deny: Optional[List[str]], pe
                     file_config = yaml.safe_load(f)
                 if isinstance(file_config, dict):
                     config.update(file_config)
-        except (IOError, json.JSONDecodeError, yaml.YAMLError) as e:
+                elif file_config is not None:
+                    raise ValueError("it must map patterns to allow, deny or ask")
+        except (IOError, ValueError, yaml.YAMLError) as e:
             from ..output.console import get_output_controller
             output = get_output_controller()
             message = f"Failed to load permissions file: {e}"
@@ -945,6 +947,19 @@ def _permissions_from_config(config) -> Optional[dict]:
     return result or None
 
 
+def _layer_flag_rules(config, flag_rules: Optional[dict]) -> Optional[dict]:
+    """The config's permission rules under those of the command line.
+
+    A flag replaces the config's rule for the same pattern, unless a managed
+    policy sets it.
+    """
+    config_rules = _permissions_from_config(config) or {}
+    rules = {**config_rules, **(flag_rules or {})}
+    if getattr(config, "permissions_enforced", False):
+        rules.update(config_rules)
+    return rules or None
+
+
 def _apply_config_defaults(
     mcp: Optional[str],
     mcp_env: Optional[str],
@@ -984,16 +999,7 @@ def _resolve_run_defaults(config, permissions_config):
     mcp_servers = _collect_mcp_servers_from_config(config)
 
     # Permissions: merge config rules underneath CLI-provided rules.
-    config_perms = _permissions_from_config(config)
-    if config_perms:
-        if permissions_config:
-            merged = dict(config_perms)
-            merged.update(permissions_config)  # CLI flags override config
-            permissions_config = merged
-        else:
-            permissions_config = config_perms
-
-    return permissions_config, mcp_servers
+    return _layer_flag_rules(config, permissions_config), mcp_servers
 
 
 def _resolve_config_instructions() -> List[str]:
@@ -2116,7 +2122,7 @@ def run_main(
             approve_all_tools=approve_all_tools,
             approval_timeout=approval_timeout,
             invocation_permissions=flag_rules,
-            config_permissions=_apply_config_defaults(None, None, None)[2],
+            config_permissions=_apply_config_defaults(None, None, flag_rules)[2],
             continue_session=continue_session,
             session=session,
             create_session=create_session,
@@ -3721,11 +3727,11 @@ def _run_custom_agent(
         if verbose and "output" not in agent_config:
             agent_config["output"] = "verbose"
         
-        # Resolve per-agent permissions (from definition) layered with the config's
-        # rules and invocation flags. For the same pattern: flags > config > definition.
+        # Resolve per-agent permissions (from definition) under ``config_permissions``, the
+        # config's rules with the flags. For the same pattern: flags > config > definition.
         agent_permissions = agent_config.pop("permissions", None) or {}
         merged_permissions = {
-            **agent_permissions, **(config_permissions or {}), **(invocation_permissions or {})}
+            **agent_permissions, **(config_permissions or invocation_permissions or {})}
         # Calls that the config's rules leave open are asked about as in a run without rules.
         config_only = approval is None and not (agent_permissions or invocation_permissions)
         

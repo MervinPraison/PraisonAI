@@ -2857,7 +2857,7 @@ class ToolExecutionMixin:
         from ..approval import get_approval_registry
         from ..approval.protocols import ApprovalRequest, ApprovalDecision
         from ..approval.registry import DEFAULT_DANGEROUS_TOOLS
-        from ..permissions import PermissionAction, PermissionMode
+        from ..permissions.rules import PermissionAction, PermissionMode
         from ..tools import get_registry as get_tool_registry
 
         # PermissionMode / PermissionManager gate. This must run *before* the
@@ -3114,6 +3114,7 @@ class ToolExecutionMixin:
             # when nobody can answer, instead of waiting for a line on stdin.
             from ..approval.utils import build_permission_target, read_tool_paths
             interactive = (not manager_forces_approval or read_tool_paths(tool_name) is None
+                           or tool_name in ("copy_file", "move_file")
                            or self._doom_loop_interactive())
             console = {}
             # Nor does a prompt wait on a silent stdin where the user gave rules, unless
@@ -3170,9 +3171,11 @@ class ToolExecutionMixin:
 
     def _manager_with_user_rules(self):
         """The ``PermissionManager``, if the user gave this process rules, else ``None``."""
-        from ..permissions import PermissionManager
         manager = getattr(self, "_permission_manager", None)
-        return manager if isinstance(manager, PermissionManager) and manager._user_rules else None
+        if manager is None:
+            return None
+        from ..permissions import PermissionManager
+        return manager if isinstance(manager, PermissionManager) and getattr(manager, "_user_rules", None) else None
 
     def _user_rules_allow(self, tool_name, tool_args) -> bool:
         """Whether the user's rules allow this call, and no other rule asks about it.

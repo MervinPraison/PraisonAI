@@ -793,3 +793,66 @@ def test_agent_permissions_must_be_a_mapping(built, tmp_path, monkeypatch, flags
     assert result.exit_code != 0 and not built
     assert "approval.permissions' must map patterns to allow, deny or ask, got list" in " ".join(
         f"{result.output} {result.exception}".replace("│", " ").split())
+
+
+@pytest.mark.parametrize("rules, denied", [
+    ({"read:notes.txt": "deny", "read:*": "allow"}, True),
+    ({"read:notes.txt": "allow", "read:*": "deny"}, False),
+    ({"read:*": "allow", "*": "deny"}, False),
+])
+@pytest.mark.parametrize("argv", [["run", "w.yaml"], ["workflow", "run", "w.yaml"]], ids=" ".join)
+def test_the_rules_of_a_workflow_file_keep_their_order(built, tmp_path, monkeypatch, argv, rules, denied):
+    block = "permissions:\n" + "".join(f'  "{p}": {a}\n' for p, a in rules.items())
+    head = "process: workflow\n" if argv[0] == "run" else ""
+    (tmp_path / "work/w.yaml").write_text(head + WORKFLOW + block)
+    result = _invoke(monkeypatch, argv)
+    assert built, result.output
+    assert _all_deny(built) is denied
+
+
+@pytest.mark.parametrize("parent, own, denied", [
+    ('"read:*.txt": deny', "", True),
+    ('"read:*.txt": deny', '"read:*": allow', True),
+    ('"read:*": deny', '"read:notes.txt": allow', False),
+    ('"read:*": allow', '"read:*.txt": deny', True),
+    ('"read:*.txt": allow', '"read:*.txt": deny', True),
+])
+def test_the_rules_of_a_file_reach_the_files_it_includes(built, tmp_path, monkeypatch, parent, own, denied):
+    (tmp_path / "work/inc").mkdir()
+    (tmp_path / "work/inc/agents.yaml").write_text(WORKFLOW + (f"permissions: {{{own}}}\n" if own else ""))
+    (tmp_path / "work/w.yaml").write_text(f"name: p\npermissions: {{{parent}}}\nsteps:\n  - include: ./inc\n")
+    result = _invoke(monkeypatch, ["workflow", "run", "w.yaml"])
+    assert built, result.output
+    assert _all_deny(built) is denied
+
+
+def test_the_rules_of_a_template_apply(built, tmp_path):
+    from praisonai.cli.features.templates import TemplatesHandler
+
+    folder = tmp_path / "work/tpl"
+    folder.mkdir()
+    (folder / "TEMPLATE.yaml").write_text("name: tpl\nversion: 1.0.0\nworkflow: workflow.yaml\n")
+    (folder / "workflow.yaml").write_text(
+        "agents:\n  - {name: A, role: R, goal: g, backstory: b}\n"
+        "tasks:\n  - {name: t, description: go, expected_output: x, agent: A}\n" + RULE)
+    TemplatesHandler().cmd_run(["./tpl"])
+    assert _all_deny(built)
+
+
+@pytest.mark.parametrize("server", ["serve", "jobs"])
+def test_a_server_process_that_reloads_applies_the_rules(built, files, monkeypatch, server):
+    from praisonaiagents.permissions.manager import get_user_permissions
+
+    (files / "home/.praisonai/config.yaml").write_text(RULE)
+    if server == "jobs":
+        from praisonai.jobs import server as jobs
+
+        monkeypatch.setattr(jobs, "create_app", lambda: "app")
+        assert jobs._create_server_app() == "app"
+    else:
+        from praisonai.cli.features import serve
+
+        monkeypatch.setenv(serve._SERVE_RELOAD_ENV, '{"builder": "_app", "config": {}}')
+        monkeypatch.setattr(serve.ServeHandler, "_app", lambda self, config: lambda *a: None, raising=False)
+        assert serve._serve_app_factory()
+    assert get_user_permissions() == {"read:*.txt": "deny"}

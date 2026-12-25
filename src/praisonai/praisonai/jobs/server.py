@@ -108,6 +108,14 @@ async def lifespan(app: FastAPI):
         logger.info("Jobs API server stopped")
 
 
+def _create_server_app() -> FastAPI:
+    """App factory of :func:`start_server`, for worker processes too."""
+    from praisonai_code.cli.features._approval_bridge import apply_user_permissions
+
+    apply_user_permissions()
+    return create_app()
+
+
 def create_app(
     store: Optional[JobStore] = None,
     executor: Optional[JobExecutor] = None,
@@ -278,7 +286,7 @@ def start_server(
     os.environ["PRAISONAI_JOBS_BIND_HOST"] = host
     
     uvicorn.run(
-        "praisonai.jobs.server:create_app",
+        "praisonai.jobs.server:_create_server_app",
         host=host,
         port=port,
         reload=reload,

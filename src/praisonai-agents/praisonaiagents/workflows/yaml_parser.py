@@ -295,7 +295,10 @@ class YAMLWorkflowParser:
             # Convert roles format to agents format
             agents_data = self._convert_roles_to_agents(data['roles'])
         self._agents = self._parse_agents(agents_data)
-        from ..permissions.manager import attach_file_permissions
+        from ..permissions.manager import attach_file_permissions, combine_file_permissions
+        including = getattr(self, "_including_permissions", None)
+        if including:  # rules of the file that includes this one
+            data = {**data, 'permissions': combine_file_permissions(data.get('permissions'), including)}
         for agent_id, agent in self._agents.items():
             attach_file_permissions(agent, agents_data[agent_id], data)
         

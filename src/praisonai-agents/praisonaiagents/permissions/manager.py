@@ -290,21 +290,14 @@ def _warn_once(message: str, *args: Any) -> None:
         logger.warning(text)
 
 
-def attach_file_permissions(agent: Any, agent_config: Any, file_config: Any) -> None:
-    """Apply the permission rules an agents or workflow YAML file declares to ``agent``.
+def combine_file_permissions(*blocks: Any) -> Dict[str, Any]:
+    """Merge ``permissions`` blocks of YAML files, the nearest to the agent first.
 
-    Reads the agent's ``approval.permissions`` and ``permissions``, then the
-    file's top-level ``permissions``; the first rule for a pattern counts. A
-    top-level ``deny`` also holds behind a broader ``allow`` of the agent. A
-    pattern the user set for this process keeps the user's action, also where the
-    agent was built with the file's rule. The agent's approval backend and default
-    denials stay as they are.
+    The first rule for a pattern counts. A ``deny`` of a later block also holds
+    behind a broader ``allow`` of an earlier one.
     """
-    agent_config = agent_config if isinstance(agent_config, dict) else {}
-    approval = agent_config.get("approval")
     rules: Dict[str, Any] = {}
-    for block in (approval.get("permissions") if isinstance(approval, dict) else None,
-                  agent_config.get("permissions"), file_config.get("permissions")):
+    for block in blocks:
         if not block:
             continue
         if not isinstance(block, dict):
@@ -314,17 +307,34 @@ def attach_file_permissions(agent: Any, agent_config: Any, file_config: Any) -> 
             if not isinstance(pattern, str):  # YAML reads ``on:`` as True and ``404:`` as a number
                 raise ValueError(f"A pattern in 'permissions' must be text, got {pattern!r}. Put it in quotes.")
         first: Dict[str, Any] = {}  # the first match decides, so these denials go ahead
-        behind_agent = bool(rules) and block is file_config.get("permissions")
+        nearer = list(rules)
         for pattern, rule in block.items():
             action = rule.get("action") if isinstance(rule, dict) else rule
             if pattern in rules:
                 continue
-            if behind_agent and str(action).lower() == "deny" and not any(
+            if nearer and str(action).strip().lower() == "deny" and not any(
                     fnmatch.fnmatch(known, pattern) for known in rules):
                 first[pattern] = rule
             else:
                 rules[pattern] = rule
         rules = {**first, **rules}
+    return rules
+
+
+def attach_file_permissions(agent: Any, agent_config: Any, file_config: Any) -> None:
+    """Apply the permission rules an agents or workflow YAML file declares to ``agent``.
+
+    Reads the agent's ``approval.permissions`` and ``permissions``, then the
+    file's top-level ``permissions`` (see :func:`combine_file_permissions`). A
+    pattern the user set for this process keeps the user's action, also where the
+    agent was built with the file's rule. The agent's approval backend and default
+    denials stay as they are.
+    """
+    agent_config = agent_config if isinstance(agent_config, dict) else {}
+    approval = agent_config.get("approval")
+    rules = combine_file_permissions(
+        approval.get("permissions") if isinstance(approval, dict) else None,
+        agent_config.get("permissions"), file_config.get("permissions"))
     if not rules:
         return
     manager = getattr(agent, "_permission_manager", None)
@@ -422,6 +432,7 @@ class PermissionManager:
         
         self._rules: List[PermissionRule] = []
         self._declared_ids: set = set()  # rules from config, not saved by the user
+        self._replaced_rules: List[PermissionRule] = []  # saved rules that a config rule stands in for
         self._user_rules: List[PermissionRule] = []
         self._host_ids: set = set()  # rules of the user or a YAML file, not Python code
         self._rules_unavailable = False
@@ -541,7 +552,8 @@ class PermissionManager:
         path = self._get_rules_path()
         try:
             # Rules of a config or YAML file stay there.
-            payload = [r.to_dict() for r in self._rules if r.id not in self._declared_ids]
+            payload = [r.to_dict() for r in self._rules + self._replaced_rules
+                       if r.id not in self._declared_ids]
             self._validate_rule_payload(payload)
             atomic_write_json(path, payload, indent=2)
             return True
@@ -2035,6 +2047,7 @@ class PermissionManager:
         """Clear all rules."""
         with self._lock:
             self._rules.clear()
+            self._replaced_rules.clear()
             if self._save_rules():
                 self._rules_unavailable = False
     
@@ -2067,6 +2080,7 @@ class PermissionManager:
                 logger.error("Refusing to import invalid permission rules: %s", e)
                 return
             self._rules = imported
+            self._replaced_rules.clear()
             self._approvals = [PersistentApproval.from_dict(a) for a in data.get("approvals", [])]
             self._rules_unavailable = unavailable
             if "agent_name" in data:
@@ -2123,12 +2137,15 @@ class PermissionManager:
                     continue
                     
                 incoming_rules.append(rule)
-            if not persist:
-                self._declared_ids.update(r.id for r in incoming_rules)
             
             # Remove existing rules with same pattern to avoid duplicates
             # (pattern, agent_name, is_regex) uniquely identifies a rule for matching
             incoming_keys = {(r.pattern, r.agent_name, r.is_regex) for r in incoming_rules}
+            if not persist:
+                self._replaced_rules += [
+                    r for r in self._rules if r.id not in self._declared_ids
+                    and (r.pattern, r.agent_name, r.is_regex) in incoming_keys]
+                self._declared_ids.update(r.id for r in incoming_rules)
             self._rules = [
                 r for r in self._rules
                 if (r.pattern, r.agent_name, r.is_regex) not in incoming_keys
