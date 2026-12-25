@@ -160,8 +160,8 @@ def test_a_note_sent_during_the_final_answer_waits_for_the_next_turn(stub, monke
     assert agent.get_steering_status()["pending_count"] == 0
 
 
-def test_a_note_taken_for_a_tool_call_is_always_in_its_result(stub, monkeypatch):
-    """Two calls may see one interrupt; the slower one takes the note behind it and must pass it on."""
+def test_a_normal_note_behind_an_interrupt_never_stops_a_tool(stub, monkeypatch):
+    """Two calls may see one interrupt; the slower one finds the note behind it and leaves it for the model."""
     ran = []
     agent = _steered_agent("openai_client", stub, [])
     agent.tools = [lambda: ran.append(1)]
@@ -171,8 +171,10 @@ def test_a_note_taken_for_a_tool_call_is_always_in_its_result(stub, monkeypatch)
     monkeypatch.setattr(agent._message_steering, "get_pending_messages", lambda: seen)
     agent.steer(NOTE)
     assert "stop the search" in agent.execute_tool("lookup", {})
-    assert NOTE in agent.execute_tool("lookup", {})
     assert ran == []
+    assert NOTE not in str(agent.execute_tool("lookup", {}))
+    assert ran == [1]
+    assert [NOTE in note for note in agent._drain_steering_messages()] == [True]
 
 
 @pytest.mark.parametrize("priority,stops", [
