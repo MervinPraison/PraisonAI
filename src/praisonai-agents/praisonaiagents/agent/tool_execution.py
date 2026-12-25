@@ -2902,18 +2902,20 @@ class ToolExecutionMixin:
         tool_registry = get_tool_registry()
         trust_level = tool_registry.get_trust_level(tool_name)
         
-        # A rule of the user answers the default prompt, not one of a backend that was
-        # configured. A host backend in plan mode decides about allowed calls, too.
+        # A rule of the user answers the default prompt. A backend that was configured,
+        # for this agent or in the registry, still decides about the calls it allows.
         if ((backend is None or getattr(backend, "attached_by_default", False) is True)
-                and not manager_forces_approval and not mcp_risk and self._user_rules_allow(tool_name, tool_args)
-                and getattr(get_approval_registry()._configured_backend(getattr(self, "name", None)),
-                            "permission_mode", None) != PermissionMode.PLAN):
-            decision = ApprovalDecision(approved=True, reason="Allowed by a permission rule")
-            if is_async:
-                async def _allowed():
-                    return decision
-                return _allowed()
-            return decision
+                and not manager_forces_approval and not mcp_risk and self._user_rules_allow(tool_name, tool_args)):
+            configured = get_approval_registry()._configured_backend(getattr(self, "name", None))
+            if configured is not None and getattr(configured, "attached_by_default", False) is not True:
+                backend = None  # the registry asks the configured one
+            else:
+                decision = ApprovalDecision(approved=True, reason="Allowed by a permission rule")
+                if is_async:
+                    async def _allowed():
+                        return decision
+                    return _allowed()
+                return decision
 
         if backend is not None:
             # Also honour approval requirements registered through the public
@@ -3172,16 +3174,21 @@ class ToolExecutionMixin:
                     **({} if sticky else {"sticky": False}),
                 )
 
-    def _denied_by_tier(self, tool_name, tool_args) -> bool:
+    def _denied_by_tier(self, tool_name, tool_args, *, every_call=False) -> bool:
         """Whether the tier set at construction refuses this call.
 
         A user rule that allows the call lifts a default denial, but not a preset
-        that was chosen in code (``approval="read_only"``).
+        that was chosen in code (``approval="read_only"``). With *every_call*:
+        whether no call at all is allowed, so that the tool need not be offered.
         """
-        return bool(self._perm_deny) and tool_name in self._perm_deny and (
-            isinstance(self._approval_config, str)
-            or tool_name not in self._resolve_default_deny_set()
-            or not self._user_rules_allow(tool_name, tool_args))
+        if not self._perm_deny or tool_name not in self._perm_deny:
+            return False
+        if isinstance(self._approval_config, str) or tool_name not in self._resolve_default_deny_set():
+            return True
+        if not every_call:
+            return not self._user_rules_allow(tool_name, tool_args)
+        manager = self._manager_with_user_rules() if getattr(self, "_user_rules_approve", True) else None
+        return manager is None or not manager.user_may_allow(tool_name, getattr(self, "name", None))
 
     def _manager_with_user_rules(self):
         """The ``PermissionManager``, if the user gave this process rules, else ``None``."""

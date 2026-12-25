@@ -483,17 +483,13 @@ def ask_on_pipe(monkeypatch):
         os.close(write_fd)
 
 
-_pollable_pipe = pytest.mark.skipif(sys.platform == "win32", reason="a pipe cannot be polled on Windows")
-
-
 @pytest.mark.parametrize("typed, approved", [
-    ("a\n", True), *(pytest.param(typed, False, marks=_pollable_pipe) for typed in ("", "x\n", "d\n")),
+    ("a\n", True), ("", False), ("a", False), ("x\n", False), ("d\n", False),
 ])
 def test_prompt_of_a_rule_takes_a_piped_answer_without_waiting(ask_on_pipe, typed, approved):
     assert ask_on_pipe(typed)[0].approved is approved
 
 
-@_pollable_pipe
 def test_prompt_of_a_rule_is_shown_before_it_waits(ask_on_pipe, monkeypatch):
     import io
 
@@ -715,6 +711,30 @@ def test_agents_that_a_plan_run_delegates_to_are_in_plan_mode(tmp_path, monkeypa
     assert isinstance(call, dict) is plan  # an error
 
 
+@pytest.mark.parametrize("terminal", [False, True])
+@pytest.mark.parametrize("name, approved", [("console", True), ("plan", False), ("host", False)])
+def test_a_backend_named_for_chat_decides_as_it_does_for_run(monkeypatch, terminal, name, approved):
+    """``chat --approval`` and ``code --plan`` set the backend in the registry, ``run`` on the agent."""
+    from praisonaiagents import Agent
+    from praisonaiagents.approval import ApprovalDecision, get_approval_registry
+    from praisonai_code.cli.features._approval_bridge import resolve_approval_backend
+
+    class Host:
+        async def request_approval(self, request):
+            return ApprovalDecision(approved=False)
+
+    set_user_permissions({"write:*": "allow"})
+    monkeypatch.setattr("sys.stdin", None)
+    monkeypatch.setattr(Agent, "_is_interactive_session", staticmethod(lambda: terminal))
+    backend = Host() if name == "host" else resolve_approval_backend(name, non_interactive=True)
+    call = ("write_file", {"filepath": "o.txt", "content": "x"})
+    on_agent = Agent(name="a", instructions="i", approval=backend)
+    assert on_agent._resolve_approval_decision(*call).approved is approved
+    monkeypatch.setattr(get_approval_registry(), "_global_backend", backend)
+    get_approval_registry().clear_approved()
+    assert Agent(name="a", instructions="i")._resolve_approval_decision(*call).approved is approved
+
+
 _ALLOW_ALL, _ASK_CAT, _ALLOW_CAT = {"bash:*": "allow"}, {"bash:cat *": "ask"}, {"bash:cat *": "allow"}
 
 
@@ -757,13 +777,11 @@ def test_file_rules_hold_for_their_agent_and_below_saved_answers(tmp_path):
 
 
 @pytest.mark.parametrize("typed, reason", [("", "No terminal to ask"), ("n\n", "User decision")])
-@_pollable_pipe
 def test_a_prompt_that_nobody_answers_names_the_reason(ask_on_pipe, typed, reason):
     decision, = ask_on_pipe(typed)
     assert decision.approved is False and decision.reason.startswith(reason)
 
 
-@_pollable_pipe
 def test_parallel_prompts_take_one_answer_each(monkeypatch):
     import asyncio
     import os

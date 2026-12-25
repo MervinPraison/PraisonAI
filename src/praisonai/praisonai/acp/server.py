@@ -99,6 +99,7 @@ class _EditorApproval:
     """
 
     reuse_answers = False  # "Allow" is for one call, so the registry asks each time
+    attached_by_default = True  # an ``allow`` rule of the user answers it
 
     def __init__(self, server: "ACPServer", loop: asyncio.AbstractEventLoop):
         self._server = server

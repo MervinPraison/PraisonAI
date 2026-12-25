@@ -691,22 +691,50 @@ def test_a_user_allow_lifts_a_default_denial_for_that_call(approval, rules, call
 
 
 @pytest.mark.parametrize("is_async", [False, True])
-@pytest.mark.parametrize("mode, approved", [("plan", False), ("default", True)])
-def test_a_host_backend_in_plan_mode_decides_about_allowed_calls(mode, approved, is_async, monkeypatch):
+@pytest.mark.parametrize("terminal", [False, True])
+@pytest.mark.parametrize("set_for", [None, "a"])
+@pytest.mark.parametrize("default_prompt", [False, True])
+def test_a_configured_backend_decides_about_allowed_calls(
+        default_prompt, set_for, terminal, is_async, no_answer, monkeypatch):
     from praisonaiagents.approval import ApprovalDecision, get_approval_registry
-    from praisonaiagents.permissions import PermissionMode
+
+    asked = []
 
     class Host:
-        permission_mode = PermissionMode(mode)
+        attached_by_default = default_prompt  # a rule answers a host's default prompt
 
         async def request_approval(self, request):
+            asked.append(request.tool_name)
             return ApprovalDecision(approved=False)
 
-    monkeypatch.setattr(get_approval_registry(), "_global_backend", Host())
+    registry = get_approval_registry()
+    monkeypatch.setattr(registry, "_global_backend", None)
+    monkeypatch.setattr(registry, "_agent_backends", {})
+    registry.set_backend(Host(), agent_name=set_for)
+    monkeypatch.setattr(Agent, "_is_interactive_session", staticmethod(lambda: terminal))
     set_user_permissions({"write:*": "allow"})
     agent = Agent(name="a", instructions="i")
-    agent._approval_backend = None
-    assert _decide(agent, WRITE, is_async) is approved
+    assert (agent._approval_backend is not None) is terminal
+    assert _decide(agent, WRITE, is_async) is default_prompt
+    assert asked == ([] if default_prompt else ["write_file"])
+
+
+@pytest.mark.parametrize("default_prompt", [False, True])
+def test_a_callback_can_be_marked_as_the_default_prompt(default_prompt, no_answer, monkeypatch):
+    from praisonaiagents.approval import ApprovalDecision, get_approval_registry, set_approval_callback
+
+    def callback(name, arguments, risk_level):
+        return ApprovalDecision(approved=False)
+
+    if default_prompt:
+        callback.attached_by_default = True
+    monkeypatch.setattr(get_approval_registry(), "_global_backend", None)
+    set_approval_callback(callback)
+    set_user_permissions({"write:*": "allow"})
+    try:
+        assert _decide(Agent(name="a", instructions="i"), WRITE, False) is default_prompt
+    finally:
+        set_approval_callback(None)
 
 
 def test_a_name_rule_leaves_paths_outside_the_workspace_and_secrets_open(tmp_path, no_answer):
