@@ -168,12 +168,17 @@ def reciprocal_rank_fusion(
         Fused and re-ranked list of results
     """
     # Track scores by document ID
-    fused_scores: Dict[str, float] = {}
-    doc_map: Dict[str, RetrievalResult] = {}
+    fused_scores: Dict[Any, float] = {}
+    doc_map: Dict[Any, RetrievalResult] = {}
     
     for results in result_lists:
         for rank, result in enumerate(results):
-            doc_key = result.doc_id or result.text[:100]  # Use text prefix as fallback key
+            # doc_id names the source document; chunks of one document only
+            # differ by chunk_index, so both are needed to identify a hit.
+            if result.doc_id:
+                doc_key = (result.doc_id, result.chunk_index)
+            else:
+                doc_key = result.text[:100]  # Use text prefix as fallback key
             
             # RRF score: 1 / (k + rank)
             rrf_score = 1.0 / (k + rank + 1)
