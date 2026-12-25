@@ -20,7 +20,10 @@ from __future__ import annotations
 
 import ast
 import functools
+import re
 from pathlib import Path
+
+from tests.source_scan import GAP, names_text, parse
 
 _SRC = Path(__file__).resolve().parents[4]
 _PACKAGES = (
@@ -38,6 +41,9 @@ _HELPER = "praisonai-agents/praisonaiagents/tools/url_safety.py"
 _VERBS = {"get", "post", "put", "patch", "delete", "head", "options", "request", "stream"}
 _CALLS = {("requests", v) for v in _VERBS} | {("httpx", v) for v in _VERBS}
 _CLIENTS = {("httpx", "Client"), ("httpx", "AsyncClient"), ("requests", "Session"), ("aiohttp", "ClientSession")}
+_SITES = _CALLS | _CLIENTS
+# Every shape _kind() recognises, as text.
+_MAY_FETCH = re.compile("urlopen|build_opener|" + "|".join(rf"{mod}{GAP}\.{GAP}{attr}" for mod, attr in sorted(_SITES)))
 
 
 def _dotted(node):
@@ -75,7 +81,7 @@ def _kind(call: ast.Call):
         return None
     if name[-1] in ("urlopen", "build_opener"):
         return name[-1]
-    if len(name) >= 2 and (name[-2], name[-1]) in _CALLS | _CLIENTS:
+    if len(name) >= 2 and (name[-2], name[-1]) in _SITES:
         return f"{name[-2]}.{name[-1]}"
     return None
 
@@ -88,9 +94,9 @@ def _scan(rel: str, root: Path = _SRC) -> set:
             continue
         try:
             text = file.read_text(encoding="utf-8")
-            if not any(word in text for word in ("requests", "httpx", "urlopen", "build_opener", "aiohttp")):
+            if not _MAY_FETCH.search(names_text(text)):
                 continue
-            tree = ast.parse(text)
+            tree = parse(text)
         except (SyntaxError, UnicodeDecodeError):
             continue
         scope = []

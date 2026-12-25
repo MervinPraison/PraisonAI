@@ -8,6 +8,7 @@ reported the same way. Same behaviour on the OpenAI and litellm routes.
 """
 import pytest
 
+from praisonaiagents.tools.retry import RetryPolicy
 from tests.unit.contract.test_chat_path_contract import (  # noqa: F401  (fixture)
     REQUESTS, _agent, _tool_outputs, _turn, stub,
 )
@@ -38,7 +39,8 @@ def test_non_transient_error_runs_once_and_reaches_model(stub, route, mode):
 @pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("exc", [TimeoutError("upstream timed out"),
                                  ConnectionError("connection reset")])
-def test_transient_error_is_retried_then_reaches_model(stub, route, mode, exc):
+def test_transient_error_is_retried_then_reaches_model(stub, monkeypatch, route, mode, exc):
+    monkeypatch.setattr(RetryPolicy, "get_delay_ms", lambda self, attempt: 1)  # no real back-off
     calls = []
     agent = _agent(route, stub, tools=[_raising_tool(exc, calls)])
     _turn(agent, mode)

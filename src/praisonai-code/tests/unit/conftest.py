@@ -1,7 +1,9 @@
 """Shared fixtures for the praisonai-code unit tests."""
 
 import ast
+import importlib
 import os
+import socketserver
 import sys
 from pathlib import Path
 
@@ -10,6 +12,10 @@ import pytest
 # Bind its ``get_sessions_dir`` before a test patches ``praisonaiagents.paths``:
 # a first import under that patch would keep the fake for the whole run.
 import praisonaiagents.session.store  # noqa: F401
+
+# ``shutdown()`` returns only after ``serve_forever`` finishes its current poll,
+# 0.5 seconds by default, and every test with a local stub server waits for it.
+socketserver.BaseServer.serve_forever.__defaults__ = (0.01,)
 
 # Every environment variable ConfigResolver folds into its "environment" layer.
 # Kept in sync with the resolver by test_config_env_isolation.py, which parses
@@ -63,6 +69,26 @@ def isolated_config_env(monkeypatch):
     """
     for name in CONFIG_ENV_VARS + CONFIG_USER_ENV_VARS:
         monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture
+def no_memory_models(monkeypatch):
+    """Fail the memory layer's own model calls at once.
+
+    A session turns shared memory on, which asks one model for embeddings and
+    another to score each answer. With no provider to reach, those calls fail
+    anyway, but only after the client's retries and their back-off.
+    """
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("no model for the memory layer in this test")
+
+    package = importlib.import_module("praisonaiagents.embedding")
+    monkeypatch.setattr(package, "embedding", unavailable, raising=False)
+    try:
+        import litellm
+    except ImportError:
+        return
+    monkeypatch.setattr(litellm, "completion", unavailable)
 
 
 @pytest.fixture(autouse=True)
