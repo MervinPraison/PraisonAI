@@ -1,0 +1,40 @@
+name: One-time token check
+
+# Temporary, never merged. Shows which organization each saved token belongs to,
+# as its last four characters only.
+on:
+  push:
+    branches: [claude/project-thread-lgiop9]
+
+permissions: {}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Check each token
+        env:
+          TOKEN_PRIMARY: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          TOKEN_SECONDARY: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_B }}
+          TOKEN_TERTIARY: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_C }}
+        run: |
+          set -uo pipefail
+          for slot in PRIMARY SECONDARY TERTIARY; do
+            name="TOKEN_${slot}"
+            token="${!name}"
+            if [ -z "$token" ]; then echo "RESULT ${slot}: not set"; continue; fi
+            headers=$(mktemp); body=$(mktemp)
+            code=$(curl -sS --max-time 30 -D "$headers" -o "$body" -w '%{http_code}' \
+              https://api.anthropic.com/v1/messages \
+              -H "Authorization: Bearer ${token}" \
+              -H 'anthropic-version: 2023-06-01' \
+              -H 'anthropic-beta: oauth-2025-04-20' \
+              -H 'content-type: application/json' \
+              -d '{"model":"claude-haiku-5-5","max_tokens":1,"messages":[{"role":"user","content":"."}]}' 2>/dev/null)
+            org=$(tr -d '\r' < "$headers" | awk -F': ' 'tolower($1)=="anthropic-organization-id"{print $2}')
+            [ -n "$org" ] && echo "::add-mask::${org}"
+            error=$(jq -r '.error.type // "none"' "$body" 2>/dev/null | tr -cd 'a-z_')
+            echo "RESULT ${slot}: http=${code} error=${error} org_last4=${org: -4}"
+            rm -f "$headers" "$body"
+          done
