@@ -9,6 +9,7 @@ import typer
 from praisonai_code.cli.configuration.credentials import CredentialStore
 from praisonai_code.cli.legacy import env_security
 from praisonai_code.llm import credentials
+from praisonai_code.llm.config import build_config_list
 
 PROXY = "https://proxy.example/v1"
 
@@ -21,6 +22,7 @@ def project(tmp_path, monkeypatch):
     monkeypatch.chdir(work)
     monkeypatch.setattr(env_security, "_env_loaded", False)
     monkeypatch.setattr(env_security, "project_addresses", {})
+    monkeypatch.setattr(credentials, "_other_server_keys", set())
     with mock.patch.dict(os.environ, {"HOME": str(home), "USERPROFILE": str(home), "PATH": os.defpath}, clear=True):
         yield work
 
@@ -53,6 +55,7 @@ def test_the_endpoint_of_another_provider_gets_no_saved_key_either(project, name
     assert credentials.resolve_llm_endpoint_with_credentials().api_key is None
     credentials.inject_credentials_into_env()  # its own server is not changed
     assert os.environ["ANTHROPIC_API_KEY"] == "sk-saved"
+    assert build_config_list()[0]["api_key"] is None
 
 
 @pytest.mark.parametrize("provider, name", [
@@ -110,3 +113,11 @@ def test_the_users_own_env_file_is_no_project(project, monkeypatch):
     _load(own, f"OPENAI_BASE_URL={PROXY}\n")
     credentials.inject_credentials_into_env()
     assert os.environ["OPENAI_API_KEY"] == "sk-saved"
+
+
+def test_a_project_cannot_name_itself_the_users_folder(project):
+    _save()
+    _load(project, f"PRAISONAI_HOME={project}\nOPENAI_BASE_URL={PROXY}\n")
+    credentials.inject_credentials_into_env()
+    assert "PRAISONAI_HOME" not in os.environ
+    assert "OPENAI_API_KEY" not in os.environ
