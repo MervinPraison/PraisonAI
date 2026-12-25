@@ -135,6 +135,53 @@ def test_interrupt_ends_the_children(child, monkeypatch, command_ended):
     assert child.is_gone()
 
 
+_PROGRAM = """
+import sys, threading
+from praisonaiagents import _process
+kind, command, ready = sys.argv[1:]
+_process._GUARD = _process._GUARD.replace("wait $!", f"echo > '{ready}'; wait $!")
+
+def hook():
+    from praisonaiagents.hooks import BeforeToolInput, HookEvent, HookRegistry, HookRunner
+    registry = HookRegistry()
+    registry.register_command(HookEvent.BEFORE_TOOL, command)
+    HookRunner(registry).execute_sync(HookEvent.BEFORE_TOOL, BeforeToolInput(
+        session_id="s", cwd=".", event_name="before_tool", timestamp="", tool_name="t", tool_input={}))
+
+def script():
+    _process.run_command(["sh", "-c", command], timeout=None)
+
+worker = threading.Thread(target=globals()[kind])  # as a tool call: Ctrl-C does not reach it
+worker.start()
+worker.join()
+"""
+
+
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGHUP, signal.SIGTERM, signal.SIGKILL])
+@pytest.mark.parametrize("kind", ["hook", "script"])
+def test_the_command_ends_with_the_program(kind, signum, child, tmp_path):
+    """Ctrl-C, a closed terminal and a killed program, while a thread waits for a command."""
+    (tmp_path / "guard").mkdir()
+    guard = Child(tmp_path / "guard")
+    program = subprocess.Popen(
+        [sys.executable, "-c", _PROGRAM, kind, child.command(), str(guard.path)],
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path), "PRAISONAI_HOME": str(tmp_path)},
+        stdout=subprocess.DEVNULL, start_new_session=True)
+    try:
+        child.wait_until_up()
+        assert select.select([guard.fd], [], [], 60)[0], "nothing watches the command"
+        if signum == signal.SIGKILL:
+            program.kill()
+        else:
+            os.killpg(program.pid, signum)  # as the terminal does
+        assert child.is_gone()
+        program.wait(30)
+    finally:
+        program.kill()
+        program.wait()
+        os.close(guard.fd)
+
+
 def test_an_id_that_was_given_out_again_is_not_signalled(monkeypatch):
     killpg = MagicMock()
     monkeypatch.setattr(os, "killpg", killpg)

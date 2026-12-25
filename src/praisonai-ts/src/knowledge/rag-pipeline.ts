@@ -20,6 +20,7 @@
  * ```
  */
 
+import { cosineSimilarity } from '../search/entries';
 import { createKeywordSearch } from '../search/keyword';
 import { randomUUID } from '../utils/uuid';
 
@@ -134,7 +135,7 @@ export class MemoryVectorStore implements RAGVectorStore {
 
         for (const [id, item] of this.store) {
             if (!matches(item.metadata, filter)) continue;
-            const score = this.cosineSimilarity(vector, item.vector);
+            const score = cosineSimilarity(vector, item.vector);
             results.push({ id, score, metadata: item.metadata });
         }
 
@@ -147,18 +148,6 @@ export class MemoryVectorStore implements RAGVectorStore {
 
     async clear(): Promise<void> {
         this.store.clear();
-    }
-
-    private cosineSimilarity(a: number[], b: number[]): number {
-        if (a.length !== b.length) return 0;
-        let dot = 0, normA = 0, normB = 0;
-        for (let i = 0; i < a.length; i++) {
-            dot += a[i] * b[i];
-            normA += a[i] * a[i];
-            normB += b[i] * b[i];
-        }
-        const denom = Math.sqrt(normA) * Math.sqrt(normB);
-        return denom === 0 ? 0 : dot / denom;
     }
 }
 

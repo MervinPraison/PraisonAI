@@ -1741,6 +1741,12 @@ Write the complete compiled report:"""
             )
             return await result if inspect.isawaitable(result) else result
         from ..hooks.middleware import work_clock
+        from .tool_execution import _ToolArgumentError
+        if hasattr(self, "_clean_tool_arguments"):
+            try:  # hooks and traces see the names the tool will get
+                arguments = self._clean_tool_arguments(function_name, arguments, tools_override)
+            except _ToolArgumentError:
+                pass  # refused in _execute_tool_async_impl
         holder = {}
         token = _model_facing_holder.set(holder)
         # Middleware can call its downstream handler more than once per dispatch.
@@ -1755,7 +1761,7 @@ Write the complete compiled report:"""
             _model_facing_holder.reset(token)
         return _swap_in_model_facing(result, holder)
 
-    async def _gate_tool_async(self, function_name: str, arguments: Dict[str, Any]):
+    async def _gate_tool_async(self, function_name: str, arguments: Dict[str, Any], tools_override=None):
         """BEFORE_TOOL hook, loop detection and argument validation, once per call.
 
         Same order as the sync path. Returns ``(refusal, blocked_result)``:
@@ -1797,7 +1803,11 @@ Write the complete compiled report:"""
                     return f"Execution of {function_name} was blocked by security policy.", None
                 for res in before_results:
                     if res.output and res.output.modified_input:
-                        arguments.update(res.output.modified_input)
+                        if hasattr(self, "_update_tool_arguments"):
+                            self._update_tool_arguments(
+                                function_name, arguments, res.output.modified_input, tools_override)
+                        else:
+                            arguments.update(res.output.modified_input)
 
         # Result-aware tool-loop detection (async parity with the sync path in
         # tool_execution.py). Without this, an agent driven via achat()/astart()
@@ -2072,7 +2082,7 @@ Write the complete compiled report:"""
                     StreamEventType.TOOL_CALL_START, function_name, arguments, tool_call_id,
                 ))
             with work_clock_paused():
-                refusal, result = await self._gate_tool_async(function_name, arguments)
+                refusal, result = await self._gate_tool_async(function_name, arguments, tools_override)
             if refusal is not None:
                 result = refusal
             elif result is None:
@@ -2252,7 +2262,7 @@ Write the complete compiled report:"""
         from ..hooks.middleware import work_clock_paused
         from .tool_execution import (
             _CALLER_ERROR_TYPES, _checking_tools, _class_tool_arguments, _class_tool_method, _raised_error,
-            _raised_retry_verdict, _with_tool_idempotency_key,
+            _raised_retry_verdict, _ToolArgumentError, _with_tool_idempotency_key,
         )
         _holder = _model_facing_holder.get()
         if _holder is not None:
@@ -2272,10 +2282,14 @@ Write the complete compiled report:"""
             # Check if approval is required for this tool (protocol-driven)
             try:
                 with work_clock_paused(), _checking_tools(self, tools_override):
+                    if hasattr(self, "_clean_tool_arguments"):
+                        arguments = self._clean_tool_arguments(function_name, arguments, tools_override)
                     result = await self._check_tool_approval_async(function_name, arguments)
                 if isinstance(result, dict):
                     return result  # Error dict
                 _, arguments = result
+            except _ToolArgumentError as e:
+                return {"error": str(e), "_praison_retryable": False}
             except Exception as e:
                 error_msg = f"Error during approval process: {str(e)}"
                 logger.error(error_msg)
