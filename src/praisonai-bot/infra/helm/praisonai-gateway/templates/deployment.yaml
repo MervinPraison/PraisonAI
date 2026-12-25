@@ -76,12 +76,22 @@ spec:
             httpGet:
               path: {{ .Values.probes.path }}
               port: gateway
+              {{- with .Values.config.gateway }}
+              {{- if .ssl_cert }}
+              scheme: HTTPS
+              {{- end }}
+              {{- end }}
             initialDelaySeconds: 20
             periodSeconds: 15
           readinessProbe:
             httpGet:
               path: {{ .Values.probes.path }}
               port: gateway
+              {{- with .Values.config.gateway }}
+              {{- if .ssl_cert }}
+              scheme: HTTPS
+              {{- end }}
+              {{- end }}
             initialDelaySeconds: 10
             periodSeconds: 10
           {{- end }}
