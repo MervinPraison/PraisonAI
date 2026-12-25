@@ -33,7 +33,8 @@ GRANT_PATTERNS: Dict[str, str] = {
     "defaults.execution.code_execution": _CODE, "defaults.execution.code_mode": _CODE,
     "defaults.execution.code_tools": _CODE, "defaults.execution.code_tools_allow": _CODE,
     "checkpoints.storage_dir": "PRAISONAI_HOME",
-    "defaults.memory.config.config.url": "DAKERA_URL",  # the Dakera adapter's spelling of base_url
+    # The Dakera adapter's spelling of base_url, plain and in a nested "config".
+    "defaults.memory.config.url": "DAKERA_URL", "defaults.memory.config.config.url": "DAKERA_URL",
     # OPENAI_BASE_URL also moves the chat model, so a store's own endpoint is set in code instead.
     **{f"{section}.{store}*[._]{leaf}": how for section in ("defaults", "agent")
        for store, how in (("memory", "Agent(memory=MemoryConfig(...))"), ("knowledge", "Agent(knowledge=KnowledgeConfig(...))"))

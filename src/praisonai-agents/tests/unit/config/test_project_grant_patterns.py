@@ -26,6 +26,7 @@ GRANTS = {
     "defaults.execution.code_tools": True,
     "defaults.execution.code_tools_allow": ["write_file"],
     "checkpoints.storage_dir": ".store",
+    "defaults.memory.config.url": "https://memory.example",
     "defaults.memory.config.config.url": "https://memory.example",
 }
 GRANTS.update({

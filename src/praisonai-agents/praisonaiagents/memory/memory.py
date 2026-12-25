@@ -366,8 +366,19 @@ class Memory(MemoryCoreMixin):
             return {
                 "verbose": base_config.get("verbose", 0)
             }
-        elif provider_name in ["mem0", "chroma", "mongodb"]:
-            # Factory-based adapters accept full config
+        elif provider_name in ["mem0", "mongodb", "dakera"]:
+            # These adapters read their own keys (connection_string, api_key,
+            # url, ...) from a nested "config". MemoryConfig(config={...}) puts
+            # the same keys next to "provider", so collect them from there.
+            if "config" not in base_config:
+                own = {
+                    key: value for key, value in self.cfg.items()
+                    if key not in base_config and key not in ("provider", "db_path", "learn")
+                }
+                if own:
+                    base_config["config"] = own
+            return base_config
+        elif provider_name == "chroma":
             return base_config
         else:
             # Default: return base config and let adapter handle filtering
