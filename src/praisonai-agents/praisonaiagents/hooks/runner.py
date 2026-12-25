@@ -8,6 +8,7 @@ Python functions and shell commands.
 import os
 import json
 import time
+import signal
 import asyncio
 import inspect
 from praisonaiagents._logging import get_logger
@@ -331,19 +332,21 @@ class HookRunner:
         command = self._expand_command(hook.command, input_data)
         
         try:
-            # Create subprocess
+            input_json = json.dumps(input_data.to_dict()).encode()
+
+            # In a process group of its own, so that _end_command() can end
+            # everything the command has started (no effect on Windows).
             process = await asyncio.create_subprocess_shell(
                 command,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=env,
-                cwd=self._cwd
+                cwd=self._cwd,
+                start_new_session=True,
             )
             
             # Send input as JSON
-            input_json = json.dumps(input_data.to_dict()).encode()
-            
             try:
                 stdout, stderr = await asyncio.wait_for(
                     process.communicate(input=input_json),
@@ -351,12 +354,10 @@ class HookRunner:
                 )
             except asyncio.CancelledError:
                 # Caller cancelled (e.g. a shutdown deadline): don't orphan the child.
-                if process.returncode is None:
-                    process.kill()
+                await self._end_command(process)
                 raise
             except asyncio.TimeoutError:
-                process.kill()
-                await process.wait()
+                await self._end_command(process)
                 duration = (time.time() - start_time) * 1000
                 # Fail closed: a hook that times out is treated as a denial.
                 return HookExecutionResult(
@@ -402,6 +403,35 @@ class HookRunner:
                 output=HookResult(decision="deny", reason=f"Hook '{hook.name}' raised: {e}")
             )
     
+    @staticmethod
+    async def _end_command(process: asyncio.subprocess.Process) -> None:
+        """End a command hook with all its children, without waiting for their output."""
+        try:
+            if os.name == "nt":
+                from ..tools.shell_tools import ShellTools
+                # In a thread: ``taskkill`` can take seconds.
+                await asyncio.to_thread(ShellTools._kill_process_tree, process)
+            else:
+                os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass  # nothing left in the group
+        except Exception as e:  # must not replace the caller's cancellation or denial
+            logger.warning("Could not end all processes of hook process %s: %s", process.pid, e)
+        try:
+            # Not process.wait(): on Python 3.11 it returns only once the pipes
+            # are closed, and a child that left the group may still hold them.
+            for _ in range(500):
+                if process.returncode is not None:
+                    break
+                await asyncio.sleep(0.01)
+            else:
+                logger.warning("Hook process %s did not end after it was killed", process.pid)
+        finally:
+            stdin = process.stdin.transport
+            if stdin.get_write_buffer_size():
+                stdin.abort()  # close() would wait until a child reads the rest
+            process._transport.close()  # our ends of the pipes
+
     async def _execute_function_hook(
         self,
         hook: FunctionHook,
