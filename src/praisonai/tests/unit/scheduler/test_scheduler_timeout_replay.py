@@ -88,9 +88,9 @@ def _run_sync(w, agent, timeout):
     scheduler._stop_event = SimpleNamespace(wait=lambda seconds: False)  # no backoff
     with ThreadPoolExecutor(3) as pool:
         def submit(*call):
+            ended = threading.Event()
             future = pool.submit(*call)
             future.add_done_callback(lambda _: ended.set())
-            ended = threading.Event()
 
             def result(timeout):
                 while not (w.over.is_set() or ended.wait(0.01)):
@@ -173,8 +173,10 @@ def test_a_run_that_timed_out_before_any_tool_is_run_again(schedule, world):
     assert world.paid == []
 
 
-@pytest.mark.parametrize("restart_safe, runs", [(None, 1), (True, 3)])
-def test_a_run_that_failed_after_a_tool_needs_the_mark_to_run_again(schedule, world, restart_safe, runs):
+@pytest.mark.parametrize("restart_safe, idempotent, runs", [(None, None, 1), (True, None, 3), (False, True, 1)])
+def test_a_run_that_failed_after_a_tool_needs_the_mark_to_run_again(
+    schedule, world, restart_safe, idempotent, runs
+):
     class Failing(Agent):
         async def astart(self, *args, **kwargs):
             await super().astart(*args, **kwargs)
@@ -183,6 +185,48 @@ def test_a_run_that_failed_after_a_tool_needs_the_mark_to_run_again(schedule, wo
     world.tool_hangs = False
     if restart_safe is not None:
         world.pay.restart_safe = restart_safe
+    if idempotent is not None:
+        world.pay.idempotent = idempotent
     scheduler = schedule(world.agent(Failing), timeout=None)
     assert len(world.paid) == runs
     assert scheduler._failure_count == 1
+
+
+def test_a_recipe_with_a_restart_safe_tool_can_retry(schedule, world, monkeypatch):
+    world.tool_hangs = False
+    world.pay.restart_safe = True
+    agent = world.agent()
+
+    def fail_after_tool(_resolved):
+        agent.start("task")
+        raise RuntimeError("the result could not be rendered")
+
+    monkeypatch.setattr(import_module("praisonai.recipe.bridge"), "execute_resolved_recipe", fail_after_tool)
+    wrapper = RecipeExecutorAgent if schedule.kind == "sync" else AsyncRecipeExecutorAgent
+    scheduler = schedule(wrapper(SimpleNamespace(name="r")), timeout=None)
+    assert len(world.paid) == 3
+    assert scheduler._failure_count == 1
+
+
+@pytest.mark.parametrize("reason, failed", [
+    ("error", True), ("timeout", True), ("interrupted", True),
+    ("cancelled", True), ("max_iterations", False),
+])
+def test_scheduled_autonomy_result_uses_its_terminal_reason(schedule, world, reason, failed):
+    from praisonaiagents.agent.autonomy import AutonomyResult
+
+    class ReportingAgent(Agent):
+        async def astart(self, *args, **kwargs):
+            await super().astart(*args, **kwargs)
+            return AutonomyResult(
+                success=False, output="a partial result", completion_reason=reason,
+                error="the model failed" if reason == "error" else None,
+            )
+
+    world.tool_hangs = False
+    scheduler = schedule(world.agent(ReportingAgent), timeout=None)
+
+    assert world.paid == [1]
+    assert (scheduler._failure_count, scheduler._success_count) == (
+        (1, 0) if failed else (0, 1)
+    )

@@ -421,6 +421,7 @@ class _BaseAgentScheduler:
         agent = getattr(self, "agent", None)
         members = getattr(agent, "agents", None)
         agents = [agent] + (list(members) if isinstance(members, (list, tuple)) else [])
+        agents.extend(turn["agent"] for turn in self._attempt_turns)
         tool_lists = [getattr(member, "tools", None) for member in agents]
         # Team tasks hand their own ``Task.tools`` to the member at call time.
         tasks = getattr(agent, "tasks", None)
@@ -440,8 +441,11 @@ class _BaseAgentScheduler:
             if not isinstance(tools, (list, tuple)):
                 tools = [] if tools is None else [tools]  # such as an MCP server
             for tool in tools:
-                declared = (getattr(tool, attr, None) for attr in ("idempotent", "restart_safe"))
-                marks.append(next((d for d in declared if isinstance(d, bool)), None))
+                declared = [
+                    mark for attr in ("idempotent", "restart_safe")
+                    if isinstance(mark := getattr(tool, attr, None), bool)
+                ]
+                marks.append(all(declared) if declared else None)
         if False in marks:
             return False
         tool_ran = any(turn["tools"] for turn in self._attempt_turns)
