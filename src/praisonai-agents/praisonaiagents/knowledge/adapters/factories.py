@@ -414,13 +414,36 @@ class ChromaKnowledgeAdapter:
             return SearchResult(results=[], metadata={"error": str(e)})
     
     def update(self, item_id: str, content: Any, **kwargs: Any):
-        """Update an existing item in ChromaDB."""
+        """Update an item in place, keeping its id and scope.
+
+        ``metadata`` replaces the stored metadata; without it, that is kept.
+        """
         from ..models import AddResult
         
-        # ChromaDB doesn't support direct updates, so we delete and re-add
         try:
-            self.collection.delete(ids=[item_id])
-            return self.add(content, **kwargs)
+            from praisonaiagents.embedding import embedding
+            stored = self.collection.get(ids=[item_id], include=["metadatas"])
+            if not stored["ids"]:
+                return AddResult(success=False, message=f"No item matched id {item_id}")
+
+            # Embed first: a failure here must leave the stored item as it was.
+            content_str = str(content)
+            model, model_kwargs = self._embedding_call()
+            embeddings = embedding(content_str, model=model, **model_kwargs).embeddings
+            if not embeddings:
+                return AddResult(success=False, message=f"Failed to generate embedding (model={model})")
+            fields = {"documents": [content_str], "embeddings": [embeddings[0]]}
+            metadata = kwargs.get("metadata")
+            if metadata is not None:
+                # Chroma merges metadata and drops keys set to None. The scope
+                # ids are stored there too: leave them out, so they stay.
+                scope = ("user_id", "agent_id", "run_id")
+                removed = {k: None for k in stored["metadatas"][0] or {} if k not in metadata}
+                changes = {k: v for k, v in {**removed, **metadata}.items() if k not in scope}
+                if changes:  # Chroma refuses an empty dict
+                    fields["metadatas"] = [changes]
+            self.collection.update(ids=[item_id], **fields)
+            return AddResult(success=True, id=item_id)
         except Exception as e:
             return AddResult(success=False, message=str(e))
     
@@ -443,11 +466,12 @@ class ChromaKnowledgeAdapter:
         from ..protocols import require_scope
         require_scope(user_id, agent_id, run_id, "delete_all", backend="chroma")
         try:
-            # Get filtered items and delete them
-            all_items = self.get_all(user_id=user_id, agent_id=agent_id, run_id=run_id)
-            item_ids = [item.id for item in all_items.results]
-            if item_ids:
-                self.collection.delete(ids=item_ids)
+            # Select in the store: get_all() returns a limited number of items.
+            scope = {"user_id": user_id, "agent_id": agent_id, "run_id": run_id}
+            conditions = [{key: value} for key, value in scope.items() if value]
+            self.collection.delete(
+                where=conditions[0] if len(conditions) == 1 else {"$and": conditions}
+            )
             return True
         except Exception:
             return False
@@ -682,21 +706,23 @@ class SQLiteKnowledgeAdapter:
         return SearchResult(results=items)
     
     def update(self, item_id: str, content: Any, **kwargs: Any):
-        """Update an existing item in SQLite."""
+        """Update an existing item in SQLite, keeping its metadata unless given."""
         from ..models import AddResult
         import json
         
         content_str = str(content)
-        metadata = kwargs.get("metadata", {})
-        metadata_json = json.dumps(metadata)
+        metadata = kwargs.get("metadata")
+        metadata_json = None if metadata is None else json.dumps(metadata)
         
         try:
             conn = self._get_conn()
-            conn.execute(
-                "UPDATE knowledge SET content = ?, metadata = ? WHERE id = ?",
+            cursor = conn.execute(
+                "UPDATE knowledge SET content = ?, metadata = COALESCE(?, metadata) WHERE id = ?",
                 (content_str, metadata_json, item_id)
             )
             conn.commit()
+            if cursor.rowcount == 0:
+                return AddResult(success=False, message=f"No item matched id {item_id}")
             
             return AddResult(success=True, id=item_id)
             
