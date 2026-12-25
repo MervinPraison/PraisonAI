@@ -39,6 +39,8 @@ _CHILD = {
     ("Usage", "prompt_tokens_details"): "PromptTokensDetails",
     ("Response", "output"): "OutputItem", ("Response", "usage"): "ResponseUsage",
     ("Response", "error"): "ResponseError", ("Response", "incomplete_details"): "IncompleteDetails",
+    ("ResponseUsage", "input_tokens_details"): "InputTokensDetails",
+    ("ResponseUsage", "output_tokens_details"): "OutputTokensDetails",
     ("OutputItem", "content"): "OutputPart",
 }
 _LISTS = frozenset((("ChatCompletion", "choices"), ("Message", "tool_calls"),
@@ -52,7 +54,10 @@ _RESPONSE_FIELDS = {
     "Response": ("id", "error", "incomplete_details", "model", "object", "output", "status", "usage"),
     "ResponseError": ("code", "message"),
     "IncompleteDetails": ("reason",),
-    "ResponseUsage": ("input_tokens", "output_tokens", "total_tokens"),
+    "ResponseUsage": ("input_tokens", "output_tokens", "total_tokens",
+                      "input_tokens_details", "output_tokens_details"),
+    "InputTokensDetails": ("cached_tokens",),
+    "OutputTokensDetails": ("reasoning_tokens",),
     "OutputItem": ("type", "id", "status", "role", "content", "call_id", "name", "arguments"),
     "OutputPart": ("type", "text", "refusal"),
 }
