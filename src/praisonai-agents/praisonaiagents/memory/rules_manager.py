@@ -710,70 +710,52 @@ class RulesManager:
                 rule.priority -= offset
                 self._rules[f"{scope}:{rule.name}"] = rule
         
-        # A project folder can be the workspace, the Git root and an ancestor of
-        # the current directory at once: read each of its rules folders one time.
-        seen_rules_dirs = set()
+        # One rules folder can be reached as the workspace's, the Git root's and one
+        # on the way up from the current directory, or through a link. It is read
+        # once, with the highest priority any of these gives it and in that place;
+        # it keeps the scope it was found with first, e.g. for delete_rule().
+        rules_dirs: Dict[str, tuple[int, str, str]] = {}
 
-        def discover(directory, rules_dir_name):
+        def add_rules_dir(directory, rules_dir_name, scope, bonus):
             rules_dir = os.path.join(directory, rules_dir_name.replace("/", os.sep))
             if _is_missing(rules_dir):
-                return []
+                return
             source = os.path.normcase(os.path.realpath(rules_dir))
-            if source in seen_rules_dirs:
-                return []
-            seen_rules_dirs.add(source)
-            return self._discover_rules_in_dir(rules_dir)
+            if source in rules_dirs:
+                if bonus <= rules_dirs[source][0]:
+                    return
+                scope = rules_dirs.pop(source)[1]
+            rules_dirs[source] = (bonus, scope, rules_dir)
 
-        # Step 6 walks up from cwd to the workspace/git root, and may pass the
-        # workspace. It then loads the workspace's folders in their place on the way.
-        stop_at = git_root if git_root else workspace
-        cwd = _resolve(Path.cwd())
-        on_walk = workspace != stop_at and workspace.is_relative_to(stop_at) and cwd.is_relative_to(workspace)
+        additional = [(name, name.split("/")[0].strip(".")) for name in self.ADDITIONAL_RULES_DIRS]
 
-        # 4. Load workspace rules from .praisonai/rules/
-        workspace_rules = [] if on_walk else discover(self.workspace_path, self.RULES_DIR_NAME)
-        for rule in workspace_rules:
-            self._rules[f"workspace:{rule.name}"] = rule
+        # 4. Workspace rules from .praisonai/rules/
+        add_rules_dir(self.workspace_path, self.RULES_DIR_NAME, "workspace", 0)
         
-        # 5. Load additional rules directories (.claude/rules, .windsurf/rules, .cursor/rules)
-        for rules_dir_name in self.ADDITIONAL_RULES_DIRS:
-            # Check workspace
-            additional_rules = [] if on_walk else discover(self.workspace_path, rules_dir_name)
-            for rule in additional_rules:
-                rule.priority = rule.priority + 50  # Slightly higher priority
-                dir_prefix = rules_dir_name.split("/")[0].strip(".")
-                self._rules[f"{dir_prefix}:{rule.name}"] = rule
-            
+        # 5. Additional rules directories (.claude/rules, .windsurf/rules, .cursor/rules)
+        for rules_dir_name, dir_prefix in additional:
+            add_rules_dir(self.workspace_path, rules_dir_name, dir_prefix, 50)
             # Check git root if different
             if git_root and git_root != self.workspace_path:
-                additional_rules = discover(git_root, rules_dir_name)
-                for rule in additional_rules:
-                    dir_prefix = rules_dir_name.split("/")[0].strip(".")
-                    self._rules[f"gitroot_{dir_prefix}:{rule.name}"] = rule
+                add_rules_dir(git_root, rules_dir_name, f"gitroot_{dir_prefix}", 0)
         
-        # 6. Load subdirectory rules (walk up from cwd to workspace/git root).
-        # Skipped when cwd is outside that tree, so ancestors such as the
-        # user's home directory are never scanned.
-        current = cwd
+        # 6. Subdirectory rules (walk up from cwd to workspace/git root), with a
+        # higher priority. Skipped when cwd is outside that tree, so ancestors
+        # such as the user's home directory are never scanned.
+        stop_at = git_root if git_root else workspace
+        current = _resolve(Path.cwd())
         if not current.is_relative_to(stop_at):
             current = stop_at
         while current != stop_at and current != current.parent:
-            is_workspace = current == workspace
-            # Check .praisonai/rules/
-            subdir_rules = discover(current, self.RULES_DIR_NAME)
-            for rule in subdir_rules:
-                rule.priority = rule.priority + 100  # Higher priority for closer dirs
-                self._rules[f"{'workspace' if is_workspace else 'subdir'}:{rule.name}"] = rule
-            
-            # Check additional rules directories in subdirs
-            for rules_dir_name in self.ADDITIONAL_RULES_DIRS:
-                subdir_rules = discover(current, rules_dir_name)
-                for rule in subdir_rules:
-                    rule.priority = rule.priority + 150  # Even higher for subdir additional
-                    dir_prefix = rules_dir_name.split("/")[0].strip(".")
-                    self._rules[f"{'' if is_workspace else 'subdir_'}{dir_prefix}:{rule.name}"] = rule
-            
+            add_rules_dir(current, self.RULES_DIR_NAME, "subdir", 100)
+            for rules_dir_name, dir_prefix in additional:
+                add_rules_dir(current, rules_dir_name, f"subdir_{dir_prefix}", 150)
             current = current.parent
+
+        for bonus, scope, rules_dir in rules_dirs.values():
+            for rule in self._discover_rules_in_dir(rules_dir):
+                rule.priority += bonus
+                self._rules[f"{scope}:{rule.name}"] = rule
         
         for path in self._extra_rule_files:
             self._load_extra_rule_file(path)

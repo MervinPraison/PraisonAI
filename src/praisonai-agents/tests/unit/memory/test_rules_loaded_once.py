@@ -80,3 +80,21 @@ def test_linked_rules_folder_is_loaded_once(tmp_path, monkeypatch, repo):
     monkeypatch.chdir(repo)
 
     assert _rules(tmp_path, repo).build_rules_context().count("Use tabs.") == 1
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need extra rights on Windows")
+@pytest.mark.parametrize("target", [".claude/rules", "pkg/.praisonai/rules"])
+def test_linked_rules_folder_keeps_its_best_priority(tmp_path, monkeypatch, repo, target):
+    """A linked rule must not fall behind a long one and out of the size limit."""
+    _write_rule(repo / target, "shared", "Use tabs.")
+    _write_rule(repo / "pkg" / ".cursor" / "rules", "long", "x" * 11000)
+    (repo / "pkg" / ".claude").mkdir()
+    (repo / "pkg" / ".claude" / "rules").symlink_to(repo / target)
+    monkeypatch.chdir(repo / "pkg")
+
+    rules = _rules(tmp_path, repo / "pkg")
+
+    assert [rule.name for rule in rules.get_all_rules()] == ["shared", "long"]
+    assert rules.build_rules_context().count("Use tabs.") == 1
+    if target.startswith("pkg"):  # created and deleted as a workspace rule, as without the link
+        assert rules.delete_rule("shared", scope="workspace")
