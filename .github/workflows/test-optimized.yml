@@ -258,7 +258,7 @@ jobs:
         import praisonai_train.cli.commands.train as train_cmd
         print('train command module imports ok', train_cmd.app)
         "
-        bash "$GITHUB_WORKSPACE/scripts/check_c10_train_imports.sh"
+        bash "$GITHUB_WORKSPACE/scripts/check_c10_c14_imports.sh" train
 
     - name: Standalone praisonai-browser smoke (C11)
       run: |
@@ -278,7 +278,7 @@ jobs:
         print('browser standalone ok', praisonai_browser.__version__, server_cls.__name__)
         "
         /tmp/praisonai-browser-standalone/bin/praisonai-browser --help
-        bash "$GITHUB_WORKSPACE/scripts/check_c11_browser_imports.sh"
+        bash "$GITHUB_WORKSPACE/scripts/check_c10_c14_imports.sh" browser
         python -m pytest src/praisonai-browser/tests -q -m "not network"
 
     # Core Tests runs the MCP server, sandbox, and deployment suites.
@@ -298,7 +298,7 @@ jobs:
         print('mcp standalone ok', praisonai_mcp.__version__)
         "
         /tmp/praisonai-mcp-standalone/bin/praisonai-mcp --help
-        bash "$GITHUB_WORKSPACE/scripts/check_c12_mcp_imports.sh"
+        bash "$GITHUB_WORKSPACE/scripts/check_c10_c14_imports.sh" mcp
 
     - name: Standalone praisonai-sandbox smoke (C13)
       run: |
@@ -315,7 +315,7 @@ jobs:
         print('sandbox standalone ok', praisonai_sandbox.__version__)
         "
         /tmp/praisonai-sandbox-standalone/bin/praisonai-sandbox --help
-        bash "$GITHUB_WORKSPACE/scripts/check_c13_sandbox_imports.sh"
+        bash "$GITHUB_WORKSPACE/scripts/check_c10_c14_imports.sh" sandbox
 
     - name: Standalone praisonai-deploy smoke (C14)
       run: |
@@ -331,7 +331,7 @@ jobs:
         print('deploy standalone ok', praisonai_deploy.__version__)
         "
         /tmp/praisonai-deploy-standalone/bin/praisonai-deploy --help
-        bash "$GITHUB_WORKSPACE/scripts/check_c14_deploy_imports.sh"
+        bash "$GITHUB_WORKSPACE/scripts/check_c10_c14_imports.sh" deploy
 
     - name: Audit hybrid module imports (C8 full stack)
       run: python scripts/audit_hybrid_modules.py

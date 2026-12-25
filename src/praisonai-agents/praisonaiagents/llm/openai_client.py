@@ -3243,7 +3243,7 @@ class OpenAIClient:
                     if (
                         _tool_success
                         and isinstance(tool_result, dict)
-                        and tool_result.get("error") is not None
+                        and tool_result.get("error")
                     ):
                         _tool_success = False
 
@@ -3543,7 +3543,7 @@ class OpenAIClient:
                         if (
                             _tool_success
                             and isinstance(tool_result, dict)
-                            and tool_result.get("error") is not None
+                            and tool_result.get("error")
                         ):
                             _tool_success = False
                         # Serialize the result separately from execution so a tool

@@ -4,19 +4,17 @@
 //! `generateContent` "fully supported". This is the one that takes the whole
 //! conversation with each request, as agents here do.
 
-use async_trait::async_trait;
 use serde_json::{json, Map, Value};
 
-use super::driver::{Driver, StreamReader, Wire};
+use super::driver::{impl_provider, Driver, StreamReader, Wire};
 use super::endpoint::Endpoint;
 use super::failure::{failure_from_error, find_error};
 use super::http::Service;
-use super::reply::{invalid, PartialCall, Reply};
+use super::reply::{array, invalid, refused, PartialCall, Reply};
 use super::{
-    text_of, LlmConfig, LlmEvent, LlmEventStream, LlmProvider, LlmRequest, LlmResponse, Message,
-    OutputSchema, Role, ToolCall, Usage,
+    LlmConfig, LlmEvent, LlmRequest, LlmResponse, Message, OutputSchema, Role, ToolCall, Usage,
 };
-use crate::error::{self, LlmErrorKind, LlmFailure};
+use crate::error::{LlmErrorKind, LlmFailure};
 use crate::tools::ToolDefinition;
 
 static GEMINI: Service = Service {
@@ -67,52 +65,11 @@ impl GeminiProvider {
     }
 }
 
-#[async_trait]
-impl LlmProvider for GeminiProvider {
-    async fn chat(
-        &self,
-        messages: &[Message],
-        tools: Option<&[ToolDefinition]>,
-    ) -> error::Result<LlmResponse> {
-        self.respond(LlmRequest::new(messages, tools)).await
-    }
-
-    async fn chat_stream(
-        &self,
-        messages: &[Message],
-        tools: Option<&[ToolDefinition]>,
-    ) -> error::Result<Box<dyn futures::Stream<Item = error::Result<String>> + Send + Unpin>> {
-        Ok(text_of(self.chat_events(messages, tools).await?))
-    }
-
-    async fn chat_events(
-        &self,
-        messages: &[Message],
-        tools: Option<&[ToolDefinition]>,
-    ) -> error::Result<LlmEventStream> {
-        self.respond_events(LlmRequest::new(messages, tools)).await
-    }
-
-    async fn respond(&self, request: LlmRequest<'_>) -> error::Result<LlmResponse> {
-        self.0.respond(request).await
-    }
-
-    async fn respond_events(&self, request: LlmRequest<'_>) -> error::Result<LlmEventStream> {
-        self.0.respond_events(request).await
-    }
-
+impl_provider!(GeminiProvider {
     /// Not for schemas with keywords that Gemini ignores, and before Gemini 3
     /// not beside tools.
-    fn supports_output_schema(&self, request: &LlmRequest<'_>) -> bool {
-        let has_tools = request.tools.is_some_and(|tools| !tools.is_empty());
-        let beside_tools = !has_tools || !is_before_gemini_3(bare_model(&self.0.config.model));
-        beside_tools && (request.output).is_none_or(|output| response_format(output).is_ok())
-    }
-
-    fn model(&self) -> &str {
-        &self.0.config.model
-    }
-}
+    supports_output_schema
+});
 
 /// The `generateContent` API.
 struct GenerateContent;
@@ -220,10 +177,12 @@ impl Wire for GenerateContent {
         }
         reply.complete()
     }
-}
 
-fn refused(message: impl Into<String>) -> LlmFailure {
-    LlmFailure::new(LlmErrorKind::InvalidRequest, message)
+    fn supports_output_schema(config: &LlmConfig, request: &LlmRequest<'_>) -> bool {
+        let has_tools = request.tools.is_some_and(|tools| !tools.is_empty());
+        let beside_tools = !has_tools || !is_before_gemini_3(bare_model(&config.model));
+        beside_tools && (request.output).is_none_or(|output| response_format(output).is_ok())
+    }
 }
 
 /// The model without the prefixes that tell providers apart. `models/` is how
@@ -701,10 +660,6 @@ fn usage(chunk: &Value) -> Option<Usage> {
     })
 }
 
-fn array(value: Option<&Value>) -> &[Value] {
-    value.and_then(Value::as_array).map_or(&[], Vec::as_slice)
-}
-
 fn string(value: Option<&Value>) -> Option<&str> {
     value?.as_str().filter(|text| !text.is_empty())
 }
@@ -712,7 +667,9 @@ fn string(value: Option<&Value>) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::super::test_server::{Reply as Answer, TestServer};
+    use super::super::LlmProvider;
     use super::*;
+    use crate::error;
     use futures::StreamExt;
     use std::time::Duration;
     use LlmErrorKind::*;

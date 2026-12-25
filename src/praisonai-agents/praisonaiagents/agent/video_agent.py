@@ -109,7 +109,7 @@ class VideoAgent:
     A specialized agent for generating videos using AI models.
     
     This agent provides a simple, agent-centric interface for video generation
-    with support for multiple providers (Google Veo on Vertex AI, Azure, RunwayML, OpenRouter).
+    with support for multiple providers (Google Veo on Vertex AI, Azure, RunwayML, Replicate, fal, DashScope).
     
     Supported Providers:
         - Azure: azure/sora-2, azure/sora-2-pro
@@ -118,15 +118,16 @@ class VideoAgent:
             - vertex_ai/veo-3.1-fast-generate-001   # GA Fast (default)
             - vertex_ai/veo-3.1-lite-generate-001   # Lite (preview)
         - RunwayML: runwayml/gen4_turbo (requires input_reference)
-        - OpenRouter (uses OPENROUTER_API_KEY, requires the openrouter/ prefix):
-            - openrouter/google/veo-3.1, openrouter/kling/kling-3.0-std,
-              openrouter/minimax/hailuo-3, openrouter/bytedance/seedance-2.0, ...
-            - Discover exact model ids via GET https://openrouter.ai/api/v1/videos/models
-            - OpenRouter body fields (duration, resolution, aspect_ratio,
-              generate_audio, seed, ...) are passed straight through as kwargs to
-              generate(); e.g. agent.generate(prompt, duration=6, resolution="720p").
-            - HTTP-Referer / X-Title attribution headers are added automatically
-              (override via OPENROUTER_REFERER / OPENROUTER_APP_TITLE env vars).
+        - With litellm 1.113 or newer, each with the provider's own model id and key:
+            - replicate/<owner>/<model> (REPLICATE_API_KEY)
+            - fal_ai/<model id> (FAL_AI_API_KEY)
+            - dashscope/<wan model> (DASHSCOPE_API_KEY)
+            - Provider fields (resolution, aspect_ratio, seed, ...) are passed straight
+              through as kwargs to generate().
+
+    OpenRouter: openrouter/<model> is accepted and its attribution headers are added,
+    but LiteLLM (checked up to 1.115) has no video backend for it, so generate() raises
+    ValueError.
 
     Switched off by the provider (naming one still sends the request, which fails):
         - openai/sora-2, openai/sora-2-pro (September 24, 2026)
@@ -373,6 +374,35 @@ class VideoAgent:
             "HTTP-Referer": os.getenv("OPENROUTER_REFERER", "https://praison.ai"),
             "X-Title": os.getenv("OPENROUTER_APP_TITLE", "PraisonAI"),
         }
+
+    def _job_params(self, kwargs: Dict[str, Any], video_id: Optional[str] = None) -> Dict[str, Any]:
+        """Add this agent's key and endpoint to a call about an existing video.
+
+        generate() sends them, so polling and downloading must too. They go only
+        to the agent's own provider: a video id can name another one.
+        """
+        config = self._video_config
+        connection = {
+            "api_key": config.api_key or self.api_key,
+            "api_base": config.api_base or self.base_url,
+            "api_version": config.api_version or self.api_version,
+        }
+        connection = {k: v for k, v in connection.items() if v}
+        if not connection:
+            return kwargs
+        from litellm import get_llm_provider
+        from litellm.types.videos.utils import decode_video_id_with_provider
+
+        try:
+            own = get_llm_provider(model=self.llm, api_base=connection.get("api_base"))[1]
+        except Exception:  # a model LiteLLM cannot place: the caller names the provider
+            return kwargs
+        target = kwargs.get("custom_llm_provider")
+        if not target and video_id:
+            target = decode_video_id_with_provider(video_id).get("custom_llm_provider")
+        if target and target != own:
+            return kwargs
+        return {"custom_llm_provider": own, **connection, **kwargs}
     
     # ─────────────────────────────────────────────────────────────────────────
     # Core Video Operations (5 operations, sync + async)
@@ -504,11 +534,15 @@ class VideoAgent:
         Returns:
             VideoObject with updated status
         """
-        return self.video_module["video_status"](video_id=video_id, **kwargs)
+        return self.video_module["video_status"](
+            video_id=video_id, **self._job_params(kwargs, video_id)
+        )
     
     async def astatus(self, video_id: str, **kwargs) -> Any:
         """Async version of status()."""
-        return await self.video_module["avideo_status"](video_id=video_id, **kwargs)
+        return await self.video_module["avideo_status"](
+            video_id=video_id, **self._job_params(kwargs, video_id)
+        )
     
     def content(self, video_id: str, **kwargs) -> bytes:
         """
@@ -521,11 +555,15 @@ class VideoAgent:
         Returns:
             Raw video bytes (MP4 format)
         """
-        return self.video_module["video_content"](video_id=video_id, **kwargs)
+        return self.video_module["video_content"](
+            video_id=video_id, **self._job_params(kwargs, video_id)
+        )
     
     async def acontent(self, video_id: str, **kwargs) -> bytes:
         """Async version of content()."""
-        return await self.video_module["avideo_content"](video_id=video_id, **kwargs)
+        return await self.video_module["avideo_content"](
+            video_id=video_id, **self._job_params(kwargs, video_id)
+        )
     
     def list(self, **kwargs) -> List[Any]:
         """
@@ -539,11 +577,11 @@ class VideoAgent:
         Returns:
             List of VideoObject
         """
-        return self.video_module["video_list"](**kwargs)
+        return self.video_module["video_list"](**self._job_params(kwargs))
     
     async def alist(self, **kwargs) -> List[Any]:
         """Async version of list()."""
-        return await self.video_module["avideo_list"](**kwargs)
+        return await self.video_module["avideo_list"](**self._job_params(kwargs))
     
     def remix(self, video_id: str, prompt: str, **kwargs) -> Any:
         """
@@ -560,7 +598,7 @@ class VideoAgent:
         return self.video_module["video_remix"](
             video_id=video_id,
             prompt=prompt,
-            **kwargs
+            **self._job_params(kwargs, video_id)
         )
     
     async def aremix(self, video_id: str, prompt: str, **kwargs) -> Any:
@@ -568,7 +606,7 @@ class VideoAgent:
         return await self.video_module["avideo_remix"](
             video_id=video_id,
             prompt=prompt,
-            **kwargs
+            **self._job_params(kwargs, video_id)
         )
     
     # ─────────────────────────────────────────────────────────────────────────

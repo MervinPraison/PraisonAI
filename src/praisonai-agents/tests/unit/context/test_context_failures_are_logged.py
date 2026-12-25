@@ -4,13 +4,12 @@ Each test makes a guarded call raise and checks two things: a debug record with
 ``exc_info`` is emitted, and the fallback result is exactly what it was before.
 """
 
-import ast
 import logging
 from pathlib import Path
 
-import praisonaiagents
 from praisonaiagents.context import budgeter, monitor, optimizer
 from praisonaiagents.context.manager import ContextManager
+from tests.source_scan import silent_handlers
 
 
 # Silent broad handlers kept on purpose in context/*.py (context/fast/ has its own
@@ -19,29 +18,8 @@ from praisonaiagents.context.manager import ContextManager
 KEPT_SILENT = {("context/manager.py", "_flush_async_writes")}
 
 
-def _silent_broad_handlers_by_function():
-    root = Path(praisonaiagents.__file__).parent
-    found = set()
-    for path in sorted((root / "context").glob("*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        for func in ast.walk(tree):
-            if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            for node in ast.walk(func):
-                if not (isinstance(node, ast.ExceptHandler) and len(node.body) == 1
-                        and isinstance(node.body[0], ast.Pass)):
-                    continue
-                t = node.type
-                names = ([t.id] if isinstance(t, ast.Name)
-                         else [e.id for e in t.elts if isinstance(e, ast.Name)]
-                         if isinstance(t, ast.Tuple) else [])
-                if t is None or {"Exception", "BaseException"} & set(names):
-                    found.add((path.relative_to(root).as_posix(), func.name))
-    return found
-
-
 def test_only_deliberate_silent_handlers_remain():
-    assert _silent_broad_handlers_by_function() == KEPT_SILENT
+    assert {(file, function) for file, function, _ in silent_handlers("context")} == KEPT_SILENT
 
 
 def _debug_records_with_exc(caplog, name):

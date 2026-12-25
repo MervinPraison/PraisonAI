@@ -15,6 +15,30 @@ from importlib import util
 
 logger = logging.getLogger(__name__)
 
+def _searxng_request(url: str, query: str, max_results: int) -> List[Dict]:
+    """Send one search to a URL that passed ``validate_searxng_url``."""
+    from praisonaiagents.tools.url_safety import safe_fetch, searxng_allowlist
+    
+    params = {
+        'q': query,
+        'format': 'json',
+        'engines': 'google,bing,duckduckgo',  # Multiple engines
+        'safesearch': '1'  # Safe search enabled
+    }
+    
+    response = safe_fetch(url, params=params, timeout=10, allowlist=searxng_allowlist())
+    response.raise_for_status()
+    
+    # Standardize to PraisonAI format
+    return [
+        {
+            "title": result.get("title", ""),
+            "url": result.get("url", ""),
+            "snippet": result.get("content", "")
+        }
+        for result in response.json().get('results', [])[:max_results]
+    ]
+
 def searxng_search(
     query: str, 
     max_results: int = 5,
@@ -39,7 +63,7 @@ def searxng_search(
     
     try:
         import httpx
-        from praisonaiagents.tools.url_safety import safe_fetch, searxng_allowlist, validate_searxng_url
+        from praisonaiagents.tools.url_safety import validate_searxng_url
         
         # Default URL for local SearxNG instance
         url = searxng_url or "http://localhost:32768/search"
@@ -48,28 +72,7 @@ def searxng_search(
             logger.error(error_msg)
             return [{"error": error_msg}]
         
-        params = {
-            'q': query, 
-            'format': 'json',
-            'engines': 'google,bing,duckduckgo',  # Multiple engines
-            'safesearch': '1'  # Safe search enabled
-        }
-        
-        response = safe_fetch(url, params=params, timeout=10, allowlist=searxng_allowlist())
-        response.raise_for_status()
-        
-        raw_results = response.json().get('results', [])
-        
-        # Standardize to PraisonAI format
-        results = []
-        for i, result in enumerate(raw_results[:max_results]):
-            results.append({
-                "title": result.get("title", ""),
-                "url": result.get("url", ""),
-                "snippet": result.get("content", "")
-            })
-            
-        return results
+        return _searxng_request(url, query, max_results)
         
     except httpx.ConnectError:
         error_msg = f"Could not connect to SearxNG at {url}. Ensure SearxNG is running."

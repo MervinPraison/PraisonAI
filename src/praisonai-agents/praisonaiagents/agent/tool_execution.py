@@ -181,9 +181,9 @@ def _raised_retry_verdict(exc):
     return False if isinstance(exc, _CALLER_ERROR_TYPES) else None
 
 
-def _raised_error(exc, message):
-    """The error dict for a tool body that raised ``exc``."""
-    error = {"error": message, "_praison_retryable": _raised_retry_verdict(exc)}
+def _raised_error(exc):
+    """The error dict for a tool body that raised ``exc``, named by its type if it has no message."""
+    error = {"error": str(exc) or type(exc).__name__, "_praison_retryable": _raised_retry_verdict(exc)}
     if _stopped_inside(exc):
         error["interrupted"] = True
     return error
@@ -4707,8 +4707,9 @@ class ToolExecutionMixin:
             found, result = self._resolve_mcp_tool_result(function_name, arguments)
         except Exception as e:
             # Reported like any other raised tool error, as on the async path.
-            logger.error(f"Error executing tool {function_name}: {e}")
-            return _raised_error(e, str(e))
+            error = _raised_error(e)
+            logger.error(f"Error executing tool {function_name}: {error['error']}")
+            return error
         if found:
             return self._normalize_mcp_result(result)
 
@@ -4795,6 +4796,7 @@ class ToolExecutionMixin:
                 if method_name:
                     from ..tools.injected import inject_into_plain_callable
 
+                    bind_target = None  # a constructor that fails says nothing about the arguments
                     bind_target = getattr(func(), method_name)
                     run_params = _class_tool_arguments(bind_target, arguments)
                     casted_params = self._cast_arguments(bind_target, run_params, bind_idempotency_key=True)
@@ -4810,27 +4812,8 @@ class ToolExecutionMixin:
                     bind_arguments = casted_arguments
                     return _invoke_approved(func, casted_arguments)
             except Exception as e:
-                error_msg = str(e)
-                logger.error(f"Error executing tool {function_name}: {error_msg}")
-                # Only echo the parameter schema when the failure is a genuine
-                # argument-binding error (wrong/missing/extra kwargs). A
-                # TypeError/ValueError raised *inside* a successfully-bound tool
-                # (domain validation) must not be mislabelled as a parameter
-                # problem, or the model would alter valid call arguments instead
-                # of fixing the offending value.
-                if self._is_argument_binding_error(bind_target, bind_arguments):
-                    schema = self._tool_parameter_hint(func)
-                    if schema:
-                        # Fold the parameter names into the error string itself so
-                        # the hint survives conversion to ToolExecutionError (which
-                        # keeps only the message) and actually reaches the model.
-                        error_msg = (
-                            f"{error_msg} Expected parameters for '{function_name}' — "
-                            f"required: {schema['required']}, optional: {schema['optional']}."
-                        )
-                        # An argument-binding error is a programming error — the same
-                        # call will always fail — so mark it terminal and never retry.
-                        return {"error": error_msg, "expected_parameters": schema, "_praison_retryable": False}
+                error = self._raised_call_error(e, function_name, func, bind_target, bind_arguments)
+                logger.error(f"Error executing tool {function_name}: {error['error']}")
                 # A tool that *raised* is flattened into an error dict here, which
                 # erases the exception type the retry policy needs. Carry the same
                 # verdict the exception paths use so the outer loop can retry a
@@ -4838,7 +4821,7 @@ class ToolExecutionMixin:
                 # an error dict of its own. Programming errors are terminal;
                 # everything else may be retried. Private key: never leaks to the
                 # model and cannot collide with a tool's own "retryable" field.
-                return _raised_error(e, error_msg)
+                return error
 
         # Unresolved: return a corrective, model-readable message so the model can
         # retry with a valid name instead of repeating the same mistake.
@@ -5201,9 +5184,9 @@ class ToolExecutionMixin:
         except ImportError:
             pass
         if inspect.isclass(func):
-            run = getattr(func, 'run', None) or getattr(func, '_run', None)
+            run = _class_tool_method(func)
             if run is not None:
-                target = run
+                target = getattr(func, run)
         return target
 
     def _is_argument_binding_error(self, func, arguments) -> bool:
@@ -5226,6 +5209,30 @@ class ToolExecutionMixin:
             return True
         return False
 
+    def _raised_call_error(self, exc, function_name, func, bind_target, bind_arguments):
+        """The error dict for a call of ``func`` that raised ``exc``, on the sync and async paths."""
+        error = _raised_error(exc)
+        # Only echo the parameter schema when the failure is a genuine
+        # argument-binding error (wrong/missing/extra kwargs). A
+        # TypeError/ValueError raised *inside* a successfully-bound tool
+        # (domain validation) must not be mislabelled as a parameter
+        # problem, or the model would alter valid call arguments instead
+        # of fixing the offending value.
+        if self._is_argument_binding_error(bind_target, bind_arguments):
+            schema = self._tool_parameter_hint(func)
+            if schema:
+                # Fold the parameter names into the error string itself so
+                # the hint survives conversion to ToolExecutionError (which
+                # keeps only the message) and actually reaches the model.
+                error["error"] += (
+                    f" Expected parameters for '{function_name}' — "
+                    f"required: {schema['required']}, optional: {schema['optional']}."
+                )
+                # An argument-binding error is a programming error — the same
+                # call will always fail — so mark it terminal and never retry.
+                error.update(expected_parameters=schema, _praison_retryable=False)
+        return error
+
     def _tool_parameter_hint(self, func):
         """Return {'required': [...], 'optional': [...]} for a callable tool."""
         target = func
@@ -5234,7 +5241,7 @@ class ToolExecutionMixin:
             if isinstance(func, BaseTool):
                 target = func.run
             elif inspect.isclass(func):
-                target = getattr(func, 'run', None) or getattr(func, '_run', None)
+                target = getattr(func, _class_tool_method(func) or 'run', None)
             if target is None or not callable(target):
                 return None
             sig = inspect.signature(target)

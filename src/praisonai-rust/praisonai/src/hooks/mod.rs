@@ -149,20 +149,7 @@ impl HookEvent {
 
 impl std::fmt::Display for HookEvent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            HookEvent::BeforeTool => write!(f, "before_tool"),
-            HookEvent::AfterTool => write!(f, "after_tool"),
-            HookEvent::BeforeAgent => write!(f, "before_agent"),
-            HookEvent::AfterAgent => write!(f, "after_agent"),
-            HookEvent::BeforeLlm => write!(f, "before_llm"),
-            HookEvent::AfterLlm => write!(f, "after_llm"),
-            HookEvent::SessionStart => write!(f, "session_start"),
-            HookEvent::SessionEnd => write!(f, "session_end"),
-            HookEvent::OnError => write!(f, "on_error"),
-            HookEvent::OnRetry => write!(f, "on_retry"),
-            HookEvent::OnInit => write!(f, "on_init"),
-            HookEvent::OnShutdown => write!(f, "on_shutdown"),
-        }
+        self.serialize(f)
     }
 }
 

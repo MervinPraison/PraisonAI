@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Optional, Any, Dict, List
 
 from ._openai_params import prepare_chat_options, prepare_responses_options
+from ._request import call_kwargs
 
 
 @dataclass
@@ -20,6 +21,69 @@ class ResponseResult:
     model: Optional[str] = None
     usage: Optional[Dict[str, int]] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
+
+
+def _to_result(response: Any, model: str, metadata: Optional[Dict[str, Any]]) -> ResponseResult:
+    output = None
+    if hasattr(response, 'output'):
+        output = []
+        for item in response.output:
+            output.append({
+                'type': getattr(item, 'type', 'message'),
+                'content': getattr(item, 'content', None),
+            })
+    
+    usage = None
+    if hasattr(response, 'usage'):
+        usage = {
+            'input_tokens': getattr(response.usage, 'input_tokens', 0),
+            'output_tokens': getattr(response.usage, 'output_tokens', 0),
+            'total_tokens': getattr(response.usage, 'total_tokens', 0),
+        }
+    
+    return ResponseResult(
+        id=getattr(response, 'id', ''),
+        object=getattr(response, 'object', 'response'),
+        output=output,
+        status=getattr(response, 'status', 'completed'),
+        model=getattr(response, 'model', model),
+        usage=usage,
+        metadata=metadata or {},
+    )
+
+
+def _chat_messages(input: str, instructions: Optional[str]) -> List[Dict[str, Any]]:
+    messages = [{"role": "user", "content": input}]
+    if instructions:
+        messages.insert(0, {"role": "system", "content": instructions})
+    return messages
+
+
+def _to_fallback_result(
+    response: Any, model: str, metadata: Optional[Dict[str, Any]]
+) -> ResponseResult:
+    output = [{
+        'type': 'message',
+        'content': response.choices[0].message.content if response.choices else None,
+    }]
+    
+    usage = None
+    if hasattr(response, 'usage'):
+        usage = {
+            'input_tokens': getattr(response.usage, 'prompt_tokens', 0),
+            'output_tokens': getattr(response.usage, 'completion_tokens', 0),
+            'total_tokens': getattr(response.usage, 'total_tokens', 0),
+        }
+    
+    return ResponseResult(
+        id=getattr(response, 'id', ''),
+        object='response',
+        output=output,
+        status='completed',
+        model=model,
+        usage=usage,
+        metadata=metadata or {},
+    )
 
 
 def responses_create(
@@ -62,68 +126,27 @@ def responses_create(
     """
     import litellm
     
-    call_kwargs = {
-        'model': model,
-        'input': input,
-        'temperature': temperature,
-        'timeout': timeout,
-    }
-    
-    if instructions:
-        call_kwargs['instructions'] = instructions
-    if tools:
-        call_kwargs['tools'] = tools
-    if max_output_tokens:
-        call_kwargs['max_output_tokens'] = max_output_tokens
-    if api_key:
-        call_kwargs['api_key'] = api_key
-    if api_base:
-        call_kwargs['api_base'] = api_base
-    
-    call_kwargs.update(kwargs)
-    
-    if metadata:
-        call_kwargs['metadata'] = metadata
+    options = call_kwargs(
+        {'model': model, 'input': input, 'temperature': temperature, 'timeout': timeout},
+        {
+            'instructions': instructions,
+            'tools': tools,
+            'max_output_tokens': max_output_tokens,
+            'api_key': api_key,
+            'api_base': api_base,
+        },
+        kwargs, metadata,
+    )
     
     # Try to use responses API if available
     try:
-        response = litellm.responses(**prepare_responses_options(call_kwargs))
-        
-        output = None
-        if hasattr(response, 'output'):
-            output = []
-            for item in response.output:
-                output.append({
-                    'type': getattr(item, 'type', 'message'),
-                    'content': getattr(item, 'content', None),
-                })
-        
-        usage = None
-        if hasattr(response, 'usage'):
-            usage = {
-                'input_tokens': getattr(response.usage, 'input_tokens', 0),
-                'output_tokens': getattr(response.usage, 'output_tokens', 0),
-                'total_tokens': getattr(response.usage, 'total_tokens', 0),
-            }
-        
-        return ResponseResult(
-            id=getattr(response, 'id', ''),
-            object=getattr(response, 'object', 'response'),
-            output=output,
-            status=getattr(response, 'status', 'completed'),
-            model=getattr(response, 'model', model),
-            usage=usage,
-            metadata=metadata or {},
-        )
+        response = litellm.responses(**prepare_responses_options(options))
+        return _to_result(response, model, metadata)
     except AttributeError:
         # Fallback to completion if responses not available
-        messages = [{"role": "user", "content": input}]
-        if instructions:
-            messages.insert(0, {"role": "system", "content": instructions})
-        
         response = litellm.completion(**prepare_chat_options(dict(
             model=model,
-            messages=messages,
+            messages=_chat_messages(input, instructions),
             temperature=temperature,
             max_tokens=max_output_tokens,
             timeout=timeout,
@@ -131,29 +154,7 @@ def responses_create(
             api_base=api_base,
             **kwargs
         )))
-        
-        output = [{
-            'type': 'message',
-            'content': response.choices[0].message.content if response.choices else None,
-        }]
-        
-        usage = None
-        if hasattr(response, 'usage'):
-            usage = {
-                'input_tokens': getattr(response.usage, 'prompt_tokens', 0),
-                'output_tokens': getattr(response.usage, 'completion_tokens', 0),
-                'total_tokens': getattr(response.usage, 'total_tokens', 0),
-            }
-        
-        return ResponseResult(
-            id=getattr(response, 'id', ''),
-            object='response',
-            output=output,
-            status='completed',
-            model=model,
-            usage=usage,
-            metadata=metadata or {},
-        )
+        return _to_fallback_result(response, model, metadata)
 
 
 async def aresponses_create(
@@ -176,66 +177,25 @@ async def aresponses_create(
     """
     import litellm
     
-    call_kwargs = {
-        'model': model,
-        'input': input,
-        'temperature': temperature,
-        'timeout': timeout,
-    }
-    
-    if instructions:
-        call_kwargs['instructions'] = instructions
-    if tools:
-        call_kwargs['tools'] = tools
-    if max_output_tokens:
-        call_kwargs['max_output_tokens'] = max_output_tokens
-    if api_key:
-        call_kwargs['api_key'] = api_key
-    if api_base:
-        call_kwargs['api_base'] = api_base
-    
-    call_kwargs.update(kwargs)
-    
-    if metadata:
-        call_kwargs['metadata'] = metadata
+    options = call_kwargs(
+        {'model': model, 'input': input, 'temperature': temperature, 'timeout': timeout},
+        {
+            'instructions': instructions,
+            'tools': tools,
+            'max_output_tokens': max_output_tokens,
+            'api_key': api_key,
+            'api_base': api_base,
+        },
+        kwargs, metadata,
+    )
     
     try:
-        response = await litellm.aresponses(**prepare_responses_options(call_kwargs))
-        
-        output = None
-        if hasattr(response, 'output'):
-            output = []
-            for item in response.output:
-                output.append({
-                    'type': getattr(item, 'type', 'message'),
-                    'content': getattr(item, 'content', None),
-                })
-        
-        usage = None
-        if hasattr(response, 'usage'):
-            usage = {
-                'input_tokens': getattr(response.usage, 'input_tokens', 0),
-                'output_tokens': getattr(response.usage, 'output_tokens', 0),
-                'total_tokens': getattr(response.usage, 'total_tokens', 0),
-            }
-        
-        return ResponseResult(
-            id=getattr(response, 'id', ''),
-            object=getattr(response, 'object', 'response'),
-            output=output,
-            status=getattr(response, 'status', 'completed'),
-            model=getattr(response, 'model', model),
-            usage=usage,
-            metadata=metadata or {},
-        )
+        response = await litellm.aresponses(**prepare_responses_options(options))
+        return _to_result(response, model, metadata)
     except AttributeError:
-        messages = [{"role": "user", "content": input}]
-        if instructions:
-            messages.insert(0, {"role": "system", "content": instructions})
-        
         response = await litellm.acompletion(**prepare_chat_options(dict(
             model=model,
-            messages=messages,
+            messages=_chat_messages(input, instructions),
             temperature=temperature,
             max_tokens=max_output_tokens,
             timeout=timeout,
@@ -243,26 +203,4 @@ async def aresponses_create(
             api_base=api_base,
             **kwargs
         )))
-        
-        output = [{
-            'type': 'message',
-            'content': response.choices[0].message.content if response.choices else None,
-        }]
-        
-        usage = None
-        if hasattr(response, 'usage'):
-            usage = {
-                'input_tokens': getattr(response.usage, 'prompt_tokens', 0),
-                'output_tokens': getattr(response.usage, 'completion_tokens', 0),
-                'total_tokens': getattr(response.usage, 'total_tokens', 0),
-            }
-        
-        return ResponseResult(
-            id=getattr(response, 'id', ''),
-            object='response',
-            output=output,
-            status='completed',
-            model=model,
-            usage=usage,
-            metadata=metadata or {},
-        )
+        return _to_fallback_result(response, model, metadata)

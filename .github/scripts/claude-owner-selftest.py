@@ -89,6 +89,7 @@ data = {"args": args, "cwd": str(Path.cwd()), "prompt": sys.stdin.read()}
 Path(os.environ["CLAUDE_LOG"]).write_text(json.dumps(data))
 assert "GH_TOKEN" not in os.environ
 assert "--restricted" in args and "--strict-mcp-config" in args
+assert args[args.index("--model") + 1] == "claude-opus-5-6"
 mode = os.environ["CLAUDE_MODE"]
 if mode == "triage-issue":
     assert args[args.index("--tools") + 1] == ""
@@ -384,6 +385,18 @@ class OwnerClaudeTest(unittest.TestCase):
         self.assertIn("skip=true", (self.root / "output").read_text())
         self.assertIn("Daily automatic Claude limit reached (20/20", (self.root / "summary").read_text())
         self.assertFalse(any(call[-1].endswith("/issues/17") for call in self.calls()))
+
+    def test_daily_issue_limit_defaults_to_500(self):
+        self.assertIn("vars.CLAUDE_MAX_DAILY_RUNS || '500'", WORKFLOW.read_text())
+        ids = [str(1000 + i) for i in range(500)]
+        self.run_handler(
+            "fix-issue", "prepare", GITHUB_EVENT_NAME="issues", GH_DAILY_RUN_IDS="\n".join(ids[1:]),
+        )
+        self.assertNotIn("skip=true", (self.root / "output").read_text())
+        self.run_handler(
+            "fix-issue", "prepare", GITHUB_EVENT_NAME="issues", GH_DAILY_RUN_IDS="\n".join(ids),
+        )
+        self.assertIn("Daily automatic Claude limit reached (500/500", (self.root / "summary").read_text())
 
     def test_daily_limit_skips_when_github_cannot_verify_usage(self):
         self.run_handler(

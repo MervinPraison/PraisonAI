@@ -37,7 +37,30 @@ def _check_cohere():
     return _COHERE_AVAILABLE
 
 
-class LLMReranker:
+class _ThreadedReranker:
+    """Async reranking for rerankers that have a blocking ``rerank``."""
+    
+    async def arerank(
+        self,
+        query: str,
+        documents: List[str],
+        top_k: Optional[int] = None,
+        **kwargs
+    ) -> List[Any]:
+        """Async rerank — never blocks the caller's event loop.
+
+        The underlying rerank() makes synchronous blocking calls (Cohere
+        HTTP / torch inference / LLM call), so it is handed to
+        asyncio.to_thread rather than run on the loop thread. Providers
+        with a native async API (e.g. cohere.AsyncClient) should override
+        this to await it directly.
+        """
+        return await asyncio.to_thread(
+            self.rerank, query, documents, top_k, **kwargs
+        )
+
+
+class LLMReranker(_ThreadedReranker):
     """
     LLM-based reranker.
     
@@ -89,25 +112,6 @@ class LLMReranker:
             results = results[:top_k]
         
         return results
-    
-    async def arerank(
-        self,
-        query: str,
-        documents: List[str],
-        top_k: Optional[int] = None,
-        **kwargs
-    ) -> List[Any]:
-        """Async rerank — never blocks the caller's event loop.
-
-        The underlying rerank() makes synchronous blocking calls (Cohere
-        HTTP / torch inference / LLM call), so it is handed to
-        asyncio.to_thread rather than run on the loop thread. Providers
-        with a native async API (e.g. cohere.AsyncClient) should override
-        this to await it directly.
-        """
-        return await asyncio.to_thread(
-            self.rerank, query, documents, top_k, **kwargs
-        )
     
     def _score_batch(self, query: str, documents: List[str], start_idx: int = 0) -> List[Any]:
         """Score a batch of documents."""
@@ -169,7 +173,7 @@ Relevance score (0-10):"""
         return 0.5  # Default score
 
 
-class CrossEncoderReranker:
+class CrossEncoderReranker(_ThreadedReranker):
     """
     Cross-encoder reranker using sentence-transformers.
     
@@ -224,28 +228,9 @@ class CrossEncoderReranker:
             results = results[:top_k]
         
         return results
-    
-    async def arerank(
-        self,
-        query: str,
-        documents: List[str],
-        top_k: Optional[int] = None,
-        **kwargs
-    ) -> List[Any]:
-        """Async rerank — never blocks the caller's event loop.
-
-        The underlying rerank() makes synchronous blocking calls (Cohere
-        HTTP / torch inference / LLM call), so it is handed to
-        asyncio.to_thread rather than run on the loop thread. Providers
-        with a native async API (e.g. cohere.AsyncClient) should override
-        this to await it directly.
-        """
-        return await asyncio.to_thread(
-            self.rerank, query, documents, top_k, **kwargs
-        )
 
 
-class CohereReranker:
+class CohereReranker(_ThreadedReranker):
     """
     Cohere reranker using Cohere's rerank API.
     """
@@ -300,28 +285,9 @@ class CohereReranker:
             ))
         
         return results
-    
-    async def arerank(
-        self,
-        query: str,
-        documents: List[str],
-        top_k: Optional[int] = None,
-        **kwargs
-    ) -> List[Any]:
-        """Async rerank — never blocks the caller's event loop.
-
-        The underlying rerank() makes synchronous blocking calls (Cohere
-        HTTP / torch inference / LLM call), so it is handed to
-        asyncio.to_thread rather than run on the loop thread. Providers
-        with a native async API (e.g. cohere.AsyncClient) should override
-        this to await it directly.
-        """
-        return await asyncio.to_thread(
-            self.rerank, query, documents, top_k, **kwargs
-        )
 
 
-class AssetFeedReranker:
+class AssetFeedReranker(_ThreadedReranker):
     """
     AssetFeed reranker using the AssetFeed rerank API (https://assetfeed.com/models/reranker).
 
@@ -446,18 +412,6 @@ class AssetFeedReranker:
             seen_indices.add(index)
             ranked.append((index, score))
         return ranked
-
-    async def arerank(
-        self,
-        query: str,
-        documents: List[str],
-        top_k: Optional[int] = None,
-        **kwargs
-    ) -> List[Any]:
-        """Async rerank, run in a worker thread so the event loop is not blocked."""
-        return await asyncio.to_thread(
-            self.rerank, query, documents, top_k, **kwargs
-        )
 
 
 def register_default_rerankers():
