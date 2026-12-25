@@ -3290,7 +3290,8 @@ Respond with ONLY a valid JSON tool call in this format:
             if isinstance(tool, dict):  # definitions that a hook rewrote
                 definition = tool.get("function") or {}
                 accepted = (definition.get("parameters") or {}).get("properties")
-                if definition.get("name") == function_name and accepted:
+                extras = (definition.get("parameters") or {}).get("additionalProperties")
+                if definition.get("name") == function_name and accepted and not extras:
                     return {name: value for name, value in arguments.items() if name in accepted}
                 continue
             tool_name = getattr(tool, '__name__', str(tool))
@@ -8912,10 +8913,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         scope = (self.current_agent_id, get_context_emitter()._session_id)
         return self._responses_continuation.prepare(params, scope)
 
+    def _as_responses_input(self, message: Dict[str, Any]) -> List[Any]:
+        """``message`` as Responses input items. Nothing is sent, so the address does not matter."""
+        return self._build_responses_params([message], api_base="unused")["input"]
+
     def _remember_responses_continuation(self, request, response, text, calls) -> None:
         if request is not None:
             message = {"role": "assistant", "content": text, "tool_calls": calls}
-            output = self._build_responses_params([message])["input"]
+            output = self._as_responses_input(message)
             request.complete(response, output)
 
     @around_responses
@@ -8968,7 +8973,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 response = request.call(litellm.responses, before_fallback=self._acquire_responses_request_limits)
                 text, calls, _reasoning = self._extract_from_responses_output(response)
                 message = {"role": "assistant", "content": text, "tool_calls": calls}
-                output = self._build_responses_params([message])["input"]
+                output = self._as_responses_input(message)
                 request.complete(response, output)
                 return response
             except Exception as exc:
@@ -9014,7 +9019,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 )
                 text, calls, _reasoning = self._extract_from_responses_output(response)
                 message = {"role": "assistant", "content": text, "tool_calls": calls}
-                output = self._build_responses_params([message])["input"]
+                output = self._as_responses_input(message)
                 request.complete(response, output)
                 return response
             except Exception as exc:

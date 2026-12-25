@@ -1850,12 +1850,19 @@ def _channel_control(
 
     rest_url = _resolve_gateway_rest_url(url, host=host, port=port)
     try:
-        at = urlsplit(rest_url)
-        tls = {} if url else local_endpoint(at.hostname, at.port)[1]
-        request = urllib.request.Request(
-            f"{rest_url}api/channels/{quote(name)}/{action}", method="POST")
-        with urllib.request.urlopen(request, timeout=10, **tls) as response:
-            result = json.loads(response.read())
+        endpoint = f"{rest_url}api/channels/{quote(name)}/{action}"
+        if url:
+            import requests
+
+            response = requests.post(endpoint, timeout=10)
+            response.raise_for_status()
+            result = response.json()
+        else:
+            at = urlsplit(rest_url)
+            _, tls = local_endpoint(at.hostname, at.port)
+            request = urllib.request.Request(endpoint, method="POST")
+            with urllib.request.urlopen(request, timeout=10, **tls) as response:
+                result = json.loads(response.read())
         if result.get("success"):
             print(f"✅ Channel '{name}' {action}{'ed' if action != 'pause' else 'd'} successfully")
         else:

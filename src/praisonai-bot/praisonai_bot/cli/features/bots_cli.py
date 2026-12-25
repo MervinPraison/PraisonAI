@@ -826,6 +826,9 @@ class BotHandler:
             groups = split_ids(allowed_groups)
             if respond_to_all and not chats:
                 print("Filtering: responding to ALL messages")
+            elif respond_to_all:  # allowed_channels limits it, and allowed_groups adds nothing
+                listed = f"numbers: {', '.join(numbers)} + " if numbers else ""
+                print(f"Filtering: self + {listed}everyone in chats: {', '.join(chats)}")
             elif numbers or groups:
                 parts = []
                 if numbers:

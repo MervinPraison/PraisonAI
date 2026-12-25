@@ -48,6 +48,7 @@ def pair(tmp_path):
 def port(monkeypatch, tmp_path):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / ".praisonai"))
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return sock.getsockname()[1]
@@ -155,3 +156,29 @@ def test_a_gateway_on_another_machine_is_not_asked_over_https(port, pair):
         assert local_endpoint("192.0.2.10", port) == ("http", {})
     finally:
         lock.release_lock()
+
+
+def test_local_commands_reach_the_gateway_after_its_certificate_file_is_renewed(port, pair, tmp_path):
+    renewed = _certificate(tmp_path, "renewed.example.test")
+
+    def check():
+        from praisonai_bot.cli.commands.gateway import _fetch_gateway
+
+        for path, new in zip(pair, renewed):
+            Path(path).write_bytes(Path(new).read_bytes())
+        return _fetch_gateway("127.0.0.1", port, "/health")[0]
+
+    assert _serve(port, {"ssl_cert": pair[0], "ssl_key": pair[1]}, check) == 200
+
+
+def test_the_lock_holds_no_private_key_from_a_combined_file(port, pair, tmp_path):
+    combined = tmp_path / "combined.pem"
+    combined.write_bytes(Path(pair[1]).read_bytes() + Path(pair[0]).read_bytes())
+    key = "".join(Path(pair[1]).read_text().splitlines()[1:-1])
+
+    def check():
+        lock = GatewayPIDLock(host="127.0.0.1", port=port).lock_file.read_text()
+        return key in lock, _probes(port)["status"]
+
+    settings = {"ssl_cert": str(combined), "ssl_key": str(combined)}
+    assert _serve(port, settings, check) == (False, 200)

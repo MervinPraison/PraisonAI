@@ -194,7 +194,20 @@ _ACTIVE_PROFILE_NS: "contextvars.ContextVar[Optional[str]]" = contextvars.Contex
     "praisonai_bot_active_profile_ns", default=None
 )
 
+# ``(session manager, agent, tool policy, profile)`` that a routing handler
+# resolved for the message the current task handles. Each task sees its own, so
+# waits between routing and ``chat()`` cannot mix two messages.
+_ROUTED_TURN: "contextvars.ContextVar[Optional[tuple]]" = contextvars.ContextVar(
+    "praisonai_bot_routed_turn", default=None
+)
+
 _ACTIVE_STREAM_TURN = contextvars.ContextVar("praisonai_bot_stream_turn", default=None)
+
+
+def clear_routed_turn() -> None:
+    """Forget the route of the previous message handled in this task."""
+    _ROUTED_TURN.set(None)
+
 
 # Matches one or more leading arrival-time prefixes of the form
 # ``[… YYYY-MM-DD HH:MM …]`` (Issue #2834). Kept deliberately narrow — it only
@@ -896,7 +909,8 @@ class BotSessionManager:
             return base
         profile_ns = _ACTIVE_PROFILE_NS.get()
         if profile_ns is None:
-            profile_ns = self._staged_profile_namespace
+            routed = self._routed_turn()
+            profile_ns = routed[3] if routed else self._staged_profile_namespace
         return self._profile_storage_key(base, profile_ns)
 
     @staticmethod
@@ -1643,15 +1657,34 @@ class BotSessionManager:
                 self._flushed.add(storage_key)
                 self._rewrite_bases.pop(storage_key, None)
 
+    def bind_turn(
+        self,
+        agent: Optional["Agent"],
+        tool_policy: Optional[Any] = None,
+        profile: Optional[str] = None,
+    ) -> None:
+        """Bind a resolved route to the message that the current task handles.
+
+        ``chat()`` calls of this session in the same task run with this agent
+        (the caller's when ``None``), tool policy and profile, however long the
+        adapter waits first. An explicit ``tool_policy`` argument still wins.
+        ``clear_routed_turn`` ends the binding when the next message arrives.
+        """
+        cleaned = str(profile).strip() if profile is not None else ""
+        _ROUTED_TURN.set((self, agent, tool_policy, cleaned or None))
+
+    def _routed_turn(self) -> Optional[tuple]:
+        routed = _ROUTED_TURN.get()
+        return routed if routed is not None and routed[0] is self else None
+
     def set_pending_tool_policy(
         self, agent: "Agent", tool_policy: Optional[Any]
     ) -> None:
         """Stage a per-route toolset scope for ``agent``'s next ``chat()`` turn.
 
-        Used by routing handlers (e.g. the gateway's injected Discord/Slack
-        ``on_message``) that resolve a :class:`ToolPolicy` but cannot thread it
-        through the adapter's own ``_session.chat()`` call (Issue #2298). The
-        handler runs synchronously right before that ``chat()`` in the same
+        Kept for handlers that resolve a :class:`ToolPolicy` but cannot thread
+        it through the adapter's own ``_session.chat()`` call (Issue #2298);
+        prefer :meth:`bind_turn`, which also holds across waits. The handler runs synchronously right before that ``chat()`` in the same
         dispatch, so the staged policy is consumed-and-cleared by the very next
         ``chat()`` for the same agent. ``None`` clears any prior staging so a
         trusted route never inherits an earlier untrusted route's scope.
@@ -1718,12 +1751,15 @@ class BotSessionManager:
         original = getattr(agent, "tools", None)
         if not original:
             return None
+        # A lone tool, such as ``tools=MCP(...)``, counts as a list of one.
+        tools = list(original) if isinstance(original, (list, tuple, set, frozenset)) else [original]
         try:
-            filtered = filter_tools(list(original))
+            filtered = filter_tools(tools)
         except Exception as e:  # pragma: no cover - defensive
             logger.warning("Tool policy could not scope agent tools: %s", e)
             return None
-        if len(filtered) == len(original):
+        # An MCP server that keeps some of its tools is replaced, not removed.
+        if len(filtered) == len(tools) and all(a is b for a, b in zip(filtered, tools)):
             return None
         try:
             agent.tools = filtered
@@ -1731,11 +1767,11 @@ class BotSessionManager:
             logger.warning("Tool policy could not assign scoped tools: %s", e)
             return None
 
-        removed = len(original) - len(filtered)
+        removed = len(tools) - len(filtered)
         logger.info(
             "Route tool policy scoped agent tools for inbound turn: "
             "%d -> %d (%d removed)",
-            len(original),
+            len(tools),
             len(filtered),
             removed,
         )
@@ -1881,7 +1917,12 @@ class BotSessionManager:
         # explicit ``tool_policy`` argument wins, otherwise the staged one is
         # used. ``None`` here means "no policy resolved" (full toolset), so an
         # absent explicit arg safely inherits a fail-closed staged scope.
+        routed = self._routed_turn()
+        if routed and routed[1] is not None:
+            agent = routed[1]
         staged_policy = self._pending_tool_policies.pop(id(agent), None)
+        if routed:
+            staged_policy = routed[2]
         if tool_policy is None:
             tool_policy = staged_policy
 
@@ -1896,6 +1937,8 @@ class BotSessionManager:
         staged_profile = self._pending_profile_namespaces.pop(id(agent), None)
         if staged_profile is None:
             staged_profile = self._staged_profile_namespace
+        if routed:
+            staged_profile = routed[3]
         # Consume the last-staged fallback so it applies to exactly one turn and
         # never silently persists into a later unscoped call (fail-closed).
         self._staged_profile_namespace = None

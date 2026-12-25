@@ -6,7 +6,9 @@ Provides utilities to check if ports are in use and manage single-instance locks
 
 from __future__ import annotations
 
+import base64
 import os
+import re
 import socket
 import sys
 import time
@@ -146,7 +148,7 @@ class GatewayPIDLock:
             lock_name: Override the lock file name (used by the state lock)
         """
         self.lock_dir = lock_dir or Path.home() / ".praisonai"
-        self.ssl_cert = ""  # set before ``acquire_lock`` when the gateway serves HTTPS
+        self.ssl_cert = ""  # certificate file; set before ``acquire_lock`` to serve HTTPS
         # Make lock file specific to host and port to allow multiple instances
         safe_host = host.replace(":", "_").replace(".", "_")
         self.lock_file = self.lock_dir / (lock_name or f"gateway-{safe_host}-{port}.pid")
@@ -222,7 +224,10 @@ class GatewayPIDLock:
         create_time_line = "" if create_time is None else repr(create_time)
         lock_content = f"{current_pid}\n{host}\n{port}\n{int(time.time())}\n{create_time_line}\n"
         if self.ssl_cert:
-            lock_content += f"{self.ssl_cert}\n"
+            # The certificate itself: its file may be renewed while this process
+            # still serves the one it started with.
+            found = re.search(rb"-----BEGIN CERTIFICATE-----([^-]+)", Path(self.ssl_cert).read_bytes())
+            lock_content += (b"".join(found[1].split()).decode() if found else "?") + "\n"
         # Exclusive claim: write a private temp file, then hard-link it into
         # place. ``link`` fails if the lock already exists, so a racing claimant
         # can never overwrite a live holder (unlike rename/replace).
@@ -394,7 +399,7 @@ def _on_this_machine(host: str) -> bool:
 def local_endpoint(host: str, port: int) -> tuple:
     """Scheme and extra ``urlopen`` arguments to reach the gateway running here on *port*.
 
-    A gateway that serves HTTPS notes its certificate in its lock. The TLS
+    A gateway that serves HTTPS keeps its certificate in its lock. The TLS
     context trusts that one certificate, whatever host name it was issued for, so a
     local request also works with a self-signed one.
     """
@@ -412,10 +417,9 @@ def local_endpoint(host: str, port: int) -> tuple:
     context.check_hostname = False
     context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
     try:
-        own, end, _ = Path(cert).read_text().partition("-----END CERTIFICATE-----")
-        context.load_verify_locations(cadata=own[own.index("-----BEGIN"):] + end)
+        context.load_verify_locations(cadata=base64.b64decode(cert))
     except (OSError, ValueError):
-        pass  # unreadable here: the request then fails with a certificate error
+        pass  # not readable: the request then fails with a certificate error
     return "https", {"context": context}
 
 

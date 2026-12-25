@@ -423,6 +423,7 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
                     return
                 elif command == "retry":
                     user_id = str(message.author.id)
+                    await self.route_turn(bot_message)
                     last_user_msg = get_last_user_message(self._session, user_id)
                     if not last_user_msg:
                         await message.reply(

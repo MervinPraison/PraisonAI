@@ -45,6 +45,7 @@ _DEFAULT_SENSITIVE_KEYS = frozenset({
     "api_key", "apikey", "authorization", "auth", "password", "passwd",
     "secret", "token", "access_token", "refresh_token", "bearer",
     "x-api-key", "openai_api_key", "anthropic_api_key", "cookie",
+    "tokens", "passwords", "secrets", "api_keys", "access_tokens", "refresh_tokens",
 })
 _REDACTED = "***REDACTED***"
 
@@ -124,7 +125,7 @@ class AuditLogHook:
                             Default False to keep log compact.
             max_output_chars: Maximum characters of tool output to log
                               (only used when include_output=True).
-            redactor: Callable applied to tool input and included output.
+            redactor: Callable applied to tool input, tool errors and included output.
                       Defaults to the built-in key-name redactor.
                       Pass None to disable redaction.
             sensitive_keys: Override the denylist of key names to redact.

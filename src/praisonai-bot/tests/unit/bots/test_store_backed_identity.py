@@ -151,3 +151,29 @@ def test_from_env_degrades_without_pairing(tmp_path, monkeypatch):
     assert resolver.resolve("telegram", "x") == "telegram:x"
     resolver.link("telegram", "x", "alice")
     assert resolver.resolve("telegram", "x") == "alice"
+
+
+async def test_people_approved_by_one_owner_keep_their_own_identity(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from praisonai_bot.bots import StoreBackedIdentityResolver
+    from praisonai_bot.bots._pairing_ui import PairingCallbackHandler, PairingUIBuilder
+
+    monkeypatch.setenv("PRAISONAI_CALLBACK_SECRET", "test-secret")
+    pairing = _make_pairing_store(tmp_path)
+    for user in ("u1", "u2"):
+        code = pairing.generate_code(channel_type="telegram", channel_id=user)
+        keyboard = PairingUIBuilder.create_telegram_keyboard(user, code, "telegram", user)
+        result = await PairingCallbackHandler(pairing).handle_approval_callback(
+            keyboard["inline_keyboard"][0][0]["callback_data"], "owner", AsyncMock()
+        )
+        assert result.success
+
+    resolver = StoreBackedIdentityResolver(
+        path=tmp_path / "identity.json", pairing_store=pairing
+    )
+    assert resolver.resolve("telegram", "u1") == "telegram:u1"
+    assert resolver.resolve("telegram", "u2") == "telegram:u2"
+    assert resolver.link_paired() == 0
+    # The pairing list still says who approved each of them.
+    assert {ch.label for ch in pairing.list_paired()} == {"Approved by owner"}

@@ -52,3 +52,18 @@ def test_config_is_mounted_and_passed_to_the_gateway(tmp_path):
     assert container["args"] == ["--config", "/etc/praisonai/gateway.yaml"]
     assert container["volumeMounts"][0]["mountPath"] == "/etc/praisonai"
     assert spec["volumes"][0]["configMap"]["name"] == docs["ConfigMap"]["metadata"]["name"]
+
+
+@pytest.mark.skipif(shutil.which("helm") is None, reason="helm is not installed")
+@pytest.mark.parametrize("gateway, scheme", [({}, None), ({"ssl_cert": "/c", "ssl_key": "/k"}, "HTTPS")])
+def test_probes_use_the_scheme_of_the_gateway(tmp_path, gateway, scheme):
+    values = tmp_path / "values.yaml"
+    values.write_text(yaml.safe_dump({"config": {"gateway": gateway}}), encoding="utf-8")
+    rendered = subprocess.run(
+        ["helm", "template", "r", str(CHART), "-f", str(values), "--set", "auth.token=x"],
+        check=True, capture_output=True, text=True,
+    ).stdout
+    docs = {d["kind"]: d for d in yaml.safe_load_all(rendered) if d}
+    container = docs["Deployment"]["spec"]["template"]["spec"]["containers"][0]
+    for probe in ("livenessProbe", "readinessProbe"):
+        assert container[probe]["httpGet"].get("scheme") == scheme

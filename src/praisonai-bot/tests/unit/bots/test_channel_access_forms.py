@@ -404,6 +404,7 @@ def _web_event(monkeypatch, sender, chat, from_me=False, alt=None, chat_alt=None
     (ANN, GROUP, {"allowed_groups": ["120363@g.us"]}, "15550002@s.whatsapp.net"),
     (ANN, GROUP, {"allowed_groups": ["9@g.us"]}, None),
     (ANN, GROUP, {"config": BotConfig(allowed_channels=["120363@g.us"])}, "15550002@s.whatsapp.net"),
+    (ANN, GROUP, {"config": BotConfig(allowed_channels=["120363@g.us"]), "allowed_groups": [""]}, None),
 ])
 def test_whatsapp_web_reads_jid_objects(sender, chat, event, user, monkeypatch):
     turns, replies = _web_event(monkeypatch, sender, chat, **event)
@@ -489,6 +490,10 @@ def test_pair_admits_the_owner_and_paired_users(start, platform, tmp_path, monke
     ({"allowed_channels": ["g1@g.us"], "blocklist": ["1"]}, "self + everyone in chats: g1@g.us"),
     ({"allowed_channels": ["g1@g.us"], "unknown_user_policy": "pair"}, "self + the owner and paired users"),
     ({"allowed_users": ["15550004"]}, "self + numbers: 15550004"),
+    ({"respond_to_all": True, "respond_to_groups": ["g1@g.us"], "allowed_channels": ["g2@g.us"]},
+     "self + everyone in chats: g2@g.us"),
+    ({"respond_to_all": True, "respond_to": ["15550004"], "allowed_channels": ["g2@g.us"]},
+     "self + numbers: 15550004 + everyone in chats: g2@g.us"),
 ])
 def test_whatsapp_web_start_line_names_who_is_answered(channel, line, tmp_path, monkeypatch, capsys):
     import test_channel_access_settings as routes
