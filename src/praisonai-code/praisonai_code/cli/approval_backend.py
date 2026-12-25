@@ -482,7 +482,7 @@ class InteractiveCLIApprovalBackend:
             if allowed and first.rule and first.rule.id in manager._declared_ids:
                 own = manager.user_rules_only()  # a file does not lift the user's ``ask``
                 rule = own.check(first.target, agent).rule is None and (
-                    own.check_call(name, target, agent).rule
+                    own.check_call(name, target, agent, args if shell is None else None).rule
                     or own._user_rule(agent, lambda r: r.matches(name) or r.matches(f"tool:{name}")))
                 if rule and rule.action == PermissionAction.ASK:
                     return PermissionResult(

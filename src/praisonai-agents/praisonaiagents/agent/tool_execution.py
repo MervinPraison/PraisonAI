@@ -836,6 +836,14 @@ def _fence_external_text(function_name: str, text: str) -> str:
         return text
 
 
+def _file_root(agent, function_name) -> dict:
+    """The workspace that relative paths of a tool that changes files start from, if the agent has one."""
+    from ..approval.utils import _FILE_TOOL_PREFIXES
+    root = getattr(getattr(agent, "_workspace", None), "root", None)
+    return {"root": str(root)} if root and (
+        function_name == "apply_patch" or function_name in _FILE_TOOL_PREFIXES) else {}
+
+
 class ToolExecutionMixin:
     """Mixin providing toolexecution methods for the Agent class."""
     
@@ -3127,7 +3135,7 @@ class ToolExecutionMixin:
             auto_approve_scope = getattr(self, '_approval_scope_id', None)
             # A read that rules or the secret-file default gate is refused at once
             # when nobody can answer, instead of waiting for a line on stdin.
-            from ..approval.utils import build_permission_target, read_tool_paths
+            from ..approval.utils import build_permission_target, patch_targets, read_tool_paths
             interactive = (not manager_forces_approval or read_tool_paths(tool_name) is None
                            or tool_name in ("copy_file", "move_file")
                            or self._doom_loop_interactive())
@@ -3138,7 +3146,8 @@ class ToolExecutionMixin:
                     and (tool_name in ("copy_file", "move_file")
                          or getattr(self._permission_manager, "host_rule_asks", lambda *_: False)(
                         tool_name, getattr(self, "name", None),
-                        build_permission_target(tool_name, tool_args)) is True if manager_forces_approval
+                        build_permission_target(tool_name, tool_args),
+                        *patch_targets(tool_name, tool_args)) is True if manager_forces_approval
                         else self._manager_with_user_rules() is not None)):
                 from ..approval.backends import ConsoleBackend
                 console = {"backend": ConsoleBackend(ready_answers_only=True)}
@@ -3535,10 +3544,13 @@ class ToolExecutionMixin:
                     "resolve_read_action", function_name, arguments) is not None
                 context = {}
                 if arguments and getattr(manager, "is_call_denied", None):
-                    from ..approval.utils import build_permission_target
+                    from ..approval.utils import build_permission_target, patch_targets
                     # A copy or move also has its own rules (``copy:<path>``).
                     context["call_target"] = "read:" if is_read and function_name not in (
                         "copy_file", "move_file") else build_permission_target(function_name, arguments)
+                    if also := patch_targets(function_name, arguments):
+                        context["also"] = also
+                    context.update(_file_root(self, function_name))
                 action = self._permission_manager_tool_action(
                     function_name, consume=consume and not is_read, **context)
                 if is_read and action not in restricting:
@@ -3811,7 +3823,9 @@ class ToolExecutionMixin:
             "error": f"Tool '{function_name}' blocked by permission policy",
             "permission_denied": True,
         }
-        from ..approval.utils import read_tool_paths
+        from ..approval.utils import patch_targets, read_tool_paths
+        targets += patch_targets(function_name, arguments)
+        run.update(_file_root(self, function_name))
         is_read = read_tool_paths(function_name) is not None
         call = self._read_call("resolve_read_action", function_name, arguments) if is_read else None
         if call is not None:  # its one-time approvals are used up when its paths are resolved

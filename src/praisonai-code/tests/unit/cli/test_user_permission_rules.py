@@ -978,7 +978,8 @@ def test_a_managed_policy_holds_next_to_configs_that_cannot_be_loaded(tmp_path, 
 
 @pytest.mark.parametrize("flag, kept", [
     ("bash:git *", False), ("bash:*", False), ("read:*", True), ("write:*", True), ("*", True),
-    ("execute_command:git *", False), ("exec*", False), ("tool:execute_command", False), ("*git*", False),
+    ("execute_command:git *", False), ("exec*", False), ("tool:execute_command", False), ("*git*", True),
+    ("*_file", True), ("*command", False), ("*sh:*", False),
     ("mcp_tool", True), ("write_file:a", True)])
 @pytest.mark.parametrize("policy", ["execute_command", "tool:execute_command", "execute_*"])
 def test_a_flag_does_not_allow_what_a_managed_policy_asks_about_by_name(tmp_path, monkeypatch, policy, flag, kept):
@@ -1102,6 +1103,27 @@ def test_a_flag_does_not_name_the_calls_of_a_policy_in_another_way(tmp_path, mon
     assert ("managed policy decides" in caplog.text) is not kept
 
 
+@pytest.mark.parametrize("policy, flag, tool, target, action", [
+    ({"execute_command": "ask"}, "*_file", "write_file", "write:x", "allow"),
+    ({"execute_command": "ask"}, "*_file", "execute_command", "bash:cat my_file", "ask"),
+    ({"execute_command": "ask"}, "*git*", "execute_command", "bash:git status", "ask"),
+    ({"execute_command": "ask", "bash:git *": "allow"}, "*_file", "execute_command", "bash:git add my_file", "allow"),
+    ({"send_*": "ask"}, "*_file", "send_email", "send_email:my_file", "ask"),
+    ({"read_file": "ask"}, "*_command", "read_file", "read:a_command", "ask"),
+])
+def test_a_flag_for_a_name_ending_counts_for_the_tools_a_managed_policy_does_not_ask_about(
+        tmp_path, monkeypatch, policy, flag, tool, target, action):
+    import json
+
+    from praisonaiagents.permissions import PermissionManager
+
+    (tmp_path / "managed").mkdir()
+    (tmp_path / "managed/config.yaml").write_text(f"enforce: true\npermissions: {json.dumps(policy)}\n")
+    monkeypatch.setenv("PRAISONAI_MANAGED_CONFIG_DIR", str(tmp_path / "managed"))
+    apply_user_permissions({flag: "allow"})
+    assert PermissionManager(storage_dir=str(tmp_path / "store")).check_call(tool, target).action.value == action
+
+
 def test_a_section_without_values_keeps_the_settings_of_the_layer_below(tmp_path, recwarn):
     from praisonai_code.cli.configuration.resolver import ConfigResolver
 
@@ -1133,3 +1155,11 @@ def test_a_pattern_of_user_and_file_keeps_its_place_in_the_file(tmp_path, other)
     agent = Agent(name="a", instructions="i", approval=ApprovalConfig(backend=backend, permissions=user))
     attach_file_permissions(agent, {}, {"permissions": {"bash:echo *": "ask", **other}})
     assert _decide(backend, ECHO[0], **ECHO[1]).approved
+
+
+@pytest.mark.parametrize("rules, approved", [
+    ({"apply_patch": "allow"}, True), ({"apply_patch": "allow", "edit:a.md": "ask"}, False),
+    ({"apply_patch": "allow", "edit:a.md": "deny"}, False), ({"apply_patch": "allow", "edit:b.md": "deny"}, True)])
+def test_a_rule_on_a_file_that_a_patch_names_counts(tmp_path, rules, approved):
+    patch = "*** Update File: ./a.md\n@@\n" + "a" * 100 + "\n===\nb"
+    assert _decide(_backend(tmp_path, rules), "apply_patch", patch=patch).approved is approved

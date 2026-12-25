@@ -959,18 +959,55 @@ def _layer_flag_rules(config, flag_rules: Optional[dict]) -> Optional[dict]:
 
     A flag comes before the config's rules and replaces the one for the same
     pattern. The rules of a managed policy come first, and a flag does not allow
-    what the policy asks about.
+    what the policy asks about. ``*_file`` still counts for the other tools.
     """
     config_rules, flags = _permissions_from_config(config) or {}, dict(flag_rules or {})
     if getattr(config, "permissions_enforced", False):
         for pattern in [p for p, a in flags.items() if p in config_rules or _policy_asks(config_rules, p, a)]:
             if flags.pop(pattern) != config_rules.get(pattern):
                 _warn_policy_first(pattern)
-        return {**config_rules, **flags} or None
+        asks = _asks_before(config_rules, [p for p, a in flags.items() if _is_allow(a) and _is_name_ending(p)])
+        return {**config_rules, **{p: "ask" for p in asks if p not in config_rules}, **flags} or None
     rules = {**flags, **{p: a for p, a in config_rules.items() if p not in flags}}
     if "*" in flags:
         rules["*"] = rules.pop("*")  # covers what no other rule does
     return rules or None
+
+
+def _is_allow(action: Any) -> bool:
+    return str(getattr(action, "get", lambda *_: action)("action", action)).lower() == "allow"
+
+
+def _is_name_ending(pattern: str) -> bool:
+    """Whether *pattern* is a ``*`` and then only text, or more ``*``: ``*_file``."""
+    return pattern.startswith("*") and pattern != "*" and not any(c in pattern for c in "?[:")
+
+
+def _asks_before(policy: dict, patterns: List[str]) -> List[str]:
+    """Patterns that keep the *policy* asking next to an allow for ``*_file``.
+
+    That one also matches the arguments of a tool the policy asks about by name:
+    ``bash:cat my_file``.
+    """
+    import fnmatch
+
+    from praisonaiagents.approval.registry import DEFAULT_DANGEROUS_TOOLS
+
+    try:
+        from praisonaiagents.approval.utils import target_prefixes
+    except ImportError:  # older core
+        return []
+    asked = [n.removeprefix("tool:") for n, action in policy.items() if action == "ask" and n != "*"]
+    asks: dict = {}
+    for name in [n for n in asked if ":" not in n] if patterns else []:
+        asks.update({f"{name}:*": 0, f"tool:{name}:*": 0})
+        for tool in sorted({*DEFAULT_DANGEROUS_TOOLS, "read_file", name}):
+            if fnmatch.fnmatch(tool, name):
+                # Other tools share ``read:`` and ``write:``: ask about no more than the flags
+                # allow. ``bash:*`` leaves the ``bash:git *`` that the policy allows alone.
+                asks.update({f"{kind}{end}": 0 for kind in target_prefixes(tool)
+                             for end in (["*"] if kind == "bash:" else patterns)})
+    return list(asks)
 
 
 def _policy_asks(policy: dict, pattern: str, action: Any) -> bool:
@@ -981,7 +1018,7 @@ def _policy_asks(policy: dict, pattern: str, action: Any) -> bool:
     from praisonaiagents.approval.registry import DEFAULT_DANGEROUS_TOOLS
     from praisonaiagents.approval.utils import READ_CONTENT_TOOLS
 
-    if pattern == "*" or str(getattr(action, "get", lambda *_: action)("action", action)).lower() != "allow":
+    if pattern == "*" or not _is_allow(action):
         return False
     try:
         from praisonaiagents.approval.utils import READ_LISTING_TOOLS, target_prefixes
@@ -991,6 +1028,8 @@ def _policy_asks(policy: dict, pattern: str, action: Any) -> bool:
 
     def reaches(tool: str) -> bool:
         names, prefixes = (tool, f"tool:{tool}"), (f"{tool}:", f"tool:{tool}:", *target_prefixes(tool))
+        if _is_name_ending(pattern):  # what it matches of the arguments: see _asks_before
+            return any(fnmatch.fnmatch(n, pattern) for n in names)
         return any(start.startswith(p) for p in prefixes) or pattern in names or start != pattern and any(
             n.startswith(start) for n in names + prefixes)
 
