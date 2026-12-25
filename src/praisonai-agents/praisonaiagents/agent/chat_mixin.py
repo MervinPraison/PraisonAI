@@ -5989,14 +5989,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             # If not satisfactory and not at max reflections, continue with regeneration
                             logger.debug(f"{self.name} reflection count {reflection_count + 1}, continuing reflection process")
                             messages.append({"role": "user", "content": "Now regenerate your response using the reflection you made"})
-                            # For reflection, always use non-streaming to ensure compatibility with sync adapters
-                            # and to avoid streaming complexity during regeneration process
-                            use_stream = False
-                            response = self._chat_completion(messages, temperature=temperature, tools=None, stream=use_stream, task_name=task_name, task_description=task_description, task_id=task_id, cancel_token=cancel_token)
-                            content = response if isinstance(response, str) else response.choices[0].message.content
-                            response_text = content.strip() if content else ""
                             reflection_count += 1
-                            continue  # Continue the loop for more reflections
+                            continue  # The request at the top of the loop writes the new answer
 
                         except (BudgetExceededError, InterruptedError):
                             self._rollback_chat_history_to(chat_history_length)
@@ -6755,18 +6749,18 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         # If self-reflection is enabled, implement reflection logic
                         if self.self_reflect:
                             # Implement async self-reflection similar to sync path
-                            reflection_prompt = f"""
+                            def answer_to_reflect_on():
+                                return [
+                                    {"role": "assistant", "content": response_text},
+                                    {"role": "user", "content": f"""
 Reflect on your previous response: '{response_text}'.
 {self.reflect_prompt if self.reflect_prompt else "Identify any flaws, improvements, or actions."}
 Provide a "satisfactory" status ('yes' or 'no').
 Output MUST be JSON with 'reflection' and 'satisfactory'.
-                            """
-                            
-                            # Add reflection prompt to messages
-                            reflection_messages = messages + [
-                                {"role": "assistant", "content": response_text},
-                                {"role": "user", "content": reflection_prompt}
-                            ]
+                            """},
+                                ]
+
+                            reflection_messages = messages + answer_to_reflect_on()
                             
                             reflection_count = 0
                             
@@ -6852,10 +6846,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                         new_response_text = self._extract_llm_response_content(new_response)
                                         if isinstance(new_response_text, str):
                                             response_text = new_response_text.strip()
-                                        # Update reflection_messages to include the new response for next iteration
-                                        reflection_messages = regenerate_messages + [
-                                            {"role": "assistant", "content": response_text}
-                                        ]
+                                        # The next round reflects on the new response
+                                        reflection_messages = regenerate_messages + answer_to_reflect_on()
                                     
                                     reflection_count += 1
                                     

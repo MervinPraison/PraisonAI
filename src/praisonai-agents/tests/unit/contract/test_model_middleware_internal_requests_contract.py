@@ -80,8 +80,7 @@ def test_reflection_requests_pass_through_the_hooks(stub, mode, route, unified):
                    reflection=ReflectionConfig(min_iterations=1, max_iterations=3))
     agent._use_unified_llm_dispatch = unified
     assert _turn(agent, mode, SECRET) == "improved"
-    # chat() asks for the improved answer twice.
-    _assert_covered(steps, 5 if mode == "chat" else 4)
+    _assert_covered(steps, 4)
 
 
 @pytest.mark.parametrize("kind", ["tools", "json", "plain"])
