@@ -47,10 +47,11 @@ jobs:
           cache-dependency-path: |
             src/praisonai-ts/package-lock.json
             src/praisonai-mobile/package-lock.json
-      # Install the file: dependency first. npm runs its prepare build.
+      # Install the file: dependency first, without its build: the next `npm ci`
+      # runs the linked package's prepare build, and would run it a second time.
       - name: Install praisonai-ts
         working-directory: src/praisonai-ts
-        run: npm ci --no-audit --no-fund --legacy-peer-deps
+        run: npm ci --no-audit --no-fund --legacy-peer-deps --ignore-scripts
       - run: npm ci
       - name: Does the real Agent still satisfy PraisonAgent?
         if: matrix.node == '22.18'
@@ -111,10 +112,11 @@ jobs:
       # crate cannot compile and neither test nor clippy below ever runs.
       # `praisonai` is a `file:` link to ../praisonai-ts (see praisonai-mobile's
       # package.json for why), so its dist/ must exist before this package can
-      # resolve `praisonai/mobile`. The npm prepare hook creates dist/.
+      # resolve `praisonai/mobile`. The npm prepare hook creates dist/; `npm ci`
+      # below runs it for the linked package, so it is skipped here.
       - name: Install praisonai-ts
         working-directory: src/praisonai-ts
-        run: npm ci --no-audit --no-fund --legacy-peer-deps
+        run: npm ci --no-audit --no-fund --legacy-peer-deps --ignore-scripts
       - name: Build the webview (creates ../dist for generate_context!)
         working-directory: src/praisonai-mobile
         run: |
