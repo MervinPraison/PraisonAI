@@ -1154,11 +1154,14 @@ class TestRewritesOfDirectHooksStay:
         _, results = _receive(reg)
         assert HookRunner.is_blocked(results) is True
 
-    def test_a_chain_may_take_as_long_as_its_hooks_allow(self):
+    @pytest.mark.parametrize("own, total", [
+        (30, 91.0), (None, 4.0), ("30", 4.0), (float("nan"), 4.0), (float("inf"), 259201.0),
+    ])
+    def test_a_chain_may_take_as_long_as_its_hooks_allow(self, own, total):
         reg = HookRegistry()
         for name in ("a", "b", "c"):
             reg.register_function(
-                event=HookEvent.MESSAGE_RECEIVED, name=name, timeout=30, func=lambda d: None,
+                event=HookEvent.MESSAGE_RECEIVED, name=name, timeout=own, func=lambda d: None,
             )
         limits = []
 
@@ -1172,4 +1175,4 @@ class TestRewritesOfDirectHooksStay:
                 session_id="s", cwd=os.getcwd(), event_name=HookEvent.MESSAGE_RECEIVED,
                 timestamp="0", content="hi",
             ))
-        assert limits == [91.0]
+        assert limits == [total]

@@ -14,6 +14,7 @@ from praisonaiagents._logging import get_logger
 from praisonaiagents._process import end_async_process, ends_with_program
 import subprocess
 import threading
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from typing import List, Optional, Dict, Any
@@ -239,7 +240,12 @@ class HookRunner:
         # ``timeout=None``.
         from ..utils.async_bridge import run_coroutine_from_any_context
         step = max(self._default_timeout, 1.0)
-        bridge_timeout = step + sum(max(step, hook.timeout or 0) for hook in hooks)
+        bridge_timeout = step
+        for hook in hooks:
+            own = hook.timeout
+            # A timeout that is no usable number fails in its own hook, not here.
+            usable = isinstance(own, (int, float)) and step < own
+            bridge_timeout += min(own, 86400.0) if usable else step
         return run_coroutine_from_any_context(
             self.execute(event, input_data, target, _hooks=hooks),
             timeout=bridge_timeout,
@@ -311,11 +317,11 @@ class HookRunner:
     ) -> None:
         """Take a ``modified_input`` that nobody can apply out of ``result``.
 
-        One that is not a dict would end the chain and lose the verdicts of the
+        One that is not a mapping would end the chain and lose the verdicts of the
         other hooks. A ``None`` on a text event would hide an earlier rewrite.
         """
         modified = result.output.modified_input
-        usable = modified if isinstance(modified, dict) else {}
+        usable = modified if isinstance(modified, Mapping) else {}
         if event in _TEXT_REWRITE_EVENTS:
             usable = {k: v for k, v in usable.items() if v is not None}
         if usable != modified:

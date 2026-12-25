@@ -27,7 +27,8 @@ Usage:
 """
 
 import logging
-from typing import Optional, TYPE_CHECKING
+from typing import Any, Dict, Optional, TYPE_CHECKING
+from weakref import WeakKeyDictionary
 
 if TYPE_CHECKING:
     from praisonaiagents import Agent
@@ -39,6 +40,12 @@ logger = logging.getLogger(__name__)
 
 # Attribute name for storing hook ID on agent
 _TRAINING_HOOK_ATTR = "_training_hook_id"
+
+# TrainingHook default: guide every agent. None is the name of an unnamed agent.
+_EVERY_AGENT: Any = object()
+
+# hook registry -> {agent name: ID of the training hook that applies to it}
+_applied: "WeakKeyDictionary[Any, Dict[Optional[str], str]]" = WeakKeyDictionary()
 
 
 class TrainingHook:
@@ -62,14 +69,14 @@ class TrainingHook:
         # Hook is called automatically by the agent's hook system
     """
     
-    def __init__(self, profile: TrainingProfile, agent_name: Optional[str] = None):
+    def __init__(self, profile: TrainingProfile, agent_name: Optional[str] = _EVERY_AGENT):
         """
         Initialize the training hook.
         
         Args:
             profile: The training profile with suggestions to inject
             agent_name: Only guide the agent with this name. Agents share one
-                hook registry by default. None guides every agent.
+                hook registry by default. Without it, every agent is guided.
         """
         self.profile = profile
         self.agent_name = agent_name
@@ -89,7 +96,8 @@ class TrainingHook:
         # Lazy import to avoid circular dependencies
         from praisonaiagents.hooks import HookResult
         
-        if self.agent_name is not None and getattr(event, 'agent_name', None) != self.agent_name:
+        if (self.agent_name is not _EVERY_AGENT
+                and getattr(event, 'agent_name', None) != self.agent_name):
             return HookResult.allow()
         
         # Build training guidance section
@@ -183,7 +191,8 @@ def apply_training(
             return False
     
     # Create the hook
-    hook = TrainingHook(profile, agent_name=getattr(agent, 'name', None))
+    name = getattr(agent, 'name', None)
+    hook = TrainingHook(profile, agent_name=name)
     
     # Get the hook registry from the agent
     try:
@@ -200,10 +209,13 @@ def apply_training(
             description=f"Training guidance from session {profile.session_id}",
         )
         
-        # Training applied earlier is replaced, not added to
-        previous_id = getattr(agent, _TRAINING_HOOK_ATTR, None)
-        if previous_id is not None:
-            registry.unregister(previous_id)
+        # Training applied earlier to this agent, or to another one of the same
+        # name, is replaced, not added to
+        by_name = _applied.setdefault(registry, {})
+        for previous_id in {getattr(agent, _TRAINING_HOOK_ATTR, None), by_name.get(name)}:
+            if previous_id is not None:
+                registry.unregister(previous_id)
+        by_name[name] = hook_id
         
         # Store hook ID on agent for later removal
         setattr(agent, _TRAINING_HOOK_ATTR, hook_id)

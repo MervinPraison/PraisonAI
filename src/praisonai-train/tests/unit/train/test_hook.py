@@ -9,6 +9,7 @@ TDD: Tests written first for:
 - TrainingHook class
 """
 
+import pytest
 from unittest.mock import Mock, patch
 
 
@@ -340,12 +341,37 @@ class TestSharedRegistry:
         prompt = self._prompt(registry, "a")
         assert "new rule" in prompt and "old rule" not in prompt
 
+    @pytest.mark.parametrize("name", ["a", None])
+    def test_agents_of_one_name_do_not_add_up(self, name):
+        from praisonaiagents.hooks import HookRegistry
+
+        registry = HookRegistry()
+        for number in range(3):
+            self._train(self._agent(registry, name), f"rule {number}")
+        prompt = self._prompt(registry, name)
+        assert prompt.count("[TRAINING GUIDANCE]") == 1
+        assert "rule 2" in prompt
+
+    def test_removed_training_can_be_applied_again(self):
+        from praisonai_train.train.agents.hook import remove_training
+        from praisonaiagents.hooks import HookRegistry
+
+        registry = HookRegistry()
+        agent = self._agent(registry, "a")
+        self._train(agent, "rule")
+        assert remove_training(agent) is True
+        assert self._prompt(registry, "a") == "Hello"
+        self._train(agent, "rule")
+        assert "rule" in self._prompt(registry, "a")
+
     def test_each_agent_gets_only_its_own_guidance(self):
         from praisonaiagents.hooks import HookRegistry
 
         registry = HookRegistry()
+        self._train(self._agent(registry, None), "rule of the unnamed")
         self._train(self._agent(registry, "a"), "rule a")
         self._train(self._agent(registry, "b"), "rule b")
+        assert "unnamed" not in self._prompt(registry, "a")
         assert "rule a" in self._prompt(registry, "a")
         assert "rule b" not in self._prompt(registry, "a")
         assert "rule b" in self._prompt(registry, "b")
