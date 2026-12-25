@@ -1,11 +1,12 @@
 """A model on the user's own server is only asked at an address the user gave."""
 
-import httpx
 import pytest
 
 from praisonaiagents import Agent
 from praisonaiagents.llm.failover import AuthProfile
 from praisonaiagents.llm.llm import LLM
+
+httpx = pytest.importorskip("httpx")
 
 MODELS = ["hosted_vllm/qwen", "lm_studio/qwen"]
 URL = "http://localhost:1234/v1"

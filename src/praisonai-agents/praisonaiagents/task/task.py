@@ -746,7 +746,7 @@ class Task:
                 await asyncio.to_thread(
                     self.store_in_memory,
                     task_output.raw,
-                    self.agent.name if self.agent else task_output.agent,
+                    (self.agent.name if self.agent else None) or task_output.agent,
                     self.id
                 )
                 logger.info(f"Task {self.id}: Task output stored in memory")

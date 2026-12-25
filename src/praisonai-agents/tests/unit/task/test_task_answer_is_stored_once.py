@@ -76,3 +76,11 @@ def test_a_task_without_an_agent_of_its_own_names_the_one_that_answered():
     task = Task(description="Write it", memory=memory, quality_check=False)
     asyncio.run(task.execute_callback(TaskOutput(description="Write it", raw="answer", agent="Writer")))
     assert memory.stored == [("answer", "Writer")]
+
+
+def test_an_agent_without_a_name_is_credited_by_its_shown_name():
+    memory = _Memory()
+    agent = Agent(instructions="x", llm=ScriptedModel(["answer"]), output="silent")
+    task = Task(description="Write it", expected_output="text", agent=agent, memory=memory, quality_check=False)
+    AgentTeam(agents=[agent], tasks=[task]).start()
+    assert agent.name is None and memory.stored == [("answer", agent.display_name)]

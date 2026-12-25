@@ -2,10 +2,11 @@
 
 from types import SimpleNamespace
 
-import httpx
 import pytest
 
 from praisonaiagents.knowledge.knowledge import Knowledge
+
+httpx = pytest.importorskip("httpx")
 
 
 class _Store:
