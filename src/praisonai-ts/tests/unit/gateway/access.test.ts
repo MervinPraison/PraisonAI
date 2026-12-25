@@ -1,4 +1,5 @@
 /** Who may do what on the gateway: tokens with scopes, clients that watch, and approvals by operators. */
+import { once } from 'node:events';
 import WebSocket from 'ws';
 import { Agent, setApprovalBackend, tool } from '../../../src/index';
 import { GatewayClient, type GatewayClientOptions } from '../../../src/gateway/client';
@@ -118,6 +119,38 @@ it('lets others watch a session, without a way to write or to take it over', asy
   await expect(connect('tok-boss', { sessionId: app.sessionId })).rejects.toMatchObject({ code: 'auth_unauthorized' });
   await expect(connect('tok-chief', { sessionId: 'unknown', role: 'viewer' })).rejects.toMatchObject({ code: 'auth_unauthorized' });
   expect(await app.send('still here')).toBe('heard hi and still here');
+});
+
+it('streams to a viewer that asked for it, also when the owner did not', async () => {
+  await serve({ sessionVisibility: 'read_only' });
+  const owner = new WebSocket(gateway.url, { headers: { authorization: 'Bearer tok-app' } });
+  const seen: any[] = [];
+  owner.on('message', (data) => seen.push(JSON.parse(String(data))));
+  await once(owner, 'open');
+  owner.send(JSON.stringify({ type: 'hello', agent_id: 'helper' }));
+  const { session_id: sessionId } = await until(() => seen.find((frame) => frame.type === 'hello_ok'));
+  const viewer = await connect('tok-read', { sessionId });
+  owner.send(JSON.stringify({ type: 'message', content: 'hi' }));
+  for (const frames of [seen, viewer.frames]) await until(() => frames.find((frame) => frame.status === 'final' && frame.content === 'heard hi'));
+  owner.close();
+  const text = (frames: any[]) => frames.filter((frame) => frame.type === 'token_stream').map((frame) => frame.data.content).join('');
+  expect([text(viewer.frames), text(seen)]).toEqual(['heard hi', '']);
+});
+
+it('knows the agent of an approval on Node 18, which has no process.getBuiltinModule', async () => {
+  const saved = Object.getOwnPropertyDescriptor(process, 'getBuiltinModule');
+  Object.defineProperty(process, 'getBuiltinModule', { value: undefined, configurable: true, writable: true });
+  try {
+    callsTool();
+    await serve({ authScopes: { ...authScopes, 'tok-mine': { scopes: ['approvals'], agents: ['helper'] } } }, { tools: [remove] });
+    const [app, mine] = [await connect('tok-app'), await connect('tok-mine')];
+    const answer = app.send('clean up');
+    mine.approve((await asked(mine)).request_id, true);
+    expect(await answer).toContain('removed');
+  } finally {
+    if (saved) Object.defineProperty(process, 'getBuiltinModule', saved);
+    else delete (process as any).getBuiltinModule;
+  }
 });
 
 it('lets nobody watch unless the gateway says so', async () => {

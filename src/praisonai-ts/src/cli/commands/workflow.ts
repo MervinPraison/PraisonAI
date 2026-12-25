@@ -236,7 +236,7 @@ export async function execute(args: string[], options: WorkflowOptions): Promise
     /** The answer, or undefined when the condition of the step is false. */
     const runStep = async (step: Task, context: string[]): Promise<string | undefined> => {
       // What `condition:` and `task:` can name.
-      const last = Object.values(outputs).pop();
+      const last = context.at(-1);
       const variables = {
         ...(last !== undefined && { result: last, previous_output: last }), ...workflow.variables, ...outputs, ...(input !== undefined && { input }),
       };

@@ -86,6 +86,13 @@ describe('pattern constructors mirror the Python dataclasses', () => {
 });
 
 describe('evaluateWorkflowCondition (port of conditions/evaluator.py)', () => {
+  it.each([
+    ['value === null', null, true], ['value === null', 'null', false], ['value === null', '', false], ['value !== null', undefined, true],
+    ["value === ''", '', true], ["value === ''", undefined, false], ["value !== ''", null, true], ['value == null', 'null', true], ["value == ''", undefined, true],
+  ])('%s with %j is %s', (condition, value, expected) => {
+    expect(evaluateWorkflowCondition(condition, { value })).toBe(expected);
+  });
+
   it('numeric comparison with {{var}}', () => {
     expect(evaluateWorkflowCondition('{{score}} > 80', { score: 90 })).toBe(true);
     expect(evaluateWorkflowCondition('{{score}} > 80', { score: 70 })).toBe(false);

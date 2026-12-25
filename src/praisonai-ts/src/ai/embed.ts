@@ -61,7 +61,7 @@ const LOADERS: Record<string, () => Promise<any>> = { openai: loadOpenAIProvider
 async function resolveEmbeddingModel(options: EmbedOptions | EmbedManyOptions): Promise<any> {
   const settings = settingsOf({ ...options, headers: undefined });
   const provider = vendorOf(settings) ?? 'openai';
-  if (!settings.model || !LOADERS[provider] || settings.apiKey || settings.baseUrl || settings.dimensions || settings.headers || settings.fetch) return undefined;
+  if (!settings.model || !LOADERS[provider] || settings.apiKey || settings.baseUrl || settings.dimensions || settings.headers || settings.fetch || settings.backend === 'native') return undefined;
   checkModelRequest(settings.model);
   try {
     return (await LOADERS[provider]()).embedding(settings.model.replace(/^[^/]*\//, ''));
@@ -95,7 +95,7 @@ export async function embed(options: EmbedOptions): Promise<EmbedResult> {
   const result = await sdk.embed({
     model,
     value: options.value,
-    maxRetries: options.maxRetries,
+    maxRetries: settingsOf({ maxRetries: options.maxRetries }).maxRetries,
     abortSignal: options.abortSignal,
     headers: options.headers,
   });
@@ -131,7 +131,7 @@ export async function embedMany(options: EmbedManyOptions): Promise<EmbedManyRes
   const result = await sdk.embedMany({
     model,
     values: options.values,
-    maxRetries: options.maxRetries,
+    maxRetries: settingsOf({ maxRetries: options.maxRetries }).maxRetries,
     abortSignal: options.abortSignal,
     headers: options.headers,
   });

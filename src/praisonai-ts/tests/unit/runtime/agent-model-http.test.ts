@@ -67,6 +67,15 @@ it('another address in configOverrides does not get the key and the fetch of the
   }
 });
 
+it('nor when the agent itself uses the usual address', async () => {
+  const own = jest.fn(fetch);
+  await new Agent({
+    instructions: 'x', verbose: false, fetch: own, llm: 'gpt-4o-mini', apiKey: 'sk-of-the-agent', runtime: { configOverrides: { baseURL: server.url } },
+  }).chat('go');
+  expect(server.requests.map(({ headers }) => headers.authorization)).toEqual([expect.not.stringContaining('sk-of-the-agent')]);
+  expect(own).not.toHaveBeenCalled();
+});
+
 it('the settings of a call, the skills and what the agent knows go along', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'runtime-skill-'));
   try {

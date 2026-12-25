@@ -1,5 +1,6 @@
 /** The ids of an agent reach a gateway as headers, and only when that is asked for. */
 import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
+import { forkAgent } from '../../../src/agent/fork';
 import { Agent, type SimpleAgentConfig } from '../../../src/agent/simple';
 import { resolveBackend } from '../../../src/llm/backend-resolver';
 import { ScriptedModel } from '../../../src/testing';
@@ -47,6 +48,16 @@ describe.each(models)('%s (%s)', (llm, backend, url) => {
       await new Agent({ ...config, attribution: true }).chat('hi');
       await new Agent(config).chat('hi');
       expect(idsSent()).toEqual([['Zo%C3%AB', 'r', 's'], [undefined, undefined, undefined]]);
+    });
+
+    it('a copy of an agent sends its own ids', async () => {
+      const agent = new Agent({ name: 'A', instructions: 'x', llm, apiKey: 'k', baseURL: url(), attribution: true, runId: 'r', sessionId: 's', autoPersist: false, autoRestore: false, stream: false, verbose: false });
+      await agent.chat('hi');
+      const copy = forkAgent(agent, 'other');
+      await copy.chat('hi');
+      await agent.chat('hi');
+      expect(idsSent()).toEqual([['A', 'r', 's'], ['A', copy.runId, 'other'], ['A', 'r', 's']]);
+      expect(server.requests[1].headers.authorization).toBe(server.requests[0].headers.authorization);
     });
   });
 });

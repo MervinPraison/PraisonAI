@@ -43,6 +43,8 @@ export interface GatewayConfig {
   channels: Record<string, Bot>;
   /** What the file asks for and does not get, one sentence each. */
   notes: string[];
+  /** Those of the notes that keep a bot from running. */
+  problems: string[];
 }
 
 type Fields = Record<string, any>;
@@ -105,6 +107,7 @@ export function findGatewayConfig(): string | undefined {
 /** Collects the notes, and reads values the way the Python loader does. */
 class Reader {
   readonly notes: string[] = [];
+  readonly problems: string[] = [];
 
   note(text: string): void {
     if (!this.notes.includes(text)) this.notes.push(text);
@@ -255,7 +258,11 @@ function readChannel(name: string, from: Fields, { agents, groups, anyTools }: A
   if (!('token' in from)) throw new Error(`${place} has no token. Write token: \${NAME} to take it from the environment.`);
   const secret = (field: string) => reader.secret(from[field], `${place}.${field}`) || undefined;
   const token = secret('token');
-  if (!token) return skip('its token is empty.');
+  if (!token) {
+    skip('its token is empty.');
+    reader.problems.push(reader.notes[reader.notes.length - 1]);
+    return undefined;
+  }
 
   // These say who may do what. Without them the bot would allow more than the file does.
   if (!isUnset(from.bindings)) throw new Error(`${place}.bindings is not supported in JavaScript. Use routes with dm, group and default.`);
@@ -447,7 +454,7 @@ export async function readGatewayConfig(source: string | Record<string, unknown>
     sessionTimeout: timeout === 0 ? Infinity : timeout,
   };
   setHidden(settings, { authScopes, authToken: gateway.auth_token == null ? undefined : reader.secret(gateway.auth_token, 'gateway.auth_token') });
-  return { options: settings, channels, notes: reader.notes };
+  return { options: settings, channels, notes: reader.notes, problems: reader.problems };
 }
 
 /** The gateway that a `gateway.yaml` describes. Call `start()` on it. What has no effect is logged. */
@@ -457,7 +464,7 @@ export async function gatewayFromConfig(source: string | Record<string, unknown>
   return makeGateway(config);
 }
 
-export function makeGateway({ options, channels }: Omit<GatewayConfig, 'notes'>): WebSocketGateway {
+export function makeGateway({ options, channels }: Pick<GatewayConfig, 'options' | 'channels'>): WebSocketGateway {
   const gateway = new WebSocketGateway(options);
   for (const [name, bot] of Object.entries(channels)) gateway.addChannel(bot, undefined, name);
   return gateway;

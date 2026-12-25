@@ -107,7 +107,8 @@ export class Repeat<TStep = any> {
     private async executeStep(
         input: string,
         previousResult: string | null,
-        context?: WorkflowContext
+        context: WorkflowContext | undefined,
+        taskContext: WorkflowContext
     ): Promise<string> {
         // Replace {{previous}} placeholder with previous result
         let prompt = input;
@@ -121,18 +122,18 @@ export class Repeat<TStep = any> {
 
         // Several steps: each is given what the one before it returned.
         for (const step of steps) {
-            prompt = await this.executeOne(step, prompt, previousResult, input, context);
+            prompt = await this.executeOne(step, prompt, previousResult, context, taskContext);
         }
         return prompt;
     }
 
-    private async executeOne(step: any, prompt: string, previousResult: string | null, input: string, context?: WorkflowContext): Promise<string> {
+    private async executeOne(step: any, prompt: string, previousResult: string | null, context: WorkflowContext | undefined, taskContext: WorkflowContext): Promise<string> {
         if (typeof step === 'function') {
             return await step(prompt, previousResult);
         }
 
         if (isTeamTask(step)) {
-            return (await import('./team-task-step')).runTeamTask(step, prompt, context ?? { ...createLoopContext(), metadata: { input } });
+            return (await import('./team-task-step')).runTeamTask(step, prompt, taskContext);
         }
 
         // If step has a chat method (Agent-like)
@@ -158,10 +159,12 @@ export class Repeat<TStep = any> {
         const allResults: string[] = [];
         let lastResult: string | null = null;
         let conditionMet = false;
+        // Tasks name the answers of earlier tasks, also those of earlier rounds.
+        const taskContext = context ?? { ...createLoopContext(), metadata: { input } };
 
         for (let i = 0; i < this.config.maxIterations; i++) {
             // Execute the step
-            const result = await this.executeStep(input, lastResult, context);
+            const result = await this.executeStep(input, lastResult, context, taskContext);
             allResults.push(result);
             lastResult = result;
 

@@ -230,13 +230,15 @@ export class RAG {
     const store = this.knowledge instanceof ConfiguredKnowledge ? await this.knowledge.open() : this.knowledge;
     // A `Knowledge` with its own reranker ranks, unless this RAG was given one. Ranking twice would lose the first order.
     const ranksItself = rerank && !this.reranker && store.hasReranker === true;
+    const { minScore } = this.config;
     const wanted = rerank && !ranksItself ? topK * 4 : topK; // a reranker needs something to choose from; `Knowledge` sees to that itself
     let found: any;
     let reranked = rerank;
     if (typeof store.agetAll === 'function') { // Knowledge applies the scope and the filters itself
       const { userId, agentId, runId, filters } = options;
       // Its own ranking stays as it is set up, unless this call wants none or it is done here.
-      const own = rerank ? { rerank: ranksItself } : options.rerank === false ? { rerank: false } : {};
+      // `minScore` is about the search, and the scores of a reranker are on another scale.
+      const own = rerank ? { rerank: ranksItself, ...(ranksItself && minScore > 0 && { minScore }) } : options.rerank === false ? { rerank: false } : {};
       found = await store.search(question, { limit: wanted, userId, agentId, runId, filters, ...own });
       reranked = options.rerank ?? (rerank || Boolean(store.config?.reranker?.default_rerank));
     } else {
@@ -246,7 +248,7 @@ export class RAG {
     const hits: any[] = Array.isArray(found) ? found : Array.isArray(found?.results) ? found.results : [];
     const results = hits.map(normalize)
       .filter(({ metadata }) => conditions.every(([key, value]) => metadata[key] === value))
-      .filter(({ score }) => this.config.minScore <= 0 || score >= this.config.minScore)
+      .filter(({ score }) => ranksItself || minScore <= 0 || score >= minScore)
       .slice(0, wanted);
     if (ranksItself) return { results: results.slice(0, this.config.rerankTopK), reranked };
     return { results: (rerank ? await this.reranked(question, results) : results).slice(0, topK), reranked };

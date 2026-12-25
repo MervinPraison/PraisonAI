@@ -3,6 +3,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { z } from 'zod';
 import { embed } from '../../../src/ai/embed';
+import { setEmbeddingConfig } from '../../../src/embeddings';
 import { generateImage } from '../../../src/ai/generate-image';
 import { generateObject } from '../../../src/ai/generate-object';
 import { generateText, streamText } from '../../../src/ai/generate-text';
@@ -39,6 +40,17 @@ describe('OPENAI_BASE_URL', () => {
     process.env = { ...saved };
     jest.dontMock('@ai-sdk/openai');
     jest.dontMock('ai');
+  });
+
+  it('embed() keeps to the backend and the retries of setEmbeddingConfig()', async () => {
+    jest.doMock('ai', () => { throw new Error('the AI SDK is not wanted'); });
+    setEmbeddingConfig({ model: 'openai/text-embedding-3-small', backend: 'native', maxRetries: 0 });
+    try {
+      await expect(embed({ value: 'hi' })).rejects.not.toThrow('not wanted'); // this server knows no vectors
+      expect(requests.map(({ path }) => path)).toEqual(['/v1/embeddings']);
+    } finally {
+      setEmbeddingConfig({ model: undefined, backend: undefined, maxRetries: undefined });
+    }
   });
 
   it('is used by generateSpeech()', async () => {

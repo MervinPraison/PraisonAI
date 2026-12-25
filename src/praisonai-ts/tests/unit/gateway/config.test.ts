@@ -236,6 +236,8 @@ hooks:
     expect(bad.out).toMatch(/✗ ours \(telegram\)/);
     expect(bad.out).toMatch(/refuses to bind non-loopback host/);
     expect((await runCli('gateway', 'doctor', '--config', write('no.yaml', 'channels: {}'))).err).toMatch(/no agents/);
+    const empty = await runCli('gateway', 'doctor', '--json', '--config', write('empty.yaml', 'agents: { a: { instructions: x } }\nchannels: { telegram: { token: "${NO_SUCH_TOKEN}" } }'));
+    expect(empty).toMatchObject({ code: 1, json: { success: false, channels: [], problems: expect.arrayContaining(['channels.telegram is left out: its token is empty.']) } });
     expect((await runCli('gateway', 'begin')).code).toBe(2);
   });
 

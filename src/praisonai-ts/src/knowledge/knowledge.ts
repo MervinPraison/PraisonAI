@@ -135,6 +135,8 @@ export interface KnowledgeStoreOptions extends KnowledgeScope {
 export interface KnowledgeSearchCallOptions extends KnowledgeSearchOptions {
   /** Whether to rerank. If null/undefined, uses `config.reranker.default_rerank`. */
   rerank?: boolean | null;
+  /** TS-only: the lowest score of the search itself. What is below it is not reranked. */
+  minScore?: number;
 }
 
 /** Options for `Knowledge.index()`. knowledge.py:710-720 */
@@ -471,7 +473,7 @@ export class Knowledge implements KnowledgeStoreProtocol {
    *   `reranker.default_rerank`), `limit` (default 10), `filters` (metadata equality)
    */
   async search(query: string, options: KnowledgeSearchCallOptions = {}): Promise<SearchResult> {
-    const { limit = 10, filters = null } = options;
+    const { limit = 10, filters = null, minScore } = options;
     let { rerank = null } = options;
     if (rerank === null || rerank === undefined) {
       rerank = Boolean(this.config.reranker?.default_rerank);
@@ -494,6 +496,7 @@ export class Knowledge implements KnowledgeStoreProtocol {
         .map((r) => toItem(r.document, r.score));
     }
 
+    if (minScore !== undefined) matched = matched.filter((item) => item.score >= minScore);
     const totalCount = matched.length;
     if (rerank && totalCount > 0) {
       matched = await this.applyRerank(query, matched.slice(0, limit * 4)); // a model may be asked about each

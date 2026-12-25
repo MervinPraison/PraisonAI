@@ -80,12 +80,13 @@ async function start(options: Record<string, unknown>, isJson: boolean): Promise
 
 /** Everything `start` would trip over, without running anything: the file, the packages, the address, and each token. */
 async function doctor(options: Record<string, unknown>, isJson: boolean): Promise<void> {
-  const { file, notes, ...config } = await read(options);
+  const { file, notes: all, problems: unusable, ...config } = await read(options);
+  const notes = all.filter((note) => !unusable.includes(note));
   const { makeGateway } = await import('../../gateway/config');
   const { requireBindToken } = await import('../../utils/bind-guard');
   const { optionalImport } = await import('../../utils/optional-import');
   const gateway = makeGateway(config);
-  const problems: string[] = [];
+  const problems = [...unusable];
   const check = async (run: () => unknown): Promise<string | undefined> => {
     try {
       await run();

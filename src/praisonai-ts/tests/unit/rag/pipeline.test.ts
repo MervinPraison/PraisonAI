@@ -113,6 +113,16 @@ describe('RAG', () => {
     expect((await rag.getCitations('refunds five days', { rerank: false }))[0].text).toBe('refunds');
   });
 
+  it('compares minScore with the score of the search, not with that of the reranker', async () => {
+    const knowledge = new Knowledge({ rerankerInstance: { name: 'low', rerank: async (_q: string, docs: any[]) => docs.map(({ id, content }) => ({ id, content, score: 0.01 })) } as any });
+    await knowledge.store('Refunds take 5 days');
+    await knowledge.store('Parking is free');
+    const lowest = (await knowledge.search('refunds', { rerank: false })).results[0].score;
+    const texts = async (minScore: number) => (await new RAG({ knowledge, config: { rerank: true, minScore } }).getCitations('refunds')).map((c) => c.text);
+    expect(await texts(lowest)).toEqual(['Refunds take 5 days']);
+    expect(await texts(lowest + 1)).toEqual([]);
+  });
+
   it('keeps the order of the search when the reranker fails', async () => {
     const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
     const reranker = { name: 'broken', rerank: async () => { throw new Error('down'); } };

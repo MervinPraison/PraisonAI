@@ -12,6 +12,7 @@
  * Python parity: praisonai_bot/gateway/{gateway_approval,exec_approval}.py and
  * the `server_request` / `server_reply` messages of server.py.
  */
+import { AsyncLocalStorage } from 'async_hooks';
 import { createAsyncStore } from '../agent/run-scope';
 import { approvalDecision, type ApprovalBackend, type ApprovalBackendDecision, type ApprovalBackendRequest } from '../approval/backends';
 import { printable } from '../ai/tool-approval';
@@ -43,7 +44,7 @@ const refused = (reason: string, feedback: string | null = null) => approvalDeci
 
 export class GatewayApprovals implements ApprovalBackend {
   private readonly pending = new Map<string, Pending>();
-  private readonly turns = createAsyncStore<ApprovalTurn>();
+  private readonly turns = createAsyncStore<ApprovalTurn>(AsyncLocalStorage);
   private tell: Tell | undefined;
 
   /** @param timeout Seconds until a request without an answer is refused. */
@@ -65,7 +66,7 @@ export class GatewayApprovals implements ApprovalBackend {
   /** @internal Run a turn, so that its tool calls are known to belong to it. */
   async during<T>(turn: ApprovalTurn, run: () => Promise<T>): Promise<T> {
     try {
-      return await (this.turns ? this.turns.run(turn, run) : run());
+      return await this.turns.run(turn, run);
     } catch (error) {
       // After a turn that ran out of time, a yes would start nothing.
       for (const one of [...this.pending.values()]) if (one.turn === turn) one.settle(refused('The turn is over.'));
@@ -74,7 +75,7 @@ export class GatewayApprovals implements ApprovalBackend {
   }
 
   async requestApproval(request: ApprovalBackendRequest): Promise<ApprovalBackendDecision> {
-    const turn = this.turns?.getStore();
+    const turn = this.turns.getStore();
     if (!this.tell) return refused('The gateway is not running.');
     if (turn?.signal.aborted) return refused('The turn was cancelled.');
     const id = `apr-${randomUUID()}`;

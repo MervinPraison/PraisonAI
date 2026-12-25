@@ -1325,12 +1325,8 @@ export class Agent {
     // `model` is the canonical name (Python parity); `llm` may be a string or an
     // LLMConfig whose apiKey/baseURL/temperature/maxTokens are honoured too.
     // Either may also be a model object, which then answers every turn itself.
-    const settings = () => ({
-      maxTokens: () => this.defaultMaxTokens,
-      headers: () => this.attribution ? attributionHeaders(this.ids()) : undefined,
-    });
-    const fromModel = resolveModelInput('model', config.model, settings);
-    const fromLlm = resolveModelInput('llm', config.llm, settings);
+    const fromModel = resolveModelInput('model', config.model, () => this.modelObjectSettings());
+    const fromLlm = resolveModelInput('llm', config.llm, () => this.modelObjectSettings());
     const llmConfig: LLMConfig | undefined = fromModel.config ?? fromLlm.config;
     const llmName = fromLlm.name;
     this._modelObject = fromModel.name ? fromModel.provider : fromLlm.provider;
@@ -1456,6 +1452,23 @@ export class Agent {
 
   private attributedFetch(): typeof fetch | undefined {
     return this.attribution ? fetchWithAttribution(this._plainFetch, () => this.ids()) : this._plainFetch;
+  }
+
+  private modelObjectSettings() {
+    return {
+      maxTokens: () => this.defaultMaxTokens,
+      headers: () => this.attribution ? attributionHeaders(this.ids()) : undefined,
+    };
+  }
+
+  /** @internal The clients of a copy are those of the original, which send the ids of the original. */
+  attributeOwnRequests(): void {
+    if (!this.attribution) return;
+    if (this._modelObject && isAISDKModelObject(this._modelInput)) {
+      this._modelObject = resolveModelInput('model', this._modelInput, () => this.modelObjectSettings()).provider;
+    }
+    this.wrapFetch();
+    this.configureModel(this.llm);
   }
 
   private wrapFetch(): void {

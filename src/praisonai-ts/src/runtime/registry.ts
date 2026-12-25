@@ -340,8 +340,8 @@ export class PraisonAIRuntime implements AgentRuntimeProtocol {
     const agent = (options.agentConfig ?? {}) as Record<string, any>;
     const { model, reasoningEffort, stream } = agent; // not enumerable, so by name
     const own = connectionOf(options);
-    // The key of the agent, and a `fetch` that may sign in, are for its own address.
-    const elsewhere = own.baseURL && agent.baseURL && own.baseURL !== agent.baseURL;
+    // The key of the agent, and a `fetch` that may sign in, are for its own address, also when that is the usual one.
+    const elsewhere = own.baseURL && own.baseURL !== agent.baseURL;
     const { apiKey, baseURL, fetch } = elsewhere ? {} as typeof agent : agent;
     const config: Record<string, unknown> = {};
     const modelRef = options.modelRef ?? options.model_ref;

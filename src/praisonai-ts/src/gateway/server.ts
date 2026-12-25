@@ -748,8 +748,10 @@ export class WebSocketGateway {
   }
 
   private stream(session: Session, type: GatewayEventType, data: Frame): void {
-    if (session.client && !session.client.streaming) return;
-    this.deliver(session, { type, data: { ...data, session_id: session.id }, source: session.agentId });
+    const frame = { type, data: { ...data, session_id: session.id }, source: session.agentId };
+    if (!session.client || session.client.streaming) return this.deliver(session, frame);
+    // The owner did not ask for these, so they are not counted or kept: only viewers that did get them.
+    for (const viewer of session.viewers) if (viewer.streaming) this.send(viewer, frame);
   }
 
   private abort(session: Session, all: boolean): { turn_aborted: boolean; pending_cancelled: number } {
