@@ -412,7 +412,7 @@ class ExecutionMixin:
         """
         import asyncio
         from .run_outcome import RunOutcome
-        from .chat_mixin import _record_turns, _turn_error
+        from .chat_mixin import _raise_if_cut, _record_turns, _turn_error
 
         enforce_budget = timeout is not None and timeout > 0
 
@@ -440,6 +440,7 @@ class ExecutionMixin:
             else:
                 with _record_turns() as turns:
                     result = await self.astart(prompt, **kwargs)
+            _raise_if_cut(turns, self, result)  # LiteLLM replies with a notice
         except asyncio.CancelledError:
             # External cancellation of the awaiting task: honour asyncio
             # cancellation / host shutdown by propagating instead of converting
@@ -460,7 +461,8 @@ class ExecutionMixin:
         A failed planned turn also keeps its failure classification, and a turn
         that returned ``None`` because of an ``error`` is ``failed``. Other
         stop reasons (``completed``/``max_steps``/unknown) preserve the existing
-        ``completed`` semantics.
+        ``completed`` semantics. An autonomous run says itself that it was
+        stopped or that a model call failed.
         """
         from .run_outcome import RunOutcome, PROVIDER_BLOCK_REASONS
         output = str(result) if result is not None else None
@@ -477,6 +479,12 @@ class ExecutionMixin:
             return RunOutcome(reason=reason, output=output)
         if reason == _PLANNING_FAILED or (result is None and error is not None):
             return RunOutcome.from_exception(error or self._last_error, output=output)
+        from .autonomy import AutonomyResult
+        if isinstance(result, AutonomyResult) and not result.success:
+            if result.completion_reason in ("timeout", "interrupted"):
+                return RunOutcome(reason="cancelled")
+            if result.completion_reason == "error":
+                return RunOutcome(reason="failed", error=result.error)
         return RunOutcome.completed(output=output)
 
     def run(self, prompt: str, **kwargs: Any) -> Optional[Union[str, "BaseModel"]]:
@@ -556,10 +564,11 @@ class ExecutionMixin:
         it from exception identity.
         """
         from .run_outcome import RunOutcome
-        from .chat_mixin import _record_turns, _turn_error
+        from .chat_mixin import _raise_if_cut, _record_turns, _turn_error
         try:
             with _record_turns() as turns:
                 result = executor()
+            _raise_if_cut(turns, self, result)  # LiteLLM replies with a notice
         except BaseException as exc:  # noqa: BLE001 - normalised into outcome
             return RunOutcome.from_exception(exc)
         return self._outcome_for_result(result, _turn_error(turns, self))
