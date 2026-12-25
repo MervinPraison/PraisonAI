@@ -4072,10 +4072,14 @@ class WebSocketGateway:
 
         Returns ``(running_turns, last_inbound_ts, has_background_work)`` from
         the session state every code path already maintains (``_is_executing``,
-        ``_last_activity``, pending inbox), merged with any explicitly recorded
-        ``notify_inbound`` timestamp so both sources are honoured.
+        ``_last_activity``, pending inbox) and from the running turns of the
+        channel bots, merged with any explicitly recorded ``notify_inbound``
+        timestamp so all sources are honoured.
         """
         running = 0
+        for bot in self._channel_bots.values():
+            count = getattr(self._channel_session(bot), "running_turns", None)
+            running += int(count()) if callable(count) else 0
         last_ts = self._last_inbound_ts
         has_pending = False
         for session in chain(self._sessions.values(), getattr(self, "_hook_turn_sessions", {}).values()):
@@ -12900,46 +12904,59 @@ class WebSocketGateway:
         except asyncio.CancelledError:
             pass
         finally:
+            # ``bot.stop()`` may have done some of this already.
             logger.info(f"Stopping Telegram bot '{name}'...")
-            await app.updater.stop()
-            await app.stop()
+            if app.updater.running:
+                await app.updater.stop()
+            if app.running:
+                await app.stop()
             await app.shutdown()
             bot._is_running = False
+
+    @staticmethod
+    def _channel_session(bot: Any) -> Any:
+        """The session manager of a channel bot, or None."""
+        return getattr(bot, "_session", None) or getattr(bot, "_session_mgr", None)
+
+    async def _drain_channel_bot(self, name: str, bot: Any, timeout: float) -> None:
+        """Let a channel's running turns finish. Bounded, and never raises."""
+        try:
+            if self._is_telegram_bot(bot):
+                # Newer messages wait at Telegram for the next start, and the
+                # bot's own stop waits for its running turns.
+                await bot.stop_fetching()
+                return
+            drain = getattr(bot, "drain", None)
+            if not callable(drain):
+                drain = getattr(self._channel_session(bot), "drain", None)
+            if not callable(drain):
+                return
+            abandoned = await drain(timeout)
+            if abandoned:
+                logger.warning(
+                    "Drain timeout for channel '%s': %d turn(s) abandoned", name, abandoned,
+                )
+        except Exception as e:
+            logger.warning("Error draining channel '%s': %s", name, e)
 
     async def stop_channels(self, drain_timeout: Optional[float] = None) -> None:
         """Gracefully stop all running channel bots.
 
         Args:
             drain_timeout: Optional graceful-drain window (#2375). When set
-                and > 0, channel bots that support a ``drain`` coroutine
-                (e.g. ``BotOS``) are first asked to quiesce ingress and let
-                in-flight agent turns finish before their tasks are
-                cancelled. ``0``/``None`` preserves the prior
-                immediate-cancel behaviour.
+                and > 0, channel bots first turn new messages away and let
+                in-flight agent turns finish and reply before their tasks
+                are cancelled. ``0``/``None`` cancels at once.
         """
         # Issue #2375: opt-in graceful drain of in-flight agent turns before
         # we cancel channel tasks. Best-effort and bounded; failures here
         # never block teardown.
         if drain_timeout and drain_timeout > 0:
-            # Bound the *total* drain to drain_timeout: track elapsed and
-            # pass only the remaining budget to each bot so N channel bots
-            # don't multiply the configured window (N * drain_timeout).
-            drain_start = time.monotonic()
-            for name, bot in list(self._channel_bots.items()):
-                drain = getattr(bot, "drain", None)
-                if callable(drain):
-                    remaining = drain_timeout - (time.monotonic() - drain_start)
-                    if remaining <= 0:
-                        break
-                    try:
-                        abandoned = await drain(remaining)
-                        if abandoned:
-                            logger.warning(
-                                "Drain timeout for bot '%s': %d turn(s) abandoned",
-                                name, abandoned,
-                            )
-                    except Exception as e:
-                        logger.warning("Error draining bot '%s': %s", name, e)
+            # Side by side, so N channels share one window instead of adding up.
+            await asyncio.gather(*[
+                self._drain_channel_bot(name, bot, drain_timeout)
+                for name, bot in list(self._channel_bots.items())
+            ])
 
         # Stop health monitoring first
         await self._channel_supervisor.stop_health_monitoring()
@@ -13312,22 +13329,9 @@ class WebSocketGateway:
         # down, so a reload-driven restart doesn't cut active work. Best-effort
         # and bounded; failures here never block the restart.
         if drain_timeout and drain_timeout > 0:
-            bot = self._channel_bots.get(channel_name)
-            drain = getattr(bot, "drain", None) if bot is not None else None
-            if callable(drain):
-                try:
-                    abandoned = await drain(drain_timeout)
-                    if abandoned:
-                        logger.warning(
-                            "Drain timeout for channel '%s' during reload: "
-                            "%d turn(s) abandoned",
-                            channel_name, abandoned,
-                        )
-                except Exception as e:
-                    logger.warning(
-                        "Error draining channel '%s' during reload: %s",
-                        channel_name, e,
-                    )
+            await self._drain_channel_bot(
+                channel_name, self._channel_bots.get(channel_name), drain_timeout
+            )
 
         # Cancel the existing task first
         if channel_name in self._channel_tasks:

@@ -63,6 +63,12 @@ _SHARED_AGENT_STATE_GUARD = threading.Lock()
 # Bound warm lookup metadata independently of configured overrides and pending writes.
 _MODEL_OVERRIDE_LOOKUP_LIMIT = 10_000
 
+# The reply to a message that arrives while the bot is draining for a restart.
+RESTART_NOTICE = "🔄 I'm restarting. Please send your message again in a minute."
+
+# A reply leaves just after its turn ends, so a drain waits this long after the last turn.
+_REPLY_GRACE_SECONDS = 1.0
+
 
 class _AgentTurnLock(asyncio.Lock):
     """Serialize a shared Agent while shedding waiters when its worker drains."""
@@ -444,6 +450,8 @@ class BotSessionManager:
         # Run timeout and active run tracking for cancellation support
         self._run_timeout = run_timeout
         self._active_runs: Dict[str, Any] = {}  # user_id -> InterruptController
+        self._draining = False  # set once by ``drain()``: new messages get RESTART_NOTICE
+        self._queued_turns = 0  # accepted turns that wait for a free run slot
         # id(controller) -> (controller, raw platform sender id, chat id). One entry
         # per run: two runs of one sender can share a key in ``_active_runs``.
         self._run_origins: Dict[int, Tuple[Any, str, str]] = {}
@@ -1856,6 +1864,9 @@ class BotSessionManager:
         and ``message_id`` is provided, the message is journaled with deduplication
         and claim/complete semantics for crash-safe, exactly-once processing.
         """
+        if self._draining:
+            return RESTART_NOTICE
+
         # Consume any per-route toolset scope staged by a routing handler that
         # could not thread it through this call directly (Issue #2298). The
         # staged policy is always popped (so it applies exactly once and never
@@ -2160,7 +2171,11 @@ class BotSessionManager:
                         _human_wait_prev = HUMAN_WAIT_SCOPE.get()
                     except Exception:  # pragma: no cover - older core
                         _human_wait_scope = None
-                    await _admission_cm.__aenter__()
+                    self._queued_turns += 1
+                    try:
+                        await _admission_cm.__aenter__()
+                    finally:
+                        self._queued_turns -= 1
                     _admission_active = True
                 except AdmissionRejected as _rej:
                     # Over capacity and the wait queue is full: shed this turn
@@ -2961,6 +2976,29 @@ class BotSessionManager:
         if stale:
             logger.debug("BotSessionManager: reaped %d stale sessions", len(stale))
         return len(stale)
+
+    async def drain(self, timeout: float) -> int:
+        """Turn new messages away and let running turns send their replies.
+
+        For a session manager about to be discarded: it takes no turns afterwards.
+        Returns how many turns still run after ``timeout`` seconds.
+        """
+        self._draining = True
+        deadline = time.monotonic() + timeout
+        quiet_since = None if self.running_turns() else float("-inf")
+        while (now := time.monotonic()) < deadline:
+            if self.running_turns():
+                quiet_since = None
+            elif quiet_since is None:
+                quiet_since = now
+            elif now - quiet_since >= _REPLY_GRACE_SECONDS:
+                break
+            await asyncio.sleep(0.1)
+        return self.running_turns()
+
+    def running_turns(self) -> int:
+        """How many accepted turns have not ended, with those that wait for a run slot."""
+        return sum(self._in_flight.values()) + self._queued_turns
 
     def _finish_in_flight(self, storage_key: Optional[str]) -> None:
         if storage_key is None:

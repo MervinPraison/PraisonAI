@@ -1681,6 +1681,12 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                     f"Telegram reported: {poll_conflict}"
                 )
     
+    async def stop_fetching(self) -> None:
+        """Take no more messages. Telegram keeps them for the next start."""
+        updater = getattr(self._application, "updater", None)
+        if updater is not None and updater.running:
+            await updater.stop()
+
     async def stop(self) -> None:
         """Stop the Telegram bot, including a reconnect still in progress."""
         if self._stop_event is not None:
@@ -1702,6 +1708,8 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
             self._is_running = False
             if self._application:
                 try:
+                    # Before the rest, or a message fetched meanwhile is lost.
+                    await self.stop_fetching()
                     await self._application.stop()
                     await self._application.shutdown()
                 except Exception as e:
