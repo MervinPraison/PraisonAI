@@ -790,22 +790,36 @@ def handle_direct_prompt(self, prompt):
                             from praisonaiagents.approval import console_approval_callback
                             return console_approval_callback(function_name, arguments, risk_level)
                     
+                    # Above the level it is the default prompt: an ``allow`` rule of the user answers it.
+                    level_based_approve.attached_by_default = True
                     set_approval_callback(level_based_approve)
                     print(f"[bold cyan]Auto-approve enabled for tools up to '{max_level}' risk level[/bold cyan]")
             
             # Approval Backend - Set agent-level approval via --approval flag
             approval_flag = getattr(self.args, 'approval', None)
-            if approval_flag:
+            permission_rules = getattr(self.args, 'permissions_config', None)
+            if approval_flag or permission_rules:
                 from ..features._approval_bridge import resolve_approval_config
                 try:
+                    # Rules alone use the console backend, which denies ``ask``
+                    # without a terminal instead of reading piped stdin. On one
+                    # it asks as a run without rules does, with no time limit.
+                    non_interactive = not approval_flag and not (sys.stdin and sys.stdin.isatty())
                     approval_val = resolve_approval_config(
-                        approval_flag,
+                        approval_flag or "console",
+                        non_interactive=non_interactive,
                         all_tools=getattr(self.args, 'approve_all_tools', False),
-                        timeout=getattr(self.args, 'approval_timeout', None),
+                        timeout=getattr(self.args, 'approval_timeout', None) or (None if approval_flag else "none"),
+                        permissions_config=permission_rules,
                     )
                     if approval_val is not None:
                         agent_config["approval"] = approval_val
-                        print(f"[bold cyan]Approval backend: {approval_flag}[/bold cyan]")
+                        if not approval_flag:
+                            approval_val.backend.default_prompt = True
+                            # PRAISONAI_AUTO_APPROVE then approves what it does without rules.
+                            approval_val.backend.implied_by_rules = non_interactive
+                        else:
+                            print(f"[bold cyan]Approval backend: {approval_flag}[/bold cyan]")
                 except ValueError as e:
                     print(f"[red]ERROR: {e}[/red]")
                     sys.exit(1)

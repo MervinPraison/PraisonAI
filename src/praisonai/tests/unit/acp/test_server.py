@@ -580,6 +580,30 @@ def test_every_agent_call_is_asked(registry, in_thread):
     assert len(client.asked) == 2
 
 
+@pytest.mark.parametrize("rules, questions", [({}, 1), ({"write:*": "allow"}, 0)])
+def test_an_allow_rule_of_the_user_answers_the_editors_question(registry, tmp_path, monkeypatch, rules, questions):
+    from praisonaiagents import Agent
+    from praisonaiagents.permissions.manager import set_user_permissions
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("praisonaiagents.permissions.user_rules._approve", True)
+    previous = set_user_permissions(rules)
+    try:
+        agent = Agent(name="A", instructions="i", approval=False)
+    finally:
+        set_user_permissions(previous)
+
+    class Turn:
+        async def achat(self, message):
+            result = await agent._check_tool_approval_async("write_file", {"filepath": "a", "content": "x"})
+            return "runs" if isinstance(result, tuple) else "refused"
+
+    client = _Client(ALLOW)
+    _prompt(client, Turn(), registry)
+    assert client.updates[-1][1] == "runs"
+    assert len(client.asked) == questions
+
+
 def test_cancelled_question_ends_the_turn(registry):
     client = _Client(SimpleNamespace(outcome="cancelled"))
     decisions = []

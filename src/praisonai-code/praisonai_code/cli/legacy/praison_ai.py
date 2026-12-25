@@ -380,6 +380,11 @@ class PraisonAI:
         initializes the necessary attributes, and then calls the appropriate methods based on the
         provided arguments.
         """
+        # A modern ``run`` in this process reads its rules before the .env counts.
+        if os.environ.get("PRAISONAI_IN_MODERN_RUN"):
+            _permissions = sys.modules.get("praisonaiagents.permissions.user_rules")
+            getattr(_permissions, "get_user_permissions", dict)()
+
         # Load environment variables from .env file
         _load_env_once()
 
@@ -400,6 +405,13 @@ class PraisonAI:
         # deferred to command execution to keep plain `import` cheap.
         _ensure_availability_flags()
 
+        # Without effect inside a command that applied the config plus its flags.
+        from ..features._approval_bridge import user_permissions_for_call
+        with user_permissions_for_call():
+            return self._main()
+
+    def _main(self):
+        """Parse the arguments and run the command; ``main`` prepares the process."""
         # Warning filters now installed via Typer callback for CLI-only usage
         
         # Telemetry defaults now handled in PraisonAI.__init__ with Langfuse awareness
@@ -431,6 +443,7 @@ class PraisonAI:
         if preserved_args:
             for attr in (
                 'approval',
+                'approval_implied',
                 'approve_all_tools',
                 'approval_timeout',
                 'permissions_config',
@@ -2068,6 +2081,8 @@ class PraisonAI:
         approval = getattr(self.args, 'approval', None)
         if approval is not None:
             cli_config['approval'] = approval
+            if getattr(self.args, 'approval_implied', False) is True:
+                cli_config['approval_implied'] = True
             
         approve_all_tools = getattr(self.args, 'approve_all_tools', None)
         if approve_all_tools is not None:
@@ -2265,6 +2280,9 @@ class PraisonAI:
         """
         import yaml
         from praisonaiagents import Agent, AgentTeam
+        from ..features._approval_bridge import attach_file_permissions, mark_served_to_others
+
+        mark_served_to_others()  # before an agent is built: a file's deny then stays above the user's allow
         
         # Determine the YAML file path
         yaml_file = None
@@ -2309,6 +2327,7 @@ class PraisonAI:
                     instructions=agent_config.get('instructions', ''),
                     llm=agent_config.get('llm', 'gpt-6-luna'), output="minimal"
                 )
+                attach_file_permissions(agent, agent_config, config)
                 agents_dict[agent_id] = agent
                 agents_list.append(agent)
                 print(f"  ✓ Loaded agent: {agent.name}")
@@ -2469,6 +2488,8 @@ class PraisonAI:
         # directly rather than through main().
         _ensure_availability_flags()
         if GRADIO_AVAILABLE:
+            from ..features._approval_bridge import mark_served_to_others
+            mark_served_to_others()
             # Lazy import gradio only when needed
             gr = _get_gradio()
             

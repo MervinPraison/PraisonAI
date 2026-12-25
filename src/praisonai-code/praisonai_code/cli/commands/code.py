@@ -503,6 +503,7 @@ def code_main(
                 "console",
                 non_interactive=not has_ask_rules,
                 permissions_config=permission_config,
+                ready_answers_only=True,
             )
         # Apply the profile's model unless the user overrode it with --model.
         if not model and agent_profile.get("llm"):

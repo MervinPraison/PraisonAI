@@ -380,6 +380,20 @@
           "description": "Approval configuration",
           "title": "Approval"
         },
+        "permissions": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Permission rules for this agent (pattern -> allow, deny or ask)",
+          "title": "Permissions"
+        },
         "skills": {
           "anyOf": [
             {
@@ -1412,6 +1426,20 @@
       "default": null,
       "description": "Global toolsets",
       "title": "Toolsets"
+    },
+    "permissions": {
+      "anyOf": [
+        {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Permission rules for every agent (pattern -> allow, deny or ask)",
+      "title": "Permissions"
     },
     "config": {
       "anyOf": [

@@ -142,7 +142,9 @@ class A2A:
         from fastapi import FastAPI
 
         from praisonaiagents.agent.launch_security import launch_auth_token, require_bind_token
+        from praisonaiagents.permissions.user_rules import let_user_rules_approve
 
+        let_user_rules_approve(False)  # others call this agent
         token = require_bind_token(
             host, self.auth_token or launch_auth_token(), server="A2A.serve()",
             hint="Pass A2A(auth_token=...)", generate_into="PRAISONAI_LAUNCH_AUTH_TOKEN",

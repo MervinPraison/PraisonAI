@@ -1116,6 +1116,7 @@ def _execute_praisonai_workflow(
 ) -> Any:
     """Execute a PraisonAI agents/tasks workflow."""
     from praisonaiagents import Agent, Task, AgentTeam
+    from praisonai._approval_spec import apply_file_approval, attach_file_permissions
     from praisonai.framework_adapters.praisonai_adapter import PraisonAIAdapter
     from praisonai.templates.tool_override import resolve_tools
     
@@ -1152,6 +1153,8 @@ def _execute_praisonai_workflow(
             llm=agent_cfg.get("llm"),
             output=output_mode,  # Use output= instead of deprecated verbose=
         )
+        attach_file_permissions(agent, agent_cfg, workflow_config)
+        apply_file_approval(agent, agent_cfg.get("approval"))
         agents.append(agent)
         agent_map[agent_cfg.get("name")] = agent
     
@@ -1234,6 +1237,8 @@ def _execute_steps_workflow(
         # This handles include steps, loops, variables, tools, etc.
         parser = YAMLWorkflowParser(tool_registry=tool_registry)
         workflow = parser.parse_file(workflow_file, extra_vars=extra_vars)
+        from praisonai._approval_spec import apply_workflow_approvals
+        apply_workflow_approvals(workflow)
         workflow.allow_dangerous_tools = options.get("allow_dangerous_tools", False)
         # The input goes in as the run's input: start() sets ``{{input}}`` from
         # its argument, over a variable of that name.
@@ -1241,16 +1246,17 @@ def _execute_steps_workflow(
         return _checked(output, _workflow_failure(output))
     
     # Fallback: Create workflow from config dict using parser
-    from praisonaiagents import Workflow
+    from praisonai._approval_spec import workflow_with_permissions
     
     # Merge YAML variables with CLI overrides (CLI takes precedence)
     yaml_vars = workflow_config.get("variables", {})
     merged_vars = {**yaml_vars, **extra_vars}
     
-    workflow = Workflow(
+    workflow = workflow_with_permissions(
         name=workflow_config.get("name", "RecipeWorkflow"),
         steps=workflow_config.get("steps", []),
         variables=merged_vars,
+        permissions=workflow_config.get("permissions"),
     )
     output = workflow.start(_input_text(merged_vars))
     return _checked(output, _workflow_failure(output))
@@ -1272,6 +1278,7 @@ def _execute_simple_agent(
 ) -> Any:
     """Execute a simple single-agent workflow."""
     from praisonaiagents import Agent
+    from praisonai._approval_spec import apply_file_approval, attach_file_permissions
     
     # Use output= instead of verbose= (DRY: same as Workflow)
     output_mode = options.get("output")
@@ -1285,6 +1292,8 @@ def _execute_simple_agent(
         backstory=workflow_config.get("backstory", ""),
         output=output_mode,  # Use output= instead of deprecated verbose=
     )
+    attach_file_permissions(agent, workflow_config, workflow_config)
+    apply_file_approval(agent, workflow_config.get("approval"))
     
     prompt = config.get("input", config.get("prompt", ""))
     if prompt:

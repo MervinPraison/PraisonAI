@@ -718,6 +718,9 @@ class AgentOS:
                 stacklevel=2,
             )
 
+        from praisonai_code.cli.features._approval_bridge import mark_served_to_others
+
+        mark_served_to_others()
         uvicorn.run(
             app,
             host=resolved_host,

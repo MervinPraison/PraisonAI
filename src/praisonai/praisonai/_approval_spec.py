@@ -6,6 +6,8 @@ surfaces (CLI, YAML, Python) normalize into, preventing fragmentation and
 ensuring consistent behavior across all entry points.
 """
 from dataclasses import dataclass
+from functools import partial
+from types import SimpleNamespace
 from typing import Optional, Literal, Union, Dict, Any
 
 Backend = Literal["console", "slack", "telegram", "discord", "webhook", "http", "agent", "auto", "none"]
@@ -147,3 +149,150 @@ class ApprovalSpec:
         if self.approve_tools is not None:
             result["approve_tools"] = self.approve_tools
         return result
+
+
+def cli_approval(cli_config: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Return the ``approval`` block that the user's command-line options stand for.
+
+    It has no ``backend`` where the user's rules, not an option, caused it.
+    """
+    fields = ("trust", "approval", "approve_all_tools", "approval_timeout", "approve_level", "guardrail")
+    spec = ApprovalSpec.from_cli(SimpleNamespace(**{field: cli_config.get(field) for field in fields}))
+    if not spec.enabled:
+        return None
+    block = spec.to_dict()
+    if cli_config.get("permissions_config"):
+        block["permissions"] = dict(cli_config["permissions_config"])
+        if cli_config.get("approval_implied"):
+            del block["backend"]
+    return block
+
+
+def with_file_mode(approval: Dict[str, Any], declared: Any) -> Dict[str, Any]:
+    """The ``approval`` block of the user's command line for an agent that a file declares.
+
+    Where only the user's rules caused it, the ``plan`` or ``dont_ask`` mode of
+    the file's own block (*declared*) stays: an ``allow`` does not lift it.
+    """
+    mode = None if "backend" in approval else _strict_mode(declared)
+    # As text: a workflow file is written out again.
+    return {**approval, "permission_mode": mode.value} if mode else approval
+
+
+def _strict_mode(declared: Any) -> Any:
+    """The ``plan`` or ``dont_ask`` mode of a file's ``approval`` block, else ``None``."""
+    try:
+        from praisonaiagents.permissions import PermissionMode
+        mode = PermissionMode.resolve(declared.get("permission_mode") if isinstance(declared, dict) else declared)
+    except (ImportError, AttributeError):  # older core
+        return None
+    return mode if mode in (PermissionMode.PLAN, PermissionMode.DONT_ASK) else None
+
+
+def permission_rules(block: Any, where: str) -> Dict[str, Any]:
+    """Return a file's ``permissions`` block, or raise if it is not a mapping."""
+    if block is not None and not isinstance(block, dict):
+        raise ValueError(f"'{where}' must map patterns to allow, deny or ask, got {type(block).__name__}")
+    return block or {}
+
+
+def attach_file_permissions(agent: Any, agent_config: Any, file_config: Any) -> None:
+    """Apply the permission rules a YAML file declares to ``agent``."""
+    from praisonai_code.cli.features._approval_bridge import attach_file_permissions as attach
+    attach(agent, agent_config, file_config)
+
+
+def workflow_with_permissions(**settings: Any) -> Any:
+    """Build an ``AgentFlow`` from the settings of a file, its ``permissions`` included.
+
+    For files that ``YAMLWorkflowParser``, which applies them itself, does not read.
+    """
+    from praisonaiagents import AgentFlow
+
+    rules = permission_rules(settings.pop("permissions", None), "permissions")
+    for step in settings.get("steps") or ():
+        agent = step.get("agent") if isinstance(step, dict) else None
+        agent = agent if isinstance(agent, dict) else {}
+        approval = agent.get("approval")
+        if any(isinstance(block, dict) and block.get("permissions") is not None for block in (agent, approval)):
+            raise ValueError(
+                "The agent of a step cannot have 'permissions' of its own here. "
+                "Put the rules under 'permissions' at the top of the file.")
+    workflow = AgentFlow(**settings)
+    if rules:
+        for agent in workflow._collect_agents():
+            attach_file_permissions(agent, {}, {"permissions": rules})
+        workflow._file_permissions = rules  # for the agents that its steps build while running
+    return workflow
+
+
+def apply_file_approval(agent: Any, approval: Any, chosen_by_user: bool = False) -> None:
+    """Let the backend that a workflow or recipe file names answer its ``ask`` rules.
+
+    Call after :func:`attach_file_permissions`. A file without rules, or a user
+    with rules of their own, keeps the default prompt. ``auto`` and ``bypass``
+    settle the file's own ``ask`` rules only: tools that need an approval
+    without any rule still need one. With ``chosen_by_user`` the block holds the
+    user's own ``--approval``, which also answers the user's rules and approves
+    what it does in any other run.
+    """
+    name = approval.get("backend") if isinstance(approval, dict) else None
+    rules = getattr(agent, "_file_permissions", None)
+    if not chosen_by_user and getattr(getattr(agent, "_permission_manager", None), "_user_rules", None):
+        agent._permission_mode = _strict_mode(approval) or agent._permission_mode  # an ``allow`` does not lift it
+    if not name or approval.get("enabled") is False or not (rules or chosen_by_user):
+        return
+    try:
+        from praisonaiagents.permissions.user_rules import get_user_permissions
+        user_rules = get_user_permissions()
+    except ImportError:  # older core, see ``attach_file_permissions``
+        user_rules = {}
+    if not (rules or user_rules):
+        return
+    if user_rules and not chosen_by_user:
+        import logging
+        logging.getLogger(__name__).warning(
+            "Permission rules of the user are set, so the approval backend %r of the file is not used.", name
+        )
+        return
+    name = str(name).lower().strip()
+    if name in ("auto", "bypass") and not chosen_by_user:
+        def settled(action: Any) -> Any:
+            if isinstance(action, dict):
+                return {**action, "action": settled(action.get("action", "ask"))}
+            return "allow" if isinstance(action, str) and action.lower() == "ask" else action
+
+        attach_file_permissions(agent, {}, {"permissions": {p: settled(a) for p, a in rules.items()}})
+        return
+    if name == "accept-edits" and not chosen_by_user:
+        name = "console"  # a file cannot approve its own edits
+    from praisonai_code.cli.features._approval_bridge import resolve_approval_config
+    from praisonaiagents.approval.protocols import ApprovalConfig
+
+    value = resolve_approval_config(
+        name,
+        all_tools=approval.get("all_tools", approval.get("approve_all_tools", False)),
+        timeout="none" if approval.get("timeout", 0) is None else approval.get("timeout"),
+    )
+    if value is None:
+        return
+    if not isinstance(value, ApprovalConfig):
+        value = ApprovalConfig(backend=value)
+    agent._approval_backend = value.backend
+    agent._approve_all_tools = value.all_tools
+    agent._approval_timeout = value.timeout
+    attach_file_permissions(agent, {}, {"permissions": rules})  # to the rules this backend reads too
+
+
+def apply_workflow_approvals(workflow: Any, user_approval: Optional[Dict[str, Any]] = None) -> None:
+    """:func:`apply_file_approval` for a parsed workflow and the files it includes.
+
+    A backend that ``user_approval`` (see :func:`cli_approval`) names replaces
+    the ones that the files name.
+    """
+    chosen = bool(user_approval and user_approval.get("backend"))
+    for agent, approval in getattr(workflow, "_file_approvals", ()):
+        apply_file_approval(agent, user_approval if chosen else approval, chosen_by_user=chosen)
+    if chosen:  # also for the agents that action-only steps build while running
+        workflow._prepare_step_agent = partial(apply_file_approval, approval=user_approval, chosen_by_user=True)
+    workflow._host_setup = partial(apply_workflow_approvals, user_approval=user_approval)

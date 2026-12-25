@@ -1038,32 +1038,32 @@ class AgentsGenerator:
                 agent_overrides['handoff'] = handoff_config
         
         # Handle approval configuration using unified spec
-        approval_fields = ['trust', 'approval', 'approve_all_tools', 'approval_timeout', 'approve_level']
-        if any(field in cli_config for field in approval_fields):
-            from ._approval_spec import ApprovalSpec
-            
-            # Create a mock args object for CLI parsing
-            class MockArgs:
-                def __init__(self, cli_config):
-                    for field in approval_fields:
-                        setattr(self, field, cli_config.get(field))
-                    self.guardrail = cli_config.get('guardrail')
-            
-            spec = ApprovalSpec.from_cli(MockArgs(cli_config))
-            if spec.enabled:
-                agent_overrides['approval'] = spec.to_dict()
-                if cli_config.get('permissions_config'):
-                    agent_overrides['approval']['permissions'] = dict(cli_config['permissions_config'])
-            
+        from ._approval_spec import cli_approval, permission_rules, with_file_mode
+        approval = cli_approval(cli_config)
+
         # Handle guardrail separately
         if 'guardrail' in cli_config:
             agent_overrides['guardrails'] = cli_config['guardrail']
         
-        if agent_overrides:
+        if agent_overrides or approval:
             # Apply to all agents in the config
             roles = config.get('roles', {})
             agents = config.get('agents', {})
             
+            # CLI approval replaces the file's approval settings, not its rules.
+            if approval:
+                blocks = [(agent_config, with_file_mode(approval, agent_config.get('approval')))
+                          for agent_config in (*roles.values(), *agents.values())]
+                for name, agent_config in (*roles.items(), *agents.items()):
+                    declared = agent_config.get('approval')
+                    if isinstance(declared, dict) and declared.get('permissions'):
+                        inline = permission_rules(declared['permissions'], f"{name}.approval.permissions")
+                        own = permission_rules(agent_config.get('permissions'), f"{name}.permissions")
+                        # The first rule that matches decides, so the inline ones stay first.
+                        agent_config['permissions'] = {**inline, **own, **inline}
+                for agent_config, block in blocks:
+                    agent_config['approval'] = block
+
             def merged(agent_config, field, value):
                 """A retry policy is merged by field: one flag keeps the rest of the YAML policy."""
                 own = agent_config.get(field)
@@ -1147,6 +1147,9 @@ class AgentsGenerator:
         # not rejected just because it is absent from the process default.
         from .framework_adapters.validators import assert_framework_available
         assert_framework_available(adapter.name, registry=self._adapter_registry)
+        if config.get('permissions'):  # adapters report the per-agent fields themselves
+            from .framework_adapters.base import warn_unsupported_fields
+            warn_unsupported_fields(adapter, {'role': '*', 'permissions': config['permissions']})
         
         # Validate cli_backend compatibility
         self._validate_cli_backend_compatibility(config, adapter.name, adapter=adapter)
@@ -2027,10 +2030,12 @@ class AgentsGenerator:
         # Convert config back to YAML string for parser
         # Note: YAMLWorkflowParser handles 'roles' to 'agents' conversion internally
         import yaml as yaml_module
-        yaml_content = yaml_module.dump(config, default_flow_style=False)
+        yaml_content = yaml_module.dump(config, default_flow_style=False, sort_keys=False)
 
         parser = YAMLWorkflowParser()
         workflow = parser.parse_string(yaml_content)
+        from ._approval_spec import apply_workflow_approvals, cli_approval
+        apply_workflow_approvals(workflow, cli_approval(self.cli_config or {}))
 
         # ``praisonai replay rerun``: reuse recorded step outputs (no-op otherwise).
         from .replay._hook import apply_rerun_seed
