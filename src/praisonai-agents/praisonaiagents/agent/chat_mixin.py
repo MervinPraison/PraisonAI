@@ -65,6 +65,9 @@ def _record_turns():
         _turn_counters.reset(token)
 
 
+record_turns = _record_turns  # public name for other PraisonAI packages (G-22); the private name stays
+
+
 def _turn_error(turns, agent):
     """Why the last of ``agent``'s own ``turns`` failed, or None.
 
@@ -452,6 +455,9 @@ def _stop_scope(stop=None):
         if owned:
             stop.set()
         _run_stops.reset(token)
+
+
+stop_scope = _stop_scope  # public name for other PraisonAI packages (G-22); the private name stays
 
 
 def _run_is_over():

@@ -390,11 +390,11 @@ class _BaseAgentScheduler:
 
         A run that passed ``timeout`` cannot be killed. It must not start a tool later.
         """
-        from praisonaiagents.agent.chat_mixin import _record_turns, _stop_scope
+        from praisonaiagents.agent.chat_mixin import record_turns, stop_scope
 
         stop = threading.Event()
         stop.ends_with_scope = True  # work it handed to the background goes on
-        with _stop_scope(stop), _record_turns() as self._attempt_turns:
+        with stop_scope(stop), record_turns() as self._attempt_turns:
             try:
                 yield
             except BaseException:
