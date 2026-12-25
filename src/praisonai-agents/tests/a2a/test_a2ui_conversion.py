@@ -56,24 +56,76 @@ class TestFindA2uiToolResult:
 
 
 class TestStreamedSurface:
-    def test_message_stream_sends_the_surface(self):
+    @pytest.mark.parametrize("refused", [False, True], ids=["answered", "refused"])
+    def test_message_stream_sends_the_surface(self, refused):
         import asyncio
         from types import SimpleNamespace
 
         from praisonaiagents.ui.a2a.streaming import stream_agent_response
 
-        agent = SimpleNamespace(
-            chat=lambda prompt: "Done.",
-            chat_history=[{"role": "tool", "content": json.dumps(SAMPLE_A2UI_RESULT)}],
-        )
+        shown = [{"role": "user", "content": "show ui"},
+                 {"role": "tool", "content": json.dumps(SAMPLE_A2UI_RESULT)}]
+        agent = SimpleNamespace(chat_history=list(shown) if refused else [])
+
+        def chat(prompt):
+            if not refused:  # a refused prompt leaves the history as it was
+                agent.chat_history.extend(shown)
+            return "Done."
+
+        agent.chat = chat
 
         async def collect():
             return [event async for event in stream_agent_response(agent, "show ui", "t1", "c1")]
 
         event = next(e for e in asyncio.run(collect()) if e.startswith("event: task.artifact"))
-        part = json.loads(event.split("data: ", 1)[1])["artifact"]["parts"][0]
+        *surface, text = json.loads(event.split("data: ", 1)[1])["artifact"]["parts"]
+        assert text["text"] == "Done."
+        if refused:
+            assert not surface  # the one in the history answered an earlier prompt
+            return
+        (part,) = surface
         assert part["data"] == SAMPLE_A2UI_RESULT["messages"]
         assert part["metadata"] == {"mimeType": A2UI_MIME_TYPE}
+
+
+class TestConcurrentTurns:
+    def test_the_history_is_read_before_the_next_turn_begins(self):
+        """Requests share one agent: the next one may start as soon as this turn ends."""
+        import threading
+
+        from praisonaiagents.agent.turn_lock import serial_turn
+        from praisonaiagents.ui.a2a.conversion import chat_in_turn, find_a2ui_tool_result
+
+        class Agent:
+            entries = ()
+            done = {"one": threading.Event(), "two": threading.Event()}
+
+            @property
+            def chat_history(self):
+                if self.done["one"].is_set() and threading.current_thread() is first:
+                    second.start()
+                    self.done["two"].wait(0.3)  # ends only if the second turn did not have to wait
+                return self.entries
+
+            @serial_turn
+            def chat(self, prompt):
+                surface = {**SAMPLE_A2UI_RESULT, "messages": [{"createSurface": {"surfaceId": prompt}}]}
+                self.entries += ({"role": "user", "content": prompt},
+                                 {"role": "tool", "content": json.dumps(surface)})
+                self.done[prompt].set()
+                return prompt
+
+        agent, found = Agent(), {}
+
+        def request(prompt):
+            surface = find_a2ui_tool_result(chat_in_turn(agent, prompt)[1])
+            found[prompt] = surface["messages"][0]["createSurface"]["surfaceId"]
+
+        first, second = (threading.Thread(target=request, args=(p,)) for p in ("one", "two"))
+        first.start()
+        first.join(10)
+        second.join(10)
+        assert found == {"one": "one", "two": "two"}
 
 
 class TestCreateA2uiArtifact:

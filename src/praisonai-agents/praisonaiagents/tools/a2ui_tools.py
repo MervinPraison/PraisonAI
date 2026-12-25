@@ -55,12 +55,11 @@ def send_a2ui_messages(messages: Union[List[Dict[str, Any]], Dict[str, Any], str
 
     messages = _unwrap_messages(messages)
 
-    part = create_a2ui_part({"messages": messages})
-    data = getattr(getattr(part, "root", part), "data", messages)
+    create_a2ui_part({"messages": messages})  # raises when the SDK is missing
 
     return {
         # Not the SDK's value: it differs between releases for the same messages.
         "mime_type": a2ui_mime_type_for(messages),
         "messages": messages,
-        "a2ui_part": data,
+        "a2ui_part": {"messages": messages},
     }

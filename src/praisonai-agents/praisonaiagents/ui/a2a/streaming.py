@@ -6,6 +6,7 @@ SSE streaming support for A2A task updates.
 
 import asyncio
 import json
+from functools import partial
 from typing import AsyncIterator, Optional
 
 from praisonaiagents.ui.a2a.types import (
@@ -164,7 +165,9 @@ async def stream_agent_response(
     Yields:
         SSE-formatted event strings
     """
-    from praisonaiagents.ui.a2a.conversion import praisonai_to_a2a_message
+    from praisonaiagents.ui.a2a.conversion import (
+        chat_in_turn, create_a2ui_artifact, find_a2ui_tool_result, praisonai_to_a2a_message,
+    )
     
     encoder = encoder or A2AEventEncoder()
     
@@ -196,11 +199,16 @@ async def stream_agent_response(
         
         stop_if_cancelled()
         
-        call = agent.chat if hasattr(agent, "chat") else agent.start
+        if hasattr(agent, "chat"):
+            call = partial(chat_in_turn, agent)
+        else:
+            def call(prompt):
+                return agent.start(prompt), None
         fut = asyncio.ensure_future(asyncio.to_thread(call, user_input))
         if running is not None:
             running[task_id] = fut
-        response = str(await fut)
+        response, history = await fut
+        response = str(response)
         
         artifact_event = create_artifact_event(
             task_id=task_id,
@@ -209,10 +217,9 @@ async def stream_agent_response(
             last_chunk=True,
         )
         # As in message/send: a surface the agent sent goes out as A2UI data.
-        from praisonaiagents.ui.a2a.conversion import create_response_artifact
-        artifact_event.artifact = create_response_artifact(
-            response, chat_history=getattr(agent, "chat_history", None),
-        )
+        surface = find_a2ui_tool_result(history)
+        if surface:  # the text stays in it: these events carry no history
+            artifact_event.artifact.parts[:0] = create_a2ui_artifact(surface).parts
         if task_store is not None:
             task_store.add_to_history(
                 task_id, praisonai_to_a2a_message(response, task_id=task_id)

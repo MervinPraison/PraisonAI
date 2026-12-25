@@ -6,7 +6,7 @@ Convert between A2A protocol messages and PraisonAI internal format.
 
 import json
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from praisonaiagents.ui.a2a.types import (
     Message,
@@ -131,6 +131,24 @@ def find_a2ui_tool_result(
         if isinstance(data, dict) and is_a2ui_mime_type(data.get("mime_type")):
             return data
     return None
+
+
+def chat_in_turn(agent: Any, user_input: str) -> Tuple[Any, List[Dict[str, Any]]]:
+    """Return the agent's reply and its history as it was when that turn ended.
+
+    Read later, the history can already hold the turn of another request. It is
+    empty when the turn left none, such as when a guardrail refused the input.
+    """
+    from praisonaiagents.agent.turn_lock import serial_turn
+
+    @serial_turn
+    def turn(agent):
+        before = (getattr(agent, "chat_history", None) or [None])[-1]
+        response = agent.chat(user_input)
+        history = list(getattr(agent, "chat_history", None) or [])
+        return response, history if history and history[-1] is not before else []
+
+    return turn(agent)
 
 
 def create_a2ui_artifact(
