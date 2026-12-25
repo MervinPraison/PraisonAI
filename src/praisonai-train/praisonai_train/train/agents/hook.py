@@ -5,7 +5,7 @@ Provides hook-based injection of training suggestions into agent prompts.
 This allows training data to be applied at runtime without modifying the Agent class.
 
 Usage:
-    from praisonai.train.agents import apply_training, remove_training
+    from praisonai_train.train.agents import apply_training, remove_training
     from praisonaiagents import Agent
     
     agent = Agent(name="assistant", instructions="Be helpful")

@@ -227,6 +227,11 @@ Unified client CLI for interacting with PraisonAI endpoints.
         from ._argspec import parse_spec_args
         return parse_spec_args(args, spec)
     
+    def _client(self, url: Optional[str], api_key: Optional[str]):
+        """Provider whose request methods talk to the server (they are the same in every provider)."""
+        from praisonai.endpoints.providers.recipe import RecipeProvider
+        return RecipeProvider(url or self.base_url, api_key or self.api_key)
+    
     def _make_request(
         self,
         method: str,
@@ -237,47 +242,7 @@ Unified client CLI for interacting with PraisonAI endpoints.
         stream: bool = False,
     ) -> Dict[str, Any]:
         """Make HTTP request to endpoint server."""
-        try:
-            import urllib.request
-            import urllib.error
-        except ImportError:
-            return {"error": "urllib not available"}
-        
-        base = url or self.base_url
-        full_url = f"{base.rstrip('/')}{path}"
-        
-        headers = {"Content-Type": "application/json"}
-        key = api_key or self.api_key
-        if key:
-            headers["X-API-Key"] = key
-        
-        data = None
-        if json_data:
-            data = json.dumps(json_data).encode("utf-8")
-        
-        try:
-            req = urllib.request.Request(
-                full_url,
-                data=data,
-                headers=headers,
-                method=method,
-            )
-            
-            with urllib.request.urlopen(req, timeout=30) as response:
-                body = response.read().decode("utf-8")
-                return {"status": response.status, "data": json.loads(body) if body else {}}
-                
-        except urllib.error.HTTPError as e:
-            body = e.read().decode("utf-8") if e.fp else ""
-            try:
-                error_data = json.loads(body) if body else {}
-            except json.JSONDecodeError:
-                error_data = {"message": body}
-            return {"status": e.code, "error": error_data}
-        except urllib.error.URLError as e:
-            return {"status": 0, "error": {"message": f"Connection error: {e.reason}"}}
-        except Exception as e:
-            return {"status": 0, "error": {"message": str(e)}}
+        return self._client(url, api_key)._make_request(method, path, json_data)
     
     def _stream_request(
         self,
@@ -287,50 +252,9 @@ Unified client CLI for interacting with PraisonAI endpoints.
         json_data: Optional[Dict] = None,
     ):
         """Make streaming HTTP request."""
-        try:
-            import urllib.request
-        except ImportError:
-            yield {"error": "urllib not available"}
-            return
-        
-        base = url or self.base_url
-        full_url = f"{base.rstrip('/')}{path}"
-        
-        headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
-        key = api_key or self.api_key
-        if key:
-            headers["X-API-Key"] = key
-        
         data = json.dumps(json_data).encode("utf-8") if json_data else None
-        
         try:
-            req = urllib.request.Request(full_url, data=data, headers=headers, method="POST")
-            
-            with urllib.request.urlopen(req, timeout=300) as response:
-                buffer = ""
-                for line in response:
-                    line = line.decode("utf-8")
-                    buffer += line
-                    
-                    if buffer.endswith("\n\n"):
-                        # Parse SSE event
-                        event_type = "message"
-                        event_data = ""
-                        
-                        for part in buffer.strip().split("\n"):
-                            if part.startswith("event:"):
-                                event_type = part[6:].strip()
-                            elif part.startswith("data:"):
-                                event_data = part[5:].strip()
-                        
-                        if event_data:
-                            try:
-                                yield {"event": event_type, "data": json.loads(event_data)}
-                            except json.JSONDecodeError:
-                                yield {"event": event_type, "data": event_data}
-                        
-                        buffer = ""
-                        
+            yield from self._client(url, api_key)._stream_events("POST", path, data)
         except Exception as e:
             yield {"error": str(e)}
     
@@ -417,8 +341,7 @@ Unified client CLI for interacting with PraisonAI endpoints.
         if not all_endpoints:
             result = self._make_request("GET", "/health", url=parsed["url"])
             if result.get("error"):
-                self._print_error(result["error"].get("message", str(result["error"])))
-                return self.EXIT_CONNECTION_ERROR
+                return self._connection_error(result)
             print("No endpoints available.")
             return self.EXIT_SUCCESS
         
@@ -609,6 +532,17 @@ Unified client CLI for interacting with PraisonAI endpoints.
         # Bind the method to self and call it
         return invoke_method(self, endpoint_name, input_data, config, parsed)
     
+    def _post(self, path: str, body: Dict, parsed: Dict) -> Dict[str, Any]:
+        """POST a body to the server given on the command line."""
+        return self._make_request(
+            "POST", path, url=parsed["url"], api_key=parsed["api_key"], json_data=body,
+        )
+    
+    def _connection_error(self, result: Dict) -> int:
+        """Print the error of a failed request and return the exit code."""
+        self._print_error(result["error"].get("message", str(result["error"])))
+        return self.EXIT_CONNECTION_ERROR
+    
     def _invoke_recipe(self, name: str, input_data: Dict, config: Dict, parsed: Dict) -> int:
         """Invoke a recipe endpoint."""
         body = {
@@ -621,13 +555,7 @@ Unified client CLI for interacting with PraisonAI endpoints.
         if parsed["stream"]:
             return self._invoke_stream(body, parsed)
         
-        result = self._make_request(
-            "POST",
-            "/v1/recipes/run",
-            url=parsed["url"],
-            api_key=parsed["api_key"],
-            json_data=body,
-        )
+        result = self._post("/v1/recipes/run", body, parsed)
         
         return self._handle_invoke_result(result, name, parsed)
     
@@ -640,13 +568,7 @@ Unified client CLI for interacting with PraisonAI endpoints.
         if "query" not in body and config.get("query"):
             body["query"] = config["query"]
         
-        result = self._make_request(
-            "POST",
-            path,
-            url=parsed["url"],
-            api_key=parsed["api_key"],
-            json_data=body,
-        )
+        result = self._post(path, body, parsed)
         
         if result.get("status") == 401:
             self._print_error("Authentication required")
@@ -657,8 +579,7 @@ Unified client CLI for interacting with PraisonAI endpoints.
             return self.EXIT_NOT_FOUND
         
         if result.get("error"):
-            self._print_error(result["error"].get("message", str(result["error"])))
-            return self.EXIT_CONNECTION_ERROR
+            return self._connection_error(result)
         
         data = result.get("data", {})
         
@@ -678,17 +599,10 @@ Unified client CLI for interacting with PraisonAI endpoints.
             "arguments": input_data,
         }
         
-        result = self._make_request(
-            "POST",
-            "/mcp/tools/call",
-            url=parsed["url"],
-            api_key=parsed["api_key"],
-            json_data=body,
-        )
+        result = self._post("/mcp/tools/call", body, parsed)
         
         if result.get("error"):
-            self._print_error(result["error"].get("message", str(result["error"])))
-            return self.EXIT_CONNECTION_ERROR
+            return self._connection_error(result)
         
         data = result.get("data", {})
         
@@ -720,17 +634,10 @@ Unified client CLI for interacting with PraisonAI endpoints.
             },
         }
         
-        result = self._make_request(
-            "POST",
-            "/a2a",
-            url=parsed["url"],
-            api_key=parsed["api_key"],
-            json_data=body,
-        )
+        result = self._post("/a2a", body, parsed)
         
         if result.get("error"):
-            self._print_error(result["error"].get("message", str(result["error"])))
-            return self.EXIT_CONNECTION_ERROR
+            return self._connection_error(result)
         
         data = result.get("data", {})
         
@@ -756,17 +663,10 @@ Unified client CLI for interacting with PraisonAI endpoints.
             "filters": input_data.get("filters", []),
         }
         
-        result = self._make_request(
-            "POST",
-            "/a2u/subscribe",
-            url=parsed["url"],
-            api_key=parsed["api_key"],
-            json_data=body,
-        )
+        result = self._post("/a2u/subscribe", body, parsed)
         
         if result.get("error"):
-            self._print_error(result["error"].get("message", str(result["error"])))
-            return self.EXIT_CONNECTION_ERROR
+            return self._connection_error(result)
         
         data = result.get("data", {})
         
@@ -809,8 +709,7 @@ Unified client CLI for interacting with PraisonAI endpoints.
             return self.EXIT_NOT_FOUND
         
         if result.get("error"):
-            self._print_error(result["error"].get("message", str(result["error"])))
-            return self.EXIT_CONNECTION_ERROR
+            return self._connection_error(result)
         
         data = result.get("data", {})
         

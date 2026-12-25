@@ -174,3 +174,23 @@ def test_is_reasoning_visible_reflects_toggle():
     assert is_reasoning_visible(session, "u1") is True
     handle_reasoning_command(session, "u1")  # toggle off
     assert is_reasoning_visible(session, "u1") is False
+
+
+def test_handlers_use_the_user_id_when_the_key_lookup_fails():
+    class NoKey(FakeSession):
+        def _storage_key(self, user_id):
+            raise RuntimeError("identity store down")
+
+    class Keyed(FakeSession):
+        def _storage_key(self, user_id):
+            return f"unified:{user_id}"
+
+    history = [{"role": "user", "content": "hello there"}]
+    for session in (
+        NoKey({"u1": history}),
+        Keyed({"unified:u1": history, "u1": []}),
+    ):
+        assert get_last_user_message(session, "u1") == "hello there"
+        assert "u1" in handle_sessions_command(session, "u1")
+        handle_reasoning_command(session, "u1")
+        assert is_reasoning_visible(session, "u1") is True

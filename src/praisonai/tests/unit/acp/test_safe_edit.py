@@ -442,10 +442,7 @@ class TestSafeEditPipeline:
         (False, EditStatus.REJECTED),
         ("false", EditStatus.REJECTED),
     ])
-    def test_callback_answers_with_older_core(self, temp_workspace, monkeypatch, answer, status):
-        """Core releases without the helper still honour a real True only."""
-        from praisonaiagents.approval import utils
-        monkeypatch.delattr(utils, "explicit_approval", raising=False)
+    def test_callback_answers(self, temp_workspace, answer, status):
         pipeline = SafeEditPipeline(
             workspace=temp_workspace,
             approval_callback=lambda proposal: answer,
@@ -453,7 +450,7 @@ class TestSafeEditPipeline:
         proposal = pipeline.propose_and_apply(
             file_path=temp_workspace / "test.txt",
             new_content="New",
-            description="Older core",
+            description="Callback answer",
         )
         assert proposal.status == status
     

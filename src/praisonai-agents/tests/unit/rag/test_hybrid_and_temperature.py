@@ -65,7 +65,7 @@ def test_hybrid_does_not_break_a_mem0_search():
         def search(self, query, user_id=None, agent_id=None, run_id=None, limit=5, filters=None, rerank=True):
             return {"results": [{"id": "1", "memory": TEXTS[4], "score": 0.5}]}
 
-    adapter = Mem0Adapter()
+    adapter = Mem0Adapter(disable_telemetry=False)  # else it sets an environment variable
     adapter._memory = Memory()
     assert "low ink" in RAG(adapter, llm=LLM()).query("E42", hybrid=True, user_id="u").context_used
 
