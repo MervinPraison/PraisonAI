@@ -3,7 +3,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
-import { Agent, YAMLWorkflowParser, createWorkflowFromYAML, parseYAMLWorkflow } from '../../../src';
+import { Agent, YAMLWorkflowParser, createWorkflowFromYAML, loadWorkflowFromFile, parseYAMLWorkflow } from '../../../src';
 
 let server: ModelServer;
 let env: NodeJS.ProcessEnv;
@@ -278,4 +278,64 @@ steps: [{ agent: a, action: Go }, { agent: b, action: Go on }]
   expect(warnings()).toContain("Agent 'a': 'skills', 'execution.durable' has no effect");
   expect(warnings()).toContain("Agent 'b': 'llm.seed' has no effect");
   expect(warnings()).not.toContain('max_execution_time');
+});
+
+it('tells the agent the `expected_output` of its task', async () => {
+  await new YAMLWorkflowParser({ up: (text: string) => text }).parseString(`
+topic: tea
+roles:
+  r:
+    role: R
+    backstory: You write
+    tasks:
+      find: { description: "Find {topic}", expected_output: "Three points about {{topic}}" }
+      write: { expected_output: One line }
+`).run();
+  expect(sent(0, 'user')).toBe('Find tea\n\nExpected output: Three points about tea');
+  expect(sent(1, 'user')).toBe('answer 1\n\nExpected output: One line');
+  expect(warnings()).toBe('');
+  new YAMLWorkflowParser({ up: (text: string) => text }).parseString('steps: [{ name: s, tool: up, expected_output: Text }]');
+  expect(warnings()).toContain("Step 's': 'expected_output' has no effect without an agent");
+});
+
+it('reads yes, no, on and off as Python does where a setting is on or off', async () => {
+  const cwd = process.cwd();
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'yaml-on-off-'));
+  process.chdir(folder);
+  try {
+    const parser = new YAMLWorkflowParser({ bad: () => { throw new Error('no'); } });
+    const flow = parser.parseString(`
+history: yes
+agents: { a: { instructions: A, planning: no, verbose: Off } }
+steps:
+  - { name: bad, tool: bad, skip_on_failure: On }
+  - { agent: a, action: Go, output_file: out/a.md, create_directory: yes, output_json: no }
+  - { agent: a, action: "Say {{item}}", loop: { over: words, parallel: yes } }
+`);
+    const { output, results } = await flow.run('x', { variables: { words: ['yes', 'no'] } });
+    expect(results.map(({ status }) => status)).toEqual(['skipped', 'completed', 'completed', 'completed']);
+    expect(fs.readFileSync('out/a.md', 'utf-8')).toBe('answer 1');
+    expect(output.split('\n---\n')).toHaveLength(2);
+    expect([1, 2].map((index) => sent(index, 'user')).sort()).toEqual(['Say no', 'Say yes'].map((text) => expect.stringContaining(text)));
+    expect(flow.getHistory()).toHaveLength(4);
+    expect((flow as any).steps[2].config.parallel).toBe(true);
+    expect(warnings()).toBe('');
+  } finally {
+    process.chdir(cwd);
+    fs.rmSync(folder, { recursive: true });
+  }
+});
+
+it.each([
+  ['agents: { r: { role: R } }\nsteps:\n  - agent: r\n    action: Do\n', '1 of 1'],
+  ['steps:\n  - name: a\n    agent: r\n  - agent: r\n    action: Do\n', '1 of 2'],
+  ['roles:\n  r:\n    tasks:\n      t1: { description: Do }\n', '1 of 1'],
+  ['name: ok\nsteps:\n  - name: a\n    agent: r\n', undefined],
+  ['name: ok\nsteps:\n  - name: a\n    agent: r\n   odd: [\n', undefined],
+])('loadWorkflowFromFile() names the parser for the steps it cannot read (%#)', async (yaml, expected) => {
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'yaml-load-'));
+  fs.writeFileSync(path.join(folder, 'flow.yaml'), yaml);
+  const { errors } = await loadWorkflowFromFile(path.join(folder, 'flow.yaml'), { r: { chat: async () => 'ok' } });
+  expect(errors).toEqual(expected ? [expect.stringMatching(new RegExp(`^${expected} step.*YAMLWorkflowParser\\(\\)\\.parseFile`))] : []);
+  fs.rmSync(folder, { recursive: true });
 });
