@@ -111,6 +111,7 @@ SELF = SimpleNamespace()
 CODE = "praisonai_code.cli."
 READERS = {
     "validate": ("praisonai.config.validator", lambda m, p: m.ConfigValidator().validate_yaml_file(p)),
+    "audit": (CODE + "features.audit_cli", lambda m, p: m.SecurityAudit().scan(str(Path(p).parent))),
     "workflow run": ("praisonai.cli.features.workflow", lambda m, p: m.WorkflowHandler.action_run(
         MagicMock(_get_file_from_args=lambda args: p, _get_parser=lambda: None), [p])),
     "workflow validate": ("praisonai.cli.features.workflow", lambda m, p: m.WorkflowHandler().action_validate([p])),
@@ -160,6 +161,25 @@ def test_every_command_reads_the_recipe(tmp_path, monkeypatch, cp1252, reader, e
         read(module, str(tmp_path / "agents.yaml"))
     assert loaded and all(GOAL in str(data) for data in loaded)
     assert cp1252 == []
+
+
+def test_audit_reads_legacy_recipes_with_older_core(tmp_path, monkeypatch):
+    import sys
+    from praisonai_code.cli.features.audit_cli import SecurityAudit
+
+    (tmp_path / "agents.yaml").write_bytes(RECIPE.encode("cp1252"))
+    monkeypatch.setitem(sys.modules, "praisonaiagents.utils.text_file", None)
+    loaded = []
+    load = yaml.safe_load
+
+    def record(stream):
+        data = load(stream)
+        loaded.append(data)
+        return data
+
+    monkeypatch.setattr(yaml, "safe_load", record)
+    SecurityAudit().scan(str(tmp_path))
+    assert len(loaded) == 1 and loaded[0]["goal"] == GOAL
 
 
 def test_mcp_shows_the_recipe(tmp_path, monkeypatch):
