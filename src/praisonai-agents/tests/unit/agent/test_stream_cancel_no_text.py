@@ -169,3 +169,115 @@ def test_direct_llm_responses_stream_cancels_before_first_event(monkeypatch):
 
     assert out == "Task interrupted: user"
     assert elapsed < 0.8
+
+
+def test_custom_generator_keeps_contextvars_across_reads():
+    from contextvars import ContextVar
+
+    state = ContextVar("state", default="idle")
+    seen = []
+
+    class _CtxLLM:
+        model = "fake/model"
+
+        def get_response_stream(self, **kwargs):
+            token = state.set("active")
+            try:
+                yield "hello"
+                seen.append(state.get())
+                yield "world"
+            finally:
+                state.reset(token)
+
+    out = "".join(_custom_agent(_CtxLLM()).iter_stream("hi", cancel_token=Token()))
+
+    assert out == "helloworld"
+    assert seen == ["active"]
+
+
+def test_llm_subclass_stream_override_is_guarded():
+    from praisonaiagents.llm.llm import LLM
+
+    started = threading.Event()
+
+    class _OverrideLLM(LLM):
+        def get_response_stream(self, **kwargs):
+            started.set()
+            for _ in range(200):
+                time.sleep(0.02)
+                yield ""
+
+    llm = _OverrideLLM(model="openai/local-model")
+    token = Token()
+
+    def cancel_after_start():
+        started.wait(1)
+        time.sleep(0.15)
+        token._event.set()
+
+    threading.Thread(target=cancel_after_start, daemon=True).start()
+    began = time.monotonic()
+    out = "".join(_custom_agent(llm).iter_stream("hi", cancel_token=token))
+
+    assert out == "Task interrupted: user"
+    assert time.monotonic() - began < 0.8
+
+
+def test_sync_usage_stream_exposes_provider_stream_for_unblocking():
+    from praisonaiagents.llm.llm import LLM
+
+    class _Provider:
+        def __init__(self):
+            self.response = object()
+            self.completion_stream = object()
+            self.closed = False
+
+        def __iter__(self):
+            return iter(())
+
+        def close(self):
+            self.closed = True
+
+    provider = _Provider()
+    llm = LLM(model="openai/local-model")
+    wrapped = llm._track_stream_usage(provider)
+
+    assert wrapped.response is provider.response
+    assert wrapped.completion_stream is provider.completion_stream
+    assert list(wrapped) == []
+    wrapped.close()
+    assert provider.closed
+
+
+def test_explicit_token_cancels_stream_already_bound_to_another_token(monkeypatch):
+    import litellm
+    from praisonaiagents.llm.llm import LLM, _bind_agent_request_limiter
+
+    release = threading.Event()
+
+    def silent_completion(**kwargs):
+        def stream():
+            yield SimpleNamespace(choices=[])
+            release.wait(2)
+            yield SimpleNamespace(choices=[])
+
+        return stream()
+
+    monkeypatch.setattr(
+        "praisonaiagents.llm.llm.check_model_request", lambda *args: None
+    )
+    monkeypatch.setattr(litellm, "completion", silent_completion)
+    llm = LLM(model="openai/local-model")
+    monkeypatch.setattr(llm, "_stream_usage_supported", lambda *args: False)
+    bound, explicit = Token(), Token()
+    explicit.cancel_later(0.15)
+    started = time.monotonic()
+    try:
+        with _bind_agent_request_limiter(llm, None, bound):
+            out = "".join(llm.get_response_stream(prompt="hi", cancel_token=explicit))
+        elapsed = time.monotonic() - started
+    finally:
+        release.set()
+
+    assert out == "Task interrupted: user"
+    assert elapsed < 0.8

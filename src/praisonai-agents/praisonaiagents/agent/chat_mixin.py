@@ -7569,11 +7569,16 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # stream that sends no text still stops promptly on cancel.
                     custom_cancel_guard = (
                         _stream_cancel_token is not None
-                        and not isinstance(self.llm_instance, LLM)
+                        and (
+                            not isinstance(self.llm_instance, LLM)
+                            or type(self.llm_instance).get_response_stream is not LLM.get_response_stream
+                        )
                     )
                     if custom_cancel_guard:
                         stream_source = LimitedStream(
-                            partial(_check_chat_cancelled, _stream_cancel_token), stream_source
+                            partial(_check_chat_cancelled, _stream_cancel_token),
+                            stream_source,
+                            stable_context=True,
                         )
 
                     with contextlib.closing(_yield_bound(_bind_step, stream_source)) as chunks:

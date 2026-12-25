@@ -234,6 +234,58 @@ def _check_was_stream(stream: Any, replied: bool) -> None:
         raise LLMResponseError("The model server sent no stream events.")
 
 
+class _SyncUsageStream:
+    """Keep the provider stream reachable for unblocking while observing its usage chunks."""
+
+    def __init__(self, stream, llm):
+        self._stream = stream
+        self._llm = llm
+        self._iter = None
+        self._usage_chunk = None
+        self._closed = self._replied = False
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self._closed:
+            raise StopIteration
+        try:
+            if self._iter is None:
+                self._iter = iter(self._stream)
+            chunk = next(self._iter)
+        except StopIteration:
+            self._closed = True
+            usage_chunk, self._usage_chunk = self._usage_chunk, None
+            if usage_chunk is not None:
+                self._llm._track_token_usage(usage_chunk, self._llm._response_model_for_tracking(usage_chunk))
+            _check_was_stream(self._stream, self._replied)
+            raise
+        except BaseException:
+            self._closed = True
+            self._llm._close_sync_stream(self._stream)
+            raise
+        if getattr(chunk, "usage", None):
+            self._usage_chunk = chunk
+        self._replied = self._replied or _has_reply(chunk)
+        return chunk
+
+    def close(self):
+        self._closed = True
+        self._usage_chunk = None
+        self._llm._close_sync_stream(self._stream)
+
+    def __del__(self):
+        if not self._closed:
+            try:
+                self._llm._close_sync_stream(self._stream)
+            except Exception:
+                pass
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
 class _AsyncUsageStream:
     """Keep the provider stream closable while observing its usage chunks."""
 
@@ -506,19 +558,21 @@ class _AgentRequestCancelled(InterruptedError, PraisonAIError):
     """An Agent turn stopped while waiting to submit a provider request."""
 
 
-def _guard_stream_with_cancel_token(stream, cancel_token):
+def _guard_stream_with_cancel_token(stream, cancel_token, bound_token=None):
     """Wrap a provider stream so a read stops promptly when ``cancel_token`` fires."""
-    if cancel_token is None:
+    if cancel_token is None or getattr(stream, "_cancel_guard_token", None) is cancel_token:
         return stream
     from ..utils.turn_limit import LimitedStream
-    if isinstance(stream, LimitedStream):
+    if isinstance(stream, LimitedStream) and bound_token is cancel_token:
         return stream
 
     def check():
         if getattr(cancel_token, "is_set", lambda: False)():
             raise _AgentRequestCancelled(getattr(cancel_token, "reason", None) or "user")
 
-    return LimitedStream(check, stream)
+    guarded = LimitedStream(check, stream, stable_context=True)
+    guarded._cancel_guard_token = cancel_token
+    return guarded
 
 
 def _sdk_retry_delay(error, attempt) -> Optional[float]:
@@ -2443,22 +2497,8 @@ Respond with ONLY a valid JSON tool call in this format:
         return supported
 
     def _track_stream_usage(self, stream):
-        """Yield the stream's chunks, then track the last usage seen (F-08)."""
-        usage_chunk = None
-        replied = False
-        try:
-            for chunk in stream:
-                if getattr(chunk, "usage", None):
-                    usage_chunk = chunk
-                replied = replied or _has_reply(chunk)
-                yield chunk
-            _check_was_stream(stream, replied)
-        except BaseException:
-            # A read failure or GeneratorExit leaves the provider unconsumed.
-            self._close_sync_stream(stream)
-            raise
-        if usage_chunk is not None:
-            self._track_token_usage(usage_chunk, self._response_model_for_tracking(usage_chunk))
+        """Track the last usage chunk while keeping the provider stream reachable."""
+        return _SyncUsageStream(stream, self)
 
     @around_completion
     async def _acompletion_with_retry(self, **completion_params):
@@ -5717,6 +5757,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             )
                         ),
                         cancel_token,
+                        self._bound_cancel_token(),
                     )
                     
                     # Wrap the iteration with additional error handling for LiteLLM JSON parsing errors
@@ -9115,7 +9156,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         response_stream = None
         try:
             response_stream = request.stream(submit, self._close_sync_stream) if request is not None else submit(**params)
-            response_stream = _guard_stream_with_cancel_token(response_stream, cancel_token)
+            response_stream = _guard_stream_with_cancel_token(
+                response_stream, cancel_token, self._bound_cancel_token()
+            )
             for event in response_stream:
                 delta_text = self._apply_responses_stream_event(event, state, stream_callback, _emit)
                 if delta_text:

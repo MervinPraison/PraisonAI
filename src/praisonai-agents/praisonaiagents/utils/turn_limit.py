@@ -190,14 +190,25 @@ async def wait_for(coroutine, timeout):
 class _Reader:
     """The daemon thread that reads one synchronous stream, a chunk each time it is asked."""
 
-    def __init__(self, stream):
+    def __init__(self, stream, stable_context=False):
         self.stream, self.reading, self.closed = stream, False, False
+        self.stable_context, self._context = stable_context, None
         self._asks, self._answers = queue.SimpleQueue(), queue.SimpleQueue()
         threading.Thread(target=self._work, daemon=True, name="turn-step").start()
+
+    def _close_stream(self):
+        if self._context is not None:
+            self._context.run(_close, self.stream)
+        else:
+            _close(self.stream)
 
     def _work(self):
         chunks, last = None, False
         while not last and (context := self._asks.get()) is not None:
+            if self.stable_context:
+                if self._context is None:
+                    self._context = context
+                context = self._context
             try:
                 if chunks is None:
                     chunks = context.run(iter, self.stream)
@@ -208,7 +219,7 @@ class _Reader:
             self.reading = False
             self._answers.put(answer)
             if self.closed:
-                _close(self.stream)
+                self._close_stream()
                 return
 
     def next(self, check):
@@ -227,14 +238,15 @@ class _Reader:
         if self.reading:
             _unblock_read(self.stream)
         else:
-            _close(self.stream)
+            self._close_stream()
 
 
 class LimitedStream:
-    """A provider stream whose every read obeys ``check``."""
+    """A stream whose every read obeys ``check``."""
 
-    def __init__(self, check, stream):
+    def __init__(self, check, stream, *, stable_context=False):
         self._check, self._stream = check, stream
+        self._stable_context = stable_context
         self._it = self._reader = None
         self._ended = False
 
@@ -247,7 +259,7 @@ class LimitedStream:
         try:
             self._check()
             if self._reader is None:
-                self._reader = _Reader(self._stream)
+                self._reader = _Reader(self._stream, stable_context=self._stable_context)
             chunk, error = self._reader.next(self._check)
             self._check()  # a read that ended after the limit is the limit
             if error is not None:
