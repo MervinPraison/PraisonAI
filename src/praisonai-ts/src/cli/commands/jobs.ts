@@ -346,12 +346,7 @@ async function handleProcess(args: string[], options: Record<string, unknown>, i
       console.log(`  Result: ${result}`);
     }
   } catch (error: any) {
-    if (isJson) {
-      console.log(JSON.stringify({ success: false, error: error.message }));
-    } else {
-      console.error(`Error: ${error.message}`);
-    }
-    process.exit(1);
+    fail(error.message, isJson);
   }
 }
 

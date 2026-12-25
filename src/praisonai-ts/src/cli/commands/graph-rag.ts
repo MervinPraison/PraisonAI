@@ -5,6 +5,7 @@
 import { outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
 import { exitMissingArg, handleCommandError } from '../output/errors';
+import { printCommandHelp, printInfo } from '../output/help';
 import { cliPath, readJson, updateJson } from '../runtime/local-store';
 import { GraphRAG, GraphStore, type GraphData } from '../../knowledge/graph-rag';
 
@@ -127,16 +128,8 @@ await agent.chat('What does TypeScript extend?');
 `
   };
 
-  if (outputFormat === 'json') {
-    outputJson(formatSuccess(info));
-  } else {
-    await pretty.heading('Graph RAG');
-    await pretty.plain(info.description);
-    await pretty.newline();
-    await pretty.plain('Capabilities:');
-    for (const cap of info.capabilities) {
-      await pretty.plain(`  • ${cap}`);
-    }
+  await printInfo(outputFormat, info, 'Graph RAG');
+  if (outputFormat !== 'json') {
     await pretty.newline();
     await pretty.dim('In a program:');
     await pretty.plain(info.sdkUsage);
@@ -157,15 +150,5 @@ async function showHelp(outputFormat: string): Promise<void> {
     ]
   };
 
-  if (outputFormat === 'json') {
-    outputJson(formatSuccess(help));
-  } else {
-    await pretty.heading('Graph RAG Command');
-    await pretty.plain(help.description);
-    await pretty.newline();
-    await pretty.plain('Subcommands:');
-    for (const cmd of help.subcommands) {
-      await pretty.plain(`  ${cmd.name.padEnd(24)} ${cmd.description}`);
-    }
-  }
+  await printCommandHelp(outputFormat, help, { heading: 'Graph RAG Command', width: 24 });
 }

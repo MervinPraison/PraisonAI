@@ -6,10 +6,9 @@ import { Agent } from '../../agent';
 import * as fs from 'fs';
 import { parseYamlDocument } from '../../workflows/yaml-parser';
 import { resolveConfig } from '../config/resolve';
-import { printSuccess, printError, outputJson, formatSuccess, formatError } from '../output/json';
+import { printSuccess, outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
-import { EXIT_CODES } from '../spec/cli-spec';
-import { ERROR_CODES, normalizeError } from '../output/errors';
+import { exitMissingArg, exitWithNormalizedError } from '../output/errors';
 import { openExtras, type AgentExtras, type ExtrasOptions } from '../runtime/agent-extras';
 import { openConversation } from '../runtime/conversation';
 
@@ -54,18 +53,13 @@ function readAgentFile(file: string) {
 
 export async function execute(args: string[], options: RunOptions): Promise<void> {
   const task = args.join(' ');
+  const outputFormat = options.json ? 'json' : (options.output || 'pretty');
   
   if (!task) {
-    if (options.json || options.output === 'json') {
-      printError(ERROR_CODES.MISSING_ARG, 'Please provide a task');
-    } else {
-      await pretty.error('Please provide a task');
-    }
-    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
+    return exitMissingArg(outputFormat, 'Please provide a task');
   }
 
   const startTime = Date.now();
-  const outputFormat = options.json ? 'json' : (options.output || 'pretty');
 
   let verbose = options.verbose;
   let extras: AgentExtras | undefined;
@@ -123,17 +117,6 @@ export async function execute(args: string[], options: RunOptions): Promise<void
     await extras?.close();
   } catch (error) {
     await extras?.close();
-    const cliError = normalizeError(error);
-    
-    if (outputFormat === 'json') {
-      outputJson(formatError(cliError.code, cliError.message, cliError.details));
-    } else {
-      await pretty.error(cliError.message);
-      if (verbose && error instanceof Error && error.stack) {
-        await pretty.dim(error.stack);
-      }
-    }
-    
-    process.exit(cliError.exitCode);
+    await exitWithNormalizedError(outputFormat, error, { verbose });
   }
 }

@@ -218,6 +218,7 @@ class Mem0Adapter:
             ScopeRequiredError: If no scope identifier is provided
         """
         self._check_scope(user_id, agent_id, run_id, "search")
+        kwargs.pop("hybrid", None)  # mem0 refuses it; RAG does the hybrid ordering
         
         try:
             raw_results = self._safe_mem0_search(

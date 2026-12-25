@@ -4,6 +4,7 @@
  */
 
 import { RepoMap, createRepoMap, getRepoTree } from '../features/repo-map';
+import { fail } from '../output/errors';
 import { printPlainHelp } from '../output/help';
 
 export async function execute(args: string[], options: Record<string, unknown>): Promise<void> {
@@ -54,12 +55,7 @@ async function handleTree(args: string[], options: Record<string, unknown>, isJs
       console.log(result.summary);
     }
   } catch (error: any) {
-    if (isJson) {
-      console.log(JSON.stringify({ success: false, error: error.message }));
-    } else {
-      console.error(`Error: ${error.message}`);
-    }
-    process.exit(1);
+    fail(error.message, isJson);
   }
 }
 
@@ -104,12 +100,7 @@ async function handleSymbols(args: string[], options: Record<string, unknown>, i
       }
     }
   } catch (error: any) {
-    if (isJson) {
-      console.log(JSON.stringify({ success: false, error: error.message }));
-    } else {
-      console.error(`Error: ${error.message}`);
-    }
-    process.exit(1);
+    fail(error.message, isJson);
   }
 }
 
