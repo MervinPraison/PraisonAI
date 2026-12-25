@@ -6364,10 +6364,13 @@ Answer:"""
             # Return the potentially modified result
             if guardrail_result.result and hasattr(guardrail_result.result, 'raw'):
                 approved = guardrail_result.result.raw
-            elif guardrail_result.result is not None:
-                approved = str(guardrail_result.result)
-            else:
+            elif isinstance(guardrail_result.result, str):
+                approved = guardrail_result.result
+            elif guardrail_result.result is None:
                 approved = response_text
+            else:
+                kind = type(guardrail_result.result).__name__
+                return False, None, f"Guardrail returned {kind}, expected text or a TaskOutput"
             outcome["answered"] = bool(response_text)
             if approved == "" and response_text:
                 # A task tells this answer from a model that returned nothing.

@@ -322,22 +322,31 @@ def _call_handler(handler: Callable, context: Any) -> Any:
     return result
 
 
-def _check_step_guardrail(guardrail: Callable, output: Any) -> Tuple[bool, Any]:
-    """Run a step guardrail and return ``(is_valid, feedback)``.
+def _check_step_guardrail(step: Any, output: Any) -> Tuple[bool, Any, Optional[str]]:
+    """Run a step's guardrail and return ``(is_valid, output, feedback)``.
 
-    Besides the ``(bool, feedback)`` tuple, a guardrail may return a
-    ``GuardrailResult`` or raise ``GuardrailRetry``, as it can for an Agent or
-    a Task. Both are rejections here too, not guardrail errors.
+    ``Task._process_guardrail`` reads the verdict, so a step guardrail follows
+    the rules of a Task guardrail. ``output`` is the guardrail's replacement
+    when it passed one on.
     """
-    from ..guardrails import GuardrailResult, GuardrailRetry
-
-    try:
-        result = guardrail(StepResult(output=output))
-    except GuardrailRetry as e:
-        return False, e.feedback
-    if isinstance(result, GuardrailResult):
-        return result.success, (result.result if result.success else result.error)
-    return result
+    guardrail = getattr(step, "guardrails", None) or getattr(step, "guardrail", None)
+    if not guardrail or not output:
+        return True, output, None
+    if callable(guardrail):
+        step._guardrail_fn = guardrail  # may have been set after the step was built
+    checked = StepResult(output=output)
+    text = checked.raw
+    verdict = step._process_guardrail(checked)
+    if not verdict.success:
+        return False, output, verdict.error or "Guardrail validation failed"
+    value = verdict.result
+    # A guardrail may hand back the StepResult it got, or a TaskOutput.
+    value = value.output if isinstance(value, StepResult) else getattr(value, "raw", value)
+    if value is None or (isinstance(value, str) and value == text):
+        return True, output, None
+    if isinstance(value, str) and _step_output_schema(step)[0]:
+        value = _parse_json_output(value, step.name)
+    return True, value, None
 
 
 def _step_output_schema(step: Any) -> Tuple[Any, Any]:
@@ -349,8 +358,15 @@ def _step_output_schema(step: Any) -> Tuple[Any, Any]:
 
 def _step_output_text(step: Any, output: Any) -> str:
     """Keep plain-text output and serialize structured output as JSON."""
-    if isinstance(output, str) or not any(_step_output_schema(step)):
+    if not any(_step_output_schema(step)):
         return str(output)
+    return _output_text(output)
+
+
+def _output_text(output: Any) -> str:
+    """Text of a step output; structured output becomes JSON."""
+    if isinstance(output, str):
+        return output
     from pydantic import BaseModel
 
     if isinstance(output, BaseModel):
@@ -657,6 +673,14 @@ class StepResult:
     stop_workflow: bool = False  # If True, stop the entire workflow early
     variables: Dict[str, Any] = field(default_factory=dict)  # Variables to add/update
     skipped: bool = False  # Completion observer outcome when no handler ran
+
+    @property
+    def raw(self) -> str:
+        """Output as text, the name a guardrail for an Agent or a Task reads."""
+        try:
+            return _output_text(self.output)
+        except (TypeError, ValueError):  # not JSON, such as a dict with tuple keys
+            return str(self.output)
 
 # Aliases for backward compatibility
 StepInput = WorkflowContext
@@ -2610,21 +2634,16 @@ class AgentFlow:
                     
                     self._notify_step_error(step, e)
                 
-                # Check guardrail if present (guardrails is canonical, guardrail is deprecated)
-                guardrail = getattr(step, 'guardrails', None) or getattr(step, 'guardrail', None)
-                if guardrail and output and not step_error:
-                    try:
-                        is_valid, feedback = _check_step_guardrail(guardrail, output)
-                        if not is_valid:
-                            validation_feedback = str(feedback)
-                            guardrail_failed = True
-                            retry_count += 1
-                            if verbose:
-                                print(f"⚠️ {step.name} failed validation (attempt {retry_count}/{max_retries}): {feedback}")
-                            continue  # Retry
-                        guardrail_failed = False
-                    except Exception as e:
-                        logger.error(f"Guardrail failed for {step.name}: {e}")
+                # Check guardrail if present
+                if output and not step_error:
+                    is_valid, output, feedback = _check_step_guardrail(step, output)
+                    guardrail_failed = not is_valid
+                    if not is_valid:
+                        validation_feedback = feedback
+                        retry_count += 1
+                        if verbose:
+                            print(f"⚠️ {step.name} failed validation (attempt {retry_count}/{max_retries}): {feedback}")
+                        continue  # Retry
                 
                 # Success - break out of retry loop
                 break
@@ -3940,25 +3959,18 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                     continue
                 break
 
-            # Guardrail check (guardrails canonical, guardrail deprecated)
-            guardrail = getattr(step, 'guardrails', None) or getattr(step, 'guardrail', None)
-            if guardrail and output and not step_error:
-                try:
-                    is_valid, feedback = _check_step_guardrail(guardrail, output)
-                    if not is_valid:
-                        validation_feedback = str(feedback)
-                        retry_count += 1
-                        if verbose:
-                            print(f"⚠️ {step.name} failed validation (attempt {retry_count}/{max_retries}): {feedback}")
-                        if retry_count <= max_retries:
-                            continue
-                        # A guardrail that never validated after exhausting retries
-                        # is a failure too, even without an exception. Surface it
-                        # so on_error flow control and status match _run_impl.
-                        guardrail_failed = True
-                        break
-                except Exception as e:
-                    logger.error(f"Guardrail failed for {step.name}: {e}")
+            if output:
+                is_valid, output, feedback = _check_step_guardrail(step, output)
+                # A guardrail that never validated after exhausting retries
+                # is a failure too, even without an exception. Surface it
+                # so on_error flow control and status match _run_impl.
+                guardrail_failed = not is_valid
+                if not is_valid:
+                    validation_feedback = feedback
+                    retry_count += 1
+                    if verbose:
+                        print(f"⚠️ {step.name} failed validation (attempt {retry_count}/{max_retries}): {feedback}")
+                    continue  # Retry
 
             break
 
@@ -6867,6 +6879,21 @@ class WorkflowManager:
 
         return action
 
+    @staticmethod
+    def _handler_outcome(step: Task, result: Any, context: "WorkflowContext",
+                         all_variables: Dict[str, Any]) -> Dict[str, Any]:
+        """Step-result dict for what a handler returned, once its guardrail has seen it."""
+        output, stop = str(result), False
+        if isinstance(result, StepResult):
+            output, stop = result.output, result.stop_workflow
+            all_variables.update(result.variables or {})
+        is_valid, output, feedback = _check_step_guardrail(step, output)
+        if not is_valid:
+            context.variables["validation_feedback"] = feedback
+            return {"success": False, "output": None, "stop": False,
+                    "error": f"guardrail validation failed: {feedback}"}
+        return {"success": True, "output": output, "stop": stop, "error": None}
+
     def _finalize_step_result(
         self,
         step: Task,
@@ -6960,25 +6987,12 @@ class WorkflowManager:
         # If step has a custom handler function
         if step.handler:
             try:
-                result = _call_handler(step.handler, context)
-                # Handle StepResult
-                if isinstance(result, StepResult):
-                    # Update variables from result
-                    if result.variables:
-                        all_variables.update(result.variables)
-                    return {
-                        "success": True,
-                        "output": result.output,
-                        "stop": result.stop_workflow,  # Early termination flag
-                        "error": None
-                    }
-                else:
-                    return {
-                        "success": True,
-                        "output": str(result),
-                        "stop": False,
-                        "error": None
-                    }
+                for _ in range(step.max_retries + 1):
+                    result = _call_handler(step.handler, context)
+                    outcome = self._handler_outcome(step, result, context, all_variables)
+                    if outcome["success"]:
+                        break
+                return outcome
             except Exception as e:
                 return {
                     "success": False,
@@ -7030,11 +7044,16 @@ class WorkflowManager:
         step_success = False
         output = None
         error = None
+        prompt = action
         
         while retries <= step.max_retries and not step_success:
             try:
-                output = step_executor(action)
-                step_success = True
+                output = step_executor(prompt)
+                step_success, output, feedback = _check_step_guardrail(step, output)
+                if not step_success:
+                    output = None
+                    prompt = f"{action}\n\nPrevious attempt feedback: {feedback}"
+                    raise ValueError(f"guardrail validation failed: {feedback}")
             except InterruptedError as e:  # out of time or cancelled: its tools may have run
                 error = str(e)
                 break
@@ -7167,26 +7186,16 @@ class WorkflowManager:
         # If step has a custom handler function
         if step.handler:
             try:
-                result = step.handler(context)
-                if asyncio.iscoroutine(result):
-                    result = await result
-                # Handle StepResult
-                if isinstance(result, StepResult):
-                    if result.variables:
-                        all_variables.update(result.variables)
-                    return {
-                        "success": True,
-                        "output": result.output,
-                        "stop": result.stop_workflow,
-                        "error": None
-                    }
-                else:
-                    return {
-                        "success": True,
-                        "output": str(result),
-                        "stop": False,
-                        "error": None
-                    }
+                for _ in range(step.max_retries + 1):
+                    result = step.handler(context)
+                    if asyncio.iscoroutine(result):
+                        result = await result
+                    outcome = await asyncio.to_thread(
+                        self._handler_outcome, step, result, context, all_variables
+                    )
+                    if outcome["success"]:
+                        break
+                return outcome
             except Exception as e:
                 return {
                     "success": False,
@@ -7244,16 +7253,23 @@ class WorkflowManager:
         step_success = False
         output = None
         error = None
+        prompt = action
 
         while retries <= step.max_retries and not step_success:
             try:
                 if asyncio.iscoroutinefunction(step_executor):
-                    output = await step_executor(action)
+                    output = await step_executor(prompt)
                 else:
-                    output = step_executor(action)
+                    output = step_executor(prompt)
                     if asyncio.iscoroutine(output):
                         output = await output
-                step_success = True
+                step_success, output, feedback = await asyncio.to_thread(
+                    _check_step_guardrail, step, output
+                )
+                if not step_success:
+                    output = None
+                    prompt = f"{action}\n\nPrevious attempt feedback: {feedback}"
+                    raise ValueError(f"guardrail validation failed: {feedback}")
             except InterruptedError as e:  # out of time or cancelled: its tools may have run
                 error = str(e)
                 break

@@ -7,27 +7,31 @@ following the same pattern as CrewAI for consistency.
 
 from typing import Any, Tuple, Union
 from pydantic import BaseModel, Field
-from ..output.models import TaskOutput
+from .retry import GuardrailRetry
 
 
 class GuardrailResult(BaseModel):
     """Result of a guardrail validation."""
     
     success: bool = Field(description="Whether the guardrail check passed")
-    result: Union[str, TaskOutput, None] = Field(description="The result if modified, or None if unchanged")
+    # Agents and tasks take text or a TaskOutput; a workflow step can also take structured output.
+    result: Any = Field(description="The result if modified, or None if unchanged")
     error: str = Field(default="", description="Error message if validation failed")
     
     @classmethod
-    def from_tuple(cls, result: Tuple[bool, Any]) -> "GuardrailResult":
-        """Create a GuardrailResult from a tuple returned by a guardrail function.
+    def from_tuple(cls, result: Union[bool, GuardrailRetry, Tuple[bool, Any]]) -> "GuardrailResult":
+        """Create a GuardrailResult from what a guardrail function returned.
         
         Args:
-            result: Tuple of (success, result_or_error)
+            result: Tuple of (success, result_or_error), just the bool, or a
+                returned (not raised) GuardrailRetry
             
         Returns:
             GuardrailResult: The structured result
         """
-        success, data = result
+        if isinstance(result, GuardrailRetry):
+            result = (False, result.feedback)
+        success, data = (result, None) if isinstance(result, bool) else result
         
         if success:
             return cls(
