@@ -136,7 +136,7 @@ class ChatCommandMixin:
 
         async def _help(msg):
             extra = {
-                name: info.get("description", "")
+                name: info.description
                 for name, info in self._command_info.items()
                 if name not in builtins
             }

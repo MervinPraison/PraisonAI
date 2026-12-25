@@ -96,3 +96,12 @@ def test_builtin_commands(platform, monkeypatch):
     if platform != "linear":
         assert run("stop").startswith("✅ Current task cancelled.")
         assert calls[-1] == ("stop", user)
+
+
+@pytest.mark.parametrize("platform", ["linear", "local", "signal", "whatsapp"])
+def test_help_lists_a_custom_command(platform):
+    bot = _adapter(platform)
+    bot.register_command("ping", lambda msg: None, description="Answer pong")
+    reply = asyncio.run(bot._command_handlers["help"](SimpleNamespace(sender=None)))
+    assert "/ping - Answer pong" in reply
+    assert reply.count("/status") == 1
