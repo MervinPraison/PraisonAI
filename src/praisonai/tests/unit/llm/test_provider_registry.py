@@ -446,6 +446,12 @@ class TestParseModelString:
         assert result["provider_id"] == "openai"
         assert result["model_id"] == "o1-preview"
     
+    @pytest.mark.parametrize("model", ["o3-mini", "o4-mini", "chatgpt-4o-latest"])
+    def test_parse_other_openai_families(self, model):
+        from praisonai.llm.registry import parse_model_string
+
+        assert parse_model_string(model) == {"provider_id": "openai", "model_id": model}
+
     def test_parse_unknown_model_defaults_to_openai(self):
         """Unknown bare models must use provider/model form."""
         from praisonai.llm.registry import parse_model_string
