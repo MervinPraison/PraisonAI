@@ -169,12 +169,17 @@ function buildCiFixComment({ headSha, failedChecks, failureSummaries }) {
   }
 
   // A suite-level ##[error] line is not a test id pytest can run, but it names the
-  // directory of the suite. Failures are listed last first, so it precedes its tests.
-  const listed = failureSummaries.flatMap((s) => s.failures);
-  const exampleIndex = listed.findIndex((f) => f.testId.startsWith('tests/'));
-  const exampleTest = listed[exampleIndex]?.testId;
-  const suiteDir = listed.slice(0, Math.max(exampleIndex, 0)).reverse()
-    .map((f) => f.testId.match(/(\S+)\/tests\/ failed$/)?.[1]).find(Boolean);
+  // directory of the suite. A job lists its failures last first, so it precedes its tests.
+  let exampleTest;
+  let suiteDir;
+  for (const { failures } of failureSummaries) {
+    const index = failures.findIndex((f) => f.testId.startsWith('tests/'));
+    if (index < 0) continue;
+    exampleTest = failures[index].testId;
+    suiteDir = failures.slice(0, index).reverse()
+      .map((f) => f.testId.match(/(\S+)\/tests\/ failed$/)?.[1]).find(Boolean);
+    break;
+  }
   parts.push(
     '',
     '## Critical review first',

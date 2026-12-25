@@ -70,6 +70,20 @@ assert(
   packagesComment.includes('`cd src/praisonai-deploy && pytest tests/test_docker.py::test_build -q`')
 );
 
+// A suite that failed without a test id says nothing about the next job's tests.
+const twoJobsComment = ciFix.buildCiFixComment({
+  headSha: 'dfb81bb0ae7f36bf8d66d8f45053464c18c005a3',
+  failedChecks: [{ name: 'test-core (packages)' }, { name: 'test-core (root)' }],
+  failureSummaries: [
+    { jobName: 'test-core (packages)', failures: packagesFailures.filter((f) => !f.testId.startsWith('tests/')) },
+    { jobName: 'test-core (root)', failures: [{ testId: 'tests/unit/test_a.py::test_b', error: 'x' }] },
+  ],
+});
+assert(
+  'suggested command does not borrow the directory of another job',
+  twoJobsComment.includes('`pytest tests/unit/test_a.py::test_b -q`')
+);
+
 const headSha = 'dfb81bb0ae7f36bf8d66d8f45053464c18c005a3';
 const commentsWithFix = [
   {
