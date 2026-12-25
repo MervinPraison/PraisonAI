@@ -54,10 +54,13 @@ _turn_loop_guard = contextvars.ContextVar("praisonai_turn_loop_guard", default=N
 _turn_counters = contextvars.ContextVar("praisonai_turn_counters", default=())
 
 # Retrieved context handed to one chat_with_context() turn, bound to its owning
-# agent: ``(owner, context_text)``. It is injected into that turn's model prompt
-# only and never stored in chat history; the owner takes it once, so a nested
-# agent invoked from a guardrail or tool cannot inherit or consume it.
+# agent: ``(owner, text, preformatted)``. It is injected into that turn's model
+# prompt only and never stored in chat history; the owner takes it once, so a
+# nested agent invoked from a guardrail or tool cannot inherit or consume it.
 _turn_context_pack = contextvars.ContextVar("praisonai_turn_context", default=None)
+# Set when a guardrail blocked or removed the supplied context for this turn, so
+# chat_with_context() does not append sources for context the model never saw.
+_turn_context_suppressed = contextvars.ContextVar("praisonai_turn_context_suppressed", default=None)
 
 
 @contextlib.contextmanager
@@ -1010,27 +1013,47 @@ class ChatMixin:
             logger.debug("Memory prefetch failed; continuing without recalled context: %s", exc)
             return ""
 
-    def _pending_turn_context(self) -> Optional[str]:
-        """Return this agent's pending chat_with_context pack, without consuming it."""
+    def _pending_turn_context(self):
+        """Return this agent's pending chat_with_context entry, without consuming it."""
         entry = _turn_context_pack.get()
         if entry is not None and entry[0] is self:
-            return entry[1]
+            return entry
         return None
 
-    def _consume_turn_context(self) -> Optional[str]:
-        """Take this agent's pending chat_with_context pack once; nested agents see none."""
-        entry = _turn_context_pack.get()
-        if entry is not None and entry[0] is self:
+    def _consume_turn_context(self):
+        """Take this agent's pending chat_with_context entry once; nested agents see none."""
+        entry = self._pending_turn_context()
+        if entry is not None:
             _turn_context_pack.set(None)
-            return entry[1]
-        return None
+        return entry
+
+    def _apply_turn_context(self, llm_prompt: Any, entry) -> Any:
+        """Inject a pending context entry (raw or guardrail-sanitized suffix)."""
+        text, formatted = entry[1], entry[2]
+        if not text:
+            return llm_prompt
+        if formatted:
+            if not isinstance(llm_prompt, list):
+                return f"{llm_prompt}{text}"
+            return self._append_context_block(llm_prompt, text.lstrip("\n"))
+        return self._inject_knowledge_context(llm_prompt, text)
 
     def _delegated_prompt(self, prompt: Any) -> tuple:
         """Return ``(prompt_for_delegate, history_prompt)`` with pending context injected."""
-        context = self._consume_turn_context()
-        if context:
-            return self._inject_knowledge_context(prompt, context), prompt
+        entry = self._consume_turn_context()
+        if entry is not None:
+            return self._apply_turn_context(prompt, entry), prompt
         return prompt, prompt
+
+    def _append_context_block(self, llm_prompt: Any, block: str) -> Any:
+        if not isinstance(llm_prompt, list):
+            return f"{llm_prompt}\n\n{block}"
+        parts = list(llm_prompt)
+        for i in range(len(parts) - 1, -1, -1):
+            if isinstance(parts[i], dict) and parts[i].get("type") == "text":
+                parts[i] = dict(parts[i], text=f"{parts[i].get('text', '')}\n\n{block}")
+                return parts
+        return [*parts, {"type": "text", "text": block}]
 
     def _inject_knowledge_context(self, llm_prompt: Any, context: str) -> Any:
         """Append a retrieved context block to a string or multimodal prompt."""
@@ -1042,14 +1065,53 @@ class ChatMixin:
             block = template.format(context=context)
         except (KeyError, IndexError, ValueError):  # other braces in it, such as JSON
             block = template.replace("{context}", context)
-        if not isinstance(llm_prompt, list):
-            return f"{llm_prompt}\n\n{block}"
-        parts = list(llm_prompt)
-        for i in range(len(parts) - 1, -1, -1):
-            if isinstance(parts[i], dict) and parts[i].get("type") == "text":
-                parts[i] = dict(parts[i], text=f"{parts[i].get('text', '')}\n\n{block}")
-                return parts
-        return [*parts, {"type": "text", "text": block}]
+        return self._append_context_block(llm_prompt, block)
+
+    def _apply_guardrail_result(self, prompt: Any, guarded_prompt: Any) -> Any:
+        """Resolve guardrail validation into the turn's visible history prompt.
+
+        The combined prompt (question + retrieved context) is what the guardrail
+        checks. When it passes unchanged, keep the original question and leave
+        the pending context for the model/backend only. When it rewrites the
+        combined text, strip the retrieved context back out of history while
+        keeping the sanitized context for this turn; when it drops the context
+        entirely, consume it so _add_knowledge_context cannot re-inject it.
+        """
+        entry = self._pending_turn_context()
+        if entry is None:
+            return guarded_prompt
+        candidate = self._apply_turn_context(prompt, entry)
+        if not isinstance(guarded_prompt, str) or not isinstance(prompt, str):
+            return prompt if not isinstance(guarded_prompt, str) else guarded_prompt
+        if guarded_prompt == candidate:
+            return prompt
+        self._consume_turn_context()
+        if guarded_prompt == prompt:
+            _turn_context_suppressed.set((self, True))
+            return prompt
+        history_prompt = prompt
+        if not guarded_prompt.startswith(history_prompt):
+            fn = getattr(self, "_guardrail_fn", None)
+            validate = getattr(fn, "validate_input", None)
+            if callable(validate):
+                try:
+                    binder = getattr(self, "_bind_model_middleware", None)
+                    with (binder() if callable(binder) else contextlib.nullcontext()):
+                        ok, sanitized = validate(prompt, agent_name=getattr(self, "name", None))
+                    if ok and isinstance(sanitized, str):
+                        history_prompt = sanitized
+                except Exception:
+                    pass
+        if guarded_prompt.startswith(history_prompt):
+            suffix = guarded_prompt[len(history_prompt):]
+            if suffix.strip():
+                # The guardrail already formatted/redacted the context block;
+                # reuse its suffix verbatim for this turn only.
+                _turn_context_pack.set((self, suffix, True))
+            else:
+                _turn_context_suppressed.set((self, True))
+            return history_prompt
+        return guarded_prompt
 
     def _add_knowledge_context(self, prompt: Any, llm_prompt: Any, *, force: bool = False, skip: bool = False) -> Any:
         """Return ``llm_prompt`` plus the knowledge the retrieval policy asks for.
@@ -1060,9 +1122,7 @@ class ChatMixin:
         """
         turn_context = self._consume_turn_context()
         if turn_context is not None:
-            if not turn_context:
-                return llm_prompt
-            return self._inject_knowledge_context(llm_prompt, turn_context)
+            return self._apply_turn_context(llm_prompt, turn_context)
         if not self._knowledge_sources and self.knowledge is None:
             return llm_prompt
         self._ensure_knowledge_processed()
@@ -5376,12 +5436,12 @@ class ChatMixin:
         if hasattr(self, '_validate_input_with_guardrail'):
             _in_ok, _in_prompt, _in_err = self._validate_input_with_guardrail(prompt)
             if not _in_ok:
+                if self._pending_turn_context() is not None:
+                    _turn_context_suppressed.set((self, True))
                 logger.warning(f"Agent {self.name}: input blocked by guardrail: {_in_err}")
                 self._last_guardrail_error = _in_err
                 return self._guardrail_blocked_message(_in_err)
-            if _in_prompt != prompt:
-                self._consume_turn_context()
-            prompt = _in_prompt
+            prompt = self._apply_guardrail_result(prompt, _in_prompt)
 
         # Check if external managed backend is configured
         if hasattr(self, 'backend') and self.backend is not None:
@@ -6266,7 +6326,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         if not hasattr(self, "_validate_input_with_guardrail"):
             return True, prompt
         guard = self._guardrail_fn
-        pending_context = self._pending_turn_context()
         if (
             guard is None
             or not hasattr(guard, "validate_input")
@@ -6278,9 +6337,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 self._validate_input_with_guardrail, prompt
             )
         if allowed:
-            if pending_context is not None and guarded_prompt != prompt:
-                self._consume_turn_context()
-            return True, guarded_prompt
+            return True, self._apply_guardrail_result(prompt, guarded_prompt)
         logger.warning("Agent %s: input blocked by guardrail: %s", self.name, error)
         self._last_guardrail_error = error
         return False, self._guardrail_blocked_message(error)

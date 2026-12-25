@@ -212,7 +212,7 @@ def test_managed_backend_async_gets_pending_context(stub):
     from praisonaiagents.agent.chat_mixin import _turn_context_pack
 
     agent, backend = _managed_agent()
-    token = _turn_context_pack.set((agent, "MANAGED-ASYNC-CTX"))
+    token = _turn_context_pack.set((agent, "MANAGED-ASYNC-CTX", False))
     try:
         result = asyncio.run(agent.achat("question"))
     finally:
@@ -248,7 +248,7 @@ def test_cli_backend_gets_context_and_keeps_history_prompt(stub, mode):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)
         agent = Agent(instructions="one word", cli_backend=cli)
-    token = _turn_context_pack.set((agent, "CLI-CTX"))
+    token = _turn_context_pack.set((agent, "CLI-CTX", False))
     try:
         if mode == "chat":
             result = agent.chat("question")
@@ -279,9 +279,9 @@ def test_input_guardrail_sees_and_blocks_retrieved_context(stub):
             )
 
     agent = _agent("openai_client", stub, guardrails=Guardrail())
-    result = agent.chat_with_context("question", _pack("SECRET-CONTEXT"))
+    result = agent.chat_with_context("question", _pack("SECRET-CONTEXT", citation=True))
 
-    assert "safety guardrail" in result
+    assert "safety guardrail" in result and "Sources:" not in result
     assert agent._last_guardrail_error == "blocked by policy"
     assert seen and "question" in seen[0] and "SECRET-CONTEXT" in seen[0]
     assert REQUESTS == []
@@ -363,3 +363,97 @@ def test_auto_rag_trims_citations_to_retained_chunks():
     assert "[a.pdf]" in trimmed.context and "[b.pdf]" not in trimmed.context
     assert [c.source for c in trimmed.citations] == ["a.pdf"]
     assert len(pack.citations) == 2 and "[b.pdf]" in pack.context
+
+
+def test_guardrail_redaction_keeps_retrieved_text_out_of_history(stub):
+    from tests.unit.contract.test_chat_path_contract import REQUESTS, _agent
+
+    class Guardrail:
+        def validate_input(self, content, **kwargs):
+            return True, content.replace("SECRET", "[REDACTED]")
+
+    agent = _agent("openai_client", stub, guardrails=Guardrail())
+    agent.chat_with_context("my SECRET question", _pack("RETRIEVED-SECRET-TAIL"))
+
+    sent = str(REQUESTS[0][1])
+    assert "SECRET" not in sent and "[REDACTED]" in sent
+    history = str(agent.chat_history)
+    assert "RETRIEVED-" not in history and "retrieved_context" not in history
+    assert [m["content"] for m in agent.chat_history if m["role"] == "user"] == [
+        "my [REDACTED] question"
+    ]
+
+    REQUESTS.clear()
+    agent.chat("next question")
+    assert all("RETRIEVED-SECRET-TAIL" not in str(req) for _, req in REQUESTS)
+
+
+def test_guardrail_redaction_keeps_delegated_history_clean(stub):
+    import asyncio
+    from praisonaiagents import Agent
+
+    class Guardrail:
+        def validate_input(self, content, **kwargs):
+            return True, content.replace("SECRET", "[REDACTED]")
+
+    class Backend:
+        def __init__(self):
+            self.calls = []
+
+        async def execute(self, prompt, **kwargs):
+            self.calls.append(prompt)
+            return "backend-ok"
+
+    backend = Backend()
+    agent = Agent(
+        name="managed", instructions="x", backend=backend, guardrails=Guardrail()
+    )
+    assert (
+        agent.chat_with_context("question", _pack("RETRIEVED-SECRET-TEXT"))
+        == "backend-ok"
+    )
+    assert "RETRIEVED-[REDACTED]-TEXT" in backend.calls[0]
+    assert "RETRIEVED-" not in str(agent.chat_history)
+    assert [m["content"] for m in agent.chat_history if m["role"] == "user"] == [
+        "question"
+    ]
+
+    agent2 = Agent(
+        name="managed2", instructions="x", backend=Backend(), guardrails=Guardrail()
+    )
+    assert asyncio.run(agent2.achat("question")) == "backend-ok"
+
+
+def test_guardrail_removing_context_does_not_reinject_it(stub):
+    import asyncio
+    from tests.unit.contract.test_chat_path_contract import REQUESTS, _agent
+    from praisonaiagents.agent.chat_mixin import _turn_context_pack
+
+    class RemoveContext:
+        def validate_input(self, content, **kwargs):
+            return True, "question"
+
+    agent = _agent("openai_client", stub, guardrails=RemoveContext())
+    result = agent.chat_with_context(
+        "question", _pack("REMOVED-CONTEXT", citation=True)
+    )
+
+    assert "Sources:" not in result
+    assert REQUESTS and all("REMOVED-CONTEXT" not in str(req) for _, req in REQUESTS)
+    assert [m["content"] for m in agent.chat_history if m["role"] == "user"] == [
+        "question"
+    ]
+
+    REQUESTS.clear()
+    agent2 = _agent("openai_client", stub, guardrails=RemoveContext())
+    token = _turn_context_pack.set((agent2, "REMOVED-ASYNC-CONTEXT", False))
+    try:
+        asyncio.run(agent2.achat("question"))
+    finally:
+        _turn_context_pack.reset(token)
+    assert REQUESTS and all(
+        "REMOVED-ASYNC-CONTEXT" not in str(req) for _, req in REQUESTS
+    )
+    assert [m["content"] for m in agent2.chat_history if m["role"] == "user"] == [
+        "question"
+    ]

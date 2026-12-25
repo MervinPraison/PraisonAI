@@ -14,7 +14,7 @@ import inspect
 import uuid
 
 # Decomposed agent functionality - real implementations in mixin files
-from .chat_mixin import ChatMixin, _TurnCancelToken, _deadline_scope, _turn_context_pack
+from .chat_mixin import ChatMixin, _TurnCancelToken, _deadline_scope, _turn_context_pack, _turn_context_suppressed
 from .execution_mixin import ExecutionMixin
 from .memory_mixin import MemoryMixin, _memory_write_metadata
 from .async_memory_mixin import AsyncMemoryMixin
@@ -5966,17 +5966,21 @@ Summary:"""
         """
         # Keep the user's message verbatim in history; the retrieved context is
         # injected into this turn's model prompt only (once, then cleared).
-        token = _turn_context_pack.set((self, context.context))
+        token = _turn_context_pack.set((self, context.context, False))
+        suppress_token = _turn_context_suppressed.set(None)
         try:
             response = self.chat(message, **kwargs)
+            suppression = _turn_context_suppressed.get()
+            context_suppressed = suppression is not None and suppression[0] is self
         finally:
             _turn_context_pack.reset(token)
+            _turn_context_suppressed.reset(suppress_token)
 
         if not isinstance(response, str):
             return response
 
         # Add citations if configured
-        if citations_mode == "append" and context.has_citations:
+        if not context_suppressed and citations_mode == "append" and context.has_citations:
             sources = "\n\nSources:\n"
             for citation in context.citations:
                 sources += f"  [{citation.id}] {citation.source}\n"
@@ -6302,22 +6306,22 @@ Summary:"""
 
         Returns (success, result, error). Fails closed on error.
         """
+        pending = self._pending_turn_context()
+        candidate = self._apply_turn_context(prompt, pending) if pending else prompt
         fn = getattr(self, "_guardrail_fn", None)
         if fn is None or not hasattr(fn, "validate_input"):
-            return True, prompt, None
+            return True, candidate, None
         # String guardrails are output-only validators; do not run them as an
         # input gate (would add a synchronous LLM call to every chat/achat).
         if getattr(fn, "_praison_output_only", False):
-            return True, prompt, None
+            return True, candidate, None
         try:
-            pending = self._pending_turn_context()
-            candidate = self._inject_knowledge_context(prompt, pending) if pending else prompt
             with self._bind_model_middleware():
                 is_valid, result = fn.validate_input(candidate, agent_name=self.name)
             if is_valid:
-                if isinstance(result, str) and result != candidate:
+                if isinstance(result, str):
                     return True, result, None
-                return True, prompt, None
+                return True, candidate, None
             return False, None, (result if isinstance(result, str) else "Input blocked by guardrail")
         except Exception as e:
             logger.error(f"Agent {self.name}: Error in input guardrail validation: {e}")
