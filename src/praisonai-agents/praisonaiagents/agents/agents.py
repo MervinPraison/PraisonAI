@@ -4336,6 +4336,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         """
         if protocol == "http":
             # Use centralized server registry
+            from ..agent.chat_mixin import _chat_or_raise_if_cut
 
             if not self.agents:
                 logger.warning("No agents to launch for HTTP mode. Add agents to the Agents instance first.")
@@ -4446,7 +4447,7 @@ class AgentTeam(SpawnAnnounceProtocol):
                                 from ..trace.context_events import copy_context_to_callable
                                 loop = asyncio.get_running_loop()
                                 # Correctly pass current_input to the lambda for closure
-                                response = await loop.run_in_executor(None, copy_context_to_callable(lambda ci=current_input: agent_instance.chat(ci)))
+                                response = await loop.run_in_executor(None, copy_context_to_callable(lambda ci=current_input: _chat_or_raise_if_cut(agent_instance, ci)))
                             
                             # Store this agent's result
                             results.append({
@@ -4525,7 +4526,7 @@ class AgentTeam(SpawnAnnounceProtocol):
                                 # Use copy_context_to_callable to propagate contextvars (needed for trace emission)
                                 from ..trace.context_events import copy_context_to_callable
                                 loop = asyncio.get_running_loop()
-                                response = await loop.run_in_executor(None, copy_context_to_callable(lambda q=query: agent.chat(q)))
+                                response = await loop.run_in_executor(None, copy_context_to_callable(lambda q=query: _chat_or_raise_if_cut(agent, q)))
                             
                             return {
                                 "agent": agent.display_name,

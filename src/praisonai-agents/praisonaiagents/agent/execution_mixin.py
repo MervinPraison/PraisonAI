@@ -2991,6 +2991,7 @@ Write the complete compiled report:"""
         NOTE: This implementation will be moved to wrapper layer in future version.
         For now, it maintains backward compatibility while following lazy import patterns.
         """
+        from .chat_mixin import _chat_or_raise_if_cut
         from .launch_security import authorise_launch_request, resolve_launch_host
 
         # Try to import FastAPI dependencies - lazy loading
@@ -3092,7 +3093,7 @@ Write the complete compiled report:"""
                 else:
                     # Run sync function in a thread to avoid blocking
                     loop = asyncio.get_running_loop()
-                    response = await loop.run_in_executor(None, lambda p=query: self.chat(p))
+                    response = await loop.run_in_executor(None, lambda p=query: _chat_or_raise_if_cut(self, p))
 
                 return {"response": response}
             except Exception as e:

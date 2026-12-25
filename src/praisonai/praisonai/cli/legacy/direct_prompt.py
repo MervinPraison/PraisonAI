@@ -971,7 +971,7 @@ def handle_direct_prompt(self, prompt):
                 )
                 if agents:
                     # Use first agent with handoff chain
-                    result = agents[0].start(prompt)
+                    result = self._execute_agent_with_budget_handling(agents[0], "start", prompt)
                     
                     # Post-process with guardrail if enabled
                     if getattr(self.args, 'guardrail', None):
@@ -1335,7 +1335,7 @@ def handle_direct_prompt(self, prompt):
 Now, {final_instruction.lower()}:"""
             
             final_agent = PraisonAgent(**final_agent_config)
-            result = final_agent.start(final_prompt)
+            result = self._execute_agent_with_budget_handling(final_agent, "start", final_prompt)
             print(f"\n[bold green]✅ Final agent processing complete[/bold green]\n")
         
         # Save output if --save is enabled

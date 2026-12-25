@@ -370,6 +370,7 @@ def _run_profiled_chat(
     toolset: Optional[str] = None,
 ):
     """Run chat with profiling enabled."""
+    from praisonai_code.cli.commands.run import _start_agent
     from praisonai_code.cli.features.cli_profiler import (
         CLIProfileConfig,
         CLIProfiler,
@@ -432,7 +433,7 @@ def _run_profiled_chat(
     failed = False
     profiler.mark_exec_start()
     try:
-        response = agent.start(prompt)
+        response = _start_agent(agent, prompt)
     except Exception as exc:  # noqa: BLE001 - surface any failure via exit code
         typer.echo(f"Error: {exc}", err=True)
         failed = True
