@@ -124,7 +124,7 @@ class ComputerRoutesTests(unittest.TestCase):
         server.DATA_DIR.mkdir(parents=True, exist_ok=True)
         computer_mod._MANAGERS.clear()
 
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        self.httpd = server.EngineServer(("127.0.0.1", 0), server.Handler)
         threading.Thread(target=self.httpd.serve_forever, args=(0.01,), daemon=True).start()
         self.port = self.httpd.server_address[1]
         self.base = f"http://127.0.0.1:{self.port}"
