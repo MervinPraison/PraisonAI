@@ -570,6 +570,41 @@ class TestDirectPromptToolConfig:
         assert captured["tool_config"].timeout == 60
         assert captured["tool_config"].retry_policy is not None
 
+    @pytest.mark.parametrize("flags,runs", [
+        ([], 3),
+        (["--tool-retry-attempts", "0"], 1),
+        (["--tool-retry-attempts", "1"], 1),
+        (["--tool-retry-attempts", "2"], 2),
+    ])
+    def test_retry_attempts_is_how_often_a_failing_tool_runs(self, monkeypatch, flags, runs):
+        import praisonaiagents
+        from praisonai.cli.legacy.dispatch.argparse_builder import build_argument_parser
+        from praisonai.cli.main import PraisonAI
+
+        calls = []
+
+        def slow_tool() -> str:
+            """Never answers in time."""
+            calls.append(1)
+            raise TimeoutError("timed out")
+
+        class _Built(Exception):
+            pass
+
+        def stop(**kwargs):
+            raise _Built(kwargs["tool_config"])
+
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+        monkeypatch.setattr(sys, "argv", ["praisonai", "hello", "--no-rules", "--tool-retry-delay", "0", *flags])
+        app = PraisonAI()
+        app.args = build_argument_parser(in_test_env=False)[0]
+        with patch("praisonaiagents.Agent", side_effect=stop), pytest.raises(_Built) as built:
+            app.handle_direct_prompt("hello")
+
+        agent = praisonaiagents.Agent(instructions="t", tools=[slow_tool], tool_config=built.value.args[0])
+        agent.execute_tool("slow_tool", {})
+        assert len(calls) == runs
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "--tb=short", "-x"])

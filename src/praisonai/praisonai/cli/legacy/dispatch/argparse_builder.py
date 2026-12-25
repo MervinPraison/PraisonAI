@@ -279,7 +279,7 @@ def build_argument_parser(in_test_env: bool):
 
     # Tool retry policy - handle transient failures with exponential backoff
     parser.add_argument("--tool-retry-attempts", type=int, default=None,
-                      help="Maximum retry attempts for tool failures (default: 3)")
+                      help="How often a tool that fails is tried in all; 1 means no retry (default: 3)")
     parser.add_argument("--tool-retry-delay", type=int, default=None,
                       help="Initial retry delay in milliseconds (default: 1000)")
     parser.add_argument("--tool-retry-backoff", type=float, default=None,
