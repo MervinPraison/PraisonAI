@@ -164,17 +164,19 @@ def test_the_trace_marks_a_removal_as_an_edit():
     assert emitter.modified is True
 
 
-def test_a_session_approval_is_stored_when_the_removed_name_is_not_in_the_call():
-    registry, scope = get_approval_registry(), "session-of-an-absent-name"
+@pytest.mark.parametrize("name", ["content", "absent"])
+def test_an_approval_that_removes_an_argument_counts_for_one_call(name):
+    registry, scope = get_approval_registry(), "session-of-a-removal"
 
     class Backend:
         async def request_approval(self, request):
-            return ApprovalDecision(approved=True, removed_args=["force"], scope="session")
+            return ApprovalDecision(approved=True, removed_args=[name], scope="session")
 
     asked = {"filepath": "/a", "content": "x"}
     try:
         registry.approve_sync("writer", "write_file", asked, scope_id=scope, backend=Backend())
-        assert registry._is_session_scoped("writer", "write_file", asked, scope)
+        assert not registry._is_session_scoped("writer", "write_file", asked, scope)
+        assert not registry._is_session_scoped("writer", "write_file", {"filepath": "/a"}, scope)
     finally:
         registry.release_scope(scope)
 
@@ -238,11 +240,12 @@ def test_the_other_arguments_keep_their_place(args, kwargs, decision, result):
     assert _echo(*args, **kwargs) == result
 
 
-def test_names_that_differ_only_in_capitals_are_changed_one_by_one():
+@pytest.mark.parametrize("name", ["X", "X="])
+def test_names_that_differ_only_in_capitals_are_changed_one_by_one(name):
     def tool(X=1, x=2):
         return X, x
 
-    args, kwargs = _call_with_edits(tool, (10, 20), {}, ApprovalDecision(approved=True, modified_args={"X": 99}), "tool")
+    args, kwargs = _call_with_edits(tool, (10, 20), {}, ApprovalDecision(approved=True, modified_args={name: 99}), "tool")
     assert tool(*args, **kwargs) == (99, 20)
 
 

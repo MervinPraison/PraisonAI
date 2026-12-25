@@ -273,8 +273,8 @@ def _call_with_edits(func: Callable, args: tuple, kwargs: Dict, decision: Approv
     own = [n for n, p in params.items() if n != rest and not (
         flat and rest and p.kind is p.VAR_POSITIONAL and n not in values)]  # there an option may have that name
     names = {match_name(name): name for name in own}
-    edits = {k if k in params or k in options else names.get(match_name(k), bare_argument_name(k)): v
-             for k, v in edits.items()}
+    edits = {name if name in params or name in options else names.get(match_name(name), name): v
+             for k, v in edits.items() for name in ([k] if k in options else [bare_argument_name(k)])}
     shown = {k: v for k, v in values.items() if k not in ("self", "cls")}
     if rest and (match_name(rest) in removed and not (flat and rest in options)
                  or rest in edits and not flat):  # all at once

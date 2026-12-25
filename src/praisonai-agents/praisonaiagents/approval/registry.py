@@ -28,7 +28,7 @@ from typing import Callable, Dict, List, Optional, Set
 
 from ..utils.turn_limit import tool_limit
 from .protocols import ApprovalDecision, ApprovalProtocol, ApprovalRequest
-from .utils import approved_arguments, match_name, removed_names
+from .utils import approved_arguments, removed_names
 
 logger = get_logger(__name__)
 
@@ -675,9 +675,8 @@ class ApprovalRegistry:
         if decision.approved is not True:
             return
         # An answer that changes the call is about the call as changed.
-        missing = removed_names(decision) - {match_name(name) for name in arguments or ()}
-        if missing and any(isinstance(value, dict) for value in (arguments or {}).values()):
-            return  # maybe one of the tool's **kwargs, which stand here as one entry: the next call asks again
+        if removed_names(decision):
+            return  # a removal counts for this call: the next one asks again
         arguments = approved_arguments(decision, arguments)
 
         # In-memory "this session" grants are keyed per Agent instance
