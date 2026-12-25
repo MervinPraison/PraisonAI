@@ -823,6 +823,19 @@ class TestInvokeIdempotency:
         finally:
             unregister_agent("idem-fail")
 
+    def test_a_cut_run_keeps_its_key(self, client):
+        """Its tools may have run, so a retry must not run them again."""
+        from praisonai.api.agent_invoke import unregister_agent
+
+        agent = self._register("idem-cut", side_effect=[InterruptedError("timeout"), "ok"])
+        try:
+            answers = [client.post("/api/v1/agents/idem-cut/invoke", json={"message": "hi"},
+                                   headers={"Idempotency-Key": "k-cut"}).status_code for _ in range(2)]
+            assert answers == [500, 409]
+            assert agent.start.call_count == 1
+        finally:
+            unregister_agent("idem-cut")
+
     def test_key_is_scoped_per_agent(self, client):
         from praisonai.api.agent_invoke import unregister_agent
 

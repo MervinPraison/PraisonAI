@@ -19,9 +19,12 @@ import contextvars
 import hashlib
 import hmac
 import json
+import logging
 import time
 import uuid
 from typing import Any, Dict, List, Optional
+
+logger = logging.getLogger(__name__)
 
 
 def _now() -> int:
@@ -663,6 +666,33 @@ class GatewayApiEndpoints:
             status_code=status_code,
         )
 
+    @staticmethod
+    def _turn_error(exc: BaseException) -> dict:
+        """The OpenAI-spec error body of a turn that failed."""
+        from .server import _turn_error_payload
+
+        failure = _turn_error_payload(exc)
+        return {
+            "error": {
+                "message": failure["message"],
+                "type": "server_error",
+                "code": failure["code"],
+                "param": None,
+            }
+        }
+
+    def _cut_turn(self, exc: InterruptedError, idem_key, body, response_id: str):
+        """Answer a turn that a limit or a cancel cut.
+
+        Its tools may have run, so the key keeps this answer and OpenAI clients
+        are told not to send the request again by themselves.
+        """
+        from starlette.responses import JSONResponse
+
+        obj = self._turn_error(exc)
+        self._idem_record(idem_key, body, response_id, obj, 500)
+        return JSONResponse(obj, status_code=500, headers={"x-should-retry": "false"})
+
     # ── OpenAI: models ─────────────────────────────────────────────────
     async def openai_models(self, request):
         from starlette.responses import JSONResponse
@@ -726,6 +756,8 @@ class GatewayApiEndpoints:
 
         try:
             reply, usage = await self._dispatch(session, agent, content)
+        except InterruptedError as exc:
+            return self._cut_turn(exc, idem_key, body, completion_id)
         except BaseException:
             self._idem_release(idem_key)
             raise
@@ -839,7 +871,16 @@ class GatewayApiEndpoints:
 
             yield "data: [DONE]\n\n"
 
-        return StreamingResponse(gen(), media_type="text/event-stream")
+        async def reported():
+            # The client has its 200 already, so a failure has to be a frame of the stream.
+            try:
+                async for frame in gen():
+                    yield frame
+            except Exception as exc:
+                logger.exception("Streamed turn of agent %s failed", agent_id)
+                yield f"data: {json.dumps(self._turn_error(exc))}\n\n"
+
+        return StreamingResponse(reported(), media_type="text/event-stream")
 
     # ── OpenAI: responses ──────────────────────────────────────────────
     async def openai_responses(self, request):
@@ -899,6 +940,8 @@ class GatewayApiEndpoints:
 
         try:
             reply, usage = await self._dispatch(session, agent, content)
+        except InterruptedError as exc:
+            return self._cut_turn(exc, idem_key, body, "resp-" + uuid.uuid4().hex)
         except BaseException:
             self._idem_release(idem_key)
             raise
@@ -1075,6 +1118,9 @@ class GatewayApiEndpoints:
                 entry["status"] = "cancelled"
                 raise
             except Exception as exc:  # noqa: BLE001 - surface as failed status
+                if isinstance(exc, InterruptedError) and controller is not None and controller.is_set():
+                    entry["status"] = "cancelled"
+                    return
                 entry["status"] = "failed"
                 entry["error"] = str(exc)
             finally:

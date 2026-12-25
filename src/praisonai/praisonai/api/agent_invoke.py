@@ -574,7 +574,8 @@ if FASTAPI_AVAILABLE and APIRouter is not None:
             HTTPException: If agent not found or execution fails, or 409 when
                 an ``Idempotency-Key`` was already submitted (in flight or
                 completed within the retention window) — the agent is not
-                re-run. A failed run frees its key so the client can retry.
+                re-run. A failed run frees its key so the client can retry,
+                unless a limit or a cancel cut it: its tools may have run.
 
         Example n8n HTTP Request Node configuration:
         ```json
@@ -617,6 +618,7 @@ if FASTAPI_AVAILABLE and APIRouter is not None:
             idem_key = json.dumps(parts)
         succeeded = False
         failed = False
+        cut = False
         if idem_key:
             try:
                 store = _get_invoke_idempotency_store()
@@ -681,6 +683,7 @@ if FASTAPI_AVAILABLE and APIRouter is not None:
             except HTTPException:
                 raise
             except Exception as e:
+                cut = isinstance(e, InterruptedError)
                 logger.error(f"Agent {agent_id} invocation failed: {e}")
                 raise HTTPException(
                     status_code=500,
@@ -699,10 +702,11 @@ if FASTAPI_AVAILABLE and APIRouter is not None:
             await _safe_close_agent(agent)
             if store is not None and (succeeded or failed):
                 # Commit the key on success so retries are deduplicated; free it
-                # on failure so the client can retry. Never masks the response.
+                # on failure so the client can retry, unless the turn was cut:
+                # its tools may have run. Never masks the response.
                 try:
                     await asyncio.to_thread(
-                        store.record if succeeded else store.release, idem_key
+                        store.record if succeeded or cut else store.release, idem_key
                     )
                 except Exception:
                     logger.exception("Idempotency store update failed")
