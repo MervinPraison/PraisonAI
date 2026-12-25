@@ -40,7 +40,7 @@ daily_usage() {
     if [[ "$status" == queued || "$status" == in_progress ]] &&
         (( id < GITHUB_RUN_ID || ${GITHUB_RUN_ATTEMPT:-1} > 1 )); then
       started=reserved
-    elif (( lookups >= 100 )); then
+    elif (( lookups >= 25 )); then
       # Each lookup uses the repository's hourly API allowance, so stop checking
       # and count the rest as started.
       started=assumed

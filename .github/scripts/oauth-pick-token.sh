@@ -37,11 +37,11 @@ probe_token() {
   else
     echo error
   fi
-  rm -rf "$dir"
+  rm -rf "$dir" || true
 }
 
 SELECTED_SLOT="" SELECTED_TOKEN=""
-FALLBACK_SLOT="" FALLBACK_TOKEN="" FALLBACK_STATE=""
+FALLBACK_SLOT="" FALLBACK_TOKEN="" FALLBACK_RANK=0
 for slot in "${ORDER[@]}"; do
   case "$slot" in
     primary) token=$PRIMARY ;;
@@ -56,11 +56,12 @@ for slot in "${ORDER[@]}"; do
     break
   fi
   echo "::warning::Claude OAuth token $slot did not pass its check ($state)"
-  # If none passes, use the first one that was not rejected, else the first one.
-  if [[ -z "$FALLBACK_TOKEN" || ( "$FALLBACK_STATE" == auth && "$state" != auth ) ]]; then
+  # If none passes, a brief error is the likeliest to clear, then a usage limit.
+  case "$state" in error) rank=3 ;; limit) rank=2 ;; *) rank=1 ;; esac
+  if (( rank > FALLBACK_RANK )); then
     FALLBACK_SLOT=$slot
     FALLBACK_TOKEN=$token
-    FALLBACK_STATE=$state
+    FALLBACK_RANK=$rank
   fi
 done
 

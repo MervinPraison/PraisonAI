@@ -512,7 +512,7 @@ class OwnerClaudeTest(unittest.TestCase):
         result = self.run_handler("review-pr", "prepare", **env)
         self.assertIn("500/500 pull_request runs", result.stdout)
 
-    def test_review_quota_checks_at_most_100_runs(self):
+    def test_review_quota_checks_at_most_25_runs(self):
         ids = [str(3000 + i) for i in range(500)]
         env = dict(GITHUB_EVENT_NAME="pull_request", GH_DAILY_RUN_IDS="\n".join(ids))
         self.run_handler("review-pr", "prepare", GH_STEPS=json.dumps({ids[0]: []}), **env)
@@ -520,7 +520,7 @@ class OwnerClaudeTest(unittest.TestCase):
         (self.root / "gh.jsonl").write_text("")
         result = self.run_handler("review-pr", "prepare", GH_STEPS=json.dumps({ids[150]: []}), **env)
         self.assertIn("500/500 pull_request runs", result.stdout)
-        self.assertEqual(sum("/jobs?" in " ".join(call) for call in self.calls()), 100)
+        self.assertEqual(sum("/jobs?" in " ".join(call) for call in self.calls()), 25)
 
     def test_pull_request_daily_limit_and_review_dedupe(self):
         out_path = self.root / "output"
@@ -660,11 +660,13 @@ class PickOAuthTokenTest(unittest.TestCase):
         for state in ("limited", "revoked", "busy"):
             self.assertEqual(self.pick(f"{state}-a", "good-b"), ("good-b", "secondary"))
         self.assertEqual(self.pick("limited-a", "revoked-b", "good-c"), ("good-c", "tertiary"))
+        self.assertEqual(self.pick("good-a", "good-b", active="secondary"), ("good-b", "secondary"))
         self.assertEqual(self.pick("good-a", "limited-b", active="secondary"), ("good-a", "primary"))
 
     def test_a_limited_token_is_preferred_to_a_revoked_one(self):
         self.assertEqual(self.pick("limited-a", "limited-b"), ("limited-a", "primary-unprobed"))
         self.assertEqual(self.pick("revoked-a", "limited-b"), ("limited-b", "secondary-unprobed"))
+        self.assertEqual(self.pick("limited-a", "busy-b"), ("busy-b", "secondary-unprobed"))
         self.assertEqual(self.pick("revoked-a", "revoked-b"), ("revoked-a", "primary-unprobed"))
         self.pick("", "", expected=1)
 
