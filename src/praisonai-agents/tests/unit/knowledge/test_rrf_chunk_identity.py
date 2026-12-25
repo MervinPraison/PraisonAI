@@ -49,3 +49,12 @@ def test_chunk_without_index_merges_with_the_same_indexed_chunk(indexed_first):
 
     assert sorted(r.text for r in fused) == ["A", "B"]
     assert all(abs(r.score - (1 / 61 + 1 / 62)) < 1e-9 for r in fused)
+
+
+def test_chunks_that_no_retriever_indexed_stay_apart():
+    a, b = (RetrievalResult(text=text, score=1.0, doc_id="doc") for text in "AB")
+
+    fused = reciprocal_rank_fusion([[a, b], [b]], k=60)
+
+    assert [r.text for r in fused] == ["B", "A"]
+    assert abs(fused[0].score - (1 / 62 + 1 / 61)) < 1e-9

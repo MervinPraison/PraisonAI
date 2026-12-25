@@ -186,7 +186,8 @@ def reciprocal_rank_fusion(
             if result.doc_id:
                 chunk_index = result.chunk_index
                 if chunk_index is None:
-                    chunk_index = known_index.get((result.doc_id, result.text))
+                    # No retriever knows the index: the text tells the chunks apart.
+                    chunk_index = known_index.get((result.doc_id, result.text), result.text)
                 doc_key = (result.doc_id, chunk_index)
             else:
                 doc_key = result.text[:100]  # Use text prefix as fallback key
