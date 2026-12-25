@@ -267,10 +267,7 @@ read_pr_meta() {
 }
 
 run_claude() {
-  local tools="" workdir="$handoff" model="claude-opus-5-5"
-  if [[ "$mode" == triage-issue ]]; then
-    model="sonnet"
-  fi
+  local tools="" workdir="$handoff" model="claude-opus-5-6"
   if [[ "$mode" == fix-issue ]]; then
     tools="Read,Edit,Write,Glob,Grep"
     workdir="$handoff/source"

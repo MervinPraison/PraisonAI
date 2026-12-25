@@ -117,7 +117,7 @@ jobs:
 
       - name: Install Claude Code
         if: steps.context.outputs.skip != 'true'
-        run: npm install -g @anthropic-ai/claude-code@2.1.332
+        run: npm install -g @anthropic-ai/claude-code@2.1.358
 
       - name: Pick Claude OAuth token
         if: steps.context.outputs.skip != 'true'

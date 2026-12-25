@@ -89,6 +89,7 @@ data = {"args": args, "cwd": str(Path.cwd()), "prompt": sys.stdin.read()}
 Path(os.environ["CLAUDE_LOG"]).write_text(json.dumps(data))
 assert "GH_TOKEN" not in os.environ
 assert "--restricted" in args and "--strict-mcp-config" in args
+assert args[args.index("--model") + 1] == "claude-opus-5-6"
 mode = os.environ["CLAUDE_MODE"]
 if mode == "triage-issue":
     assert args[args.index("--tools") + 1] == ""

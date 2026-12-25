@@ -20,7 +20,7 @@ probe_token() {
   local token=$1
   [[ -z "$token" ]] && return 1
 
-  local body='{"model":"claude-3-5-haiku-latest","max_tokens":1,"messages":[{"role":"user","content":"."}]}'
+  local body='{"model":"claude-haiku-5-5","max_tokens":1,"messages":[{"role":"user","content":"."}]}'
   local tmp http_code body_resp
 
   tmp=$(mktemp)
