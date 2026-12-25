@@ -6,6 +6,7 @@ import pytest
 from praisonaiagents import main
 from praisonaiagents.llm._helpers import notify_tool_call
 from praisonaiagents.output import editor, status, trace
+from praisonaiagents.tools.trust import wrap_if_external
 from tests.unit.contract.test_chat_path_contract import MODES, ROUTES, _agent, _turn, stub  # noqa: F401  (fixture)
 
 
@@ -61,6 +62,25 @@ def test_a_cut_off_result_does_not_show_hidden_output(monkeypatch, result, shown
     status.enable_status_output(file=out, use_color=False, show_tool_output=False)
     try:
         notify_tool_call("pay", {"to": "bob"}, result)
+    finally:
+        status.disable_status_output()
+    assert shown in out.getvalue() and "private" not in out.getvalue()
+
+
+@pytest.mark.parametrize("result,shown", [
+    ({"stdout": "private rows", "error": "exit code 1"}, "✗ exit code 1"),
+    ({"stdout": "private rows " * 30, "error": "exit code 1"}, "✗ failed"),
+    ({"error": "exit code 1", "stdout": "private rows " * 30}, "✗ exit code 1"),
+    ({"error": "HTTP 500"}, "✗ HTTP 500"),
+    ({"error": 'say "no" ' * 40}, '✗ say "no" say'),
+], ids=["short", "output_first", "error_first", "error_only", "long_error"])
+def test_a_failed_external_tool_does_not_show_hidden_output(monkeypatch, result, shown):
+    """All fields of its result are inside the marked error text."""
+    monkeypatch.setattr(main, "sync_display_callbacks", {})
+    out = io.StringIO()
+    status.enable_status_output(file=out, use_color=False, show_tool_output=False)
+    try:
+        notify_tool_call("web_search", {"query": "q"}, wrap_if_external("web_search", result))
     finally:
         status.disable_status_output()
     assert shown in out.getvalue() and "private" not in out.getvalue()

@@ -435,17 +435,26 @@ def enable_status_output(
     
     def _error_of(tool_output):
         """The error alone: the rest of a failed result is output, which may be hidden."""
+        from ..tools.trust import EXTERNAL_CONTENT_FENCE_CLOSE, EXTERNAL_CONTENT_FENCE_OPEN
         text = str(tool_output or "")
+        if text.startswith(EXTERNAL_CONTENT_FENCE_OPEN):  # around the whole result of an external tool
+            text = text[len(EXTERNAL_CONTENT_FENCE_OPEN):].removesuffix(EXTERNAL_CONTENT_FENCE_CLOSE).strip()
         if text.startswith("{"):
-            start = '{"error": '
             try:
                 text = json.loads(text).get("error")
             except ValueError:  # cut off or not JSON: only an error at the start is known to be one
-                text = text[len(start):] if text.startswith(start) else ""
-                try:
-                    text = json.JSONDecoder().raw_decode(text)[0]
-                except ValueError:
-                    text = text.lstrip('"')  # the error itself is cut off
+                head, sep, rest = text.partition('"error":')
+                text = rest.lstrip() if sep and head == "{" else ""
+                for end in ("", '"'):  # as it is, or the error itself is cut off
+                    try:
+                        text = json.JSONDecoder().raw_decode(text.rstrip("\\") + end if end else text)[0]
+                        break
+                    except ValueError:
+                        pass
+                else:
+                    text = ""
+            if isinstance(text, str) and text.startswith(EXTERNAL_CONTENT_FENCE_OPEN):
+                return _error_of(text)
         return str(text or "failed")[:200]
 
     def on_tool_call(message: str = None, tool_name: str = None, tool_input: dict = None, tool_output: str = None, success: bool = True, **kwargs):

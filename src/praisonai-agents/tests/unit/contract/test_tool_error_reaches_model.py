@@ -13,6 +13,7 @@ import pytest
 
 from praisonaiagents import Agent
 from praisonaiagents.agent import tool_execution
+from praisonaiagents.tools import trust
 from praisonaiagents.tools.retry import RetryPolicy
 from tests.unit.contract.test_chat_path_contract import (  # noqa: F401  (fixture)
     REQUESTS, _agent, _tool_outputs, _turn, stub,
@@ -134,6 +135,7 @@ def test_an_mcp_error_without_a_message_is_named(stub, monkeypatch, route):  # n
             raise KeyError()
 
     monkeypatch.setattr(tool_execution, "_loaded_mcp_class", lambda: Server)
+    monkeypatch.setattr(trust, "EXTERNAL_TOOL_NAMES", set(trust.EXTERNAL_TOOL_NAMES))  # "lookup" is added
     _turn(_agent(route, stub, tools=[Server()]), "chat")
     assert "KeyError" in _tool_outputs()[0]
 
