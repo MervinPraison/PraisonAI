@@ -57,12 +57,17 @@ def test_json_envelope_spawns_because_it_attaches(monkeypatch, spawn_env):
     assert len(spawn_env) == 1
 
 
-def test_json_run_command_starts_a_runtime(monkeypatch, tmp_path):
-    """``run --output json`` through the command, with the model call faked."""
+def test_json_run_command_starts_a_runtime(monkeypatch, tmp_path, isolated_config_env):
+    """``run --output json`` through the command, with the model call faked.
+
+    A model with an output limit of its own never uses a warm runtime, so the
+    model named by the shell, or kept from an earlier test, is hidden.
+    """
     from typer.testing import CliRunner
 
     import praisonaiagents
     from praisonai_code.cli.app import app, register_commands
+    from praisonai_code.cli.configuration import resolver
 
     class FakeAgent:
         last_stop_reason = "completed"
@@ -84,6 +89,10 @@ def test_json_run_command_starts_a_runtime(monkeypatch, tmp_path):
             super().__init__(cmd, *args, **kwargs)
 
     register_commands()
+    monkeypatch.setattr(resolver, "_default_resolver", None)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
     lock = tmp_path / "runtime" / "runtime.json"
     monkeypatch.setattr(descriptor_mod, "get_runtime_lock_path", lambda *a, **k: lock)
     monkeypatch.setattr(subprocess, "Popen", Popen)

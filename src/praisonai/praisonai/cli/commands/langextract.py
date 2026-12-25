@@ -95,6 +95,8 @@ def render(
     )
     
     try:
+        import yaml
+        from praisonai_code.cli.commands.run import _run_succeeded
         from praisonai_code.cli.legacy.env_security import _load_env_once
 
         _load_env_once()
@@ -103,9 +105,13 @@ def render(
 
         # Not ``PraisonAI().main()``: that reads ``sys.argv`` and would send the
         # word "langextract" to the model instead of running the file.
-        result = run(str(yaml_path))
-        typer.echo(result)
-        
+        # ``run`` prefers its own default over the framework the file names.
+        spec = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+        framework = spec.get("framework") if isinstance(spec, dict) else None
+        result = run(str(yaml_path), framework=framework or None)
+        succeeded = _run_succeeded(result)
+        typer.echo(result, err=not succeeded)
+
     except Exception as e:
         typer.echo(f"Error: Workflow failed: {e}", err=True)
         raise typer.Exit(1) from e
@@ -120,4 +126,7 @@ def render(
             f"Error: Trace was not rendered to {output_html} (see logs for details)",
             err=True,
         )
+        raise typer.Exit(1)
+    if not succeeded:
+        typer.echo("Error: The workflow did not complete.", err=True)
         raise typer.Exit(1)

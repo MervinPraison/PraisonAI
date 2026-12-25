@@ -1417,8 +1417,7 @@ def _maybe_autostart_runtime(output_mode: Optional[str], *, json_stdout: bool = 
 
 # Options of ``run`` that the legacy parser spells the same but reads as something
 # else: it accepts three ``--output`` values only, ``-f`` is ``--file`` and ``-s``
-# is ``--save``. ``--plan`` takes no value and stops it as an ambiguous short form
-# of ``--planning`` and others.
+# is ``--save``.
 _LEGACY_ARGV_COLLISIONS = ("--output", "-f", "-s")
 
 
@@ -1439,8 +1438,7 @@ def _legacy_argv():
         elif token in _LEGACY_ARGV_COLLISIONS:
             next(tokens, None)
         elif not (
-            token == "--plan"
-            or token.startswith("--output=")
+            token.startswith("--output=")
             or (token[:2] in ("-f", "-s") and len(token) > 2)
         ):
             kept.append(token)
@@ -1836,6 +1834,10 @@ def run_main(
                 + " (it already selects the read-only planning mode)"
             )
             raise typer.Exit(1)
+        if target and _is_yaml_file(target) and not (agent or command):
+            raise typer.BadParameter(
+                "--plan works with a prompt or --agent, not with a YAML file"
+            )
         approval = "plan"
 
     _require_wrapper_for_default_run(
@@ -3596,7 +3598,8 @@ def _wire_subtree_context_hook(
     ``already_loaded`` so nested files are not duplicated.
 
     With ``--no-rules`` / ``PRAISON_NO_RULES`` it attaches nothing and turns
-    off core's own project rules (``rules=False``). The subtree-context
+    off core's own project rules (``rules=False``). ``[rules] auto = false``
+    does the same but keeps the ``instructions`` sources. The subtree-context
     helper is now resident in ``praisonai_code`` so it works on a standalone
     ``pip install praisonai-code`` without the optional ``praisonai_bot`` /
     ``praisonai`` packages. Honours the existing ``PRAISON_CONTEXT_BUDGET``
@@ -3608,7 +3611,8 @@ def _wire_subtree_context_hook(
         # Core applies AGENTS.md/CLAUDE.md on its own unless told not to.
         agent_config["rules"] = False
         return
-    if _auto_rules_off_in_config():
+    auto_rules_off = _auto_rules_off_in_config()
+    if auto_rules_off:
         agent_config["rules"] = False
 
     try:
@@ -3653,6 +3657,8 @@ def _wire_subtree_context_hook(
             agent_config["backstory"] = (
                 f"{existing}\n\n{block}" if existing else block
             )
+    if auto_rules_off:
+        return  # only the sources named above apply
 
     try:
         budget = int(os.environ.get("PRAISON_CONTEXT_BUDGET", "0") or "0")

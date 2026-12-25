@@ -468,15 +468,22 @@ def _run_yaml_for_real(monkeypatch, tmp_path, options):
     ["-f", "praisonai"],
     ["-fpraisonai"],
     ["-f", "praisonai", "--profile"],
-    ["--plan"],
 ])
 def test_run_yaml_options_survive_the_legacy_parser(monkeypatch, tmp_path, options):
     result, seen, _ = _run_yaml_for_real(monkeypatch, tmp_path, options)
 
     assert result.exit_code == 0, result.output
     assert seen["framework"] == "praisonai"
-    if "--plan" in options:
-        assert seen["cli_config"]["approval"] == "plan"
+
+
+@pytest.mark.parametrize("options", [[], ["--profile"], ["--output", "json"]])
+def test_run_yaml_refuses_plan(monkeypatch, tmp_path, options):
+    """The YAML path has no read-only planning mode, so nothing may run."""
+    result, seen, _ = _run_yaml_for_real(monkeypatch, tmp_path, ["--plan", *options])
+
+    assert result.exit_code == 2
+    assert "--plan" in result.stderr and "YAML" in result.stderr
+    assert seen == {}
 
 
 @pytest.mark.parametrize("options", [[], ["--profile"]])

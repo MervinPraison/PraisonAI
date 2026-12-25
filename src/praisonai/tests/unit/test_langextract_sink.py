@@ -298,8 +298,13 @@ class TestLangextractCLI:
                 render(Path("/nonexistent/workflow.yaml"))
 
 
-    def test_render_command_runs_the_workflow_file(self, tmp_path, monkeypatch):
-        """The file is run, whatever ``sys.argv`` holds."""
+    @pytest.mark.parametrize("answer, status, exit_code", [
+        ("the result", None, 0),
+        ("Workflow failed: boom", "failed", 1),
+        ("", None, 1),
+    ])
+    def test_render_command_runs_the_workflow_file(self, tmp_path, monkeypatch, answer, status, exit_code):
+        """The file is run with its own framework, whatever ``sys.argv`` holds."""
         from typer.testing import CliRunner
 
         import praisonai
@@ -307,10 +312,18 @@ class TestLangextractCLI:
         from praisonai.observability import LangextractSink
 
         workflow, page = tmp_path / "agents.yaml", tmp_path / "out.html"
-        workflow.write_text("framework: praisonai\n")
+        workflow.write_text("framework: autogen\n")
         ran = []
+
+        class Result(str):
+            workflow_status = status
+
+        def fake_run(path, framework=None):
+            ran.append((path, framework))
+            return Result(answer)
+
         monkeypatch.setitem(sys.modules, "langextract", Mock())
-        monkeypatch.setattr(praisonai, "run", lambda path: ran.append(path) or "the result", raising=False)
+        monkeypatch.setattr(praisonai, "run", fake_run, raising=False)
         monkeypatch.setattr(
             "praisonai_code.cli.legacy.praison_ai.PraisonAI.handle_direct_prompt",
             lambda self, prompt: pytest.fail(f"sent to the model as a prompt: {prompt}"),
@@ -322,8 +335,9 @@ class TestLangextractCLI:
 
         result = CliRunner().invoke(app, ["render", str(workflow), "-o", str(page), "--no-open"])
 
-        assert (result.exit_code, ran) == (0, [str(workflow)]), result.output
-        assert "the result" in result.output
+        assert (result.exit_code, ran) == (exit_code, [(str(workflow), "autogen")]), result.output
+        assert answer in (result.stderr if exit_code else result.stdout)
+        assert page.exists()
 
 
 class TestLangextractObservabilitySetup:
