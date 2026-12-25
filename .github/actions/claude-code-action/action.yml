@@ -293,6 +293,7 @@ runs:
         CLAUDE_CODE_SUBAGENT_MODEL_FORCE: "1"
         ANTHROPIC_DEFAULT_OPUS_MODEL: claude-opus-5-6
         ANTHROPIC_DEFAULT_SONNET_MODEL: claude-opus-5-6
+        ANTHROPIC_DEFAULT_HAIKU_MODEL: claude-opus-5-6
       run: |
         echo "🚀 Running Claude Code with GitHub context..."
         

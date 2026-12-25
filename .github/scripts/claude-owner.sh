@@ -59,7 +59,7 @@ daily_usage() {
 check_daily_limit() {
   local event="${GITHUB_EVENT_NAME:-}" max_daily default_limit today count
   if [[ "$event" == 'issues' ]]; then
-    default_limit=20
+    default_limit=500
     max_daily="${CLAUDE_MAX_DAILY_RUNS:-}"
   elif [[ "$event" == 'pull_request' ]]; then
     default_limit=75
