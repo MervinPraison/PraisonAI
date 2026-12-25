@@ -177,6 +177,19 @@ def test_project_env_is_read_before_the_key_check(cli_in_project, args):
     assert cli_in_project(*args) == ["from-project"]
 
 
+@pytest.mark.parametrize("args", [(), ("run", "hi"), ("chat", "hi"), ("code", "hi"), ("loop", "hi")])
+def test_the_users_rules_are_read_before_the_project_env(cli_in_project, tmp_path, monkeypatch, args):
+    from praisonaiagents.permissions import user_rules
+
+    home = tmp_path / "home" / ".praisonai"
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "config.yaml").write_text("permissions:\n  rules:\n    'bash:*': deny\n")
+    seen, read = [], user_rules.get_user_permissions
+    monkeypatch.setattr(user_rules, "get_user_permissions", lambda: (seen.append(os.environ.get(_KEY)), read())[1])
+    assert cli_in_project(*args) == ["from-project"]
+    assert seen[0] is None
+
+
 def test_exported_variable_wins_over_the_project_env(cli_in_project, monkeypatch):
     monkeypatch.setenv(_KEY, "exported")
     assert cli_in_project("run", "hi") == ["exported"]

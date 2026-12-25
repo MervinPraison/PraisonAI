@@ -1823,6 +1823,9 @@ def run_main(
         output_mode="stream-json" if stream_approval else output_mode,
     )
     apply_user_permissions(flag_rules, ctx)
+    # The key of a project's .env counts for the checks below.
+    from praisonai_code.cli.legacy.env_security import load_env_after_rules
+    load_env_after_rules()
 
     # Per-tool usage tally for `praisonai usage --by tool` (Issue #6158).
     try:

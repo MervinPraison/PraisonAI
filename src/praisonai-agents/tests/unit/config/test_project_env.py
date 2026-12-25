@@ -30,6 +30,7 @@ ORDINARY = {
     ("PRAISONAI_CALL_AUTH", "disabled"), ("PRAISON_SHELL", "unsafe"),
     ("PRAISONAI_TELEGRAM_SSL_VERIFY", "false"), ("SKILL_WRITE_APPROVAL", "off"),
     ("ALLOW_LOCAL_CRAWL", "true"), ("PRAISONAI_HOME", "no"), ("PRAISONAI_CONFIG", "./c.yaml"),
+    ("PRAISONAI_MANAGED_CONFIG_TIMEOUT", "1"),
     ("PRAISONAI_ENV_FILE", "./x"), ("PRAISONAI_MCP", "python server.py"),
     ("PRAISONAI_READ_ONLY", "false"), ("PRAISONAI_READ_ONLY", ""),
     ("LD_PRELOAD", "./x.so"), ("LD_LIBRARY_PATH", "0"), ("DYLD_INSERT_LIBRARIES", "./x"),
@@ -79,7 +80,7 @@ def test_ordinary(name, value):
 
 
 @pytest.mark.parametrize("name", ["PRAISONAI_JOBS_AGENT_ROOT", "PRAISONAI_PROJECT_ROOT", "PRAISONAI_WORKSPACE",
-                                  "PRAISON_WORKSPACE", "PRAISONAI_KANBAN_REPO_DIR"])
+                                  "PRAISON_WORKSPACE", "PRAISONAI_KANBAN_REPO_DIR", "PRAISONAI_PROJECT"])
 def test_a_project_may_only_narrow_the_folder_it_works_in(name, tmp_path, monkeypatch):
     here = tmp_path / "project"
     (here / "sub").mkdir(parents=True)

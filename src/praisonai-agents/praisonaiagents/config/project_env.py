@@ -48,7 +48,8 @@ USER_CONFIG_LOCATION = frozenset({
     "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "XDG_DATA_HOME", "PRAISONAI_HOME", "PRAISONAI_ENV_FILE",
     "XDG_CONFIG_HOME",  # also git's own config: $XDG_CONFIG_HOME/git/config
     "PRAISONAI_DESKTOP_HOME",  # settings, and the Python that the desktop engine runs with
-    "PRAISONAI_CONFIG", "PRAISONAI_CONFIG_CONTENT", "PRAISONAI_MANAGED_CONFIG_DIR", "PRAISONAI_MANAGED_CONFIG_URL"})
+    "PRAISONAI_CONFIG", "PRAISONAI_CONFIG_CONTENT", "PRAISONAI_MANAGED_CONFIG_DIR", "PRAISONAI_MANAGED_CONFIG_URL",
+    "PRAISONAI_MANAGED_CONFIG_TIMEOUT"})
 #: Variables that choose the code a child process loads, or the program to run. The first
 #: rows are the ones a YAML config may not set (``_BLOCKED_ENV_KEYS`` in praisonai-code).
 #: Its proxies, ``ENV`` and ``SHLVL`` are ordinary settings here.
@@ -74,7 +75,7 @@ CODE_LOCATION = (
 #: the working directory, which is the default, or a folder inside it.
 ROOTS = frozenset({
     "PRAISONAI_JOBS_AGENT_ROOT", "PRAISONAI_PROJECT_ROOT", "PRAISONAI_WORKSPACE", "PRAISON_WORKSPACE",
-    "PRAISONAI_KANBAN_REPO_DIR"})
+    "PRAISONAI_KANBAN_REPO_DIR", "PRAISONAI_PROJECT"})
 _warned: set = set()
 
 
