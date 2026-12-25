@@ -295,6 +295,7 @@ def attach_file_permissions(agent: Any, agent_config: Any, file_config: Any) -> 
 
     Reads the agent's ``approval.permissions`` and ``permissions``, then the
     file's top-level ``permissions``; the first rule for a pattern counts. A
+    top-level ``deny`` also holds behind a broader ``allow`` of the agent. A
     pattern the user set for this process keeps the user's action, also where the
     agent was built with the file's rule. The agent's approval backend and default
     denials stay as they are.
@@ -312,7 +313,18 @@ def attach_file_permissions(agent: Any, agent_config: Any, file_config: Any) -> 
         for pattern in block:
             if not isinstance(pattern, str):  # YAML reads ``on:`` as True and ``404:`` as a number
                 raise ValueError(f"A pattern in 'permissions' must be text, got {pattern!r}. Put it in quotes.")
-        rules.update({p: a for p, a in block.items() if p not in rules})
+        first: Dict[str, Any] = {}  # the first match decides, so these denials go ahead
+        behind_agent = bool(rules) and block is file_config.get("permissions")
+        for pattern, rule in block.items():
+            action = rule.get("action") if isinstance(rule, dict) else rule
+            if pattern in rules:
+                continue
+            if behind_agent and str(action).lower() == "deny" and not any(
+                    fnmatch.fnmatch(known, pattern) for known in rules):
+                first[pattern] = rule
+            else:
+                rules[pattern] = rule
+        rules = {**first, **rules}
     if not rules:
         return
     manager = getattr(agent, "_permission_manager", None)

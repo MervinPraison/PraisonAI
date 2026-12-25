@@ -229,6 +229,68 @@ def test_inline_rules_stay_ahead_of_the_agents_own(built, tmp_path, monkeypatch,
     assert _all_deny(built), result.output
 
 
+def _run_agent_block(built, tmp_path, monkeypatch, block, top="", options=()):
+    """Run agents.yaml with ``block`` at its agent; nobody answers a question."""
+    monkeypatch.setattr("builtins.input", lambda *a: "")
+    (tmp_path / "work/agents.yaml").write_text(AGENTS.replace("    role: A", f"    {block}\n    role: A") + top)
+    result = _invoke(monkeypatch, ["run", *options, "agents.yaml"])
+    assert len(built) == 1, result.output
+    return built[0]
+
+
+@pytest.mark.parametrize("block", [
+    "permissions: {%s}", "approval: {permissions: {%s}}", "approval: {timeout: 30}\n    permissions: {%s}",
+], ids=["permissions", "approval", "permissions next to approval"])
+def test_an_allow_of_an_agent_answers_the_approval(built, tmp_path, monkeypatch, block):
+    agent = _run_agent_block(built, tmp_path, monkeypatch, block % '"write:*.md": allow, "bash:echo *": allow',
+                             top='permissions:\n  "write:keep.md": deny\n')
+    assert _allows(agent, "write_file", filepath="a.md", content="x")
+    assert _allows(agent, "execute_command", command="echo hi")
+    assert not _allows(agent, "write_file", filepath="a.txt", content="x")  # no rule names it
+    assert not _allows(agent, "write_file", filepath="keep.md", content="x")  # the file's own denial
+    assert not _allows(agent, "execute_command", command="rm x")
+
+
+@pytest.mark.parametrize("where", ["permissions: {%s}", "approval: {permissions: {%s}}"], ids=["permissions", "approval"])
+@pytest.mark.parametrize("rule, denial, runs", [
+    ("write:*", "write:*.md", False),
+    ("write:*.md", "write:*", True),  # an exception to a broader denial
+    ("write:*", "*", True),
+    ("write:*", "write:*", True),  # the agent's action counts for the same pattern
+])
+def test_a_denial_of_the_file_holds_behind_a_broader_allow_of_an_agent(
+        built, tmp_path, monkeypatch, where, rule, denial, runs):
+    agent = _run_agent_block(built, tmp_path, monkeypatch, where % f'"{rule}": allow',
+                             top=f'permissions:\n  "read:*": allow\n  "{denial}": deny\n')
+    assert _allows(agent, "write_file", filepath="a.md", content="x") is runs
+    assert _allows(agent, "write_file", filepath="a.txt", content="x") is (rule == "write:*")
+
+
+@pytest.mark.parametrize("inline, own, runs", [("allow", "deny", True), ("deny", "allow", False)])
+def test_approval_permissions_win_over_the_agents_own_for_the_same_pattern(
+        built, tmp_path, monkeypatch, inline, own, runs):
+    agent = _run_agent_block(built, tmp_path, monkeypatch,
+                             f'permissions: {{"write:*": {own}}}\n    approval: {{permissions: {{"write:*": {inline}}}}}')
+    assert _allows(agent, "write_file", filepath="a.md", content="x") is runs
+
+
+@pytest.mark.parametrize("action", ["deny", "ask"])
+@pytest.mark.parametrize("pattern", ["write:*", "write:*.md"])
+def test_the_users_rules_win_over_an_allow_of_an_agent(built, tmp_path, monkeypatch, action, pattern):
+    from praisonaiagents.permissions.manager import set_user_permissions
+
+    (tmp_path / "home/.praisonai/config.yaml").write_text(f'permissions:\n  "{pattern}": {action}\n')
+    agent = _run_agent_block(built, tmp_path, monkeypatch, 'permissions: {"write:*": allow}')
+    set_user_permissions({pattern: action})  # the command that ended took its rules with it
+    assert not _allows(agent, "write_file", filepath="a.md", content="x")
+
+
+def test_an_allow_of_an_agent_does_not_answer_the_users_console(built, tmp_path, monkeypatch):
+    agent = _run_agent_block(built, tmp_path, monkeypatch, 'permissions: {"write:*": allow}',
+                             options=["--approval", "console"])
+    assert not _allows(agent, "write_file", filepath="a.md", content="x")
+
+
 INLINE_RULE = AGENTS.replace("    role: A", '    approval: {permissions: {"read:*.txt": deny}}\n    role: A')
 AGENT_RULE = AGENTS.replace("    role: A", '    permissions: {"read:*.txt": deny}\n    role: A')
 

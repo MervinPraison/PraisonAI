@@ -281,25 +281,33 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
         # id into the runtime registry, which fails closed on unknown ids.
         return None
     
-    def _resolve_agent_approval(self, details: Dict[str, Any], config: Dict[str, Any]):
+    def _resolve_agent_approval(self, details: Dict[str, Any], config: Dict[str, Any],
+                                chosen_by_user: bool = False):
         """
         Resolve approval configuration for an agent.
         
         Precedence:
         1. Agent-level approval config
-        2. Global permissions config from YAML
+        2. Agent-level permissions, then global permissions config from YAML
         3. None (fallback to environment or defaults)
+
+        The agent's ``approval.permissions`` come before its ``permissions``.
+        With ``chosen_by_user`` the ``approval`` block holds the user's options,
+        which the file's rules do not answer for.
         """
         from praisonaiagents.approval.protocols import ApprovalConfig
         from praisonai.cli.approval_backend import InteractiveCLIApprovalBackend
         
+        from .._approval_spec import permission_rules
+        own = {} if chosen_by_user else permission_rules(details.get('permissions'), 'permissions')
+
         # Check for agent-level approval
         if 'approval' in details:
             approval_config = details['approval']
             if isinstance(approval_config, dict):
                 # Check if permissions are specified inline
-                from .._approval_spec import permission_rules
-                permissions = permission_rules(approval_config.get('permissions'), 'approval.permissions')
+                inline = permission_rules(approval_config.get('permissions'), 'approval.permissions')
+                permissions = {**inline, **own, **inline}
                 if permissions:
                     from praisonai_code.cli.features._approval_bridge import resolve_approval_config
 
@@ -339,19 +347,17 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
                 return ApprovalConfig(**core_kwargs)
             return approval_config
         
-        # Check for global permissions in config
-        if 'permissions' in config:
-            permissions = config['permissions']
-            if permissions:
-                # Create backend with global permissions
-                backend = InteractiveCLIApprovalBackend(
-                    permissions_config=permissions
-                )
-                backend.ready_answers_only = True
-                return ApprovalConfig(
-                    backend=backend,
-                    permissions=permissions,
-                )
+        # Check for permissions of the agent, then global ones in config
+        permissions = {**own, **permission_rules(config.get('permissions'), 'permissions'), **own}
+        if permissions:
+            backend = InteractiveCLIApprovalBackend(
+                permissions_config=permissions
+            )
+            backend.ready_answers_only = True
+            return ApprovalConfig(
+                backend=backend,
+                permissions=permissions,
+            )
         
         return None
 
@@ -650,7 +656,9 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
             agent_runtime = self._resolve_agent_runtime(details, config)
             
             # Resolve approval configuration
-            agent_approval = self._resolve_agent_approval(details, config)
+            agent_approval = self._resolve_agent_approval(
+                details, config, chosen_by_user=bool(cli_approval(cli_config or {}))
+            )
             
             # Preserve the complete YAML LLM mapping (endpoint, credentials,
             # sampling, retries, and provider-specific options) while adding
