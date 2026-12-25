@@ -21,7 +21,7 @@ def _bundle(path, name):
     return path
 
 
-@pytest.mark.parametrize("name", ["../beside", "/tmp/elsewhere", "a/b", "..", "", ["x"], None])
+@pytest.mark.parametrize("name", ["../beside", "/tmp/elsewhere", "a/b", "a\\b", "C:x", "..", ".git", " ", "", ["x"], None])
 def test_unpack_needs_a_plain_recipe_name(tmp_path, capsys, name):
     out = tmp_path / "out"
     out.mkdir()
@@ -33,10 +33,11 @@ def test_unpack_needs_a_plain_recipe_name(tmp_path, capsys, name):
     assert list(out.iterdir()) == []
 
 
-def test_unpack_uses_the_name_of_the_manifest(tmp_path):
-    bundle = _bundle(tmp_path / "x-1.0.0.praison", "my.recipe_1-a")
+@pytest.mark.parametrize("name", ["my.recipe_1-a", "My Recipe: part 2", "ரெசிபி"])
+def test_unpack_uses_the_name_of_the_manifest(tmp_path, name):
+    bundle = _bundle(tmp_path / "x-1.0.0.praison", name)
     assert RecipeHandler().cmd_unpack([str(bundle), "-o", str(tmp_path / "out")]) == 0
-    assert (tmp_path / "out" / "my.recipe_1-a" / "TEMPLATE.yaml").is_file()
+    assert (tmp_path / "out" / name / "TEMPLATE.yaml").is_file()
 
 
 @pytest.fixture

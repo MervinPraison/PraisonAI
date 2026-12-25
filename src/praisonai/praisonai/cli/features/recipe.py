@@ -13,12 +13,18 @@ All commands use the canonical `praisonai recipe` prefix.
 import json
 import sys
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Dict, Iterator, List, Optional
 
 
 # Folders of a recipe directory that are made on this machine and not packed.
 _UNPACKED_FOLDERS = {"__pycache__", "node_modules", "venv"}
+
+
+def _is_folder_name(name: Any) -> bool:
+    """Whether *name* is one visible folder; `recipe pack` allows spaces and any script."""
+    return (isinstance(name, str) and bool(name.strip()) and name.isprintable()
+            and not name.startswith(".") and PureWindowsPath(name).name == name)
 
 
 def _bundle_files(root: Path) -> Iterator[Path]:
@@ -1126,7 +1132,7 @@ OPENAI_API_KEY=your-api-key
             
             output_dir = Path(parsed["output"])
             
-            from praisonai.recipe.registry import _safe_extractall, _validate_name
+            from praisonai.recipe.registry import _safe_extractall
             
             with tarfile.open(bundle_path, "r:gz") as tar:
                 # Read manifest
@@ -1141,10 +1147,10 @@ OPENAI_API_KEY=your-api-key
                     recipe_name = bundle_path.stem.split("-")[0]
                 
                 # The name becomes a folder below the output directory.
-                if not isinstance(recipe_name, str) or not _validate_name(recipe_name):
+                if not _is_folder_name(recipe_name):
                     self._print_error(
                         f"Invalid recipe name in bundle: {recipe_name!r}. "
-                        "Names must be alphanumeric with optional dots, hyphens, or underscores."
+                        "It must be the name of one folder that is not hidden."
                     )
                     return self.EXIT_VALIDATION_ERROR
                 
