@@ -75,7 +75,25 @@ const team = new AgentTeam({
 await team.start();
 ```
 
-### 3. Task-Based Agent Example
+### 3. An Answer You Can Compute With
+
+Give a call a schema as `output`. The answer is checked against it, and TypeScript knows its type.
+
+```typescript
+import { Agent } from 'praisonai';
+import { z } from 'zod';
+
+const Trip = z.object({ city: z.string(), days: z.number(), sights: z.array(z.string()) });
+
+const agent = new Agent({ instructions: 'You plan city trips.' });
+const trip = await agent.start('Two days in Rome', { output: Trip });
+
+console.log(trip.sights.length, trip.days + 1);
+```
+
+`await agent.run('Two days in Rome', { returnOutcome: true })` tells you how a run went: its answer, steps, tokens and cost, also when it failed.
+
+### 4. Task-Based Agent Example
 
 Use `Task` to say who does what, what a good answer looks like, and which tasks it builds on.
 
@@ -147,7 +165,7 @@ import { AutoAgents } from 'praisonai';
 const answers = await new AutoAgents({ pattern: 'sequential' }).start('Write a short article about tea');
 ```
 
-### 4. A Single Agent
+### 5. A Single Agent
 
 ```typescript
 import { Agent } from 'praisonai';
@@ -160,7 +178,7 @@ await agent.chat('Now explain it to a five-year-old.'); // remembers the first q
 
 An agent remembers everything said to it, so create one agent for each conversation.
 
-### 5. Choose a Model
+### 6. Choose a Model
 
 Set `llm` on any agent. One team can mix providers, and a local model needs no API key.
 
@@ -199,7 +217,7 @@ AI SDK 7 sends system messages as leading instructions, in their original order.
 
 More: [Agent Teams](https://praison.ai/docs/js/agents) · [Tasks](https://praison.ai/docs/js/tasks) · [Tools](https://praison.ai/docs/js/tools) · [all TypeScript docs](https://praison.ai/docs/js/typescript) · [`examples/`](https://github.com/MervinPraison/PraisonAI/tree/main/src/praisonai-ts/examples)
 
-### 6. Test without a Model
+### 7. Test without a Model
 
 `praisonai/testing` plays the model's part, so tests need no key, network or money. It works in Jest,
 Vitest and `node:test`.

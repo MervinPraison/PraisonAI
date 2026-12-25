@@ -17,6 +17,7 @@ import type {
 import { isSchemaObject } from '../../../schema/to-json-schema';
 import { toolCallInput } from '../../tool-arguments';
 import { pictureOf, withoutEmptyText } from '../image-parts';
+import { tokenUsage } from '../usage';
 import { importAISDK } from './import-ai';
 
 /**
@@ -307,9 +308,20 @@ export function extractToolCallsFromContent(content: unknown[]): ToolCall[] {
 export function toPraisonUsage(usage: any): PraisonTokenUsage | undefined {
   if (!usage) return undefined;
   const num = (v: any): number => (typeof v === 'number' && Number.isFinite(v) ? v : v?.total ? num(v.total) : 0);
-  const promptTokens = num(usage.inputTokens ?? usage.promptTokens);
-  const completionTokens = num(usage.outputTokens ?? usage.completionTokens);
-  return { promptTokens, completionTokens, totalTokens: promptTokens + completionTokens };
+  // ai 5 has `cachedInputTokens`, ai 6 and 7 `inputTokenDetails`, and their model objects `inputTokens: { cacheRead }`.
+  const { inputTokens: read, outputTokens: written, inputTokenDetails: details } = usage;
+  return tokenUsage(num(read ?? usage.promptTokens), num(written ?? usage.completionTokens), {
+    cachedTokens: num(read?.cacheRead ?? details?.cacheReadTokens ?? usage.cachedInputTokens),
+    cacheWriteTokens: num(read?.cacheWrite ?? details?.cacheWriteTokens),
+    reasoningTokens: num(written?.reasoning ?? usage.outputTokenDetails?.reasoningTokens ?? usage.reasoningTokens),
+  });
+}
+
+/** `messages` with one more line at the end of the instructions. */
+export function withInstruction(messages: Message[], text: string): Message[] {
+  const last = messages.map((message) => message.role).lastIndexOf('system');
+  if (last < 0) return [{ role: 'system', content: text }, ...messages];
+  return messages.map((message, index) => (index === last ? { ...message, content: `${message.content}\n\n${text}` } : message));
 }
 
 /**
@@ -484,15 +496,10 @@ export function fromAISDKStreamChunk(chunk: {
  * Map praisonai-ts tool choice to AI SDK format
  */
 export function toAISDKToolChoice(
-  toolChoice?: 'auto' | 'none' | 'required' | { type: 'tool'; toolName: string }
+  toolChoice?: 'auto' | 'none' | 'required' | { type: 'tool'; toolName: string } | { type: 'function'; function: { name: string } }
 ): 'auto' | 'none' | 'required' | { type: 'tool'; toolName: string } | undefined {
-  if (!toolChoice) return undefined;
-  
-  if (typeof toolChoice === 'string') {
-    return toolChoice;
-  }
-  
-  return toolChoice;
+  if (typeof toolChoice === 'object' && 'function' in toolChoice) return { type: 'tool', toolName: toolChoice.function.name };
+  return toolChoice || undefined;
 }
 
 /**

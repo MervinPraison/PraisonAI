@@ -1,6 +1,6 @@
 {
   "name": "praisonai",
-  "version": "1.13.0",
+  "version": "1.14.0",
   "description": "Open-source TypeScript and JavaScript AI agent framework for Node.js, on hosted or local models. The JavaScript SDK of PraisonAI.",
   "type": "commonjs",
   "main": "dist/index.js",
@@ -791,7 +791,7 @@
   "scripts": {
     "build": "npm run build:cjs && npm run build:esm",
     "build:cjs": "tsc",
-    "build:esm": "tsc -p tsconfig.esm.json && node scripts/esm-shim.js && node scripts/esm-package.js",
+    "build:esm": "tsc -p tsconfig.esm.json && node scripts/esm-shim.js && node scripts/esm-package.js && node scripts/join-esm.js",
     "verify:dist": "node scripts/verify-dist.mjs",
     "test": "jest",
     "lint": "eslint . --ext .ts",

@@ -57,13 +57,13 @@ describe('a schema for a single string', () => {
   const word = { type: 'string', minLength: 3 };
 
   it('keeps the whole text when JSON is only a part of it', async () => {
-    expect(await checkAnswer(z.union([z.string(), z.array(z.number())]), 'see [1]', true)).toEqual({ text: 'see [1]' });
-    expect(await checkAnswer(z.string(), 'Use ```"abc"``` here', true)).toEqual({ text: 'Use ```"abc"``` here' });
-    expect(await checkAnswer(z.string(), '', true)).toEqual({ text: '' });
+    expect(await checkAnswer(z.union([z.string(), z.array(z.number())]), 'see [1]', true)).toEqual({ text: 'see [1]', value: 'see [1]' });
+    expect(await checkAnswer(z.string(), 'Use ```"abc"``` here', true)).toEqual({ text: 'Use ```"abc"``` here', value: 'Use ```"abc"``` here' });
+    expect(await checkAnswer(z.string(), '', true)).toEqual({ text: '', value: '' });
   });
 
   it.each(['123', 'true', 'null', 'see [1]', '{"a":1}', 'Paris'])('takes %s when the provider has decoded it', async (text) => {
-    expect(await checkAnswer(word, text, true)).toEqual({ text });
+    expect(await checkAnswer(word, text, true)).toEqual({ text, value: text });
     const a = new Agent({ instructions: 'Help.', llm: 'anthropic/claude-sonnet-4-5', verbose: false, stream: false, outputSchema: word } as any);
     jest.spyOn(a as any, 'getBackend').mockResolvedValue({ generateObject: async () => ({ object: text }) } as any);
     expect(await a.chat('one word')).toBe(text);
@@ -125,7 +125,9 @@ describe('checkAnswer', () => {
   it('takes what JSON cannot hold in the form the model was asked for', async () => {
     const schema = z.object({ day: z.date(), id: z.bigint(), tags: z.set(z.string()), n: z.number() });
     const answer = '{"day":"2026-01-02T00:00:00Z","id":12,"tags":["a"],"n":1}';
-    expect(await checkAnswer(schema, answer)).toEqual({ text: answer });
+    expect(await checkAnswer(schema, answer)).toEqual({
+      text: answer, value: { day: new Date('2026-01-02T00:00:00Z'), id: 12n, tags: new Set(['a']), n: 1 },
+    });
     // The answer is given back as it is, so a number has to be one.
     expect(await checkAnswer(schema, answer.replace('"n":1', '"n":"1"'))).toEqual({ problem: expect.stringMatching(/^n: /) });
     expect(await checkAnswer(schema, answer.replace('2026', 'x'))).toEqual({ problem: expect.stringMatching(/^day: /) });

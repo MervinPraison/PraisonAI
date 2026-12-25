@@ -1,8 +1,8 @@
 /**
  * Requests to OpenAI and compatible servers over `fetch`: what the `openai`
  * package does for `client.chat.completions.create(...)`, for much less work and
- * without loading the package. Errors are the package's own classes, so
- * `instanceof OpenAI.APIError` and `status`, `code`, `headers`, ... keep working.
+ * without loading the package. Errors are an `LLMError` and of the package's own
+ * classes too, so `instanceof OpenAI.APIError` and `status`, `code`, `headers`, ... keep working.
  *
  * A request is sent once; callers decide with `withRetries` whether to send it again.
  */
@@ -10,8 +10,10 @@
 import { APIConnectionError, APIConnectionTimeoutError, APIError, APIUserAbortError, OpenAIError } from 'openai/core/error';
 import { linkAbortSignal, type AbortLink } from '../utils/abort-link';
 import { timerDelay } from '../utils/timers';
-import { setHidden, withoutKeys } from '../utils/hidden';
-import { getEnv, isBrowserLikeRuntime } from './openaiClientOptions';
+import { setHidden } from '../utils/hidden';
+import { getEnv, isBrowserLikeRuntime, isOpenAIHost } from './openaiClientOptions';
+import type { LLMError } from '../errors-base';
+import { checkHeaders, noAnswer, readJson, statusIn, toModelError, type AskedModel } from './model-error';
 import { readLines } from './sse';
 
 /**
@@ -55,7 +57,7 @@ type HeaderValues = Record<string, string | null | undefined>;
 const DEFAULT_TIMEOUT_MS = 600_000;
 
 export class OpenAIFetchClient implements ChatClient {
-  readonly baseURL: string;
+  readonly baseURL!: string;
   readonly api?: OpenAIApi;
   readonly responses = {
     create: (params: any, options?: RequestOptions): Promise<any> => this.post('/responses', params, options),
@@ -76,7 +78,7 @@ export class OpenAIFetchClient implements ChatClient {
       throw new OpenAIError('A browser would show your API key to its user. If you accept that, set `dangerouslyAllowBrowser: true`.');
     }
     const { baseURL = getEnv('OPENAI_BASE_URL')?.trim() } = options;
-    this.baseURL = baseURL || 'https://api.openai.com/v1';
+    setHidden(this, { baseURL: baseURL || 'https://api.openai.com/v1' });
     this.api = options.api;
     this.defaults = {
       accept: 'application/json',
@@ -96,18 +98,22 @@ export class OpenAIFetchClient implements ChatClient {
       { 'content-type': 'application/json' },
       options.headers
     );
-    const url = requestURL(this.baseURL, path, this.options.defaultQuery);
     const body = JSON.stringify(params);
     if (options.signal?.aborted) throw new APIUserAbortError();
 
+    const asked = { ...askedOf(this.baseURL, params.model), headers };
     const link = linkAbortSignal(options.signal);
     let streaming = false;
     try {
+      const url = requestURL(this.baseURL, path, this.options.defaultQuery);
       const response = await this.send(url, { method: 'POST', headers, body, signal: link.signal }, link, options);
-      if (!response.ok) throw await statusError(response, headers);
-      if (!params.stream) return await readAnswer(response);
-      streaming = true;
-      return new ChatStream(response, link);
+      if (!response.ok) throw await statusError(response);
+      const answer = params.stream ? new ChatStream(response, link, asked) : await readAnswer(response, this.baseURL);
+      streaming = Boolean(params.stream);
+      if (typeof answer === 'object' && answer) askedFor.set(answer, asked);
+      return answer;
+    } catch (error) {
+      throw options.signal?.aborted ? error : toModelError(error, asked);
     } finally {
       if (!streaming) link.unlink();
     }
@@ -122,12 +128,15 @@ export class OpenAIFetchClient implements ChatClient {
     } catch (error: any) {
       if (signal?.aborted) throw new APIUserAbortError();
       // A header that cannot be sent (a line break in a key) is not the network's fault: this throws again.
-      new Headers(request.headers);
+      checkHeaders(request.headers as Record<string, string>);
       // Runtimes also give up by themselves, each with its own words.
       const timedOut = link.signal.aborted || /timed? ?out|^AbortError/i.test(`${error} ${error?.cause ?? ''}`);
       // The code tells a server that was never reached from one that did not answer.
-      if (timedOut) throw Object.assign(new APIConnectionTimeoutError(), { code: error?.cause?.code });
-      throw new APIConnectionError({ cause: typeof error === 'object' ? error : new Error(String(error)) });
+      const cause = typeof error !== 'object' ? new Error(String(error ?? ''))
+        // An abort reads as a cancel by the caller.
+        : link.signal.aborted ? Object.assign(new Error('No answer came in time.'), { code: 'TIMEOUT' }) : error;
+      throw timedOut
+        ? Object.assign(new APIConnectionTimeoutError(), { code: error?.cause?.code, cause }) : new APIConnectionError({ cause });
     } finally {
       clearTimeout(timer);
     }
@@ -153,7 +162,7 @@ export class ChatStream implements AsyncIterable<any> {
   /** Whether the server closed the stream with `[DONE]`. */
   endedWithDone = false;
 
-  constructor(private readonly response: Response, private readonly link: AbortLink) {}
+  constructor(private readonly response: Response, private readonly link: AbortLink, private readonly asked: AskedModel) {}
 
   async *[Symbol.asyncIterator](): AsyncGenerator<any, void, undefined> {
     let complete = false;
@@ -178,7 +187,7 @@ export class ChatStream implements AsyncIterable<any> {
       complete = true;
     } catch (error) {
       // The reader of the chunks knows its own signal.
-      if (!this.link.signal.aborted) throw error;
+      if (!this.link.signal.aborted) throw toModelError(error, this.asked);
     } finally {
       if (!complete) this.link.abort();
       this.link.unlink();
@@ -187,10 +196,17 @@ export class ChatStream implements AsyncIterable<any> {
 
   private parse(data: string): any {
     const chunk = JSON.parse(data);
-    if (chunk?.error) throw new APIError(undefined, chunk.error, undefined, this.response.headers);
+    if (chunk?.error) throw toModelError(new APIError(undefined, chunk.error, undefined, this.response.headers), this.asked);
     return chunk;
   }
 }
+
+/** Whom a request to `baseURL` asks. Of a server that is not OpenAI's we know only the protocol. */
+export const askedOf = (baseURL: string, model: string): AskedModel =>
+  ({ provider: isOpenAIHost(baseURL) ? 'openai' : 'openai-compatible', model, url: baseURL });
+
+/** Whom an answer came from, with the headers of its request: they say which keys to keep out of an error that is found in it. */
+export const askedFor = new WeakMap<object, AskedModel>();
 
 function requestURL(baseURL: string, path: string, query: Record<string, string | undefined> = {}): string {
   const url = new URL(baseURL.replace(/\/$/, '') + path);
@@ -211,8 +227,8 @@ function joinHeaders(...sources: Array<HeaderValues | undefined>): Record<string
   return joined;
 }
 
-async function statusError(response: Response, sent: Record<string, string>): Promise<APIError> {
-  const text = withoutKeys(await response.text().catch((error) => String(error?.message ?? error)), sent);
+async function statusError(response: Response): Promise<APIError> {
+  const text = await response.text().catch((error) => String(error?.message ?? error));
   let body: any;
   try {
     body = JSON.parse(text);
@@ -223,11 +239,19 @@ async function statusError(response: Response, sent: Record<string, string>): Pr
   return APIError.generate(response.status, body, body?.error ? undefined : text, response.headers);
 }
 
-async function readAnswer(response: Response): Promise<any> {
-  const text = await response.text();
-  if (!/^[^;]*(?:application\/json|\+json)/i.test(response.headers.get('content-type') ?? '')) return text;
-  const answer = JSON.parse(text);
+async function readAnswer(response: Response, baseURL: string): Promise<any> {
+  const isJson = /^[^;]*(?:application\/json|\+json)/i.test(response.headers.get('content-type') ?? '');
+  const answer = await (isJson ? readJson(response, baseURL) : response.text());
   if (!answer || typeof answer !== 'object') return answer;
   // As in the `openai` package; `raw` hands the answer to callers.
   return Object.defineProperty(answer, '_request_id', { value: response.headers.get('x-request-id'), enumerable: false });
+}
+
+/** The error for what came with status 200 and is no answer: a page of another server, or a failure that a gateway passes on. */
+export function notAnAnswer(answer: any, { baseURL }: ChatClient, model: string): LLMError {
+  const asked = askedFor.get(answer) ?? askedOf(baseURL, model);
+  const error = answer?.error;
+  const status = error && statusIn(error);
+  return toModelError(status ? APIError.generate(status, { error }, undefined, new Headers())
+    : new APIError(undefined, error, error ? undefined : noAnswer(typeof answer === 'string' ? answer : JSON.stringify(answer), baseURL), undefined), asked);
 }

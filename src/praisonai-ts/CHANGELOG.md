@@ -2,6 +2,107 @@
 
 What changed in each release of the `praisonai` npm package.
 
+## 1.14.0 (December 2026)
+
+One loop runs every agent, and an answer can be a checked, typed value. Read
+[Behaviour changes](#behaviour-changes-in-1140) before you upgrade: the first one changes
+the answers of most agents.
+
+### Typed answers
+
+- `const person = await agent.start('Ada Lovelace, 36', { output: Person })` gives the
+  checked value of a zod schema, another Standard Schema or a JSON Schema, and TypeScript
+  knows its type (for a plain JSON Schema, write `start<Person>(...)`). `chat()`, `run()` and
+  `streamEvents()` take a schema as well.
+- A `Task` with `output: Person` has the value in `task.value`, and `task.valueIn(result)`
+  reads it from one run of a team or a flow. `handoff({ agent, output: Person })` gives
+  `result.value`.
+- `agent.run()` is `start()` for programs: it prints nothing and does not stream.
+- `{ returnOutcome: true }` on `run()`, `start()` and `chat()` gives a `RunOutcome`: how the
+  run ended, the answer, each step with its tool calls, the messages, the tokens and the
+  cost. A run that fails or is cancelled then says so instead of throwing.
+- `AgentOptions` and `RunOptions` are the options of an agent and of one call. An editor
+  shows what each does and its default. The old type names still work.
+- An option of one call that nothing reads is named in a warning, with the right one.
+
+### Models
+
+- OpenAI, Claude, Gemini, compatible servers and AI SDK models run through the same loop
+  and take the same options.
+- Every failed model call is an `LLMError` with `provider`, `modelName`, a category and what
+  to do about it. The error classes and fields of before still match.
+- The `usage` of a provider's answer includes `cachedTokens`, `cacheWriteTokens` and `reasoningTokens`, and
+  `maxBudget` counts cached tokens at their lower price.
+- `llm: { model, promptCaching: true }` works for Claude, also as an AI SDK model.
+- Claude keeps its thinking between rounds of tool calls.
+- Claude and Gemini get a schema in their own field for it.
+
+### Smaller and faster
+
+- `import 'praisonai'` loads 139 files instead of 407, and `praisonai/core` 15 instead of
+  142. The package is a quarter smaller on disk.
+
+### Fixed
+
+- Runs of one agent that overlap no longer mix their reminders to learn, the reason of a
+  `retry` event, their skill review or `lastStopReason`.
+- Critique, plan, summary and other helper requests use the `fetch`, `maxTokens`, retries and
+  fallback models of the agent, also with another provider.
+- A plan counts toward `maxBudget` and `costSummary`.
+- `lastStopReason` is right after a cached answer and after a plan that failed.
+- A `selfImprove` policy that throws no longer fails the answer.
+- A tool forced by its name works with models reached through the AI SDK.
+- `OpenAIProvider.generateObject()` takes a JSON Schema with optional fields.
+- `generateWithTools()` counts its rounds right. `EnhancedAgent` uses `outputSchema`, streams
+  with tools, asks for an answer at `maxToolCalls` and adds up the tokens of all requests.
+- The answer is printed once: no plan twice, and no critique or verdict after it. Claude and
+  Gemini print their answer without streaming too. An agent with `verbose: false` no longer
+  silences the others.
+- `switchModel()`, called by a tool, counts from the next request on with every provider.
+- Streamed answers of NVIDIA NIM, Ollama, LM Studio and `openai-compatible/` models count
+  toward `costSummary` and `maxBudget`.
+- A model call that is answered with a web page or an error under status 200 fails with an
+  `LLMError` that shows the text. Claude, Gemini and AI SDK errors show the server's own
+  message, and "Connection error" says why.
+- API keys and the password in an address are kept out of errors and printed agents. Servers
+  do not show visitors the address of the model server.
+- `reasoningEffort: 'minimal'` works on GPT-5.1 and later, and through the AI SDK.
+- `jsonSchema()` of the AI SDK works as `outputSchema`, and an autonomous run with a schema
+  notices its `completionPromise`.
+- A task `handler` may return an object: the answer is its JSON, not `[object Object]`.
+- Tool calls that a server sends without an id get one, so that events and results match.
+- `import 'praisonai'` prints no warnings in Vite's dev server. A web page without a connection
+  reports the failed request, not a missing file of the SDK.
+- Without streaming, a model that called a tool nobody offered made the answer `The model
+  wants to use tools ...`. The answer is now the text of the model.
+
+### Behaviour changes in 1.14.0
+
+- **No temperature is sent unless you set one**, as in Python, so the default of the model
+  counts: 1 for most. It was 0.7. To keep that, use `llm: { model, temperature: 0.7 }`, where
+  the model takes one.
+- A run that is cancelled between two requests or while a tool works rejects with a
+  `ModelAnswerError` with the code `CANCELLED`, as one cancelled during a request does. Your
+  own reason is in `error.cause`.
+- An answer that a model refused to give in a schema has the code `REFUSED`, not
+  `INVALID_OUTPUT`. The text of model errors is longer.
+- `lastStopReason` is `max_steps` after an `autonomy` run that was stopped before it was done.
+  It was `completed`.
+- A plan that the model refused or left empty rejects. It was skipped without a word.
+- A plan is printed when it is complete, not word by word. It follows the agent's
+  `temperature` and `maxTokens`, so a low `maxTokens` can cut it.
+- When Claude or Gemini refuses the field for a schema, the request is sent once more
+  without it. Claude's thinking is left out when the instructions, tools or history changed.
+- With `maxBudget`, streamed answers of a model on your own machine count at the default
+  price, as they did without streaming.
+- A guardrail's own answer for a task has to fit the schema of the task.
+- `generateWithTools()` runs the calls of one reply together where that is safe, and rejects
+  at once when it is cancelled. Its last request, at the limit, has no `tool_choice`.
+- `EnhancedAgent.usage` is the sum of all requests of a chat. It was the last one.
+- In TypeScript, a subclass of `Agent` with a `run()` of its own has to fit
+  `run(prompt?, options?): Promise<string>`.
+- `declare module` that adds fields to `SimpleAgentConfig` has to name `AgentOptions` now.
+
 ## 1.13.0 (December 2026)
 
 The features that Python had and JavaScript did not. Read

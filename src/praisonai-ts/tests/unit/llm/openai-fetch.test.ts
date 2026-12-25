@@ -109,7 +109,6 @@ const cases: Record<string, Case> = {
   'an async key': { answer: json({}), client: { apiKey: async () => 'fresh' } },
   'an async key that fails': { client: { apiKey: async () => { throw new Error('vault down'); } } },
   'an async key that is empty': { client: { apiKey: async () => '' } },
-  'a key that no header can hold': { client: { apiKey: 'a\nb' } },
   'a base URL that is none': { client: { baseURL: 'nowhere' } },
   'a 400': { answer: fail(400, { message: 'bad', type: 'invalid_request_error', param: 'model', code: 'x' }) },
   ...Object.fromEntries([401, 403, 404, 409, 418, 422, 429, 500].map((status) => [`a ${status}`, { answer: fail(status, { message: 'no' }) }])),
@@ -141,8 +140,22 @@ const cases: Record<string, Case> = {
 };
 
 it.each(Object.entries(cases))('%s: the same as with the package', async (_name, test) => {
-  const expected = await outcome(OpenAI, test);
-  expect(await outcome(OpenAIFetchClient, test)).toEqual(expected);
+  const { error: said, ...expected } = await outcome(OpenAI, test);
+  const { error, ...actual } = await outcome(OpenAIFetchClient, test);
+  expect(actual).toEqual(expected);
+  // Ours says what to do as well, and has the package's error as its cause.
+  expect(error).toEqual(said && {
+    ...said,
+    message: expect.stringContaining(said.message.replace(/\.$/, '')),
+    cause: said.cause ?? (/APIUserAbortError|OpenAIError/.test(said.kind) || !error.cause ? undefined : `${said.message}: undefined`),
+  });
+});
+
+// The package lets the runtime quote the header, and with it the key.
+it('a key that no header can hold is named, not quoted', async () => {
+  const { error } = await outcome(OpenAIFetchClient, { client: { apiKey: 'secret\nkey' } });
+  expect(error.message).toMatch(/"authorization" is an invalid header value.*line break/i);
+  expect(error.message).not.toContain('secret');
 });
 
 // The package drops what such a server says; here it is the message.
@@ -154,7 +167,7 @@ it('an error in another shape names the reason', async () => {
 // Not compared: the package tells a timeout by `instanceof Error`, which jest's sandbox breaks.
 it.each([{ client: { timeout: 40 } }, { request: { timeout: 40 } }])('gives up after a timeout (%j)', async (test) => {
   const { error, request } = await outcome(OpenAIFetchClient, test);
-  expect(error).toMatchObject({ kind: 'APIConnectionTimeoutError', isAPIError: true, message: 'Request timed out.' });
+  expect(error).toMatchObject({ kind: 'APIConnectionTimeoutError', isAPIError: true, message: expect.stringMatching(/^Request timed out\..*raise the timeout/) });
   expect(request.dropped).toBe(true);
 });
 

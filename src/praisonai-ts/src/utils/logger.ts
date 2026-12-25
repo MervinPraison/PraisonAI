@@ -1,4 +1,3 @@
-import { PrettyLogger } from './pretty-logger';
 import { createAsyncStore, type AsyncStore } from '../agent/run-scope';
 
 export enum LogLevel {
@@ -252,6 +251,9 @@ export type RunLogs = 'all' | 'warnings' | 'none';
 /** What a debug call that prints nothing returns. A turn makes several. */
 const NOTHING = Promise.resolve();
 
+/** Loaded by the first line that is printed with colours. */
+const prettyLogger = async () => (await import('./pretty-logger')).PrettyLogger;
+
 export class Logger {
     private static _level?: LogLevel;
     private static verbose: boolean = true;
@@ -263,6 +265,8 @@ export class Logger {
     private static runs: Record<RunLogs, number> = { all: 0, warnings: 0, none: 0 };
     /** What the runs let through that `runVerbosity` does not know about, and how many there are. */
     private static unmarked: { logs: RunLogs; count: number } = { logs: 'all', count: 0 };
+    /** What is let through while no run is in progress. */
+    private static outsideRuns: RunLogs = 'all';
     /** What the run this code belongs to lets through. */
     private static runVerbosity: AsyncStore<RunLogs> | null | undefined;
 
@@ -295,6 +299,13 @@ export class Logger {
 
     static setVerbose(verbose: boolean): void {
         this.verbose = verbose;
+        if (verbose) this.outsideRuns = 'all';
+    }
+
+    /** An agent was made. A quiet one says nothing outside its runs either, but what other agents print in theirs is not its business. @internal */
+    static agentMade(verbose: boolean): void {
+        if (verbose) this.setVerbose(true);
+        else this.outsideRuns = 'none';
     }
 
     /**
@@ -326,11 +337,23 @@ export class Logger {
         }
     }
 
+    /** `logs`, but without the answers of models. Who reads debug lines still sees them. @internal */
+    static withoutAnswers(logs: RunLogs): RunLogs {
+        return logs === 'all' && this.level > LogLevel.DEBUG ? 'warnings' : logs;
+    }
+
+    /** Ask a model something that is not for the reader. @internal */
+    static quietly<T>(run: () => Promise<T>): Promise<T> {
+        const now = this.allowed;
+        const logs = this.withoutAnswers(now);
+        return logs === now ? run() : this.duringRun(logs, run);
+    }
+
     private static get allowed(): RunLogs {
         if (!this.verbose) return 'none';
         // Without an async store (Node 18) overlapping runs cannot be told apart: print rather than lose a warning.
-        if (this.runVerbosity === null) return this.runs.all > 0 ? 'all' : this.runs.warnings > 0 ? 'warnings' : this.runs.none > 0 ? 'none' : 'all';
-        return this.runVerbosity?.getStore() ?? (this.unmarked.count > 0 ? this.unmarked.logs : 'all');
+        if (this.runVerbosity === null) return this.runs.all > 0 ? 'all' : this.runs.warnings > 0 ? 'warnings' : this.runs.none > 0 ? 'none' : this.outsideRuns;
+        return this.runVerbosity?.getStore() ?? (this.unmarked.count > 0 ? this.unmarked.logs : this.outsideRuns);
     }
 
     /** Whether lines that are no warning, which go to stdout, are left out. */
@@ -400,11 +423,11 @@ export class Logger {
         const labelled = name ? `[${name}] ${message}` : message;
         if (this.pretty) {
             if (level === LogLevel.WARN) {
-                await PrettyLogger.warning(labelled, context);
+                await (await prettyLogger()).warning(labelled, context);
             } else if (level === LogLevel.ERROR) {
-                await PrettyLogger.error(labelled, context instanceof Error ? circularReplacer()('', context) : context);
+                await (await prettyLogger()).error(labelled, context instanceof Error ? circularReplacer()('', context) : context);
             } else {
-                await PrettyLogger.info(labelled, context);
+                await (await prettyLogger()).info(labelled, context);
             }
             return;
         }
@@ -452,7 +475,7 @@ export class Logger {
         if (this.silent) return;
 
         if (this.pretty) {
-            await PrettyLogger.success(message, data);
+            await (await prettyLogger()).success(message, data);
         } else {
             console.log(`✓ ${message}`);
             if (data) {
@@ -465,7 +488,7 @@ export class Logger {
         if (this.silent) return;
 
         if (this.pretty) {
-            await PrettyLogger.startSpinner(text);
+            await (await prettyLogger()).startSpinner(text);
         } else {
             console.log(`⟳ ${text}`);
         }
@@ -475,7 +498,7 @@ export class Logger {
         if (this.silent) return;
 
         if (this.pretty) {
-            await PrettyLogger.updateSpinner(text);
+            await (await prettyLogger()).updateSpinner(text);
         } else {
             console.log(`⟳ ${text}`);
         }
@@ -486,7 +509,7 @@ export class Logger {
         if (!this.verbose) return;
 
         if (this.pretty) {
-            await PrettyLogger.stopSpinner(success);
+            await (await prettyLogger()).stopSpinner(success);
         } else {
             // Already logged in startSpinner
         }
@@ -496,7 +519,7 @@ export class Logger {
         if (this.silent) return;
 
         if (this.pretty) {
-            await PrettyLogger.table(headers, data);
+            await (await prettyLogger()).table(headers, data);
         } else {
             console.log(headers.join('\t'));
             data.forEach(row => console.log(row.join('\t')));
@@ -507,7 +530,7 @@ export class Logger {
         if (this.silent) return;
 
         if (this.pretty) {
-            await PrettyLogger.section(title, content);
+            await (await prettyLogger()).section(title, content);
         } else {
             console.log(`\n=== ${title} ===`);
             console.log(content);

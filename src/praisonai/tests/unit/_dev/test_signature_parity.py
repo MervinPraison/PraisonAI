@@ -552,7 +552,7 @@ class TestTsExtractor:
         assert set(by_key) == {'Agent.__init__', 'Agent.start'}
         cfg = by_key['Agent.__init__']
         assert cfg['language'] == 'typescript'
-        assert cfg['location'].startswith('src/praisonai-ts/src/agent/simple.ts:')
+        assert cfg['location'].startswith('src/praisonai-ts/src/agent/options.ts:')
         assert 'ctor_location' in cfg['extra']
         params = {p['name']: p for p in cfg['params']}
         assert params['name']['kind'] == 'property' and params['name']['canonical'] == 'name'

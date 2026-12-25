@@ -18,6 +18,7 @@ import { inferProviderFromModel } from '../../model-string';
 import { withFinishReasons } from '../../sse';
 import { getAISDKVersion } from './version';
 import { createNvidiaNimProvider, toNvidiaNimModelId } from './nvidia-nim';
+import { withStreamUsage } from './stream-usage';
 
 /**
  * Parsed model string result
@@ -65,7 +66,7 @@ const CLOUD_SIGN_IN: Record<string, readonly string[]> = {
 /** First AI SDK major whose package takes an apiKey; older ones quietly use other credentials. */
 const API_KEY_SINCE: Record<string, number> = { 'amazon-bedrock': 5, 'google-vertex': 6 };
 
-function getApiKeyFromEnv(providerId: string): string | undefined {
+export function getApiKeyFromEnv(providerId: string): string | undefined {
   return API_KEY_ENV[providerId]?.map(getEnv).find(Boolean);
 }
 
@@ -206,20 +207,22 @@ export async function createAISDKProvider(
   if (/^@(?:ai-sdk|openrouter)\//.test(providerInfo.package)) {
     options = { ...options, fetch: withFinishReasons(options?.fetch) };
   }
+  // The only one of them that has to be asked for the tokens of a stream.
+  const counted = providerInfo.package === '@ai-sdk/openai-compatible' && { includeUsage: true, fetch: withStreamUsage(options?.fetch) };
 
   // Dynamically import the provider package. The comments make bundlers leave
   // these imports to Node: they cannot follow a computed name, and webpack and
   // Turbopack would put an always failing "not found" in its place.
   try {
     if (resolved === 'nvidia-nim') {
-      return await createNvidiaNimProvider(options, providerInfo.package);
+      return await createNvidiaNimProvider({ ...options, ...counted }, providerInfo.package);
     }
 
     if (isLocalServerProvider(resolved)) {
       const settings = { ...options, ...resolveLocalServer(resolved, options) };
       try {
         const { createOpenAICompatible } = await import(/* webpackIgnore: true */ /* turbopackIgnore: true */ /* @vite-ignore */ providerInfo.package);
-        return createOpenAICompatible({ ...settings, name: resolved });
+        return createOpenAICompatible({ ...settings, ...counted, name: resolved });
       } catch (error) {
         // Earlier releases used this package (AI SDK 4 only, Ollama's own protocol).
         // Put together, so that no bundler resolves it: Vite's dev server read a plain
@@ -281,7 +284,7 @@ export async function createAISDKProvider(
       if (!settings.baseURL) {
         throw new AISDKError(`Provider '${resolved}' needs a baseURL, or its address in OPENAI_COMPATIBLE_BASE_URL.`, 'INVALID_REQUEST', false);
       }
-      return createFn({ name: resolved, ...settings } as AISDKProviderOptions);
+      return createFn({ name: resolved, ...settings, ...counted } as AISDKProviderOptions);
     }
     return createFn(settings);
   } catch (error: unknown) {

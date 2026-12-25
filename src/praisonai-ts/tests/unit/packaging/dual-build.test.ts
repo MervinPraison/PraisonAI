@@ -60,7 +60,8 @@ describe('praisonai dual ESM+CJS packaging', () => {
   it('preserves dynamic import() in emitted ESM instead of downleveling to require()', () => {
     // Pick a representative module whose source uses `await import(`.
     // simple.ts (the Agent) uses lazy dynamic imports; its ESM output must keep them.
-    const simpleEsm = path.join(ESM_DIR, 'agent', 'simple.js');
+    // scripts/join-esm.js puts it in this file.
+    const simpleEsm = path.join(ESM_DIR, 'joined', 'agent.js');
     expect(fs.existsSync(simpleEsm)).toBe(true);
 
     const code = fs.readFileSync(simpleEsm, 'utf8');
@@ -85,6 +86,40 @@ describe('praisonai dual ESM+CJS packaging', () => {
     );
     expect(offenders).toEqual([]);
   });
+
+  it('joins what an import loads, and keeps every module path, name and class name', () => {
+    const script = [
+      `import * as root from ${JSON.stringify(ESM_ENTRY)};`,
+      ...['agent/simple', 'tools/decorator', 'memory/file-memory', 'knowledge/adapters'].map((name, i) =>
+        `import * as m${i} from ${JSON.stringify(path.join(ESM_DIR, `${name}.js`))};`),
+      // esbuild tells two things of one name apart as `loop2` or `_Agent`. No export may show that.
+      `const { createRequire } = await import('node:module');`,
+      `const cjs = createRequire(${JSON.stringify(ESM_ENTRY)})(${JSON.stringify(path.join(PKG_ROOT, 'dist', 'index.js'))});`,
+      `const bad = Object.keys(root).filter((k) => typeof root[k] === 'function' && root[k].name !== cjs[k].name);`,
+      `console.log(JSON.stringify([m0.Agent === root.Agent, m1.FunctionTool === root.FunctionTool, m2.FileMemory === root.FileMemory,`,
+      `  root.Agent.name, new root.HandoffError('x').constructor.name, bad, m3.listKnowledgeAdapters().sort()]));`,
+    ].join('\n');
+    const out = execFileSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8' });
+    expect(JSON.parse(out)).toEqual([
+      true, true, true, 'Agent', 'HandoffError', [], ['chroma', 'pinecone', 'qdrant', 'sqlite', 'weaviate'],
+    ]);
+    for (const file of ['agent.js', 'team.js', 'rest.js']) expect(fs.existsSync(path.join(ESM_DIR, 'joined', file))).toBe(true);
+  }, 60000);
+
+  it('loads for `require` only what is used, under every name', () => {
+    const script = [
+      `const own = () => Object.keys(require.cache).filter((file) => file.includes('dist')).length;`,
+      `const all = require(${JSON.stringify(path.join(PKG_ROOT, 'dist', 'index.js'))});`,
+      `const first = own();`,
+      `const { createTool } = all;`,
+      `const one = own();`,
+      `const missing = Object.keys(all).filter((name) => all[name] === undefined);`,
+      `import(${JSON.stringify(ESM_ENTRY)}).then((esm) => console.log(JSON.stringify([first, one < 20, typeof createTool, missing,`,
+      `  Object.keys(esm).filter((name) => !(name in all)), Object.keys(all).filter((name) => !(name in esm)), all.Team === all.AgentTeam])));`,
+    ].join('\n');
+    const out = execFileSync(process.execPath, ['-e', script], { encoding: 'utf8' });
+    expect(JSON.parse(out)).toEqual([1, true, 'function', [], [], [], true]);
+  }, 60000);
 
   it('loads the ESM entry in native Node ESM and constructs an Agent', () => {
     // Run in a real child Node process so ts-jest cannot rewrite the dynamic

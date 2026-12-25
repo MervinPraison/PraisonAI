@@ -20,9 +20,14 @@
 
 // The agent loop itself.
 export { Agent } from './agent/simple';
+export type { EndedRun } from './agent/run-outcome';
+export type { Infer, Schema } from './tools/infer';
 export type {
   AgentEvent,
+  AgentOptions,
+  AgentRunOptions,
   AgentStreamOptions,
+  RunOptions,
   SimpleAgentConfig,
   StopReason,
 } from './agent/simple';

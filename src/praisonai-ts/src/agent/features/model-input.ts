@@ -17,8 +17,6 @@ export interface ResolvedModelInput {
   name?: string;
   config?: LLMConfig;
   provider?: LLMProvider;
-  /** The model object has its own temperature, so the Agent's default is not sent. */
-  ownTemperature?: boolean;
 }
 
 const LLM_CONFIG_KEYS: ReadonlyArray<string> = [
@@ -96,7 +94,7 @@ export function resolveModelInput(
       const id = value.modelId || 'model';
       // `openai.responses` and `google.generative-ai` name the vendor first.
       const vendor = value.provider?.split('.')[0] || 'custom';
-      return { name: id.includes('/') ? id : `${vendor}/${id}`, provider: fromAISDKModel(value, settings?.()), ownTemperature: true };
+      return { name: id.includes('/') ? id : `${vendor}/${id}`, provider: fromAISDKModel(value, settings?.()) };
     }
     const config = toLLMConfig(option, value);
     if (config) return { name: config.model || undefined, config };

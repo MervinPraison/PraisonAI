@@ -23,6 +23,9 @@ export async function logErrorOnce(message: string, error: unknown, signal?: Abo
     return Logger.info(code === 'TIME_LIMIT' ? limit! : 'The request was cancelled.');
   }
   // Providers repeat a wrong key in their answer, and logs are read by more people than have the key.
-  const { redactError, redactText } = await import('../observability/redact');
+  const redact = await import('../observability/redact').catch(() => undefined);
+  // A page that lost its connection cannot load it either. It still has to be told why the request failed.
+  if (!redact) return Logger.error(message);
+  const { redactError, redactText } = redact;
   await Logger.error(`${message}: ${redactText(error instanceof Error ? error.message : String(error))}`, redactError(error));
 }

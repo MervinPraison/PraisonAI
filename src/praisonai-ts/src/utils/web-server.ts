@@ -3,6 +3,7 @@
  * responses, with an adapter for Node servers (`http`, Express, Next.js pages).
  */
 import type { IncomingMessage, ServerResponse } from 'http';
+import { withoutPlace } from '../llm/model-error';
 import { redactError, redactText } from '../observability/redact';
 
 /** Longest accepted request body. */
@@ -31,13 +32,15 @@ export function jsonResponse(body: unknown, status = 200, headers: Record<string
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json', ...headers } });
 }
 
+/** The text of a failure without the credentials it may quote, and without the address of the model server. */
+export const publicText = (text: string): string => withoutPlace(redactText(text));
+
 /**
- * What a caller is told about a failure: its message, without the credentials
- * it may quote. A provider names the refused key, and Node the header or the URL
- * that it cannot send.
+ * What a caller is told about a failure. A provider names the refused key, and
+ * Node the header or the URL that it cannot send.
  */
 export const errorText = (error: unknown, otherwise = 'Internal server error'): string =>
-  redactText(String((error as Error | undefined)?.message || otherwise));
+  publicText(String((error as Error | undefined)?.message || otherwise));
 
 /** The answer to a request that failed. A 413 leaves the body unread, so that connection cannot be used again. */
 export function errorResponse(error: unknown): Response {

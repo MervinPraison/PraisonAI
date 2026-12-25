@@ -17,25 +17,31 @@
  * Every error raised after text had arrived carries it as `partialText`.
  */
 
+import { LLMError } from '../errors-base';
 import { jsonIn } from '../schema/json-in-text';
 
 export type ModelAnswerErrorCode = 'CANCELLED' | 'TIME_LIMIT' | 'INCOMPLETE' | 'TOKEN_LIMIT' | 'INVALID_OUTPUT' | 'REFUSED';
 
+/** Another try can give a whole or a fitting answer. It is never made by itself: the first one was paid for. */
+const WORTH_ANOTHER_TRY = new Set<ModelAnswerErrorCode>(['INCOMPLETE', 'INVALID_OUTPUT']);
+
 /** A model answer that did not finish, or that does not fit the schema it was asked for (`INVALID_OUTPUT`). */
-export class ModelAnswerError extends Error {
+export class ModelAnswerError extends LLMError {
   readonly code: ModelAnswerErrorCode;
   /** The text received before the answer stopped ('' when there was none). */
   readonly partialText: string;
-  readonly cause?: unknown;
 
   constructor(code: ModelAnswerErrorCode, message: string, partialText = '', cause?: unknown) {
-    super(message);
+    super(message, { cause, isRetryable: WORTH_ANOTHER_TRY.has(code), errorCategory: code === 'INVALID_OUTPUT' ? 'format_error' : 'unknown' });
     // Callers recognise a cancelled request by this name, as with fetch.
     // A time limit has Python's name: called a timeout, it would be tried again as a passing one.
     this.name = code === 'CANCELLED' ? 'AbortError' : code === 'TIME_LIMIT' ? 'InterruptedError' : 'ModelAnswerError';
     this.code = code;
     this.partialText = partialText;
-    if (cause !== undefined) this.cause = cause;
+  }
+
+  toString(): string {
+    return `${this.name}: ${this.message}`;
   }
 }
 
@@ -57,10 +63,11 @@ export function tokenLimitError(): ModelAnswerError {
 }
 
 /** For an answer that a safety filter withheld, or that the model refused without a word. */
-export function refusedError(): ModelAnswerError {
+export function refusedError(partialText = ''): ModelAnswerError {
   return new ModelAnswerError(
     'REFUSED',
-    'The model, or the safety filter of its provider, refused to answer. Word the request differently, or use another model.'
+    'The model, or the safety filter of its provider, refused to answer. Word the request differently, or use another model.',
+    partialText
   );
 }
 

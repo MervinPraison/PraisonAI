@@ -1,4 +1,4 @@
-import { looksLikeJsonSchema } from '../schema/to-json-schema';
+import { isSchemaObject, looksLikeJsonSchema } from '../schema/to-json-schema';
 import { Logger } from '../utils/logger';
 import { getEnv } from '../llm/openaiClientOptions';
 import { notYetHonoured, unhonouredFor } from '../utils/parity-notice';
@@ -72,6 +72,7 @@ import { cacheKey } from './engine/task-features';
 import { renderValidationFeedback, type PreviousOutput } from './engine/task-context';
 import { checkTaskOutput, judgeOf, needsCheck } from './engine/task-guardrail';
 import { sendsBack } from './engine/task-routing';
+import { checkedTaskOutput } from './engine/task-output';
 
 /**
  * How an AgentTeam runs its tasks. `workflow` follows the routes the tasks name
@@ -300,6 +301,8 @@ interface TeamTask extends RunnerEntry {
   status: TeamTaskStatus;
   /** The last answer this task produced. */
   result?: string;
+  /** That answer as the task's schema gives it. */
+  value?: unknown;
   /** Why it failed. */
   error?: string;
   /** Name of the agent that had it in this run. */
@@ -671,7 +674,7 @@ export class AgentTeam extends TeamState {
     const options: AgentChatOptions = {};
     if (Array.isArray(task.tools) && task.tools.length > 0) options.tools = task.tools;
     if (task.outputJson !== undefined && task.outputJson !== null) {
-      if (looksLikeJsonSchema(task.outputJson)) options.outputJson = task.outputJson;
+      if (looksLikeJsonSchema(task.outputJson) && !isSchemaObject(task.outputJson)) options.outputJson = task.outputJson;
       else options.outputPydantic = task.outputJson as Record<string, any>;
     }
     if (task.outputPydantic !== undefined && task.outputPydantic !== null) {
@@ -731,6 +734,7 @@ export class AgentTeam extends TeamState {
     if (task && !task.needsRun()) {
       entry.status = 'completed';
       entry.result = entry.result ?? rawOfResult(task.result) ?? '';
+      entry.value = typeof task.result === 'object' ? task.result?.value : undefined;
       await Logger.debug(`Task ${entry.name}: already completed and rerun is off; skipping.`);
       return entry.result;
     }
@@ -749,6 +753,7 @@ export class AgentTeam extends TeamState {
 
     task?.markStarted();
     entry.status = 'in progress';
+    entry.value = undefined;
     entry.error = undefined;
     run.emit?.({ type: 'task_start', ...source });
 
@@ -876,8 +881,10 @@ export class AgentTeam extends TeamState {
           if (run.signal?.aborted) throw error;
           const { name, message, code, partialText } = (error ?? {}) as Partial<Error & { code: unknown; partialText: string }>;
           // An answer that misses its schema is asked for again, like one that a guardrail
-          // rejected (Python `default_completion_checker`).
-          if (code === 'INVALID_OUTPUT' && attempt < attempts - 1) {
+          // rejected (Python `default_completion_checker`), and so is one that was refused.
+          const missed = code === 'INVALID_OUTPUT'
+            || (code === 'REFUSED' && Boolean(options?.outputJson ?? options?.outputPydantic ?? agent!['outputSchema']));
+          if (missed && attempt < attempts - 1) {
             reject(message!, partialText ?? '');
             await Logger.warn(`Task ${entry.name}: attempt ${attempt + 1}/${attempts} was rejected: ${message}`);
             continue;
@@ -913,7 +920,7 @@ export class AgentTeam extends TeamState {
       // (Python `_apply_task_guardrail`, `_apply_human_review`).
       const parseErrors = task.nonFatalErrors.length;
       const checked = await untilAborted(
-        checkTaskOutput(task, task.buildOutput(result, agentName), judgeOf(agent, run.signal)), run.signal,
+        checkedTaskOutput(task, result, agentName).then((given) => checkTaskOutput(task, given, judgeOf(agent, run.signal))), run.signal,
       );
       throwIfCancelled(run.signal);
       if (checked.rejection === undefined) {
@@ -953,8 +960,9 @@ export class AgentTeam extends TeamState {
     // `outputPydantic` / `outputConfig`: the engine builds the TaskOutput and
     // parses the structured payload the task asked for.
     output ??= task
-      ? task.buildOutput(result, agentName)
-      : this.rawOutput(entry, result, agentName);
+      ? await checkedTaskOutput(task, result, agentName)
+      : { description: entry.prompt, raw: result, agent: agentName, outputFormat: 'RAW' };
+    if (completed) entry.value = output.value;
 
     // `outputVariable`: later prompts and conditions read it (Python `_publish_task_variable`).
     if (completed && task?.outputVariable) this.runVariables[task.outputVariable] = output.raw;
@@ -976,7 +984,7 @@ export class AgentTeam extends TeamState {
       const isRead = this.tasks.some(({ status }) => status === 'not started');
       let kept = result;
       if (agent && isRead && this.contextManager.requestLimits().summarize) {
-        const { summarizeAnswers } = await import('./features/conversation-summary');
+        const { summarizeAnswers } = await import('./features/team-summary');
         kept = await summarizeAnswers(this.contextManager, this.contextRunOffset, prompt, result, agent, run.signal);
         throwIfCancelled(run.signal);
       }
@@ -1032,29 +1040,6 @@ export class AgentTeam extends TeamState {
       task.nonFatalErrors.push(message);
       await Logger.error(`Task ${task.name ?? task.id}: ${message}`);
     }
-  }
-
-  /**
-   * The TaskOutput for an entry that came from a prompt string rather than a
-   * Task: there is no Task to ask, so the shape the team always built stands.
-   */
-  private rawOutput(entry: TeamTask, result: string, agentName: string): TaskOutput {
-    const output: TaskOutput = {
-      description: entry.prompt,
-      raw: result,
-      agent: agentName,
-      outputFormat: 'RAW',
-    };
-    if (entry.options?.outputJson || entry.options?.outputPydantic) {
-      try {
-        const parsed = JSON.parse(result);
-        if (entry.options.outputJson) { output.outputJson = parsed; output.outputFormat = 'JSON'; }
-        else { output.outputPydantic = parsed; output.outputFormat = 'Pydantic'; }
-      } catch {
-        // Not JSON: the raw text stands.
-      }
-    }
-    return output;
   }
 
   private substituteVariables(text: string): string {
@@ -1178,6 +1163,7 @@ export class AgentTeam extends TeamState {
   private reportEnd(entry: TeamTask): void {
     this._run.emit?.({
       type: 'task_finish', ...this.sourceOf(entry), status: entry.status, text: entry.result ?? '',
+      ...(entry.value !== undefined && { value: entry.value }),
       ...(entry.error !== undefined && { error: entry.error }),
     });
   }
@@ -1473,6 +1459,7 @@ export class AgentTeam extends TeamState {
       }
       task.status = 'not started';
       task.result = undefined;
+      task.value = undefined;
       task.error = undefined;
       task.ranOn = undefined;
       task.assignedAgent = undefined;
@@ -1498,7 +1485,7 @@ export class AgentTeam extends TeamState {
   private forOverlappingRun(): AgentTeam {
     const copies = new Map<unknown, Task>();
     for (const { task } of this.givenTasks) {
-      if (task) copies.set(task, Object.assign(Object.create(Object.getPrototypeOf(task)), task));
+      if (task) copies.set(task, Object.assign(Object.create(Object.getPrototypeOf(task)), task, { nonFatalErrors: [...task.nonFatalErrors] }));
     }
     const own = <T>(items: readonly T[]): T[] => items.map((item) => (copies.get(item) as T | undefined) ?? item);
     copies.forEach((copy) => {

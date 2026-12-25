@@ -17,12 +17,11 @@ const LLM_CLASS_ONLY: Array<[keyof LLMConfig, string]> = [
   ['events', 'Use the `hooks` option of the Agent, or agent.streamEvents().'],
   ['webSearch', 'Use the `web` option of the Agent.'],
   ['webFetch', 'Use the `web` option of the Agent.'],
-  ['promptCaching', 'An Agent does not mark prompts for caching yet; the BaseLLM class does.'],
   ['claudeMemory', 'Use the `memory` option of the Agent, or the BaseLLM class.'],
 ];
 
 /** Options often written on the Agent that belong to its model. */
-export const MODEL_OPTIONS = ['maxTokens', 'topP', 'topK', 'seed', 'temperature', 'stopPhrases', 'frequencyPenalty', 'presencePenalty', 'fallbackModels', 'fallback', 'failover'];
+export const MODEL_OPTIONS = ['maxTokens', 'topP', 'seed', 'temperature', 'stopPhrases', 'frequencyPenalty', 'presencePenalty', 'promptCaching', 'fallbackModels', 'fallback', 'failover'];
 
 /** Options of Python's Agent, or of older pages, that have another name here. */
 export const OTHER_NAMES: Record<string, string> = {
@@ -61,6 +60,7 @@ export function modelSettingsOf(llm: LLMConfig | undefined, reasoningEffort: str
     presencePenalty: llm?.presencePenalty,
     seed: seed ?? llm?.seed,
     reasoningEffort,
+    promptCaching: llm?.promptCaching,
   };
   return Object.fromEntries(Object.entries(all).filter(([, value]) => value !== undefined));
 }

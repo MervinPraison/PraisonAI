@@ -14,7 +14,6 @@ import { ranOutOfTime } from './features/turn-end';
 import type { RunStep } from './run-scope';
 import { throwIfCancelled, untilAborted } from './cancelled';
 import { EscalationTrigger } from '../escalation/triggers';
-import { EscalationStage } from '../escalation/types';
 import { BudgetExceededError } from '../tools/registry/types';
 import { linkAbortSignal } from '../utils/abort-link';
 import { Logger } from '../utils/logger';
@@ -305,7 +304,7 @@ export async function runAutonomousLoop(
       }
 
       if (tag) {
-        if (response.includes(tag)) return end('promise', true, response);
+        if (response.includes(tag) || step.said?.includes(tag)) return end('promise', true, response);
       } else {
         // The model used its tools and then stopped by itself.
         if (toolCalls > 0 && response.length > 100) return end('tool_completion', true, response);

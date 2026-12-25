@@ -9,16 +9,17 @@
  * - `new Task({ name, execute, ... })` is a step for an `AgentFlow`, exactly as
  *   before.
  */
-import { Task as TeamTask, type TaskConfig as TeamTaskConfig } from './types';
+import { Task as TeamTask, type TaskConfig as TeamTaskConfig, type TypedTaskConfig } from './types';
 import { Task as FlowTask, type TaskConfig as FlowTaskConfig } from '../workflows';
 
 export interface TaskConstructor {
   /** A step for an `AgentFlow`. */
   new <TInput = any, TOutput = any>(config: FlowTaskConfig<TInput, TOutput>): FlowTask<TInput, TOutput>;
   // `class MyStep extends Task`, `Task<In>` and `Task<In, Out>` compile only when a
-  // single signature takes that many type arguments. The unused three keep this
-  // one out of the way.
-  /** A task for an `AgentTeam`. */
+  // single signature takes that many type arguments. The unused ones keep these
+  // two out of the way.
+  /** A task for an `AgentTeam`. With a schema as `output`, `task.value` is the checked answer. */
+  new <TValue, _B, _C>(config: TypedTaskConfig<TValue>): TeamTask<TValue>;
   new <_A, _B, _C>(config: TeamTaskConfig): TeamTask;
   readonly prototype: FlowTask;
 }
