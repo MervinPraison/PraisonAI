@@ -310,6 +310,27 @@ class TestIgnoreMatcher:
             assert matcher.should_ignore("test.tmp") is True
             assert matcher.should_ignore("test.txt") is False
 
+    def test_ignore_files_with_utf8_bom(self):
+        """A UTF-8 BOM (e.g. Windows Notepad) must not hide the first rule."""
+        from praisonaiagents.knowledge.indexing import IgnoreMatcher
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            praison_ignore = os.path.join(tmpdir, ".praisonignore")
+            with open(praison_ignore, "w", encoding="utf-8-sig") as f:
+                f.write("*.tmp\n*.log\n")
+            git_ignore = os.path.join(tmpdir, ".gitignore")
+            with open(git_ignore, "w", encoding="utf-8-sig") as f:
+                f.write("secrets.env\n")
+
+            matcher = IgnoreMatcher.from_file(praison_ignore)
+            assert matcher.should_ignore("test.tmp") is True
+            assert matcher.should_ignore("app.log") is True
+
+            matcher = IgnoreMatcher.from_directory(tmpdir)
+            assert matcher.should_ignore("test.tmp") is True
+            assert matcher.should_ignore("secrets.env") is True
+            assert matcher.should_ignore("test.txt") is False
+
 
 class TestFileTracker:
     """Tests for file hash/mtime tracking."""
