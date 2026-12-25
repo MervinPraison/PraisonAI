@@ -1896,17 +1896,19 @@ mod tests {
             }
         }
         for reply in replies() {
+            let streams = [true, false].map(|output| {
+                let server = Server {
+                    output,
+                    ..OPENAI_ITSELF
+                };
+                stream_of(&reply, server)
+            });
             for name in known {
                 for odd in &odd {
                     let mut body = reply.clone();
                     spoil(&mut body, name, odd);
                     let _ = read(&body);
-                    for output in [true, false] {
-                        let server = Server {
-                            output,
-                            ..OPENAI_ITSELF
-                        };
-                        let whole = stream_of(&reply, server);
+                    for whole in &streams {
                         // All of the stream, or every other event.
                         for every in [1, 2] {
                             let mut events = whole.clone();
