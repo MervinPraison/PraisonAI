@@ -17,7 +17,7 @@ on:
       # Python tests compare the gateway event types on the wire.
       - 'src/praisonai-ts/src/gateway/index.ts'
       - 'scripts/check_helm_charts.sh'
-      - 'scripts/check_c1[234]_*_imports.sh'
+      - 'scripts/check_c10_c14_imports.sh'
       - 'pyproject.toml'
       - '.github/workflows/test-core.yml'
       - '.github/workflows/agents-suite.yml'
@@ -175,7 +175,7 @@ jobs:
           python -m pytest "$@" -m "$UNIT_MARKERS" $UNIT_ARGS
         }
         gated() {
-          bash "$GITHUB_WORKSPACE/scripts/$1" && unit "${@:2}"
+          bash "$GITHUB_WORKSPACE/scripts/check_c10_c14_imports.sh" "$1" && unit "${@:2}"
         }
         train() {
           shopt -s nullglob
@@ -187,9 +187,9 @@ jobs:
         suite train "$SRC/praisonai-train" train
         suite aitrain "$SRC/aitrain" python -m pytest tests/ -q
         suite mcp "$SRC/praisonai-mcp" \
-          gated check_c12_mcp_imports.sh tests/mcp_server/ tests/unit/test_connectors_cli.py
-        suite sandbox "$SRC/praisonai-sandbox" gated check_c13_sandbox_imports.sh tests/
-        suite deploy "$SRC/praisonai-deploy" gated check_c14_deploy_imports.sh tests/
+          gated mcp tests/mcp_server/ tests/unit/test_connectors_cli.py
+        suite sandbox "$SRC/praisonai-sandbox" gated sandbox tests/
+        suite deploy "$SRC/praisonai-deploy" gated deploy tests/
         suite integration "$SRC/praisonai" \
           python -m pytest tests/integration/ -m "$UNIT_MARKERS" \
           -q --tb=line --disable-warnings \
