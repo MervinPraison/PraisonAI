@@ -66,6 +66,16 @@ def test_edit_uploads_each_picture_of_a_list(server, photo):
     assert PNG in body and MASK in body and photo.encode() not in body
 
 
+def test_edit_takes_base64_text_and_refuses_a_wrong_path(server, photo):
+    picture = PNG + bytes(range(256)) * 20  # as a path, this would be too long
+    server.agent().edit(base64.b64encode(picture).decode(), "Add clouds")
+    (_, body), = server.requests
+    assert picture in body
+    for wrong in ("missing.png", "folder/" * 20 + "missing"):
+        with pytest.raises(FileNotFoundError):
+            server.agent().edit(wrong, "Add clouds")
+
+
 def test_edit_uploads_the_content_of_a_url(server, monkeypatch):
     monkeypatch.setattr(image_agent, "_download", lambda url: PNG)
     server.agent().edit("https://example.com/photo.png?x=1", "Add clouds")

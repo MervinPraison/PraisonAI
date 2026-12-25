@@ -28,7 +28,7 @@ _VARIATION_PROMPT = (
 
 
 def _upload(image: Any) -> Any:
-    """Read a path, URL or data URI into a file object, also in a list.
+    """Read a path, URL, data URI or base64 text into a file object, also in a list.
 
     Bytes, open files and ``pathlib.Path`` pass through.
 
@@ -42,7 +42,16 @@ def _upload(image: Any) -> Any:
     if image.startswith("data:"):
         return BytesIO(base64.b64decode(image.partition(",")[2]))
     is_url = image.lower().startswith(("http://", "https://"))
-    file = BytesIO(_download(image) if is_url else Path(image).expanduser().read_bytes())
+    try:
+        file = BytesIO(_download(image) if is_url else Path(image).expanduser().read_bytes())
+    except OSError:
+        if is_url or len(image) < 100:  # too short for a picture: a wrong path
+            raise
+        try:
+            return BytesIO(base64.b64decode(image, validate=True))
+        except ValueError:
+            pass
+        raise
     file.name = Path(urlsplit(image).path if is_url else image).name or "image.png"
     return file
 
