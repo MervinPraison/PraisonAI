@@ -3736,8 +3736,14 @@ class ToolExecutionMixin:
         - ``ACCEPT_EDITS``: auto-approve file edit/write tools; defer the rest so
           non-edit prompts (shell exec, deletes, external tools) still apply.
         - ``DEFAULT``/unset: defer (return ``None``).
+
+        An approval backend in plan mode (``--plan``, ``/plan``) refuses every
+        changing tool too, and is asked about the rest as usual.
         """
         mode = getattr(self, "_permission_mode", None)
+        in_backend = not self._is_bypass_mode() and self._backend_plan_refuses(function_name)
+        if in_backend:
+            mode = "plan"
         if mode is None:
             return None
         try:
@@ -3776,7 +3782,8 @@ class ToolExecutionMixin:
             # registry-required / explicit ``ask`` rule). This closes the gap
             # where a write-capable tool (e.g. ``send_email``) whose name misses
             # the marker list would otherwise be allowed in plan mode.
-            if (self._is_read_only_tool(kind) and not self._tool_would_prompt(function_name, arguments)
+            if (not in_backend and self._is_read_only_tool(kind)
+                    and not self._tool_would_prompt(function_name, arguments)
                     # Uses up a one-time approval, which the check above only looked at.
                     and not self._permission_manager_restriction(function_name, arguments)):
                 return _wrap(ApprovalDecision(
@@ -3843,6 +3850,22 @@ class ToolExecutionMixin:
             return None
         from ..approval.utils import action_approval_risk
         return action_approval_risk(tool, arguments)
+
+    def _backend_plan_refuses(self, function_name) -> bool:
+        """Whether the approval backend of this agent is in plan mode and the tool may change something.
+
+        The mode is read from the backend at every call, because ``/plan`` switches it.
+        """
+        from ..approval import get_approval_registry
+        registry, name = get_approval_registry(), getattr(self, "name", None)
+        backend = getattr(self, "_approval_backend", None)
+        if backend is None or getattr(backend, "attached_by_default", False) is True:
+            backend = registry._configured_backend(name)
+        if getattr(backend, "permission_mode", None) != "plan":
+            return False
+        from ..approval.utils import READ_APPROVAL_TOOLS
+        return not self._is_read_only_tool(function_name) or function_name not in READ_APPROVAL_TOOLS and bool(
+            registry.is_required(function_name, name) or self._mcp_tool_approval_risk(function_name))
 
     def _tool_would_prompt(self, function_name, arguments=None) -> bool:
         """Return ``True`` when *function_name* would trigger an approval prompt.

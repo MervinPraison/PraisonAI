@@ -110,6 +110,9 @@ FILE_EDIT_TOOLS = frozenset({
     "create_file", "save_file", "append_file", "append_to_file", "mkdir", "create_directory",
 })
 
+# Tools that only read but need an approval: a backend in plan mode asks about them.
+READ_APPROVAL_TOOLS = frozenset({"crawl", "scrape_page", "read_skill_file"})
+
 # Argument keys commonly holding the shell command / file path, in priority order.
 _COMMAND_KEYS = ("command", "cmd", "code", "query")
 # ``src`` covers ``move_file``/``copy_file`` (which take ``src``/``dst``) so a

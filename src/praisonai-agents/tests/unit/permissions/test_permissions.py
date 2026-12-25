@@ -155,6 +155,45 @@ class TestAcceptEditsModeDecision:
         assert decision is not None and decision.approved is True
 
 
+class TestBackendInPlanMode:
+    """An approval backend in plan mode holds for tools that never need an approval too."""
+
+    @pytest.fixture(params=["agent", "registry"])
+    def run(self, request, monkeypatch):
+        from praisonaiagents import Agent
+        from praisonaiagents.approval import ApprovalDecision, get_approval_registry
+        from praisonaiagents.permissions import PermissionMode
+
+        class Backend:
+            permission_mode = PermissionMode.PLAN
+
+            async def request_approval(self, request):
+                return ApprovalDecision(approved=True)
+
+        backend = Backend()
+        monkeypatch.setenv("PRAISONAI_AUTO_APPROVE", "true")
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+        if request.param == "registry":
+            monkeypatch.setattr(get_approval_registry(), "_global_backend", backend)
+        agent = Agent(name="a", instructions="i", approval=backend if request.param == "agent" else None)
+
+        def approved(tool):
+            return agent._resolve_approval_decision(tool, {"x": 1}).approved
+
+        approved.set_mode = lambda mode: setattr(backend, "permission_mode", mode)
+        return approved
+
+    @pytest.mark.parametrize("tool", ["edit_file", "multiedit", "save_note", "schedule_add"])
+    def test_refuses_changing_tools(self, run, tool):
+        assert run(tool) is False
+        run.set_mode("default")  # ``/plan off``
+        assert run(tool) is True
+
+    @pytest.mark.parametrize("tool", ["read_file", "lookup", "crawl"])
+    def test_leaves_reading_tools_alone(self, run, tool):
+        assert run(tool) is True
+
+
 class TestPermissionRule:
     """Tests for PermissionRule."""
     

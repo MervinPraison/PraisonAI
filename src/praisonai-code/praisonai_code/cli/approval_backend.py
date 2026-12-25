@@ -372,9 +372,11 @@ class InteractiveCLIApprovalBackend:
                 approver="permission_mode"
             )
         
-        # PLAN mode: unconditional deny for write/edit/shell operations
-        if self.permission_mode == PermissionMode.PLAN:
-            if request.tool_name in ["write", "edit", "delete", "bash", "shell"]:
+        # PLAN mode: unconditional deny for every tool that may change something
+        if self._plan_forbids(request):
+            from praisonaiagents.approval import utils
+
+            if request.tool_name not in getattr(utils, "READ_APPROVAL_TOOLS", ()):  # these are asked about
                 return ApprovalDecision(
                     approved=False,
                     reason="Blocked by plan mode",
