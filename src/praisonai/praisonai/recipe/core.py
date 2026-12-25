@@ -1199,6 +1199,12 @@ def _execute_praisonai_workflow(
     return _checked(output, error)
 
 
+def _input_text(variables: Dict[str, Any]) -> str:
+    """The run's input as text: ``--var`` values are, defaults and API values may not be."""
+    value = variables.get("input")
+    return "" if value is None else str(value)
+
+
 def _execute_steps_workflow(
     workflow_config: Dict[str, Any],
     config: Dict[str, Any],
@@ -1231,7 +1237,7 @@ def _execute_steps_workflow(
         workflow.allow_dangerous_tools = options.get("allow_dangerous_tools", False)
         # The input goes in as the run's input: start() sets ``{{input}}`` from
         # its argument, over a variable of that name.
-        output = workflow.start(workflow.variables.get("input", ""))
+        output = workflow.start(_input_text(workflow.variables))
         return _checked(output, _workflow_failure(output))
     
     # Fallback: Create workflow from config dict using parser
@@ -1246,7 +1252,7 @@ def _execute_steps_workflow(
         steps=workflow_config.get("steps", []),
         variables=merged_vars,
     )
-    output = workflow.start(merged_vars.get("input", ""))
+    output = workflow.start(_input_text(merged_vars))
     return _checked(output, _workflow_failure(output))
 
 

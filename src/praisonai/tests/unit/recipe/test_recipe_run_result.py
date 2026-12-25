@@ -129,3 +129,11 @@ def test_templates_run_reports_a_failed_task(make_recipe, broken_model, capsys, 
 
     assert TemplatesHandler().cmd_run([folder]) == code
     assert ("completed successfully" in capsys.readouterr().out) == (code == 0)
+
+
+@pytest.mark.parametrize("given, text", [(7, "7"), (["a", "b"], "['a', 'b']"), (None, "")])
+def test_an_input_that_is_not_text_reaches_a_steps_recipe_as_text(make_recipe, chats, given, text):
+    result = recipe.run(make_recipe(STEPS), input={"input": given})
+
+    assert result.ok, result.error
+    assert chats[0][1].rstrip() == f"Process the input: {text}".rstrip()
