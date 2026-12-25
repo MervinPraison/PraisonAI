@@ -2815,8 +2815,9 @@ def launch_browser(
                             async with session.get(f"http://localhost:{server_port}/health", timeout=aiohttp.ClientTimeout(total=2)) as health_resp:
                                 if health_resp.status == 200:
                                     health = await health_resp.json()
-                                    if health.get("connections", 0) > 0:
-                                        return True, f"Extension connected to bridge (connections: {health.get('connections')})"
+                                    from praisonai_browser.launcher import count_extensions
+                                    if count_extensions(health) > 0:
+                                        return True, f"Extension connected to bridge (extensions: {count_extensions(health)})"
                         except Exception:
                             pass
                         
@@ -3133,9 +3134,8 @@ def launch_browser(
                             ) as resp:
                                 if resp.status == 200:
                                     health = await resp.json()
-                                    # Need at least 1 connection (the extension)
-                                    # Note: CLI will add another connection when it sends the goal
-                                    extension_available = health.get("connections", 0) >= 1
+                                    from praisonai_browser.launcher import count_extensions
+                                    extension_available = count_extensions(health) >= 1
                                     if debug:
                                         console.print(f"[dim]Bridge server: {health}[/dim]")
                     except Exception as e:

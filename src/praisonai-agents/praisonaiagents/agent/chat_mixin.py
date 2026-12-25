@@ -78,6 +78,9 @@ def _turn_error(turns, agent):
     return turn and turn["error"]
 
 
+turn_error = _turn_error  # public name for other PraisonAI packages (G-22); the private name stays
+
+
 def _last_turn(turns, agent=None):
     """The last of ``agent``'s own ``turns`` (see ``_turn_error``), or None. No agent means any."""
     own = [t for t in turns if agent in (None, t["agent"]) and not any(t["outer"] is o for o in turns)]
@@ -117,10 +120,15 @@ def _chat_or_raise_if_cut(agent, *args, _method="chat", **kwargs):
         return _raise_if_cut(turns, agent, getattr(agent, _method)(*args, **kwargs))
 
 
-async def _achat_or_raise_if_cut(agent, *args, **kwargs):
+async def _achat_or_raise_if_cut(agent, *args, _method="achat", **kwargs):
     """Async twin of :func:`_chat_or_raise_if_cut`."""
     with _record_turns() as turns:
-        return _raise_if_cut(turns, agent, await agent.achat(*args, **kwargs))
+        return _raise_if_cut(turns, agent, await getattr(agent, _method)(*args, **kwargs))
+
+
+# Public names for other PraisonAI packages (G-22); the private names stay.
+raise_if_cut, chat_or_raise_if_cut, achat_or_raise_if_cut = (
+    _raise_if_cut, _chat_or_raise_if_cut, _achat_or_raise_if_cut)
 
 
 # Agent whose streamed turn already records agent_start/agent_end, set while its
@@ -540,6 +548,11 @@ class _TurnCancelToken:
         if self.deadline is not None and time.monotonic() >= self.deadline:
             return "timeout"
         return getattr(self._source, "reason", None)
+
+    @property
+    def counts_cut_request(self) -> bool:
+        """Whether a request cut by the end of the turn may still be answered, to count its cost."""
+        return any(getattr(stop, "counts_cut_request", False) for stop in self._stops)
 
     @property
     def notice(self) -> Optional[str]:

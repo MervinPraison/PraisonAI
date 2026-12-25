@@ -743,6 +743,26 @@ def _completion_to_stream_chunk(response: Any) -> Any:
                            system_fingerprint=g(response, "system_fingerprint"), choices=choices, usage=g(response, "usage"))
 
 
+def _end_retries_with_turn(client: Any) -> None:
+    """Let the async SDK ``client`` start no further attempt for a turn that is over.
+
+    The fast client sees to that itself. The SDK has no public hook for it.
+    """
+    client = getattr(client, "_sdk", lambda: client)()
+    prepare = getattr(client, "_prepare_options", None)
+    if not hasattr(type(client), "_prepare_options") or getattr(prepare, "ends_with_turn", False):
+        return  # a stand-in for the SDK, or done before
+
+    async def prepare_in_turn(options):
+        from ..utils.turn_limit import left_behind
+        if left_behind():
+            raise InterruptedError("The turn that sent this request is over")
+        return await prepare(options)
+
+    prepare_in_turn.ends_with_turn = True
+    client._prepare_options = prepare_in_turn
+
+
 def _create_once(client: Any, responses: bool) -> Callable:
     """The ``create`` of ``client`` without the client's own quick retries.
 
@@ -2844,13 +2864,21 @@ class OpenAIClient:
             if _is_cancelled():
                 raise InterruptedError("cancelled")
 
+        def _count_late_reply(reply):
+            self._track_token_usage(reply, model, agent_name)
+            if usage_callback is not None:
+                usage_callback(reply)
+
         def _in_turn(create):
             # End the request, and each read of its stream, with the turn.
-            from ..utils.turn_limit import LimitedStream, acall
+            from ..utils.turn_limit import aopen
 
             async def send(**params):
-                result = await acall(_raise_if_cancelled, create(**params))
-                return LimitedStream(_raise_if_cancelled, result) if params.get("stream") else result
+                late = None
+                if getattr(cancel_token, "counts_cut_request", False) is True:
+                    late = _count_late_reply
+                    _end_retries_with_turn(self.async_client)
+                return await aopen(_raise_if_cancelled, create(**params), params.get("stream"), late)
             return send
 
         if cancel_token is not None:
