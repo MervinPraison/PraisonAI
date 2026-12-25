@@ -311,6 +311,63 @@ _loop_tool_pools_lock = threading.Lock()
 # How many tool middleware chains the current task runs inside of.
 _hook_depth: "contextvars.ContextVar[int]" = contextvars.ContextVar("_hook_depth", default=0)
 
+_ASKED_BACKEND = object()  # with the tool name, the key of the backend that is asked
+# Arguments an approver chose for the running tool call, by tool name. Approval runs on
+# each attempt, so a retry starts from these. A dict, as attempts may run in worker threads.
+_approved_call: "contextvars.ContextVar[Optional[dict]]" = contextvars.ContextVar("_approved_call", default=None)
+
+
+@contextlib.contextmanager
+def approver_edits_scope():
+    """Keep the approver's edits for the later attempts of one tool call."""
+    token = _approved_call.set({})
+    try:
+        yield
+    finally:
+        _approved_call.reset(token)
+
+
+def _attempt_arguments(function_name, arguments):
+    """Arguments of this attempt: the approver's, when an earlier attempt was approved with edits."""
+    approved = (_approved_call.get() or {}).get(function_name)
+    return arguments if approved is None else _own_copy(approved)
+
+
+def _own_copy(value, seen=None):
+    """*value* with its own dicts, lists, tuples and sets at every depth; other objects are shared."""
+    seen = {} if seen is None else seen  # copies by id, as a value may contain itself
+    if id(value) in seen:
+        return seen[id(value)]
+    if type(value) is tuple:
+        return tuple(_own_copy(item, seen) for item in value)
+    if not isinstance(value, (dict, list, set)):
+        return value
+    own = seen[id(value)] = copy.copy(value)  # keeps a subclass, such as defaultdict
+    if isinstance(value, dict):
+        own.update([(key, _own_copy(item, seen)) for key, item in value.items()])
+    elif isinstance(value, list):
+        own[:] = [_own_copy(item, seen) for item in value]
+    return own
+
+
+def _is_same(one, other, seen=()):
+    """Whether two values have the same types and contents, so ``1`` is not ``True``."""
+    if one is other or id(one) in seen:  # a value may contain itself
+        return True
+    if type(one) is not type(other):
+        return False
+    if isinstance(one, (dict, list, tuple)):
+        seen = (*seen, id(one))
+        if len(one) != len(other):
+            return False
+        if isinstance(one, dict):
+            return all(key in other and _is_same(item, other[key], seen) for key, item in one.items())
+        return all(_is_same(a, b, seen) for a, b in zip(one, other))
+    try:
+        return bool(one == other)
+    except Exception:  # noqa: BLE001 - not comparable, such as two arrays
+        return False
+
 
 class _LoopOpen:
     """Marker owned by a loop's timer queue; it is freed when the loop closes."""
@@ -2007,6 +2064,7 @@ class ToolExecutionMixin:
         logger.warning(f"Tool {function_name} args rejected by validator: {errors}")
         return f"Tool arguments rejected: {errors}"
 
+    @approver_edits_scope()
     def _execute_tool_with_context(self, function_name, arguments, state, tool_call_id=None):
         """Execute tool within injection context, with optional output truncation.
         
@@ -3099,6 +3157,9 @@ class ToolExecutionMixin:
                     return _allowed()
                 return decision
         mcp_risk = mcp_risk or action_risk
+        attempts = _approved_call.get()
+        if attempts is not None:
+            attempts[_ASKED_BACKEND, tool_name] = backend  # None: the registry asks its own
 
         if backend is not None:
             # Also honour approval requirements registered through the public
@@ -3120,6 +3181,7 @@ class ToolExecutionMixin:
                 or (trust_level == "external")  # External tools need approval
             )
             if needs_approval:
+                sticky = sticky and approval_registry._reuses_answers(backend, None)
                 # Consult the registry's standing grants before prompting.
                 # This branch used to go straight to the backend, skipping
                 # is_env_auto_approve / is_yaml_approved / is_auto_approved /
@@ -4186,8 +4248,37 @@ class ToolExecutionMixin:
         except Exception:  # noqa: BLE001
             return False
 
+    def _record_approved_call(self, function_name, arguments, decision, edited):
+        """Remember that this call may run; arguments the approver edited also hold for its later attempts."""
+        from ..approval import get_approval_registry
+        registry, name = get_approval_registry(), getattr(self, "name", None)
+        registry.mark_approved(
+            function_name, arguments, agent_name=name, scope_id=getattr(self, "_approval_scope_id", None),
+        )
+        attempts = _approved_call.get()
+        if not edited or attempts is None:
+            return
+        # A backend that is asked on each attempt edits what the model asked for. After an
+        # answer for the session it is not asked again.
+        if (getattr(decision, "scope", "once") != "once"
+                or registry._reuses_answers(attempts.get((_ASKED_BACKEND, function_name)), name)):
+            attempts[function_name] = _own_copy(arguments)
+
+    def _edited_call_denial(self, function_name, arguments):
+        """The refusal of a call, as the approver changed it, by a rule, the tier or the mode of this agent."""
+        denial = self._check_permission_manager_deny(function_name, arguments)
+        if denial is not None:
+            return denial
+        mode = self._resolve_permission_mode_decision(function_name, arguments=arguments)
+        refused = mode is not None and mode.approved is not True
+        if refused or self._denied_by_tier(function_name, arguments):
+            reason = f": {mode.reason}" if refused and mode.reason else ""
+            return {"error": f"Tool '{function_name}' blocked by permission policy{reason}", "permission_denied": True}
+        return None
+
     def _check_tool_approval_sync(self, function_name, arguments):
         """Check tool approval synchronously. Returns (decision, arguments) or error dict."""
+        arguments = _attempt_arguments(function_name, arguments)
         # Permission tier fast-path (O(1) frozenset lookup, resolved at __init__)
         if self._denied_by_tier(function_name, arguments):
             return {"error": f"Tool '{function_name}' blocked by permission policy", "permission_denied": True}
@@ -4200,7 +4291,8 @@ class ToolExecutionMixin:
         if manager_denial is not None:
             return manager_denial
 
-        decision = self._resolve_approval_decision(function_name, arguments, is_async=False)
+        shown = _own_copy(arguments or {})  # an approver may also change the request itself
+        decision = self._resolve_approval_decision(function_name, shown, is_async=False)
         
         if decision.approved is not True:
             error_msg = f"Tool execution denied: {decision.reason}"
@@ -4214,14 +4306,15 @@ class ToolExecutionMixin:
                 )
             return {"error": error_msg, "approval_denied": True}
         
-        if decision.modified_args:
-            arguments = self._clean_tool_arguments(function_name, decision.modified_args)
+        edited = bool(decision.modified_args) or not _is_same(shown, arguments or {})
+        if edited:
+            arguments = self._clean_tool_arguments(function_name, decision.modified_args or shown)
             logger.info(f"Using modified arguments: {arguments}")
             # Re-authorize: an approval backend may have rewritten the arguments
             # into a command that an argument-scoped deny rule prohibits. The
             # earlier gate only saw the original args, so re-run it against the
             # final ones before dispatch.
-            manager_denial = self._check_permission_manager_deny(function_name, arguments)
+            manager_denial = self._edited_call_denial(function_name, arguments)
             if manager_denial is not None:
                 return manager_denial
 
@@ -4232,15 +4325,12 @@ class ToolExecutionMixin:
             if loop_denial is not None:
                 return loop_denial
 
-        from ..approval import get_approval_registry
-        get_approval_registry().mark_approved(
-            function_name, arguments, agent_name=getattr(self, "name", None),
-            scope_id=getattr(self, "_approval_scope_id", None),
-        )
+        self._record_approved_call(function_name, arguments, decision, edited)
         return None, arguments
 
     async def _check_tool_approval_async(self, function_name, arguments):
         """Check tool approval asynchronously. Returns (decision, arguments) or error dict."""
+        arguments = _attempt_arguments(function_name, arguments)
         # Permission tier fast-path (O(1) frozenset lookup, resolved at __init__)
         if self._denied_by_tier(function_name, arguments):
             return {"error": f"Tool '{function_name}' blocked by permission policy", "permission_denied": True}
@@ -4253,7 +4343,8 @@ class ToolExecutionMixin:
         if manager_denial is not None:
             return manager_denial
 
-        decision_coro = self._resolve_approval_decision(function_name, arguments, is_async=True)
+        shown = _own_copy(arguments or {})  # an approver may also change the request itself
+        decision_coro = self._resolve_approval_decision(function_name, shown, is_async=True)
         decision = await decision_coro
         
         if decision.approved is not True:
@@ -4268,12 +4359,13 @@ class ToolExecutionMixin:
                 )
             return {"error": error_msg, "approval_denied": True}
         
-        if decision.modified_args:
-            arguments = self._clean_tool_arguments(function_name, decision.modified_args)
+        edited = bool(decision.modified_args) or not _is_same(shown, arguments or {})
+        if edited:
+            arguments = self._clean_tool_arguments(function_name, decision.modified_args or shown)
             logger.info(f"Using modified arguments: {arguments}")
             # Re-authorize modified args against the deny gate — see the sync
             # path for rationale.
-            manager_denial = self._check_permission_manager_deny(function_name, arguments)
+            manager_denial = self._edited_call_denial(function_name, arguments)
             if manager_denial is not None:
                 return manager_denial
 
@@ -4284,11 +4376,7 @@ class ToolExecutionMixin:
             if loop_denial is not None:
                 return loop_denial
 
-        from ..approval import get_approval_registry
-        get_approval_registry().mark_approved(
-            function_name, arguments, agent_name=getattr(self, "name", None),
-            scope_id=getattr(self, "_approval_scope_id", None),
-        )
+        self._record_approved_call(function_name, arguments, decision, edited)
         return None, arguments
 
     def _execute_tool_with_circuit_breaker(self, function_name, arguments):
