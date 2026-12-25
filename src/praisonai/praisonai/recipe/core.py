@@ -938,8 +938,9 @@ def _collect_workflow_declared_tools(recipe_config: RecipeConfig) -> set:
     workflow_raw = recipe_config.raw.get("workflow", "workflow.yaml")
     agents_raw = recipe_config.raw.get("agents", "agents.yaml")
     workflow_file = workflow_raw if isinstance(workflow_raw, str) else "workflow.yaml"
-    for fname in (workflow_file, "agents.yaml", "workflow.yaml"):
-        data = _load_yaml_file(base / fname)
+    inline = workflow_raw if isinstance(workflow_raw, dict) else None
+    files = (_load_yaml_file(base / f) for f in (workflow_file, "agents.yaml", "workflow.yaml"))
+    for data in (inline, *files):
         if not data:
             continue
         approve = data.get("approve", [])

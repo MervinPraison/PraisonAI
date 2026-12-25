@@ -523,6 +523,13 @@ class TemplateLoader:
         return result
 
 
+def _warn_unused(kind: str, name: Any, details: Dict[str, Any], keys: Tuple[str, ...]) -> None:
+    """Say which of these ``praisonai run`` settings a template run leaves out."""
+    for key in keys:
+        if details.get(key):
+            logger.warning("%s %r sets %s, which a template run does not use.", kind, name, key)
+
+
 def _as_agents_and_tasks(config: Any, variables: Dict[str, Any]) -> Any:
     """Give the ``agents.yaml`` shape of ``praisonai run`` (``roles:`` or
     ``agents:``, with the tasks inside each agent) as ``agents`` and ``tasks``
@@ -554,25 +561,32 @@ def _as_agents_and_tasks(config: Any, variables: Dict[str, Any]) -> Any:
     for i, (key, details) in enumerate(entries):
         name = details.get("name") or key or f"agent_{i}"
         role = details.get("role") or str(name).replace("_", " ").title()
-        text = details.get("instructions") or details.get("backstory")
-        backstory = details.get("backstory") or text or f"You are a {role}"
+        # A template run gives an agent no ``instructions``, so they go with
+        # the backstory.
+        story, text = details.get("backstory"), details.get("instructions")
+        backstory = "\n\n".join(str(t) for t in (story, text) if t) or f"You are a {role}"
         agent = {
-            **details, "name": name, "role": role, "backstory": backstory,
-            "goal": details.get("goal") or text or "Complete the assigned task",
+            **details, "role": role, "backstory": backstory,
+            "goal": details.get("goal") or text or story or "Complete the assigned task",
         }
         nested = agent.pop("tasks", None) or {}
-        agents.append({k: safe_format(v, topic=topic) for k, v in agent.items()})
+        agents.append({
+            **{k: safe_format(v, topic=topic) for k, v in agent.items()},
+            "name": name,  # as in the file: tasks refer to it
+        })
+        _warn_unused("Agent", name, details, ("cli_backend", "runtime"))
         if isinstance(nested, dict):
             nested = [{"name": k, **(t or {})} for k, t in nested.items()]
         if not nested and "tasks" not in config:
             # No task given: the agent works on the input, or on its instructions
-            nested = [{"name": f"{name}_task", "description": topic or backstory,
+            nested = [{"name": f"{name}_task", "description": topic or text or backstory,
                        "expected_output": "Complete the assigned task successfully."}]
         for task in nested:
             if task.get("tools"):
                 logger.warning(
                     "Task %r lists tools, which a template run does not use; "
                     "list them on agent %r instead.", task.get("name"), name)
+            _warn_unused("Task", task.get("name"), task, ("output_file",))
             tasks.append({
                 **{k: safe_format(v, topic=topic) for k, v in task.items()},
                 "agent": name,

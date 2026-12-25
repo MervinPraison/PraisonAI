@@ -86,6 +86,52 @@ def test_an_agent_without_tasks_gets_the_input_or_its_instructions(
     assert agent.name == "joker" and said in prompt
 
 
+def test_instructions_next_to_a_backstory_are_kept(folder, chats):
+    (folder / "agents.yaml").write_text(
+        'metadata: {name: demo, version: "1.0.0"}\n'
+        "agents:\n"
+        "  cutter: {name: Cutter, backstory: Old hand, instructions: 'Cut {topic}'}\n"
+    )
+
+    assert recipe.run(str(folder), input="Fish").ok
+    [(agent, prompt)] = chats
+    assert agent.backstory == "Old hand\n\nCut Fish" and "Fish" in prompt
+
+    chats.clear()
+    assert recipe.run(str(folder)).ok
+    assert "Cut" in chats[0][1]
+
+
+def test_a_task_stays_with_an_agent_whose_name_has_a_placeholder():
+    config = _as_agents_and_tasks(yaml.safe_load(
+        "agents: [{name: a, tasks: {t: {description: d}}},"
+        " {name: '{topic} expert', tasks: {u: {description: e}}}]"
+    ), {"topic": "Fish"})
+
+    assert [t["agent"] for t in config["tasks"]] == [a["name"] for a in config["agents"]]
+
+
+def test_an_inline_workflow_keeps_the_tool_policy(folder, chats):
+    (folder / "TEMPLATE.yaml").write_text(
+        'name: demo\nversion: "1.0.0"\n'
+        "workflow: {agents: {a: {role: A, tools: [execute_command], tasks: {t: {description: d}}}}}\n"
+    )
+
+    result = recipe.run(str(folder))
+
+    assert result.status == "policy_denied" and not chats
+
+
+@pytest.mark.parametrize("agent, setting", [
+    ("{cli_backend: claude-code}", "cli_backend"),
+    ("{tasks: {t: {description: d, output_file: out.md}}}", "output_file"),
+])
+def test_a_setting_that_is_not_used_is_warned_about(caplog, agent, setting):
+    _as_agents_and_tasks(yaml.safe_load("agents: {a: %s}" % agent), {})
+
+    assert f"sets {setting}" in caplog.text
+
+
 def test_a_tool_listed_on_a_task_is_warned_about(caplog):
     _as_agents_and_tasks(
         yaml.safe_load("agents: {a: {tasks: {t: {description: d, tools: [x]}}}}"), {}
