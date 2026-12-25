@@ -27,6 +27,19 @@ def _run_to_dict(record: Any) -> Dict[str, Any]:
     return {"run": str(record)}
 
 
+def _failure_text(what: str, error: BaseException) -> str:
+    """The client's text for a failed ``what``. The cause can name files, hosts
+    or keys, so it goes to the log, under the id that the text holds."""
+    import logging
+    import uuid
+
+    error_id = uuid.uuid4().hex
+    logging.getLogger(__name__).error(
+        "AgentOS %s failed [%s]", what, error_id, exc_info=(type(error), error, error.__traceback__),
+    )
+    return f"The {what} failed (error id {error_id})"
+
+
 class AgentOS:
     """
     Production platform for deploying AI agents as web services.
@@ -389,7 +402,7 @@ class AgentOS:
             except Exception as e:
                 raise HTTPException(
                     status_code=500,
-                    detail=f"Failed to isolate agent for session: {e}",
+                    detail=_failure_text("start of the chat session", e),
                 )
 
         @app.post(f"{self.config.api_prefix}/chat", response_model=ChatResponse)
@@ -409,7 +422,7 @@ class AgentOS:
                     session_id=request.session_id,
                 )
             except Exception as e:
-                raise HTTPException(status_code=500, detail=str(e))
+                raise HTTPException(status_code=500, detail=_failure_text("chat turn", e))
 
         # ── Teams & flows ─────────────────────────────────────────────────
         # The constructor accepts teams/flows and `/` reports their counts, so
@@ -429,7 +442,7 @@ class AgentOS:
             except HTTPException:
                 raise
             except Exception as e:
-                raise HTTPException(status_code=500, detail=str(e))
+                raise HTTPException(status_code=500, detail=_failure_text("team run", e))
             return {"team": team_name, "result": str(result), "session_id": request.session_id}
 
         @app.post(f"{self.config.api_prefix}/flows/{{flow_name}}/run")
@@ -445,7 +458,7 @@ class AgentOS:
             except HTTPException:
                 raise
             except Exception as e:
-                raise HTTPException(status_code=500, detail=str(e))
+                raise HTTPException(status_code=500, detail=_failure_text("flow run", e))
             return {"flow": flow_name, "result": str(result), "session_id": request.session_id}
 
         # ── WebSocket chat ────────────────────────────────────────────────
@@ -585,7 +598,7 @@ class AgentOS:
                     async for frame in frames:
                         yield f"data: {json.dumps(frame)}\n\n"
                 except Exception as e:
-                    yield f"data: {json.dumps({'error': str(e)})}\n\n"
+                    yield f"data: {json.dumps({'error': _failure_text('chat turn', e)})}\n\n"
                 finally:
                     await frames.aclose()
 
@@ -627,7 +640,7 @@ class AgentOS:
                         async for frame in frames:
                             await ws.send_json(frame)
                     except Exception as e:
-                        await ws.send_json({"error": str(e)})
+                        await ws.send_json({"error": _failure_text("chat turn", e)})
                     finally:
                         # Close now (not at GC) so a gone client stops the worker.
                         await frames.aclose()
