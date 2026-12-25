@@ -230,8 +230,7 @@ describe('AgentTeam execution', () => {
   };
 
   it('sets the retry ceiling from a preset, an object, or the Python default', async () => {
-    // "fast" is max_retries 2 in Python, lifted to the floor of 3.
-    expect(await attemptsWith('fast')).toBe(3);
+    expect(await attemptsWith('fast')).toBe(2);
     expect(await attemptsWith({ maxRetries: 7 })).toBe(7);
     expect(await attemptsWith(undefined)).toBe(5); // control: the Python default
   });

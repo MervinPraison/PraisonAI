@@ -209,7 +209,7 @@ describe('AgentFlow.run with Parallel', () => {
   const failing = (name: string, onError: 'fail' | 'skip' = 'fail') =>
     step(name, async () => { throw new Error(`${name} boom`); }, { onError, maxRetries: 0 });
 
-  it('partial_ok keeps going with null for a branch that failed with onError=skip', async () => {
+  it('partial_ok keeps going without the text of a branch that failed with onError=skip', async () => {
     const flow = new AgentFlow({
       name: 'partial',
       steps: [
@@ -218,9 +218,22 @@ describe('AgentFlow.run with Parallel', () => {
       ],
     });
     const { output, results } = await flow.run('x');
-    expect(output).toBe('A\n---\nnull\n---\nC|["A",null,"C"]');
+    expect(output).toBe('A\n---\nC|["A",null,"C"]');
     expect(results.map(r => r.stepName)).toEqual(['a', 'b', 'c', 'after']);
     expect(results[1].status).toBe('skipped');
+  });
+
+  it('partial_ok goes on without the agents that failed, unless no branch has an answer', async () => {
+    const agent = (name: string, text?: string) => ({
+      name, chat: async () => { if (!text) throw new Error(`${name} is overloaded`); return text; },
+    });
+    const run = async (...branches: any[]) => (await new AgentFlow({
+      steps: [new Parallel(branches), step('after', async (input) => `after ${input}`)],
+    }).run('x'));
+    const { output, results } = await run(agent('a'), agent('b', 'B'));
+    expect(output).toBe('after B');
+    expect(results.map(({ status }) => status)).toEqual(['failed', 'completed', 'completed']);
+    expect((await run(agent('a'), new Route({ default: [agent('c')] }))).output).toBeUndefined();
   });
 
   it('partial_ok still halts the enclosing workflow when a branch step asked to stop (onError=fail)', async () => {
@@ -254,7 +267,7 @@ describe('AgentFlow.run with Parallel', () => {
       name: 'fail-fast-control',
       steps: [new Parallel([echo('a', 'A'), failing('b', 'skip'), echo('c', 'C')], 1, 'partial_ok')],
     }).run('x');
-    expect(ok.output).toBe('A\n---\nnull\n---\nC');
+    expect(ok.output).toBe('A\n---\nC');
   });
 
   it('fail_fast stops scheduling branches after the failure (maxWorkers=1)', async () => {

@@ -76,6 +76,11 @@ describe.each(MODELS)('%s', (model) => {
     await expect(llm.generateText(ask)).rejects.toMatchObject({ status: 401 });
     expect(server.requests).toHaveLength(1);
   });
+
+  it('leaves the key out of an error that quotes it', async () => {
+    const llm = await provider(model, [{ status: 401, error: { message: 'Wrong key: k-0123456789.' } }], { apiKey: 'k-0123456789' });
+    await expect(llm.generateText(ask)).rejects.toThrow('Wrong key: [REDACTED].');
+  });
 });
 
 it('gives up on a slow answer after `timeout` (OpenAI)', async () => {

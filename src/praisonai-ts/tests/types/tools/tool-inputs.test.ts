@@ -7,6 +7,7 @@
 import { z as z3 } from 'zod';
 import { z as z4 } from 'zod/v4';
 import { Agent } from '../../../src/agent/simple';
+import { MCP } from '../../../src/tools/mcp';
 import { createTool, tool, FunctionTool, type ToolConfig } from '../../../src/tools';
 
 type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
@@ -28,6 +29,7 @@ declare const valibot: StandardSchema<Input, Args>;
 declare const oldZod: OldZod<Input, Args>;
 interface Schema { type: string; properties: Record<string, unknown> }
 declare const declared: Schema;
+declare const mcp: MCP;
 
 function uses(): unknown {
   // The arguments of execute() follow from the schema. A caller may leave out what has a default.
@@ -80,6 +82,8 @@ function uses(): unknown {
   const definition = { type: 'function', function: { name: 'x', parameters: json } };
   new Agent({ instructions: 'x', tools: [...anyTools, (city: string) => city, definition, { name: 'x', execute: async () => 1 }] });
   new Agent({ instructions: 'x', tools: { weather: { description: 'd', inputSchema: zod4, execute: async () => 1 } } });
+  new Agent({ instructions: 'x', tools: mcp });
+  new Agent({ instructions: 'x', tools: [mcp, (city: string) => city] });
   // @ts-expect-error a number is not a tool
   new Agent({ instructions: 'x', tools: [42] });
   // @ts-expect-error a string is not a tool

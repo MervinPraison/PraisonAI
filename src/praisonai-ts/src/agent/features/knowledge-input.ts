@@ -7,8 +7,13 @@
  * empty store and no error.
  */
 import { KnowledgeBase, type KnowledgeBaseConfig } from '../../knowledge/rag';
+import { chunkingConfigOf } from '../../knowledge/chunker-config';
+import type { ChunkingConfig } from '../../knowledge/chunking';
 import type { KnowledgeConfig } from '../../config';
+import type { BaseVectorStore } from '../../integrations/vector/base';
+import { Logger } from '../../utils/logger';
 import { notYetHonoured } from '../../utils/parity-notice';
+import { ConfiguredKnowledge, isVectorStore, needsConfiguredStore, STORE_SETTINGS } from './knowledge-store';
 
 /**
  * Anything an agent can look its answers up in. `search()` may return a list
@@ -17,21 +22,39 @@ import { notYetHonoured } from '../../utils/parity-notice';
  */
 export interface AgentKnowledgeStore {
   search(query: string): unknown;
+  /** False: look things up only in `agent.query()` and `agent.retrieve()`, not on every turn. */
+  readonly autoRetrieve?: boolean;
 }
 
 /** Accepted by the `knowledge` option of an Agent. */
 export type AgentKnowledgeInput =
-  | boolean | string | string[] | KnowledgeBaseConfig | KnowledgeConfig | AgentKnowledgeStore;
+  | boolean | string | string[] | KnowledgeBaseConfig | KnowledgeConfig | AgentKnowledgeStore | BaseVectorStore;
 
 export interface ResolvedKnowledge {
   store: AgentKnowledgeStore;
-  /** Files and directories to load into `store` (then a KnowledgeBase) on first use. */
+  /** Files, directories, web pages and texts to load into `store` (then a KnowledgeBase or ConfiguredKnowledge) on first use. */
   sources: string[];
+  /** The sources and files that are in the store. */
+  loaded?: Set<string>;
+  /** Why the store could not be used, as it was said last: the same is not said again with each message. */
+  failure?: string;
+  /** How to split the sources, when the caller said so. */
+  chunking?: ChunkingConfig;
 }
 
 const STORE_KEYS = ['embeddingProvider', 'similarityThreshold', 'maxResults'];
-const UNUSED_KEYS = ['rerank', 'chunkingStrategy', 'chunkSize', 'chunkOverlap', 'vectorStore', 'graphRag'];
-const CONFIG_KEYS = new Set([...STORE_KEYS, ...UNUSED_KEYS, 'sources', 'topK']);
+const UNUSED_KEYS = ['graphRag'];
+const CHUNK_KEYS = ['chunkingStrategy', 'chunkSize', 'chunkOverlap', 'chunker'];
+const CONFIG_KEYS = new Set([
+  ...STORE_KEYS, ...STORE_SETTINGS, ...UNUSED_KEYS, ...CHUNK_KEYS, 'sources', 'topK', 'retrievalK', 'retrievalThreshold',
+]);
+
+/** `chunker` wins over the single options, as in Python. Undefined when none is set. */
+function chunkingOf(config: KnowledgeBaseConfig & KnowledgeConfig): ChunkingConfig | undefined {
+  if (!CHUNK_KEYS.some((key) => (config as Record<string, unknown>)[key] !== undefined)) return undefined;
+  const { chunkingStrategy: type, chunkSize: chunk_size, chunkOverlap: chunk_overlap, chunker } = config;
+  return chunkingConfigOf({ type, chunk_size, chunk_overlap, ...chunker }, config.embeddingProvider);
+}
 
 function isPathList(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((entry) => typeof entry === 'string');
@@ -47,25 +70,44 @@ export function resolveKnowledgeInput(knowledge: unknown): ResolvedKnowledge | u
     if (typeof (knowledge as AgentKnowledgeStore).search === 'function') {
       return { store: knowledge as AgentKnowledgeStore, sources: [] };
     }
+    if (isVectorStore(knowledge)) return { store: new ConfiguredKnowledge({ vectorStore: knowledge }), sources: [] };
     const config = knowledge as KnowledgeBaseConfig & KnowledgeConfig;
     const keys = Object.keys(config);
     const known = keys.length === 0
       ? Object.getPrototypeOf(config) === Object.prototype
       : keys.some((key) => CONFIG_KEYS.has(key));
     if (known && (config.sources === undefined || isPathList(config.sources))) {
+      const { graphRag } = config;
+      if (keys.length === 1 && typeof graphRag?.search === 'function') return { store: graphRag, sources: [] };
       const unused = UNUSED_KEYS.filter((key) => (config as Record<string, unknown>)[key] !== undefined);
       if (unused.length > 0) notYetHonoured('Agent', 'knowledge', `Not used yet: ${unused.join(', ')}.`);
+      if (needsConfiguredStore(config)) {
+        return { store: new ConfiguredKnowledge(config), sources: config.sources ?? [], chunking: chunkingOf(config) };
+      }
       return {
-        store: new KnowledgeBase({ ...config, maxResults: config.maxResults ?? config.topK }),
+        store: new KnowledgeBase({
+          ...config,
+          maxResults: config.maxResults ?? config.retrievalK ?? config.topK,
+          similarityThreshold: config.similarityThreshold ?? (config.retrievalThreshold || undefined),
+        }),
         sources: config.sources ?? [],
+        chunking: chunkingOf(config),
       };
     }
   }
   throw new TypeError(
     'Agent knowledge: unsupported value. Pass true, a file or directory path (or a list of paths), ' +
     'a KnowledgeBaseConfig ({ embeddingProvider, similarityThreshold, maxResults }), a KnowledgeConfig ' +
-    '({ sources, topK }), or a store with search() (such as Knowledge or KnowledgeBase).'
+    '({ sources, vectorStore, topK }), or a store with search() (such as Knowledge or KnowledgeBase).'
   );
+}
+
+/** Say in one line that the store cannot be used, also when quiet, and only once for the same reason. */
+export async function warnOfStore(input: ResolvedKnowledge, message: string, error: unknown): Promise<void> {
+  const reason = error instanceof Error ? error.message : String(error);
+  if (input.failure === reason) return;
+  input.failure = reason;
+  await Logger.warnAlways(`${message}: ${reason}`);
 }
 
 function hitText(hit: any): string {

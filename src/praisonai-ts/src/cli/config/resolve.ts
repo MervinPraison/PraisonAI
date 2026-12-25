@@ -14,6 +14,8 @@ export interface ResolvedConfig {
 
 export interface ResolveOptions {
   configPath?: string;
+  /** The same, as the option of a command is called. */
+  config?: string;
   profile?: string;
   model?: string;
   verbose?: boolean;
@@ -30,7 +32,7 @@ export interface ResolveOptions {
  */
 export function resolveConfig(options: ResolveOptions = {}): ResolvedConfig {
   // Load base config from files
-  const fileConfig = loadConfig({ configPath: options.configPath });
+  const fileConfig = loadConfig({ configPath: options.configPath ?? options.config });
   
   // Load env config
   const envConfig = loadEnvConfig();

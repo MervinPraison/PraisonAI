@@ -4,6 +4,7 @@
  */
 
 import { N8NIntegration, createN8NIntegration } from '../features/n8n-integration';
+import { fail } from '../output/errors';
 import { printPlainHelp } from '../output/help';
 
 export async function execute(args: string[], options: Record<string, unknown>): Promise<void> {
@@ -28,8 +29,7 @@ async function handleTrigger(args: string[], options: Record<string, unknown>, i
   const payloadStr = args[1] || '{}';
 
   if (!webhookId) {
-    console.error('Error: Webhook ID is required');
-    process.exit(1);
+    fail('Webhook ID is required', isJson);
   }
 
   let payload: Record<string, unknown>;
@@ -47,6 +47,7 @@ async function handleTrigger(args: string[], options: Record<string, unknown>, i
 
   if (isJson) {
     console.log(JSON.stringify(result, null, 2));
+    if (!result.success) process.exitCode = 1;
   } else {
     if (result.success) {
       console.log(`✓ Webhook triggered: ${webhookId}`);

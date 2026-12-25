@@ -10,7 +10,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { Agent } from '../../../src/agent/simple';
 import { resolveBackend, resolveBackendSync, isAISDKAvailable } from '../../../src/llm/backend-resolver';
-import { registerProvider, unregisterProvider } from '../../../src/llm/providers';
+import { createProvider, registerProvider, unregisterProvider } from '../../../src/llm/providers';
 import { createAISDKProvider, getInstallHint, validateProviderApiKey } from '../../../src/llm/providers/ai-sdk/provider-map';
 import { AISDK_PROVIDERS } from '../../../src/llm/providers/ai-sdk';
 import { resolveLocalServer } from '../../../src/llm/local-server';
@@ -126,6 +126,48 @@ describe('explicit apiKey and baseURL', () => {
     const { provider } = await resolveBackend('mistral-large', { config: { apiKey: 'given-key', baseUrl: `${origin}/v1` } });
     await provider.generateText({ messages: [{ role: 'user', content: 'hi' }] });
     expect(seen).toEqual([{ path: '/v1/chat/completions', key: 'given-key', model: 'mistral-large' }]);
+  });
+
+  // The vendor and OpenAI are both answered by the local server, under paths that tell them apart.
+  const vendors = (async (url: string, init: RequestInit) => fetch(String(url)
+    .replace('http://public-vendor.invalid', `${origin}/vendor`).replace('https://api.openai.com', `${origin}/openai`), init)) as typeof fetch;
+
+  it.each([
+    ['mistral-large-latest', '/vendor/v1/chat/completions'],
+    ['codestral-latest', '/vendor/v1/chat/completions'],
+    ['deepseek-flash', '/vendor/v1/chat/completions'],
+    ['gpt-6-luna', '/openai/v1/chat/completions'],
+    ['some-model', '/openai/v1/chat/completions'],
+  ])('an agent asks the vendor of the plain name %s', async (llm, path) => {
+    await expect(chat({ llm, apiKey: 'given-key', fetch: vendors })).resolves.toBe('hello');
+    expect(seen).toEqual([{ path, key: 'given-key', model: llm }]);
+  });
+
+  it('an agent says what a plain name lacks, instead of asking OpenAI', async () => {
+    process.env.OPENAI_API_KEY = 'openai-secret';
+    await expect(chat({ llm: 'mistral-large-latest', fetch: vendors })).rejects.toThrow(/MISTRAL_API_KEY/);
+    expect(seen).toEqual([]);
+  });
+
+  it('a plain name stays on the server of your own that has the model', async () => {
+    await expect(chat({ llm: 'mistral-small', apiKey: 'k', baseURL: `${origin}/v1` })).resolves.toBe('hello');
+    process.env.OPENAI_BASE_URL = `${origin}/env/v1`;
+    await expect(chat({ llm: 'mistral-small', apiKey: 'k' })).resolves.toBe('hello');
+    await createProvider('mistral-small', { apiKey: 'k', baseUrl: `${origin}/v1` }).generateText({ messages: [{ role: 'user', content: 'hi' }] });
+    expect(seen.map(({ path }) => path)).toEqual(['/v1/chat/completions', '/env/v1/chat/completions', '/v1/chat/completions']);
+  });
+
+  it.each([
+    ['deepseek/deepseek-flash', {}, undefined],
+    ['deepseek/deepseek-flash', { temperature: 0.2 }, 0.2],
+    ['deepseek/deepseek-chat', {}, 0.7],
+    ['deepseek-reasoner', {}, undefined],
+    ['mistral/mistral-large-latest', {}, 0.7],
+  ])('sends %s with %j the temperature %s, the default only where it has an effect', async (model, settings, temperature) => {
+    const sent: any[] = [];
+    const watched = ((url: string, init: RequestInit) => { sent.push(JSON.parse(String(init.body))); return fetch(`${origin}/v1/chat/completions`, init); }) as typeof fetch;
+    await expect(chat({ llm: { model, ...settings }, apiKey: 'k', fetch: watched })).resolves.toBe('hello');
+    expect(sent.map((body) => body.temperature)).toEqual([temperature]);
   });
 
   it('applies through resolveBackendSync', async () => {

@@ -19,9 +19,8 @@ import {
   registerToolPlace,
   type ToolPlaceLike,
 } from '../agent/features/placement';
-import { ComputeError, type ComputeInstance, type ComputeProvider } from './types';
-import { DockerCompute } from './docker';
-import { LocalCompute } from './local';
+import { BUILTIN_COMPUTE } from './builtin';
+import { ComputeError, type ComputeConfig, type ComputeInstance, type ComputeProvider } from './types';
 
 /** A tool that can run on a compute provider declares how to invoke itself. */
 export interface RemotableTool {
@@ -46,7 +45,8 @@ export class ComputeToolPlace implements ToolPlaceLike {
   private commands: Record<string, string>;
   private warnedHostFallback = new Set<string>();
 
-  constructor(provider: ComputeProvider, commands: Record<string, string> = {}) {
+  /** `config` is what the instance is started with: image, env, packages and so on. */
+  constructor(provider: ComputeProvider, commands: Record<string, string> = {}, private readonly config: ComputeConfig = {}) {
     this.provider = provider;
     this.placeName = provider.name;
     this.commands = commands;
@@ -61,13 +61,14 @@ export class ComputeToolPlace implements ToolPlaceLike {
     if (this.instance && this.instance.status === 'running') return this.instance;
     if (!(await this.provider.isAvailable())) {
       throw new ComputeError(
-        `toolsRunOn='${this.placeName}' but that provider is not available here. ` +
+        `toolsRunOn='${this.placeName}' but that provider is not available here` +
+          `${this.provider.needs ? ` (it needs ${this.provider.needs})` : ''}. ` +
           `Tools would silently run on the host instead, which is the opposite of ` +
           `what asking for a sandbox means.`,
         this.placeName
       );
     }
-    this.instance = await this.provider.provision();
+    this.instance = await this.provider.provision(this.config);
     return this.instance;
   }
 
@@ -133,11 +134,10 @@ let registered = false;
 export function registerComputeToolPlaces(): void {
   if (registered) return;
   registered = true;
-  registerToolPlace('local', () => builtinComputePlace('local'));
-  registerToolPlace('docker', () => builtinComputePlace('docker'));
+  for (const name of Object.keys(BUILTIN_COMPUTE)) registerToolPlace(name, () => builtinComputePlace(name));
 }
 
 /** A new place for one of the providers that ship with the SDK. */
-export function builtinComputePlace(name: 'local' | 'docker', commands?: Record<string, string>): ComputeToolPlace {
-  return new ComputeToolPlace(name === 'local' ? new LocalCompute() : new DockerCompute(), commands);
+export function builtinComputePlace(name: string, commands?: Record<string, string>): ComputeToolPlace {
+  return new ComputeToolPlace(BUILTIN_COMPUTE[name](), commands);
 }

@@ -396,6 +396,29 @@ class SchedulerDelivery:
             return False
         return True
 
+    def _hand_over(self, text: str) -> Optional[bool]:
+        """Let a running gateway send what this process has no credentials for.
+
+        ``None`` means that the gateway did not take it. ``False`` means that it
+        has the text but has not sent it yet, so it must not be sent again.
+        """
+        try:
+            from praisonai_bot.scheduler._handoff import hand_over
+            from praisonai_bot.scheduler._standalone_sender import can_send_directly
+        except ImportError:
+            return None
+        channel = self._target.channel or ""
+        account = getattr(self._target, "account", None)
+        if not channel or can_send_directly(channel, account=account):
+            return None
+        from praisonai._async_bridge import run_sync
+
+        try:
+            return run_sync(hand_over(self._target, text)) or None
+        except Exception as e:
+            logger.warning("Scheduler delivery: %s", e)
+            return False
+
     def deliver(self, text: str) -> bool:
         """Deliver ``text`` to the configured target.
 
@@ -405,6 +428,9 @@ class SchedulerDelivery:
         """
         if self._target is None:
             return False
+        handed_over = self._hand_over(text)
+        if handed_over is not None:
+            return handed_over
         if not self._ensure_router():
             return False
 

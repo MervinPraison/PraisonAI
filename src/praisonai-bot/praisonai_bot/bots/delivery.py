@@ -189,6 +189,13 @@ def _format_route_key(platform: str, account: Optional[str]) -> str:
     return f"{platform}/{acct_str}"
 
 
+def _read_channel_id(bot: Any, channel_id: str) -> str:
+    """Today's form of a chat id that an older version may have stored (see ``WhatsAppBot``)."""
+    adapter = getattr(bot, "adapter", None) or bot
+    read = getattr(type(adapter), "read_stored_channel_id", None)
+    return read(channel_id) if read is not None else channel_id
+
+
 def _bot_scope_key(platform: str, account: Optional[str], bot: Any) -> str:
     """Canonical scope key for dead-target and notification tracking based on
     routing registration metadata (#7863).
@@ -819,12 +826,19 @@ class DeliveryRouter:
                 raise ValueError(
                     "Invalid target format. Expected '<platform>:<channel_id>'"
                 )
-            if not self._lookup_bot(platform_key, account):
+            bot = self._lookup_bot(platform_key, account)
+            if not bot:
                 if account:
                     raise ValueError(
                         f"Account '{account}' on platform '{platform_key}' not configured"
                     )
                 raise ValueError(f"Platform '{raw_head}' not configured")
+
+            # An id stored by an older version can hold ":" itself, so read it
+            # whole. Schedules and queued rows may still have one.
+            stored_id = target.split(":", 1)[1]
+            if (read_id := _read_channel_id(bot, stored_id)) != stored_id:
+                return (platform_key, account, read_id, None)
 
             return (platform_key, account, channel_id, thread_id)
 

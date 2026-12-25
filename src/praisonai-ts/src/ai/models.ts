@@ -5,7 +5,7 @@
  */
 
 import { getEnv } from '../llm/openaiClientOptions';
-import { loadOpenAIProvider } from './load-ai-sdk';
+import { loadGoogleProvider, loadOpenAIProvider } from './load-ai-sdk';
 
 /**
  * Model aliases for common models across providers.
@@ -137,8 +137,7 @@ export async function getModel(model: ModelId): Promise<any> {
         providerModule = await import('@ai-sdk/anthropic');
         return providerModule.anthropic(config.modelId);
       case 'google':
-        providerModule = await import('@ai-sdk/google');
-        return providerModule.google(config.modelId);
+        return (await loadGoogleProvider())(config.modelId);
       case 'groq':
         // @ts-ignore - Optional dependency
         providerModule = await import('@ai-sdk/groq');

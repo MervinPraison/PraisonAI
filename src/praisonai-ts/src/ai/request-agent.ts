@@ -7,6 +7,7 @@
  * Tools, knowledge, the model client and a memory file stay shared.
  */
 import { forkAgent, isSdkAgent, prepareAgent, sharesMemory } from '../agent/fork';
+import type { Agent } from '../agent/simple';
 import { linkAbortSignal } from '../utils/abort-link';
 
 /** What a route needs from an agent. */
@@ -126,10 +127,11 @@ async function* streamUntilGone(
   own: RouteAgent,
   kind: 'stream' | 'streamEvents',
   prompt: string,
-  visitor?: AbortSignal
+  visitor?: AbortSignal,
+  deadline?: AbortSignal
 ): AsyncGenerator<any, void> {
   // A signal given to stream() replaces the agent's own, so follow both.
-  const link = linkAbortSignal(isSdkAgent(own) ? (own as any).signal : undefined);
+  const link = linkAbortSignal(isSdkAgent(own) ? own['signal'] : undefined, deadline);
   const leave = () => link.abort(visitor?.reason);
   if (visitor?.aborted) leave();
   else visitor?.addEventListener('abort', leave, { once: true });
@@ -140,36 +142,43 @@ async function* streamUntilGone(
   }
 }
 
-/** Answer one request body: the whole text, or a stream of it that `signal` stops. */
+/** Answer one request body: the whole text, or a stream of it that `signal` stops. `deadline` stops both. */
 export async function runAgentRequest(
   agent: RouteAgentSource,
   body: unknown,
   streaming: boolean,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  deadline?: AbortSignal
 ): Promise<{ text: string } | { textStream: AsyncIterable<string> }> {
   const { own, prompt } = await startRequest(agent, body);
   if (streaming && typeof own.stream === 'function') {
-    return { textStream: streamUntilGone(own, 'stream', prompt, signal) };
+    return { textStream: streamUntilGone(own, 'stream', prompt, signal, deadline) };
   }
-  return { text: await replyText(own, prompt) };
+  return { text: await replyText(own, prompt, deadline) };
 }
 
-async function replyText(own: RouteAgent, prompt: string): Promise<string> {
-  const reply: any = await own.chat(prompt);
-  return typeof reply === 'string' ? reply : reply?.text ?? JSON.stringify(reply);
+async function replyText(own: RouteAgent, prompt: string, deadline?: AbortSignal): Promise<string> {
+  const link = deadline && isSdkAgent(own) ? linkAbortSignal(own['signal'], deadline) : undefined;
+  try {
+    const reply: any = await (link ? (own as Agent).chat(prompt, { signal: link.signal }) : own.chat(prompt));
+    return typeof reply === 'string' ? reply : reply?.text ?? JSON.stringify(reply);
+  } finally {
+    link?.unlink();
+  }
 }
 
 /** Answer one request body as a stream of agent events, or of text when that is all the agent has. */
 export async function streamAgentRequest(
   agent: RouteAgentSource,
   body: unknown,
-  visitor: AbortController
+  visitor: AbortController,
+  deadline?: AbortSignal
 ): Promise<AsyncIterable<unknown>> {
   const { own, prompt } = await startRequest(agent, body);
   const kind = (['streamEvents', 'stream'] as const).find(name => typeof own[name] === 'function');
   const pieces = kind
-    ? streamUntilGone(own, kind, prompt, visitor.signal)
-    : (async function* () { yield await replyText(own, prompt); })();
+    ? streamUntilGone(own, kind, prompt, visitor.signal, deadline)
+    : (async function* () { yield await replyText(own, prompt, deadline); })();
   const next = () => pieces.next();
   // Nobody reads on: stop the model at once, not at its next piece.
   const leave = () => {

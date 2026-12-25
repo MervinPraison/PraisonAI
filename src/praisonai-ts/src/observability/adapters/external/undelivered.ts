@@ -47,7 +47,7 @@ export abstract class UndeliveredObservabilityAdapter implements ObservabilityAd
   protected config!: ObservabilityToolConfig;
   private warned = false;
 
-  constructor(vendor: string, config?: ObservabilityToolConfig) {
+  constructor(vendor: string, config?: ObservabilityToolConfig, private readonly reason = 'Delivery is not implemented') {
     this.name = vendor;
     setHidden(this, { config: config || { name: vendor } });
     this.warnNotDelivered();
@@ -59,9 +59,9 @@ export abstract class UndeliveredObservabilityAdapter implements ObservabilityAd
     this.warned = true;
     console.warn(
       `${UNDELIVERED_WARNING_PREFIX} The "${this.name}" adapter does not send traces to ${this.name}. ` +
-        `Delivery is not implemented: traces are held in memory only and are lost when the process exits. ` +
-        `isEnabled is false for this reason. Use the "langfuse" adapter, or the built-in "console"/"memory" ` +
-        `adapters, if you need trace output.`
+        `${this.reason}: traces are held in memory only and are lost when the process exits. ` +
+        `isEnabled is false for this reason. Use an adapter that delivers, such as "langfuse" or "langsmith", or the ` +
+        `built-in "console"/"memory" adapters, if you need trace output.`
     );
   }
 

@@ -85,6 +85,13 @@ describe('Workflow', () => {
       expect(results[1].status).toBe('skipped');
     });
 
+    it('keeps the last output when the last step is skipped', async () => {
+      const skipped = { name: 'skipped', condition: () => false, execute: async () => 'never' };
+      const flow = new Workflow<string, string>('last').step('first', async (input) => `${input}!`).addStep(skipped);
+      expect((await flow.run('hi')).output).toBe('hi!');
+      expect((await new Workflow('all').addStep(skipped).run('hi')).output).toBeUndefined();
+    });
+
     it('should run step when condition is true', async () => {
       const workflow = new Workflow<number, number>('conditional')
         .addStep({

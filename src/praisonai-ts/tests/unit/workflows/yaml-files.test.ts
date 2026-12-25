@@ -1,0 +1,212 @@
+/** Whole YAML files, run against a local model server, and what they may say. */
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
+import { Agent, YAMLWorkflowParser, createWorkflowFromYAML, parseYAMLWorkflow } from '../../../src';
+
+let server: ModelServer;
+let env: NodeJS.ProcessEnv;
+let warned: jest.SpyInstance;
+beforeEach(async () => {
+  env = { ...process.env };
+  server = await startModelServer((_request, index) => ({ text: `answer ${index + 1}` }));
+  Object.assign(process.env, { OPENAI_BASE_URL: server.url, OPENAI_API_KEY: 'dummy' });
+  warned = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+});
+afterEach(async () => { warned.mockRestore(); process.env = env; await server.close(); });
+
+const sent = (index: number, role: string) => server.requests[index].messages.filter((m) => m.role === role).map((m) => m.content).pop();
+const warnings = () => warned.mock.calls.map(([line]) => String(line)).join('\n');
+
+const ROLES = `
+framework: praisonai
+topic: tea
+roles:
+  researcher:
+    role: "{topic} researcher"
+    goal: Find facts about {topic}
+    backstory: You know {topic}, {unknown} and {{topic}}
+    llm: { model: gpt-4o-mini }
+    max_iter: 3
+    tasks:
+      find:
+        description: Research {topic} and {{topic}}
+  writer:
+    role: Writer
+    backstory: You write
+    llm: gpt-4o-mini
+    tasks:
+      write:
+        description: Write it up
+`;
+
+it('runs a roles file: fills in {topic}, tells role and goal, and hands on the previous answer', async () => {
+  const { output, results } = await new YAMLWorkflowParser().parseString(ROLES).run('');
+  expect(sent(0, 'system')).toContain('You know tea, {unknown} and {{topic}}\n\nYour Role: tea researcher\n\nYour Goal: Find facts about tea');
+  expect(sent(0, 'user')).toBe('Research tea and tea');
+  expect(sent(1, 'user')).toBe('Write it up\n\nContext from previous step:\nanswer 1');
+  expect([output, results.map((step) => step.stepName)]).toEqual(['answer 2', ['find', 'write']]);
+  expect(warnings()).toBe('');
+});
+
+it('uses `input:` when run() gets none, `workflow.llm`, the short form of an agent, and a name for each step', async () => {
+  const flow = new YAMLWorkflowParser().parseString(`
+name: demo
+input: "tea with {{tone}}"
+workflow: { llm: gpt-4o }
+variables: { tone: calm }
+agents:
+  r: gpt-4o-mini
+  w: { name: W, instructions: Write }
+steps:
+  - { agent: r, action: "Find {{input}}", output_variable: facts }
+  - { agent: w, action: "Use {{facts}}" }
+  - { agent: w, action: Shorten }
+`);
+  const { results } = await flow.run('');
+  expect(sent(0, 'user')).toBe('Find tea with calm');
+  expect(sent(1, 'user')).toBe('Use answer 1');
+  expect(server.requests.map((request) => request.body.model)).toEqual(['gpt-4o-mini', 'gpt-4o', 'gpt-4o']);
+  expect(results.map((step) => step.stepName)).toEqual(['r', 'W', 'W_3']);
+  await flow.run('milk');
+  expect(sent(3, 'user')).toBe('Find milk');
+});
+
+it.each([['continue', ['skipped', 'completed']], ['stop', ['failed']], ['sometimes', ['failed']]])('on_error: %s', async (policy, statuses) => {
+  const fail = jest.fn(() => { throw new Error('no'); });
+  const parser = new YAMLWorkflowParser({ fail });
+  const { results } = await parser.parseString(`
+steps:
+  - { name: bad, tool: fail, on_error: ${policy}, max_retries: 2 }
+  - { name: next, action: Go on }
+`).run('x');
+  expect(results.map((step) => step.status)).toEqual(statuses);
+  expect(fail).toHaveBeenCalledTimes(3);
+  expect(warnings()).toContain(policy === 'sometimes' ? "on_error 'sometimes' is not" : '');
+});
+
+it('calls the functions named in `callbacks:` and keeps `history:`', async () => {
+  const seen: string[] = [];
+  const parser = new YAMLWorkflowParser({ up: (text: string) => text.toUpperCase() });
+  parser.registerCallback('log', (step: string, result: any) => { seen.push(`${step} ${result}`); });
+  const flow = parser.parseString(`
+history: true
+callbacks: { on_step_complete: log, on_step_start: missing }
+steps: [{ name: s, tool: up }]
+`);
+  await flow.run('hi');
+  expect(seen).toEqual(['s HI']);
+  expect(flow.getHistory()).toMatchObject([{ step: 's', success: true, output: 'HI' }]);
+  expect(warnings()).toContain("no function named 'missing'");
+});
+
+it('reads agent options, and says which ones have no effect', async () => {
+  const parser = new YAMLWorkflowParser({ look: [() => 'x'][0] });
+  const flow = parser.parseString(`
+process: hierarchical
+agents:
+  a: { instructions: A, llm: { model: gpt-4o-mini }, tools: [look, nope], tool_choice: required, max_rpm: 3 }
+steps: [{ agent: a, action: Go, guardrail: Be kind }]
+`);
+  server.setScript([{ tools: [{ name: 'look', args: {} }] }, { text: 'done' }]);
+  await flow.run('x');
+  expect(server.requests[1].toolMessages[0].content).toBe('x');
+  expect(server.requests[0].body.tool_choice).toBe('required');
+  expect(server.requests[0].toolNames).toEqual(['look']);
+  for (const text of ["process 'hierarchical'", "no tool named 'nope'", "'max_rpm' has no effect", "'guardrail' has no effect"]) expect(warnings()).toContain(text);
+});
+
+it('reads conditions, a repeat over steps and `until` with a variable', async () => {
+  const parser = new YAMLWorkflowParser({ add: (text: string) => `${text}a` });
+  const { output, results } = await parser.parseString(`
+variables: { level: 3 }
+steps:
+  - { name: no, tool: add, condition: "{{level}} > 5" }
+  - { name: yes, tool: add, condition: level >= 3 }
+  - repeat: { until: "{{repeat_iterations}} >= 2", max_iterations: 9 }
+    steps: [{ name: one, tool: add }, { name: two, tool: add }]
+`).run('x');
+  expect(output).toBe('xaaaaa');
+  expect(results[0].status).toBe('skipped');
+});
+
+it('writes `output_file` and reads `output_json`', async () => {
+  const folder = process.env.PRAISONAI_PROJECT_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'yaml-flow-'));
+  server.setScript([{ text: '{"n":1}' }]);
+  const { output } = await new YAMLWorkflowParser().parseString(`
+agents: { a: { instructions: A, llm: gpt-4o-mini } }
+steps: [{ agent: a, output_json: true, output_file: out/{{input}}.json, create_directory: true }]
+`).run('x');
+  expect(output).toEqual({ n: 1 });
+  expect(JSON.parse(fs.readFileSync(path.join(folder, 'out/x.json'), 'utf8'))).toEqual({ n: 1 });
+  fs.rmSync(folder, { recursive: true });
+});
+
+it.each([
+  ['a schema', '{ type: object, properties: { n: { type: integer } }, required: [n] }'],
+  ['`field: type` pairs, as the docs write them', '{ n: integer }'],
+])('sends `output_json` to the model: %s', async (_kind, asked) => {
+  server.setScript([{ text: '{"n":1}' }]);
+  const { output } = await new YAMLWorkflowParser().parseString(`
+agents: { a: { instructions: A, llm: gpt-4o-mini } }
+steps: [{ agent: a, output_json: ${asked} }]
+`).run('x');
+  expect(output).toEqual({ n: 1 });
+  expect(server.requests[0].body.response_format?.json_schema?.schema)
+    .toEqual({ type: 'object', properties: { n: { type: 'integer' } }, required: ['n'] });
+});
+
+describe('parseYAMLWorkflow and createWorkflowFromYAML', () => {
+  it('read quotes, comments, `input:` and `output:`', async () => {
+    const writer = new Agent({ name: 'writer', instructions: 'W', llm: 'gpt-4o-mini', verbose: false });
+    const definition = parseYAMLWorkflow(`
+name: "review"  # the name
+steps:
+  - name: write
+    type: agent
+    agent: 'writer' # who
+    input: "About {{input}}: {{tone}}"
+    output: draft
+  - name: check
+    type: tool
+    tool: check
+    input: "{{draft}}!"
+`);
+    const { workflow, errors } = createWorkflowFromYAML(definition, { writer }, { check: (text: string) => text });
+    expect([definition.name, errors]).toEqual(['review', []]);
+    expect((await workflow.run('tea', { variables: { tone: 'calm' } })).output).toBe('answer 1!');
+    expect(sent(0, 'user')).toBe('About tea: calm');
+  });
+
+  it('say which step types they do not run', () => {
+    const { errors, workflow } = createWorkflowFromYAML({ name: 'x', steps: [{ name: 'all', type: 'parallel' }] });
+    expect(errors).toEqual([expect.stringContaining("type 'parallel' is not supported")]);
+    expect(workflow.stepCount).toBe(0);
+  });
+});
+
+it('runs the tasks that stand under `agents:`, and says when a file has nothing to run', async () => {
+  const parser = new YAMLWorkflowParser();
+  await parser.parseString(ROLES.replace('roles:', 'agents:')).run('');
+  expect(sent(0, 'user')).toBe('Research tea and tea');
+  expect(sent(1, 'user')).toBe('Write it up\n\nContext from previous step:\nanswer 1');
+  expect(warnings()).toBe('');
+  parser.parseString('name: empty\nagents: { a: { instructions: A } }');
+  expect(warnings()).toContain("Workflow 'empty' has no steps");
+  expect(() => parser.parseString('steps:\n  write it')).toThrow("'steps' must be a list");
+});
+
+it('uses `model:`, `temperature:` and the limits of an agent, and names the settings it does not use', async () => {
+  await new YAMLWorkflowParser().parseString(`
+agents:
+  a: { instructions: A, model: gpt-4o-mini, max_execution_time: 60, skills: [x], execution: { max_iter: 2, durable: true } }
+  b: { instructions: B, llm: { model: gpt-4o, temperature: 0.1, max_tokens: 50, seed: 4 } }
+steps: [{ agent: a, action: Go }, { agent: b, action: Go on }]
+`).run('x');
+  expect(server.requests.map(({ body }) => body.model)).toEqual(['gpt-4o-mini', 'gpt-4o']);
+  expect(server.requests[1].body).toMatchObject({ temperature: 0.1, max_tokens: 50 });
+  expect(warnings()).toContain("Agent 'a': 'skills', 'execution.durable' has no effect");
+  expect(warnings()).toContain("Agent 'b': 'llm.seed' has no effect");
+  expect(warnings()).not.toContain('max_execution_time');
+});

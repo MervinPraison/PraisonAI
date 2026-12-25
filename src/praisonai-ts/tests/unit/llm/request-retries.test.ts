@@ -7,6 +7,7 @@ import { Agent } from '../../../src/agent/simple';
 import { AnthropicProvider, GoogleProvider, OpenAIProvider } from '../../../src/llm/providers';
 import { AISDKBackend } from '../../../src/llm/providers/ai-sdk';
 import type { LLMProvider } from '../../../src/llm/providers/types';
+import { quickBackOff } from '../../helpers/quick-back-off';
 
 const soon = { 'retry-after-ms': '1' };
 const messages = [{ role: 'user' as const, content: 'hi' }];
@@ -51,12 +52,40 @@ describe.each(everyCall)('%s %s', (client, call) => {
   });
 });
 
-it.each(Object.keys(clients))('%s recovers from a reset connection', async (client) => {
+it.each(everyCall)('%s %s sends a request once when its answer does not come in time', async (client, call) => {
+  server.setScript(() => ({ hang: true }));
+  const error = await failure(calls[call](clients[client]({ timeout: 60 })));
+  expect(error.message).toMatch(/timed out/i);
+  expect(server.requests).toHaveLength(1);
+});
+
+it.each(everyCall.filter(([client]) => client === 'openai' || client === 'ai-sdk'))('%s %s waits minutes for an answer unless told otherwise', async (client, call) => {
+  const timers = jest.spyOn(globalThis, 'setTimeout');
+  server.setScript(() => ({ text: '{}' }));
+  await calls[call](clients[client]());
+  const limits = timers.mock.calls.map(([, ms]) => ms ?? 0).filter((ms) => ms >= 30_000);
+  timers.mockRestore();
+  expect(limits).toContain(600_000);
+  expect(limits).not.toContain(60_000);
+});
+
+it('tries again when the server could not be reached in time', async () => {
+  let sent = 0;
+  const unreachable = Object.assign(new TypeError('fetch failed'), {
+    cause: Object.assign(new Error('Connect Timeout Error'), { code: 'UND_ERR_CONNECT_TIMEOUT' }),
+  });
   jest.spyOn(Math, 'random').mockReturnValue(1);
-  server.setScript([{ reset: true }, { text: 'ok' }]);
-  await calls.streamText(clients[client]());
-  expect(server.requests).toHaveLength(2);
+  const provider = new OpenAIProvider('m', { apiKey: 'k', maxRetries: 1, fetch: async () => { sent++; throw unreachable; } });
+  await failure(provider.generateText({ messages }));
+  expect(sent).toBe(2);
   jest.restoreAllMocks();
+});
+
+it.each(Object.keys(clients))('%s recovers from a reset connection', async (client) => {
+  const restore = quickBackOff();
+  server.setScript([{ reset: true }, { text: 'ok' }]);
+  await calls.streamText(clients[client]()).finally(restore);
+  expect(server.requests).toHaveLength(2);
 });
 
 it.each(['openai', 'anthropic', 'google', 'ai-sdk'])('%s waits as long as the server asks', async (client) => {

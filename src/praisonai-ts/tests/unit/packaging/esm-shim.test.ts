@@ -6,7 +6,7 @@
  */
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports
-const { transformEsm, transformCjs, isOptionalPackage } = require('../../../scripts/esm-shim.js');
+const { transformEsm, transformCjs, stripComments, isOptionalPackage } = require('../../../scripts/esm-shim.js');
 
 const esm = (code: string, file = '/x/dist/esm/a.js'): string => transformEsm(code, file);
 const cjs = (code: string): string => transformCjs(code, '/x/dist/a.js');
@@ -90,7 +90,49 @@ describe('optional packages', () => {
     expect(cjs(ours)).toBe(ours);
   });
 
+  it('for ES modules only are imported, also in the CommonJS build', () => {
+    expect(cjs("await Promise.resolve().then(() => __importStar(require('bedrock-agentcore/code-interpreter')));"))
+      .toBe("await Promise.resolve().then(async () => { try { return await import('bedrock-agentcore/code-interpreter'); } catch (error) { throw error; } });");
+  });
+
   it('cannot be static imports', () => {
     expect(() => esm("import chalk from 'chalk';")).toThrow(/'chalk' is optional/);
+  });
+});
+
+describe('comments in the built files', () => {
+  const strip = (code: string): string => stripComments(code, '/x/dist/a.js');
+
+  it('are taken out, and nothing else is', () => {
+    expect(strip(`#!/usr/bin/env node
+"use strict";
+/**
+ * Docs with \`code\` and "quotes".
+ * @param a - x
+ */
+function f(a /* what */, b) { // why
+
+    // a line of its own
+    const url = 'http://x/*y*/'; /* one */ const re = /\\/\\/[/*]/g;
+    return /* here
+      there */ \`// \${a /* in */} /* not a comment */\`;
+}
+//# sourceMappingURL=a.js.map
+`)).toBe(`#!/usr/bin/env node
+"use strict";
+function f(a , b) {
+    const url = 'http://x/*y*/'; const re = /\\/\\/[/*]/g;
+    return
+ \`// \${a } /* not a comment */\`;
+}
+`);
+  });
+
+  it.each([
+    'const a = /* @__PURE__ */ f();',
+    'import(/* webpackIgnore: true */ /* @vite-ignore */ name);',
+    '/*! MIT License */\nf();',
+  ])('stay where a bundler or a license reads them: %s', (code) => {
+    expect(strip(code)).toBe(`${code}\n`);
   });
 });

@@ -187,6 +187,7 @@ describe('MCP tools/list pagination', () => {
   });
 
   it.each(['abort', 'late response'])('reconnects during HTTP discovery after %s', async (mode) => {
+    jest.restoreAllMocks(); // the SDK's own client runs here
     const client = new MCPClient({ serverUrl: 'http://localhost:1234' });
     let markPageStarted!: () => void;
     let finishPage!: () => void;
@@ -199,14 +200,19 @@ describe('MCP tools/list pagination', () => {
     const reconnectStarted = new Promise<void>(resolve => { markReconnectStarted = resolve; });
     const pendingReconnect = new Promise<void>(resolve => { finishReconnect = resolve; });
     jest.spyOn(globalThis, 'fetch').mockImplementation(async (_url, options) => {
-      const message = JSON.parse(String(options?.body)) as Request;
+      if (options?.method === 'GET') return new Response(null, { status: 405 });
+      const message = JSON.parse(String(options?.body)) as Request & { id?: number };
+      if (message.id === undefined) return new Response(null, { status: 202 });
+      const answer = (result: object) => Response.json({ jsonrpc: '2.0', id: message.id, result });
       if (message.method === 'initialize') {
         const attempt = ++initializations;
         if (attempt > 1) {
           markReconnectStarted();
           await pendingReconnect;
         }
-        return Response.json({ result: { serverInfo: { name: String(attempt) } } });
+        return answer({
+          protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: String(attempt), version: '1' },
+        });
       }
       if (message.params?.cursor) {
         firstSignal = options?.signal;
@@ -217,10 +223,9 @@ describe('MCP tools/list pagination', () => {
           });
         }
         await pendingPage;
-        return Response.json({ result: { tools: [] } });
+        return answer({ tools: [] });
       }
-      const result = initializations === 1 ? readPage(message) : { tools: pages.p3.tools };
-      return Response.json({ result });
+      return answer(initializations === 1 ? readPage(message) : { tools: pages.p3.tools });
     });
 
     const old = client.listTools().catch(error => error);

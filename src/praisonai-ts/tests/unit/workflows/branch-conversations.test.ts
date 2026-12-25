@@ -74,7 +74,8 @@ it('items that run at once still start from the saved session, and are saved to 
   };
   const a = agent('A', { db, sessionId: 's' });
   await new AgentFlow('flow').addStep(new Loop(a, { over: 'items', parallel: true })).run('go', { variables: { items } });
-  expect(userTurns()).toEqual(items.map((item) => ['my name is Bo', item]));
+  // They run at once, so their requests may arrive in any order.
+  expect(userTurns().sort()).toEqual([...items].sort().map((item) => ['my name is Bo', item]));
   const saved = rows.map((row) => row.content);
   for (const item of items) expect(saved).toEqual(expect.arrayContaining([item, `re ${item}`]));
   expect(rows).toHaveLength(8);
