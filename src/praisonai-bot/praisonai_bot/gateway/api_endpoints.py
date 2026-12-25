@@ -630,8 +630,10 @@ class GatewayApiEndpoints:
         """Derive a stable per-caller session key from the request.
 
         Uses an ``OpenAI-Session``/``X-Session-Id`` header when supplied so a
-        client can pin a conversation; otherwise falls back to the bearer
-        token (shared operator) so repeated calls reuse one agent session.
+        client can pin a conversation; otherwise falls back to a hash of the
+        bearer token (shared operator) so repeated calls reuse one agent
+        session. The key is part of the stored session id, so it never holds
+        any of the token itself.
 
         With no session header and no bearer token (e.g. auth disabled), we mint
         a fresh unique key per request rather than a shared literal so unrelated
@@ -645,7 +647,7 @@ class GatewayApiEndpoints:
                 return val
         auth = request.headers.get("authorization", "")
         if auth.startswith("Bearer "):
-            return "token:" + auth[7:][:16]
+            return "token:" + hashlib.sha256(auth[7:].encode("utf-8")).hexdigest()[:16]
         return "anon:" + uuid.uuid4().hex
 
     @staticmethod

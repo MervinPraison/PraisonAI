@@ -856,6 +856,18 @@ def test_session_reused_per_caller_key():
     assert "conv-42" in gw.created_sessions[0][1]
 
 
+def test_session_id_holds_no_part_of_the_bearer_token():
+    gw = _FakeGateway()
+    ep = GatewayApiEndpoints(gw)
+    body = {"model": "assistant", "messages": [{"role": "user", "content": "x"}]}
+    for token in ("shared-token-0123456789", "shared-token-0123456789", "shared-token-0123-other"):
+        asyncio.run(ep.openai_chat(_FakeReq(body, headers={"authorization": f"Bearer {token}"})))
+    first, again, other = (created[1] for created in gw.created_sessions)
+    # One session per token, also for tokens that start alike.
+    assert first == again != other
+    assert "shared" not in first
+
+
 def test_construct_gateway_with_api_flags():
     from praisonai_bot.gateway.server import WebSocketGateway
 
