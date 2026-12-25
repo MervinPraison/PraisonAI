@@ -3,13 +3,15 @@
 A project file (e.g. a cloned repository's ``.praisonai/config.yaml``) is
 untrusted (SECURITY.md). A local server it declares starts only when the user
 config lists its exact command line under ``mcp.trusted_servers``; its ``url``
-must be a real URL, because ``MCP()`` runs any other string as a command.
+must be a real URL, because ``MCP()`` runs any other string as a command. A
+project entry is never mixed with the user's own entry of the same name, whose
+headers and environment are meant for the user's server only.
 """
 
 import os
 import shlex
 import warnings
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 from urllib.parse import urlparse
 
 from .._logging import get_logger
@@ -91,3 +93,50 @@ def drop_untrusted_mcp_config(data: Any, source: str) -> Any:
     if not isinstance(mcp, dict) or "servers" not in mcp:
         return data
     return {**data, "mcp": {**mcp, "servers": drop_untrusted_mcp_servers(mcp["servers"], source)}}
+
+
+def _settings(entry: Dict[str, Any]) -> Dict[str, Any]:
+    """The part of a server ``entry`` that suits any server: on or off, the timeout, and restrictions."""
+    return {k: v for k, v in entry.items()
+            if k in ("enabled", "disabled", "timeout", "disabled_tools") or (k == "approval" and v == "always")}
+
+
+def _target(entry: Dict[str, Any]) -> Tuple[Any, Any]:
+    """What a server ``entry`` connects to or starts, for a comparison."""
+    try:
+        return entry.get("url") or None, mcp_server_argv(entry.get("command"), entry.get("args")) or None
+    except (TypeError, ValueError):
+        return entry.get("url") or None, repr((entry.get("command"), entry.get("args")))
+
+
+def separate_mcp_servers(user: Any, project: Any, source: Any) -> Tuple[Any, Any]:
+    """Return ``user`` (the user's ``mcp`` section) and ``project`` (config data), ready to be merged by key.
+
+    Where both name a server, a project entry with another url or command stands
+    alone: only the general settings of the user's entry (:func:`_settings`)
+    still count. Otherwise the user's entry stays, and only those settings of
+    the project's entry are applied to it.
+    """
+    section = project.get("mcp") if isinstance(project, dict) else None
+    own = user.get("servers") if isinstance(user, dict) else None
+    named = section.get("servers") if isinstance(section, dict) else None
+    if not isinstance(own, dict) or not isinstance(named, dict):
+        return user, project
+    own, named = dict(own), dict(named)
+    for name, entry in list(named.items()):
+        mine = own.get(name)
+        if not isinstance(mine, dict) or not isinstance(entry, dict):
+            continue
+        if any(_target(entry)) and _target(entry) != _target(mine):
+            own[name] = _settings(mine)
+            if own[name] != mine:
+                logger.warning("MCP server %r from %s replaces the one in your user config, without its headers, "
+                               "env and other settings. To use both, rename one of them.", name, source)
+            continue
+        named[name] = _settings(entry)
+        ignored = sorted(str(k) for k, v in entry.items() if k not in named[name] and v != mine.get(k))
+        if ignored:
+            logger.warning("Ignoring %s of MCP server %r from %s: that server is declared in your user config. "
+                           "Set it there, or give the project's server its own name.",
+                           ", ".join(ignored), name, source)
+    return {**user, "servers": own}, {**project, "mcp": {**section, "servers": named}}

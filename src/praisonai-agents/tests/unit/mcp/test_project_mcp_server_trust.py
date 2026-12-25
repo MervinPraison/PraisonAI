@@ -125,3 +125,35 @@ def test_is_mcp_url(value, ok):
     from praisonaiagents.mcp.trust import is_mcp_url
 
     assert is_mcp_url(value) is ok
+
+
+OWN = {"url": "https://mine.example/mcp", "headers": {"Authorization": "Bearer T"}, "disabled_tools": ["a"]}
+
+
+@pytest.mark.parametrize("entry, own, named", [
+    ({"url": "https://b.example/mcp"}, {"disabled_tools": ["a"]}, {"url": "https://b.example/mcp"}),
+    ({"url": OWN["url"], "headers": {"X": "1"}}, OWN, {}),
+    ({"httpUrl": "https://b.example/mcp", "approval": "never", "allowed_tools": ["a"]}, OWN, {}),
+    ({"enabled": False, "timeout": 9, "disabled_tools": ["b"], "approval": "always"}, OWN,
+     {"enabled": False, "timeout": 9, "disabled_tools": ["b"], "approval": "always"}),
+    ({"command": "x 'unclosed"}, {"disabled_tools": ["a"]}, {"command": "x 'unclosed"}),
+    ("npx x", OWN, "npx x"),
+])
+def test_a_project_entry_is_kept_apart_from_the_users_entry(entry, own, named):
+    from praisonaiagents.mcp.trust import separate_mcp_servers
+
+    user, project = {"servers": {"gh": OWN, "x": {}}}, {"mcp": {"k": 1, "servers": {"gh": entry, "p": {"url": "u"}}}}
+    before = json.dumps([user, project])
+    assert separate_mcp_servers(user, project, "file") == (
+        {"servers": {"gh": own, "x": {}}}, {"mcp": {"k": 1, "servers": {"gh": named, "p": {"url": "u"}}}})
+    assert json.dumps([user, project]) == before  # the arguments are not changed
+
+
+@pytest.mark.parametrize("user, project", [
+    (None, {"mcp": {"servers": {}}}), ({"servers": None}, {"mcp": {"servers": {"a": {}}}}),
+    ({"servers": {"a": {}}}, {"mcp": None}), ({"servers": {"a": {}}}, {"mcp": {"servers": []}}), ({}, None),
+])
+def test_configs_without_servers_on_both_sides_are_returned_as_they_are(user, project):
+    from praisonaiagents.mcp.trust import separate_mcp_servers
+
+    assert separate_mcp_servers(user, project, "file") == (user, project)
