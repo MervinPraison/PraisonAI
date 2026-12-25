@@ -12846,6 +12846,7 @@ class WebSocketGateway:
                     return
                 if streamer is not None:
                     bot.fire_message_sent(str(chat_id), response)
+                unanswered.pop(id(update), None)
                 # Done reaction
                 if ack_ctx:
                     await bot._ack.done(ack_ctx, react_fn=_tg_react, unreact_fn=_tg_unreact)

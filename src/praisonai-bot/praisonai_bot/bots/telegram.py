@@ -1125,6 +1125,7 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                         self.fire_message_sent(
                             str(update.message.chat_id), send_result["content"],
                         )
+                    self._unanswered.pop(id(update), None)
                     # Done reaction
                     if ack_ctx:
                         await self._ack.done(ack_ctx, react_fn=_tg_react, unreact_fn=_tg_unreact)
@@ -1776,8 +1777,11 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
         await asyncio.gather(stopping, return_exceptions=True)
         if cut and unanswered:
             sent, late = await asyncio.wait(
-                [asyncio.ensure_future(message.reply_text(RESTART_NOTICE))
-                 for message in unanswered.values()],
+                [asyncio.ensure_future(message.reply_text(
+                    RESTART_NOTICE,
+                    # PTB before 21.1 does not keep the topic by itself.
+                    **({"message_thread_id": topic} if message.is_topic_message else {}),
+                )) for (_, topic), message in unanswered.items()],
                 timeout=2,
             )
             for notice in late:
