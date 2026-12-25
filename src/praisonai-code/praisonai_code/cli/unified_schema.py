@@ -16,10 +16,14 @@ from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from praisonaiagents.config.protocols import (
     CliMapping,
+    ConfigMappingProtocol,  # noqa: F401 -- public name
+    ConfigSchemaProtocol,  # noqa: F401 -- public name
     PrecedenceChain,
     ValidationResult,
 )
 from praisonaiagents.rag.models import RAGConfig, RetrievalStrategy
+
+PYDANTIC_V2 = True
 
 
 def build_knowledge_config(settings) -> Dict[str, Any]:

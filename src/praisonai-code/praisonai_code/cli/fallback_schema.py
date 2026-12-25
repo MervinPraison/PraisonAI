@@ -5,7 +5,12 @@ Basic RAG schema provider with hand-written validation.
 from dataclasses import asdict, dataclass, replace
 from typing import Any, Dict, List, Optional
 
-from praisonaiagents.config.protocols import CliMapping, ValidationResult
+from praisonaiagents.config.protocols import (
+    CliMapping,
+    ConfigSchemaProtocol,  # noqa: F401 -- public name
+    PrecedenceChain,  # noqa: F401 -- public name
+    ValidationResult,
+)
 
 from .unified_schema import RAGSchemaProvider
 
