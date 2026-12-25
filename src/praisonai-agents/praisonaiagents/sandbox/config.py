@@ -128,7 +128,8 @@ class SandboxConfig:
             local = self.sandbox_type in ("subprocess", "local")
             self.security_policy = SecurityPolicy(allow_network=local)
             # Lets a backend tell this default from a policy the user wrote.
-            self._default_policy = self.security_policy
+            # Kept on the policy, so that a copy of this config still says it.
+            self.security_policy._is_default = True
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary."""

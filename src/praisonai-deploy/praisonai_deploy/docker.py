@@ -217,11 +217,15 @@ def run_docker_container(
         
         # `-e KEY` takes the value from the environment of the docker command,
         # which other users cannot read, unlike its arguments. Names that steer
-        # the docker command itself keep the `KEY=value` form.
+        # the docker command itself go into a file for the container instead.
         client_env = dict(os.environ)
+        own_names = ""
         for key, value in (env_vars or {}).items():
-            if key.startswith(('PATH', 'HOME', 'DOCKER_')):
-                cmd.extend(['-e', f"{key}={value}"])
+            if key.startswith(('PATH', 'HOME', 'DOCKER_')) or key.upper().endswith('_PROXY'):
+                if '\n' in value:  # the file holds one line for each
+                    cmd.extend(['-e', f"{key}={value}"])
+                else:
+                    own_names += f"{key}={value}\n"
             else:
                 cmd.extend(['-e', key])
                 client_env[key] = value
@@ -236,17 +240,20 @@ def run_docker_container(
             )
         cmd.extend(['--name', container_name])
         
-        cmd.append(image_tag)
-        
         print(f"[docker] Starting container: {container_name}")
         
         # Run container
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            env=client_env
-        )
+        from .providers.base import private_files
+
+        with private_files(own_names) as (env_file,):
+            if own_names:
+                cmd.extend(['--env-file', env_file])
+            result = subprocess.run(
+                [*cmd, image_tag],
+                capture_output=True,
+                text=True,
+                env=client_env
+            )
         
         if result.returncode == 0:
             container_id = result.stdout.strip()

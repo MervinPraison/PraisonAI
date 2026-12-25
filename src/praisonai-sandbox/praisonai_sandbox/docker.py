@@ -96,6 +96,7 @@ class DockerSandbox:
         self,
         cmd: List[str],
         policy: SecurityPolicy,
+        working_dir: Optional[str] = None,
     ) -> Optional[str]:
         """Return an error message when *cmd* violates *policy*.
 
@@ -132,7 +133,9 @@ class DockerSandbox:
         for part in policy_scan_parts([strip_heredoc_bodies(c) for c in cmd]):
             if not part.startswith(("/", "~", ".")):
                 continue
-            expanded = os.path.realpath(os.path.expanduser(part))
+            # A relative path starts in the container's working directory.
+            expanded = os.path.realpath(
+                os.path.join(working_dir or SANDBOX_ROOT, os.path.expanduser(part)))
             for blocked_path in policy.blocked_paths:
                 blocked_abs = os.path.realpath(os.path.expanduser(blocked_path))
                 if expanded == blocked_abs or expanded.startswith(blocked_abs + os.sep):
@@ -154,7 +157,7 @@ class DockerSandbox:
         promises a network, and nobody chose the default policy's False.
         """
         policy = self.config.security_policy
-        no_policy_given = policy is getattr(self.config, "_default_policy", None)
+        no_policy_given = getattr(policy, "_is_default", False)
         if limits.network_enabled and (policy.allow_network or no_policy_given):
             return []
         if limits.network_enabled:
@@ -262,6 +265,7 @@ class DockerSandbox:
         policy_error = self._validate_command_against_policy(
             ["bash", "-c", code] if language == "bash" else ["python"],
             self.config.security_policy,
+            working_dir,
         )
         if policy_error:
             return SandboxResult(
@@ -416,7 +420,7 @@ class DockerSandbox:
         # and blocked paths have to be checked here -- the same enforcement
         # SubprocessSandbox already applies.
         policy_error = self._validate_command_against_policy(
-            cmd_parts, self.config.security_policy
+            cmd_parts, self.config.security_policy, working_dir
         )
         if policy_error:
             return SandboxResult(

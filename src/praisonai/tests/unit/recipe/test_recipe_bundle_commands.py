@@ -21,7 +21,7 @@ def _bundle(path, name):
     return path
 
 
-@pytest.mark.parametrize("name", ["../beside", "/tmp/elsewhere", "a/b", "a\\b", "C:x", "..", ".git", " ", "", ["x"], None])
+@pytest.mark.parametrize("name", ["../beside", "/tmp/elsewhere", "a/b", "a\\b", "C:x", "..", ".git", " ", "", "a\nb", "a\u202eb", ["x"], None])
 def test_unpack_needs_a_plain_recipe_name(tmp_path, capsys, name):
     out = tmp_path / "out"
     out.mkdir()
@@ -33,7 +33,7 @@ def test_unpack_needs_a_plain_recipe_name(tmp_path, capsys, name):
     assert list(out.iterdir()) == []
 
 
-@pytest.mark.parametrize("name", ["my.recipe_1-a", "My Recipe: part 2", "ரெசிபி"])
+@pytest.mark.parametrize("name", ["my.recipe_1-a", "My Recipe: part 2", "ரெசிபி", "My\u00a0Recipe", "می\u200cخواهم"])
 def test_unpack_uses_the_name_of_the_manifest(tmp_path, name):
     bundle = _bundle(tmp_path / "x-1.0.0.praison", name)
     assert RecipeHandler().cmd_unpack([str(bundle), "-o", str(tmp_path / "out")]) == 0
@@ -44,7 +44,7 @@ def test_unpack_uses_the_name_of_the_manifest(tmp_path, name):
 def recipe_dir(tmp_path):
     # Below a hidden folder: only the path inside the recipe counts.
     root = tmp_path / ".work" / "demo"
-    for name in ("TEMPLATE.yaml", "tools.py", "data/notes.md", ".env", ".git/config",
+    for name in ("TEMPLATE.yaml", "tools.py", "data/notes.md", "data/venv", ".env", ".git/config",
                  ".venv/lib/site.py", "data/.cache/x.json", "venv/pyvenv.cfg",
                  "__pycache__/tools.pyc", "ui/node_modules/a/index.js"):
         (root / name).parent.mkdir(parents=True, exist_ok=True)
@@ -58,7 +58,7 @@ def _contents(bundle):
         return sorted(tar.getnames()), sorted(listed)
 
 
-FILES = ["TEMPLATE.yaml", "data/notes.md", "tools.py"]
+FILES = ["TEMPLATE.yaml", "data/notes.md", "data/venv", "tools.py"]
 
 
 def test_pack_leaves_hidden_and_generated_folders_out(recipe_dir, tmp_path):

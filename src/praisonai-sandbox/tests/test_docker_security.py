@@ -11,6 +11,8 @@ Regression coverage for issue #4302: DockerSandbox accepted a SecurityPolicy
 and enforced none of it.
 """
 
+import dataclasses
+
 import pytest
 
 try:
@@ -187,6 +189,7 @@ class TestExecuteAndNetworkPolicy:
         ({"allowed_commands": ["bash"]}, "python", "print(1)", "Command not in allowlist: python"),
         ({"blocked_paths": ["/etc/hosts"]}, "bash", "cat /etc/hosts", "Access to blocked path: /etc/hosts"),
         ({"allowed_paths": ["/sandbox"]}, "bash", "cat /etc/hosts", "Path not in allowlist: /etc/hosts"),
+        ({"allowed_paths": ["/sandbox"]}, "bash", "cat ../etc/hosts", "Path not in allowlist: ../etc/hosts"),
     ])
     async def test_execute_applies_the_command_policy(
             self, monkeypatch, tmp_path, policy, language, code, error):
@@ -200,6 +203,7 @@ class TestExecuteAndNetworkPolicy:
         ({"allowed_commands": ["python"]}, "python", "import subprocess  # rm -rf"),
         ({"allowed_paths": ["/data"]}, "python", "print(1)"),
         ({}, "bash", "echo one | tr a-z A-Z > /sandbox/out.txt"),
+        ({"allowed_paths": ["/sandbox"]}, "bash", "cat ./out.txt"),
     ])
     async def test_execute_still_runs_what_the_policy_allows(
             self, monkeypatch, tmp_path, policy, language, code):
@@ -229,12 +233,12 @@ class TestExecuteAndNetworkPolicy:
 
         _, started = self._started(monkeypatch, tmp_path)
         generous = SandboxConfig(sandbox_type="docker", resource_limits=ResourceLimits.generous())
-        for config in (generous, SandboxConfig.docker()):
+        for config in (generous, dataclasses.replace(generous), SandboxConfig.docker()):
             sandbox = DockerSandbox(config=config)
             sandbox._is_running, sandbox._temp_dir = True, str(tmp_path)
             await sandbox.execute("print(1)")
             await sandbox.run_command("ls")
-        assert ["--network" in argv for argv in started] == [False, False, True, True]
+        assert ["--network" in argv for argv in started] == [False] * 4 + [True] * 2
         assert "allow_network" not in caplog.text
 
         # A policy that is set later is the user's own.

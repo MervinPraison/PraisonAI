@@ -1010,7 +1010,7 @@ def _check_tool_policy(
         # another case or dash, or as the short form of `name_tool` / `nameTool`.
         key = _tool_name_key(tool)
         names = {key, f"{key}_tool", f"{key}tool"}
-        if names & denied_by_default and not names & allowed:
+        if (refused := names & denied_by_default) and key not in allowed and not refused <= allowed:
             return f"Tool '{tool}' is denied by default. Use allow_dangerous_tools=True to override."
         if names & denied:
             return f"Tool '{tool}' is explicitly denied by recipe policy."

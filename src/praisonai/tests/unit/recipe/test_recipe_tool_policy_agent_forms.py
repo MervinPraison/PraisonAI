@@ -52,6 +52,13 @@ def test_policy_covers_every_spelling_of_a_tool(tmp_path, monkeypatch, denied, d
         assert _check_tool_policy(_recipe(tmp_path, text, tools={"allow": [allowed]}), {}) is None
 
 
+def test_allowing_a_longer_name_does_not_allow_another_tool(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    text = "agents:\n  helper:\n    tools: [execute_command]\n"
+    recipe = _recipe(tmp_path, text, tools={"allow": ["execute_command_tool"]})
+    assert "denied by default" in _check_tool_policy(recipe, {})
+
+
 def test_a_recipe_deny_list_covers_every_spelling(tmp_path, monkeypatch):
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
     text = "agents:\n  helper:\n    tools: [send-mail, web_search]\n"

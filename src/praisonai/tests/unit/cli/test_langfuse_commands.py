@@ -17,6 +17,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import typer
+import yaml
 from typer.testing import CliRunner
 
 # Import the langfuse CLI app
@@ -584,6 +585,8 @@ def test_start_publishes_the_ui_on_the_chosen_address(start, args, mapping):
     result, ports = start(*args)
     assert result.exit_code == 0, result.output
     assert ports == ["127.0.0.1:3030:3030", mapping, "9090:9000"]
+    services = yaml.safe_load((start.repo / "docker-compose.yml").read_text())["services"]
+    assert services["langfuse-web"]["ports"] == [mapping]
 
 
 def test_an_ipv6_address_is_in_brackets_in_links_and_checks(start):

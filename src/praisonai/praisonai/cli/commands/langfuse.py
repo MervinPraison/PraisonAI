@@ -25,7 +25,7 @@ app = typer.Typer(name="langfuse", help="Langfuse observability platform")
 
 
 # The `ports` entry of the web UI: anything published to port 3000 of the container.
-_UI_PORT_LINE = re.compile(r"""(?m)^(\s*-\s*["']?)(?:[^\s"'#]*:)?\d+:3000(?=["']?\s*(?:#.*)?$)""")
+_UI_PORT_LINE = re.compile(r"""(?m)^(\s*-\s*)(["']?)(?:[^\s"'#]*:)?\d+:3000\2(?=\s*(?:#.*)?$)""")
 
 
 def _publish_ui_on(compose_file: Path, host: str, port: int) -> bool:
@@ -38,7 +38,7 @@ def _publish_ui_on(compose_file: Path, host: str, port: int) -> bool:
     if not compose_file.exists():
         return False
     content, found = _UI_PORT_LINE.subn(
-        lambda m: f"{m.group(1)}{address}:{port}:3000", compose_file.read_text())
+        lambda m: f'{m.group(1)}"{address}:{port}:3000"', compose_file.read_text())
     if found:
         compose_file.write_text(content)
     return bool(found)

@@ -13,6 +13,7 @@ All commands use the canonical `praisonai recipe` prefix.
 import json
 import sys
 import os
+import unicodedata
 from pathlib import Path, PureWindowsPath
 from typing import Any, Dict, Iterator, List, Optional
 
@@ -23,8 +24,12 @@ _UNPACKED_FOLDERS = {"__pycache__", "node_modules", "venv"}
 
 def _is_folder_name(name: Any) -> bool:
     """Whether *name* is one visible folder; `recipe pack` allows spaces and any script."""
-    return (isinstance(name, str) and bool(name.strip()) and name.isprintable()
-            and not name.startswith(".") and PureWindowsPath(name).name == name)
+    if not isinstance(name, str) or not name.strip():
+        return False
+    # Some scripts need U+200C and U+200D, and any other space is as good as " ".
+    shown = "".join(c for c in name if c not in "\u200c\u200d" and unicodedata.category(c) != "Zs")
+    return (shown.isprintable() and not name.startswith(".")
+            and PureWindowsPath(name).name == name)
 
 
 def _bundle_files(root: Path) -> Iterator[Path]:
@@ -35,7 +40,7 @@ def _bundle_files(root: Path) -> Iterator[Path]:
     """
     for path in root.rglob("*"):
         parts = path.relative_to(root).parts
-        if any(part.startswith(".") or part in _UNPACKED_FOLDERS for part in parts):
+        if any(part.startswith(".") for part in parts) or _UNPACKED_FOLDERS & {*parts[:-1]}:
             continue
         if path.is_file():
             yield path

@@ -131,8 +131,16 @@ def test_run_docker_container_with_env(mock_run):
     from praisonai_deploy.models import DockerConfig
     
     config = DockerConfig(image_name="test-app")
-    env_vars = {"MODEL": "gpt-4", "API_KEY": "secret\nline", "PATH": "/app/bin"}
-    mock_run.return_value = Mock(returncode=0, stdout="abc123")
+    env_vars = {"MODEL": "gpt-4", "API_KEY": "secret\nline", "PATH": "/app/bin",
+                "HTTPS_PROXY": "http://proxy.internal:3128"}
+    in_file = []
+
+    def run(cmd, **_):
+        if "--env-file" in cmd:
+            in_file.append(open(cmd[cmd.index("--env-file") + 1]).read())
+        return Mock(returncode=0, stdout="abc123")
+
+    mock_run.side_effect = run
     
     result = run_docker_container(config, env_vars=env_vars)
     
@@ -140,9 +148,13 @@ def test_run_docker_container_with_env(mock_run):
     cmd, env = mock_run.call_args.args[0], mock_run.call_args.kwargs["env"]
     given = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "-e"]
     # Values come from the environment of the docker command, not its arguments.
-    assert given == ["MODEL", "API_KEY", "PATH=/app/bin"]
+    assert given == ["MODEL", "API_KEY"]
+    assert cmd[-1] == "test-app:latest"
     assert (env["MODEL"], env["API_KEY"]) == ("gpt-4", "secret\nline")
+    # These would steer the docker command itself.
+    assert in_file == ["PATH=/app/bin\nHTTPS_PROXY=http://proxy.internal:3128\n"]
     assert env["PATH"] == os.environ["PATH"]
+    assert env.get("HTTPS_PROXY") == os.environ.get("HTTPS_PROXY")
 
 
 @patch('subprocess.run')

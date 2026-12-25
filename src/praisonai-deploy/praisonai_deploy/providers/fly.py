@@ -139,6 +139,8 @@ class FlyProvider(BaseProvider):
         subsequent `flyctl deploy` applies them.
         """
         for key, value in (self.config.env_vars or {}).items():
+            if value != value.strip():
+                logger.warning("Fly.io stores %s without the spaces around its value", key)
             result = subprocess.run(
                 ["flyctl", "secrets", "set", "--app", app, "--stage", f"{key}=-"],
                 input=value,
