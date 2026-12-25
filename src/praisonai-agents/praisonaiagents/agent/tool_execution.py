@@ -3371,14 +3371,15 @@ class ToolExecutionMixin:
                 # A tool with a workspace of its own reports it here.
                 root = getattr(tool, "read_root", None)
                 break
-        paths = read_tool_paths(function_name, arguments, root() if callable(root) else root)
+        root = root() if callable(root) else root
+        paths = read_tool_paths(function_name, arguments, root)
         if paths is None:
             return None
         return method, paths, {
             "call_targets": (function_name, f"tool:{function_name}",
                              build_call_target(function_name, arguments)),
             "root": getattr(getattr(self, "_workspace", None), "root", None)
-            or os.environ.get("PRAISONAI_WORKSPACE"),
+            or os.environ.get("PRAISONAI_WORKSPACE") or root,
         }
 
     def _read_filter_for(self, function_name, arguments):

@@ -56,3 +56,76 @@ def test_tools_are_unchanged_when_the_process_is_in_the_workspace(dirs, monkeypa
     monkeypatch.chdir(dirs[0])
 
     assert _tools(dirs[0])["read_file"].__self__._workspace is None
+
+
+@pytest.mark.parametrize("name, arguments", [
+    ("read_file", {"filepath": "private/k.txt"}),
+    ("list_files", {"directory": "private"}),
+    ("grep", {"pattern": "hidden", "path": "private"}),
+])
+def test_read_rules_judge_paths_from_the_workspace(dirs, name, arguments):
+    from praisonaiagents import Agent
+    from praisonaiagents.approval import ApprovalConfig
+
+    workspace, _ = dirs
+    (workspace / "private").mkdir()
+    (workspace / "private" / "k.txt").write_text("hidden")
+    agent = Agent(
+        name="Reader", tools=get_interactive_tools(groups=["basic", "search"], workspace=str(workspace)),
+        approval=ApprovalConfig(permissions={f"read:{workspace.resolve()}/private/*": "deny"}),
+    )
+
+    assert agent.execute_tool(name, arguments)["permission_denied"] is True
+    assert "in the project" in agent.execute_tool("read_file", {"filepath": "a.txt"})
+
+
+def test_a_relative_read_rule_holds_for_an_absolute_path(dirs):
+    from praisonaiagents import Agent
+    from praisonaiagents.approval import ApprovalConfig
+
+    workspace, _ = dirs
+    (workspace / "private").mkdir()
+    (workspace / "private" / "k.txt").write_text("hidden")
+    agent = Agent(name="Reader", tools=get_interactive_tools(groups=["basic"], workspace=str(workspace)),
+                  approval=ApprovalConfig(permissions={"read:private/*": "deny"}))
+
+    result = agent.execute_tool("read_file", {"filepath": str(workspace / "private" / "k.txt")})
+
+    assert result["permission_denied"] is True
+
+
+@pytest.mark.parametrize("arguments", [{"command": "pwd"}, {"command": "pwd", "cwd": "src"}])
+def test_an_approved_command_is_asked_about_once(dirs, monkeypatch, arguments):
+    from praisonaiagents import Agent
+    from praisonaiagents.approval import ApprovalDecision, get_approval_registry
+
+    workspace, _ = dirs
+    monkeypatch.delenv("PRAISONAI_AUTO_APPROVE")
+    asked = []
+
+    class Backend:
+        async def request_approval(self, request):
+            asked.append(request.arguments)
+            return ApprovalDecision(approved=len(asked) == 1)
+
+    registry = get_approval_registry()
+    previous = registry.get_backend()
+    registry.set_backend(Backend())
+    try:
+        agent = Agent(name="Runner", approval=Backend(),
+                      tools=get_interactive_tools(groups=["basic"], workspace=str(workspace)))
+        result = agent.execute_tool("execute_command", dict(arguments))
+    finally:
+        registry.set_backend(previous) if previous else registry.remove_backend()
+
+    assert result["stdout"].strip() == str(workspace.resolve() / arguments.get("cwd", ""))
+    assert asked == [arguments]
+
+
+def test_a_variable_in_the_command_folder_is_filled_in(dirs, monkeypatch):
+    workspace, elsewhere = dirs
+    monkeypatch.setenv("HOME", str(elsewhere))
+
+    result = _tools(workspace)["execute_command"]("pwd", cwd="$HOME")
+
+    assert result["stdout"].strip() == str(elsewhere.resolve())
