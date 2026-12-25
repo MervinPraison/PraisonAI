@@ -168,6 +168,24 @@ def cli_approval(cli_config: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return block
 
 
+def with_file_mode(approval: Dict[str, Any], declared: Any) -> Dict[str, Any]:
+    """The ``approval`` block of the user's command line for an agent that a file declares.
+
+    Where only the user's rules caused it, the ``plan`` or ``dont_ask`` mode of
+    the file's own block (*declared*) stays: an ``allow`` does not lift it.
+    """
+    if "backend" in approval:
+        return approval
+    try:
+        from praisonaiagents.permissions import PermissionMode
+        mode = PermissionMode.resolve(declared.get("permission_mode") if isinstance(declared, dict) else declared)
+    except (ImportError, AttributeError):  # older core
+        return approval
+    if mode not in (PermissionMode.PLAN, PermissionMode.DONT_ASK):
+        return approval
+    return {**approval, "permission_mode": mode}
+
+
 def permission_rules(block: Any, where: str) -> Dict[str, Any]:
     """Return a file's ``permissions`` block, or raise if it is not a mapping."""
     if block is not None and not isinstance(block, dict):

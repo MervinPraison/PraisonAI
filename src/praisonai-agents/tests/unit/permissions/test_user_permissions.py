@@ -320,6 +320,17 @@ def test_bypass_mode_skips_all_other_rules(tmp_path):
     assert [f for f in ("a.txt", "a.log", "a.md", ".env") if allowed(f)] == ["a.log", "a.md", ".env"]
 
 
+@pytest.mark.parametrize("file_action", ["allow", "ask", "deny"])
+@pytest.mark.parametrize("broad", ["bash:*", "*"])
+@pytest.mark.parametrize("narrow, action", [("allow", "ask"), ("allow", "deny"), ("ask", "deny")])
+def test_a_file_rule_for_a_pattern_of_the_user_keeps_the_order_of_theirs(narrow, action, broad, file_action):
+    set_user_permissions({"bash:ls*": narrow, broad: action})
+    agent = Agent(name="a", instructions="x")
+    attach_file_permissions(agent, {}, {"permissions": {"bash:ls -a*": "deny", broad: file_action}})
+    check = agent._permission_manager.check
+    assert [check(f"bash:{c}").action.value for c in ("ls x", "echo x", "ls -a")] == [narrow, action, "deny"]
+
+
 @pytest.mark.parametrize("in_workspace", [False, True])
 @pytest.mark.parametrize("rule, action, command, expected", [
     ("bash:rm *", "deny", "ls && rm x", "deny"),
