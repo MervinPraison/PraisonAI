@@ -884,9 +884,13 @@ Launch PraisonAI servers with unified discovery support.
 
         ``SendMessage`` is answered as A2A 1.0 says, ``message/send`` as before.
         """
+        from fastapi import Request
+
         @app.post("/a2a")
-        async def a2a_endpoint(request_data: dict):
+        async def a2a_endpoint(request: Request, request_data: dict):
             """Handle A2A JSON-RPC requests."""
+            from praisonaiagents.ui.a2a import wire
+
             method = request_data.get("method")
             params = request_data.get("params", {})
             request_id = request_data.get("id")
@@ -896,6 +900,17 @@ Launch PraisonAI servers with unified discovery support.
                     "jsonrpc": "2.0",
                     "id": request_id,
                     "error": {"code": -32601, "message": f"Method not found: {method}"},
+                }
+
+            version = request.headers.get("A2A-Version") or request.query_params.get("A2A-Version")
+            if not wire.is_supported_version(version):
+                return {
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "error": {
+                        "code": wire.VERSION_NOT_SUPPORTED,
+                        "message": f"A2A version not supported: {version}",
+                    },
                 }
 
             message = params.get("message") if isinstance(params, dict) else None
@@ -931,6 +946,7 @@ Launch PraisonAI servers with unified discovery support.
             if method == "SendMessage":
                 answer = {
                     "messageId": f"msg-{uuid.uuid4().hex[:12]}",
+                    "contextId": message.get("contextId") or f"ctx-{uuid.uuid4().hex[:12]}",
                     "role": "ROLE_AGENT",
                     "parts": [{"text": reply}],
                 }
@@ -981,7 +997,9 @@ Launch PraisonAI servers with unified discovery support.
         @app.get("/.well-known/agent.json")
         async def agent_card():
             """Return agent card for A2A discovery."""
-            from praisonaiagents.ui.a2a.types import AgentCapabilities, AgentCard
+            from praisonaiagents.ui.a2a.types import (
+                AgentCapabilities, AgentCard, HTTPAuthSecurityScheme, SecurityScheme,
+            )
             from praisonaiagents.ui.a2a.wire import card_to_wire
 
             return card_to_wire(AgentCard(
@@ -990,6 +1008,9 @@ Launch PraisonAI servers with unified discovery support.
                 version="1.0.0",
                 url=f"http://{config.get('host', 'localhost')}:{config.get('port', 8082)}/a2a",
                 capabilities=AgentCapabilities(),  # POST /a2a does not stream
+                security_schemes={"bearer": SecurityScheme(http=HTTPAuthSecurityScheme(scheme="bearer"))}
+                if api_key else None,
+                security=[{"bearer": []}] if api_key else None,
             ))
         
         @app.get("/status")

@@ -420,6 +420,7 @@ class A2A:
         # Determine which entity to stream from
         stream_entity = self.agent if self.agent else self.agents
         
+        config = params.get("configuration") or {}
         # Stream the response using existing streaming helper
         return StreamingResponse(
             stream_agent_response(
@@ -429,7 +430,7 @@ class A2A:
                 context_id=task.context_id,
                 task_store=self.task_store,
                 running=self._running,
-                encoder=wire.A2AWireEncoder(request_id) if v1 else None,
+                encoder=wire.A2AWireEncoder(request_id, config.get("historyLength")) if v1 else None,
             ),
             media_type="text/event-stream",
             headers={

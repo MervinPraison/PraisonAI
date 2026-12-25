@@ -57,7 +57,7 @@ def params_problem(params: Dict[str, Any]) -> Optional[str]:
     if not isinstance(config, dict):
         return "configuration must be an object"
     for length in (params.get("historyLength"), config.get("historyLength")):
-        if length is not None and (not isinstance(length, int) or length < 0):
+        if length is not None and (type(length) is not int or length < 0):  # True is no number
             return "historyLength must be 0 or more"
     return None
 
@@ -75,17 +75,18 @@ def _state(state: Any) -> str:
 def _part(part: Any) -> Dict[str, Any]:
     if isinstance(part, FilePart):
         raw = base64.b64encode(part.file_bytes).decode() if part.file_bytes else None
-        content = {"url": part.file_uri, "raw": raw, "mediaType": part.media_type, "filename": part.name}
+        content = _clean({"url": part.file_uri, "raw": raw, "mediaType": part.media_type, "filename": part.name})
     elif isinstance(part, DataPart):
-        content = {"data": part.data}
+        content = {"data": part.data}  # null is a value here
     else:
         content = {"text": part.text}
-    return _clean({**content, "metadata": part.metadata})
+    return {**content, **_clean({"metadata": part.metadata})}
 
 
-def _message(message: Message) -> Dict[str, Any]:
+def _message(message: Message, context_id: Optional[str]) -> Dict[str, Any]:
     return _clean({
-        **message.model_dump(by_alias=True, include={"message_id", "context_id", "task_id", "metadata"}),
+        **message.model_dump(by_alias=True, include={"message_id", "task_id", "metadata"}),
+        "contextId": message.context_id or context_id,
         "role": "ROLE_USER" if message.role == Role.USER else "ROLE_AGENT",
         "parts": [_part(p) for p in message.parts],
         "extensions": list(message.extensions) if message.extensions else None,
@@ -101,10 +102,10 @@ def _artifact(artifact: Artifact) -> Dict[str, Any]:
     })
 
 
-def _status(status: TaskStatus) -> Dict[str, Any]:
+def _status(status: TaskStatus, context_id: Optional[str]) -> Dict[str, Any]:
     return _clean({
         "state": _state(status.state),
-        "message": _message(status.message) if status.message else None,
+        "message": _message(status.message, context_id) if status.message else None,
         # "All times are UTC", written with Z and no other offset.
         "timestamp": status.timestamp.replace("+00:00", "Z") if status.timestamp else None,
     })
@@ -118,9 +119,9 @@ def task_to_wire(task: Task, history_length: Optional[int] = None, artifacts: bo
     return _clean({
         "id": task.id,
         "contextId": task.context_id,
-        "status": _status(task.status),
+        "status": _status(task.status, task.context_id),
         "artifacts": [_artifact(a) for a in task.artifacts or []] or None if artifacts else None,
-        "history": [_message(m) for m in history] or None,
+        "history": [_message(m, task.context_id) for m in history] or None,
         "metadata": task.metadata,
     })
 
@@ -203,20 +204,21 @@ class A2AWireEncoder:
 
     opens_with_task = True
 
-    def __init__(self, request_id: Any):
+    def __init__(self, request_id: Any, history_length: Optional[int] = None):
         self.request_id = request_id
+        self.history_length = history_length
 
     def _encode(self, result: Dict[str, Any]) -> str:
         body = {"jsonrpc": "2.0", "id": self.request_id, "result": result}
         return f"data: {json.dumps(body, default=str)}\n\n"
 
     def encode_task(self, task: Task) -> str:
-        return self._encode({"task": task_to_wire(task)})
+        return self._encode({"task": task_to_wire(task, self.history_length)})
 
     def encode_task_status(self, event) -> str:
         return self._encode({"statusUpdate": _clean({
             "taskId": event.task_id, "contextId": event.context_id,
-            "status": _status(event.status), "metadata": event.metadata,
+            "status": _status(event.status, event.context_id), "metadata": event.metadata,
         })})
 
     def encode_task_artifact(self, event) -> str:

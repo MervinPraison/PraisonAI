@@ -61,6 +61,7 @@ def test_send_message_and_get_task():
     assert task["status"]["timestamp"].endswith("Z")
     assert task["artifacts"][0]["parts"] == [{"text": "Hi there"}]
     assert [m["role"] for m in task["history"]] == ["ROLE_USER", "ROLE_AGENT"]
+    assert all(m["contextId"] == task["contextId"] for m in task["history"])
 
     assert _call(client, "GetTask", {"id": task["id"]}).json()["result"] == task
     last = _call(client, "GetTask", {"id": task["id"], "historyLength": 1}).json()["result"]
@@ -84,6 +85,44 @@ def test_send_streaming_message(answer, last):
     assert results[-1]["statusUpdate"]["status"]["state"] == last
     texts = [r["artifactUpdate"]["artifact"]["parts"] for r in results if "artifactUpdate" in r]
     assert texts == ([[{"text": "Hi there"}]] if last == "TASK_STATE_COMPLETED" else [])
+    if last == "TASK_STATE_FAILED":  # the reason is a message of the server
+        update = results[-1]["statusUpdate"]
+        assert update["status"]["message"]["contextId"] == update["contextId"]
+
+
+@pytest.mark.parametrize("length, messages", [(None, 1), (1, 1), (0, 0)])
+def test_the_opening_task_of_a_stream_respects_history_length(length, messages):
+    client, _ = _app()
+    params = {**SEND, "configuration": {"historyLength": length}}
+    first = _call(client, "SendStreamingMessage", params).text.split("\n")[0]
+    assert len(json.loads(first[len("data: "):])["result"]["task"].get("history", [])) == messages
+
+
+def test_a_stream_cancelled_after_its_first_event_does_not_report_work():
+    import asyncio
+
+    from praisonaiagents.ui.a2a.streaming import stream_agent_response
+    from praisonaiagents.ui.a2a.types import Message, TextPart
+    from praisonaiagents.ui.a2a.wire import A2AWireEncoder
+
+    _, a2a = _app()
+    store = a2a.task_store
+    task = store.create_task(Message(message_id="m", role="user", parts=[TextPart(text="x")]))
+
+    async def run():
+        stream = stream_agent_response(
+            a2a.agent, "x", task.id, task.context_id, task_store=store, encoder=A2AWireEncoder(1))
+        await stream.__anext__()
+        store.cancel_task(task.id)
+        return [json.loads(line[len("data: "):])["result"] async for line in stream]
+
+    loop = asyncio.new_event_loop()  # asyncio.run() would take the current loop away from other tests
+    try:
+        states = [r["statusUpdate"]["status"]["state"] for r in loop.run_until_complete(run())]
+    finally:
+        loop.close()
+    assert states == ["TASK_STATE_CANCELED"]
+    a2a.agent.chat.assert_not_called()
 
 
 def test_list_tasks_is_paged_newest_first():
@@ -119,6 +158,7 @@ def test_cancel_uses_the_spelling_of_the_specification():
     ("SendMessage", {"message": {**SEND["message"], "parts": [{"raw": "QUJD", "mediaType": "image/png"}]}}, {}, -32005),
     ("SendMessage", SEND, {"A2A-Version": "2.0"}, -32009),
     ("SendMessage", {**SEND, "configuration": {"historyLength": "1"}}, {}, -32602),
+    ("SendMessage", {**SEND, "configuration": {"historyLength": True}}, {}, -32602),
     ("SendMessage", {**SEND, "configuration": [1]}, {}, -32602),
     ("GetTask", {"id": "nope", "historyLength": -5}, {}, -32602),
     ("SendMessage", [1], {}, -32602),
@@ -158,3 +198,10 @@ def test_a_list_is_valid_data():
     message = {**SEND["message"], "parts": [{"data": [{"action": {"name": "ok"}}], "mediaType": "application/json"}]}
     assert "result" in _call(client, "SendMessage", {"message": message}).json()
     a2a.agent.chat.assert_called_once_with('[{"action": {"name": "ok"}}]')
+
+
+def test_null_is_valid_data_and_stays_in_the_history():
+    client, _ = _app()
+    message = {**SEND["message"], "parts": [{"data": None}]}
+    task = _call(client, "SendMessage", {"message": message}).json()["result"]["task"]
+    assert task["history"][0]["parts"] == [{"data": None}]

@@ -174,10 +174,18 @@ async def stream_agent_response(
         # terminal (and evictable) before we finish.
         task_store._pinned.add(task_id)
     
+    def stop_if_cancelled():
+        # tasks/cancel may land while we are suspended at a yield, before
+        # the call is registered: don't report work and don't start it.
+        task = task_store.get_task(task_id) if task_store is not None else None
+        if task is not None and task.status.state == TaskState.CANCELLED:
+            raise asyncio.CancelledError()
+
     fut = None
     try:
         if encoder.opens_with_task and task_store is not None:
             yield encoder.encode_task(task_store.get_task(task_id))
+            stop_if_cancelled()
         
         # Emit working status
         yield encoder.encode_task_status(create_status_event(
@@ -186,12 +194,7 @@ async def stream_agent_response(
             context_id=context_id,
         ))
         
-        # tasks/cancel may have landed while we were suspended at the
-        # yield above, before the call was registered: don't start it.
-        if task_store is not None:
-            task = task_store.get_task(task_id)
-            if task is not None and task.status.state == TaskState.CANCELLED:
-                raise asyncio.CancelledError()
+        stop_if_cancelled()
         
         call = agent.chat if hasattr(agent, "chat") else agent.start
         fut = asyncio.ensure_future(asyncio.to_thread(call, user_input))
