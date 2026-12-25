@@ -1144,6 +1144,20 @@ class TestRewritesOfDirectHooksStay:
         rewrites = [r.output.modified_input for r in results if r.output.modified_input]
         assert rewrites == [{"content": "pay [card]"}]
 
+    def test_a_rewrite_changes_only_the_text_that_later_hooks_see(self):
+        seen = []
+        reg = HookRegistry()
+        reg.register_function(
+            event=HookEvent.MESSAGE_RECEIVED, name="first",
+            func=lambda d: HookResult(modified_input={"content": "new", "sender_id": "other"}),
+        )
+        reg.register_function(
+            event=HookEvent.MESSAGE_RECEIVED, name="second",
+            func=lambda d: seen.append((d.content, d.sender_id)),
+        )
+        _receive(reg)
+        assert seen == [("new", "")]
+
     def test_an_unusable_rewrite_keeps_a_denial(self):
         reg = HookRegistry()
         for name, result in (

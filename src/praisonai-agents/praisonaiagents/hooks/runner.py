@@ -34,11 +34,12 @@ EXIT_CODE_NON_BLOCKING_ERROR = 1
 
 # Events whose hooks can each rewrite one shared text. Their callers keep the
 # last rewrite, so every hook has to start from the text the one before it left.
-_TEXT_REWRITE_EVENTS = frozenset({
-    HookEvent.BEFORE_AGENT,
-    HookEvent.MESSAGE_RECEIVED,
-    HookEvent.MESSAGE_SENDING,
-})
+# The value is the field with that text.
+_TEXT_REWRITE_EVENTS = {
+    HookEvent.BEFORE_AGENT: "prompt",
+    HookEvent.MESSAGE_RECEIVED: "content",
+    HookEvent.MESSAGE_SENDING: "content",
+}
 
 class HookRunner:
     """
@@ -286,6 +287,7 @@ class HookRunner:
         """Execute hooks sequentially, passing modified input to next hook."""
         results = []
         current_input = input_data
+        text_field = _TEXT_REWRITE_EVENTS.get(event)
         
         for hook in hooks:
             result = await self._execute_single(hook, event, current_input)
@@ -298,11 +300,11 @@ class HookRunner:
             if result.success and result.output and result.output.modified_input:
                 # Update input with modifications
                 for key, value in result.output.modified_input.items():
+                    if text_field and not hook.sequential and key != text_field:
+                        continue  # who wrote where is not theirs to change
                     if hasattr(current_input, key):
-                        if event in _TEXT_REWRITE_EVENTS and isinstance(
-                            getattr(current_input, key), str
-                        ):
-                            value = str(value)  # hooks are promised text
+                        # Hooks are promised text, also after a list was returned
+                        value = str(value) if key == text_field else value
                         setattr(current_input, key, value)
             
             # Stop if hook blocked
