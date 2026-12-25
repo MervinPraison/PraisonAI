@@ -24,7 +24,7 @@ from ..llm._helpers import (
     _DeferredResults, _RequestLimitCancelled, _StreamToolCalls, _capture_tool_turns,
     _tool_turns_for_response,
 )
-from ..llm.model_providers import DEFAULT_MODEL
+from ..llm.model_providers import DEFAULT_MODEL, is_hosted_only_model, resolve_provider
 from ..utils.turn_limit import (
     LimitedStream, acall as arun_limited, call as run_limited, request_timeout, run_deadline as _run_deadline, time_left,
     yield_bound as _yield_bound,
@@ -9109,6 +9109,63 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         await self._aemit_after_llm_hook(params["messages"], response, start_time,
                                          *self._extract_llm_usage(response, model=model)[:2], model=model)
         return self._reflection_output(response)
+
+    def _judge_model(self):
+        """What a text guardrail asks: this agent's own LLM, or its model by way of :meth:`_ask_judge`."""
+        llm = self.llm_instance or self.llm
+        if not isinstance(llm, str):
+            return llm
+        # An internal request goes to the auxiliary ``small_model`` when one is configured.
+        try:
+            from ..config.loader import get_small_model
+            small = get_small_model(primary_model=llm, fallback=llm)
+        except Exception:
+            logger.debug("Small-model lookup for the guardrail failed; using %s", llm, exc_info=True)
+            small = None
+        return partial(self._ask_judge, small if small != llm else None)
+
+    def _ask_judge(self, small_model, prompt):
+        """Ask ``small_model``, or this agent's current model, with this agent's endpoint and key."""
+        from ..llm._model_middleware import adopt, send
+        model = small_model or self.llm
+        # A container's default model, set after this agent was built, may need an LLM.
+        llm = None if small_model else self.llm_instance
+        settings = None if llm is not None else self._judge_llm_settings(small_model)
+        if settings:
+            from ..llm import LLM
+            llm = LLM(**settings)
+        if llm is not None:
+            with adopt(llm):
+                return llm.get_response(prompt, temperature=0.1, verbose=False)
+        # ``create_completion`` picks the Responses API or Chat Completions, as for a turn.
+        client, token = self._openai_client, self._turn_token()
+        response = send(
+            lambda **sent: _send_natively(client.sync_client, client.create_completion, token, sent),
+            model=model, messages=[{"role": "user", "content": prompt}],
+            temperature=self._reflection_parse_kwargs(model, 0.1).get("temperature"))
+        return response.choices[0].message.content or ""
+
+    def _judge_llm_settings(self, small_model):
+        """Settings of the LLM a guardrail asks, or ``None`` to ask this agent's built-in client."""
+        by_name = {"model": small_model or self.llm}
+        if any(getattr(self, name, None) is not None for name in ("backend", "_cli_backend", "_runtime_config")):
+            return by_name  # its turns run elsewhere, so the client may have no key
+        if small_model is None:
+            return None
+        client = self._openai_client
+        if client is None:
+            return by_name
+        # A small model goes where LiteLLM routes its name. The client takes the names LiteLLM
+        # does not know: those of a compatible server.
+        from ..llm.model_capabilities import litellm_provider
+        from ..llm.openai_client import _is_openai_url
+        known, family = litellm_provider(small_model), resolve_provider(small_model)
+        if known == "openai":
+            return {**by_name, "api_key": client.api_key}
+        if known or (family not in (None, "openai") and (
+                "/" in small_model or is_hosted_only_model(small_model) or _is_openai_url(client.base_url))):
+            return by_name
+        return None
 
     def _chat_completion_with_retry(self, messages, temperature=None, tools=None, stream=None, reasoning_steps=False, task_name=None, task_description=None, task_id=None, response_format=None, stream_callback=None, emit_events=True, cancel_token=None, _fallback_index=0, _recovery_state=None, _outer_accounting=False):
         """

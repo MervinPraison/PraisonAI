@@ -6094,20 +6094,7 @@ Answer:"""
         elif isinstance(self.guardrail, str):
             # Create LLM-based guardrail
             from ..guardrails import LLMGuardrail
-            # Prefer the configured LLM instance (with api_key/base_url/client
-            # overrides) over the bare model-name string in self.llm.
-            llm = getattr(self, 'llm_instance', None) or getattr(self, 'llm', None)
-            # Guardrail validation is an internal, non-user-facing LLM call.
-            # When it would fall back to the bare primary model-name string
-            # (no explicit LLM instance), route through the auxiliary
-            # ``small_model`` (unset -> primary model, i.e. unchanged behaviour).
-            if isinstance(llm, str):
-                try:
-                    from ..config.loader import get_small_model
-                    llm = get_small_model(primary_model=llm, fallback=llm) or llm
-                except Exception:
-                    logger.debug("Small-model lookup for the guardrail failed; using %s", llm, exc_info=True)
-            self._guardrail_fn = LLMGuardrail(description=self.guardrail, llm=llm)
+            self._guardrail_fn = LLMGuardrail(description=self.guardrail, llm=self._judge_model())
             # A string guardrail is an output-quality validator. Although the
             # resulting LLMGuardrail also exposes ``validate_input`` (via
             # GuardrailProtocol), it must NOT be invoked as an input gate here:

@@ -11,7 +11,9 @@ import types
 
 import pytest
 
-from praisonaiagents import guardrails
+import praisonaiagents
+from praisonaiagents import Agent
+from praisonaiagents.agent import chat_mixin
 from praisonaiagents.config import loader
 from praisonaiagents.runtime import registry
 from praisonaiagents.task import task as task_mod
@@ -59,27 +61,26 @@ def test_trace_sink_failure_is_logged_and_emission_continues(caplog):
 
 
 def test_small_model_lookup_failure_is_logged_and_primary_model_used(monkeypatch, caplog):
-    seen = {}
-
-    class _FakeGuardrail:
-        def __init__(self, description, llm=None):
-            seen["description"], seen["llm"] = description, llm
+    asked = []
 
     def _boom(**kwargs):
         raise RuntimeError("config broke")
 
-    monkeypatch.setattr(guardrails, "LLMGuardrail", _FakeGuardrail)
+    def _create(**params):
+        asked.append(params["model"])
+        message = types.SimpleNamespace(content="PASS")
+        return types.SimpleNamespace(choices=[types.SimpleNamespace(message=message)])
+
     monkeypatch.setattr(loader, "get_small_model", _boom)
-    task = object.__new__(task_mod.Task)
-    task.guardrail = "Reply must be polite"
-    task.agent = types.SimpleNamespace(llm="gpt-4o-mini", llm_instance=None)
+    agent = Agent(instructions="test", model="gpt-4o-mini")
+    agent._Agent__openai_client = types.SimpleNamespace(sync_client=None, create_completion=_create)
 
-    with caplog.at_level(logging.DEBUG, logger=task_mod.logger.name):
-        task._setup_guardrail()
+    with caplog.at_level(logging.DEBUG, logger=chat_mixin.logger.name):
+        task = task_mod.Task(description="d", agent=agent, guardrails="Reply must be polite")
 
-    assert seen == {"description": "Reply must be polite", "llm": "gpt-4o-mini"}
-    assert isinstance(task._guardrail_fn, _FakeGuardrail)
-    assert _debug_records(caplog, task_mod.logger.name)
+    assert any("Small-model lookup" in r.getMessage() for r in _debug_records(caplog, chat_mixin.logger.name))
+    assert task._guardrail_fn("hello") == (True, "hello")
+    assert asked == ["gpt-4o-mini"]
 
 
 def test_runtime_discovery_failure_is_logged_and_registry_unchanged(monkeypatch, caplog):
