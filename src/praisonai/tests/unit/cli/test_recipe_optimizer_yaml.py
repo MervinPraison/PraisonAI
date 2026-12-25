@@ -419,12 +419,13 @@ ROLE_TASKS = {"roles": {"a": {**A, **TASK}, "b": B}}
     ({"roles": {"a": {**A, "tasks": {"t": STEP_B}}, "b": B, "c": A}},
      {"roles": {"a": A, "b": B, "c": {**A, "tasks": {"t": STEP_B}}}}),
     (_recipe({"loop": {**LOOP, "step": "ghost"}, **STEP_A}), _recipe({"loop": {**LOOP, "step": "ghost"}, "agent": "b", "action": "x"})),
+    (_recipe({"loop": LOOP, **STEP_A}), _recipe({"loop": LOOP, **STEP_A, "step": "b"})),
     (_recipe({"loop": LOOP, "step": STEP_A}), _recipe({"loop": LOOP, "step": {**STEP_B, "parallel": [STEP_A]}})),
     (_recipe({"route": {"default": ["a"]}}), _recipe({"route": {"default": [{"agent": "a"}]}})),
 ], ids=["role-tasks-hidden-by-empty-steps", "role-tasks-hidden-by-steps", "include-duplicated", "includes-duplicated",
         "route-renamed", "description-in-then", "description-in-a-loop", "loop-removed", "else-merged",
         "repeat-removed", "agent-beside-loop-steps", "steps-beside-an-agent", "emptied-text", "emptied-variable", "process",
-        "false-setting", "condition", "loop-list", "loop-file", "until", "role-task-moved", "agent-beside-an-undefined-step",
+        "false-setting", "condition", "loop-list", "loop-file", "until", "role-task-moved", "agent-beside-an-undefined-step", "step-put-before-the-agent",
         "group-beside-an-agent", "route-to-a-mapping"])
 def test_work_that_would_no_longer_run_keeps_the_recipe(tmp_path, monkeypatch, before, after):
     original = yaml.dump(before)
@@ -508,6 +509,12 @@ def test_groups_nested_with_anchors_are_checked_quickly():
     recipe = "agents: {a: {role: r, goal: g}}\nx0: &x0 [{agent: a, action: x}]\n"
     recipe += "".join(f"x{n}: &x{n} [{{parallel: *x{n - 1}}}, {{parallel: *x{n - 1}}}]\n" for n in range(1, 40))
     assert RecipeOptimizer()._problems_in_answer(recipe + "steps: *x39", recipe + "steps: *x39") == []
+
+
+def test_both_checks_know_the_same_step_forms():
+    from praisonai_code.cli.features import yaml_utils
+
+    assert recipe_optimizer._STEP_FORMS == yaml_utils.STEP_FORMS
 
 
 def test_a_recipe_that_is_a_number_takes_a_complete_answer(tmp_path, monkeypatch):

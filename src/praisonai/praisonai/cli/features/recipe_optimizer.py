@@ -32,9 +32,13 @@ from praisonai_code.cli.features.recipe_prompts import (
     SPECIALIZED_AGENTS_DOC,
     TOOL_DOCUMENTATION,
 )
-from praisonai_code.cli.features.yaml_utils import STEP_FORMS, validate_yaml_structure
+from praisonai_code.cli.features.yaml_utils import validate_yaml_structure
 
 logger = logging.getLogger(__name__)
+
+
+# As in yaml_utils, which an older praisonai-code does not have yet
+_STEP_FORMS = ("route", "parallel", "loop", "repeat", "include", "if")
 
 
 def _one_step(step: Dict[str, Any], owner: Any, described: bool) -> Iterator[Tuple[str, Any]]:
@@ -58,7 +62,7 @@ def _work_in(steps: Any, owner: Any = None, described: bool = False) -> Iterator
     for step in steps if isinstance(steps, list) else ():
         if not isinstance(step, dict):  # only the agent's name
             step = {"agent": step}
-        form = next((key for key in STEP_FORMS if key in step), None)
+        form = next((key for key in _STEP_FORMS if key in step), None)
         config = step.get(form)
         inside = config if isinstance(config, dict) else {}
         control = {"if": ("condition",), "loop": ("over", "from_csv", "from_file"), "repeat": ("until",)}.get(form, ())
@@ -87,9 +91,10 @@ def _work_in(steps: Any, owner: Any = None, described: bool = False) -> Iterator
             if steps_inside and not (form == "repeat" and step.get("agent")):
                 yield from _work_in(steps_inside)
             elif form == "loop" and chosen:
-                yield from _one_step(chosen if isinstance(chosen, dict) else {"agent": chosen}, None, False)
-                if step.get("agent"):  # runs if the chosen agent is not defined
-                    yield from _one_step(step, owner, described)
+                chosen = chosen if isinstance(chosen, dict) else {"agent": chosen}
+                yield from _one_step(chosen, None, False)
+                if step.get("agent"):  # it runs only if the chosen agent is not defined
+                    yield f"agent '{step['agent']}' beside step '{chosen.get('agent')}'", None
             elif form == "loop" and "include" in step and not step.get("agent"):
                 yield from _work_in([{"include": step["include"]}])
             else:
