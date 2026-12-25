@@ -1,6 +1,7 @@
 """Each attempt of a tool call runs the arguments that the approver chose."""
 
 import asyncio
+from collections import defaultdict
 
 import pytest
 
@@ -165,8 +166,69 @@ def test_a_change_of_the_request_itself_holds_for_every_attempt(setup, monkeypat
     assert backend.requests == [100] * (1 if reuse else 3)
 
 
+@pytest.mark.parametrize("edit", [True, defaultdict(list)], ids=["1_to_True", "dict_to_defaultdict"])
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_a_change_of_only_the_type_reaches_the_tool(setup, monkeypatch, asynchronous, edit):
+    agent, backend, _ = setup
+    calls = []
+
+    async def change_type(request):
+        request.arguments["options"]["value"] = edit
+        return ApprovalDecision(approved=True)
+
+    monkeypatch.setattr(backend, "request_approval", change_type)
+
+    def fetch_page(options: dict) -> str:
+        """Fetch a page."""
+        calls.append(type(options["value"]))
+        return "done"
+
+    agent.tools = [fetch_page]
+    asked = {"options": {"value": 1 if edit is True else {}}}
+    if asynchronous:
+        asyncio.run(agent.execute_tool_async("fetch_page", asked))
+    else:
+        agent.execute_tool("fetch_page", asked)
+    assert calls == [type(edit)]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_an_approver_of_each_attempt_is_asked_without_edits_too(setup, monkeypatch, asynchronous):
+    agent, backend, calls = setup
+    backend.reuse_answers = False
+
+    async def approve(request):
+        backend.requests.append(dict(request.arguments))
+        return ApprovalDecision(approved=True)
+
+    monkeypatch.setattr(backend, "request_approval", approve)
+    assert _call(agent, asynchronous) == "done"
+    assert calls == [ASKED] * 2
+    assert backend.requests == [ASKED] * 2
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_a_deny_rule_reads_a_call_that_was_edited_in_place(setup, monkeypatch, tmp_path, asynchronous):
+    from praisonaiagents.approval.utils import build_permission_target
+    from praisonaiagents.permissions import PermissionManager
+    from praisonaiagents.permissions.rules import PermissionAction, PermissionRule
+
+    agent, backend, calls = setup
+
+    async def edit(request):
+        request.arguments.update(EDITED)
+        return ApprovalDecision(approved=True)
+
+    monkeypatch.setattr(backend, "request_approval", edit)
+    agent._permission_manager = PermissionManager(storage_dir=str(tmp_path / "rules"))
+    agent._permission_manager.add_rule(PermissionRule(
+        pattern=build_permission_target("fetch_page", EDITED), action=PermissionAction.DENY))
+    result = str(_call(agent, asynchronous))
+    assert "denied" in result.lower() or "blocked" in result.lower(), result
+    assert calls == []
+
+
 def test_the_copy_for_a_later_attempt_keeps_types_and_loops():
-    from collections import defaultdict
     from praisonaiagents.agent.tool_execution import _own_copy
 
     state = defaultdict(list, a=[1])

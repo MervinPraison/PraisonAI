@@ -351,10 +351,15 @@ def _own_copy(value, seen=None):
 
 
 def _was_edited(shown, arguments):
-    """Whether an approver changed the copy of *arguments* that it was shown."""
+    """Whether an approver changed the copy of *arguments* that it was shown.
+
+    Compares texts, as ``1 == True`` and ``{} == defaultdict()``. A change inside
+    another object, which the copy shares, is not seen.
+    """
     try:
-        return bool(shown != arguments)
-    except Exception:  # noqa: BLE001 - not comparable, such as a dict that contains itself
+        return {key: repr(value) for key, value in shown.items()} != {
+            key: repr(value) for key, value in arguments.items()}
+    except Exception:  # noqa: BLE001 - a value without a text
         return True
 
 
@@ -3170,6 +3175,7 @@ class ToolExecutionMixin:
                 or (trust_level == "external")  # External tools need approval
             )
             if needs_approval:
+                sticky = sticky and approval_registry._reuses_answers(backend, None)
                 # Consult the registry's standing grants before prompting.
                 # This branch used to go straight to the backend, skipping
                 # is_env_auto_approve / is_yaml_approved / is_auto_approved /
