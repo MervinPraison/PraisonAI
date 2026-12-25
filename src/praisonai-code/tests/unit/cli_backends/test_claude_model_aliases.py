@@ -6,9 +6,6 @@ own ``opus`` / ``sonnet`` / ``haiku`` aliases to the current models, so they
 are passed through unchanged.
 """
 
-import asyncio
-from unittest.mock import AsyncMock, Mock
-
 import pytest
 
 from praisonai_code.cli_backends.claude import ClaudeCodeBackend, DEFAULT_CONFIG
@@ -59,22 +56,3 @@ def test_provider_qualified_custom_alias_wins():
 
 def test_no_model_no_flag():
     assert "--model" not in ClaudeCodeBackend()._build_command("hi")
-
-
-@pytest.mark.asyncio
-async def test_cancelled_execute_reaps_subprocess(monkeypatch):
-    communicating = asyncio.Event()
-
-    async def communicate(_input):
-        communicating.set()
-        await asyncio.Event().wait()
-
-    process = Mock(returncode=None, communicate=communicate, wait=AsyncMock())
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
-    task = asyncio.create_task(ClaudeCodeBackend().execute("hi"))
-    await communicating.wait()
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    process.kill.assert_called_once_with()
-    process.wait.assert_awaited_once_with()

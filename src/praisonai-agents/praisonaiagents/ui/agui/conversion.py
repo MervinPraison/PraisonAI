@@ -4,6 +4,8 @@ AG-UI Message Conversion
 Converts between AG-UI message format and PraisonAI message format.
 """
 
+from itertools import groupby
+
 from praisonaiagents._logging import get_logger
 from typing import Any, Dict, List, Optional, Set
 
@@ -12,6 +14,22 @@ from pydantic import BaseModel
 from praisonaiagents.ui.agui.types import Message, ToolCall, FunctionCall
 
 logger = get_logger(__name__)
+
+def content_to_text(content: Any) -> str:
+    """Return message content as text; media parts become a short note."""
+    if not isinstance(content, list):
+        return content if isinstance(content, str) else ""
+    texts = []
+    for is_text, parts in groupby(content, lambda part: part.get("type") == "text"):
+        if is_text:
+            # Pieces of one text: only a note gets a space around it.
+            texts.append("".join(str(part.get("text") or "") for part in parts))
+            continue
+        for part in parts:
+            source = part.get("source") or {}
+            where = source.get("value") if source.get("type") == "url" else source.get("mimeType") or "inline"
+            texts.append(f"[{part.get('type')}: {where}]")
+    return " ".join(t for t in texts if t)
 
 def agui_messages_to_praisonai(messages: List[Message]) -> List[Dict[str, Any]]:
     """
@@ -36,8 +54,9 @@ def agui_messages_to_praisonai(messages: List[Message]) -> List[Dict[str, Any]]:
     seen_tool_call_ids: Set[str] = set()
     
     for msg in messages:
-        # Skip system messages - agent builds its own
-        if msg.role == "system":
+        # Skip system messages - agent builds its own. Reasoning and activity
+        # messages are for display only.
+        if msg.role in ("system", "developer", "reasoning", "activity"):
             continue
         
         if msg.role == "tool":
@@ -50,14 +69,14 @@ def agui_messages_to_praisonai(messages: List[Message]) -> List[Dict[str, Any]]:
             
             result.append({
                 "role": "tool",
-                "content": msg.content or "",
+                "content": content_to_text(msg.content),
                 "tool_call_id": msg.tool_call_id,
             })
         
         elif msg.role == "assistant":
             msg_dict: Dict[str, Any] = {
                 "role": "assistant",
-                "content": msg.content or "",
+                "content": content_to_text(msg.content),
             }
             
             if msg.tool_calls:
@@ -81,7 +100,7 @@ def agui_messages_to_praisonai(messages: List[Message]) -> List[Dict[str, Any]]:
         elif msg.role == "user":
             result.append({
                 "role": "user",
-                "content": msg.content or "",
+                "content": content_to_text(msg.content),
             })
         
         else:
@@ -202,6 +221,6 @@ def extract_user_input(messages: List[Message]) -> str:
     
     for msg in reversed(messages):
         if msg.role == "user" and msg.content:
-            return msg.content
+            return content_to_text(msg.content)
     
     return ""

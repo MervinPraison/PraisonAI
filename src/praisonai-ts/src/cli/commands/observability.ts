@@ -11,6 +11,7 @@
 import { outputJson, formatSuccess, formatError } from '../output/json';
 import * as pretty from '../output/pretty';
 import { ERROR_CODES, exitWithError, handleCommandError } from '../output/errors';
+import { printCommandHelp, printInfo } from '../output/help';
 import { EXIT_CODES } from '../spec/cli-spec';
 import {
   OBSERVABILITY_TOOLS,
@@ -75,22 +76,7 @@ async function showInfo(outputFormat: string): Promise<void> {
     ]
   };
 
-  if (outputFormat === 'json') {
-    outputJson(formatSuccess(info));
-  } else {
-    await pretty.heading('Observability');
-    await pretty.plain(info.description);
-    await pretty.newline();
-    await pretty.plain('Providers:');
-    for (const p of info.providers) {
-      await pretty.plain(`  • ${p.name}: ${p.description}`);
-    }
-    await pretty.newline();
-    await pretty.plain('Capabilities:');
-    for (const cap of info.capabilities) {
-      await pretty.plain(`  • ${cap}`);
-    }
-  }
+  await printInfo(outputFormat, info, 'Observability');
 }
 
 /**
@@ -386,20 +372,13 @@ async function showHelp(outputFormat: string): Promise<void> {
     ]
   };
 
-  if (outputFormat === 'json') {
-    outputJson(formatSuccess(help));
-  } else {
-    await pretty.heading('Observability Command');
-    await pretty.plain(help.description);
-    await pretty.newline();
-    await pretty.plain('Subcommands:');
-    for (const cmd of help.subcommands) {
-      await pretty.plain(`  ${cmd.name.padEnd(20)} ${cmd.description}`);
-    }
-    await pretty.newline();
-    await pretty.dim('Examples:');
-    await pretty.dim('  praisonai-ts observability list');
-    await pretty.dim('  praisonai-ts observability doctor langfuse');
-    await pretty.dim('  praisonai-ts observability test memory');
-  }
+  await printCommandHelp(outputFormat, help, {
+    heading: 'Observability Command',
+    width: 20,
+    examples: [
+      'praisonai-ts observability list',
+      'praisonai-ts observability doctor langfuse',
+      'praisonai-ts observability test memory',
+    ],
+  });
 }

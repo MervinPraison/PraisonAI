@@ -60,6 +60,21 @@ it.each([
   expect(await runCli(...line.split(' '))).toMatchObject({ code, err: expect.stringMatching(/\S/) });
 });
 
+it.each([
+  'agent hi', 'agents run hi', 'chat hi', 'run hi', 'eval accuracy --input hi --expected yes', 'workflow flow.yaml',
+])('says with code 5 that the key is missing, and shows the stack with --verbose: %s', async (line) => {
+  fs.writeFileSync('flow.yaml', 'steps:\n  - name: one\n    task: hi\n');
+  delete process.env.OPENAI_API_KEY;
+  const { code, json } = await runCli(...line.split(' '), '--json', '--verbose');
+  const message = expect.stringContaining('OPENAI_API_KEY not found');
+  const details = line.startsWith('workflow') ? { details: { results: { one: { status: 'failed', error: message } } } } : {};
+  expect({ code, json }).toEqual({ code: 5, json: { success: false, error: { code: 'MISSING_API_KEY', message, ...details } } });
+
+  const quiet = await runCli(...line.split(' '));
+  expect(quiet).toMatchObject({ code: 5, err: expect.stringMatching(/✗ .*OPENAI_API_KEY not found/), out: expect.not.stringContaining(' at ') });
+  expect(await runCli(...line.split(' '), '--verbose')).toMatchObject({ code: 5, out: expect.stringMatching(/\n +at /) });
+});
+
 it('names the profiles there are, and goes on without an unknown one of the environment', async () => {
   fs.writeFileSync('.praisonai.yaml', 'profiles:\n  fast:\n    model: quick\n');
   expect(await runCli('memory', 'list', '--profile', 'fast')).toMatchObject({ code: 0, err: '' });

@@ -24,11 +24,7 @@ DEFAULT_RULES_FILE = os.path.join(DEFAULT_RULES_DIR, "default.rules")
 class PolicyConfig:
     """Configuration for the policy engine.
     
-    Follows PraisonAI's ``False/True/Config`` progressive-disclosure pattern:
-    
-    - ``policy=False`` — disabled (no policy checks)
-    - ``policy=True`` — enabled with defaults
-    - ``policy=PolicyConfig(...)`` — full control
+    Pass it to ``PolicyEngine`` and set that engine as an agent's ``policy``.
     
     Attributes:
         enabled: Whether policy evaluation is enabled.
@@ -46,10 +42,10 @@ class PolicyConfig:
     Usage::
     
         # Simple — learn from user decisions
-        Agent(policy=PolicyConfig(learn=True))
+        agent.policy = PolicyEngine(PolicyConfig(learn=True))
         
         # With inline rules
-        Agent(policy=PolicyConfig(
+        agent.policy = PolicyEngine(PolicyConfig(
             rules=[
                 {"resource": "tool:pip *", "action": "allow"},
                 {"resource": "tool:rm *", "action": "deny"},

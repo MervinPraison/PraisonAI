@@ -8,10 +8,10 @@
 import { Agent, Agents } from '../../agent';
 import { assertTeamProcess } from '../../agent/team-options';
 import { resolveConfig } from '../config/resolve';
-import { printSuccess, printError, outputJson, formatSuccess, formatError } from '../output/json';
+import { printSuccess, printError, outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
 import { EXIT_CODES } from '../spec/cli-spec';
-import { ERROR_CODES, exitWithError, normalizeError } from '../output/errors';
+import { ERROR_CODES, exitMissingArg, exitWithError, exitWithNormalizedError } from '../output/errors';
 
 export interface AgentsOptions {
   agents?: string;  // Comma-separated agent instructions
@@ -36,14 +36,10 @@ function parseAgentDefinitions(agentsStr: string): string[] {
  */
 export async function executeRun(args: string[], options: AgentsOptions): Promise<void> {
   const prompt = args.join(' ');
+  const outputFormat = options.json ? 'json' : (options.output || 'pretty');
   
   if (!prompt) {
-    if (options.json || options.output === 'json') {
-      printError(ERROR_CODES.MISSING_ARG, 'Please provide a prompt/task');
-    } else {
-      await pretty.error('Please provide a prompt/task');
-    }
-    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
+    return exitMissingArg(outputFormat, 'Please provide a prompt/task');
   }
 
   const config = resolveConfig({
@@ -54,7 +50,6 @@ export async function executeRun(args: string[], options: AgentsOptions): Promis
   });
 
   const startTime = Date.now();
-  const outputFormat = options.json ? 'json' : (options.output || 'pretty');
   try {
     if (options.process !== undefined) assertTeamProcess(options.process);
   } catch (error) {
@@ -150,18 +145,7 @@ export async function executeRun(args: string[], options: AgentsOptions): Promis
     }
 
   } catch (error) {
-    const cliError = normalizeError(error);
-    
-    if (outputFormat === 'json') {
-      outputJson(formatError(cliError.code, cliError.message, cliError.details));
-    } else {
-      await pretty.error(cliError.message);
-      if (config.verbose && error instanceof Error && error.stack) {
-        await pretty.dim(error.stack);
-      }
-    }
-    
-    process.exit(cliError.exitCode);
+    await exitWithNormalizedError(outputFormat, error, { verbose: config.verbose });
   }
 }
 
