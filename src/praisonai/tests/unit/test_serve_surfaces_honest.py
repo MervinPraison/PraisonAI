@@ -152,3 +152,12 @@ def test_a2a_1_0_client_finds_the_agent_and_gets_an_answer(agents_file, fake_aru
     }).json()["result"]["message"]
     assert message["role"] == "ROLE_AGENT" and message["messageId"]
     assert message["parts"] == [{"text": "agent says: hi"}]
+
+
+def test_a2a_agent_card_is_public_when_an_api_key_is_set(agents_file):
+    client = TestClient(ServeHandler()._create_a2a_app(
+        {"host": "127.0.0.1", "port": 8082, "file": agents_file, "api_key": "secret"}
+    ))
+    for path in ("/.well-known/agent-card.json", "/.well-known/agent.json"):
+        assert client.get(path).status_code == 200
+    assert client.post("/a2a", json={}).status_code == 401

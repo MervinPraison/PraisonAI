@@ -237,6 +237,10 @@ class A2A:
             request_id = body.get("id")
             method = body.get("method")
             params = body.get("params") or {}
+            if not isinstance(method, str):
+                return _jsonrpc_error(request_id, -32600, "Invalid Request: 'method' must be a string")
+            if not isinstance(params, dict):
+                return _jsonrpc_error(request_id, -32602, "Invalid params: an object is expected")
             version = request.headers.get("A2A-Version") or request.query_params.get("A2A-Version")
             if not wire.is_supported_version(version):
                 return _jsonrpc_error(
@@ -244,6 +248,9 @@ class A2A:
                 )
             v1 = method in wire.METHODS
             method = wire.METHODS.get(method, method)
+            problem = wire.params_problem(params) if v1 else None  # before the agent runs
+            if problem:
+                return _jsonrpc_error(request_id, -32602, f"Invalid params: {problem}")
             
             # Route to handler
             if method == "message/send":

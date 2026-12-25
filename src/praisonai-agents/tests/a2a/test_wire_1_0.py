@@ -118,6 +118,11 @@ def test_cancel_uses_the_spelling_of_the_specification():
     ("GetTaskPushNotificationConfig", {"taskId": "t", "id": "c"}, {}, -32003),
     ("SendMessage", {"message": {**SEND["message"], "parts": [{"raw": "QUJD", "mediaType": "image/png"}]}}, {}, -32005),
     ("SendMessage", SEND, {"A2A-Version": "2.0"}, -32009),
+    ("SendMessage", {**SEND, "configuration": {"historyLength": "1"}}, {}, -32602),
+    ("SendMessage", {**SEND, "configuration": [1]}, {}, -32602),
+    ("GetTask", {"id": "nope", "historyLength": -5}, {}, -32602),
+    ("SendMessage", [1], {}, -32602),
+    (["SendMessage"], {}, {}, -32600),
     ("NoSuchMethod", {}, {}, -32601),
 ])
 def test_error_codes(method, params, headers, code):

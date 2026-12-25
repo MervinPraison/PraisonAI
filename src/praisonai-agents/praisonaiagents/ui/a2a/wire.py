@@ -51,6 +51,17 @@ def is_supported_version(version: Optional[str]) -> bool:
     return not version or ".".join(version.strip().split(".")[:2]) in ("0.3", "1.0")
 
 
+def params_problem(params: Dict[str, Any]) -> Optional[str]:
+    """What is wrong with the options of a request, or None."""
+    config = params.get("configuration") or {}
+    if not isinstance(config, dict):
+        return "configuration must be an object"
+    for length in (params.get("historyLength"), config.get("historyLength")):
+        if length is not None and (not isinstance(length, int) or length < 0):
+            return "historyLength must be 0 or more"
+    return None
+
+
 def role_from_wire(role: str) -> str:
     """``ROLE_USER`` (1.0) and ``user`` (0.3) are the same role."""
     return role[len("ROLE_"):].lower() if role.startswith("ROLE_") else role

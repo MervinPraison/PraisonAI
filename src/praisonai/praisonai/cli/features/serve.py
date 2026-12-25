@@ -1015,7 +1015,8 @@ Launch PraisonAI servers with unified discovery support.
             }
 
         _install_api_key_middleware(
-            app, api_key, {"/", "/status", "/.well-known/agent.json"}
+            app, api_key,
+            {"/", "/status", "/.well-known/agent.json", "/.well-known/agent-card.json"},
         )
 
         return app
