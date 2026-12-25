@@ -169,3 +169,39 @@ def test_astart_for_each_maps_inputs(monkeypatch):
 
     assert result["outputs"] == ["bio for Ada", "bio for Bob"]
     assert result["succeeded"] == 2
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_items_do_not_see_each_others_messages(monkeypatch, use_async):
+    import asyncio
+    from openai.resources.chat.completions import AsyncCompletions, Completions
+    from openai.types.chat import ChatCompletion
+
+    requests = []
+
+    def reply(self, **kwargs):
+        requests.append(str([m for m in kwargs["messages"] if m["role"] != "system"]))
+        return ChatCompletion.model_validate({
+            "id": "x", "object": "chat.completion", "created": 1, "model": "m",
+            "choices": [{"index": 0, "finish_reason": "stop",
+                         "message": {"role": "assistant", "content": f"reply {len(requests)}"}}],
+        })
+
+    async def areply(self, **kwargs):
+        return reply(self, **kwargs)
+
+    monkeypatch.setattr(Completions, "create", reply)
+    monkeypatch.setattr(AsyncCompletions, "create", areply)
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:9/v1")  # chat completions, never reached
+
+    team = _make_team()
+    team.agents[0].chat_history = [{"role": "user", "content": "before the batch"}]
+    items = [{"name": "Ada"}, {"name": "Bob"}, {"name": "Chip"}]
+    result = asyncio.run(team.astart_for_each(items)) if use_async else team.start_for_each(items)
+
+    assert result["succeeded"] == 3
+    assert len(requests) == 3
+    for index, sent in enumerate(requests):
+        assert [name for name in ("Ada", "Bob", "Chip") if name in sent] == [items[index]["name"]]
+        assert "before the batch" in sent
+    assert [m["content"] for m in team.agents[0].chat_history] == ["before the batch"]

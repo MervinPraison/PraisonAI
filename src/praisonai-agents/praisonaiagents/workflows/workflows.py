@@ -4937,16 +4937,11 @@ CONCISE SUMMARY:"""
             prev_control_keys: set = set()
             # This scope isolates the in-memory transcript. Keep
             # explicit session and database histories on their existing path.
-            loop_agents = [
-                agent for agent in _step_agents(steps_to_run, include_composed=True)
-                if getattr(agent, "_session_id", None) is None
-                and getattr(agent, "_db", None) is None
-                and not getattr(agent, "auto_save", False)
-            ]
+            loop_agents = _step_agents(steps_to_run, include_composed=True)
             if loop_agents:
-                from ..agent.agent import Agent, _isolate_agent_histories
+                from ..agent.agent import _agents_with_private_history, _isolate_agent_histories
 
-                loop_agents = [agent for agent in loop_agents if isinstance(agent, Agent)]
+                loop_agents = _agents_with_private_history(loop_agents)
             try:
                 for idx, item in enumerate(items):
                     # Add current item (and loop_index / item.<key>) to variables

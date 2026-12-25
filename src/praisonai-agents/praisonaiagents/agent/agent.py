@@ -108,6 +108,17 @@ def _isolate_agent_histories(agents, branch_agents):
         _SCOPED_CHAT_HISTORY.reset(token)
 
 
+def _agents_with_private_history(agents):
+    """The agents whose transcript is only in memory; a session or database history is shared on purpose."""
+    return [
+        agent for agent in agents
+        if isinstance(agent, Agent)
+        and getattr(agent, "_session_id", None) is None
+        and getattr(agent, "_db", None) is None
+        and not getattr(agent, "auto_save", False)
+    ]
+
+
 def _get_llm_functions():
     """Lazy load LLM functions (thread-safe)."""
     global _llm_module

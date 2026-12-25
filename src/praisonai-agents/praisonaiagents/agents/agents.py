@@ -3498,6 +3498,12 @@ class AgentTeam(SpawnAnnounceProtocol):
             )
         return item_input
 
+    def _batch_item_histories(self):
+        """Scope in which the agents keep one batch item's messages from the next item."""
+        from ..agent.agent import _agents_with_private_history, _isolate_agent_histories
+        agents = [*(self.agents or []), *(task.agent for task in self.tasks.values())]
+        return _isolate_agent_histories(_agents_with_private_history(agents), None)
+
     def start_for_each(
         self,
         inputs,
@@ -3556,7 +3562,8 @@ class AgentTeam(SpawnAnnounceProtocol):
                         item_vars = self._validate_batch_input(item_input, index)
                         self.variables = {**base_variables, **item_vars}
                         self._reset_task_state_for_item()
-                        result["output"] = self.start(output=output, **kwargs)
+                        with self._batch_item_histories():
+                            result["output"] = self.start(output=output, **kwargs)
                         self._raise_if_stopped()
                         result["success"] = True
                     except Exception as exc:  # noqa: BLE001
@@ -3608,7 +3615,8 @@ class AgentTeam(SpawnAnnounceProtocol):
                         item_vars = self._validate_batch_input(item_input, index)
                         self.variables = {**base_variables, **item_vars}
                         self._reset_task_state_for_item()
-                        result["output"] = await self.astart(**kwargs)
+                        with self._batch_item_histories():
+                            result["output"] = await self.astart(**kwargs)
                         self._raise_if_stopped()
                         result["success"] = True
                     except Exception as exc:  # noqa: BLE001
