@@ -230,6 +230,7 @@ def _call_with_names(func: Callable, values: Dict, given: int = 0, flat: bool = 
         return (), values
     named, options, rest = dict(values), {}, ()
     extra = given > sum(p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) for p in params)
+    extra = extra or not any(p.kind is p.VAR_KEYWORD for p in params)
     for p in params:
         if p.kind is p.VAR_KEYWORD and not flat:
             options = named.pop(p.name, {})
@@ -259,9 +260,12 @@ def _call_with_edits(func: Callable, args: tuple, kwargs: Dict, decision: Approv
         values = dict(sig.bind_partial(*args, **kwargs).arguments)
     except (TypeError, ValueError):  # no signature, or a call that fails anyway
         return args, {**kwargs, **edits}
-    for p in sig.parameters.values():
-        if flat and p.kind is p.VAR_KEYWORD and p.name in edits:  # an option with the name of **kwargs
-            edits = {**edits, p.name: {**values.get(p.name, {}), p.name: edits[p.name]}}
+    rest = next((p.name for p in sig.parameters.values() if p.kind is p.VAR_KEYWORD), None)
+    if flat and rest:  # an option may have the name of **kwargs, or of *args that the call leaves out
+        own = {p.name for p in sig.parameters.values()
+               if p.name == rest or p.kind is p.VAR_POSITIONAL and p.name not in values}
+        values[rest] = {**values.get(rest, {}), **{k: v for k, v in edits.items() if k in own}}
+        edits = {k: v for k, v in edits.items() if k not in own}
     values.update(edits)
     return _call_with_names(func, values, len(args))
 

@@ -12,6 +12,10 @@ def _echo(a, b=0, *rest, **options):
     return a, b, rest, options
 
 
+def _rest_only(a=0, *rest):
+    return a, rest
+
+
 def _positional_only(a, /, b=0):
     return a, b
 
@@ -133,11 +137,22 @@ def test_code_mode_adds_an_option_with_the_name_of_the_options(monkeypatch, edit
     assert result == {"x": 1, "kwargs": edit}
 
 
-def test_code_mode_keeps_an_option_with_the_name_of_the_extra_arguments(monkeypatch):
+@pytest.mark.parametrize("edits,policy_a,result", [
+    ({}, 1, (1, 0, (), {"rest": [9]})), ({"rest": [8]}, 0, (0, 0, (), {"rest": [8]}))], ids=["policy", "approver"])
+def test_code_mode_keeps_an_option_with_the_name_of_the_extra_arguments(monkeypatch, edits, policy_a, result):
     def policy(name, arguments):
-        return None, {**arguments, "a": 1}
+        return None, {**arguments, "a": policy_a}
 
-    assert _code(monkeypatch, _echo, (0,), {"rest": [9]}, {}, policy) == (1, 0, (), {"rest": [9]})
+    assert _code(monkeypatch, _echo, (0,), {"rest": [9]}, edits, policy) == result
+
+
+@pytest.mark.parametrize("editor", ["approver", "policy"])
+def test_code_mode_adds_extra_arguments_to_a_tool_without_options(monkeypatch, editor):
+    def policy(name, arguments):
+        return None, {**arguments, "rest": [8]} if editor == "policy" else arguments
+
+    edits = {"rest": [8]} if editor == "approver" else {}
+    assert _code(monkeypatch, _rest_only, (1,), {}, edits, policy) == (1, (8,))
 
 
 @pytest.mark.parametrize("edits", [{}, {"b": 5}], ids=["before", "after"])
