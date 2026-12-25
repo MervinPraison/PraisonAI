@@ -3460,13 +3460,15 @@ class ChatMixin:
         if getattr(self, "_using_custom_llm", False):
             return {}
         model = model or self.llm
+        usage_agent = (self.display_name, getattr(self, "_approval_scope_id", None))
         kwargs = {"usage_callback": self._reply_counter(model), "_followup_backoff": self._wait_for_followup,
+                  "_usage_agent": usage_agent,
                   "_on_stop_reason": partial(setattr, self, "_last_stop_reason")}
         if getattr(self, "_message_steering", None) is not None:
             kwargs["steering_drain"] = self._drain_steering_messages
 
         def unused(response):
-            self._openai_client._track_token_usage(response, model)
+            self._openai_client._track_token_usage(response, model, *usage_agent)
             kwargs["usage_callback"](response)
         model_middleware = self._model_middleware(model=model, unused=unused)
         if model_middleware is not None:

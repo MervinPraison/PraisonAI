@@ -2446,7 +2446,8 @@ class OpenAIClient:
             self.logger.error(f"Error in async stream processing: {redact_outbound(str(e))}")
             return None
 
-    def _track_token_usage(self, response: Any, model: str, agent_name: Optional[str] = None) -> None:
+    def _track_token_usage(self, response: Any, model: str, agent_name: Optional[str] = None,
+                           agent_id: Optional[str] = None) -> None:
         """Record token usage from a response into the global collector.
 
         Usage accounting is independent from any metrics/verbose display flag:
@@ -2498,6 +2499,7 @@ class OpenAIClient:
                 agent=agent_name,
                 metrics=metrics,
                 metadata={"provider": "openai", "stream": False},
+                agent_id=agent_id,
             )
         except Exception:
             logger.debug("Token usage tracking failed for model %s", model, exc_info=True)
@@ -2759,6 +2761,8 @@ class OpenAIClient:
         tool_call_count = 0
         # Agent hook: report each billed call except the final one (F-07).
         usage_callback = kwargs.pop("usage_callback", None)
+        # Display name and id: keeps the usage of same-named agents apart.
+        usage_agent = kwargs.pop("_usage_agent", None) or (agent_name, None)
         rate_limiter = kwargs.pop("rate_limiter", None)
         use_sync_rate_limiter = kwargs.pop("_use_sync_rate_limiter", False)
         followup_backoff = kwargs.pop("_followup_backoff", None)
@@ -3047,7 +3051,7 @@ class OpenAIClient:
             # is a separate paid call, so accounting must happen per iteration —
             # not once after the loop — or intermediate completions are dropped
             # from session totals and by_model/by_agent rollups (Issue #3933).
-            self._track_token_usage(final_response, model, agent_name)
+            self._track_token_usage(final_response, model, *usage_agent)
             if usage_callback is not None:
                 if _unreported_usage is not None:
                     usage_callback(_unreported_usage)
