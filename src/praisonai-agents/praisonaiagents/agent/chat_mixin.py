@@ -2783,7 +2783,8 @@ class ChatMixin:
         session_id = getattr(self, "_history_session_id", None) or getattr(
             self, "_session_id", None
         )
-        if store is None or session_id is None:
+        is_ephemeral = getattr(self, "_is_ephemeral", None)
+        if store is None or session_id is None or (is_ephemeral and is_ephemeral()):
             return
         summary = getattr(result, "summary", "") or ""
         if not summary.strip():
@@ -3891,7 +3892,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         def bind():
             token = _usage_sink.set((llm, record))
             try:
-                with bind_middleware(llm, middleware), _bind_deferred_tool_history(llm, self._append_deferred_tool_message):
+                with bind_middleware(llm, middleware), _bind_deferred_tool_history(llm, self._deferred_result_sink()):
                     yield
             finally:
                 _usage_sink.reset(token)
@@ -4897,7 +4898,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         # turn replays, not the loop copy.
         turn_agent, deferred_sink = _turn_deferred.get() or (None, None)
         if turn_agent is not self:
-            deferred_sink = self._append_deferred_tool_message
+            deferred_sink = self._deferred_result_sink()
         
         # Get or create unified dispatcher
         if not hasattr(self, '_unified_dispatcher') or self._unified_dispatcher is None:
@@ -6055,8 +6056,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             # messages and corrupted the shared transcript.
             _turn_token = self._begin_turn_tracking()
             # The turn's tool calls are stored with its reply; their deferred results come after them.
+            _add_result = self._deferred_result_sink()
             _deferred = _DeferredResults(
-                lambda m: self._tool_call_is_stored(m["tool_call_id"]) and self._append_deferred_tool_message(m))
+                lambda m: self._tool_call_is_stored(m["tool_call_id"]) and _add_result(m))
             _deferred.hold()
             _deferred_token = _turn_deferred.set((self, _deferred))
 
@@ -8046,10 +8048,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     append(message)
                     _own_messages.append(message)
 
+                _add_result = self._deferred_result_sink()
+
                 def _add_deferred(message):
                     with self._history_lock:  # a cut turn removes its messages before this or after it
                         if self._tool_call_is_stored(message["tool_call_id"]):
-                            _record_own(message, append=self._append_deferred_tool_message)
+                            _record_own(message, append=_add_result)
 
                 _deferred = _DeferredResults(_add_deferred)
 

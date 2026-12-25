@@ -24,6 +24,9 @@ def chat_with_transcript_filter(
     agent._init_db_session()
     agent._init_session_store()
     fork = agent._fork_history()
+    if agent._is_ephemeral():  # the fork is another object: tell it that nothing is stored
+        fork._is_ephemeral = agent._is_ephemeral
+    add_result = agent._deferred_result_sink()
     owned = []
     writes = []
     deferred = []
@@ -52,7 +55,7 @@ def chat_with_transcript_filter(
             if committed is None:
                 deferred.append(message)
             elif committed:
-                agent._append_to_chat_history(message)
+                add_result(message)
 
     def checkpoint(result, messages=None, compacted=None, captured=None, compactor=None):
         # Passing a message snapshot keeps the default store's anchoring check
