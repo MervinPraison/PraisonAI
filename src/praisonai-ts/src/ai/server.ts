@@ -6,7 +6,8 @@
 
 import type { IncomingMessage, ServerResponse } from 'http';
 import {
-  corsHeaders, errorText, HttpError, MAX_BODY_BYTES, sendResponse, streamResponse, textEvents, type CorsRules,
+  corsHeaders, errorText, hasText, HttpError, MAX_BODY_BYTES, sendResponse, streamResponse, textEvents, textPieces, wholeAnswer,
+  type CorsRules,
 } from '../utils/web-server';
 
 export interface ServerHandler {
@@ -18,7 +19,7 @@ export interface ServerHandlerConfig {
   /** Answers one request body. `signal` aborts when the client leaves: `agent.stream(prompt, { signal })`. */
   handler: (input: any, request: { signal: AbortSignal }) => Promise<any>;
   /**
-   * Send a result's `textStream` as server-sent events, as it comes (default: true).
+   * Send `agent.stream()`, or a result's `textStream`, as server-sent events, as it comes (default: true).
    * With `false` the finished text is sent as one JSON object.
    */
   streaming?: boolean;
@@ -45,24 +46,19 @@ async function answer(
   headers?: Record<string, string>,
 ): Promise<{ stream: Response } | { json: unknown }> {
   const result = await config.handler(input, { signal: client.signal });
+  const pieces = textPieces(result);
   // A finished `text` beside the stream has always been sent as JSON, unless asked otherwise.
-  if (result?.textStream && (config.streaming ?? typeof result.text !== 'string')) {
+  if (pieces && (config.streaming ?? !hasText(result))) {
     return {
       stream: streamResponse((gone) => {
         // Some runtimes report a client that left only here.
         gone.addEventListener('abort', () => client.abort(), { once: true });
-        return textEvents(result.textStream, gone);
+        return textEvents(pieces, gone);
       }, headers),
     };
   }
   if (config.responseFormatter) return { json: config.responseFormatter(result) };
-  if (!result?.textStream || typeof result.text === 'string') return { json: result ?? null };
-  let text = await result.text;
-  if (text === undefined) {
-    text = '';
-    for await (const piece of result.textStream) text += piece;
-  }
-  return { json: { text, usage: await result.usage } };
+  return { json: pieces && !hasText(result) ? await wholeAnswer(result, pieces) : result ?? null };
 }
 
 const statusOf = (error: unknown): number => (error instanceof HttpError ? error.status : 500);

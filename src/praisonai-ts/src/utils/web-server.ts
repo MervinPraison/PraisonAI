@@ -112,6 +112,54 @@ export async function* textEvents(textStream: AsyncIterable<string>, signal: Abo
   }
 }
 
+/** The live result of `streamText()`. Reading its `text` makes a promise that rejects when the answer fails, and keeps the model working. */
+const isStreamText = (result: any): boolean =>
+  typeof result?.toTextStreamResponse === 'function' && ('fullStream' in result || 'stream' in result);
+
+/** Whether a handler's result holds its whole text already. */
+export const hasText = (result: any): boolean => !isStreamText(result) && typeof result?.text === 'string';
+
+/** The text of a handler's result that comes in pieces: an iterable such as `agent.stream()`, or a result with a `textStream`. */
+export function textPieces(result: any): AsyncIterable<string> | undefined {
+  if (typeof result?.[Symbol.asyncIterator] === 'function') return result;
+  if (isStreamText(result)) return { [Symbol.asyncIterator]: () => textOfParts(result.fullStream ?? result.stream) };
+  if (!result?.textStream) return undefined;
+  // Such as `{ textStream, text, usage }` taken from streamText(): the stream reports the failure, these must not end the process.
+  for (const value of Object.values(result)) Promise.resolve(value).catch(() => {});
+  return result.textStream;
+}
+
+/** The text in the full stream of `streamText()`. Its `textStream` just ends when the answer fails; this throws. */
+function textOfParts(parts: AsyncIterable<any>): AsyncIterator<string> {
+  const source = parts[Symbol.asyncIterator]();
+  let failure: { error: unknown } | undefined;
+  return {
+    async next() {
+      for (let { done, value: part } = await source.next(); !done; { done, value: part } = await source.next()) {
+        const text = part.textDelta ?? part.text; // ai 4 and later versions
+        if (part.type === 'text-delta' && text) return { done: false, value: text };
+        // Text may still follow, so what failed is told at the end.
+        if (part.type === 'error') failure ??= { error: typeof part.error === 'string' ? new Error(part.error) : part.error };
+        if (part.type === 'abort') failure ??= { error: new Error('The answer was stopped before its end') };
+      }
+      if (failure) throw failure.error;
+      return { done: true, value: undefined };
+    },
+    // Not a generator: that would let go of the model only at its next piece.
+    async return() {
+      await source.return?.();
+      return { done: true, value: undefined };
+    },
+  };
+}
+
+/** A result that comes in pieces, as one object once it has ended. */
+export async function wholeAnswer(result: any, pieces: AsyncIterable<string>): Promise<{ text: string; usage: unknown }> {
+  let text = '';
+  for await (const piece of pieces) text += piece;
+  return { text: (await result.text) ?? text, usage: await result.usage };
+}
+
 /** `(req, res, next)`, as Node's `http.createServer` and Express call it. */
 export type NodeHandler = (req: any, res: any, next?: (error?: unknown) => void) => Promise<void>;
 
