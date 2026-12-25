@@ -935,16 +935,14 @@ class ChatMixin:
     def _memory_prefetch_scope(self) -> Dict[str, Any]:
         """Return explicit identity filters for a shared memory backend."""
         config = getattr(self, "_memory_config", None) or self._memory_recall_config()
-        scope: Dict[str, Any] = {}
-        from ..memory.scope import get_memory_user_id, get_store_user_id
+        from ..memory.scope import get_memory_user_id, get_store_scope
 
-        user_id = get_memory_user_id(config) or get_store_user_id(getattr(self, "_memory_instance", None))
+        user_id = get_memory_user_id(config)
+        scope = {"user_id": user_id} if user_id else get_store_scope(getattr(self, "_memory_instance", None))
         session_id = getattr(config, "session_id", None)
-        if user_id:
-            scope["user_id"] = user_id
         if session_id:
             scope["session_id"] = session_id
-            scope["metadata_filter"] = {"session_id": session_id}
+            scope["metadata_filter"] = {**scope.get("metadata_filter", {}), "session_id": session_id}
         return scope
 
     @staticmethod

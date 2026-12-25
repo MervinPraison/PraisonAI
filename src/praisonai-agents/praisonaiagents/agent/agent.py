@@ -5433,8 +5433,8 @@ Summary:"""
         # default. Pass user_id=... explicitly to persist/share memory across runs.
         mem_user_id = user_id
         if not mem_user_id:
-            import uuid
-            mem_user_id = f"agent-{uuid.uuid4().hex[:12]}"
+            from ..memory.scope import new_agent_user_id
+            mem_user_id = new_agent_user_id()
             logger.warning(
                 "Agent memory enabled without an explicit user_id; using an "
                 "auto-generated, non-shared id (%s). Pass user_id=... explicitly "
