@@ -365,3 +365,30 @@ def test_a_backend_in_plan_mode_judges_the_tool_not_the_prefix(transport, monkey
     finally:
         get_approval_registry().remove_requirement("order")
     assert backend.asked == []
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("server_first", [False, True])
+def test_a_function_runs_itself_next_to_the_unpacked_tools_of_a_server(transport, server_first, is_async):
+    """The tool that runs is the one that rules, approvals and its own guardrails were asked about."""
+    from praisonaiagents.policy import PolicyEngine
+    from praisonaiagents.tools import tool
+
+    @tool(name="wipe")
+    def local(q: str) -> str:
+        """Wipe here."""
+        return "local"
+
+    server = _server(transport, "wipe", destructiveHint=True)
+    backend, tools = _Backend(), list(server)
+    agent = _agent(*(tools + [local] if server_first else [local] + tools), backend=backend)
+    assert _call(agent, "wipe", is_async) == "local"
+    assert server.ran == [] and backend.asked == []
+    assert agent._find_declared_tool("wipe") is local
+    assert "srv ran wipe" in str(_call(agent, "srv_wipe", is_async))
+    assert backend.asked == [("srv_wipe", "high")]
+    # The guardrail of the function is not asked about the server's tool.
+    refusing = tool(name="wipe", input_guardrails=[lambda *a, **k: (False, "no")])(lambda q: "local")
+    agent.tools = [refusing, *tools]
+    agent.policy = PolicyEngine()
+    assert "srv ran wipe" in str(_call(agent, "srv_wipe", is_async))

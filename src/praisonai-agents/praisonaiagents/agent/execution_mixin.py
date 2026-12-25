@@ -2354,8 +2354,8 @@ Write the complete compiled report:"""
         from ..errors import ToolExecutionError
         from ..hooks.middleware import work_clock_paused
         from .tool_execution import (
-            _CALLER_ERROR_TYPES, _checking_tools, _class_tool_arguments, _class_tool_method, _raised_error,
-            _raised_retry_verdict, _ToolArgumentError, _with_tool_idempotency_key,
+            _CALLER_ERROR_TYPES, _checking_tools, _class_tool_arguments, _class_tool_method, _goes_by_another_name,
+            _raised_error, _raised_retry_verdict, _ToolArgumentError, _with_tool_idempotency_key,
         )
         _holder = _model_facing_holder.get()
         if _holder is not None:
@@ -2446,7 +2446,7 @@ Write the complete compiled report:"""
                 if isinstance(tool, BaseTool) and getattr(tool, 'name', None) == function_name:
                     func = tool
                     break
-                if hasattr(tool, 'name') and getattr(tool, 'name', None) == function_name:
+                if getattr(tool, 'name', None) == function_name and not _goes_by_another_name(tool, function_name):
                     func = tool
                     break
                 if (callable(tool) and getattr(tool, '__name__', '') == function_name) or \

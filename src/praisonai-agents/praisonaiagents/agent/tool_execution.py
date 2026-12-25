@@ -175,6 +175,11 @@ def _server_names(agent, function_name, remote=False) -> tuple:
     return ()
 
 
+def _goes_by_another_name(tool, name) -> bool:
+    """Whether *name* is only the MCP server's own name of *tool*, which is offered with a prefix."""
+    return getattr(tool, "__original_name__", None) == name != getattr(tool, "__name__", name)
+
+
 def _permission_rules(agent):
     """The agent's ``PermissionManager``, or the view of it in :func:`_server_name_check`."""
     view = _server_name_rules.get()
@@ -4580,7 +4585,7 @@ class ToolExecutionMixin:
         for tool_obj in candidates:
             if plugin_owners and not self._is_plugin_tool_active(tool_obj):
                 continue
-            if getattr(tool_obj, "name", None) == function_name:
+            if getattr(tool_obj, "name", None) == function_name and not _goes_by_another_name(tool_obj, function_name):
                 return tool_obj
             if getattr(tool_obj, "__name__", None) == function_name:
                 return tool_obj
@@ -4913,7 +4918,7 @@ class ToolExecutionMixin:
                 func = tool
                 break
             # Check for FunctionTool (decorated functions)
-            if hasattr(tool, 'name') and getattr(tool, 'name', None) == function_name:
+            if getattr(tool, 'name', None) == function_name and not _goes_by_another_name(tool, function_name):
                 func = tool
                 break
             if (callable(tool) and getattr(tool, '__name__', '') == function_name) or \
