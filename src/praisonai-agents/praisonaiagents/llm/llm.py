@@ -370,8 +370,12 @@ async def _dispatch_async_tool(
     tool_call_id: Optional[str],
     iteration_index: int,
     timeout_ms: Optional[int] = None,
+    skipped_ids: Optional[set] = None,
 ) -> Any:
-    """Run sync or async tool callbacks without blocking the event loop."""
+    """Run sync or async tool callbacks without blocking the event loop.
+
+    A call that got no result in time adds its id to ``skipped_ids``.
+    """
     call_kwargs = {
         "tool_call_id": tool_call_id,
         **_durable_iteration_kwargs(execute_tool_fn, iteration_index),
@@ -426,10 +430,12 @@ async def _dispatch_async_tool(
         if not done:
             raise ToolTimeoutError("tool timed out")
         return task.result()
-    except ToolTimeoutError:
+    except (ToolTimeoutError, ToolCapacityError) as error:
+        if skipped_ids is not None:
+            skipped_ids.add(tool_call_id)
+        if isinstance(error, ToolCapacityError):
+            return {"error": "capacity", "tool": function_name}
         return {"error": "timeout", "timeout_ms": timeout_ms, "tool": function_name}
-    except ToolCapacityError:
-        return {"error": "capacity", "tool": function_name}
     finally:
         if not task.done():
             abandoned.set()
@@ -3254,8 +3260,7 @@ Respond with ONLY a valid JSON tool call in this format:
         return token is not None and getattr(token, "is_set", lambda: False)()
 
     def _track_tool_result(self, skipped_ids, tool_result):
-        if getattr(tool_result, "error_kind", None) in ("cancelled", "capacity", "timeout") or (
-                self._failed_with_turn(getattr(tool_result, "result", None))):
+        if getattr(tool_result, "error_kind", None) in ("cancelled", "capacity", "timeout"):
             skipped_ids.add(tool_result.tool_call_id)
         elif getattr(tool_result, "deferred", None) is not None:
             skipped_ids.add(tool_result.tool_call_id)
@@ -6566,8 +6571,15 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         """Async version of get_response with identical functionality."""
         dispatch_async = _dispatch_async_tool
         tool_timeout_ms = getattr(self, "tool_timeout_ms", None)
+        skipped_ids = set()
         if tool_timeout_ms and tool_timeout_ms > 0:
-            dispatch_async = partial(dispatch_async, timeout_ms=tool_timeout_ms)
+            dispatch_async = partial(dispatch_async, timeout_ms=tool_timeout_ms, skipped_ids=skipped_ids)
+
+        async def _dispatch_tool(fn, args, tc_id, iteration_index):
+            # Judged as each tool ends: a parallel sibling may outlast the turn.
+            return self._unwrap_deferred_result(skipped_ids, await dispatch_async(
+                execute_tool_fn, fn, args, tc_id, iteration_index), fn, tc_id)
+
         # G2: Cooperative cancellation - honour InterruptController between tool iterations
         # so /stop (and cancellation generally) halts mid-flight runs on every provider.
         cancel_token = kwargs.pop("cancel_token", None)
@@ -6601,24 +6613,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 # exact leak class this PR fixes). We then re-raise the first
                 # error after every sibling has settled, preserving the
                 # sequential path's fail-fast propagation semantics.
-                gathered = await asyncio.gather(*(
-                    dispatch_async(execute_tool_fn, fn, args, tc_id, iteration_index)
-                    for (fn, args, tc_id) in dispatch_specs
+                results = await asyncio.gather(*(
+                    _dispatch_tool(*spec, iteration_index) for spec in dispatch_specs
                 ), return_exceptions=True)
-                # Register successful deferred siblings before re-raising, so a
-                # failing tool does not orphan another tool's background job.
-                results = [r if isinstance(r, BaseException) else self._unwrap_deferred_result(skipped_ids, r, fn, tc_id)
-                           for r, (fn, _args, tc_id) in zip(gathered, dispatch_specs)]
                 for item in results:
                     if isinstance(item, BaseException):
                         raise item
                 return results
-            results = []
-            for (fn, args, tc_id) in dispatch_specs:
-                results.append(self._unwrap_deferred_result(skipped_ids, await dispatch_async(
-                    execute_tool_fn, fn, args, tc_id, iteration_index
-                ), fn, tc_id))
-            return results
+            return [await _dispatch_tool(*spec, iteration_index) for spec in dispatch_specs]
 
         try:
             import litellm
@@ -6701,7 +6703,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             # usage, mirroring the sync get_response path.
             _final_llm_response = None
             tool_turns = [] if _captured_tool_turns.get() is not None else None
-            skipped_ids = set()
 
             def _prepare_return_value(text: str) -> Union[str, tuple]:
                 _bind_tool_turns(text, tool_turns)
@@ -7201,13 +7202,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                         _call_plan.append(('call', function_name, arguments, tool_call_id))
                         if is_ollama and not parallel_tool_calls:
-                            _batch_results.append(self._unwrap_deferred_result(skipped_ids, await dispatch_async(
-                                execute_tool_fn,
-                                function_name,
-                                arguments,
-                                tool_call_id,
-                                iteration_count,
-                            ), function_name, tool_call_id))
+                            _batch_results.append(await _dispatch_tool(
+                                function_name, arguments, tool_call_id, iteration_count))
                             if _ollama_tool_result_is_successful(_batch_results[-1]):
                                 self._record_ollama_tool_result(
                                     ollama_tool_result_mapping, function_name,

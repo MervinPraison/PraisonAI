@@ -915,7 +915,7 @@ class MemoryMixin:
             getattr(getattr(store, name), "__globals__", {}).get("__name__", "").startswith("praisonaiagents.session.")
             for name in ("add_message", "add_user_message", "add_assistant_message", "update_session_metadata")
         )
-        saved = 0
+        saved = failed = 0  # saved: up to and including the last message written
         try:
             if bulk and store._append_messages(session_id, messages, self._session_stats()):
                 saved = len(messages)
@@ -923,19 +923,21 @@ class MemoryMixin:
             logger.warning(f"Failed to persist messages in one write: {e}")
         if not saved:
             # One message that cannot be written must not cost the others.
-            for message in messages:
+            for position, message in enumerate(messages, 1):
                 try:
                     self._store_message(store, message)
-                    saved += 1
+                    saved = position
                 except Exception as e:
+                    failed += 1
                     logger.warning(f"Failed to persist message to session store: {e}")
             if saved:
                 self._persist_session_stats()
-        # Keep auto_save index in sync when per-turn persist shares session_id
+        # Keep auto_save index in sync when per-turn persist shares session_id. It passes
+        # a message that failed before a later one was written: retried, it would land after it.
         if saved and self.auto_save and self.auto_save == session_id:
             with self._history_lock:
                 self._auto_save_last_index = getattr(self, "_auto_save_last_index", 0) + saved
-        return saved == len(messages)
+        return not failed
 
     def _store_message(self, store, message):
         """Add one message; tool calls and results stay linked for resume (Issue #3089)."""

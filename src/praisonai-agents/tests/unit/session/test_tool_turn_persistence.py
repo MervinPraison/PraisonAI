@@ -206,6 +206,28 @@ class TestOneWritePerReply:
         assert [m.content for m in session.messages] == ["", "Done."]
         assert session.metadata["total_tokens"] == 7
 
+    @pytest.mark.parametrize("refused, kept", [
+        ("tool", ["", "Done."]),  # lost for good: a late result would follow the reply
+        ("assistant", ["", "file body", "Done."]),  # auto-save writes the missing end
+    ])
+    def test_auto_save_after_a_refused_message_repeats_nothing(self, tmp_path, refused, kept):
+        class RefusesOnce(DefaultSessionStore):
+            failures = 1
+
+            def add_message(self, session_id, role, content, *args, **kwargs):
+                if role == refused and content and self.failures:
+                    self.failures = 0
+                    raise OSError("busy")
+                return super().add_message(session_id, role, content, *args, **kwargs)
+
+        store = RefusesOnce(session_dir=str(tmp_path))
+        agent = _agent_on(store)
+        agent.auto_save = "turn"
+        agent._commit_assistant_reply("Done.", tool_turns=TOOL_TURNS)
+        agent._auto_save_session()
+
+        assert [m.content for m in store.get_session("turn").messages] == kept
+
     def test_override_made_with_functools_wraps_sees_every_message(self, tmp_path):
         seen = []
 

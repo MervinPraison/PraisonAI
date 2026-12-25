@@ -379,6 +379,49 @@ async def test_deferred_note_is_not_a_completed_tool_result(monkeypatch, tmp_pat
         resolver.cancel(pending.handle_id)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["chat", "achat", "iter_stream"])
+@pytest.mark.parametrize("parallel", [False, True], ids=["one-by-one", "parallel"])
+@pytest.mark.parametrize("ends", ["timeout", "own-payload"])
+async def test_tool_without_a_result_in_time_is_not_kept(monkeypatch, tmp_path, entry, parallel, ends):
+    import threading
+
+    from praisonaiagents.config import ExecutionConfig
+
+    release = threading.Event()
+
+    def results():
+        if ends == "timeout":
+            release.wait(5)
+        while True:
+            yield {"error": "timeout"}
+
+    replies = iter([("", [_tool_call("step_a", "call_a"), _tool_call("step_b", "call_b")]), ("Done", [])])
+    agent, requests, _ = _agent_with_history(
+        monkeypatch, tmp_path, replies, a_results=results(),
+        execution=ExecutionConfig(parallel_tool_calls=parallel),
+    )
+    agent.llm_instance.tool_timeout_ms = 300 if ends == "timeout" else 5000
+    try:
+        if entry == "achat":
+            await agent.achat("Read A and B", stream=False)
+        elif entry == "chat":
+            agent.chat("Read A and B", stream=False)
+        else:
+            _collect(agent.iter_stream("Read A and B"))
+    finally:
+        release.set()
+
+    # The model is told in this turn; only a tool's own answer is kept for later ones.
+    assert [m["tool_call_id"] for m in requests[1] if m["role"] == "tool"] == ["call_a", "call_b"]
+    stored = agent._session_store.get_chat_history("tool-history")
+    kept = ["call_a", "call_b"] if ends == "own-payload" else None
+    for messages in (agent.chat_history, stored):
+        ids = [m["tool_call_id"] for m in messages if m["role"] == "tool"]
+        assert ids == kept if kept else len(ids) == 1
+        assert [c["id"] for m in messages for c in m.get("tool_calls") or []] == ids
+
+
 @pytest.mark.parametrize("mode", ["agentic", "propose"])
 def test_learning_still_receives_user_and_final_answer(monkeypatch, tmp_path, mode):
     from types import SimpleNamespace

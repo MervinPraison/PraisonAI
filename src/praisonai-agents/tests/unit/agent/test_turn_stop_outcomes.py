@@ -23,7 +23,7 @@ from praisonaiagents.tools.call_executor import DeferredToolResult, get_deferred
 from praisonaiagents.utils import turn_limit  # noqa: E402
 
 from .test_turn_time_limit import (  # noqa: E402,F401
-    IGNORED, LIMIT, MODES, ROUTES, TOOL_LIMIT, Token, make, run, server, stream_until_cancelled,
+    IGNORED, LIMIT, MODES, ROUTES, TOOL_LIMIT, Token, _own_home, make, run, server, stream_until_cancelled,
 )
 
 TWO_ROUTES = ("native", "litellm")
@@ -487,6 +487,21 @@ def test_a_cut_litellm_turn_keeps_only_the_tool_calls_that_ended(server, tmp_pat
     for messages in (agent.chat_history, stored, sent[-1]["messages"]):
         assert [c["id"] for m in messages for c in m.get("tool_calls") or ()] == kept
         assert [m["tool_call_id"] for m in messages if m["role"] == "tool"] == kept
+
+
+@pytest.mark.parametrize("parallel", [False, True], ids=["one-by-one", "parallel"])
+@pytest.mark.parametrize("mode", MODES)
+def test_an_error_a_tool_returned_before_the_cut_is_kept(server, mode, parallel):
+    release = threading.Event()
+    agent = make(server, "litellm", tools=two_tools(lambda: {"error": "not found"}, lambda: release.wait(IGNORED)),
+                 execution=ExecutionConfig(parallel_tool_calls=parallel))
+    answer_with(server, ["tools", "ok"])
+    agent.max_execution_time = TOOL_LIMIT
+    out, _ = run(agent, mode)
+    release.set()
+    assert out == "Task interrupted: timeout"
+    assert [c["id"] for m in agent.chat_history for c in m.get("tool_calls") or ()] == ["c0"]
+    assert [m["tool_call_id"] for m in agent.chat_history if m["role"] == "tool"] == ["c0"]
 
 
 @pytest.mark.parametrize("how", ["limit", "cancel"])
