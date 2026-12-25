@@ -2095,6 +2095,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_builder_has_defaults_and_passes_on_what_is_set() {
+        macro_rules! check {
+            ($agent:ident, $model:expr, $config:ident { $field:ident: $value:expr }) => {
+                let agent = $agent::new().build().unwrap();
+                assert_eq!(agent.name(), stringify!($agent));
+                assert_eq!((agent.model.as_str(), agent.verbose), ($model, false));
+                assert_eq!(
+                    format!("{:?}", agent.config),
+                    format!("{:?}", $config::default())
+                );
+                let config = $config {
+                    $field: $value,
+                    ..Default::default()
+                };
+                let builder = $agent::new().name("n").model("m").config(config.clone());
+                let agent = builder.build().unwrap();
+                assert_eq!((agent.name(), agent.model.as_str()), ("n", "m"));
+                assert_eq!(format!("{:?}", agent.config), format!("{config:?}"));
+            };
+        }
+        let speech = default_speech_model(&AudioConfig::default());
+        check!(AudioAgent, speech.as_str(), AudioConfig { timeout: 1 });
+        check!(ImageAgent, "gpt-image-2.5-flare", ImageConfig { timeout: 1 });
+        check!(VideoAgent, "openai/sora-2", VideoConfig { timeout: 1 });
+        check!(OCRAgent, "mistral/mistral-ocr-latest", OCRConfig { timeout: 1 });
+        check!(CodeAgent, "gpt-6-luna", CodeConfig { timeout: 1 });
+        check!(VisionAgent, "gpt-6-luna", VisionConfig { timeout: 1 });
+        check!(DeepResearchAgent, "o3-deep-research", DeepResearchConfig { timeout: 1 });
+        check!(RealtimeAgent, "gpt-realtime-2.1", RealtimeConfig { temperature: 0.5 });
+
+        // The model that speaks depends on the server in the config.
+        let elsewhere = |api_base: &str| {
+            let config = AudioConfig {
+                api_base: Some(api_base.into()),
+                ..Default::default()
+            };
+            AudioAgent::new().config(config).build().unwrap().model
+        };
+        assert_eq!(elsewhere("https://api.openai.com/v1"), "openai/gpt-audio-1.5");
+        assert_eq!(elsewhere("https://speech.example/v1"), "openai/tts-1");
+
+        assert!(AudioAgent::new().verbose(true).build().unwrap().verbose);
+        assert!(ImageAgent::new().verbose(true).build().unwrap().verbose);
+        let code = CodeAgent::new().instructions("i").build().unwrap();
+        let research = DeepResearchAgent::new().instructions("i").build().unwrap();
+        for instructions in [code.instructions, research.instructions] {
+            assert_eq!(instructions.as_deref(), Some("i"));
+        }
+    }
+
+    #[test]
     fn test_audio_agent_builder() {
         let agent = AudioAgent::new()
             .name("TestAudio")
