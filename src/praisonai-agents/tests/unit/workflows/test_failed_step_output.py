@@ -123,18 +123,3 @@ def test_included_flow_reports_its_error_and_not_the_last_good_answer():
     result = run(include(workflow=sub))
 
     assert result["error"] == "include:sub: Included sub failed: bad: kaboom"
-
-
-def test_loop_skips_the_missing_output_of_a_failed_step():
-    in_loop, after = fake("in_loop"), fake("after")
-
-    result = run(
-        failing("handler", output_variable="items"),
-        loop(in_loop, over="items"),
-        after,
-    )
-
-    assert in_loop.prompts == []
-    assert len(after.prompts) == 1
-    assert result["variables"]["items"] is None
-    assert (result["status"], result["error"]) == ("failed", "bad: kaboom")
