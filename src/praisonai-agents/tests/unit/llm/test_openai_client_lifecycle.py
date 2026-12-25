@@ -591,3 +591,36 @@ def test_a_child_forked_while_another_thread_builds_a_client_can_build_its_own(k
     done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60,
                           env={**os.environ, "PYTHONPATH": root})
     assert (done.returncode, done.stdout.strip()) == (0, "child 0"), done.stderr[-2000:]
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+@pytest.mark.parametrize("held, call", [
+    ("client.OpenAIClient", "client.get_openai_client"),
+    ("fast._load_default_transport", "fast.get_llm_transport")], ids=["shared client", "native transport"])
+def test_a_child_forked_while_another_thread_makes_a_shared_object_can_make_it_too(held, call):
+    script = f"""if True:
+        import os, signal, threading
+        from praisonaiagents.llm import _fast_client as fast, openai_client as client
+        making, go_on, real = threading.Event(), threading.Event(), {held}
+        def hold(*args, **kwargs):
+            making.set()
+            go_on.wait(30)
+            return real(*args, **kwargs)
+        {held} = hold
+        thread = threading.Thread(target={call})
+        thread.start()
+        assert making.wait(20)
+        pid = os.fork()
+        if not pid:
+            signal.alarm(10)  # ends a child that waits for ever
+            {held} = lambda *args, **kwargs: "made"
+            os._exit(0 if {call}() == "made" else 1)
+        status = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+        go_on.set()
+        thread.join()
+        print("child", status)
+    """
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+    done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60,
+                          env={**os.environ, "PYTHONPATH": root, "PRAISONAI_NATIVE": "1", "OPENAI_API_KEY": "k"})
+    assert (done.returncode, done.stdout.strip()) == (0, "child 0"), done.stderr[-2000:]

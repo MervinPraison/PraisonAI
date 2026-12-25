@@ -66,6 +66,16 @@ _SDK_DEFAULT_TIMEOUT = (5.0, 600.0)  # openai's Timeout(600, connect=5), per pha
 _transport_lock = threading.Lock()
 
 
+def _renew_lock_after_fork():
+    """The thread that held the lock at the fork does not exist in the child."""
+    global _transport_lock
+    _transport_lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_renew_lock_after_fork)
+
+
 def register_llm_transport(transport):
     """Install the transport used when ``PRAISONAI_NATIVE=1`` (``None`` removes it)."""
     global _transport

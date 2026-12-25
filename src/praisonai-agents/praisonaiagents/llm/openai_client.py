@@ -242,6 +242,8 @@ _live_clients = weakref.WeakSet()
 
 def _renew_client_locks_after_fork():
     """The thread that held a lock at the fork does not exist in the child, so nothing would release it."""
+    global _global_client_lock
+    _global_client_lock = threading.Lock()
     for client in (OpenAIClient, *_live_clients):
         client._async_client_lock = threading.RLock()
 
