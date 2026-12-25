@@ -395,6 +395,10 @@ class Knowledge:
                 is not mistaken for a path and re-dispatched to ``add()``.
         """
         user_id, agent_id = self._stored_ids(user_id, agent_id)
+        if agent_id:
+            # A search tells the entries of agents apart by this (_search_visible),
+            # also in a custom store that does not report the id itself.
+            metadata = {**(metadata or {}), "agent_id": agent_id}
         try:
             if isinstance(content, str):
                 if not is_content and any(content.lower().endswith(ext) for ext in ['.pdf', '.doc', '.docx', '.txt']):
@@ -481,12 +485,13 @@ class Knowledge:
         
         return results
 
-    def _search_visible(self, query, visible_to, limit=10, **kwargs):
+    def _search_visible(self, query, visible_to, limit=None, **kwargs):
         """Search, leaving out rows whose ``agent_id`` is not ``visible_to``.
 
         Stores can only match an id, so the rows are filtered here. When that
         leaves too few, a wider search looks past the rows of other agents: up to
         1000 rows for more entries, and through the whole store for a first one.
+        Without ``limit`` (a custom store may not take one) there is one search.
         """
         def owner(row):
             if isinstance(row, dict):
@@ -495,10 +500,10 @@ class Knowledge:
 
         fetch = limit
         while True:
-            found = self.memory.search(query, limit=fetch, **kwargs)
+            found = self.memory.search(query, **({} if fetch is None else {"limit": fetch}), **kwargs)
             rows = (found.get("results") if isinstance(found, dict) else getattr(found, "results", found)) or []
             visible = [row for row in rows if owner(row) in (None, "", visible_to)]
-            if (len(visible) == len(rows) or len(visible) >= limit or len(rows) < fetch
+            if (fetch is None or len(visible) == len(rows) or len(visible) >= limit or len(rows) < fetch
                     or fetch >= (1000 if visible else 1_000_000)):
                 return visible[:limit]
             fetch = min(fetch * 10, 1000) if fetch < 1000 else 1_000_000

@@ -291,6 +291,10 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
     _agent_counter = 0
     # Partial result of the last cancelled run_autonomous_async(); None otherwise.
     _last_autonomy_result = None
+    # After a failed listing of the knowledge store: when to try again (monotonic).
+    # One turn asks up to three times, and concurrent turns wait for each other.
+    _knowledge_retry_at = 0.0
+    _KNOWLEDGE_RETRY_SECONDS = 5.0
     _agent_counter_lock = threading.Lock()
     # Class-level cache for environment variables (avoid repeated os.environ.get)
     # Protected by _env_cache_lock for thread safety
@@ -1924,7 +1928,8 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         # The merged settings include KnowledgeConfig.agent_id.
         self._knowledge_agent_id = (
             retrieval_config.get("agent_id") if isinstance(retrieval_config, dict)
-            else getattr(_knowledge_config, "agent_id", None)
+            else _knowledge_config.agent_id if isinstance(_knowledge_config, KnowledgeConfig)
+            else None  # A store passed as knowledge= may have an unrelated agent_id
         )
         self._knowledge_partition = None  # Fixed when the sources are indexed
         self._planning_config = _planning_config
@@ -5657,8 +5662,8 @@ Summary:"""
         if self._knowledge_processed or not self._knowledge_sources:
             return
         with self._knowledge_lock:
-            if self._knowledge_processed:
-                return  # A concurrent caller ingested them while we waited
+            if self._knowledge_processed or time.monotonic() < self._knowledge_retry_at:
+                return  # A concurrent caller ingested them while we waited, or has just failed to
             # Initialize Knowledge with config from retrieval_config
             from praisonaiagents.knowledge import Knowledge
             from praisonaiagents.knowledge.indexing import partition_key, stored_entries
@@ -5682,7 +5687,9 @@ Summary:"""
             # Process all knowledge sources
             stored = stored_entries(self.knowledge, self._knowledge_partition)
             if stored is None:
-                return  # Storing now could duplicate every source; the next use tries again
+                # Storing now could duplicate every source; a later use tries again
+                self._knowledge_retry_at = time.monotonic() + self._KNOWLEDGE_RETRY_SECONDS
+                return
             for source in self._knowledge_sources:
                 self._process_knowledge(source, stored)
             

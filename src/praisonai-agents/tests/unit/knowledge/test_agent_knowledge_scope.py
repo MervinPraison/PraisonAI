@@ -352,6 +352,64 @@ def test_agents_with_their_own_entries_in_a_shared_instance_stay_apart(db_path):
     assert "band" not in support.retrieve("salary").context
 
 
+class _PlainAdapter:
+    """A registered custom adapter whose rows do not report the agent_id."""
+    def __init__(self):
+        self.rows = []
+
+    def add(self, content, *, user_id=None, agent_id=None, run_id=None, metadata=None):
+        self.rows.append((content, user_id, agent_id, metadata or {}))
+        return {"results": [{"id": str(len(self.rows))}]}
+
+    def _rows(self, user_id, agent_id):
+        return {"results": [
+            {"text": text, "metadata": metadata, "score": 1.0} for text, user, agent, metadata in self.rows
+            if user == user_id and agent_id in (None, agent)
+        ]}
+
+    def search(self, query, *, user_id=None, agent_id=None, run_id=None, rerank=None, limit=100):
+        return self._rows(user_id, agent_id)
+
+
+class _AdapterWithoutLimit(_PlainAdapter):
+    def search(self, query, *, user_id=None, agent_id=None, run_id=None, rerank=None):
+        return self._rows(user_id, agent_id)
+
+
+@pytest.mark.parametrize("use_rag", [True, False])
+@pytest.mark.parametrize("adapter", [_PlainAdapter, _AdapterWithoutLimit])
+def test_agents_stay_apart_in_an_adapter_that_does_not_report_them(db_path, tmp_path, adapter, use_rag):
+    kb = Knowledge()
+    kb.__dict__["memory"] = adapter()
+    hr, support = (Agent(name=name, instructions="x", knowledge=kb, output="silent") for name in ("HR", "Support"))
+    doc = tmp_path / "band.md"
+    doc.write_text("The salary band is nine.")
+    kb.add(str(doc), user_id=hr.user_id, agent_id=hr.agent_id)
+    kb.store("The salary faq is public.", user_id=hr.user_id)
+
+    assert "band" in _context(hr, "salary", use_rag)
+    ctx = _context(support, "salary", use_rag)
+    assert "faq" in ctx and "band" not in ctx
+
+
+@pytest.mark.parametrize("retrieval_config", [None, "instance"])
+def test_an_agent_id_attribute_of_a_custom_store_is_not_a_partition(retrieval_config):
+    from praisonaiagents.rag.retrieval_config import RetrievalConfig
+
+    class Store:
+        agent_id = "store"
+
+        def add(self, *args, **kwargs):
+            pass
+
+        def search(self, query, agent_id):
+            return [{"memory": f"{query} for {agent_id}"}]
+
+    extra = {"retrieval_config": RetrievalConfig()} if retrieval_config else {}
+    agent = Agent(name="A", instructions="x", knowledge=Store(), output="silent", **extra)
+    assert f"q for {agent.agent_id}" in _context(agent, "q")
+
+
 @pytest.mark.parametrize("use_rag", [True, False])
 @pytest.mark.parametrize("named", [None, "team"])
 def test_a_custom_store_still_receives_the_agents_id(use_rag, named):
@@ -536,7 +594,8 @@ def test_failed_listing_does_not_store_the_sources_twice(db_path, tmp_path, monk
         m.setattr("praisonaiagents.knowledge.adapters.factories.SQLiteKnowledgeAdapter.get_all", locked)
         assert "30 days" in _context(agent, "refund window")
         assert _row_count(db_path) == 1
-    # The next use tries again.
+    # A later use tries again.
+    agent._knowledge_retry_at = 0
     doc.write_text("The refund window is 14 days.")
     assert "14 days" in _context(agent, "refund window")
     assert _row_count(db_path) == 1
@@ -556,12 +615,40 @@ def test_public_retrieval_indexes_once_the_store_can_list_again(db_path, monkeyp
     agent = _agent(db_path, ["The office opens at nine."])
     with monkeypatch.context() as m:
         m.setattr(SQLiteKnowledgeAdapter, "get_all", locked)
-        for _ in range(2):
+        for attempts in (1, 2):
+            agent._knowledge_retry_at = 0
             assert getattr(agent, call)("office").context == ""
-    assert len(listings) == 2  # one attempt for each call
+            assert len(listings) == attempts
+    agent._knowledge_retry_at = 0
     assert "nine" in getattr(agent, call)("office").context
     assert agent.rag.knowledge is agent.knowledge
     assert _row_count(db_path) == 1
+
+
+def test_failed_listing_is_not_repeated_within_a_turn_or_by_waiting_turns(db_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from praisonaiagents.knowledge.adapters.factories import SQLiteKnowledgeAdapter
+    now, listings = [1000.0], []
+    monkeypatch.setattr("praisonaiagents.agent.agent.time.monotonic", lambda: now[0])
+
+    def locked(self, **kwargs):
+        listings.append(kwargs)
+        raise sqlite3.OperationalError("database is locked")
+
+    def turn(_=None):
+        return agent._add_knowledge_context("when does the office open?", "prompt")
+
+    agent = _agent(db_path, ["The office opens at nine."])
+    with monkeypatch.context() as m:
+        m.setattr(SQLiteKnowledgeAdapter, "get_all", locked)
+        with ThreadPoolExecutor(4) as pool:
+            assert list(pool.map(turn, range(4))) == ["prompt"] * 4
+        assert len(listings) == 1
+        now[0] += agent._KNOWLEDGE_RETRY_SECONDS
+        turn()
+        assert len(listings) == 2
+    now[0] += agent._KNOWLEDGE_RETRY_SECONDS
+    assert "nine" in turn()
 
 
 @pytest.mark.parametrize("backend", ["chroma", "mongodb", "mem0"])
