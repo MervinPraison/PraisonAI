@@ -6634,13 +6634,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             order so the existing message-building loop stays unchanged.
             """
             if parallel_tool_calls and len(dispatch_specs) > 1:
+                from ..agent.turn_lock import awaited
                 # return_exceptions=True so a single failing tool does not cancel
                 # its still-in-flight siblings and orphan their coroutines (the
                 # exact leak class this PR fixes). We then re-raise the first
                 # error after every sibling has settled, preserving the
                 # sequential path's fail-fast propagation semantics.
                 results = await asyncio.gather(*(
-                    _dispatch_tool(*spec, iteration_index) for spec in dispatch_specs
+                    awaited(_dispatch_tool(*spec, iteration_index), batch=True) for spec in dispatch_specs
                 ), return_exceptions=True)
                 for item in results:
                     if isinstance(item, BaseException):
