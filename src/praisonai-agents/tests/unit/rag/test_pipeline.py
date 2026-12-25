@@ -441,6 +441,32 @@ class TestRAGPipeline:
         assert "Word1" in "".join(chunks)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["stream", "astream", "sync_fallback"])
+async def test_stream_filters_reach_knowledge_but_not_the_llm(path):
+    from praisonaiagents.rag.pipeline import RAG
+
+    class SyncLLM:
+        def stream(self, messages, *, temperature):
+            yield messages[-1]["content"]
+
+    class AsyncLLM:
+        async def astream(self, messages, *, temperature):
+            yield messages[-1]["content"]
+
+    knowledge = MagicMock()
+    knowledge.search.return_value = [{"text": "selected passage", "metadata": {}}]
+    rag = RAG(knowledge=knowledge, llm=AsyncLLM() if path == "astream" else SyncLLM())
+    options = {"filters": {"category": "manual"}, "temperature": 0.2}
+    if path == "stream":
+        chunks = list(rag.stream("question", **options))
+    else:
+        chunks = [chunk async for chunk in rag.astream("question", **options)]
+
+    assert knowledge.search.call_args.kwargs["filters"] == {"category": "manual"}
+    assert "selected passage" in "".join(chunks)
+
+
 class TestRAGAsync:
     """Tests for RAG async methods."""
     

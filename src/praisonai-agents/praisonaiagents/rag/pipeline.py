@@ -15,6 +15,9 @@ from .context import DefaultContextBuilder, build_context, search_knowledge
 
 logger = get_logger(__name__)
 
+_SEARCH_ONLY_OPTIONS = ("top_k", "rerank", "filters")
+
+
 class DefaultCitationFormatter:
     """
     Default implementation of CitationFormatterProtocol.
@@ -552,7 +555,7 @@ class RAG:
             run_id=run_id,
             **kwargs,
         )
-        for option in ("top_k", "rerank"):  # for the search, not for the model
+        for option in _SEARCH_ONLY_OPTIONS:
             kwargs.pop(option, None)
         
         # 3. Build context
@@ -616,7 +619,7 @@ class RAG:
             run_id=run_id,
             **kwargs,
         )
-        for option in ("top_k", "rerank"):  # for the search, not for the model
+        for option in _SEARCH_ONLY_OPTIONS:
             kwargs.pop(option, None)
         
         # 3. Build context
