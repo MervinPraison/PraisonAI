@@ -57,6 +57,24 @@ describe('an agent with a sessionId and no db', () => {
     }
   });
 
+  it('on Cloudflare Workers says that a db is needed, and writes no file', async () => {
+    const navigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    Object.defineProperty(globalThis, 'navigator', { value: { userAgent: 'Cloudflare-Workers' }, configurable: true });
+    const warn = jest.spyOn(Logger, 'warnAlways').mockResolvedValue(undefined as never);
+    try {
+      await agent({ sessionId: 'w', autoPersist: false }).chat('Hello.');
+      expect(warn).not.toHaveBeenCalled();
+      await agent({ sessionId: 'w' }).chat('Hello.');
+      await agent({ sessionId: 'w' }).chat('Hello.');
+      expect(warn.mock.calls).toEqual([[expect.stringMatching(/Workers keep no files.*Give the agent a db/)]]);
+      expect(files()).toEqual([]);
+    } finally {
+      warn.mockRestore();
+      if (navigator) Object.defineProperty(globalThis, 'navigator', navigator);
+      else delete (globalThis as any).navigator;
+    }
+  });
+
   it('keeps ids apart that differ in case only', async () => {
     await agent({ sessionId: 'Bob' }).chat('I am the first.');
     await agent({ sessionId: 'bob' }).chat('Hello.');

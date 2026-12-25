@@ -1108,13 +1108,14 @@ export class Agent {
    */
   private _lastResult: string | null = null;
   private dbAdapter?: DbAdapter;
-  private sessionId: string;
+  // Made when first read: Cloudflare Workers allow no random values while a module loads, and an agent may be made there.
+  private _sessionId?: string;
+  private _runId?: string;
   /** Given a `sessionId` and no `db`: the conversation is kept in files. */
   /** `'say'`: kept in files without being asked to, so the user is told where. */
   private _sessionFiles: boolean | 'say';
   /** Set when no name was given. It differs in every process, so nothing saved may depend on it. */
   private _generatedName?: string;
-  private runId: string;
   private readonly attribution: boolean;
   /** No `runId` was given: each recorded turn is a run of its own. */
   private _ownRunId: boolean;
@@ -1369,9 +1370,9 @@ export class Agent {
     this.maxToolCallsPerTurn = config.maxToolCallsPerTurn ?? 10;
     this._budget = resolveBudget(this.name, config.maxBudget, config.onBudgetExceeded ?? 'stop');
     this.dbAdapter = config.db;
-    this.sessionId = config.sessionId || this.generateSessionId();
+    this._sessionId = config.sessionId || undefined;
     this._sessionFiles = !!config.sessionId && !config.db && (config.autoPersist === undefined ? 'say' : true);
-    this.runId = config.runId || randomUUID();
+    this._runId = config.runId || undefined;
     this.attribution = config.attribution ?? false;
     this._ownRunId = !config.runId;
     this.historyLimit = config.historyLimit ?? 100;
@@ -1445,6 +1446,11 @@ export class Agent {
     this.initialiseParityOptions(config);
     registerScopedAgent(this);
   }
+
+  private get sessionId(): string { return this._sessionId ??= this.generateSessionId(); }
+  private set sessionId(id: string) { this._sessionId = id; }
+  private get runId(): string { return this._runId ??= randomUUID(); }
+  private set runId(id: string) { this._runId = id; }
 
   private ids(): { agentId: string; runId: string; sessionId: string } {
     return { agentId: this.name, runId: this.runId, sessionId: this.sessionId };
@@ -2407,7 +2413,7 @@ export class Agent {
   /** Python parity: a session id alone keeps the conversation (`_init_session_store`). */
   private async openSessionFiles(): Promise<void> {
     if (!this._sessionFiles || this.dbAdapter || !(this.autoRestore || this.autoPersist)) return;
-    this.dbAdapter = (await import('../session/file-store')).sessionFiles(this._sessionFiles === 'say');
+    this.dbAdapter = (await import('../session/file-store')).sessionFiles(this._sessionFiles === 'say', this.autoPersist);
   }
 
   /**

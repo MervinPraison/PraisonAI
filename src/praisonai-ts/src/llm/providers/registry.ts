@@ -209,7 +209,12 @@ export class ProviderRegistry implements IProviderRegistry {
     // Get constructor (resolve loader if needed)
     const Constructor = this.getConstructor(entry);
     
-    return new Constructor(modelId, config);
+    const made: unknown = new Constructor(modelId, config);
+    // Babel for React Native turns the loader `() => Provider` into a plain function, which
+    // passes for a class. `new` then gives what it returns: the class.
+    return typeof made === 'function'
+      ? new (made as ProviderConstructor)(modelId, config)
+      : made as LLMProvider;
   }
 
   /**

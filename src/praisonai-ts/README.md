@@ -253,7 +253,7 @@ Reuse the same idempotency key when retrying the same submission. The server giv
 
 `list({ status, sessionId, page, pageSize })` accepts optional filters and pagination. Call `getResult(job_id)` after the job reaches `succeeded`, `failed`, or `cancelled`. Use `cancel(job_id)` to request cancellation of unfinished work. The server returns HTTP 409 when a result is requested before the job finishes or cancellation is requested after it finishes.
 
-For unsuccessful HTTP responses, `JobsApiError` exposes `status`, the server's `detail`, and the raw `retryAfter` header when present. Fetch and JSON decoding errors propagate to the caller. See the [TypeScript](examples/jobs/client.ts) and [JavaScript](examples/jobs/client.mjs) examples.
+For unsuccessful HTTP responses, `JobsApiError` exposes `status`, the server's `detail`, and the raw `retryAfter` header when present. Fetch and JSON decoding errors propagate to the caller. See the [TypeScript](https://github.com/MervinPraison/PraisonAI/blob/main/src/praisonai-ts/examples/jobs/client.ts) and [JavaScript](https://github.com/MervinPraison/PraisonAI/blob/main/src/praisonai-ts/examples/jobs/client.mjs) examples.
 
 ## Development
 

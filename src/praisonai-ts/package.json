@@ -12,6 +12,8 @@
     "fs/promises": false,
     "path": false,
     "readline": false,
+    "bedrock-agentcore/browser/playwright": false,
+    "bedrock-agentcore/code-interpreter": false,
     "better-sqlite3": false,
     "boxen": false,
     "chalk": false,
@@ -829,6 +831,15 @@
   ],
   "author": "Mervin Praison",
   "license": "MIT",
+  "homepage": "https://praison.ai/docs/js/typescript",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MervinPraison/PraisonAI.git",
+    "directory": "src/praisonai-ts"
+  },
+  "bugs": {
+    "url": "https://github.com/MervinPraison/PraisonAI/issues"
+  },
   "devDependencies": {
     "@ai-sdk/anthropic": "^3.0.1",
     "@ai-sdk/google": "^3.0.1",
@@ -868,8 +879,8 @@
     "openai": "^6.49.0"
   },
   "peerDependencies": {
-    "@a2ui/agent": "^0.4.0",
-    "@a2ui/web_core": "^0.19.0",
+    "@a2ui/agent": "*",
+    "@a2ui/web_core": "*",
     "@ai-sdk/anthropic": "^1.0.0 || ^2.0.0 || ^3.0.0 || ^4.0.0",
     "@ai-sdk/deepgram": "^1.0.0 || ^2.0.0 || ^3.0.0",
     "@ai-sdk/deepseek": "^0.2.0 || ^1.0.0 || ^2.0.0 || ^3.0.0",
@@ -891,7 +902,7 @@
     "@superagent-ai/ai-sdk": "0.x",
     "@tavily/ai-sdk": "0.x",
     "@valyu/ai-sdk": "^1.0.0",
-    "@vercel/sandbox": "^1.0.0 || ^2.0.0 || ^3.0.0 || ^4.0.0 || ^5.0.0",
+    "@vercel/sandbox": "*",
     "ai": "^4.0.0 || ^5.0.0 || ^6.0.0 || ^7.0.0",
     "ai-sdk-tool-code-execution": "0.x",
     "better-sqlite3": "*",
@@ -899,18 +910,18 @@
     "chalk": "*",
     "cli-table3": "*",
     "cors": "*",
-    "e2b": "^1.0.0 || ^2.0.0",
+    "e2b": "*",
     "eventsource": "*",
     "express": "*",
     "figlet": "*",
     "langfuse": "^1.0.0 || ^2.0.0 || ^3.0.0",
-    "modal": "0.x",
-    "mongodb": "^5.0.0 || ^6.0.0 || ^7.0.0 || ^8.0.0",
-    "mysql2": "^3.0.0",
+    "modal": "*",
+    "mongodb": "*",
+    "mysql2": "*",
     "ora": "*",
     "pdf-parse": "*",
     "pg": "*",
-    "redis": "^4.6.0 || ^5.0.0 || ^6.0.0",
+    "redis": "*",
     "ws": "*"
   },
   "peerDependenciesMeta": {
