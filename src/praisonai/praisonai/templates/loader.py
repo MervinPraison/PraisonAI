@@ -321,7 +321,10 @@ class TemplateLoader:
         elif isinstance(template.workflow_file, str):
             # File reference
             workflow_file = template.path / template.workflow_file
-            if not workflow_file.exists() and isinstance(template.agents_file, str):
+            # Without a workflow.yaml the agents file is run. A workflow file that
+            # the template names itself has to be there.
+            if (not workflow_file.exists() and "workflow" not in template.raw
+                    and isinstance(template.agents_file, str)):
                 agents_file = template.path / template.agents_file
                 if agents_file.is_file():
                     workflow_file = agents_file
@@ -538,7 +541,9 @@ def _as_agents_and_tasks(config: Any, variables: Dict[str, Any]) -> Any:
     if not isinstance(config, dict) or "steps" in config:
         return config
     agents, roles = config.get("agents") or {}, config.get("roles") or {}
-    if not roles and isinstance(agents, list) and "tasks" in config:
+    if not roles and isinstance(agents, list) and config.get("tasks") and not any(
+        isinstance(a, dict) and a.get("tasks") for a in agents
+    ):
         return config
     entries = []
     for group in (roles, agents):  # as in ``praisonai run``, ``roles`` wins
@@ -577,7 +582,7 @@ def _as_agents_and_tasks(config: Any, variables: Dict[str, Any]) -> Any:
         _warn_unused("Agent", name, details, ("cli_backend", "runtime"))
         if isinstance(nested, dict):
             nested = [{"name": k, **(t or {})} for k, t in nested.items()]
-        if not nested and "tasks" not in config:
+        if not nested and not config.get("tasks"):
             # No task given: the agent works on the input, or on its instructions
             nested = [{"name": f"{name}_task", "description": topic or text or backstory,
                        "expected_output": "Complete the assigned task successfully."}]
@@ -587,12 +592,14 @@ def _as_agents_and_tasks(config: Any, variables: Dict[str, Any]) -> Any:
                     "Task %r lists tools, which a template run does not use; "
                     "list them on agent %r instead.", task.get("name"), name)
             _warn_unused("Task", task.get("name"), task, ("output_file",))
-            tasks.append({
-                **{k: safe_format(v, topic=topic) for k, v in task.items()},
-                "agent": name,
-            })
+            tasks.append({**task, "agent": name})
+    # As in ``praisonai run``, the tasks of the file's own list come after them.
+    tasks = [
+        {k: v if k == "agent" else safe_format(v, topic=topic) for k, v in task.items()}
+        for task in [*tasks, *(config.get("tasks") or [])]
+    ]
     rest = {k: v for k, v in config.items() if k != "roles"}
-    return {**rest, "agents": agents, "tasks": [*(config.get("tasks") or []), *tasks]}
+    return {**rest, "agents": agents, "tasks": tasks}
 
 
 def load_template(

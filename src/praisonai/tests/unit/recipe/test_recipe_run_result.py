@@ -101,10 +101,22 @@ def test_a_failed_run_keeps_its_output(make_recipe, broken_model):
     assert result.output["task_status"][0] == "failed"
 
 
-def test_a_failed_stream_ends_with_an_error(make_recipe, broken_model):
-    events = list(recipe.run_stream(make_recipe(TASKS)))
+@pytest.mark.parametrize("text", [STEPS, TASKS], ids=["steps", "tasks"])
+def test_a_failed_stream_gives_its_output_and_ends_with_an_error(make_recipe, broken_model, text):
+    events = list(recipe.run_stream(make_recipe(text), input="break"))
 
-    assert events[-1].event_type == "error"
+    assert [e.event_type for e in events[-2:]] == ["output", "error"]
+    assert all(e.to_sse() for e in events)
+
+
+def test_a_failed_run_with_a_finished_task_is_in_the_history(make_recipe, broken_model):
+    from praisonai.recipe.history import get_history
+
+    folder = make_recipe(TASKS.replace("break", "start").replace("go on", "break"))
+    result = recipe.run(folder)
+
+    assert result.output["task_results"] == {0: "done", 1: None}
+    assert get_history().get(result.run_id)["status"] == "failed"
 
 
 @pytest.mark.parametrize("prompt, code", [("break", 1), ("go on", 0)])

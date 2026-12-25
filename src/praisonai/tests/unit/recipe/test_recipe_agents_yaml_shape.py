@@ -72,6 +72,32 @@ def test_templates_run_runs_its_own_agents(folder, chats, capsys):
     assert [agent.name for agent, _ in chats] == ["writer", "editor"]
 
 
+def test_templates_run_fills_its_arguments_into_the_file(folder, chats, capsys):
+    from praisonai.cli.features.templates import TemplatesHandler
+
+    (folder / "agents.yaml").write_text(
+        "metadata: {name: demo, defaults: {topic: Birds}}\n"
+        "agents: {a: {role: '{topic} expert', tasks: {t: {description: 'On {topic}, {{topic}}'}}}}\n"
+    )
+
+    assert TemplatesHandler().cmd_run([str(folder), "--topic", "Fish"]) == 0, capsys.readouterr()
+    [(agent, prompt)] = chats
+    assert agent.role == "Fish expert" and "On Fish, Fish" in prompt
+
+
+def test_templates_run_reports_a_missing_workflow_file(folder, chats, capsys):
+    from praisonai.cli.features.templates import TemplatesHandler
+
+    (folder / "agents.yaml").write_text(NESTED % "agents")
+    (folder / "TEMPLATE.yaml").write_text("name: demo\n")
+    assert TemplatesHandler().cmd_run([str(folder)]) == 0, capsys.readouterr()
+
+    chats.clear()
+    (folder / "TEMPLATE.yaml").write_text("name: demo\nworkflow: review.yaml\n")
+    assert TemplatesHandler().cmd_run([str(folder)]) == 1
+    assert "review.yaml" in capsys.readouterr().out and not chats
+
+
 @pytest.mark.parametrize("given, said", [("Fish", "Fish"), (None, "Tell a joke")])
 def test_an_agent_without_tasks_gets_the_input_or_its_instructions(
     folder, chats, given, said
@@ -111,6 +137,21 @@ def test_a_task_stays_with_an_agent_whose_name_has_a_placeholder():
     assert [t["agent"] for t in config["tasks"]] == [a["name"] for a in config["agents"]]
 
 
+@pytest.mark.parametrize("own, ran", [
+    ("[]", ["inside Fish"]),
+    ("[{name: u, agent: b, description: 'own {topic}'}]", ["inside Fish", "own Fish"]),
+])
+def test_tasks_inside_a_list_of_agents_run_with_the_tasks_of_the_file(own, ran):
+    config = _as_agents_and_tasks(yaml.safe_load(
+        "agents: [{name: a, tasks: {t: {description: 'inside {topic}'}}}, {name: b, role: B}]\n"
+        f"tasks: {own}"
+    ), {"topic": "Fish"})
+
+    tasks = [t for t in config["tasks"] if t["name"] != "b_task"]
+    assert [t["description"] for t in tasks] == ran
+    assert [t["agent"] for t in tasks] == ["a", "b"][:len(ran)]
+
+
 def test_an_inline_workflow_keeps_the_tool_policy(folder, chats):
     (folder / "TEMPLATE.yaml").write_text(
         'name: demo\nversion: "1.0.0"\n'
@@ -135,6 +176,9 @@ def test_the_tool_policy_reads_names_with_their_variables(folder, chats, agents,
     result = recipe.run(str(folder), options={"allow_dangerous_tools": allow})
 
     assert (result.status, len(chats)) == (("success", 1) if allow else ("policy_denied", 0))
+
+    last = list(recipe.run_stream(str(folder), options={"allow_dangerous_tools": allow}))[-1]
+    assert last.event_type == "completed" if allow else last.data["code"] == "policy_denied"
 
 
 @pytest.mark.parametrize("agent, setting", [

@@ -583,11 +583,13 @@ class TemplatesHandler:
             if tools_files or tools_dirs:
                 print(f"✓ Loaded {len(tool_registry)} tools from overrides")
             
+            # Parse template args into config. They go over the defaults before the
+            # workflow is loaded, as loading fills in its variables.
+            config = self._parse_template_args(template_args, template)
+            template.defaults = {**template.defaults, **config}
+            
             # Load and run workflow
             workflow_config = loader.load_workflow_config(template)
-            
-            # Parse template args into config
-            config = self._parse_template_args(template_args, template)
             
             # Merge config
             if config:

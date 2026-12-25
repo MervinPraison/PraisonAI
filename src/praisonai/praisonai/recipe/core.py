@@ -584,9 +584,17 @@ def run_stream(
             },
         )
         
+    except RecipePolicyError as e:
+        _record(e.recipe or name, "unknown", RecipeStatus.POLICY_DENIED, error=str(e))
+        yield RecipeEvent(
+            event_type="error",
+            data={"code": "policy_denied", "message": str(e)},
+        )
     except Exception as e:
         output = e.details.get("output") if isinstance(e, RecipeExecutionError) else None
         _record(name, "unknown", RecipeStatus.FAILED, error=str(e), output=output)
+        if output is not None:  # what was done before the failure
+            yield RecipeEvent(event_type="output", data={"output": output})
         yield RecipeEvent(
             event_type="error",
             data={"code": "execution_error", "message": str(e)},
@@ -1180,8 +1188,14 @@ def _execute_praisonai_workflow(
     
     output = praison.start()
     error = PraisonAIAdapter._run_failure(output, tasks, ())
-    if error and isinstance(output, dict) and output.get("task_errors"):
-        error += f" ({'; '.join(output['task_errors'].values())})"
+    if error and isinstance(output, dict):
+        if output.get("task_errors"):
+            error += f" ({'; '.join(output['task_errors'].values())})"
+        # As text: the history, the server and a stream write the output as JSON.
+        results = output.get("task_results") or {}
+        output = {**output, "task_results": {
+            i: getattr(result, "raw", result) for i, result in results.items()
+        }}
     return _checked(output, error)
 
 
