@@ -13,6 +13,7 @@ import queue
 
 import pytest
 
+from praisonaiagents.session import HierarchicalSessionStore, SqliteSessionStore, SqliteTranscriptStore
 from praisonaiagents.session.store import DefaultSessionStore
 from praisonaiagents.session.protocols import SessionMirrorProtocol
 
@@ -297,3 +298,33 @@ def test_failed_construction_leaks_no_thread():
             DefaultSessionStore(session_dir=bad_dir, mirror=mirror)
         # No idle daemon thread left behind by the failed construction.
         assert not set(threading.enumerate()) - before
+
+
+@pytest.mark.parametrize("make", [
+    lambda path, mirror: HierarchicalSessionStore(session_dir=path, mirror=mirror),
+    lambda path, mirror: SqliteTranscriptStore(session_dir=path, mirror=mirror),
+    lambda path, mirror: SqliteSessionStore(session_dir=path, mirror=mirror),
+], ids=["hierarchical", "sqlite_transcript", "sqlite"])
+def test_every_store_mirrors_each_message_once(make, tmp_path, monkeypatch):
+    """A message reaches the mirror once, added one by one or with its turn; a failed write does not."""
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    mirror = _RecordingMirror()
+    store = make(str(tmp_path), mirror)
+    try:
+        calls = [{"id": "c1", "type": "function", "function": {"name": "edit", "arguments": "{}"}}]
+        assert store.add_message("s1", "user", "one", {"k": "v"})
+        assert store.add_message("s1", "assistant", "", tool_calls=calls)
+        assert store.add_message("s1", "tool", "done", tool_call_id="c1")
+        assert store._append_messages("s1", [{"role": "assistant", "content": "two"}], {"model": "m"})
+        monkeypatch.setattr(store, "_modify_session_locked", lambda *args, **kwargs: False)
+        if not isinstance(store, SqliteSessionStore):  # its add_message() does not write through this
+            assert not store.add_message("s1", "user", "lost")
+        assert store.flush_mirror(timeout=10) is True
+    finally:
+        store.close_mirror()
+
+    records = mirror.load("s1")
+    assert [r["content"] for r in records] == ["one", "", "done", "two"]
+    assert records[0]["metadata"] == {"k": "v"} and records[1]["tool_calls"] == calls
+    assert records[2]["tool_call_id"] == "c1"
+    assert [m["content"] for m in store.get_chat_history("s1")] == ["one", "", "done", "two"]
