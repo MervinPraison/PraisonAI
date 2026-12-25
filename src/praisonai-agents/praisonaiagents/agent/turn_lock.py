@@ -212,6 +212,9 @@ def reports_begin(event):
     token = _begun.set(event)
     try:
         yield
+    except (TimeoutError, asyncio.TimeoutError):
+        event.clear()  # an error of the target itself, not the end of its caller's patience
+        raise
     finally:
         _begun.reset(token)
 

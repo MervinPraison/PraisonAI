@@ -972,16 +972,14 @@ class Handoff:
 
         async with self._seed_target_history_async(prior_messages):
             async_chat = getattr(self.agent, 'achat', None)
-            if callable(async_chat) and inspect.iscoroutinefunction(async_chat):
-                with reports_begin(started or threading.Event()):
+            with reports_begin(started or threading.Event()):
+                if callable(async_chat) and inspect.iscoroutinefunction(async_chat):
                     response = await _achat_or_raise_if_cut(self.agent, prompt, tools=effective_tools)
-            else:
-                if started is not None:
-                    started.set()
-                loop = asyncio.get_running_loop()
-                response = await loop.run_in_executor(
-                    None, lambda: self.agent.chat(prompt, tools=effective_tools)
-                )
+                else:
+                    loop = asyncio.get_running_loop()
+                    response = await loop.run_in_executor(
+                        None, lambda: self.agent.chat(prompt, tools=effective_tools)
+                    )
             return self._raise_if_target_failed(response)
     
     def _trace_handoff(self, source_agent: 'Agent', context: Optional[Dict[str, Any]], reason: Optional[str] = None) -> None:

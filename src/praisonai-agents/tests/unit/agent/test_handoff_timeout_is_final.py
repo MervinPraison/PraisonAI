@@ -179,6 +179,28 @@ def test_waiting_for_a_busy_target_is_not_its_turn(release, ran_a_tool):
     assert len(charged) == ran_a_tool
 
 
+@pytest.mark.parametrize("typed", [True, False])
+@pytest.mark.parametrize("limit", [0, 60])
+def test_a_timeout_error_of_the_target_itself_is_still_retried(release, typed, limit):
+    async def achat(prompt, **kwargs):
+        prompts.append(prompt)
+        raise asyncio.TimeoutError("the model did not answer")
+
+    prompts = []
+    target = Agent(name="target", instructions="x", llm=ScriptedModel(["unused"]))
+    target.achat = achat
+    config = HandoffConfig(timeout_seconds=limit)
+    edge = TypedHandoff(target, Payload, config=config) if typed else Handoff(target, config=config)
+
+    async def ask():
+        """Ask the target."""
+        return (await edge.execute_async(source, Payload(task="go") if typed else "go")).response
+
+    source = _source("ask", tools=[ask])
+    assert _run(source, "achat") == "done"
+    assert len(prompts) == 3
+
+
 def test_an_ended_turn_is_freed_at_once(release):
     from praisonaiagents.agent.turn_lock import _Turn
 
