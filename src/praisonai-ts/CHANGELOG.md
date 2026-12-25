@@ -70,7 +70,7 @@ The features that Python had and JavaScript did not. Read
 - An agent with a `sessionId` and no `db` remembers its conversation after a restart. The
   id may be a number.
 - `db()` also takes `postgres://`, `mysql://`, `libsql://` (Turso) and `redis://`, and
-  records runs, tokens and tool calls.
+  records runs, tokens and tool calls. `redis://` needs version 4.6 or later of `redis`.
 - `memory` takes `sqlite`, `chroma`, `mongodb`, `redis`, `postgres` and `learn`, and
   `userId` keeps people apart. `Memory` runs its `hooks`.
   Python reads the same SQLite tables.
@@ -100,7 +100,9 @@ The features that Python had and JavaScript did not. Read
 - A tool file may export a plain function.
 - Firecrawl and fastCRW take `apiKey` and return `rawHtml` and `screenshot`.
 - MCP clients reach local, streamable HTTP and SSE servers, with sign-in in the
-  browser. `serveAgents([support, billing])` offers agents to any MCP client.
+  browser. Over WebSocket they work with servers made with the official SDKs, and send keys
+  and headers in Node.js with the `ws` package. `serveAgents([support, billing])` offers
+  agents to any MCP client.
 
 ### Special agents
 
@@ -121,16 +123,23 @@ The features that Python had and JavaScript did not. Read
   `GET /metrics` is for Prometheus.
 - `praisonai-ts gateway start` and `gateway doctor` read Python's `gateway.yaml`, and so
   does `gatewayFromConfig()` from `praisonai/gateway/config`.
+- `GatewayClient` from `praisonai/gateway/client` talks to a gateway from your program. When
+  another client continues the same session, it stops and says so. A message that is larger
+  than the gateway allows is refused at once.
 - Bots: `routes` picks another agent for direct messages or groups.
 - AgentOS streams, runs teams and workflows, and serves `/openapi.json` and `/docs`.
 - `A2A` and `AGUI` serve an agent over those protocols.
 - The handlers for Express, Hono, Fastify, Nest and Node stream the answer of
-  `streamText()`, as the Next.js handler does, and stop the model when the client leaves. An
-  answer that fails ends with `data: {"error": "..."}`. A handler can return
+  `streamText()`, as the Next.js handler does, and stop the model when the client leaves. To
+  `streamText` of the `ai` package itself, pass the `signal` that the handler gets. An answer
+  that fails ends with `data: {"error": "..."}`. A handler can return
   `agent.stream(prompt, { signal })` directly. A Next.js handler made with `agent` sends one
   JSON answer unless you set `streaming: true` or `'ui-message'`.
 - Bots split a long answer at a space, and never inside an emoji.
-- `praisonai/mobile` works in React Native 0.79 and later.
+- `praisonai/mobile` works in React Native 0.79 and later, also with Claude and Gemini
+  models. It has not been tried on a phone yet.
+- On Cloudflare Workers an agent, a team and `createRouteHandler()` can be made at module
+  level. A `sessionId` needs a `db` there, and a warning says so.
 
 ### Tracing and evaluation
 
@@ -207,6 +216,8 @@ The features that Python had and JavaScript did not. Read
 - `maxDuration` of the Next.js handlers ends an answer that takes longer, and
   `AgentOSConfig.logLevel` works.
 - Next.js and other bundles can use the sandbox and other Node features on the server.
+- With the dev server of Vite 8, `praisonai/core` answers with Claude, Gemini and other
+  models, not only with OpenAI's.
 
 ### Behaviour changes in 1.13.0
 
@@ -277,8 +288,8 @@ The features that Python had and JavaScript did not. Read
 - The toolsets `research` and `safe` hold the same tools as in Python: `research` also has
   the file tools and `safe` has `read_file`, for the working folder. Writing and deleting
   ask for approval, and so does reading `.env` files, private keys and credential files.
-  Other files are read without asking. `research` and `scraping` read pages with `scrape_page` and
-  `crawl` of the SDK, not with Firecrawl.
+  Other files are read without asking. `research` and `scraping` read pages with
+  `scrape_page` and `crawl` of the SDK, not with Firecrawl.
 - A guardrail `check` may answer with `true` or `false`, `[passed, message]` or an object,
   in every place. An answer that cannot be read counts as failed; it passed.
 - A folder given as `knowledge` leaves out `.env` files, private keys and credential files,
@@ -305,9 +316,6 @@ The features that Python had and JavaScript did not. Read
 - `readOnly` of the Postgres client lets only reading statements through.
 - Types: `SecurityPolicy.id`, and `original` and `replacement` in the answer of
   `tools.redact()`, are optional.
-- Packages that 1.12.0 did not name are optional peers now: `redis` 4.6 to 6, `mongodb` 5
-  to 8, `mysql2` 3, `e2b` 1 or 2, `modal` 0.x and `@vercel/sandbox` 1 to 5. npm may refuse
-  the install when your project has another version of one of them.
 
 **Teams and workflows**
 
@@ -357,12 +365,17 @@ The features that Python had and JavaScript did not. Read
 - `MCPServer` checks the arguments of a tool against its schema: `"5"` becomes `5` where a
   number is asked for, and other values are refused. `start()` without a port talks over
   stdio; it did nothing.
+- `MCPClient` over WebSocket refuses a server whose first answer has no `protocolVersion` or
+  no version of the server, as over HTTP. It throws when `oauth` is set, which it ignored.
 - Chroma needs its v2 API, and Qdrant version 1.10 or later.
 
 **Command line**
 
 - Failed commands and unknown subcommands end with an exit code above 0. Several ended
-  with 0. `eval accuracy` asks a model to judge.
+  with 0. A check that says no, such as `sandbox check`, ends with 1. `eval accuracy` asks a
+  model to judge.
+- `tools info --json` gives `packageName: null` for tools that need no package, such as
+  `tavily`.
 - `chat` sends a system message, as `run` did. It asks for markdown only when the answer is
   shown on a terminal.
 - `true` or `false` right after an on/off option is its value: `--stream false` or
