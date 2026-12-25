@@ -2903,7 +2903,7 @@ def gateway_schedule_add(
     channel: Optional[str] = typer.Option(None, "--channel", help="Delivery platform, e.g. telegram"),
     channel_id: Optional[str] = typer.Option(None, "--channel-id", help="Delivery chat/channel id"),
     pre_run: Optional[str] = typer.Option(None, "--pre-run", help="Optional shell go/no-go gate"),
-    session_id: Optional[str] = typer.Option(None, "--session-id", help="Delivery session ID used for idle checks and shared context"),
+    session_id: Optional[str] = typer.Option(None, "--session-id", help="Session ID for delivery, idle checks and shared context. Needs --channel, or --session-target main to run silently in that session"),
     session_target: Optional[str] = typer.Option(None, "--session-target", help="Agent context: main or isolated"),
     idle_only: bool = typer.Option(False, "--idle-only", help="Spend the scheduled slot without running if the delivery session is active"),
     idle_threshold: Optional[float] = typer.Option(None, "--idle-threshold", min=0.0, help="Minimum idle time in seconds"),

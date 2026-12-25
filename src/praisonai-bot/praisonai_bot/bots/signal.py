@@ -25,6 +25,7 @@ Usage:
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import os
 import time
@@ -42,6 +43,7 @@ from praisonaiagents.bots import (
     BotUser,
     BotChannel,
     MessageType,
+    QuotedRef,
 )
 from praisonaiagents.bots.protocols import ChannelField, PlatformCapabilities
 
@@ -184,7 +186,12 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
 
         async def _new(msg):
             user_id = msg.sender.user_id if msg.sender else "unknown"
-            self._session.reset(user_id)
+            # The route chat() gets, so a shared per_chat group session resets.
+            self._session.reset(
+                user_id,
+                account=getattr(self.config, "account", "default"),
+                chat_id=msg.channel.channel_id if msg.channel else "",
+            )
             return "Session reset. Send a message to start a new conversation."
 
         async def _help(msg):
@@ -344,7 +351,7 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         if audio is None:
             return None
 
-        from ._media import resolve_max_inbound_media_bytes
+        from ._media import read_body, resolve_max_inbound_media_bytes
         from ._stt import DEFAULT_VOICE_PLACEHOLDER, resolve_stt_config, transcribe_audio_bytes
 
         if not resolve_stt_config(self.config).enabled:
@@ -359,13 +366,7 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 if resp.status != 200:
                     logger.warning("Signal attachment download failed: HTTP %s", resp.status)
                     return DEFAULT_VOICE_PLACEHOLDER
-                # read(n) may return a partial chunk; loop to EOF or the cap.
-                data = b""
-                while len(data) <= max_bytes:
-                    chunk = await resp.content.read(max_bytes + 1 - len(data))
-                    if not chunk:
-                        break
-                    data += chunk
+                data = await read_body(resp.content, max_bytes)
         except Exception as e:  # noqa: BLE001
             logger.warning("Signal attachment download failed: %s", e)
             return DEFAULT_VOICE_PLACEHOLDER
@@ -379,6 +380,8 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         data_msg = envelope.get("dataMessage") or {}
         content = data_msg.get("message")
         has_attachments = bool(data_msg.get("attachments"))
+        if not content and data_msg.get("sticker"):
+            content = "[sticker]"  # often the whole message (Issue #7786)
         if not content and not has_attachments:
             return  # receipts, typing, empty — nothing to answer
 
@@ -404,6 +407,7 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
 
         # Issue #5929: transcribe only after the allowlist gate so rejected
         # senders trigger no download or STT work.
+        inbound_was_voice = not content
         if not content:
             content = await self._transcribe_audio(data_msg)
             if not content:
@@ -428,6 +432,13 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             channel=channel,
             timestamp=timestamp,
         )
+        quote_msg = data_msg.get("quote") or {}
+        if quote_msg.get("text"):
+            by_bot = self._account in (quote_msg.get("author"), quote_msg.get("authorNumber"))
+            bot_message.quoted = QuotedRef(
+                message_id=str(quote_msg.get("id") or ""), text=str(quote_msg["text"]),
+                author="bot" if by_bot else "user",
+            )
 
         decision = self.fire_message_received(bot_message)
         if decision.get("drop"):
@@ -459,7 +470,7 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         if self._agent and content:
             try:
                 response = await self._session.chat(
-                    self._agent, source, content,
+                    self._agent, source, self._with_quote(bot_message, content),
                     chat_id=chat_id,
                     user_name=source_name or "",
                     message_id=bot_message.message_id,
@@ -469,12 +480,42 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                     send_result = self.fire_message_sending(chat_id, str(response))
                     if not send_result["cancel"]:
                         await self.send_message(chat_id, send_result["content"], group=is_group)
+                        await self._maybe_send_voice_reply(
+                            chat_id, send_result["content"], inbound_was_voice=inbound_was_voice,
+                        )
                         self.fire_message_sent(chat_id, send_result["content"])
             except Exception as e:  # noqa: BLE001
                 logger.error("Signal agent chat error: %s", e)
                 await self.send_message(chat_id, failure_reply_text(e), group=is_group)
 
     # ── Sending ─────────────────────────────────────────────────────
+
+    async def _maybe_send_voice_reply(self, to: str, text: str, *, inbound_was_voice: bool = False) -> None:
+        """Send ``text`` as an audio attachment per the ``voice`` policy."""
+        from ._tts import audio_mime_type, deliver_voice_reply
+        from .media import split_media_from_output
+
+        async def _send(path: str) -> None:
+            import aiohttp
+
+            with open(path, "rb") as clip:
+                data = base64.b64encode(clip.read()).decode()
+            name = os.path.basename(path)
+            await self._rate_limiter.acquire(to)
+            async with self._http_session.post(
+                f"{self._bridge_url}/v2/send",
+                json={
+                    "number": self._account, "recipients": [to], "message": "",
+                    "base64_attachments": [f"data:{audio_mime_type(path)};filename={name};base64,{data}"],
+                },
+                timeout=aiohttp.ClientTimeout(total=30),
+            ) as resp:
+                if resp.status >= 400:
+                    raise RuntimeError(f"Signal send error: HTTP {resp.status}")
+
+        await deliver_voice_reply(
+            split_media_from_output(text)["text"], self.config, _send, inbound_was_voice=inbound_was_voice,
+        )
 
     async def send_message(
         self,

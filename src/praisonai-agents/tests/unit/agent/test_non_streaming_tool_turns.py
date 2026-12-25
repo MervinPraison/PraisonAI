@@ -293,7 +293,7 @@ def test_sync_reflection_accepts_regenerated_middleware_text(tmp_path):
         response.content = f"Rewritten: {response.content}"
         return response
 
-    client = _ScriptedClient(_response("Initial"), _response("Revised"), _response("Final"))
+    client = _ScriptedClient(_response("Initial"), _response("Final"))
     statuses = iter(["no", "yes"])
     reflected = []
 

@@ -406,6 +406,28 @@ def test_cli_idle_schedule_uses_yaml_contract(tmp_path):
     assert (job.session_target, job.session_id, job.delivery.session_id) == ("main", "live", "live")
 
 
+def test_cli_binds_a_silent_job_to_a_session_without_a_channel(tmp_path):
+    from typer.testing import CliRunner
+
+    from praisonai_bot.cli.commands.gateway import app
+    from praisonai_bot.scheduler.config_loader import schedule_job_from_config
+
+    target = tmp_path / "gateway.yaml"
+    args = [
+        "schedule", "add", "digest", "--every", "10s", "--agent", "test",
+        "--prompt", "news", "--config", str(target), "--session-id", "live",
+    ]
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code != 0  # an isolated job has no use for the session
+    assert not target.exists()
+
+    result = CliRunner().invoke(app, args + ["--session-target", "main"])
+    assert result.exit_code == 0, (result.output, result.exception)
+    spec = yaml.safe_load(target.read_text())["schedules"]["digest"]
+    job = schedule_job_from_config("digest", spec)
+    assert (job.session_target, job.session_id, job.delivery) == ("main", "live", None)
+
+
 def test_cli_rejects_new_session_binding_on_older_core(monkeypatch, tmp_path):
     from typer.testing import CliRunner
 

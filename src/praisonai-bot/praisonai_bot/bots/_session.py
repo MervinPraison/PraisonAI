@@ -3279,18 +3279,30 @@ class BotSessionManager:
 
         return existed
 
-    def cancel_run(self, user_id: str, reason: str = "user_cancel") -> bool:
+    def cancel_run(
+        self, user_id: str, reason: str = "user_cancel", chat_id: str = ""
+    ) -> bool:
         """Cancel an active run for a user.
         
         Args:
             user_id: Raw platform user id
             reason: Reason for cancellation
+            chat_id: Prefer the user's run in this chat
             
         Returns:
             bool: True if there was an active run to cancel, False otherwise
         """
-        storage_key = self._storage_key(user_id)
-        controller = self._active_runs.get(storage_key)
+        # Only the turn itself knows its route's profile, which is part of its
+        # key, so the user's runs are also looked up by sender, newest first.
+        runs = [
+            (run, chat) for run, sender, chat in reversed(list(self._run_origins.values()))
+            if sender == str(user_id)
+        ]
+        controller = (
+            next((run for run, chat in runs if chat_id and chat == str(chat_id)), None)
+            or self._active_runs.get(self._storage_key(user_id))
+            or next((run for run, _ in runs), None)
+        )
         if controller:
             controller.request(reason)
             return True

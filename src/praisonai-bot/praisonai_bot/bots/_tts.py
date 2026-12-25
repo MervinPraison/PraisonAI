@@ -338,6 +338,12 @@ def stream_voice_reply_clips(
             yield path
 
 
+def audio_mime_type(path: str) -> str:
+    """MIME type to upload a voice clip under; ``ogg`` and ``opus`` both hold Ogg Opus."""
+    ext = os.path.splitext(path)[1].lower().lstrip(".")
+    return {"mp3": "audio/mpeg", "opus": "audio/ogg", "m4a": "audio/mp4"}.get(ext, f"audio/{ext or 'ogg'}")
+
+
 def _discard(path: Optional[str]) -> None:
     if path and os.path.exists(path):
         try:
@@ -411,6 +417,7 @@ async def deliver_voice_reply(
 
 __all__ = [
     "TtsConfig",
+    "audio_mime_type",
     "deliver_voice_reply",
     "MODE_OFF",
     "MODE_ALWAYS",

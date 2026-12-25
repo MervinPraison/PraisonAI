@@ -247,6 +247,20 @@ class TestScheduleTools:
         assert "test-reminder" in result
         assert "scheduled" in result.lower() or "added" in result.lower()
 
+    def test_schedule_add_says_when_session_id_is_ignored(self, tmp_path):
+        from praisonaiagents.tools.schedule_tools import schedule_add
+        with patch('praisonaiagents.tools.schedule_tools._get_store') as mock_gs:
+            from praisonaiagents.scheduler.store import FileScheduleStore
+            mock_gs.return_value = FileScheduleStore(store_dir=str(tmp_path))
+            silent = schedule_add(name="silent", schedule="hourly", message="x", session_id="s1")
+            sent = schedule_add(
+                name="sent", schedule="hourly", message="x", session_id="s1",
+                channel="telegram", channel_id="1",
+            )
+        assert silent.startswith("Schedule 'silent' added (id: ")
+        assert "session_id was ignored" in silent
+        assert "ignored" not in sent
+
     def test_schedule_list_returns_jobs(self, tmp_path):
         from praisonaiagents.tools.schedule_tools import schedule_list, schedule_add
         with patch('praisonaiagents.tools.schedule_tools._get_store') as mock_gs:

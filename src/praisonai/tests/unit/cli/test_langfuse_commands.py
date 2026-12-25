@@ -21,6 +21,7 @@ from typer.testing import CliRunner
 
 # Import the langfuse CLI app
 from praisonai.cli.commands.langfuse import app
+from praisonai.cli.langfuse_client import LangfuseAPIError
 
 runner = CliRunner()
 
@@ -487,3 +488,49 @@ class TestErrorHandling:
         
         assert result.exit_code != 0
         assert "credentials" in result.output.lower() or "unauthorized" in result.output.lower()
+    
+    @pytest.mark.parametrize("command", [["traces"], ["sessions"], ["show", "trace-1"]])
+    def test_missing_config(self, command):
+        """A missing config names the command that creates it."""
+        with patch("praisonai.cli.langfuse_client.LangfuseClient") as mock_client_class:
+            mock_client_class.from_config_file.side_effect = FileNotFoundError("Config not found")
+            result = runner.invoke(app, command)
+        
+        assert result.exit_code == 1
+        assert "Config not found" in result.output
+        assert "Run 'praisonai langfuse config" in result.output
+    
+    @pytest.mark.parametrize("command, method", [("traces", "get_traces"), ("sessions", "get_sessions")])
+    @pytest.mark.parametrize("message, hint", [
+        ("401 Unauthorized", "Check your LANGFUSE_PUBLIC_KEY"),
+        ("Connection refused", "praisonai langfuse status"),
+    ])
+    def test_api_error_hint(self, command, method, message, hint):
+        """An API error is shown with the matching hint."""
+        with patch("praisonai.cli.langfuse_client.LangfuseClient") as mock_client_class:
+            client = mock_client_class.from_config_file.return_value
+            getattr(client, method).side_effect = LangfuseAPIError(message)
+            result = runner.invoke(app, [command])
+        
+        assert result.exit_code == 1
+        assert f"API Error: {message}" in result.output
+        assert hint in result.output
+    
+    @pytest.mark.parametrize("value, trace_time, start_time", [
+        ("2026-01-02T03:04:05Z", "2026-01-02 03:04:05", "03:04:05"),
+        ("2026-01-02 03:04:05 local", "2026-01-02 03:04:05 local", "03:04:05"),
+        (None, "unknown", "-"),
+    ])
+    def test_show_times(self, value, trace_time, start_time):
+        """Times that do not parse are shown as they are."""
+        with patch("praisonai.cli.langfuse_client.LangfuseClient") as mock_client_class:
+            mock_client_class.from_config_file.return_value.get_trace.return_value = {
+                "timestamp": value, "observations": [{"type": "SPAN", "name": "step", "startTime": value}],
+            }
+            result = runner.invoke(app, ["show", "trace-1"])
+        
+        assert result.exit_code == 0
+        [time_line] = [line for line in result.output.splitlines() if "Timestamp:" in line]
+        [step_line] = [line for line in result.output.splitlines() if "SPAN" in line]
+        assert time_line.split("Timestamp:")[1].strip() == trace_time
+        assert step_line.split("│")[3].strip() == start_time

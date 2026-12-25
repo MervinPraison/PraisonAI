@@ -5228,6 +5228,18 @@ class WebSocketGateway:
                 session = self._sessions.get(session_id)
                 if session:
                     content = data.get("content", "")
+                    if data.get("attachments"):
+                        # No attachment store is wired (Issue #7100). Running the
+                        # turn without the files would lose them silently.
+                        request_id = data.get("request_id")
+                        await self._send_to_client(client_id, {
+                            "type": "error", "code": "attachments_unsupported",
+                            "message": "This gateway does not accept attachments. "
+                                       "Send the message again without them.",
+                            "session_id": session_id,
+                            **({"request_id": request_id} if isinstance(request_id, str) else {}),
+                        })
+                        return False  # not an unauthorized frame
                     # Issue #5193: optional client-supplied request idempotency
                     # key. A client that queues a request while reconnecting and
                     # flushes it on reconnect resends the SAME ``request_id``; the
@@ -12501,10 +12513,12 @@ class WebSocketGateway:
         # /new strictly one at a time, as PTB's sequential dispatch did before,
         # so staged profiles, debounce batches and resets never interleave.
         turn_lock = asyncio.Lock()
-        # Bumped by ``/new`` while it holds ``turn_lock``. A message that was
-        # buffered in the debounce window before the reset must not run its
-        # turn afterwards: it would replay pre-reset text into the fresh
-        # conversation (and the user already saw "Session reset").
+        # Bumped when ``/new`` arrives; ``resets_done`` records it once it has
+        # run under ``turn_lock``. A message that was buffered in the debounce
+        # window before the reset must not run its turn afterwards: it would
+        # replay pre-reset text into the fresh conversation (and the user
+        # already saw "Session reset"). One sent after ``/new``, while the reset
+        # still waits for a running turn, belongs to the fresh conversation.
         # Keyed by the *session* the turn uses, not by the bot or by the
         # debounce window: with ``session_scope='per_chat'`` a whole group
         # shares one session across senders, and with ``per_user`` one sender
@@ -12512,6 +12526,7 @@ class WebSocketGateway:
         # stay per conversation) would let one member's ``/new`` drop another
         # member's buffered text, or miss a reset issued from a sibling chat.
         reset_generations: dict[str, int] = {}
+        resets_done: dict[str, int] = {}
 
         def _session_key(message: Any, chat_id: str) -> str:
             """The key ``chat()``/``reset()`` will use for this turn."""
@@ -12685,9 +12700,9 @@ class WebSocketGateway:
                 # Control/empty/media-bearing message: dispatch as its own
                 # turn, unchanged.
                 async with turn_lock:
-                    if generation != reset_generations.get(
+                    if resets_done.get(
                         _session_key(message, chat_id or ""), 0
-                    ):
+                    ) > generation:
                         # ``/new`` ran while this message waited in the window:
                         # the session it was written for is gone, so drop the
                         # batch instead of replaying it into the fresh one.
@@ -12833,11 +12848,20 @@ class WebSocketGateway:
                 return
             await update.message.reply_text(bot._format_status())
 
-        async def handle_new(update: Update, context: Any):
-            async with turn_lock:
-                await _handle_new(update, context)
+        async def handle_stop(update: Update, context: Any):
+            if not update.message:
+                return
+            message = await _accept_inbound(update, "stop")
+            if not message:
+                return
+            from praisonai_bot.bots._commands import handle_stop_command
 
-        async def _handle_new(update: Update, context: Any):
+            user_id = message.sender.user_id if message.sender else "unknown"
+            await update.message.reply_text(handle_stop_command(
+                bot._session, user_id, str(update.message.chat_id)
+            ))
+
+        async def handle_new(update: Update, context: Any):
             if not update.message:
                 return
             message = await _accept_inbound(update, "new")
@@ -12845,19 +12869,20 @@ class WebSocketGateway:
                 return
             user_id = message.sender.user_id if message.sender else "unknown"
             chat_id = str(update.message.chat_id) if update.message.chat_id else ""
-            # Same route chat() receives, so ``per_chat`` group sessions reset.
-            bot._session.reset(
-                user_id,
-                account=getattr(bot.config, "account", "default"),
-                chat_id=chat_id,
-            )
-            # Bump the generation of the session that was just cleared, so a
-            # message buffered for that same session is dropped while a
-            # different session's window keeps running.
+            # Bump the generation of the session being cleared, so a message
+            # buffered for that same session is dropped while a different
+            # session's window keeps running.
             session_key = _session_key(message, chat_id)
-            reset_generations[session_key] = (
-                reset_generations.get(session_key, 0) + 1
-            )
+            generation = reset_generations.get(session_key, 0) + 1
+            reset_generations[session_key] = generation
+            async with turn_lock:
+                # Same route chat() receives, so ``per_chat`` group sessions reset.
+                bot._session.reset(
+                    user_id,
+                    account=getattr(bot.config, "account", "default"),
+                    chat_id=chat_id,
+                )
+                resets_done[session_key] = generation
             await update.message.reply_text("Session reset. Starting fresh conversation.")
 
         async def handle_help(update: Update, context: Any):
@@ -12874,6 +12899,7 @@ class WebSocketGateway:
         # ``turn_lock`` still runs turns and resets one at a time, in order.
         app.add_handler(CommandHandler("new", handle_new, block=False))
         app.add_handler(CommandHandler("help", handle_help))
+        app.add_handler(CommandHandler("stop", handle_stop))
         # Stickers share the non-blocking text turn handler.
         app.add_handler(MessageHandler(
             (filters.TEXT & ~filters.COMMAND) | filters.Sticker.ALL,

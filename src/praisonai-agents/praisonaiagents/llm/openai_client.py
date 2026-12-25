@@ -13,7 +13,8 @@ import re
 from praisonaiagents._logging import get_logger
 from ._helpers import (
     _RequestLimitCancelled, _StreamToolCalls, _captured_tool_turns,
-    inject_steering, split_at_tool_limit, tool_limit_message, usage_detail, usage_value,
+    chat_tool_choice, inject_steering, release_tool_choice, responses_tool_choice, split_at_tool_limit, tool_limit_message,
+    usage_detail, usage_value,
 )
 import time
 import json
@@ -535,13 +536,21 @@ def _normalize_chat_params(params: Dict[str, Any]) -> Dict[str, Any]:
     """Make Chat Completions params acceptable to reasoning models (#5909).
 
     An unset ``temperature``/``max_tokens`` is omitted rather than sent as
-    JSON ``null``, which reasoning models reject; an explicit ``max_tokens``
+    JSON ``null``, which reasoning models reject, and so are ``tools`` and
+    ``tool_choice`` for a request without tools; an explicit ``max_tokens``
     becomes ``max_completion_tokens`` for them and unsupported sampling
     params are dropped (mirrors ``llm.py``, #6128).
     """
     for key in ("temperature", "max_tokens"):
         if key in params and params[key] is None:
             del params[key]
+    if not params.get("tools"):
+        params.pop("tools", None)
+        params.pop("tool_choice", None)
+    elif params.get("tool_choice", "") is None:
+        del params["tool_choice"]
+    elif "tool_choice" in params:
+        params["tool_choice"] = chat_tool_choice(params["tool_choice"])
     model = params.get("model") or ""
     has_reasoning_params = any(
         key in params for key in ("max_tokens",) + _REASONING_UNSUPPORTED_PARAMS
@@ -1514,7 +1523,7 @@ class OpenAIClient:
                 else:
                     responses_tools.append(tool)
             params["tools"] = responses_tools
-            params["tool_choice"] = kwargs.pop("tool_choice", "auto")
+            params["tool_choice"] = responses_tool_choice(kwargs.pop("tool_choice", None)) or "auto"
 
         # ── Scalar params ────────────────────────────────────────────────
         if temperature is not None:
@@ -2466,7 +2475,8 @@ class OpenAIClient:
             self.logger.error(f"Error in async stream processing: {redact_outbound(str(e))}")
             return None
 
-    def _track_token_usage(self, response: Any, model: str, agent_name: Optional[str] = None) -> None:
+    def _track_token_usage(self, response: Any, model: str, agent_name: Optional[str] = None,
+                           agent_id: Optional[str] = None) -> None:
         """Record token usage from a response into the global collector.
 
         Usage accounting is independent from any metrics/verbose display flag:
@@ -2518,6 +2528,7 @@ class OpenAIClient:
                 agent=agent_name,
                 metrics=metrics,
                 metadata={"provider": "openai", "stream": False},
+                agent_id=agent_id,
             )
         except Exception:
             logger.debug("Token usage tracking failed for model %s", model, exc_info=True)
@@ -2749,7 +2760,8 @@ class OpenAIClient:
             display_fn: Display function for streaming
             reasoning_steps: Whether to show reasoning
             verbose: Whether to show verbose output
-            max_iterations: Maximum tool calling iterations
+            max_iterations: Maximum tool calling iterations. When they are spent, one
+                more request without tools asks for the answer.
             stream_callback: Optional callback for StreamEvent emission (can be sync or async)
             emit_events: Whether to emit StreamEvents (requires stream_callback)
             **kwargs: Additional API parameters
@@ -2779,6 +2791,8 @@ class OpenAIClient:
         tool_call_count = 0
         # Agent hook: report each billed call except the final one (F-07).
         usage_callback = kwargs.pop("usage_callback", None)
+        # Display name and id: keeps the usage of same-named agents apart.
+        usage_agent = kwargs.pop("_usage_agent", None) or (agent_name, None)
         rate_limiter = kwargs.pop("rate_limiter", None)
         use_sync_rate_limiter = kwargs.pop("_use_sync_rate_limiter", False)
         followup_backoff = kwargs.pop("_followup_backoff", None)
@@ -2806,6 +2820,9 @@ class OpenAIClient:
                         result = await (_in_turn(request) if cancel_token is not None else request)(**params)
                         break
                     except Exception as exc:
+                        from .error_classifier import _refuses_to_stream
+                        if _refuses_to_stream(exc, params):
+                            raise  # do not wait after a 501: the caller asks again without streaming
                         error = exc
                         if responses and not on_responses:
                             from .error_classifier import ErrorCategory, classify_error, is_unverified_stream_error
@@ -3075,7 +3092,7 @@ class OpenAIClient:
             # is a separate paid call, so accounting must happen per iteration —
             # not once after the loop — or intermediate completions are dropped
             # from session totals and by_model/by_agent rollups (Issue #3933).
-            self._track_token_usage(final_response, model, agent_name)
+            self._track_token_usage(final_response, model, *usage_agent)
             if usage_callback is not None:
                 if _unreported_usage is not None:
                     usage_callback(_unreported_usage)
@@ -3307,11 +3324,7 @@ class OpenAIClient:
 
                 # Continue the loop to allow more tool calls
                 # The model will see tool results and can make additional tool calls
-                # A forcing tool_choice ("required" or a named function) applies to
-                # the first request only; keeping it would force a tool call every
-                # round until max_iterations and never produce an answer.
-                if kwargs.get("tool_choice") not in (None, "auto", "none"):
-                    kwargs["tool_choice"] = "auto"
+                release_tool_choice(kwargs)
                 if max_tool_calls_per_turn is not None and tool_call_count >= int(max_tool_calls_per_turn):
                     # Budget spent: ask the model to answer from the results so far.
                     kwargs["tool_choice"] = "none"
@@ -3339,6 +3352,12 @@ class OpenAIClient:
                     _choice.message.content = _continuation.stitch(_choice.message.content)
                 if _truncated and _choice.message.content and stop_reason == "completed":
                     _set_stop_reason("length_truncated")
+                if _answer_only:
+                    _choice.message.tool_calls = None  # a server may call tools it was not offered
+                    if not _choice.message.content and classify_finish_reason(
+                            getattr(_choice, "finish_reason", None), getattr(_choice.message, "refusal", None)) is None:
+                        from .llm import LLM
+                        _choice.message.content = LLM.STEP_LIMIT_FALLBACK_MESSAGE
                 break
 
         # Usage is recorded per iteration inside the loop above so every billed
@@ -3602,6 +3621,7 @@ class OpenAIClient:
                         messages.extend(_deferred_media_followups)
                     
                     # Continue the loop to allow more tool calls
+                    release_tool_choice(kwargs)
                     iteration_count += 1
                 else:
                     # No tool calls, we're done

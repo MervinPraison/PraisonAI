@@ -1852,7 +1852,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5313",
+        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5477",
         "resolved_class": "ChatMixin"
       },
       "ts_only": [
@@ -1941,7 +1941,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1143",
+        "location": "src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1164",
         "resolved_class": "ExecutionMixin"
       },
       "ts_only": [
@@ -2817,7 +2817,7 @@
           "PraisonAIAgents",
           "Agents"
         ],
-        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:955",
+        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:960",
         "resolved_class": "AgentTeam"
       },
       "ts_only": [
@@ -2955,7 +2955,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:3060",
+        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:3079",
         "resolved_class": "AgentTeam"
       },
       "ts_only": [
@@ -4121,7 +4121,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/knowledge/knowledge.py:81",
+        "location": "src/praisonai-agents/praisonaiagents/knowledge/knowledge.py:97",
         "resolved_class": "Knowledge"
       },
       "ts_only": [],
