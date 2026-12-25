@@ -12,6 +12,8 @@ This drives the real router and asserts a YAML file first token is handed to
 the modern Typer agent runner while genuine job verbs still reach jobs.
 """
 
+import re
+
 import pytest
 
 
@@ -482,7 +484,9 @@ def test_run_yaml_refuses_plan(monkeypatch, tmp_path, options):
     result, seen, _ = _run_yaml_for_real(monkeypatch, tmp_path, ["--plan", *options])
 
     assert result.exit_code == 2
-    assert "--plan" in result.stderr and "YAML" in result.stderr
+    # CI forces colors, which split the option name.
+    message = re.sub(r"\x1b\[[0-9;]*m", "", result.stderr)
+    assert "--plan" in message and "YAML" in message
     assert seen == {}
 
 
