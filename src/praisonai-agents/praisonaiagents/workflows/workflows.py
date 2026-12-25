@@ -2559,38 +2559,14 @@ class AgentFlow:
                         if validation_feedback:
                             action = f"{action}\n\nPrevious attempt feedback: {validation_feedback}"
                         
-                        # Check if this is a specialized agent (AudioAgent, VideoAgent, ImageAgent, OCRAgent)
                         agent_class_name = agent.__class__.__name__
-                        if agent_class_name in ('AudioAgent', 'VideoAgent', 'ImageAgent', 'OCRAgent', 'DeepResearchAgent'):
-                            # Use specialized agent dispatch
-                            output = self._execute_specialized_agent(
-                                agent, agent_class_name, action, step, all_variables, stream,
-                                previous_output=previous_output, task_input=input,
-                            )
-                        else:
-                            # Standard Agent with chat() method
-                            # Handle images/attachments if present - check step.images first, then variables
-                            step_attachments = getattr(step, 'images', None)
-                            if not step_attachments:
-                                # Check for image_path, image_url, or image in variables
-                                image_var = all_variables.get('image_path') or all_variables.get('image_url') or all_variables.get('image')
-                                if image_var:
-                                    step_attachments = [image_var] if isinstance(image_var, str) else image_var
-                                    logger.debug(f"Passing image attachment to agent: {image_var}")
-                            chat_kwargs = {"stream": stream, **self._step_output_kwargs(step)}
-                            if step_attachments:
-                                chat_kwargs["attachments"] = step_attachments
-                            
-                            # Pass tool_choice from YAML if specified (auto, required, none)
-                            # This forces the LLM to use tools when tool_choice='required'
-                            yaml_tool_choice = getattr(agent, '_yaml_tool_choice', None)
-                            if yaml_tool_choice:
-                                chat_kwargs["tool_choice"] = yaml_tool_choice
-                            
-                            output = _step_chat(agent, action, **chat_kwargs)
-                            
+                        output = self._execute_specialized_agent(
+                            agent, agent_class_name, action, step, all_variables, stream,
+                            previous_output=previous_output, task_input=input,
+                        )
+                        if agent_class_name not in ('AudioAgent', 'VideoAgent', 'ImageAgent', 'OCRAgent', 'DeepResearchAgent'):
                             # Parse JSON output if output_json was requested and output is a string
-                            if chat_kwargs.get("output_json") and output and isinstance(output, str):
+                            if _step_output_schema(step)[0] and output and isinstance(output, str):
                                 output = _parse_json_output(output, step.name)
                             
                             # Handle output_pydantic if present
@@ -2606,36 +2582,7 @@ class AgentFlow:
                             
                     elif step.action:
                         # Action with agent_config - create temporary agent
-                        from ..agent.agent import Agent
-                        config = step.agent_config or self.default_agent_config or {}
-                        
-                        # Get tools from step or config
-                        step_tools = step.tools or config.get("tools", [])
-                        
-                        temp_agent = Agent(
-                            name=config.get("name", step.name),
-                            role=config.get("role", "Assistant"),
-                            goal=config.get("goal", "Complete the task"),
-                            llm=config.get("llm", model),
-                            tools=step_tools if step_tools else None,
-                            output=self.output,  # Propagate output config
-                            context=self.context,  # Propagate context management
-                            memory=self.memory,  # Propagate memory config
-                            knowledge=self.knowledge,  # Propagate knowledge/RAG
-                            guardrails=self.guardrails,  # Propagate guardrails
-                            web=self.web,  # Propagate web search/fetch
-                            reflection=self.reflection,  # Propagate self-reflection
-                            autonomy=self.autonomy,  # Propagate autonomy settings
-                            caching=self.caching,  # Propagate caching config
-                            hooks=self.hooks,  # Propagate hooks/callbacks
-                        )
-                        # An action-only step builds its agent here, after the
-                        # run's initial attach(). Bind it to the shared sandbox
-                        # too, so its shell/file tools land in the same instance
-                        # as every other step instead of running locally.
-                        shared = getattr(self, "_active_shared_compute", None)
-                        if shared is not None:
-                            shared.attach([temp_agent])
+                        temp_agent = self._action_agent(step, model)
                         # Substitute variables in action
                         action = self._render_template(step.action, all_variables, previous_output, input)
                         
@@ -3458,7 +3405,47 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
         
         # Default: standard Agent with chat() method
         else:
-            return _step_chat(agent, action, stream=stream, **self._step_output_kwargs(step))
+            chat_kwargs = {"stream": stream, **self._step_output_kwargs(step)}
+            # The step's own images, else an image named by a workflow variable
+            attachments = getattr(step, 'images', None) or next(
+                (variables[k] for k in ('image_path', 'image_url', 'image') if variables.get(k)), None
+            )
+            if attachments:
+                chat_kwargs["attachments"] = [attachments] if isinstance(attachments, str) else attachments
+            # tool_choice from YAML (auto, required, none): 'required' forces a tool call
+            yaml_tool_choice = getattr(agent, '_yaml_tool_choice', None)
+            if yaml_tool_choice:
+                chat_kwargs["tool_choice"] = yaml_tool_choice
+            return _step_chat(agent, action, **chat_kwargs)
+
+    def _action_agent(self, step: 'Task', model: str) -> Any:
+        """The temporary agent of a step that has an action but no agent."""
+        from ..agent.agent import Agent
+        config = step.agent_config or self.default_agent_config or {}
+        agent = Agent(
+            name=config.get("name", step.name),
+            role=config.get("role", "Assistant"),
+            goal=config.get("goal", "Complete the task"),
+            llm=config.get("llm", model),
+            tools=step.tools or config.get("tools") or None,
+            output=self.output,  # Propagate output config
+            context=self.context,  # Propagate context management
+            memory=self.memory,  # Propagate memory config
+            knowledge=self.knowledge,  # Propagate knowledge/RAG
+            guardrails=self.guardrails,  # Propagate guardrails
+            web=self.web,  # Propagate web search/fetch
+            reflection=self.reflection,  # Propagate self-reflection
+            autonomy=self.autonomy,  # Propagate autonomy settings
+            caching=self.caching,  # Propagate caching config
+            hooks=self.hooks,  # Propagate hooks/callbacks
+        )
+        # Built after the run's initial attach(). Bind it to the shared sandbox
+        # too, so its shell/file tools land in the same instance as every other
+        # step instead of running locally.
+        shared = getattr(self, "_active_shared_compute", None)
+        if shared is not None:
+            shared.attach([agent])
+        return agent
     
     def _normalize_single_step(self, step: Any, index: int, position: Optional[int] = None) -> 'Task':
         """Normalize a single step to Task.
@@ -3819,6 +3806,8 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                             agent._context_manager._session_cache = self._session_dedup_cache
 
                 action = self._render_template(normalized.action, all_variables, previous_output, input)
+                if self.reasoning:
+                    action = f"Think step by step and reason through this task:\n\n{action}"
                 if validation_feedback:
                     action = f"{action}\n\nPrevious attempt feedback: {validation_feedback}"
 
@@ -3834,25 +3823,10 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                     out = _parse_json_output(out, normalized.name)
                 return out
             elif normalized.action:
-                from ..agent.agent import Agent
-                config = normalized.agent_config or self.default_agent_config or {}
-                temp_agent = Agent(
-                    name=config.get("name", normalized.name),
-                    role=config.get("role", "Assistant"),
-                    goal=config.get("goal", "Complete the task"),
-                    llm=config.get("llm", model),
-                    output=self.output,  # Propagate output config
-                    context=self.context,  # Propagate context management
-                    memory=self.memory,  # Propagate memory config
-                    knowledge=self.knowledge,  # Propagate knowledge/RAG
-                    guardrails=self.guardrails,  # Propagate guardrails
-                    web=self.web,  # Propagate web search/fetch
-                    reflection=self.reflection,  # Propagate self-reflection
-                    autonomy=self.autonomy,  # Propagate autonomy settings
-                    caching=self.caching,  # Propagate caching config
-                    hooks=self.hooks,  # Propagate hooks/callbacks
-                )
+                temp_agent = self._action_agent(normalized, model)
                 action = self._render_template(normalized.action, all_variables, previous_output, input)
+                if self.reasoning:
+                    action = f"Think step by step and reason through this task:\n\n{action}"
                 if validation_feedback:
                     action = f"{action}\n\nPrevious attempt feedback: {validation_feedback}"
 
