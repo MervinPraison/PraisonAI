@@ -183,13 +183,8 @@ class CursorCLIIntegration(BaseCLIIntegration):
             prompt, output_format="stream-json", stream_partial=True, **options
         )
         
-        async for line in self.stream_async(cmd):
-            if line.strip():
-                try:
-                    event = json.loads(line)
-                    yield event
-                except json.JSONDecodeError:
-                    yield {"type": "text", "content": line}
+        async for event in self.stream_json_events(cmd):
+            yield event
     
     def get_env(self) -> Dict[str, str]:
         """Get environment variables for CLI execution."""

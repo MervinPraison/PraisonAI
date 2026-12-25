@@ -282,6 +282,30 @@ class TestBaseCLIIntegrationAsync:
         assert "failure" in exc.value.stderr
 
 
+class TestStreamEvents:
+    """Every integration yields its JSON lines, and other lines as text events."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("module, name", [
+        ("claude_code", "ClaudeCodeIntegration"),
+        ("gemini_cli", "GeminiCLIIntegration"),
+        ("codex_cli", "CodexCLIIntegration"),
+        ("cursor_cli", "CursorCLIIntegration"),
+    ])
+    async def test_mixed_json_and_plain_lines(self, module, name):
+        import importlib
+        integration = getattr(importlib.import_module(f"praisonai.integrations.{module}"), name)()
+
+        async def lines(cmd):
+            for line in ['{"type": "a"}', "  ", "plain text", "[1]"]:
+                yield line
+
+        integration.stream_async = lines
+        events = [event async for event in integration.stream("hi")]
+
+        assert events == [{"type": "a"}, {"type": "text", "content": "plain text"}, [1]]
+
+
 class TestAvailabilityCache:
     """Tests for the availability caching mechanism."""
     
