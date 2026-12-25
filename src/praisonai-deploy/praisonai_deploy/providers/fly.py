@@ -130,24 +130,21 @@ class FlyProvider(BaseProvider):
         return cmd
 
     def _set_secrets(self, app: str) -> None:
-        """Push env_vars through `fly secrets set` rather than the argv.
+        """Push env_vars through `fly secrets set`, each value on stdin.
 
-        Placing `KEY=value` in the deploy argument vector would expose secret
-        values (e.g. OPENAI_API_KEY) to anyone able to inspect processes on the
-        host. `fly secrets set` is the path the starter already documents.
-        `--stage` records the secrets without triggering a second deploy; the
-        subsequent `flyctl deploy` applies them.
+        The arguments of a command are visible to other processes on the host.
+        flyctl reads the value of `KEY=-` from stdin instead, one per call, and
+        keeps line breaks in it. `--stage` records the secrets without
+        triggering a second deploy; the subsequent `flyctl deploy` applies them.
         """
-        env_vars = self.config.env_vars or {}
-        if not env_vars:
-            return
-        pairs = [f"{key}={value}" for key, value in env_vars.items()]
-        subprocess.run(
-            ["flyctl", "secrets", "set", "--app", app, "--stage", *pairs],
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
+        for key, value in (self.config.env_vars or {}).items():
+            subprocess.run(
+                ["flyctl", "secrets", "set", "--app", app, "--stage", f"{key}=-"],
+                input=value,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
 
     def deploy(self) -> DeployResult:
         app = self.config.service_name

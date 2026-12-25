@@ -99,7 +99,7 @@ def test_azure_argv_keeps_env_pairs_as_values():
         AzureProvider(cfg).deploy()
     create = next(c for c in calls if c[:3] == ["az", "containerapp", "create"])
     pairs = create[create.index("--env-vars") + 1:]
-    assert all(not p.startswith("-") for p in pairs)
+    assert len(pairs) == 1 and pairs[0].startswith("OPENAI_API_KEY=@")
 
 
 # --- guards --------------------------------------------------------------------
@@ -152,36 +152,79 @@ def test_guard_providers_take_argv_values_only_from_cloud_config():
                 assert not any(k.arg == "shell" for k in node.keywords), f"{path.name}:{node.lineno}"
 
 
-# --- GCP --set-env-vars: a comma in a value must not add a variable -----------
+# --- env values: whole, and never in the arguments of a command ----------------
 
-def _gcloud_env(arg):
-    """Parse a --set-env-vars value the way gcloud does (incl. ^DELIM^)."""
-    delim = ","
-    if arg.startswith("^"):
-        delim, arg = arg[1:].split("^", 1)
-    return dict(p.split("=", 1) for p in arg.split(delim))
+ENV = {"API_KEY": "sk-secret,DEBUG=true", "AT": "@home", "PEM": "-----BEGIN-----\nsk-secret\n",
+       "TEXT": " 'a' \"b\" # : \\ \U0001f600", "FLAG": "true", "EMPTY": ""}
 
 
-def _gcp_env_arg(env_vars):
-    from praisonai_deploy.providers.gcp import GCPProvider
-    cfg = CloudConfig(provider="gcp", region="us-central1", service_name="svc",
-                      project_id="proj", env_vars=env_vars)
-    calls = []
+def _az_env(cmd, flag, files):
+    """The variables az sees: KEY=@file is replaced by the file, less its last line break."""
+    pairs = dict(a.split("=@", 1) for a in cmd[cmd.index(flag) + 1:])
+    return {key: files[path][:-1] for key, path in pairs.items()}
+
+
+def _received(provider, cmd, files, kw):
+    """The env values one call hands to the provider CLI, or None."""
+    import json
+    import yaml
+    if provider == "gcp" and "--env-vars-file" in cmd:
+        return yaml.safe_load(files[cmd[cmd.index("--env-vars-file") + 1]])
+    if provider == "azure" and cmd[2] == "create" and "--env-vars" in cmd:
+        return _az_env(cmd, "--env-vars", files)
+    if provider == "azure" and cmd[2] == "update":
+        return _az_env(cmd, "--set-env-vars", files)
+    if provider == "aws" and "--cli-input-json" in cmd:
+        path = cmd[cmd.index("--cli-input-json") + 1]
+        assert path.startswith("file://")
+        env = json.loads(files[path[len("file://"):]])["containerDefinitions"][0]["environment"]
+        return {e["name"]: e["value"] for e in env}
+    if provider == "fly" and cmd[1] == "secrets":
+        assert cmd[-1].endswith("=-")
+        return {cmd[-1][:-2]: kw["input"]}
+    return None
+
+
+@pytest.mark.parametrize("provider", ["aws", "azure", "fly", "gcp"])
+def test_env_values_reach_the_cli_outside_its_arguments(provider, tmp_path, monkeypatch):
+    import tempfile
+
+    from praisonai_deploy.providers.base import get_provider
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    cfg = CloudConfig(provider=provider, region="r1", service_name="svc", project_id="proj",
+                      resource_group="rg", subscription_id="sub", env_vars=ENV)
+    received, calls = [], []
 
     def fake_run(cmd, **kw):
         calls.append(cmd)
-        return mock.Mock(returncode=0, stdout="[]", stderr="")
+        files = {}
+        for path in tmp_path.rglob("*.yaml"):
+            assert path.stat().st_mode & 0o077 == 0 and path.parent.stat().st_mode & 0o077 == 0
+            files[str(path)] = path.read_bytes().decode("utf-8")
+        got = _received(provider, cmd, files, kw)
+        if got is not None:
+            received.append(got)
+        failed = cmd[:3] == ["az", "containerapp", "create"]  # so that update runs too
+        return mock.Mock(returncode=int(failed), stdout="{}", stderr="")
 
     with mock.patch("subprocess.run", side_effect=fake_run):
-        GCPProvider(cfg).deploy()
-    deploy = next(c for c in calls if c[:3] == ["gcloud", "run", "deploy"])
-    return deploy[deploy.index("--set-env-vars") + 1]
+        assert get_provider(cfg).deploy().success
+    assert "sk-secret" not in str(calls)
+    if provider == "fly":
+        assert {k: v for got in received for k, v in got.items()} == ENV
+    else:
+        assert received == [ENV] * (2 if provider == "azure" else 1)
+    assert list(tmp_path.iterdir()) == []
 
 
-def test_gcp_comma_in_value_does_not_add_a_variable():
-    env = {"ALLOWED": "a,DEBUG=true", "KEY": "k@x"}
-    assert _gcloud_env(_gcp_env_arg(env)) == env
+@pytest.mark.parametrize("provider, flag", [
+    ("gcp", "--env-vars-file"), ("azure", "--env-vars"), ("fly", "secrets")])
+def test_no_env_vars_adds_no_argument(provider, flag):
+    from praisonai_deploy.providers.base import get_provider
 
-
-def test_gcp_plain_values_keep_comma_form():
-    assert _gcp_env_arg({"A": "1", "B": "2"}) == "A=1,B=2"
+    cfg = CloudConfig(provider=provider, region="r1", service_name="svc", project_id="proj",
+                      resource_group="rg", subscription_id="sub")
+    with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout="{}", stderr="")) as run:
+        get_provider(cfg).deploy()
+    assert flag not in [arg for call in run.call_args_list for arg in call.args[0]]
