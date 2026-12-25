@@ -156,6 +156,8 @@ async function main(): Promise<void> {
 
   keepCompiledCode();
   const parsed = parseArgs(argv);
+  // The AI SDK announces its warnings here, which must not end up in the JSON on stdout.
+  if (parsed.options.output === 'json') console.info = console.error;
   if (!parsed.options.verbose && process.env.LOGLEVEL !== 'debug') await shortLogLines();
   await executeCommand(parsed);
 }

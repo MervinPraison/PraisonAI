@@ -1,10 +1,11 @@
 /** Everything in `praisonai/ai` that talks to OpenAI uses `OPENAI_BASE_URL`, with every version of `ai`. */
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { z } from 'zod';
 import { embed } from '../../../src/ai/embed';
 import { generateImage } from '../../../src/ai/generate-image';
 import { generateObject } from '../../../src/ai/generate-object';
-import { generateText } from '../../../src/ai/generate-text';
+import { generateText, streamText } from '../../../src/ai/generate-text';
 import { createModel, getModel } from '../../../src/ai/models';
 import { generateSpeech, transcribe } from '../../../src/ai/speech';
 
@@ -70,6 +71,64 @@ describe('OPENAI_BASE_URL', () => {
     expect(requests).toEqual([expect.objectContaining({ path: '/fal/images/generations', key: 'Bearer fal-key' })]);
     expect(JSON.parse(String(requests[0].body))).toMatchObject({ model: 'fal-ai/flux/dev', prompt: 'a fox' });
     jest.dontMock('@ai-sdk/fal');
+  });
+
+  it('is not used by getModel() and createModel() for the models of another provider', async () => {
+    jest.doMock('@ai-sdk/mistral', () => ({
+      createMistral: (settings: object) => jest.requireActual('@ai-sdk/openai-compatible')
+        .createOpenAICompatible({ name: 'mistral', apiKey: 'mistral-key', baseURL: url.replace('/v1', '/mistral'), ...settings }),
+    }), { virtual: true });
+    const ask = async (model: Promise<any>) => {
+      requests = [];
+      await generateText({ model: await model, prompt: 'x', maxRetries: 0 }).catch(() => { /* The answer is no completion. */ });
+      return requests.map(({ path, key, body }) => [path.replace(/(chat.completions|responses)$/, '*'), key, JSON.parse(String(body)).model]);
+    };
+    expect(await ask(getModel('mistral/mistral-small'))).toEqual([['/mistral/*', 'Bearer mistral-key', 'mistral-small']]);
+    expect(await ask(createModel('mistral/mistral-small', { baseURL: url, apiKey: 'given' }))).toEqual([['/v1/*', 'Bearer given', 'mistral-small']]);
+    // Without a provider in front, a server of your own has the name; OpenAI does not.
+    expect(await ask(getModel('mistral-small'))).toEqual([['/v1/*', 'Bearer env-key', 'mistral-small']]);
+    delete process.env.OPENAI_BASE_URL;
+    expect(await ask(getModel('mistral-small'))).toEqual([['/mistral/*', 'Bearer mistral-key', 'mistral-small']]);
+    jest.dontMock('@ai-sdk/mistral');
+  });
+
+  it('is not used by generateText(), generateObject() and streamText() for the models of another provider', async () => {
+    jest.doMock('@ai-sdk/mistral', () => ({
+      createMistral: (settings: object) => jest.requireActual('@ai-sdk/openai-compatible')
+        .createOpenAICompatible({ name: 'mistral', apiKey: 'mistral-key', baseURL: url.replace('/v1', '/mistral'), ...settings }),
+    }), { virtual: true });
+    const calls: Array<(model: string) => Promise<unknown>> = [
+      (model) => generateText({ model, prompt: 'x', maxRetries: 0 }),
+      (model) => generateObject({ model, prompt: 'x', schema: z.object({}) as any, maxRetries: 0 }),
+      async (model) => { for await (const _ of (await streamText({ model, prompt: 'x', maxRetries: 0 })).fullStream); },
+    ];
+    for (const call of calls) {
+      const ask = async (model: string) => {
+        requests = [];
+        await call(model).catch(() => { /* The answer is no completion. */ });
+        return requests.map(({ path, key, body }) => [path.replace(/(chat.completions|responses)$/, '*'), key, JSON.parse(String(body)).model]);
+      };
+      expect(await ask('mistral/mistral-small')).toEqual([['/mistral/*', 'Bearer mistral-key', 'mistral-small']]);
+      // A server of your own has these names, also those that are an alias of getModel().
+      for (const name of ['mistral-small', 'deepseek-r1', 'llama3.2']) expect(await ask(name)).toEqual([['/v1/*', 'Bearer env-key', name]]);
+    }
+    jest.dontMock('@ai-sdk/mistral');
+  });
+
+  it('getModel() knows the short names of NVIDIA', async () => {
+    Object.assign(process.env, { NVIDIA_API_KEY: 'nv', NVIDIA_NIM_API_BASE: url });
+    await generateText({ model: await getModel('nvidia/nemotron-super'), prompt: 'x', maxRetries: 0 }).catch(() => { /* The answer is no completion. */ });
+    expect(JSON.parse(String(requests[0].body)).model).toBe('nvidia/nemotron-3-super-120b-a12b');
+  });
+
+  it('createModel() finds the keys that getModel() finds', async () => {
+    for (const name of ['OPENAI_API_KEY', 'OPENAI_BASE_URL', 'GOOGLE_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY']) delete process.env[name];
+    process.env.GEMINI_API_KEY = 'gemini-key';
+    const ask = async (name: string) =>
+      generateText({ model: await createModel(name, { baseURL: url }), prompt: 'x', maxRetries: 0 }).catch((error: Error) => error.message);
+    expect(await ask('google/gemini-x')).not.toContain('key is missing');
+    expect(await ask('gpt-4o-mini')).not.toContain('key is missing');
+    expect(requests).toHaveLength(2);
   });
 
   /** `@ai-sdk/openai` for ai 4: its ready-made provider only knows api.openai.com. */

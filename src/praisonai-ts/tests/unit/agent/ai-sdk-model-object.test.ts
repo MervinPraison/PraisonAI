@@ -57,6 +57,14 @@ describe('AI SDK 6 packages over HTTP', () => {
       expect(followUp.indexOf('Let me check.')).toBeLessThan(followUp.indexOf('Sunny in Paris'));
     });
 
+    it.each([false, true])('sends the ids of the agent with attribution (stream: %s)', async (stream) => {
+      server.setScript(() => ({ text: 'Hello.' }));
+      const ids = { name: 'Zoë', runId: 'r' };
+      await new Agent({ ...quiet, ...ids, llm: model(), stream, attribution: true }).chat('hi');
+      await new Agent({ ...quiet, ...ids, llm: model(), stream }).chat('hi');
+      expect(server.requests.map(({ headers }) => [headers['x-agent-id'], headers['x-run-id']])).toEqual([['Zo%C3%AB', 'r'], [undefined, undefined]]);
+    });
+
     it('streams piece by piece', async () => {
       server.setScript([{ chunks: ['One ', 'two ', 'three.'] }]);
       const pieces: string[] = [];

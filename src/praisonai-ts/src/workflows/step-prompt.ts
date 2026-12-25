@@ -3,6 +3,7 @@
  * (Python: `_substitute_action_variables`).
  */
 
+import { evaluateWhen } from '../agent/engine/conditions';
 import { substituteWorkflowVariables } from './patterns';
 import type { WorkflowContext } from './index';
 
@@ -21,6 +22,19 @@ export function flowVariables(context: WorkflowContext): Record<string, any> {
     if (output !== undefined) variables[name] = variables[`${name}_output`] = output;
   }
   return Object.assign(variables, context.metadata);
+}
+
+/**
+ * Evaluate the condition of a step or a branch. It knows the variables of the run,
+ * `input` (of the flow), `previous_output` (`given`, what the step is handed) and
+ * `result` (the last output, unless `{{result}}` is a variable).
+ */
+export function flowCondition(condition: string, context: WorkflowContext, given: unknown): boolean {
+  const variables: Record<string, any> = { context, ...flowVariables(context) };
+  const last = [...context.stepResults.values()].filter(({ status }) => status === 'completed').pop();
+  if (last && !('result' in variables && condition.includes('{{'))) variables.result = last.output;
+  if (context.input !== undefined) variables.input = context.input;
+  return evaluateWhen(condition, variables, given);
 }
 
 /** True when `task` names the variable that holds `input`, such as `{{item}}` or `{{item.name}}` in a loop. */

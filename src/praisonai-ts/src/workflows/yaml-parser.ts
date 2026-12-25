@@ -8,7 +8,7 @@ import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
 import * as fs from 'fs';
 import * as path from 'path';
 import { chatInScope, noteStepAgent } from './loop-scope';
-import { actionPrompt, fillTask, flowVariables, inputPrompt } from './step-prompt';
+import { actionPrompt, fillTask, flowCondition, flowVariables, inputPrompt } from './step-prompt';
 import { Logger } from '../utils/logger';
 import { functionTool } from '../tools/agent-tools';
 import { getTool } from '../tools/decorator';
@@ -207,15 +207,8 @@ function createStepConfig(
       break;
 
     case 'condition':
-      execute = async (input: any, context: any) => {
-        // Evaluate condition and return input or skip
-        if (condition) {
-          // Simple condition evaluation
-          const result = evaluateCondition(condition, context);
-          return result ? input : null;
-        }
-        return input;
-      };
+      // The step is skipped when its condition is false.
+      execute = async (input: any) => input;
       break;
 
     case 'parallel':
@@ -241,8 +234,18 @@ function createStepConfig(
     maxRetries,
     timeout,
     output: stepDef.output ? { outputVariable: stepDef.output } : undefined,
-    condition: condition ? (context) => evaluateCondition(condition, context) : undefined
+    condition: stepCondition(condition, name),
   };
+}
+
+/** `condition:` of a step. `condition: false` is one too; without a value there is none. */
+function stepCondition(condition: unknown, step: unknown): TaskConfig['condition'] {
+  if (condition === undefined || condition === null || condition === '') return undefined;
+  if (typeof condition === 'object') {
+    warn(`Step '${step}': 'condition' has no effect, because it is not one comparison such as score >= 80. Use a 'route:' step to choose between steps`);
+    return undefined;
+  }
+  return (context, input) => flowCondition(String(condition), context, input);
 }
 
 /** `input:` of a step, with `{{input}}`, `{{previous_output}}` and variables filled in. */
@@ -250,71 +253,6 @@ function fillInput(template: string | Record<string, any>, input: any, context: 
   if (typeof template === 'string') return fillTask(template, input, context);
   return Object.fromEntries(Object.entries(template).map(([key, value]) =>
     [key, typeof value === 'string' ? fillTask(value, input, context) : value]));
-}
-
-function evaluateCondition(condition: string, context: any): boolean {
-  // Simple condition evaluation
-  // Supports: "result.success", "input.length > 0", etc.
-  // `input` is the workflow's input, as in `If` conditions and the Python SDK.
-  // `result` is the output of the last step that ran; skipped steps do not change it.
-  try {
-    const completed = Array.from((context as WorkflowContext).stepResults.values())
-      .filter(step => step.status === 'completed');
-
-    // Create a safe evaluation context
-    const evalContext = {
-      context,
-      ...context?.metadata,
-      ...(completed.length > 0 && { result: completed[completed.length - 1].output }),
-      input: context?.input
-    };
-
-    const comparison = /^(.+?)\s*(===|!==|==|!=|>=|<=|>|<)\s*(.+)$/s.exec(condition.trim());
-    if (comparison) {
-      const left = getNestedValue(evalContext, comparison[1]);
-      const right = parseValue(comparison[3]);
-      switch (comparison[2]) {
-        case '===': return left === right;
-        case '!==': return left !== right;
-        case '==': return sameValue(left, right);
-        case '!=': return !sameValue(left, right);
-        case '>=': return left >= right;
-        case '<=': return left <= right;
-        case '>': return left > right;
-        default: return left < right;
-      }
-    }
-
-    const value = getNestedValue(evalContext, condition);
-    if (value === undefined && /\s/.test(condition.trim())) {
-      warn(`Condition '${condition}' cannot be read, so it is false. Use one comparison, such as score >= 80, or put variables in {{ }}`);
-    }
-    return !!value;
-  } catch {
-    return false;
-  }
-}
-
-/** `==` in a condition: the same number, or the same text. */
-function sameValue(left: any, right: any): boolean {
-  const plain = (value: any) => (typeof value === 'string' && value.trim() ? parseValue(value) : value ?? null);
-  return plain(left) === plain(right);
-}
-
-function getNestedValue(obj: any, path: string): any {
-  return path.split('.').reduce((current, key) => current?.[key], obj);
-}
-
-function parseValue(value: string): any {
-  value = value.trim();
-  if (value === 'true') return true;
-  if (value === 'false') return false;
-  if (value === 'null') return null;
-  if (value.startsWith('"') && value.endsWith('"')) return value.slice(1, -1);
-  if (value.startsWith("'") && value.endsWith("'")) return value.slice(1, -1);
-  const num = Number(value);
-  if (!isNaN(num)) return num;
-  return value;
 }
 
 /**
@@ -487,18 +425,16 @@ function splitYamlKeyValue(text: string): [string, string] | null {
   return colon < 0 ? null : [text.slice(0, colon).trim(), text.slice(colon + 1).trim()];
 }
 
+/** What a letter after a backslash stands for. Any other sign is itself. */
+const YAML_ESCAPES: Record<string, string> = {
+  n: '\n', t: '\t', r: '\r', 0: '\0', a: '\x07', b: '\b', e: '\x1b', f: '\f', v: '\v', N: '\x85', _: '\xa0', L: '\u2028', P: '\u2029',
+};
+
 function unquoteYaml(value: string): string {
   if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
-    return value.slice(1, -1).replace(/\\(.)/g, (_, c: string) => {
-      switch (c) {
-        case 'n': return '\n';
-        case 't': return '\t';
-        case 'r': return '\r';
-        case '"': return '"';
-        case '\\': return '\\';
-        default: return c;
-      }
-    });
+    // PyYAML writes every letter outside of ASCII as \xE9, \u0BA4 or \U0001F600.
+    return value.slice(1, -1).replace(/\\(?:x([\da-fA-F]{2})|u([\da-fA-F]{4})|U(0010[\da-fA-F]{4}|000[\da-fA-F]{5})|(.))/g, (_, x, u, long, c) => (
+      c === undefined ? String.fromCodePoint(parseInt(x ?? u ?? long, 16)) : YAML_ESCAPES[c] ?? c));
   }
   if (value.length >= 2 && value.startsWith("'") && value.endsWith("'")) {
     return value.slice(1, -1).replace(/''/g, "'");
@@ -529,7 +465,11 @@ function parseYamlScalar(value: string): any {
   if (v === '' || v === '~' || v === 'null' || v === 'Null' || v === 'NULL') return null;
   if (v === 'true' || v === 'True' || v === 'TRUE') return true;
   if (v === 'false' || v === 'False' || v === 'FALSE') return false;
-  if (/^-?\d+$/.test(v)) return parseInt(v, 10);
+  if (/^-?\d+$/.test(v)) {
+    const number = parseInt(v, 10);
+    // The id of a Discord user has more digits than a number can hold.
+    return Number.isSafeInteger(number) ? number : v;
+  }
   if (/^-?\d+\.\d+(e[-+]?\d+)?$/i.test(v)) return parseFloat(v);
   if (v.startsWith('"') || v.startsWith("'")) return unquoteYaml(v);
   if (v.startsWith('[') && v.endsWith(']')) {
@@ -989,7 +929,7 @@ export class YAMLWorkflowParser {
     const steps: Record<string, any>[] = [];
     const copied = [
       'expected_output', 'context', 'output_file', 'output_json', 'create_directory',
-      'callback', 'async_execution', 'guardrail', 'max_retries', 'skip_on_failure', 'retry_delay', 'on_error', 'output_variable',
+      'callback', 'async_execution', 'guardrail', 'max_retries', 'skip_on_failure', 'retry_delay', 'on_error', 'output_variable', 'timeout', 'condition',
     ];
     for (const [roleId, roleConfig] of Object.entries<any>(roles ?? {})) {
       const tasks = roleConfig?.tasks;
@@ -1185,9 +1125,18 @@ export class YAMLWorkflowParser {
   parseSingleStep(stepData: any): FlowStep | null {
     if (!stepData || typeof stepData !== 'object') return null;
     const pattern = PATTERN_KEYS.find((key) => key in stepData);
-    // A loop or a repeat of one agent hands `on_error` to that step.
-    if (pattern && stepData.on_error && (!stepData.agent || stepData.steps)) {
-      warn(`'on_error' on a '${pattern}' step has no effect: set it on the steps inside it`);
+    // A loop or a repeat of one agent hands these to that step.
+    if (pattern && (!stepData.agent || stepData.steps)) {
+      const { condition, ...rest } = stepData;
+      if (['string', 'number', 'boolean'].includes(typeof condition) && condition !== '') {
+        const step = this.parseSingleStep(rest);
+        return step && new If(String(condition), [step]);
+      }
+      for (const key of ['on_error', 'timeout']) {
+        if (stepData[key] && !(key === 'timeout' && pattern === 'parallel')) {
+          warn(`'${key}' on a '${pattern}' step has no effect: set it on the steps inside it`);
+        }
+      }
     }
     if ('route' in stepData) return this.parseRouteStep(stepData);
     if ('parallel' in stepData) return this.parseParallelStep(stepData);
@@ -1230,8 +1179,8 @@ export class YAMLWorkflowParser {
     return task;
   }
 
-  /** Retries, what happens when they are used up (Python: _read_on_error), and `condition:`. */
-  private stepPolicy(stepData: Record<string, any>): Pick<TaskConfig, 'onError' | 'maxRetries' | 'execution' | 'condition'> {
+  /** Retries, what happens when they are used up (Python: _read_on_error), `timeout:` and `condition:`. */
+  private stepPolicy(stepData: Record<string, any>): Pick<TaskConfig, 'onError' | 'maxRetries' | 'execution' | 'timeout' | 'condition'> {
     const asked = stepData.on_error;
     const policy = typeof asked === 'string' ? asked.trim().toLowerCase() : undefined;
     if (asked !== undefined && asked !== null && !['stop', 'continue', 'retry'].includes(policy ?? '')) {
@@ -1239,15 +1188,23 @@ export class YAMLWorkflowParser {
     }
     const goesOn = policy === 'continue' || policy === 'retry' || stepData.skip_on_failure === true;
     const maxRetries = stepData.max_retries !== undefined && stepData.max_retries !== null ? Number(stepData.max_retries) : undefined;
-    const { condition } = stepData;
     return {
       onError: goesOn ? 'skip' : maxRetries && maxRetries > 0 ? 'retry' : 'fail',
       maxRetries,
       execution: stepData.retry_delay ? { retryDelay: Number(stepData.retry_delay) * 1000 } : undefined,
-      condition: typeof condition !== 'string' ? undefined
-        : condition.includes('{{') ? (context) => evaluateWorkflowCondition(condition, { input: context.input, ...flowVariables(context) })
-          : (context) => evaluateCondition(condition, context),
+      timeout: this.stepTimeout(stepData),
+      condition: stepCondition(stepData.condition, stepData.name ?? stepData.agent),
     };
+  }
+
+  /** `timeout:` in milliseconds. The file counts in seconds, as it does for `retry_delay`. */
+  private stepTimeout(stepData: Record<string, any>): number | undefined {
+    const asked = stepData.timeout;
+    if (asked === undefined || asked === null) return undefined;
+    const seconds = Number(asked);
+    if (seconds > 0) return seconds * 1000;
+    warn(`Step '${stepData.name ?? stepData.agent ?? 'parallel'}': timeout '${asked}' is not a number of seconds above 0, so there is no limit`);
+    return undefined;
   }
 
   private requireAgent(agentId: string, place?: string): AgentLikeStep {
@@ -1275,7 +1232,7 @@ export class YAMLWorkflowParser {
   /** Python: _parse_if_step */
   parseIfStep(stepData: Record<string, any>): If {
     const cfg = stepData.if ?? {};
-    const condition: string = cfg.condition ?? '';
+    const condition = String(cfg.condition ?? '');
     const thenSteps = this.parseSteps(Array.isArray(cfg.then) ? cfg.then : []);
     const elseSteps = this.parseSteps(Array.isArray(cfg.else) ? cfg.else : []);
     return new If(condition, thenSteps, elseSteps.length > 0 ? elseSteps : null);
@@ -1335,7 +1292,7 @@ export class YAMLWorkflowParser {
         if (parsed) steps.push(parsed);
       }
     }
-    return new Parallel(steps, maxWorkers, onFailure);
+    return new Parallel(steps, maxWorkers, onFailure, this.stepTimeout({ timeout: cfg?.timeout ?? stepData.timeout }) ?? null);
   }
 
   /** Python: _parse_loop_step — supports agent / step / steps / include forms. */

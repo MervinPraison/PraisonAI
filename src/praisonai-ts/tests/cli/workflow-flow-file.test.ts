@@ -121,3 +121,39 @@ it('flow show and flow dot draw the steps of a file', async () => {
   expect(dot).toContain('[label="billing"]');
   expect(server.requests).toHaveLength(0);
 });
+
+it('runs steps that name only an agent', async () => {
+  const { failed, answer } = await run('agents:\n  sorter: { instructions: You classify requests }\n  payer: { instructions: You handle money }\nsteps:\n  - agent: sorter\n  - agent: payer\n', {}, 'My money');
+  expect(failed).toBeUndefined();
+  expect(Object.values<any>(answer.data.results).map(({ output }) => output)).toEqual(['billing', 'refunded']);
+  expect(server.requests[0].messages.at(-1).content).toBe('My money');
+});
+
+it('keeps to `condition` and `timeout` in a list of tasks', async () => {
+  const { failed, answer } = await run(`variables: { score: 5 }
+steps:
+  - { name: one, task: Do one, condition: score > 3 }
+  - { name: two, task: Do two, condition: false }
+  - { name: three, task: Do three, condition: one contains nothing }
+`);
+  expect(failed).toBeUndefined();
+  expect(Object.values<any>(answer.data.results).map(({ status }) => status)).toEqual(['completed', 'skipped', 'skipped']);
+  expect(server.requests).toHaveLength(1);
+
+  server.setScript([{ hang: true }]);
+  expect((await run('steps:\n  - { task: Do one, timeout: 0.1 }\n')).answer.error.message).toBe('1 of 1 step(s) failed: step 1: timed out after 0.1 s');
+});
+
+it('fills variables, earlier answers and the text after the file into a list of tasks', async () => {
+  const yaml = `variables: { name: Ada, order: { id: 7 } }
+steps:
+  - { name: one, task: "Greet {{name}} about {{ order.id }}, {{unknown}}" }
+  - { name: two, task: "Shorten {{one}} for {{name}}: {{input}}" }
+`;
+  const asked = () => server.requests.slice(-2).map(({ messages }) => messages.at(-1).content);
+  await run(yaml, {}, 'on {{name}}');
+  expect(asked()).toEqual(['Greet Ada about 7, {{unknown}}', 'other\n\nShorten other for Ada: on {{name}}']);
+  // Without a text, a variable called input takes its place, in conditions as well.
+  await run(yaml.replace('name: Ada', 'name: Ada, input: now').replace('}}" }\n  - { name: two', '}}", condition: "{{input}} == now" }\n  - { name: two'));
+  expect(asked()).toEqual(['Greet Ada about 7, {{unknown}}', 'other\n\nShorten other for Ada: now']);
+});

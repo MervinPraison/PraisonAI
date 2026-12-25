@@ -18,9 +18,8 @@ const PIECES_AT_ONCE = 100;
 export async function loadKnowledgeSources(input: ResolvedKnowledge): Promise<boolean> {
   const { store, sources, chunking } = input;
   const done = (input.loaded ??= new Set());
-  const fs = await import('fs');
-  const path = await import('path');
-  const hasFiles = typeof fs.statSync === 'function'; // an empty module in a browser, where a text still works
+  // No files in a web page (an empty module) and in React Native (no module): a text still works there.
+  const fs: Partial<typeof import('fs')> = await import('fs').catch(() => ({}));
   const base = store as KnowledgeBase | ConfiguredKnowledge;
   const chunker = chunking && new (await import('../../knowledge/chunking')).Chunking(chunking);
   const failures: Array<{ name?: string; error: unknown }> = [];
@@ -48,16 +47,17 @@ export async function loadKnowledgeSources(input: ResolvedKnowledge): Promise<bo
     await keep(name, text, folder);
   };
   for (const [i, source] of sources.entries()) {
+    if (sources.indexOf(source) < i) continue; // the same one again
     if (/^https?:\/\//i.test(source)) {
       await add(source, () => readUrlText(source));
       continue;
     }
-    const found = hasFiles ? fs.statSync(source, { throwIfNoEntry: false }) : undefined;
+    const found = fs.statSync?.(source, { throwIfNoEntry: false });
     if (found?.isFile()) {
       await add(source, () => readFileText(source));
     } else if (found) {
       const media: string[] = [];
-      const folder = path.resolve(source);
+      const folder = (await import('path')).resolve(source);
       const files = await listFiles(source, { skipHiddenDirs: true, skipDependencies: true });
       for (const file of files) {
         if (isMediaFile(file)) media.push(file);
@@ -73,7 +73,7 @@ export async function loadKnowledgeSources(input: ResolvedKnowledge): Promise<bo
     } else if (/\s/.test(source.trim()) && !/^[.~]{0,2}[\\/]|[\\/]$/.test(source) && !/^[a-z0-9]{1,5}$/.test(extensionOf(source))) {
       if (!done.has(`text ${i + 1}`)) await keep(`text ${i + 1}`, source); // Python takes a text as well
     } else {
-      await Logger.warn(hasFiles ? `Knowledge source not found: ${source}` : `Knowledge source not used, files cannot be read here: ${source}`);
+      await Logger.warn(fs.statSync ? `Knowledge source not found: ${source}` : `Knowledge source not used, files cannot be read here: ${source}`);
     }
   }
   if (failures.length > 0) {

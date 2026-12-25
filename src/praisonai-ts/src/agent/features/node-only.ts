@@ -20,6 +20,13 @@ export async function loadNodeOnly<T>(path: string): Promise<T> {
     }
   }
   if (!NOT_FOUND.test(failure!.message)) throw failure;
+  const onNode = typeof process !== 'undefined' && Boolean(process.versions?.node) && typeof document === 'undefined';
+  if (!onNode) {
+    throw new Error(
+      `praisonai/${path} needs Node.js, so it does not work in a web page or a phone app. ` +
+      'Use this feature in an agent on your server, and let the app call that server.',
+    );
+  }
   throw new Error(
     `praisonai/${path} needs Node, and its files are not in a bundle. On a server, keep praisonai out of the ` +
     `bundle (Next.js: serverExternalPackages; esbuild: --external:praisonai). ${failure!.message}`,

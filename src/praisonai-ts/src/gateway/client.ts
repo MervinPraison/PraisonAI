@@ -14,6 +14,7 @@
  */
 import { backoff, openWebSocket, pause } from '../bots/socket';
 import { setHidden } from '../utils/hidden';
+import { Logger } from '../utils/logger';
 import { randomUUID } from '../utils/uuid';
 
 export interface GatewayClientOptions {
@@ -24,10 +25,29 @@ export interface GatewayClientOptions {
   token?: string;
   /** Continue this session. */
   sessionId?: string;
+  /** `'viewer'` only watches the session `sessionId`, if the gateway lets others watch. */
+  role?: 'viewer';
+  /**
+   * A tool asks for approval, and this client's token may answer. Return true to allow it, false to
+   * refuse. Anything else, or an error, leaves the answer to other operators, until the time is up.
+   */
+  onApproval?: (request: GatewayApprovalRequest) => boolean | undefined | void | Promise<boolean | undefined | void>;
   /** Connect again after a dropped connection. Default: true. */
   reconnect?: boolean;
   /** Every frame the gateway sends, also those that belong to no request. */
   onFrame?: (frame: Record<string, any>) => void;
+}
+
+export interface GatewayApprovalRequest {
+  requestId: string;
+  toolName: string;
+  arguments: Record<string, unknown>;
+  agentName: string;
+  /** `low`, `medium`, `high` or `critical`. */
+  riskLevel: string;
+  sessionId?: string;
+  /** All of it in one sentence. */
+  prompt: string;
 }
 
 /** The gateway refused the connection, and trying again would not help. */
@@ -127,6 +147,21 @@ export class GatewayClient {
     }
   }
 
+  /** Answer a tool that asks for approval, when `onApproval` did not. */
+  approve(requestId: string, allow: boolean): void {
+    this.write({ type: 'server_reply', request_id: requestId, value: allow === true ? 'allow' : 'deny' });
+  }
+
+  private async onApproval(request: Record<string, any>): Promise<void> {
+    const { request_id: requestId, tool_name: toolName = '', agent_name: agentName = '', risk_level: riskLevel = 'medium', session_id: sessionId, prompt } = request;
+    try {
+      const allow = await this.options.onApproval?.({ requestId, toolName, agentName, riskLevel, sessionId, prompt, arguments: request.arguments ?? {} });
+      if (typeof allow === 'boolean') this.approve(requestId, allow);
+    } catch (error) {
+      void Logger.error('Gateway client: onApproval failed, so the request was not answered:', error);
+    }
+  }
+
   private write(frame: Record<string, unknown>): void {
     if (this.socket?.readyState === 1) this.socket.send(JSON.stringify(frame));
   }
@@ -137,7 +172,7 @@ export class GatewayClient {
   }
 
   private async open(signal: AbortSignal): Promise<void> {
-    const { url, token, agentId } = this.options;
+    const { url, token, agentId, role } = this.options;
     const target = new URL(url);
     // A browser cannot set headers on a WebSocket.
     if (token) target.searchParams.set('token', token);
@@ -147,6 +182,7 @@ export class GatewayClient {
       socket.onerror = () => undefined; // A close event always follows.
       socket.onopen = () => socket.send(JSON.stringify({
         type: 'hello', agent_id: agentId, protocol_min: 1, protocol_max: 1, capabilities: ['streaming'],
+        ...(role ? { role } : {}),
         ...(this.sessionId ? { session_id: this.sessionId, since: this.cursor } : {}),
       }));
       socket.onclose = (event: { code?: number }) => {
@@ -184,7 +220,7 @@ export class GatewayClient {
       try {
         return await this.open(signal);
       } catch (error) {
-        if (!(error instanceof GatewayConnectError)) continue;
+        if (!(error instanceof GatewayConnectError) || error.nextStep === 'wait_then_retry') continue;
         this.stopped = undefined;
         return this.failAll(error);
       }
@@ -200,8 +236,13 @@ export class GatewayClient {
       this.cursor = cursor;
     }
     this.options.onFrame?.(event);
+    if (event.type === 'server_request' && event.request?.kind === 'approval') void this.onApproval(event.request);
     // The first request that waits is the one the agent works on.
     if (event.type === 'token_stream') this.requests.values().next().value?.onToken?.(event.data.content);
+    if (event.type === 'error' && this.requests.has(event.request_id)) {
+      this.requests.get(event.request_id)!.reject(new Error(`The gateway refused the message: ${event.message}`));
+      this.requests.delete(event.request_id);
+    }
     if (event.type !== 'response' || event.status === 'accepted' || event.status === 'duplicate') return;
     const request = this.requests.get(event.request_id);
     if (!request) return;

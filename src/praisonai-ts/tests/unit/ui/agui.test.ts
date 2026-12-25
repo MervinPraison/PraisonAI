@@ -71,6 +71,18 @@ it('reports the tool calls of one round under one message, with results and A2UI
   expect(events.filter((e) => e.type === 'TEXT_MESSAGE_START')).toHaveLength(2);
 });
 
+it('takes keys out of the text of a tool error, not out of a result', async () => {
+  const address = 'https://w.example/?key=abc123456789';
+  const parameters = { type: 'object', properties: {} };
+  const failing = tool({ name: 'failing', description: 'f', parameters, execute: async () => { throw new Error(`refused ${address}`); } });
+  const working = tool({ name: 'working', description: 'w', parameters, execute: async () => address });
+  model.setScript([{ tools: [{ name: 'failing', args: {}, id: 'c1' }, { name: 'working', args: {}, id: 'c2' }] }, { text: 'Done.' }]);
+  await serve({ agent: newAgent({ tools: [failing, working] }) });
+  const results = (await run(input([user('hi')]))).filter((e) => e.type === 'TOOL_CALL_RESULT');
+  expect(results.find((e) => e.toolCallId === 'c1').content).toContain('refused https://w.example/?key=[REDACTED]');
+  expect(results.find((e) => e.toolCallId === 'c2').content).toBe(address);
+});
+
 it('takes the conversation from the frontend, without its instructions and half tool rounds', async () => {
   await serve();
   await run(input([

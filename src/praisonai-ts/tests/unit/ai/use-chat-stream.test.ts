@@ -91,6 +91,15 @@ describe('the useChat format', () => {
     expect(lastAssistantMessageIsCompleteWithToolCalls({ messages: [message!] })).toBe(false);
   });
 
+  it('takes keys out of the text of a tool error', async () => {
+    const chunks = await checked(toUIMessageStreamResponse(agent(
+      [{ tools: [{ name: 'weather', args: { city: 'Paris' } }] }, { text: 'Sorry.' }],
+      { tools: [weatherTool], toolFunctions: { weather: async () => { throw new Error('refused https://w.example/?key=abc123456789'); } } },
+    ).streamEvents('go')));
+    const { errorText } = chunks.find(chunk => chunk.type === 'tool-output-error')!;
+    expect(errorText).toContain('refused https://w.example/?key=[REDACTED]');
+  });
+
   it.each([true, false])('every chunk passes the schema (stream: %s)', async (stream) => {
     const chunks = await checked(toUIMessageStreamResponse(agent(askWeather, { ...withTools(), stream }).streamEvents('go')));
     expect(chunks[0]).toEqual({ type: 'start' });

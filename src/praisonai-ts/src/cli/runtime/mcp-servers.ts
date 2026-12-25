@@ -5,6 +5,7 @@ import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import type { MCPTool } from '../../tools/mcpSse';
 import { buildChildEnv } from '../../utils/child-env';
+import { setHidden, withoutKeys } from '../../utils/hidden';
 import { cliPath, readJson, updateJson } from './local-store';
 
 export interface SavedMcpServer {
@@ -12,6 +13,8 @@ export interface SavedMcpServer {
   /** A program, or the http(s) address of a remote server. */
   command: string;
   args?: string[];
+  /** Sent to a remote server with every request. Not enumerable in what is read here: they hold keys. */
+  headers?: Record<string, string>;
 }
 
 type Registry = Record<string, Omit<SavedMcpServer, 'name'>>;
@@ -21,15 +24,16 @@ const empty = (): Registry => Object.create(null);
 export const isRemote = ({ command }: Pick<SavedMcpServer, 'command'>) => /^https?:\/\//i.test(command);
 
 export const listMcpServers = (): SavedMcpServer[] =>
-  Object.entries(readJson(file(), empty())).map(([name, server]) => ({ name, ...server }));
+  Object.entries(readJson(file(), empty())).map(([name, { headers, ...server }]) =>
+    setHidden({ name, ...server }, headers ? { headers } : {}));
 
 export const findMcpServer = (name: string): SavedMcpServer | undefined =>
   listMcpServers().find((server) => server.name === name);
 
-export async function saveMcpServer({ name, command, args }: SavedMcpServer): Promise<void> {
+export async function saveMcpServer({ name, command, args, headers }: SavedMcpServer): Promise<void> {
   await updateJson(file(), empty(), (registry) => {
     // Not an assignment: a server may be called __proto__.
-    Object.defineProperty(registry, name, { value: { command, args }, enumerable: true, configurable: true, writable: true });
+    Object.defineProperty(registry, name, { value: { command, args, headers }, enumerable: true, configurable: true, writable: true });
   });
 }
 
@@ -63,12 +67,15 @@ export async function connectMcp(server: SavedMcpServer, transportName = 'auto')
     await client.connect(await transportTo(server, transportName));
   } catch (error) {
     await client.close().catch(() => undefined);
-    throw new Error(`MCP server ${server.name}: ${(error as Error).message}`);
+    throw connectionError(server, error);
   }
   return { client, close: () => client.close() };
 }
 
-async function transportTo({ command, args = [] }: SavedMcpServer, name: string): Promise<Transport> {
+const connectionError = ({ name, headers = {} }: SavedMcpServer, error: unknown) =>
+  new Error(`MCP server ${name}: ${withoutKeys((error as Error).message, headers)}`);
+
+async function transportTo({ command, args = [], headers = {} }: SavedMcpServer, name: string): Promise<Transport> {
   if (!isRemote({ command })) {
     const { StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js');
     // API keys of this shell stay here, except the names in PRAISONAI_SHELL_ENV_ALLOWLIST.
@@ -77,10 +84,10 @@ async function transportTo({ command, args = [] }: SavedMcpServer, name: string)
   const url = new URL(command);
   if (name === 'sse' || (name !== 'http-streaming' && url.pathname.endsWith('/sse'))) {
     const { SSEClientTransport } = await import('@modelcontextprotocol/sdk/client/sse.js');
-    return new SSEClientTransport(url);
+    return new SSEClientTransport(url, { requestInit: { headers } });
   }
   const { HTTPStreamingTransport } = await import('../../tools/mcpHttpStreaming');
-  return new HTTPStreamingTransport(url);
+  return new HTTPStreamingTransport(url, headers);
 }
 
 /** Connect to the server and load its tools. */
@@ -92,6 +99,6 @@ export async function openMcpTools(server: SavedMcpServer, transportName?: strin
     return { tools: tools.map((tool: any) => new MCPTool(tool, client)), close };
   } catch (error) {
     await close().catch(() => undefined);
-    throw new Error(`MCP server ${server.name}: ${(error as Error).message}`);
+    throw connectionError(server, error);
   }
 }

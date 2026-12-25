@@ -44,9 +44,28 @@ it('the examples call what an Agent has', async () => {
   const { Agent } = await import('../../../src');
   for (const id of ['code-execution', 'tavily', 'exa', 'superagent', 'valyu']) {
     const { example } = (await runCli('tools', 'example', id, '--json')).json.data;
+    expect(example).not.toContain('verify('); // the newest package has none
     const [, method] = /console\.log\(await agent\.(\w+)\('.*'\)\);/.exec(example)!;
     expect(typeof (Agent.prototype as any)[method]).toBe('function');
   }
+});
+
+it('test and doctor say which package or login is missing', async () => {
+  for (const name of ['VERCEL_OIDC_TOKEN', 'VERCEL_TOKEN', 'VERCEL_TEAM_ID', 'VERCEL_PROJECT_ID']) delete process.env[name];
+  Object.assign(process.env, { VALYU_API_KEY: 'k', FIRECRAWL_API_KEY: 'k' });
+  const test = async (id: string) => (await runCli('tools', 'test', id, '--json')).json.data;
+  const login = 'VERCEL_OIDC_TOKEN or VERCEL_TOKEN + VERCEL_TEAM_ID + VERCEL_PROJECT_ID';
+
+  expect(await test('valyu-web')).toMatchObject({ message: expect.stringContaining('Missing package'), missingEnv: [], install: 'npm install @valyu/ai-sdk' });
+
+  expect(await test('code-execution')).toMatchObject({ missingEnv: [login] });
+  const { tools } = (await runCli('tools', 'doctor', '--json')).json.data;
+  expect(tools.find(({ id }: any) => id === 'code-execution').missingEnv).toEqual([login]);
+  expect((await runCli('tools', 'info', 'code-execution')).out).toContain(login);
+  Object.assign(process.env, { VERCEL_TOKEN: 't', VERCEL_TEAM_ID: 't', VERCEL_PROJECT_ID: 'p' });
+  expect((await test('code-execution')).missingEnv ?? []).toEqual([]);
+
+  expect((await test('firecrawl-crawl')).message).toBe('Dry run completed successfully.'); // installed here
 });
 
 it('test --live gives a tool the arguments it takes, and prints only JSON with --json', async () => {

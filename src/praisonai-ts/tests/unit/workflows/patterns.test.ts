@@ -16,6 +16,7 @@ import {
   ifThen, whenValue,
   Loop, Repeat,
 } from '../../../src/workflows';
+import { Task as TeamTask } from '../../../src/agent/types';
 
 const step = (name: string, fn: (input: any, ctx: any) => any, extra: Partial<ConstructorParameters<typeof Task>[0]> = {}) =>
   new Task({ name, execute: fn, ...extra });
@@ -113,6 +114,46 @@ describe('evaluateWorkflowCondition (port of conditions/evaluator.py)', () => {
     expect(evaluateWorkflowCondition('{{previous_output}} contains done', {}, 'pending')).toBe(false);
   });
 
+  const values = { score: 80, text: '80', kind: 'bug', plan: 'pro', limit: 50, on_sale: true, off_sale: 'off', none: '', user: { age: 20 }, day: '2026-02-01', says: 'yes and x == 1' };
+  it.each<[string, boolean]>([
+    // Without braces: a name is a variable.
+    ['score == 80', true], ['score > 90', false], ['80 <= score', true], ['score > limit', true], ['user.age >= 18', true],
+    ['kind == bug', true], ['kind != bug', false], ['"bug" == kind', true], ['says contains yes', true], ['yes in says', true],
+    ["plan in ['pro', 'team']", true], ['on_sale', true], ['on_sale == true', true], ['off_sale', false], ['missing', false],
+    ['off', false], ['no', false], ['0', false], ['true', true], ['on', true], ['day >= 2026-01-15', true],
+    ['missing == null', true], ['kind == null', false], ['missing != bug', true], ['missing > 1', false],
+    // Quotes around a text do not count, and `===` compares the type too.
+    ['kind == "bug"', true], ['{{kind}} == "bug"', true], ["{{kind}} != 'bug'", false], ['"{{kind}}" == "bug"', true], ['{{says}} contains "yes"', true],
+    ['{{text}} == 80', true], ['text === 80', false], ['{{score}} === 80', true], ['{{none}} == ""', true],
+    // With braces: other words are text, and a value is never read as an operator.
+    ['bug == {{kind}}', true], ['{{kind}} == kind', false], ['{{says}}', true], ['{{off_sale}}', false], ['{{missing}} != bug', false],
+    ['{{says}} == yes and x == 1', true], ['{{day}} > a', false],
+  ])('%s is %s', (condition, expected) => {
+    expect(evaluateWorkflowCondition(condition, values)).toBe(expected);
+    expect(new TeamTask({ description: 'd', when: condition }).evaluateWhen(values)).toBe(expected);
+  });
+
+  it('reads the fields of the last answer', async () => {
+    for (const condition of ['{{previous_output.score}} > 80', 'previous_output.score > 80']) {
+      const flow = new AgentFlow({ name: 'fields', steps: [() => ({ score: 90 }), when(condition, [echo('a', 'A')], [echo('b', 'B')])] });
+      expect((await flow.run('x')).output).toBe('A');
+    }
+    expect(evaluateWorkflowCondition('{{previous_output.length}} == 4', {}, 'text')).toBe(true);
+  });
+
+  it('is quick with a long row of digits', () => {
+    const started = Date.now();
+    expect(evaluateWorkflowCondition('{{text}} == 1', { text: `${'1'.repeat(100_000)}x` })).toBe(false);
+    expect(Date.now() - started).toBeLessThan(1000);
+  });
+
+  it('says that two comparisons in one condition cannot be read', () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    for (const condition of ['score > 10 and kind == bug', '{{score}} > 10 && {{kind}} == bug']) expect(evaluateWorkflowCondition(condition, values)).toBe(false);
+    expect(warn.mock.calls.filter(([line]) => String(line).includes('one comparison only'))).toHaveLength(2);
+    warn.mockRestore();
+  });
+
   it('substituteWorkflowVariables resolves nested paths and leaves unknowns intact', () => {
     expect(substituteWorkflowVariables('{{item.title}}/{{n}}', { item: { title: 'T' }, n: 2 })).toBe('T/2');
     expect(substituteWorkflowVariables('{{previous_output}}|{{input}}', {}, 'prev', 'in')).toBe('prev|in');
@@ -121,6 +162,14 @@ describe('evaluateWorkflowCondition (port of conditions/evaluator.py)', () => {
 });
 
 describe('AgentFlow.run with If', () => {
+  it('reads a condition without braces as a step does', async () => {
+    const flow = new AgentFlow({
+      name: 'bare', variables: { score: 80 },
+      steps: [echo('draft', 'fine'), when('score == 80', [echo('a', 'A')], [echo('b', 'B')]), when('result == A', [echo('c', 'C')], [echo('d', 'D')])],
+    });
+    expect((await flow.run('x')).output).toBe('C');
+  });
+
   it('takes the then branch when the condition holds and the else branch otherwise', async () => {
     const build = (score: number) => new AgentFlow({
       name: 'if',

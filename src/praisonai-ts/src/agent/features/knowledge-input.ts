@@ -12,7 +12,7 @@ import type { ChunkingConfig } from '../../knowledge/chunking';
 import type { KnowledgeConfig } from '../../config';
 import type { BaseVectorStore } from '../../integrations/vector/base';
 import { Logger } from '../../utils/logger';
-import { notYetHonoured } from '../../utils/parity-notice';
+import { notYetHonoured, warnUnknownFields } from '../../utils/parity-notice';
 import { ConfiguredKnowledge, isVectorStore, needsConfiguredStore, STORE_SETTINGS } from './knowledge-store';
 
 /**
@@ -46,8 +46,20 @@ const STORE_KEYS = ['embeddingProvider', 'similarityThreshold', 'maxResults'];
 const UNUSED_KEYS = ['graphRag'];
 const CHUNK_KEYS = ['chunkingStrategy', 'chunkSize', 'chunkOverlap', 'chunker'];
 const CONFIG_KEYS = new Set([
-  ...STORE_KEYS, ...STORE_SETTINGS, ...UNUSED_KEYS, ...CHUNK_KEYS, 'sources', 'topK', 'retrievalK', 'retrievalThreshold',
+  ...STORE_KEYS, ...STORE_SETTINGS, ...UNUSED_KEYS, ...CHUNK_KEYS, 'sources', 'topK', 'retrievalK', 'retrievalThreshold', 'config',
 ]);
+
+/** The settings under their camelCase names. Python's names work as well: `vector_store` is `vectorStore`. */
+function namedSettings(knowledge: object): KnowledgeBaseConfig & KnowledgeConfig {
+  const settings: Record<string, unknown> = { ...knowledge };
+  for (const [key, value] of Object.entries(settings)) {
+    const name = key.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase());
+    if (name === key || !CONFIG_KEYS.has(name)) continue;
+    delete settings[key];
+    settings[name] ??= value;
+  }
+  return settings;
+}
 
 /** `chunker` wins over the single options, as in Python. Undefined when none is set. */
 function chunkingOf(config: KnowledgeBaseConfig & KnowledgeConfig): ChunkingConfig | undefined {
@@ -71,12 +83,13 @@ export function resolveKnowledgeInput(knowledge: unknown): ResolvedKnowledge | u
       return { store: knowledge as AgentKnowledgeStore, sources: [] };
     }
     if (isVectorStore(knowledge)) return { store: new ConfiguredKnowledge({ vectorStore: knowledge }), sources: [] };
-    const config = knowledge as KnowledgeBaseConfig & KnowledgeConfig;
+    const config = namedSettings(knowledge);
     const keys = Object.keys(config);
     const known = keys.length === 0
-      ? Object.getPrototypeOf(config) === Object.prototype
+      ? Object.getPrototypeOf(knowledge) === Object.prototype
       : keys.some((key) => CONFIG_KEYS.has(key));
     if (known && (config.sources === undefined || isPathList(config.sources))) {
+      warnUnknownFields('knowledge', { ...config }, [...CONFIG_KEYS]);
       const { graphRag } = config;
       if (keys.length === 1 && typeof graphRag?.search === 'function') return { store: graphRag, sources: [] };
       const unused = UNUSED_KEYS.filter((key) => (config as Record<string, unknown>)[key] !== undefined);

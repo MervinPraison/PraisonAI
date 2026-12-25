@@ -31,6 +31,8 @@ export const FIRECRAWL_METADATA: ToolMetadata = {
 };
 
 export interface FirecrawlScrapeConfig {
+  /** Default: the variable FIRECRAWL_API_KEY. */
+  apiKey?: string;
   formats?: ('markdown' | 'html' | 'rawHtml' | 'links' | 'screenshot')[];
   onlyMainContent?: boolean;
   includeTags?: string[];
@@ -39,6 +41,8 @@ export interface FirecrawlScrapeConfig {
 }
 
 export interface FirecrawlCrawlConfig {
+  /** Default: the variable FIRECRAWL_API_KEY. */
+  apiKey?: string;
   limit?: number;
   maxDepth?: number;
   includePaths?: string[];
@@ -59,6 +63,10 @@ export interface FirecrawlScrapeResult {
   content: string;
   markdown?: string;
   html?: string;
+  /** The page as it was sent, before Firecrawl cleaned it. */
+  rawHtml?: string;
+  /** Address of the picture. */
+  screenshot?: string;
   links?: string[];
   metadata?: Record<string, unknown>;
 }
@@ -75,6 +83,10 @@ export interface FirecrawlCrawlResult {
 interface FirecrawlDocument {
   markdown?: string;
   html?: string;
+  /** The page as it was sent, before Firecrawl cleaned it. */
+  rawHtml?: string;
+  /** Address of the picture. */
+  screenshot?: string;
   links?: string[];
   metadata?: Record<string, unknown>;
 }
@@ -88,9 +100,9 @@ interface FirecrawlClient {
 }
 
 /** A client for Firecrawl, or for the service of `metadata` that speaks its API at `apiUrl`. */
-async function firecrawlClient(metadata: ToolMetadata, apiUrl?: string): Promise<FirecrawlClient> {
+async function firecrawlClient(metadata: ToolMetadata, key?: string, apiUrl?: string): Promise<FirecrawlClient> {
   const [keyName] = metadata.requiredEnv;
-  const apiKey = process.env[keyName];
+  const apiKey = key || process.env[keyName];
   if (!apiKey) throw new MissingEnvVarError(metadata.id, keyName, metadata.docsSlug);
   let pkg: { default: unknown };
   try {
@@ -104,22 +116,24 @@ async function firecrawlClient(metadata: ToolMetadata, apiUrl?: string): Promise
 }
 
 export async function scrapePage(metadata: ToolMetadata, url: string, config: FirecrawlScrapeConfig = {}, apiUrl?: string): Promise<FirecrawlScrapeResult> {
-  const client = await firecrawlClient(metadata, apiUrl);
-  const page = client.scrape ? await client.scrape(url, config) : checked(await client.scrapeUrl(url, config));
-  const { markdown, html, links, metadata: about } = page;
-  return { content: markdown || '', markdown, html, links, metadata: about };
+  const { apiKey, ...options } = config;
+  const client = await firecrawlClient(metadata, apiKey, apiUrl);
+  const page = client.scrape ? await client.scrape(url, options) : checked(await client.scrapeUrl(url, options));
+  const { markdown, html, rawHtml, screenshot, links, metadata: about } = page;
+  return { content: markdown || '', markdown, html, rawHtml, screenshot, links, metadata: about };
 }
 
 export async function crawlSite(metadata: ToolMetadata, url: string, config: FirecrawlCrawlConfig = {}, apiUrl?: string): Promise<FirecrawlCrawlResult> {
-  const client = await firecrawlClient(metadata, apiUrl);
-  const { maxDepth, allowBackwardLinks, ...rest } = config;
+  const { apiKey, ...options } = config;
+  const client = await firecrawlClient(metadata, apiKey, apiUrl);
+  const { maxDepth, allowBackwardLinks, ...rest } = options;
   const job = client.crawl
     ? await client.crawl(url, {
       ...rest,
       ...(maxDepth !== undefined && { maxDiscoveryDepth: maxDepth }),
       ...(allowBackwardLinks !== undefined && { crawlEntireDomain: allowBackwardLinks }),
     })
-    : checked(await client.crawlUrl(url, config));
+    : checked(await client.crawlUrl(url, options));
   const pages = (job.data || []).map(({ markdown, metadata: about }) => ({
     url: String(about?.sourceURL ?? about?.url ?? ''),
     content: markdown || '',

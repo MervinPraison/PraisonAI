@@ -205,6 +205,33 @@ describe('an agent with knowledge', () => {
     expect((await agentWith({ vectorStore }).retrieve('refunds')).citations.map((c) => c.text)).toEqual(['Refunds take 5 days.']);
   });
 
+  it("takes Python's names of the settings, and names a setting that nothing reads", async () => {
+    const db = path.join(folder, 'k.db');
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const silent = process.env.PRAISONAI_PARITY_SILENT;
+    delete process.env.PRAISONAI_PARITY_SILENT;
+    try {
+      await agentWith({ sources: ['Refunds take 5 days.', 'Refunds need a receipt.'], vector_store: { provider: 'sqlite', config: { db_path: db } } }).retrieve('refunds');
+      expect(warn).not.toHaveBeenCalled();
+      const again = agentWith({ vector_store: { provider: 'sqlite', config: { db_path: db } }, retrieval_k: 1, vectorstore: 'qdrant' });
+      expect((await again.retrieve('refunds')).citations).toHaveLength(1);
+      expect(warn.mock.calls.flat()).toEqual([expect.stringMatching(/knowledge: nothing reads vectorstore\. Valid fields: .*vectorStore/)]);
+    } finally {
+      if (silent !== undefined) process.env.PRAISONAI_PARITY_SILENT = silent;
+      warn.mockRestore();
+    }
+  });
+
+  it.each([{}, { embeddingProvider }, { vectorStore: createMemoryVectorStore(), embeddingProvider }])('keeps a text once that is in the list twice (%#)', async (settings) => {
+    const sources = ['Refunds take 5 days.', 'Parking is free.', 'Refunds take 5 days.'];
+    const { citations } = await agentWith({ sources, ...settings }).retrieve('refunds');
+    expect(citations.filter((c) => c.text === 'Refunds take 5 days.')).toHaveLength(1);
+    const agent = agentWith({ sources, ...settings });
+    await agent.retrieve('refunds');
+    const store: any = agent.getKnowledge();
+    expect('size' in store ? store.size : (await (await store.open()).agetAll()).results.length).toBe(2);
+  });
+
   it('reranks what it found, and returns retrievalK texts', async () => {
     for (const [name, text] of [['b', 'refund'], ['c', 'refund for a car'], ['d', 'refund of parking takes days']]) fs.writeFileSync(path.join(folder, 'docs', name), text);
     const same = { embed: async () => [1], embedBatch: async (texts: string[]) => texts.map(() => [1]) };

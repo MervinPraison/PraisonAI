@@ -28,7 +28,7 @@ import { checkModelObject } from '../../../model-harness/guard';
 import { toJsonSchema, toToolParameters } from '../../../schema/to-json-schema';
 import { base64Bytes } from '../../../utils/base64';
 import { mapFinishReasonToProvider, toAISDKPrompt, toPraisonUsage } from './adapter';
-import type { AISDKModelObject } from './model-object-types';
+import type { AISDKModelObject, ModelObjectSettings } from './model-object-types';
 
 type Part = Record<string, any>;
 
@@ -38,8 +38,7 @@ export class AISDKModelProvider extends BaseProvider {
   /** What the model said up to each tool call, with the provider's own marks (signatures, item ids). */
   private readonly said = new WeakMap<object, Part[]>();
 
-  /** @param maxTokens - The token limit of calls that name none, if any. */
-  constructor(private readonly model: AISDKModelObject, private readonly maxTokens: () => number | undefined = () => undefined) {
+  constructor(private readonly model: AISDKModelObject, private readonly settings: ModelObjectSettings = {}) {
     super(model.modelId, { maxRetries: 2 });
     this.providerId = model.provider;
     this.v1 = model.specificationVersion === 'v1';
@@ -144,7 +143,7 @@ export class AISDKModelProvider extends BaseProvider {
   }
 
   private callOptions(options: GenerateTextOptions): Part {
-    const given = options.maxTokens ?? this.maxTokens();
+    const given = options.maxTokens ?? this.settings.maxTokens?.();
     const forced = options.toolChoice === 'required' || typeof options.toolChoice === 'object';
     const last = options.messages[options.messages.length - 1];
     const asked = last?.role === 'tool' && options.messages.filter((m) => m.tool_calls?.length).pop();
@@ -159,6 +158,7 @@ export class AISDKModelProvider extends BaseProvider {
       stopSequences: options.stop,
       seed: options.seed,
       abortSignal: options.signal,
+      headers: this.settings.headers?.(),
       ...(reasoning.providerOptions ? { [this.v1 ? 'providerMetadata' : 'providerOptions']: reasoning.providerOptions } : {}),
     };
     const toolChoice = toToolChoice(options.toolChoice);

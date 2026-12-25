@@ -213,6 +213,8 @@ class Loader {
     }
 
     this.addRules('workspace', workspace, '.praisonai');
+    // Python leaves these out, though it reads those of the other tools.
+    if (gitRoot && gitRoot !== workspace) this.addRules('gitroot', gitRoot, '.praisonai');
     for (const tool of TOOL_DIRS) {
       this.addRules(tool, workspace, tool, 50);
       if (gitRoot && gitRoot !== workspace) this.addRules(`gitroot${tool}`, gitRoot, tool);

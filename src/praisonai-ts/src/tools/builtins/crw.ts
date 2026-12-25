@@ -34,6 +34,8 @@ export const CRW_METADATA: ToolMetadata = {
 };
 
 export interface CrwScrapeConfig {
+  /** Default: the variable CRW_API_KEY. */
+  apiKey?: string;
   formats?: ('markdown' | 'html' | 'rawHtml' | 'links' | 'screenshot')[];
   onlyMainContent?: boolean;
   includeTags?: string[];
@@ -42,6 +44,8 @@ export interface CrwScrapeConfig {
 }
 
 export interface CrwCrawlConfig {
+  /** Default: the variable CRW_API_KEY. */
+  apiKey?: string;
   limit?: number;
   maxDepth?: number;
   includePaths?: string[];
@@ -62,6 +66,10 @@ export interface CrwScrapeResult {
   content: string;
   markdown?: string;
   html?: string;
+  /** The page as it was sent, before fastCRW cleaned it. */
+  rawHtml?: string;
+  /** Address of the picture. */
+  screenshot?: string;
   links?: string[];
   metadata?: Record<string, unknown>;
 }

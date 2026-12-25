@@ -161,19 +161,19 @@ export function isContextOverflow(error: any): boolean {
   return false;
 }
 
+/** Give a manager made without `maxTokens` the context window of the model, or the smallest one of several (Python: `get_model_limit`). */
+export async function followModel(manager: ContextManager | undefined, ...models: string[]): Promise<void> {
+  if (!manager?.followsModel) return;
+  const { getModelLimit } = await import('../../context/policy');
+  manager.useModelWindow(Math.min(...models.map(getModelLimit)), OUTPUT_RESERVE);
+}
+
 export class ConversationWindow {
   /** Where the sent part of a conversation begins, and the summary of what is before it. A replaced conversation is a new array. */
   private starts = new WeakMap<readonly unknown[], { from: number; summary?: string }>();
   /** Estimated size of the request the provider took after it refused a longer one. */
   private ceiling?: number;
   private toolSizes = new WeakMap<object, number>();
-
-  /** Give a manager made without `maxTokens` the context window of the model (Python: `get_model_limit`). */
-  async prepare(manager: ContextManager | undefined, model: string): Promise<void> {
-    if (!manager?.followsModel) return;
-    const { getModelLimit } = await import('../../context/policy');
-    manager.useModelWindow(getModelLimit(model), OUTPUT_RESERVE);
-  }
 
   /** Send the conversation from where earlier turns did, with their summary of what is before it. */
   resume(transcript: TurnTranscript): void {

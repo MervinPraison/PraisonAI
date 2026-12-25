@@ -31,7 +31,8 @@
  */
 
 import { randomUUID } from '../utils/uuid';
-import { chatInScope } from './loop-scope';
+import { createLoopContext } from './loop';
+import { chatInScope, isTeamTask } from './loop-scope';
 import type { WorkflowContext } from './index';
 import { timerDelay } from '../utils/timers';
 
@@ -114,16 +115,24 @@ export class Repeat<TStep = any> {
             prompt = prompt.replace(/\{\{previous\}\}/g, () => previousResult);
         }
 
+        const steps: any[] = Array.isArray(this.step) ? this.step : [this.step];
+        // A Task has its own text, so what changes from round to round is what it is given, as in a flow.
+        if (previousResult !== null && isTeamTask(steps[0])) prompt = previousResult;
+
         // Several steps: each is given what the one before it returned.
-        for (const step of Array.isArray(this.step) ? this.step : [this.step]) {
-            prompt = await this.executeOne(step, prompt, previousResult, context);
+        for (const step of steps) {
+            prompt = await this.executeOne(step, prompt, previousResult, input, context);
         }
         return prompt;
     }
 
-    private async executeOne(step: any, prompt: string, previousResult: string | null, context?: WorkflowContext): Promise<string> {
+    private async executeOne(step: any, prompt: string, previousResult: string | null, input: string, context?: WorkflowContext): Promise<string> {
         if (typeof step === 'function') {
             return await step(prompt, previousResult);
+        }
+
+        if (isTeamTask(step)) {
+            return (await import('./team-task-step')).runTeamTask(step, prompt, context ?? { ...createLoopContext(), metadata: { input } });
         }
 
         // If step has a chat method (Agent-like)

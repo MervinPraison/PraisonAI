@@ -5,11 +5,12 @@
  */
 
 import { loadGoogleProvider, loadOpenAIProvider, requireAISDK } from './load-ai-sdk';
+import { embed as embedWithSettings, embedMany as embedManyWithSettings, settingsOf, vendorOf } from '../embeddings';
 import { checkModelRequest } from '../model-harness/guard';
 
 export interface EmbedOptions {
-  /** Model to use (e.g., 'text-embedding-3-small', 'openai/text-embedding-3-large') */
-  model: string;
+  /** Model to use (e.g., 'text-embedding-3-small', 'mistral/mistral-embed'). Default: that of `setEmbeddingConfig()` */
+  model?: string;
   /** Text to embed */
   value: string;
   /** Maximum retries */
@@ -30,8 +31,8 @@ export interface EmbedResult {
 }
 
 export interface EmbedManyOptions {
-  /** Model to use */
-  model: string;
+  /** Model to use. Default: that of `setEmbeddingConfig()` */
+  model?: string;
   /** Texts to embed */
   values: string[];
   /** Maximum retries */
@@ -51,33 +52,19 @@ export interface EmbedManyResult {
   };
 }
 
-/**
- * Resolve model string to AI SDK embedding model instance
- */
-async function resolveEmbeddingModel(modelString: string) {
-  checkModelRequest(modelString);
-  let provider = 'openai';
-  let modelId = modelString;
-  
-  if (modelString.includes('/')) {
-    const parts = modelString.split('/');
-    provider = parts[0].toLowerCase();
-    modelId = parts.slice(1).join('/');
-  } else {
-    if (modelString.startsWith('text-embedding')) provider = 'openai';
-    else if (modelString.startsWith('voyage')) provider = 'anthropic';
-    else if (modelString.startsWith('embed-')) provider = 'cohere';
-  }
+const LOADERS: Record<string, () => Promise<any>> = { openai: loadOpenAIProvider, google: loadGoogleProvider };
 
+/**
+ * The AI SDK's model, for OpenAI and Google with the keys of the environment. Every other
+ * vendor, and one with a key, an address or a size of its own, is for `embed()` of the package.
+ */
+async function resolveEmbeddingModel(options: EmbedOptions | EmbedManyOptions): Promise<any> {
+  const settings = settingsOf({ ...options, headers: undefined });
+  const provider = vendorOf(settings) ?? 'openai';
+  if (!settings.model || !LOADERS[provider] || settings.apiKey || settings.baseUrl || settings.dimensions || settings.headers || settings.fetch) return undefined;
+  checkModelRequest(settings.model);
   try {
-    switch (provider) {
-      case 'openai':
-        return (await loadOpenAIProvider()).embedding(modelId);
-      case 'google':
-        return (await loadGoogleProvider()).embedding(modelId);
-      default:
-        return (await loadOpenAIProvider()).embedding(modelId);
-    }
+    return (await LOADERS[provider]()).embedding(settings.model.replace(/^[^/]*\//, ''));
   } catch (error: any) {
     throw new Error(`Failed to load embedding provider '${provider}': ${error.message}`);
   }
@@ -96,9 +83,14 @@ async function resolveEmbeddingModel(modelString: string) {
  * ```
  */
 export async function embed(options: EmbedOptions): Promise<EmbedResult> {
-  const sdk = await requireAISDK('aiEmbed');
+  const model = await resolveEmbeddingModel(options);
+  if (!model) {
+    const { value, ...rest } = options;
+    const { embedding, usage } = await embedWithSettings(value, rest);
+    return { embedding, usage: { tokens: usage?.tokens ?? 0 } };
+  }
 
-  const model = await resolveEmbeddingModel(options.model);
+  const sdk = await requireAISDK('aiEmbed');
 
   const result = await sdk.embed({
     model,
@@ -127,9 +119,14 @@ export async function embed(options: EmbedOptions): Promise<EmbedResult> {
  * ```
  */
 export async function embedMany(options: EmbedManyOptions): Promise<EmbedManyResult> {
-  const sdk = await requireAISDK('aiEmbedMany');
+  const model = await resolveEmbeddingModel(options);
+  if (!model) {
+    const { values, ...rest } = options;
+    const { embeddings, usage } = await embedManyWithSettings(values, rest);
+    return { embeddings, usage: usage ?? { tokens: 0 } };
+  }
 
-  const model = await resolveEmbeddingModel(options.model);
+  const sdk = await requireAISDK('aiEmbedMany');
 
   const result = await sdk.embedMany({
     model,

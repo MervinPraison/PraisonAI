@@ -3,6 +3,7 @@ import { randomUUID } from 'crypto';
 import { completeToolRounds } from '../agent/features/conversation-window';
 import { isSdkAgent } from '../agent/fork';
 import type { Answerer } from '../agent/served-events';
+import { redactText } from '../observability/redact';
 import { AgentSessions } from '../os/agent-sessions';
 import { errorText } from '../utils/web-server';
 import { a2uiMessagesOf, A2UI_MIME_TYPE } from './a2ui';
@@ -80,7 +81,8 @@ export class AGUIRuns {
             break;
           }
           case 'tool_result': {
-            yield { type: 'TOOL_CALL_RESULT', messageId: randomUUID(), toolCallId: event.callId, content: event.output, role: 'tool' };
+            const content = event.ok ? event.output : redactText(event.output);
+            yield { type: 'TOOL_CALL_RESULT', messageId: randomUUID(), toolCallId: event.callId, content, role: 'tool' };
             const messages = a2uiMessagesOf(event.output);
             if (messages) {
               const { surfaceId } = messages.find((message) => message.createSurface)?.createSurface ?? {};

@@ -263,6 +263,8 @@ export class ContextManager {
 
         this.items.push(item);
         this.usedTokens += tokens;
+        // The limit is not known yet. The next `add()` after that keeps to it.
+        if (this.followsModel) return item;
         this.enforceLimit();
         if (this.shouldCompact()) {
             this.compact();

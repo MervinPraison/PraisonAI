@@ -24,6 +24,7 @@ import type { BaseVectorStore } from '../integrations/vector/base';
 import { isVectorStore } from '../agent/features/knowledge-store';
 import type { KnowledgeAdapter } from './adapters';
 import { setHidden } from '../utils/hidden';
+import { embedderOptions } from '../embeddings';
 import {
   CorpusStats,
   FileTracker,
@@ -281,6 +282,12 @@ export class Knowledge implements KnowledgeStoreProtocol {
     const store = this._config?.vector_store;
     if (!store || (store.provider === undefined && !store.config)) return false;
     return store.provider !== 'memory' && store.provider !== 'in_memory';
+  }
+
+  /** Whether the settings name what ranks: a model, a provider or a reranker object. Without one, the words of the query do. */
+  get hasReranker(): boolean {
+    const { rerankerInstance, reranker } = this._config ?? {};
+    return Boolean(rerankerInstance || reranker?.provider || reranker?.config?.model);
   }
 
   /** The place that `vector_store` names, opened on first use; undefined without one. */
@@ -921,15 +928,9 @@ function vectorStoreBlock(value: VectorStoreSetting | null | undefined): VectorS
   return { provider, config: config || Object.keys(flat).length > 0 ? { ...flat, ...config } : undefined };
 }
 
-/** The embedding provider that a Python `embedder` block names. */
-function embedderFrom(embedder: Record<string, any>): EmbeddingProvider {
-  const settings = embedder.config ?? {};
-  const options = {
-    provider: embedder.provider, model: settings.model,
-    apiKey: settings.api_key ?? settings.apiKey, dimensions: settings.embedding_dims,
-    baseUrl: settings.base_url ?? settings.baseUrl ?? settings.openai_base_url ?? settings.ollama_base_url ?? settings.api_base
-      ?? (embedder.provider === 'ollama' ? 'http://localhost:11434/v1' : undefined),
-  };
+/** The embedding provider that a Python `embedder` block names, over the settings of `setEmbeddingConfig()`. */
+function embedderFrom(embedder: Record<string, any> | string): EmbeddingProvider {
+  const options = embedderOptions(embedder);
   let loaded: Promise<EmbeddingProvider> | undefined;
   const provider = () => (loaded ??= import('../llm/embeddings').then((llm) => llm.createEmbeddingProvider(options)));
   return {

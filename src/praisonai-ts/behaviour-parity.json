@@ -2,11 +2,6 @@
   "partial": [
     {
       "file": "src/praisonai-ts/src/agent/simple.ts",
-      "option": "attribution",
-      "surface": "Agent"
-    },
-    {
-      "file": "src/praisonai-ts/src/agent/simple.ts",
       "option": "context",
       "surface": "Agent"
     },
@@ -73,11 +68,6 @@
     {
       "file": "src/praisonai-ts/src/llm/providers/reasoning.ts",
       "option": "reasoningEffort",
-      "surface": "Agent"
-    },
-    {
-      "file": "src/praisonai-ts/src/agent/simple.ts",
-      "option": "web",
       "surface": "Agent"
     },
     {

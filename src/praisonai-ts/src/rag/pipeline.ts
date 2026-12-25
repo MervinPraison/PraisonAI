@@ -37,7 +37,7 @@ export interface RAGOptions {
   /** Default: `config.model`, else the SDK's default model. */
   llm?: RAGModel;
   config?: Partial<RAGConfig>;
-  /** Used when `config.rerank` is on. Default: by the words of the question. */
+  /** Used when `config.rerank` is on. Default: that of the `Knowledge`, else by the words of the question. */
   reranker?: BaseReranker;
   contextBuilder?: { build(results: RetrievedText[], maxTokens: number): string };
   citationFormatter?: { format(results: RetrievedText[]): Citation[] };
@@ -46,7 +46,7 @@ export interface RAGOptions {
 /** Options of one call. They change nothing for the next one. */
 export interface RAGQueryOptions {
   topK?: number;
-  /** True: also rank here what was found. False: no ranking, not even by a `Knowledge` that does it by default. */
+  /** True: rank what was found, with the reranker of the `Knowledge` if it has one, and keep `rerankTopK` texts. False: no ranking, not even by a `Knowledge` that does it by default. */
   rerank?: boolean;
   maxContextTokens?: number;
   /** Only texts whose metadata has these values. */
@@ -169,7 +169,7 @@ export class RAG {
     const started = Date.now();
     const topK = options.topK ?? this.config.topK;
     const maxContextTokens = options.maxContextTokens ?? this.config.maxContextTokens;
-    const results = await this.search(question, topK, options);
+    const { results, reranked } = await this.search(question, topK, options);
     const { context, used } = this.contextBuilder
       ? { context: this.contextBuilder.build(results, maxContextTokens), used: results }
       : fit(results, maxContextTokens);
@@ -181,7 +181,7 @@ export class RAG {
         num_results: results.length,
         num_citations: citations.length,
         retrieval_strategy: this.config.retrievalStrategy,
-        reranked: options.rerank ?? this.config.rerank,
+        reranked,
         top_k: topK,
       },
     });
@@ -222,19 +222,23 @@ export class RAG {
 
   // ----------------------------------------------------------------- searching
 
-  private async search(question: string, topK: number, options: RAGQueryOptions): Promise<RetrievedText[]> {
+  private async search(question: string, topK: number, options: RAGQueryOptions): Promise<{ results: RetrievedText[]; reranked: boolean }> {
     const rerank = options.rerank ?? this.config.rerank;
-    const wanted = rerank ? topK * 4 : topK; // a reranker needs something to choose from
     const scope = { user_id: options.userId, agent_id: options.agentId, run_id: options.runId, ...options.filters };
     const conditions = Object.entries(scope).filter(([, value]) => value !== undefined && value !== null);
 
     const store = this.knowledge instanceof ConfiguredKnowledge ? await this.knowledge.open() : this.knowledge;
+    // A `Knowledge` with its own reranker ranks, unless this RAG was given one. Ranking twice would lose the first order.
+    const ranksItself = rerank && !this.reranker && store.hasReranker === true;
+    const wanted = rerank && !ranksItself ? topK * 4 : topK; // a reranker needs something to choose from; `Knowledge` sees to that itself
     let found: any;
+    let reranked = rerank;
     if (typeof store.agetAll === 'function') { // Knowledge applies the scope and the filters itself
       const { userId, agentId, runId, filters } = options;
-      // Its own ranking stays as it is set up, unless this call wants none.
-      const own = options.rerank === false ? { rerank: false } : {};
+      // Its own ranking stays as it is set up, unless this call wants none or it is done here.
+      const own = rerank ? { rerank: ranksItself } : options.rerank === false ? { rerank: false } : {};
       found = await store.search(question, { limit: wanted, userId, agentId, runId, filters, ...own });
+      reranked = options.rerank ?? (rerank || Boolean(store.config?.reranker?.default_rerank));
     } else {
       const limit = conditions.length === 0 ? wanted : store instanceof KnowledgeBase ? Math.max(store.size, 1) : wanted * 4;
       found = await store.search(question, limit);
@@ -244,7 +248,8 @@ export class RAG {
       .filter(({ metadata }) => conditions.every(([key, value]) => metadata[key] === value))
       .filter(({ score }) => this.config.minScore <= 0 || score >= this.config.minScore)
       .slice(0, wanted);
-    return (rerank ? await this.reranked(question, results) : results).slice(0, topK);
+    if (ranksItself) return { results: results.slice(0, this.config.rerankTopK), reranked };
+    return { results: (rerank ? await this.reranked(question, results) : results).slice(0, topK), reranked };
   }
 
   private async reranked(question: string, results: RetrievedText[]): Promise<RetrievedText[]> {
