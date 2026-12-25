@@ -162,6 +162,31 @@ describe('evaluateWorkflowCondition (port of conditions/evaluator.py)', () => {
     warn.mockRestore();
   });
 
+  it.each([
+    'not {{flag}}', '!{{flag}}', '{{off}} and {{flag}}', '{{off}} or {{flag}}', '{{flag}} && {{flag}}', '{{score}} is not {{off}}', '({{flag}})',
+    '{{score}} > 80 and {{flag}}', '{{score}} > 80 and flag', '({{score}} > 80)', '({{score}} > 80) or {{off}}', 'not {{score}} < 80', '!({{kind}} == x)',
+    '{{kind}} != x and {{off}}', '{{kind}} != "x" && !{{flag}}', '{{off}} and {{kind}} != x', '{{kind}} == bug or {{off}}', '"a" not in {{kind}}',
+    'flag and off', '!off', '(flag)', 'score > 80 and flag', 'kind != x and off', 'off and kind != x', 'not kind != bug', '(kind != x)',
+  ])('says that %s cannot be read, and takes it as false', (condition) => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    expect(evaluateWorkflowCondition(condition, { flag: true, off: false, score: 90, kind: 'bug' })).toBe(false);
+    expect(warn.mock.calls.flat().join()).toContain(`'${condition}' cannot be read`);
+    warn.mockRestore();
+  });
+
+  it.each([
+    ['{{title}} == rock and roll', true], ['title == rock and roll', true], ['{{title}} contains and roll', true], ['rock and roll in {{title}}', true],
+    ['{{title}} == "rock and {{part}}"', true], ['"{{first}} and {{part}}" in {{title}}', true], ['{{state}} == not found', true], ['state != not found', false],
+    ['{{note}} contains (draft)', true], [':( in {{note}}', true], ['(draft) in {{note}}', true], ['{{first}} {{part}}', true], ['{{plan or not}} == a', true],
+    ['plan or not == a', true], ['plan or not', true], ['"{{title}}"', true], ['{{nothing}}{{first}}', true],
+  ])('reads words such as `and` in a text or a name: %s is %s', (condition, expected) => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const values = { title: 'rock and roll', part: 'roll', first: 'rock', state: 'not found', note: 'a (draft) :(', 'plan or not': 'a' };
+    expect(evaluateWorkflowCondition(condition, values)).toBe(expected);
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
   it('substituteWorkflowVariables resolves nested paths and leaves unknowns intact', () => {
     expect(substituteWorkflowVariables('{{item.title}}/{{n}}', { item: { title: 'T' }, n: 2 })).toBe('T/2');
     expect(substituteWorkflowVariables('{{previous_output}}|{{input}}', {}, 'prev', 'in')).toBe('prev|in');
