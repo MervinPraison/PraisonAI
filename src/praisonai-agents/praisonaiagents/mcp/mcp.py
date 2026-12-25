@@ -745,7 +745,7 @@ class MCP:
                 auth_token=auth_token,
                 options=kwargs
             )
-            self._tools = self._apply_tool_filters(list(self.websocket_client.tools))
+            self._tools = self._own_remote_tools(self.websocket_client.tools)
             self.is_sse = False
             self.is_http_stream = False
             self.is_websocket = True
@@ -764,7 +764,7 @@ class MCP:
                 # Legacy SSE URL - use SSE transport for backward compatibility
                 from .mcp_sse import SSEMCPClient
                 self.sse_client = SSEMCPClient(command_or_string, debug=debug, timeout=timeout)
-                self._tools = self._apply_tool_filters(list(self.sse_client.tools))
+                self._tools = self._own_remote_tools(self.sse_client.tools)
                 self.is_sse = True
                 self.is_http_stream = False
                 self.is_npx = False
@@ -801,7 +801,7 @@ class MCP:
                     timeout=timeout,
                     options=transport_options
                 )
-                self._tools = self._apply_tool_filters(list(self.http_stream_client.tools))
+                self._tools = self._own_remote_tools(self.http_stream_client.tools)
                 self.is_sse = False
                 self.is_http_stream = True
                 self.is_npx = False
@@ -1180,6 +1180,17 @@ class MCP:
             except (AttributeError, TypeError):
                 pass
         return tools
+
+    def _own_remote_tools(self, tools: Iterable[Any]) -> List[Any]:
+        """The permitted tools of a remote client.
+
+        Each tool keeps this object alive. Without that the connection closes as
+        soon as a caller keeps only the tools, as in ``tools=[*MCP(url)]``.
+        """
+        tools = list(tools)
+        for tool in tools:
+            tool._mcp = self
+        return self._apply_tool_filters(tools)
 
     def _apply_tool_filters(self, raw_tools: List[Any]) -> List[Any]:
         """
