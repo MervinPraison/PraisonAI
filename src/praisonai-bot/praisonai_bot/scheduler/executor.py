@@ -1631,8 +1631,11 @@ class ScheduledAgentExecutor:
         original = getattr(agent, "tools", None)
         if not original:
             return None
-        filtered = self._run_policy.filter_tools(list(original))
-        if len(filtered) == len(original):
+        # A lone tool, such as ``tools=MCP(...)``, counts as a list of one.
+        tools = list(original) if isinstance(original, (list, tuple, set, frozenset)) else [original]
+        filtered = self._run_policy.filter_tools(tools)
+        # An MCP server that keeps some of its tools is replaced, not removed.
+        if len(filtered) == len(tools) and all(a is b for a, b in zip(filtered, tools)):
             return None
         try:
             agent.tools = filtered

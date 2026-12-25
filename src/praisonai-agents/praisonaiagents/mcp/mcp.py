@@ -1397,6 +1397,14 @@ class MCP:
 
         return self
 
+    def limited_to(self, keep: Callable[[Any], bool]) -> "MCP":
+        """This server with only the tools for which ``keep(tool)`` is true.
+
+        The result shares the connection and does not close it. Tools the
+        server adds later are not part of it.
+        """
+        return _LimitedMCP(self, keep)
+
     def get_tools(self) -> List[Callable]:
         """
         Get the list of tool functions from this MCP instance.
@@ -1722,3 +1730,29 @@ class MCP:
             self._shutdown(from_finalizer=True)
         except Exception:
             pass  # Best effort cleanup in __del__
+
+
+class _LimitedMCP(MCP):
+    """Some of the tools of an MCP server, see :meth:`MCP.limited_to`."""
+
+    # Made for one turn, so a schema cache must not keep it by its id.
+    _schema_override = staticmethod(lambda schema: schema)
+
+    def __init__(self, server: MCP, keep: Callable[[Any], bool]):
+        self._tools = [tool for tool in server if keep(tool)]
+        self._own_names = {getattr(t, "__original_name__", getattr(t, "__name__", None)) for t in self._tools}
+        self._limited_from = server.__dict__.get("_limited_from", server)
+
+    def __getattr__(self, name):
+        if "_limited_from" not in self.__dict__:
+            raise AttributeError(name)
+        return getattr(self._limited_from, name)
+
+    def _tool_permitted(self, name: str) -> bool:
+        return name in self._own_names and self._limited_from._tool_permitted(name)
+
+    def _live_stdio_runner(self, fallback=None):
+        return self._limited_from._live_stdio_runner(fallback)
+
+    def _shutdown(self, *, from_finalizer: bool) -> None:
+        """The connection belongs to the server itself."""

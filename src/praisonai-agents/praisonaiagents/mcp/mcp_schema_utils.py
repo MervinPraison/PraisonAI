@@ -327,8 +327,8 @@ class RemoteMCPTool:
 
     @classmethod
     def from_listed(cls, tool: Any, session: Any, timeout: int, **extra: Any):
-        """Wrap one entry of the server's tool list."""
-        return cls(
+        """Wrap one entry of the server's tool list, with the hints the server gave for it."""
+        wrapped = cls(
             name=tool.name,
             description=tool.description if hasattr(tool, 'description') else f"Call the {tool.name} tool",
             session=session,
@@ -336,6 +336,8 @@ class RemoteMCPTool:
             timeout=timeout,
             **extra,
         )
+        wrapped.annotations = getattr(tool, 'annotations', None)
+        return wrapped
 
     def __call__(self, **kwargs):
         """Synchronous wrapper for the async call."""

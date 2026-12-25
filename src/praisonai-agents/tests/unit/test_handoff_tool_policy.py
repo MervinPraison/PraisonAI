@@ -177,7 +177,7 @@ class TestHandoffSourceRules:
             approval={"permissions": {"write_a": "deny"}},
         )
         advertised = target._format_tools_for_completion(effective)
-        assert [t["function"]["name"] for t in advertised] == ["srv_read_a", "srv_write_a"]
+        assert [t["function"]["name"] for t in advertised] == ["srv_read_a"]
 
         scope = target._enter_turn_tool_scope(effective)
         try:
