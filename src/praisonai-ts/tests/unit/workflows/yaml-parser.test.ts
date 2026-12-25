@@ -250,6 +250,9 @@ describe('createWorkflowFromYAML', () => {
     ['score !== 90', 'skipped'],
     ['missing == null', 'completed'],
     ['missing == 90', 'skipped'],
+    ['true', 'completed'],
+    ['off', 'skipped'],
+    ['"{{score}} >= 90"', 'completed'],
   ])('should run a step conditioned on "%s" as %s when score is 90', async (condition, status) => {
     const definition = parseYAMLWorkflow(`
 name: conditional
@@ -271,10 +274,10 @@ steps:
   it('says that a condition cannot be read', async () => {
     const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
     const { workflow } = createWorkflowFromYAML(
-      parseYAMLWorkflow('name: c\nsteps:\n  - name: a\n    type: tool\n    tool: t\n    condition: text contains tea\n'), {}, { t: () => 1 });
+      parseYAMLWorkflow('name: c\nsteps:\n  - name: a\n    type: tool\n    tool: t\n    condition: text is tea\n'), {}, { t: () => 1 });
     const { results } = await workflow.run('x', { variables: { text: 'tea' } });
     expect(results[0].status).toBe('skipped');
-    expect(JSON.stringify(warn.mock.calls)).toContain("Condition 'text contains tea' cannot be read");
+    expect(JSON.stringify(warn.mock.calls)).toContain("Condition 'text is tea' cannot be read");
     warn.mockRestore();
   });
 

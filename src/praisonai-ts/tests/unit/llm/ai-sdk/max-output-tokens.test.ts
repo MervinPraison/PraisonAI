@@ -34,7 +34,7 @@ jest.mock('ai', () => ({
 }));
 
 // generate-object.ts resolves a model string through the provider package.
-jest.mock('@ai-sdk/openai', () => ({ openai: (id: string) => ({ id }) }), { virtual: true });
+jest.mock('@ai-sdk/openai', () => ({ openai: (id: string) => ({ id }) }));
 
 import { AISDKBackend } from '../../../../src/llm/providers/ai-sdk/backend';
 import { SAFE_DEFAULTS } from '../../../../src/llm/providers/ai-sdk/types';

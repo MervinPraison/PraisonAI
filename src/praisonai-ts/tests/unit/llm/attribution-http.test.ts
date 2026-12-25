@@ -1,7 +1,10 @@
 /** The ids of an agent reach a gateway as headers, and only when that is asked for. */
 import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
+import { forkAgent } from '../../../src/agent/fork';
 import { Agent, type SimpleAgentConfig } from '../../../src/agent/simple';
 import { resolveBackend } from '../../../src/llm/backend-resolver';
+import { ScriptedModel } from '../../../src/testing';
+import { resetParityNotices } from '../../../src/utils/parity-notice';
 
 let server: ModelServer;
 beforeAll(async () => { server = await startModelServer(() => ({ text: 'hello' })); });
@@ -46,5 +49,30 @@ describe.each(models)('%s (%s)', (llm, backend, url) => {
       await new Agent(config).chat('hi');
       expect(idsSent()).toEqual([['Zo%C3%AB', 'r', 's'], [undefined, undefined, undefined]]);
     });
+
+    it('a copy of an agent sends its own ids', async () => {
+      const agent = new Agent({ name: 'A', instructions: 'x', llm, apiKey: 'k', baseURL: url(), attribution: true, runId: 'r', sessionId: 's', autoPersist: false, autoRestore: false, stream: false, verbose: false });
+      await agent.chat('hi');
+      const copy = forkAgent(agent, 'other');
+      await copy.chat('hi');
+      await agent.chat('hi');
+      expect(idsSent()).toEqual([['A', 'r', 's'], ['A', copy.runId, 'other'], ['A', 'r', 's']]);
+      expect(server.requests[1].headers.authorization).toBe(server.requests[0].headers.authorization);
+    });
   });
+});
+
+it('says that a model object with requests of its own does not send them', () => {
+  const silent = process.env.PRAISONAI_PARITY_SILENT;
+  delete process.env.PRAISONAI_PARITY_SILENT;
+  const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+  try {
+    resetParityNotices();
+    const llm = new ScriptedModel(['hello']);
+    new Agent({ instructions: 'x', llm, attribution: true, verbose: false });
+    expect(warn.mock.calls).toEqual([[expect.stringMatching(/option "attribution" has no effect here\. This model object makes its own requests/)]]);
+  } finally {
+    warn.mockRestore();
+    if (silent !== undefined) process.env.PRAISONAI_PARITY_SILENT = silent;
+  }
 });

@@ -9,6 +9,9 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { embed, embedMany } from '../../../src/llm/embeddings';
 import * as root from '../../../src';
+import { ConfiguredKnowledge } from '../../../src/agent/features/knowledge-store';
+import { ChromaMemory } from '../../../src/memory/adapters';
+import { startChromaServer } from '../../helpers/chroma-server';
 
 interface Server { url: string; requests: Array<http.IncomingMessage & { body?: any }>; status: number; close: () => Promise<unknown> }
 
@@ -163,5 +166,50 @@ describe('embedding apiKey and baseUrl', () => {
   it('an unknown prefix with a baseUrl is an OpenAI-compatible server', async () => {
     expect((await embed('a', { model: 'my-server/bge-m3', ...given() })).embedding).toEqual([1, 2]);
     expect(named.requests[0].headers.authorization).toBe('Bearer my-key');
+  });
+
+  const sizes = () => named.requests.map((r) => [r.headers.authorization, r.body.model, r.body.dimensions]);
+
+  it.each(['baseUrl', 'baseURL', 'base_url', 'apiBase', 'api_base'])('the address may be called %s', async (name) => {
+    const where: Record<string, any> = { [name]: named.url, api_key: 'my-key' };
+    await root.embed('a', where);
+    await root.embedMany(['a'], where);
+    await new root.EmbeddingAgent({ verbose: false, baseUrl: fromEnv.url }).embed('a', where);
+    await new ConfiguredKnowledge({ embedderConfig: { ...where, model: 'm', dimensions: 2 } }).addSource('s', ['text']);
+    expect(sizes()).toEqual([...Array(3).fill(['Bearer my-key', 'text-embedding-3-small', undefined]), ['Bearer my-key', 'm', 2]]);
+    expect(fromEnv.requests).toHaveLength(0);
+  });
+
+  it('names a setting of embedderConfig that nothing reads', async () => {
+    const silent = process.env.PRAISONAI_PARITY_SILENT;
+    delete process.env.PRAISONAI_PARITY_SILENT;
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await new ConfiguredKnowledge({ embedderConfig: { ...given(), dimension: 2, embedding_dims: 2 } }).addSource('s', ['text']);
+    expect(warn.mock.calls.flat().join()).toMatch(/embedder config: nothing reads dimension\./);
+    warn.mockRestore();
+    if (silent !== undefined) process.env.PRAISONAI_PARITY_SILENT = silent;
+  });
+
+  it('setEmbeddingConfig() is for memory, knowledge and createEmbeddingProvider() too', async () => {
+    const chroma = await startChromaServer();
+    root.setEmbeddingConfig({ ...given(), model: 'shared', dimensions: 2 });
+    try {
+      await root.createEmbeddingProvider().embed('a');
+      await root.createEmbeddingProvider({ model: 'own' }).embedBatch(['a']);
+      await new root.Knowledge({ embedder: { provider: 'openai' } }).add('text');
+      const memory = new ChromaMemory({ port: chroma.port });
+      await memory.add('text');
+      expect(memory.embeddingModel).toBe('shared');
+      expect((await memory.store.describeIndex('memory_store')).dimension).toBe(2);
+      await new ChromaMemory({ port: chroma.port, embedder: { provider: 'mistral', config: { model: 'm', api_base: named.url } } as any }).add('text');
+      expect(sizes()).toEqual([
+        ['Bearer my-key', 'shared', 2], ['Bearer my-key', 'own', 2], ['Bearer my-key', 'shared', 2], ['Bearer my-key', 'shared', 2],
+        ['Bearer not-needed', 'm', undefined],
+      ]);
+      expect(fromEnv.requests).toHaveLength(0);
+    } finally {
+      root.setEmbeddingConfig({ apiKey: undefined, baseUrl: undefined, model: undefined, dimensions: undefined });
+      await chroma.close();
+    }
   });
 });

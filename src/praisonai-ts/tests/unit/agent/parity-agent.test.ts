@@ -402,8 +402,14 @@ describe('Agent.__init__ parity: wired options', () => {
     expect(await withWeb({ provider: 'perplexity' })).toContain('perplexitySearch');
     // Control: nothing is registered before the first turn.
     expect(names(new Agent({ instructions: 'x', web: true, ...quiet }))).toEqual([]);
-    await withWeb('bogus');
-    expect(unhonouredOptions()).toContain('Agent.web');
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      expect(await withWeb('bogus')).toEqual([]);
+      expect(warn.mock.calls.flat().join()).toMatch(/unknown web search provider "bogus".*Available: tavily, .*brave/);
+    } finally {
+      warn.mockRestore();
+    }
+    expect(unhonouredOptions()).not.toContain('Agent.web');
   });
 
   it('skills: a skill directory is listed in the system prompt, and its text is read on demand', async () => {

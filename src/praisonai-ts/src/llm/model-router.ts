@@ -59,7 +59,7 @@ export const DEFAULT_MODEL_PROFILES: readonly ModelProfile[] = [
   { name: 'gpt-4o-mini', provider: 'openai', complexityRange: [SIMPLE, MODERATE], costPer1kTokens: 0.000375, strengths: ['speed', 'cost-effective', 'basic-reasoning'], capabilities: TOOLS, contextWindow: 128000 },
   { name: 'gemini/gemini-3.5-flash-lite', provider: 'google', complexityRange: [SIMPLE, MODERATE], costPer1kTokens: 0.0014, strengths: ['speed', 'cost-effective', 'multimodal'], capabilities: VISION, contextWindow: 1048576 },
   { name: 'claude-haiku-4-5-20251001', provider: 'anthropic', complexityRange: [SIMPLE, MODERATE], costPer1kTokens: 0.003, strengths: ['speed', 'instruction-following'], capabilities: TOOLS, contextWindow: 200000 },
-  // Python has gpt-6.2-sol here, which takes tools only through the Responses API.
+  { name: 'gpt-6.2-sol', provider: 'openai', complexityRange: [MODERATE, COMPLEX], costPer1kTokens: 0.006, strengths: ['reasoning', 'code-generation', 'general-purpose'], capabilities: VISION, contextWindow: 1050000 },
   { name: 'gpt-6-sol', provider: 'openai', complexityRange: [MODERATE, COMPLEX], costPer1kTokens: 0.006, strengths: ['reasoning', 'code-generation', 'general-purpose'], capabilities: VISION, contextWindow: 1050000 },
   // OpenAI switches off gpt-4o and gpt-4o-mini on 14 January 2027.
   { name: 'gpt-4o', provider: 'openai', complexityRange: [MODERATE, COMPLEX], costPer1kTokens: 0.00625, strengths: ['reasoning', 'code-generation', 'general-purpose'], capabilities: VISION, contextWindow: 128000 },

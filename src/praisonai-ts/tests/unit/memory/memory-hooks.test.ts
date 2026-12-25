@@ -1,5 +1,5 @@
 /** The hooks of a `Memory`, by themselves and in an agent. */
-import { Agent, Memory, MemoryHooks, createLoggingHooks } from '../../../src';
+import { Agent, Memory, MemoryHooks, createEncryptionHooks, createLoggingHooks } from '../../../src';
 import { mockModel } from '../../../src/testing';
 import { Logger } from '../../../src/utils/logger';
 
@@ -52,6 +52,18 @@ describe('Memory with hooks', () => {
     expect((await memory.retrieve(id))?.content).toBe('green tea!');
     expect(await memory.remove(id)).toBe(false);
     expect(memory.size).toBe(2);
+  });
+
+  it.each([false, true])('decrypts what retrieve() and search() give back, and keeps it encrypted (async: %s)', async (later) => {
+    const encrypt = (text: string) => `saved ${Buffer.from(text).toString('base64')}`;
+    const decrypt = (saved: string) => Buffer.from(saved.slice('saved '.length), 'base64').toString();
+    const memory = new Memory({ hooks: later ? createEncryptionHooks(async (text) => encrypt(text), async (saved) => decrypt(saved)) : createEncryptionHooks(encrypt, decrypt) });
+    const { id } = await memory.add('1 Main Street', 'user', { source: 'chat' });
+    const [hit] = await memory.search('saved');
+    expect(hit.entry).toMatchObject({ id, content: '1 Main Street', metadata: { source: 'chat' } });
+    expect(hit.score).toBeGreaterThan(0);
+    expect((await memory.retrieve(id))?.content).toBe('1 Main Street');
+    expect(memory.getAll()[0].content).toBe(encrypt('1 Main Street'));
   });
 
   it('says once that get() and delete() run none', () => {

@@ -184,6 +184,24 @@ describe('the web server', () => {
     }
   });
 
+  it('takes debug as logLevel debug, unless logLevel says otherwise', async () => {
+    const before = (Logger as any)._level;
+    const ask = async (config: object) => {
+      (console.log as jest.Mock).mockClear();
+      Logger.setLevel('info');
+      await serve({ agents: [newAgent({ verbose: true })], config });
+      await (await post('/api/chat', { message: 'x' })).text();
+      await os!.stop();
+      return (console.log as jest.Mock).mock.calls.flat().join('\n');
+    };
+    try {
+      expect(await ask({ debug: true })).toMatch('[DEBUG]');
+      expect(await ask({ debug: true, logLevel: 'info' })).not.toMatch('DEBUG');
+    } finally {
+      (Logger as any)._level = before;
+    }
+  });
+
   it('honours logLevel', async () => {
     const before = (Logger as any)._level;
     const printed = (method: 'log' | 'warn') => (console[method] as jest.Mock).mock.calls.flat().join('\n');

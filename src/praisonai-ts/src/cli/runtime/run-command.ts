@@ -35,6 +35,19 @@ export async function unknownOption({ command, subcommand, options }: ParsedArgs
   return `Unknown option: ${written}. ${near.length > 0 ? 'The nearest is' : 'The options are'} ${names}. Text that starts with a dash goes after "--".`;
 }
 
+/** What is wrong with a value: it was left out, or the output format does not exist. Undefined when nothing is. */
+export function wrongValue({ command, subcommand, options }: ParsedArgs): string | undefined {
+  const { subcommands = {} } = COMMANDS[command];
+  const flags = [...getAllFlags(command), ...(subcommand ? [subcommands[subcommand]] : Object.values(subcommands)).flatMap(({ flags = [] }) => flags)];
+  for (const [name, value] of Object.entries(options)) {
+    const flag = flags.find((one) => one.name === name);
+    const formats = name === 'output' ? flag?.enum : undefined;
+    if (value === true && flag && flag.type !== 'boolean') return `--${name} requires a value${formats ? `: ${formats.join(', ')}` : ''}`;
+    if (formats && !formats.includes(value as string)) return `Unknown output format: ${value}. Use one of: ${formats.join(', ')}`;
+  }
+  return undefined;
+}
+
 /**
  * Load and execute a command (lazy loading)
  */
@@ -66,6 +79,13 @@ export async function runCommand(parsed: ParsedArgs): Promise<void> {
     process.exit(EXIT_CODES.INVALID_ARGUMENTS);
   }
 
+  const valueError = wrongValue(parsed);
+  if (valueError) {
+    if (options.output === 'json' || options.json) outputJson(formatError(ERROR_CODES.INVALID_ARGS, valueError));
+    else console.error(`Error: ${valueError}`);
+    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
+  }
+
   // A misspelt subcommand must not look like a success to a script.
   const { subcommands, args: ownArgs } = COMMANDS[command];
   if (subcommands && !ownArgs && !subcommand && args.length > 0 && args[0] !== 'help') {
@@ -78,6 +98,8 @@ export async function runCommand(parsed: ParsedArgs): Promise<void> {
 
   // Lazy load the command module
   try {
+    // A wrong profile is refused by commands that need no config as well.
+    if (options.profile !== undefined) (await import('../config/resolve')).resolveConfig(options);
     const commandModule = await loadCommand(command);
     
     // Pass subcommand as first arg if present

@@ -1,3 +1,5 @@
+import { startModelServer } from '../../helpers/http-model-server';
+import { Agent, Task } from '../../../src';
 import { AgentFlow, repeat, Repeat } from '../../../src/workflows';
 
 describe('the exported repeat()', () => {
@@ -21,6 +23,20 @@ describe('the exported repeat()', () => {
     agent.chat.mockClear();
     await new AgentFlow({ steps: [repeat(agent, { maxIterations: 2 })] } as any).run('go');
     expect(agent.chat).toHaveBeenCalledTimes(2);
+  });
+
+  it('repeats a Task outside a flow, with its own last answer', async () => {
+    const server = await startModelServer((_request, index) => ({ text: `answer ${index + 1}` }));
+    try {
+      const writer = new Agent({ name: 'Writer', instructions: 'You write', llm: 'gpt-4o-mini', apiKey: 'test', baseURL: server.url, verbose: false });
+      const result = await repeat(new Task({ description: 'Improve it. The order was: {{input}}', agent: writer }), { maxIterations: 2 }).run('a poem');
+      expect(result).toMatchObject({ iterations: ['answer 1', 'answer 2'], result: 'answer 2' });
+      const asked = server.requests.map(({ messages }: any) => String(messages.at(-1).content));
+      for (const prompt of asked) expect(prompt).toContain('The order was: a poem');
+      expect(asked[1]).toContain('answer 1');
+    } finally {
+      await server.close();
+    }
   });
 
   it('still runs a function a number of times', async () => {

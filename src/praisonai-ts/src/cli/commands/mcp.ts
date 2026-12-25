@@ -6,7 +6,8 @@ import { connectMcp, findMcpServer, isRemote, listMcpServers, openMcpTools, remo
 import { isRunning, runInForeground, stopRunning } from '../runtime/foreground';
 import { outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
-import { exitMissingArg, exitWithError, handleCommandError } from '../output/errors';
+import { ERROR_CODES, exitMissingArg, exitWithError, handleCommandError } from '../output/errors';
+import { EXIT_CODES } from '../spec/cli-spec';
 
 export interface MCPOptions {
   verbose?: boolean;
@@ -72,7 +73,7 @@ export async function execute(args: string[], options: MCPOptions): Promise<void
 
 async function listServers(outputFormat: string): Promise<void> {
   const servers = listMcpServers().map((server) =>
-    ({ ...server, status: isRemote(server) ? 'remote' : isRunning(server.name) ? 'running' : 'stopped' }));
+    ({ name: server.name, command: server.command, args: server.args, ...headerNames(server), status: isRemote(server) ? 'remote' : isRunning(server.name) ? 'running' : 'stopped' }));
 
   if (outputFormat === 'json') {
     outputJson(formatSuccess({
@@ -89,11 +90,33 @@ async function listServers(outputFormat: string): Promise<void> {
         const statusIcon = server.status === 'running' ? '🟢' : server.status === 'remote' ? '🌐' : '⚪';
         await pretty.plain(`  ${statusIcon} ${server.name}`);
         await pretty.dim(`    Command: ${server.command} ${(server.args || []).join(' ')}`);
+        if (server.headers) await pretty.dim(`    Headers: ${server.headers.join(', ')}`);
       }
     }
     await pretty.newline();
     await pretty.info(`Total: ${servers.length} servers`);
   }
+}
+
+/** What may be shown of the headers: their names. */
+const headerNames = ({ headers }: SavedMcpServer): { headers?: string[] } => (headers ? { headers: Object.keys(headers) } : {});
+
+/** `--header KEY=VALUE` (or `KEY: VALUE`), as often as needed: all that can follow the address of a remote server. */
+async function readHeaders(args: string[], outputFormat: string): Promise<Record<string, string> | undefined> {
+  const refuse = (message: string) =>
+    exitWithError(outputFormat, message, { code: ERROR_CODES.INVALID_ARGS, exitCode: EXIT_CODES.INVALID_ARGUMENTS });
+  const headers: Record<string, string> = {};
+  for (let i = 0; i < args.length; i += 2) {
+    if (args[i] !== '--header' && args[i] !== '-H') return refuse(`A remote server does not take ${args[i]}. After the address only --header KEY=VALUE is possible.`);
+    const [, name, value] = /^([^=:]+)[=:]([^]*)$/.exec(args[i + 1] ?? '') ?? [];
+    try {
+      new Headers([[name.trim(), value.trim()]]);
+    } catch {
+      return refuse(`${args[i]} needs KEY=VALUE, such as "Authorization=Bearer ...".`);
+    }
+    headers[name.trim()] = value.trim();
+  }
+  return args.length > 0 ? headers : undefined;
 }
 
 async function addServer(args: string[], outputFormat: string): Promise<void> {
@@ -105,18 +128,22 @@ async function addServer(args: string[], outputFormat: string): Promise<void> {
     await exitMissingArg(outputFormat, 'Please provide server name and command: praisonai-ts mcp add <name> <command> [args...]');
   }
 
+  const remote = isRemote({ command });
+  const headers = remote ? await readHeaders(serverArgs, outputFormat) : undefined;
   const server = {
     name,
     command,
-    args: serverArgs.length > 0 ? serverArgs : undefined
+    args: !remote && serverArgs.length > 0 ? serverArgs : undefined
   };
-  await saveMcpServer(server);
+  await saveMcpServer({ ...server, headers });
+  const shown = headerNames({ ...server, headers });
 
   if (outputFormat === 'json') {
-    outputJson(formatSuccess({ added: true, server }));
+    outputJson(formatSuccess({ added: true, server: { ...server, ...shown } }));
   } else {
     await pretty.success(`MCP server added: ${name}`);
-    await pretty.dim(`Command: ${command} ${serverArgs.join(' ')}`);
+    await pretty.dim(`Command: ${[command, ...(server.args ?? [])].join(' ')}`);
+    if (shown.headers) await pretty.dim(`Headers: ${shown.headers.join(', ')}`);
   }
 }
 
@@ -278,7 +305,7 @@ async function showHelp(outputFormat: string): Promise<void> {
     description: 'Model Context Protocol server management',
     subcommands: [
       { name: 'list', description: 'List registered MCP servers' },
-      { name: 'add <name> <cmd> [args]', description: 'Add an MCP server: a program, or the address of a remote server' },
+      { name: 'add <name> <cmd> [args]', description: 'Add an MCP server: a program, or the address of a remote server with --header KEY=VALUE' },
       { name: 'remove <name>', description: 'Remove an MCP server' },
       { name: 'tools <name>', description: 'Connect to an MCP server and list its tools' },
       { name: 'run <tool>', description: 'Run one tool: --server <name>, --args <json>' },

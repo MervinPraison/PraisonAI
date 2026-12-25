@@ -42,7 +42,7 @@ export async function execute(args: string[], options: QueryRewriteOptions): Pro
 
     const agent = createQueryRewriterAgent({
       llm: config.model,
-      verbose: options.verbose,
+      verbose: options.verbose && outputFormat !== 'json',
       defaultStrategy: options.strategy as any
     });
 

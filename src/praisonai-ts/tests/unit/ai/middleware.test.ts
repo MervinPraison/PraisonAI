@@ -2,6 +2,7 @@ import { startModelServer, type ModelServer } from '../../helpers/http-model-ser
 import { z } from 'zod';
 import { Agent } from '../../../src/agent/simple';
 import { applyMiddleware, clearCache, createCachingMiddleware, wrapModel, type Middleware, type MiddlewareRequest } from '../../../src/ai/middleware';
+import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { openai } from '../../../src/openai';
 
 beforeEach(clearCache);
@@ -57,6 +58,53 @@ describe('wrapModel', () => {
     const pieces: string[] = [];
     for await (const piece of new Agent({ ...quiet, llm }).stream('hello')) pieces.push(piece);
     expect(pieces.join('')).toBe('ANSWER 1');
+  });
+
+  it('keeps the answers of each server apart, also in a storage', async () => {
+    const other = await startModelServer(() => ({ text: 'from the other server' }));
+    const saved = new Map<string, unknown>();
+    const storage = { get: async (key: string) => saved.get(key), set: async (key: string, value: unknown) => { saved.set(key, value); } };
+    try {
+      for (const options of [{}, { storage }]) {
+        const ask = async (llm: any) => (await wrapModel(llm, [createCachingMiddleware(options)])
+          .generateText({ messages: [{ role: 'user', content: 'hi' }] })).text;
+        const first = await ask(model());
+        expect(first).toMatch(/^answer/);
+        // The same server gives the same answer, also through a new model object, a copy or a second wrapper.
+        expect(await ask(model())).toBe(first);
+        expect(await ask(wrapModel(model(), []).withMaxRetries!(0))).toBe(first);
+        expect(await ask(openai('gpt-4o-mini', { apiKey: 'k', baseURL: other.url }))).toBe('from the other server');
+        // Model objects of the @ai-sdk packages.
+        const sdk = (baseURL: string) => createOpenAICompatible({ name: 'own', apiKey: 'k', baseURL })('gpt-4o-mini');
+        const second = await ask(sdk(server.url));
+        expect(second).toMatch(/^answer/);
+        expect(second).not.toBe(first);
+        expect(await ask(sdk(server.url))).toBe(second);
+        expect(await ask(sdk(other.url))).toBe('from the other server');
+      }
+    } finally {
+      await other.close();
+    }
+    expect(server.requests).toHaveLength(4);
+    expect(other.requests).toHaveLength(4);
+  });
+
+  it('tells a middleware the server, without a password in its address', async () => {
+    const seen: unknown[] = [];
+    const watch: Middleware = { name: 'watch', transformRequest: (request) => { seen.push(request.server); return request; } };
+    const llm = wrapModel(openai('gpt-4o-mini', { apiKey: 'k', baseURL: 'http://me:secret-word@127.0.0.1:1/v1' }), [watch]);
+    await expect((llm.withMaxRetries!(0)).generateText({ messages: [{ role: 'user', content: 'hi' }] })).rejects.toThrow();
+    expect(seen).toEqual(['openai http://[REDACTED]@127.0.0.1:1/v1']);
+  });
+
+  it('shares nothing between model objects whose server it cannot see', async () => {
+    const own = (text: string) => ({ providerId: 'own', modelId: 'm', generateText: async () => ({ text }) }) as any;
+    const ask = async (llm: any) => (await wrapModel(llm, [createCachingMiddleware()]).generateText({ messages: [] })).text;
+    const one = own('one');
+    expect(await ask(one)).toBe('one');
+    one.generateText = async () => ({ text: 'asked again' });
+    expect(await ask(one)).toBe('one');
+    expect(await ask(own('two'))).toBe('two');
   });
 
   it('runs tools, reports errors and refuses a model name', async () => {

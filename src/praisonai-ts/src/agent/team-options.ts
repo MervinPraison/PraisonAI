@@ -212,11 +212,16 @@ export type TeamContextInput = boolean | string | ContextManagerConfig | Context
 export function resolveTeamContext(value: unknown): ContextManager | undefined {
   if (value === undefined || value === null || value === false) return undefined;
   if (value instanceof ContextManager) return value;
-  if (value === true) return new ContextManager({});
-  if (typeof value === 'object') return new ContextManager(value as ContextManagerConfig);
   // The presets of `Agent({ context })`.
-  if (value === 'summarize') return new ContextManager({ strategy: value });
-  if (value === 'sliding_window' || value === 'truncate') return new ContextManager({});
+  if (value === 'summarize') value = { strategy: value };
+  if (value === true || value === 'sliding_window' || value === 'truncate') value = {};
+  if (typeof value === 'object') {
+    const config = value as ContextManagerConfig;
+    const manager = new ContextManager(config);
+    // Without a limit of its own it takes the context window of the members' models.
+    manager.followsModel = config.maxTokens === undefined;
+    return manager;
+  }
   const unusable = typeof value === 'string'
     ? `Preset ${JSON.stringify(value)} is not available`
     : `A ${typeof value} is not a context config`;

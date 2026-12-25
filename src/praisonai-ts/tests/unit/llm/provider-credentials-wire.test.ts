@@ -11,7 +11,7 @@ import type { AddressInfo } from 'node:net';
 import { Agent } from '../../../src/agent/simple';
 import { resolveBackend, resolveBackendSync, isAISDKAvailable } from '../../../src/llm/backend-resolver';
 import { createProvider, registerProvider, unregisterProvider } from '../../../src/llm/providers';
-import { createAISDKProvider, getInstallHint, validateProviderApiKey } from '../../../src/llm/providers/ai-sdk/provider-map';
+import { createAISDKProvider, getInstallHint, getMissingApiKeyMessage, validateProviderApiKey } from '../../../src/llm/providers/ai-sdk/provider-map';
 import { AISDK_PROVIDERS } from '../../../src/llm/providers/ai-sdk';
 import { resolveLocalServer } from '../../../src/llm/local-server';
 
@@ -30,7 +30,9 @@ jest.mock('@openrouter/ai-sdk-provider', () => mockPackage('createOpenRouter', '
 jest.mock('@ai-sdk/mistral', () => mockPackage('createMistral', 'mistral'), { virtual: true });
 // A package with a ready-made instance and no create function.
 jest.mock('@ai-sdk/cerebras', () => ({ cerebras: () => ({}) }), { virtual: true });
-jest.mock('@ai-sdk/amazon-bedrock', () => ({ createAmazonBedrock: () => () => ({}) }), { virtual: true });
+jest.mock('@ai-sdk/amazon-bedrock', () => ({ createAmazonBedrock: (options: object) => Object.assign(() => ({}), { options }) }), { virtual: true });
+jest.mock('@aws-sdk/credential-providers', () => ({ fromNodeProviderChain: () => 'aws-sign-in' }));
+jest.mock('@ai-sdk/google-vertex', () => mockPackage('createVertex', 'vertex'), { virtual: true });
 jest.mock('ai/package.json', () => ({
   get version() { return mockAIVersion ?? jest.requireActual('ai/package.json').version; },
 }));
@@ -141,6 +143,15 @@ describe('explicit apiKey and baseURL', () => {
   ])('an agent asks the vendor of the plain name %s', async (llm, path) => {
     await expect(chat({ llm, apiKey: 'given-key', fetch: vendors })).resolves.toBe('hello');
     expect(seen).toEqual([{ path, key: 'given-key', model: llm }]);
+  });
+
+  it('gives the instructions to the AI SDK without a warning', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    await expect(chat({ llm: 'mistral/m', apiKey: 'given-key', baseURL: `${origin}/v1` })).resolves.toBe('hello');
+    await expect(new Agent({ instructions: 'x', verbose: false, stream: true, llm: 'mistral/m', apiKey: 'given-key', baseURL: `${origin}/v1` }).chat('hi')).rejects.toThrow();
+    expect(seen.length).toBeGreaterThan(1);
+    expect(warn.mock.calls.flat().join()).not.toContain('System messages');
+    warn.mockRestore();
   });
 
   it('an agent says what a plain name lacks, instead of asking OpenAI', async () => {
@@ -280,6 +291,36 @@ describe('a reflection model of another provider', () => {
   });
 });
 
+describe('Google Vertex', () => {
+  const NAMES = ['GOOGLE_VERTEX_API_KEY', 'GOOGLE_VERTEX_PROJECT', 'GOOGLE_APPLICATION_CREDENTIALS'];
+  // The stand-in package answers here; the real one finds the sign-in itself.
+  const ask = async () => {
+    const { provider } = await resolveBackend('google-vertex/m', { config: { baseUrl: `${origin}/v1` } });
+    return provider.generateText({ messages: [{ role: 'user', content: 'hi' }] });
+  };
+
+  it.each([['GOOGLE_VERTEX_API_KEY', 'value'], ['GOOGLE_VERTEX_PROJECT', 'env-key'], ['GOOGLE_APPLICATION_CREDENTIALS', 'env-key']])(
+    'is asked with %s alone', async (name, key) => {
+      process.env[name] = 'value';
+      await expect(ask()).resolves.toMatchObject({ text: 'hello' });
+      expect(seen).toEqual([expect.objectContaining({ key })]);
+    });
+
+  it('says what to set when there is none of them', async () => {
+    expect(NAMES.filter((name) => process.env[name])).toEqual([]);
+    await expect(ask()).rejects.toThrow(/Set the GOOGLE_VERTEX_API_KEY .* sign-in, set GOOGLE_VERTEX_PROJECT and GOOGLE_VERTEX_LOCATION/);
+  });
+});
+
+it('an OpenAI-compatible server takes its address from OPENAI_COMPATIBLE_BASE_URL, and needs no key', async () => {
+  delete process.env.OPENAI_COMPATIBLE_API_KEY;
+  await expect(chat({ llm: 'openai-compatible/m', baseURL: `${origin}/v1` })).resolves.toBe('hello');
+  await expect(chat({ llm: 'openai-compatible/m' })).rejects.toThrow('OPENAI_COMPATIBLE_BASE_URL');
+  process.env.OPENAI_COMPATIBLE_BASE_URL = `${origin}/v1`;
+  await expect(chat({ llm: 'openai-compatible/m' })).resolves.toBe('hello');
+  expect(seen).toEqual(Array(2).fill({ path: '/v1/chat/completions', key: undefined, model: 'm' }));
+});
+
 describe('install hints', () => {
   it('names only packages from our own list that exist', async () => {
     expect(getInstallHint('deepseek')).toContain('npm install ai @ai-sdk/deepseek');
@@ -291,5 +332,38 @@ describe('install hints', () => {
       expect.objectContaining({ message: expect.not.stringContaining('npm install') })
     );
     expect(AISDK_PROVIDERS.ollama.package).toBe('@ai-sdk/openai-compatible');
+  });
+});
+
+describe('Amazon Bedrock', () => {
+  const settings = async () => ((await createAISDKProvider('bedrock')) as any).options;
+  beforeEach(() => { for (const name of Object.keys(process.env)) if (name.startsWith('AWS_')) delete process.env[name]; });
+
+  it('signs in with keys, a bearer token, or a profile or role', async () => {
+    expect(validateProviderApiKey('bedrock')).toBe(false);
+    expect(getMissingApiKeyMessage('bedrock')).toMatch(/AWS_ACCESS_KEY_ID.*AWS_BEARER_TOKEN_BEDROCK.*AWS_PROFILE/);
+
+    process.env.AWS_PROFILE = 'work';
+    expect(validateProviderApiKey('bedrock')).toBe(true);
+    expect(await settings()).toMatchObject({ credentialProvider: 'aws-sign-in' });
+
+    // As before: keys in the environment come first.
+    process.env.AWS_ACCESS_KEY_ID = 'id';
+    expect(await settings()).not.toHaveProperty('credentialProvider');
+    delete process.env.AWS_ACCESS_KEY_ID;
+
+    process.env.AWS_BEARER_TOKEN_BEDROCK = 'token';
+    expect(await settings()).toMatchObject({ apiKey: 'token' });
+    expect(await settings()).not.toHaveProperty('credentialProvider');
+    delete process.env.AWS_PROFILE;
+    expect(validateProviderApiKey('bedrock')).toBe(true);
+  });
+
+  it('names the package that a profile needs', async () => {
+    process.env.AWS_PROFILE = 'work';
+    jest.resetModules();
+    jest.doMock('@aws-sdk/credential-providers', () => { throw new Error("Cannot find module '@aws-sdk/credential-providers'"); });
+    const { createAISDKProvider: create } = await import('../../../src/llm/providers/ai-sdk/provider-map');
+    await expect(create('bedrock')).rejects.toThrow('npm install @aws-sdk/credential-providers');
   });
 });

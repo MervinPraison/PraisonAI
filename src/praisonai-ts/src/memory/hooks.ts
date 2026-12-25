@@ -333,7 +333,9 @@ export function createValidationHooks(
 }
 
 /**
- * Create encryption hooks (placeholder - real implementation would use crypto)
+ * Create hooks that save `encrypt(value)` and give back `decrypt(saved)`, from
+ * `retrieve()` and `search()`. Both functions may be async. A search compares the
+ * encrypted texts.
  */
 export function createEncryptionHooks(
     encrypt: (data: any) => any,
@@ -341,11 +343,17 @@ export function createEncryptionHooks(
 ): MemoryHooks {
     return new MemoryHooks({
         beforeStore: async (key, value, metadata) => {
-            return { key, value: encrypt(value), metadata };
+            return { key, value: await encrypt(value), metadata };
         },
         afterRetrieve: async (key, value) => {
             return value ? decrypt(value) : value;
         },
+        // Copies: the memory keeps the encrypted entries.
+        afterSearch: (query, results) => Promise.all(results.map(async (result) => (
+            result?.entry?.content
+                ? { ...result, entry: { ...result.entry, content: await decrypt(result.entry.content) } }
+                : result
+        ))),
     });
 }
 

@@ -52,6 +52,14 @@ const API_KEY_ENV: Record<string, readonly string[]> = {
   google: ['GOOGLE_GENERATIVE_AI_API_KEY', 'GOOGLE_API_KEY', 'GEMINI_API_KEY'],
   togetherai: ['TOGETHER_API_KEY'],
   'openai-compatible': ['OPENAI_COMPATIBLE_API_KEY'],
+  'google-vertex': ['GOOGLE_VERTEX_API_KEY'],
+  'amazon-bedrock': ['AWS_BEARER_TOKEN_BEDROCK'],
+};
+
+/** Any of these says that a cloud finds the credentials by itself. */
+const CLOUD_SIGN_IN: Record<string, readonly string[]> = {
+  'google-vertex': ['GOOGLE_APPLICATION_CREDENTIALS', 'GOOGLE_VERTEX_PROJECT'],
+  'amazon-bedrock': ['AWS_PROFILE', 'AWS_WEB_IDENTITY_TOKEN_FILE', 'AWS_CONTAINER_CREDENTIALS_RELATIVE_URI', 'AWS_CONTAINER_CREDENTIALS_FULL_URI'],
 };
 
 /** First AI SDK major whose package takes an apiKey; older ones quietly use other credentials. */
@@ -264,9 +272,13 @@ export async function createAISDKProvider(
     
     const apiKey = options?.apiKey || getApiKeyFromEnv(resolved);
     const settings = { ...options, ...(apiKey ? { apiKey } : {}) };
+    if (resolved === 'amazon-bedrock' && !apiKey && !getEnv('AWS_ACCESS_KEY_ID') && usesCloudSignIn(resolved)) {
+      return createFn({ credentialProvider: await awsSignIn(), ...settings } as AISDKProviderOptions);
+    }
     if (resolved === 'openai-compatible') {
+      settings.baseURL ||= getEnv('OPENAI_COMPATIBLE_BASE_URL')?.trim();
       if (!settings.baseURL) {
-        throw new AISDKError(`Provider '${resolved}' needs a baseURL.`, 'INVALID_REQUEST', false);
+        throw new AISDKError(`Provider '${resolved}' needs a baseURL, or its address in OPENAI_COMPATIBLE_BASE_URL.`, 'INVALID_REQUEST', false);
       }
       return createFn({ name: resolved, ...settings } as AISDKProviderOptions);
     }
@@ -331,6 +343,29 @@ function findProviderFactory(providerModule: any, providerId: string): ProviderF
   return typeof providerModule.default === 'function' ? providerModule.default : undefined;
 }
 
+/** AWS profiles, SSO and roles, as the AWS SDK finds them. The provider package knows only keys. */
+async function awsSignIn(): Promise<unknown> {
+  const packageName = '@aws-sdk/credential-providers';
+  try {
+    const aws = await import(/* webpackIgnore: true */ /* turbopackIgnore: true */ /* @vite-ignore */ packageName);
+    return aws.fromNodeProviderChain();
+  } catch (error) {
+    throw new AISDKError(
+      `To use your AWS sign-in (AWS_PROFILE or a role), run: npm install ${packageName}. ` +
+      'Without it, set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or AWS_BEARER_TOKEN_BEDROCK.',
+      'MISSING_DEPENDENCY', false, error
+    );
+  }
+}
+
+/**
+ * Whether a cloud's own sign-in is set up: for Vertex a service account file, `gcloud` or
+ * the machine it runs on; for Bedrock an AWS profile or role. It is tried at the first request.
+ */
+export function usesCloudSignIn(providerId: string): boolean {
+  return CLOUD_SIGN_IN[resolveProviderAlias(providerId)]?.some((name) => getEnv(name)) ?? false;
+}
+
 /**
  * Validate that a provider has the required API key
  */
@@ -341,9 +376,11 @@ export function validateProviderApiKey(providerId: string, explicitApiKey?: stri
     return true;
   }
   // NIM resolves its own key (NVIDIA_NIM_API_KEY / NVIDIA_API_KEY, or none for
-  // a local container) when the provider is created. Ollama and LM Studio need none.
+  // a local container) when the provider is created. Ollama and LM Studio need
+  // none, and neither do many servers behind openai-compatible.
   const resolved = resolveProviderAlias(providerId);
-  if (resolved === 'nvidia-nim' || isLocalServerProvider(resolved) || getApiKeyFromEnv(resolved)) {
+  if (['nvidia-nim', 'openai-compatible'].includes(resolved) || isLocalServerProvider(resolved)
+    || getApiKeyFromEnv(resolved) || usesCloudSignIn(resolved)) {
     return true;
   }
   const envKey = getProviderEnvKey(providerId);
@@ -361,5 +398,9 @@ export function getMissingApiKeyMessage(providerId: string): string {
   if (!envKey) {
     return `Provider '${providerId}' may require authentication. Check provider documentation.`;
   }
-  return `Missing API key for provider '${providerId}'. Set the ${envKey} environment variable.`;
+  const signIn: Record<string, string> = {
+    'google-vertex': ' To use your Google Cloud sign-in, set GOOGLE_VERTEX_PROJECT and GOOGLE_VERTEX_LOCATION.',
+    'amazon-bedrock': ' Or set AWS_BEARER_TOKEN_BEDROCK, or AWS_PROFILE to use your AWS sign-in.',
+  };
+  return `Missing API key for provider '${providerId}'. Set the ${envKey} environment variable.${signIn[resolveProviderAlias(providerId)] ?? ''}`;
 }

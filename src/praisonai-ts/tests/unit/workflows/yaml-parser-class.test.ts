@@ -26,6 +26,15 @@ const parserWith = (...agents: Array<ReturnType<typeof stubAgent>>) => {
 };
 
 describe('parseYamlDocument (block YAML subset)', () => {
+  it('reads the letters that PyYAML writes as codes', () => {
+    // yaml.dump({'a': 'é ☺ 😀 தமிழ் \\x "q"\n', 'k é': 'a\x1bb'})
+    expect(parseYamlDocument(String.raw`
+a: "\xE9 \u263A \U0001F600 \u0BA4\u0BAE\u0BBF\u0BB4\u0BCD \\x\
+  \ \"q\"\n"
+"k \xE9": "a\eb"
+`)).toEqual({ a: 'é ☺ 😀 தமிழ் \\x "q"\n', 'k é': 'a\x1bb' });
+  });
+
   it('parses nested maps, sequences, scalars, quotes, flow collections and comments', () => {
     const doc = parseYamlDocument(`
 # leading comment

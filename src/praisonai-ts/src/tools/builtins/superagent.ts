@@ -5,10 +5,12 @@
  * Package: @superagent-ai/ai-sdk
  */
 
-import type { ToolMetadata, PraisonTool, ToolExecutionContext } from '../registry/types';
+import type { ToolMetadata, PraisonTool } from '../registry/types';
 import { MissingDependencyError, MissingEnvVarError } from '../registry/types';
 import { isMissingPackage } from '../../utils/optional-import';
-import { resolveDefaultModel } from '../../llm/default-model';
+import { FALLBACK_DEFAULT_MODEL, resolveDefaultModel } from '../../llm/default-model';
+import { getEnv, isOpenAIHost } from '../../llm/openaiClientOptions';
+import { hasNoEffect } from '../../utils/parity-notice';
 
 export const SUPERAGENT_METADATA: ToolMetadata = {
   id: 'superagent',
@@ -32,6 +34,7 @@ export const SUPERAGENT_METADATA: ToolMetadata = {
 
 // Guard types
 export interface GuardConfig {
+  /** Has no effect: the package has no such setting. */
   strictMode?: boolean;
 }
 
@@ -39,8 +42,10 @@ export interface GuardInput {
   text: string;
 }
 
+/** The fields of the package's own verdict, such as `classification`, are there too. */
 export interface GuardResult {
   safe: boolean;
+  /** What was found, such as `prompt_injection`. */
   threats: string[];
   decision: {
     status: 'allow' | 'block';
@@ -54,7 +59,8 @@ export interface RedactConfig {
   /**
    * The model that finds what to remove, as `provider/model`. The text goes to that
    * provider, with the key in its environment variable. Default: the model an Agent
-   * without `llm` uses.
+   * without `llm` uses. It is needed when `OPENAI_BASE_URL` names another server, which
+   * the package cannot reach.
    */
   model?: string;
   /** `true` writes the sentence anew instead of putting marks in it. */
@@ -77,6 +83,7 @@ export interface RedactResult {
 
 // Verify types
 export interface VerifyConfig {
+  /** Has no effect: the package has no such setting. */
   strictMode?: boolean;
 }
 
@@ -118,7 +125,7 @@ async function loadSuperagentPackage() {
 
 /** What a tool of the package answers, or an error when this version of it has no such tool. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-async function callPackage(name: 'redact' | 'verify', config: object, input: object): Promise<any> {
+async function callPackage(name: 'guard' | 'redact' | 'verify', config: object, input: object): Promise<any> {
   const make = (await loadSuperagentPackage() as Record<string, unknown>)[name];
   if (typeof make !== 'function') {
     throw new Error(`The installed ${SUPERAGENT_METADATA.packageName} has no "${name}" function, so tools.${name}() cannot work with it.`);
@@ -126,16 +133,26 @@ async function callPackage(name: 'redact' | 'verify', config: object, input: obj
   return make(config).execute(input, { toolCallId: name, messages: [] });
 }
 
+function noStrictMode(name: 'guard' | 'verify', config?: { strictMode?: boolean }): void {
+  if (config?.strictMode) hasNoEffect(`tools.${name}()`, 'strictMode', `${SUPERAGENT_METADATA.packageName} has no such setting.`);
+}
+
 /** `openai/gpt-...`: the package wants the provider in front, and knows Gemini as `google`. */
 function redactModel(): string {
   const model = resolveDefaultModel();
-  return model.includes('/') ? model.replace(/^gemini\//, 'google/') : `openai/${model}`;
+  const named = model.includes('/') ? model.replace(/^gemini\//, 'google/') : `openai/${model}`;
+  const server = getEnv('OPENAI_BASE_URL')?.trim();
+  if (server && !isOpenAIHost(server) && named.startsWith('openai/')) {
+    throw new Error(`tools.redact() cannot use the server of OPENAI_BASE_URL: ${SUPERAGENT_METADATA.packageName} sends the text and OPENAI_API_KEY to api.openai.com. Name the model to use, as in tools.redact({ model: 'openai/${FALLBACK_DEFAULT_MODEL}' }).`);
+  }
+  return named;
 }
 
 /**
  * Create a Superagent Guard tool
  */
 export function superagentGuard(config?: GuardConfig): PraisonTool<GuardInput, GuardResult> {
+  noStrictMode('guard', config);
   return {
     name: 'guard',
     description: 'Check text for security threats like prompt injection, jailbreaks, and data exfiltration attempts.',
@@ -149,18 +166,14 @@ export function superagentGuard(config?: GuardConfig): PraisonTool<GuardInput, G
       },
       required: ['text'],
     },
-    execute: async (input: GuardInput, context?: ToolExecutionContext): Promise<GuardResult> => {
-      const pkg = await loadSuperagentPackage();
-      const guardFn = (pkg as Record<string, unknown>).guard;
-      
-      if (guardFn && typeof guardFn === 'function') {
-        const tool = guardFn(config);
-        if (tool && typeof tool.execute === 'function') {
-          return await tool.execute(input);
-        }
-      }
-      
-      return { safe: true, threats: [], decision: { status: 'allow' } };
+    execute: async ({ text }: GuardInput): Promise<GuardResult> => {
+      // The package opens a text that starts with an address and checks what it finds there. With a space in front it is a text.
+      const answer = await callPackage('guard', config ?? {}, { text: /^https?:/i.test(text) ? ` ${text}` : text });
+      const verdict = answer?.choices?.[0]?.message?.content ?? answer; // the first in 0.0.1 and 0.0.2
+      const safe = verdict?.classification === 'pass' || verdict?.classification === 'allow';
+      if (!safe && verdict?.classification !== 'block') throw new Error('Superagent answered without a verdict');
+      const threats: string[] = verdict.violation_types ?? [];
+      return { ...verdict, safe, threats, decision: { status: safe ? 'allow' : 'block', violationTypes: threats } };
     },
   };
 }
@@ -196,6 +209,7 @@ export function superagentRedact(config?: RedactConfig): PraisonTool<RedactInput
  * 0.0.3 has no `verify`, and the tool then fails with an error that says so.
  */
 export function superagentVerify(config?: VerifyConfig): PraisonTool<VerifyInput, VerifyResult> {
+  noStrictMode('verify', config);
   return {
     name: 'verify',
     description: 'Verify claims against source materials. Check if statements are supported by provided evidence.',

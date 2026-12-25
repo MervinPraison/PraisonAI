@@ -50,7 +50,7 @@ export interface AgentOSConfig {
     /** URL for OpenAPI schema (default: "/openapi.json") */
     openapiUrl?: string;
 
-    /** Enable debug mode (default: false) */
+    /** `true` is short for `logLevel: 'debug'`; a `logLevel` of your own comes first (default: false) */
     debug?: boolean;
 
     /**
@@ -113,6 +113,7 @@ export function mergeConfig(userConfig?: AgentOSConfig): Required<Omit<AgentOSCo
     const merged = {
         ...DEFAULT_AGENTOS_CONFIG,
         ...userConfig,
+        logLevel: userConfig?.logLevel ?? (userConfig?.debug ? 'debug' : DEFAULT_AGENTOS_CONFIG.logLevel),
         maxSessions: userConfig?.maxSessions ?? DEFAULT_AGENTOS_CONFIG.maxSessions,
         apiKey,
         metadata: {

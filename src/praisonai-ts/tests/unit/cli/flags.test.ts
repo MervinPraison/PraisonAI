@@ -31,6 +31,16 @@ it.each([
   expect({ code, json }).toMatchObject({ code: 2, json: { success: false, error: { code: 'INVALID_FLAG' } } });
 });
 
+it.each([
+  [['chat', 'hi', '--output', 'xml'], 'Unknown output format: xml. Use one of: json, text, pretty'],
+  [['knowledge', 'list', '--output'], '--output requires a value: json, text, pretty'],
+  [['chat', 'hi', '--model'], '--model requires a value'],
+  [['chat', 'hi', '--db', '--memory'], '--db requires a value'],
+  [['eval', 'judge', '--input'], '--input requires a value'],
+])('%j ends with exit code 2 before anything is asked', async (argv, message) => {
+  expect(await runCli(...argv)).toEqual(expect.objectContaining({ code: 2, out: '', err: `Error: ${message}\n` }));
+});
+
 it('knows every option that a command reads or its documentation names', async () => {
   const { unknownOption } = await import('../../../src/cli/runtime/run-command');
   const { parseArgs } = await import('../../../src/cli');

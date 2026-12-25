@@ -3,6 +3,7 @@ import { startModelServer, type ModelServer } from '../../helpers/http-model-ser
 import { Agent } from '../../../src/agent/simple';
 import { Knowledge } from '../../../src/knowledge/knowledge';
 import { createReranker } from '../../../src/knowledge/reranker';
+import { RAG } from '../../../src/rag/pipeline';
 
 let server: ModelServer | undefined;
 const env = { ...process.env };
@@ -56,6 +57,25 @@ it.each(['gpt-6-luna', 'openai/gpt-6-luna'])('a chat model by its name: %s', asy
   expect(server.requests.map(({ body }) => body.model)).toEqual(['gpt-6-luna', 'gpt-6-luna']);
 });
 
+it('ranks once when a question asks for it, with the reranker of the knowledge', async () => {
+  server = await startModelServer((request) => ({ text: /refund 7\b/.test(JSON.stringify(request.messages)) ? '9' : '1' }));
+  Object.assign(process.env, { OPENAI_BASE_URL: server.url, OPENAI_API_KEY: 'test' });
+  const sources = Array.from({ length: 30 }, (_, i) => `refund ${i}`);
+  const embeddingProvider = { embed: async () => [1], embedBatch: async (texts: string[]) => texts.map(() => [1]) };
+  const agent = new Agent({ instructions: 'Help', verbose: false, knowledge: { sources, embeddingProvider, rerankModel: 'gpt-6-luna' } });
+  const { citations } = await agent.retrieve('refund 3', { rerank: true });
+  expect(citations.map((c) => c.text)).toEqual(['refund 7', expect.any(String), expect.any(String)]);
+  expect(server.requests).toHaveLength(20);
+
+  // A reranker of the RAG itself wins, and the other one is not asked.
+  const knowledge = new Knowledge({ embeddingProvider, reranker: { default_rerank: true, config: { model: 'gpt-6-luna' } } });
+  await knowledge.add(sources);
+  const reranker = { name: 'last first', rerank: jest.fn(async (_query: string, docs: any[]) => docs.map((doc, i) => ({ ...doc, score: i })).reverse()) } as any;
+  expect((await new RAG({ knowledge, reranker, config: { rerank: true, topK: 2 } }).getCitations('refund')).map((c) => c.text)).toEqual(['refund 7', 'refund 6']);
+  expect(reranker.rerank).toHaveBeenCalledTimes(1);
+  expect(server.requests).toHaveLength(20);
+});
+
 it('asks the model about the best texts only', async () => {
   server = await startModelServer(() => ({ text: '5' }));
   Object.assign(process.env, { OPENAI_BASE_URL: server.url, OPENAI_API_KEY: 'test' });
@@ -82,4 +102,19 @@ it('says once that the model did not answer, and keeps the order of the search',
 it('an unknown name is refused', () => {
   expect(() => createReranker({ config: { model: 'cross-encoder/ms-marco' } })).toThrow('Unknown reranker "cross-encoder/ms-marco"');
   expect(() => createReranker({ provider: 'nobody' })).toThrow(/"nobody".*cohere.*llm.*simple/);
+});
+
+it('says that the texts were ranked, also when the knowledge does it by its own setting', async () => {
+  const kb = new Knowledge({ reranker: { default_rerank: true } });
+  await kb.store('refunds one');
+  const reranked = async (knowledge: unknown, options?: object) => (await new RAG({ knowledge }).retrieve('refunds', options)).metadata.reranked;
+  expect([await reranked(kb), await reranked(kb, { rerank: false }), await reranked(new Knowledge())]).toEqual([true, false, false]);
+});
+
+it("takes Python's reranker block in the knowledge of an agent", async () => {
+  server = await startModelServer((request) => ({ text: /two/.test(JSON.stringify(request.messages)) ? '9' : '1' }));
+  Object.assign(process.env, { OPENAI_BASE_URL: server.url, OPENAI_API_KEY: 'test' });
+  const reranker: any = { default_rerank: true, config: { model: 'gpt-6-luna' } };
+  const agent = new Agent({ instructions: 'Help', verbose: false, knowledge: { sources: ['refund one', 'refund two'], reranker } });
+  expect((await agent.retrieve('refund')).citations.map((c) => c.text)).toEqual(['refund two', 'refund one']);
 });

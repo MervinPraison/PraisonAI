@@ -505,7 +505,7 @@ class UIMessageChunks {
         this.toolsDone = true;
         return [event.ok
           ? { type: 'tool-output-available', toolCallId: event.callId, output: event.output }
-          : { type: 'tool-output-error', toolCallId: event.callId, errorText: event.output }];
+          : { type: 'tool-output-error', toolCallId: event.callId, errorText: redactText(String(event.output)) }];
       case 'finish': {
         if (typeof event.text !== 'string') break;
         // A team that stopped before it had an answer.

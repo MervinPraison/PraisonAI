@@ -47,7 +47,7 @@ This complements `PARITY.md`, which only tracks whether an export exists.
 ### `Agent.__init__`
 
 - Python: `src/praisonai-agents/praisonaiagents/agent/agent.py:672`
-- TypeScript: `src/praisonai-ts/src/agent/simple.ts:228` (ctor `src/praisonai-ts/src/agent/simple.ts:1276`)
+- TypeScript: `src/praisonai-ts/src/agent/simple.ts:229` (ctor `src/praisonai-ts/src/agent/simple.ts:1292`)
 - Counts: 42 python params: 30 exact, 8 camelCase, 2 alias, 2 flattened, 0 missing; 7 mismatches; 7 waived; 19 TS-only of 65
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
@@ -100,7 +100,7 @@ TS-only members: `config`, `verbose`?, `pretty`?, `fetch`?, `markdown`?, `stream
 ### `AgentTeam.__init__`
 
 - Python: `src/praisonai-agents/praisonaiagents/agents/agents.py:955`
-- TypeScript: `src/praisonai-ts/src/agent/team.ts:119` (ctor `src/praisonai-ts/src/agent/team.ts:470`)
+- TypeScript: `src/praisonai-ts/src/agent/team.ts:120` (ctor `src/praisonai-ts/src/agent/team.ts:472`)
 - Python aliases: PraisonAIAgents, Agents
 - Counts: 24 python params: 20 exact, 4 camelCase, 0 alias, 0 flattened, 0 missing; 1 mismatches; 1 waived; 3 TS-only of 27
 
@@ -209,7 +209,7 @@ TS-only members: `expectedOutput`?, `dependencies`?
 ### `Agent.start`
 
 - Python: `src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1118`
-- TypeScript: `src/praisonai-ts/src/agent/simple.ts:2866`
+- TypeScript: `src/praisonai-ts/src/agent/simple.ts:2910`
 - Counts: 1 python params: 1 exact, 0 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 21 TS-only of 22
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
@@ -221,7 +221,7 @@ TS-only members: `previousResult`?, `onToken`?, `signal`?, `onEvent`?, `options`
 ### `Agent.chat`
 
 - Python: `src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5267`
-- TypeScript: `src/praisonai-ts/src/agent/simple.ts:4367`
+- TypeScript: `src/praisonai-ts/src/agent/simple.ts:4443`
 - Counts: 17 python params: 7 exact, 9 camelCase, 1 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 3 TS-only of 20
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
@@ -249,7 +249,7 @@ TS-only members: `previousResult`?, `options`?, `output`?
 ### `AgentTeam.start`
 
 - Python: `src/praisonai-agents/praisonaiagents/agents/agents.py:3057`
-- TypeScript: `src/praisonai-ts/src/agent/team.ts:1514`
+- TypeScript: `src/praisonai-ts/src/agent/team.ts:1531`
 - Counts: 3 python params: 2 exact, 1 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 4 TS-only of 7
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
@@ -281,7 +281,7 @@ TS-only members: `condition`?, `contextPolicy`?, `maxContextTokens`?, `maxContex
 ### `LLM.__init__`
 
 - Python: `src/praisonai-agents/praisonaiagents/llm/llm.py:935`
-- TypeScript: `src/praisonai-ts/src/llm/index.ts:245` (ctor `src/praisonai-ts/src/llm/index.ts:439`)
+- TypeScript: `src/praisonai-ts/src/llm/index.ts:245` (ctor `src/praisonai-ts/src/llm/index.ts:440`)
 - Counts: 26 python params: 8 exact, 16 camelCase, 1 alias, 0 flattened, 1 missing; 1 mismatches; 2 waived; 3 TS-only of 28
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
@@ -450,7 +450,7 @@ TS-only members: none
 ### `Knowledge.__init__`
 
 - Python: `src/praisonai-agents/praisonaiagents/knowledge/knowledge.py:81`
-- TypeScript: `src/praisonai-ts/src/knowledge/knowledge.ts:205`
+- TypeScript: `src/praisonai-ts/src/knowledge/knowledge.ts:208`
 - Counts: 2 python params: 2 exact, 0 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 0 TS-only of 2
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |

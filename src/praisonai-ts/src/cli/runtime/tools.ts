@@ -65,8 +65,23 @@ async function loadSource(source: string): Promise<PraisonTool<unknown, unknown>
   return isPath(source) ? registerLocalTool(source) : registerNpmTool(source);
 }
 
-/** The tools named in a comma-separated list. A name that is not known is an error. */
+const loaded = new Set<PraisonTool<unknown, unknown>>();
+
+/** End what the tools of this command keep open, such as a browser. The command could not end before. */
+export async function closeTools(): Promise<void> {
+  const tools = [...loaded];
+  loaded.clear();
+  await Promise.allSettled(tools.map(async (tool) => tool.close?.()));
+}
+
+/** The tools named in a comma-separated list. A name that is not known is an error. `closeTools()` ends them. */
 export async function loadTools(list: string | undefined): Promise<Array<PraisonTool<unknown, unknown>>> {
+  const tools = await findTools(list);
+  tools.forEach((tool) => loaded.add(tool));
+  return tools;
+}
+
+async function findTools(list: string | undefined): Promise<Array<PraisonTool<unknown, unknown>>> {
   const names = (list ?? '').split(',').map((name) => name.trim()).filter(Boolean);
   const saved = names.length > 0 ? savedTools() : [];
   const tools: Array<PraisonTool<unknown, unknown>> = [];

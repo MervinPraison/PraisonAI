@@ -775,9 +775,8 @@ def cleanup_runtime():
     try:
         loop = asyncio.get_event_loop()
         if loop.is_running():
-            import concurrent.futures
-            with concurrent.futures.ThreadPoolExecutor() as pool:
-                pool.submit(asyncio.run, runtime.stop()).result(timeout=5)
+            from .agent_tools import _run_sync
+            _run_sync(runtime.stop(), timeout=5)
         else:
             loop.run_until_complete(runtime.stop())
     except Exception as e:
