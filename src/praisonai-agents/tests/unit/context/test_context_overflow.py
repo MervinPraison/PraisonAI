@@ -154,6 +154,29 @@ class TestEmergencyTruncation:
         assert result[0]["name"] == "client"
         assert user["content"] == prompt
 
+    def test_emergency_truncate_shortens_long_text_parts(self):
+        """A prompt with attachments is a list of parts; its long texts must shrink too."""
+        from praisonaiagents.context import ContextManager
+        from praisonaiagents.context.models import ContextConfig
+        from praisonaiagents.context.tokens import estimate_messages_tokens
+
+        manager = ContextManager(model="gpt-4o-mini", config=ContextConfig())
+        question = {"type": "text", "text": "What do these files say?"}
+        files = [{"type": "text", "text": f"START {body} END"} for body in ("字" * 900, "word " * 900)]
+        image = {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}
+        user = {"role": "user", "content": [question, *files, image]}
+
+        result = manager.emergency_truncate([user], target_tokens=400)
+
+        assert estimate_messages_tokens(result) <= 400
+        parts = result[0]["content"]
+        assert (parts[0], parts[3]) == (question, image)
+        for part, original in zip(parts[1:3], files):
+            assert part["text"].startswith("START ")
+            assert part["text"].endswith(" END")
+            assert len(part["text"]) < len(original["text"])
+        assert files[0]["text"] == "START " + "字" * 900 + " END"
+
     def test_emergency_truncate_reserves_room_for_system_and_recent_turn(self):
         from praisonaiagents.context import ContextManager
         from praisonaiagents.context.models import ContextConfig

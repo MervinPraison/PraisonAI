@@ -42,17 +42,27 @@ from .monitor import ContextMonitor, MultiAgentMonitor
 
 
 def _fit_user_message(msg: Dict[str, Any], budget: int) -> Optional[Dict[str, Any]]:
-    """Keep both ends of a prompt, including the marker and metadata in the estimate."""
+    """Keep both ends of each long text, including the marker and metadata in the estimate."""
     content = msg["content"]
-    marker = f"\n...[{len(content):,} chars, showing first/last portions]...\n"
+
+    def cut(text: str, keep: int) -> str:
+        marker = f"\n...[{len(text):,} chars, showing first/last portions]...\n"
+        if len(text) <= keep + len(marker):
+            return text
+        tail = max(1, min(keep // 10, 100))
+        return text[:keep - tail] + marker + text[-tail:]
+
     # Grow the head and tail without overlap. Each extra character can only
     # increase the heuristic cost, even when the prompt mixes scripts.
-    low, high = 2, min(len(content) - 1, int(budget / ASCII_TOKENS_PER_CHAR))
+    low, high = 2, int(budget / ASCII_TOKENS_PER_CHAR)
     best = None
     while low <= high:
         keep = (low + high) // 2
-        tail = max(1, min(keep // 10, 100))
-        candidate = {**msg, "content": content[:keep - tail] + marker + content[-tail:]}
+        candidate = {**msg, "content": cut(content, keep) if isinstance(content, str) else [
+            {**part, "text": cut(part["text"], keep)}
+            if isinstance(part, dict) and isinstance(part.get("text"), str) else part
+            for part in content
+        ]}
         if estimate_message_tokens(candidate) <= budget:
             best = candidate
             low = keep + 1
@@ -967,7 +977,7 @@ class ContextManager:
                 kept_latest_user |= msg is latest_user
             else:
                 # Try to fit a truncated version
-                if msg.get("role") == "user" and isinstance(msg.get("content"), str):
+                if msg.get("role") == "user" and isinstance(msg.get("content"), (str, list)):
                     # Keep user messages but truncate content
                     available = remaining_budget - tokens_used
                     if available > 50:
