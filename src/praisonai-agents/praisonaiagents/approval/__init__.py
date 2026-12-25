@@ -218,6 +218,53 @@ def _call_defaults(func: Callable) -> Dict:
     return {p.name: p.default for p in params if p.default is not p.empty}
 
 
+def _call_with_names(func: Callable, values: Dict, given: int = 0, flat: bool = False) -> tuple:
+    """``(args, kwargs)`` of a call of *func* with these values by name; the reverse of binding a call.
+
+    The first *given* arguments go by position, and more only where the tool needs it. In a
+    *flat* view each of the tool's ``**kwargs`` stands under its own name.
+    """
+    try:
+        params = inspect.signature(func).parameters.values()
+    except (TypeError, ValueError):
+        return (), values
+    named, options, rest = dict(values), {}, ()
+    for p in params:
+        if p.kind is p.VAR_KEYWORD and not flat:
+            options = named.pop(p.name, {})
+        elif p.kind is p.VAR_POSITIONAL:
+            rest = named.pop(p.name, ())
+            rest = (rest,) if isinstance(rest, str) else tuple(rest)
+    args = []
+    for p in params:
+        if p.kind not in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) or not (
+                rest or p.kind is p.POSITIONAL_ONLY or len(args) < given):
+            break
+        if p.name not in named and p.default is p.empty:
+            rest = ()  # the call fails for the missing argument
+            break
+        args.append(named.pop(p.name, p.default))
+    return (*args, *rest), {**options, **named}
+
+
+def _call_with_edits(func: Callable, args: tuple, kwargs: Dict, decision: ApprovalDecision,
+                     flat: bool = False) -> tuple:
+    """``(args, kwargs)`` of the call with the approver's changes, also to arguments passed by position."""
+    edits = decision.modified_args
+    if not edits:
+        return args, kwargs
+    try:
+        sig = inspect.signature(func)
+        values = dict(sig.bind_partial(*args, **kwargs).arguments)
+    except (TypeError, ValueError):  # no signature, or a call that fails anyway
+        return args, {**kwargs, **edits}
+    values.update(edits)
+    for p in sig.parameters.values():
+        if flat and p.kind is p.VAR_KEYWORD and p.name in edits and p.name in kwargs:  # one of the options has that name
+            values[p.name] = {**kwargs, p.name: edits[p.name]}
+    return _call_with_names(func, values, len(args))
+
+
 def require_approval(risk_level: RiskLevel = "high"):
     """Decorator to mark a tool as requiring human approval."""
     def decorator(func):
@@ -261,9 +308,8 @@ def require_approval(risk_level: RiskLevel = "high"):
                 raise PermissionError(f"Approval request failed for {tool_name}: {e}") from e
             if decision.approved is not True:
                 raise PermissionError(f"Execution of {tool_name} denied: {decision.reason}")
-            kwargs.update(decision.modified_args)
-            approval_args.update(decision.modified_args)
-            mark_approved(tool_name, approval_args)
+            args, kwargs = _call_with_edits(func, args, kwargs, decision)
+            mark_approved(tool_name, _bind_call_args(func, args, kwargs))
             return func(*args, **kwargs)
 
         @wraps(func)
@@ -280,9 +326,8 @@ def require_approval(risk_level: RiskLevel = "high"):
             decision = await request_approval(tool_name, approval_args)
             if decision.approved is not True:
                 raise PermissionError(f"Execution of {tool_name} denied: {decision.reason}")
-            kwargs.update(decision.modified_args)
-            approval_args.update(decision.modified_args)
-            mark_approved(tool_name, approval_args)
+            args, kwargs = _call_with_edits(func, args, kwargs, decision)
+            mark_approved(tool_name, _bind_call_args(func, args, kwargs))
             return await func(*args, **kwargs)
 
         if asyncio.iscoroutinefunction(func):
