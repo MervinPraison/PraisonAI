@@ -12,7 +12,6 @@ import { chatAudioBytes, chatAudioRequest, defaultSpeechModel, speechModelName, 
 import { generateSpeech } from '../../../src/ai/speech';
 import { execute as voice } from '../../../src/cli/commands/voice';
 import { OpenAIVoiceProvider } from '../../../src/integrations/voice/base';
-import { quickBackOff } from '../llm/quick-back-off';
 
 // `voice speak` uses the package, which the test setup replaces.
 jest.unmock('openai');
@@ -186,7 +185,6 @@ describe('every way to speak', () => {
   it('AudioAgent tries again after a server error', async () => {
     const good = reply;
     reply = body => (requests.length === 1 ? { status: 503, json: {} } : good(body));
-    quickBackOff();
     await new AudioAgent({ model: 'gpt-audio-1.5' }).speak('hi');
     expect(requests).toHaveLength(2);
   });

@@ -7,23 +7,15 @@ import { createServer, type Server } from 'http';
 import type { AddressInfo } from 'net';
 import { tmpdir } from 'os';
 import { join, resolve } from 'path';
-import { buildSync } from 'esbuild';
 
 const root = resolve(__dirname, '../../..');
-let dir: string;
 
 /** Run a script and return how long it took to end after its last line. */
 function run(script: string, env: Record<string, string> = {}): Promise<{ code: number | null; exitMs: number; stderr: string }> {
-  // Compile here with esbuild: loading the TypeScript compiler in every child takes far longer than the script.
-  const outfile = join(dir, `${randomUUID()}.js`);
-  buildSync({
-    stdin: { contents: `${script}\nprocess.stdout.write('READY');`, resolveDir: root }, outfile,
-    bundle: true, platform: 'node', packages: 'external', logLevel: 'error', supported: { 'dynamic-import': false },
-  });
   return new Promise((done, fail) => {
-    const child = spawn(process.execPath, [outfile], {
-      cwd: root, env: { PATH: process.env.PATH, NODE_PATH: join(root, 'node_modules'), ...env },
-    });
+    const child = spawn(process.execPath, [
+      '-r', 'ts-node/register/transpile-only', '-e', `${script}\nprocess.stdout.write('READY');`,
+    ], { cwd: root, env: { PATH: process.env.PATH, ...env } });
     let ready = 0;
     let stderr = '';
     let kill: ReturnType<typeof setTimeout> | undefined;
@@ -41,6 +33,7 @@ function run(script: string, env: Record<string, string> = {}): Promise<{ code: 
 }
 
 describe('a finished program ends by itself', () => {
+  let dir: string;
   let server: Server;
   let url: string;
   const bodies: any[] = [];
