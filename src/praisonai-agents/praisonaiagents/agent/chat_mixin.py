@@ -27,6 +27,7 @@ from ..llm._helpers import (
 from ..llm.model_providers import DEFAULT_MODEL
 from ..utils.turn_limit import (
     LimitedStream, acall as arun_limited, call as run_limited, request_timeout, run_deadline as _run_deadline, time_left,
+    yield_bound as _yield_bound,
 )
 from .tool_execution import _active_turn_cancel
 from .interrupt import protect_turn
@@ -201,25 +202,32 @@ def _run_in_turn(agent, cancel_token, fn, *args, **kwargs):
         _active_turn_cancel.reset(turn)
 
 
-def _yield_bound(bind, stream):
-    """Yield from ``stream``, entering ``bind()`` around each step and leaving it before the yield.
+def _custom_stream_in_turn(start, cancel_token):
+    """Yield from the stream a custom LLM's ``start()`` returns; end with a notice once the turn must stop.
 
-    A consumer may drive each step in another context or between steps of another stream,
-    so a generator cannot keep context variables set while it is paused.
+    A silent backend cannot hold the turn: a reader thread waits for it. All its steps share
+    one context, so it may keep context variables set from one chunk to the next.
     """
-    try:
-        while True:
-            with bind():
-                try:
-                    chunk = next(stream)
-                except StopIteration as stop:
-                    return stop.value
-            yield chunk
-    finally:
-        close = getattr(stream, "close", None)
-        if callable(close):
-            with bind():
-                close()
+    context, end = contextvars.copy_context(), object()
+
+    def read():
+        stream = context.run(lambda: iter(start()))
+        try:
+            while (chunk := context.run(next, stream, end)) is not end:
+                yield chunk
+        finally:
+            close = getattr(stream, "close", None)
+            if callable(close):
+                context.run(close)
+
+    with contextlib.closing(LimitedStream(partial(_check_chat_cancelled, cancel_token), read())) as chunks:
+        try:
+            for chunk in chunks:
+                yield chunk
+        except InterruptedError:
+            if not cancel_token.is_set():
+                raise
+            yield f"Task interrupted: {getattr(cancel_token, 'reason', None) or 'user'}"
 
 
 # Cancel token of the request being sent in this context, for ``_obey_turn``.
@@ -7563,32 +7571,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         with _bind_turn(), _bind_agent_request_limiter(self.llm_instance, None, _stream_cancel_token):
                             yield
 
-                    stream_source = iter(self.llm_instance.get_response_stream(**stream_llm_kwargs))
-                    # Built-in LLM streams already enforce the cancel token; a
-                    # duck-typed custom backend may not. Guard its reads so a
-                    # stream that sends no text still stops promptly on cancel.
-                    custom_cancel_guard = (
-                        _stream_cancel_token is not None
-                        and not isinstance(self.llm_instance, LLM)
-                    )
-                    if custom_cancel_guard:
-                        stream_source = LimitedStream(
-                            partial(_check_chat_cancelled, _stream_cancel_token), stream_source
-                        )
-
-                    with contextlib.closing(_yield_bound(_bind_step, stream_source)) as chunks:
-                        while True:
-                            try:
-                                chunk = next(chunks)
-                            except StopIteration:
-                                break
-                            except InterruptedError:
-                                if not custom_cancel_guard or not _stream_cancel_token.is_set():
-                                    raise
-                                chunk = f"Task interrupted: {getattr(_stream_cancel_token, 'reason', None) or 'user'}"
-                                _cancelled_chunk = True
-                            else:
-                                _cancelled_chunk = False
+                    _start_custom = partial(self.llm_instance.get_response_stream, **stream_llm_kwargs)
+                    if (_stream_cancel_token is None
+                            or getattr(_start_custom.func, "__func__", None) is LLM.get_response_stream):
+                        _custom_chunks = iter(_start_custom())  # LLM's own requests end with the turn
+                    else:
+                        _custom_chunks = _custom_stream_in_turn(_start_custom, _stream_cancel_token)
+                    with contextlib.closing(_yield_bound(_bind_step, _custom_chunks)) as chunks:
+                        for chunk in chunks:
                             if (response_content and chunk.startswith("Task interrupted: ")
                                     and _stream_cancel_token is not None and _stream_cancel_token.is_set()):
                                 chunk = "\n\n" + chunk  # a notice, not the end of the cut sentence
@@ -7599,8 +7589,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             if chunk:
                                 _yielded_text = True
                             yield chunk
-                            if _cancelled_chunk:
-                                break
 
                     _after_llm_input = self._custom_llm_after_input(
                         stream_llm_kwargs, response_content, _custom_llm_tally,

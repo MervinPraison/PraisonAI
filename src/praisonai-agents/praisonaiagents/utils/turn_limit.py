@@ -58,6 +58,27 @@ def request_timeout(configured, left):
     return min(left, configured) if isinstance(configured, (int, float)) and configured > 0 else left
 
 
+def yield_bound(bind, stream):
+    """Yield from ``stream``, entering ``bind()`` around each step and leaving it before the yield.
+
+    A consumer may drive each step in another context or between steps of another stream,
+    so a generator cannot keep context variables set while it is paused.
+    """
+    try:
+        while True:
+            with bind():
+                try:
+                    chunk = next(stream)
+                except StopIteration as stop:
+                    return stop.value
+            yield chunk
+    finally:
+        close = getattr(stream, "close", None)
+        if callable(close):
+            with bind():
+                close()
+
+
 def _close(stream):
     """Close a stream or its LiteLLM transport; an async one returns its awaitable."""
     for owner in (stream, getattr(stream, "response", None), getattr(stream, "completion_stream", None)):

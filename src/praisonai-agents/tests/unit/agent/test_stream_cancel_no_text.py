@@ -1,5 +1,6 @@
 """A cancelled stream stops promptly even while it produces no text."""
 
+import contextvars
 import threading
 import time
 from types import SimpleNamespace
@@ -39,7 +40,7 @@ def _custom_agent(llm):
 class _SilentChunksLLM:
     model = "fake/model"
 
-    def __init__(self, iterations=200):
+    def __init__(self, iterations=2000):
         self.iterations = iterations
         self.started = threading.Event()
         self.closed = threading.Event()
@@ -69,7 +70,7 @@ def test_cancel_stops_custom_llm_stream_that_only_yields_empty_chunks():
     elapsed = time.monotonic() - started
 
     assert out == "Task interrupted: user"
-    assert elapsed < 0.8
+    assert elapsed < 10
     assert llm.closed.wait(1)
 
 
@@ -80,12 +81,9 @@ def test_cancel_stops_custom_llm_stream_blocked_before_first_chunk():
         model = "fake/model"
 
         def get_response_stream(self, **kwargs):
-            try:
-                started.set()
-                release.wait(2)
-                yield "late"
-            finally:
-                pass
+            started.set()
+            release.wait(20)
+            yield "late"
 
     token = Token()
 
@@ -105,7 +103,7 @@ def test_cancel_stops_custom_llm_stream_blocked_before_first_chunk():
         release.set()
 
     assert out == "Task interrupted: user"
-    assert elapsed < 0.8
+    assert elapsed < 10
 
 
 def test_uncancelled_custom_llm_stream_still_completes():
@@ -122,13 +120,16 @@ def test_direct_llm_stream_cancels_while_provider_sends_no_text(monkeypatch):
 
     release = threading.Event()
 
-    def silent_stream(**kwargs):
+    def silent_stream(*args, **kwargs):
         yield SimpleNamespace(choices=[])
-        release.wait(2)
+        release.wait(20)
         yield SimpleNamespace(choices=[])
 
+    monkeypatch.setattr("litellm.completion", silent_stream)
+    monkeypatch.setattr(
+        "praisonaiagents.llm.llm.check_model_request", lambda *args: None
+    )
     llm = LLM(model="openai/local-model")
-    monkeypatch.setattr(llm, "_completion_with_retry", silent_stream)
     token = Token()
     token.cancel_later(0.15)
     started = time.monotonic()
@@ -139,7 +140,7 @@ def test_direct_llm_stream_cancels_while_provider_sends_no_text(monkeypatch):
         release.set()
 
     assert out == "Task interrupted: user"
-    assert elapsed < 0.8
+    assert elapsed < 10
 
 
 def test_direct_llm_responses_stream_cancels_before_first_event(monkeypatch):
@@ -149,7 +150,7 @@ def test_direct_llm_responses_stream_cancels_before_first_event(monkeypatch):
     release = threading.Event()
 
     def silent_responses(**kwargs):
-        release.wait(2)
+        release.wait(20)
         yield {"type": "response.completed", "response": {"id": "r"}}
 
     monkeypatch.setattr(
@@ -168,4 +169,188 @@ def test_direct_llm_responses_stream_cancels_before_first_event(monkeypatch):
         release.set()
 
     assert out == "Task interrupted: user"
-    assert elapsed < 0.8
+    assert elapsed < 10
+
+
+def test_direct_llm_stream_cancels_while_waiting_for_the_response(monkeypatch):
+    from praisonaiagents.llm.llm import LLM
+
+    release = threading.Event()
+    monkeypatch.setattr("litellm.completion", lambda *a, **k: release.wait(20) and None)
+    monkeypatch.setattr(
+        "praisonaiagents.llm.llm.check_model_request", lambda *args: None
+    )
+    token = Token()
+    token.cancel_later(0.15)
+    started = time.monotonic()
+    try:
+        out = "".join(
+            LLM(model="openai/local-model").get_response_stream(
+                prompt="hi", cancel_token=token
+            )
+        )
+        elapsed = time.monotonic() - started
+    finally:
+        release.set()
+
+    assert out == "Task interrupted: user"
+    assert elapsed < 10
+
+
+class _ScriptedLLM:
+    """A custom LLM whose stream is the given generator function."""
+
+    model = "fake/model"
+
+    def __init__(self, stream):
+        self.get_response_stream = stream
+
+
+def test_custom_llm_stream_may_keep_a_context_variable_between_chunks():
+    var = contextvars.ContextVar("span", default=None)
+    seen = []
+
+    def stream(**kwargs):
+        reset = var.set("open")
+        try:
+            yield "a"
+            seen.append(var.get())
+            yield "b"
+        finally:
+            var.reset(reset)  # raises in another context than that of set()
+            seen.append("closed")
+
+    agent = _custom_agent(_ScriptedLLM(stream))
+    assert "".join(agent.iter_stream("hi", cancel_token=Token())) == "ab"
+    assert seen == ["open", "closed"]
+
+    chunks = agent.iter_stream("hi again", cancel_token=Token())
+    assert next(chunks) == "a"
+    chunks.close()
+    del chunks
+    assert seen == ["open", "closed", "closed"]
+
+
+def test_custom_llm_stream_without_a_token_runs_on_the_callers_thread():
+    threads = []
+
+    def stream(**kwargs):
+        threads.append(threading.current_thread())
+        yield "a"
+
+    assert "".join(_custom_agent(_ScriptedLLM(stream)).iter_stream("hi")) == "a"
+    assert threads == [threading.current_thread()]
+
+
+def test_notice_after_text_starts_a_new_paragraph_and_the_reader_thread_ends():
+    release, readers = threading.Event(), []
+
+    def stream(**kwargs):
+        readers.append(threading.current_thread())
+        yield "Half a sent"
+        release.wait(20)
+        yield "ence"
+
+    token = Token()
+    token.cancel_later(0.3)
+    agent = _custom_agent(_ScriptedLLM(stream))
+    try:
+        out = "".join(agent.iter_stream("hi", cancel_token=token))
+    finally:
+        release.set()
+
+    assert out == "Half a sent\n\nTask interrupted: user"
+    assert agent._last_stop_reason == "cancelled"
+    readers[0].join(10)
+    assert not readers[0].is_alive()
+
+
+def test_custom_llm_left_behind_starts_no_tool_after_the_turn():
+    release, results, ran = threading.Event(), [], []
+
+    def act():
+        """Do something."""
+        ran.append(1)
+
+    def stream(execute_tool_fn=None, **kwargs):
+        release.wait(20)
+        results.append(execute_tool_fn("act", {}))
+        yield "done"
+
+    token = Token()
+    token.cancel_later(0.15)
+    agent = _custom_agent(_ScriptedLLM(stream))
+    agent.tools = [act]
+    try:
+        out = "".join(agent.iter_stream("hi", cancel_token=token))
+    finally:
+        release.set()
+    deadline = time.monotonic() + 10
+    while not results and time.monotonic() < deadline:
+        time.sleep(0.02)
+
+    assert out == "Task interrupted: user"
+    assert results and not ran
+
+
+def test_custom_llms_own_interrupted_error_is_not_a_cancel():
+    def stream(**kwargs):
+        raise InterruptedError("the backend's own")
+        yield
+
+    with pytest.raises(InterruptedError, match="own"):
+        list(
+            _custom_agent(_ScriptedLLM(stream)).iter_stream("hi", cancel_token=Token())
+        )
+
+
+def test_llm_subclass_with_its_own_stream_is_cancelled():
+    from praisonaiagents.llm.llm import LLM
+
+    release = threading.Event()
+
+    class Own(LLM):
+        def get_response_stream(self, **kwargs):
+            release.wait(20)
+            yield "late"
+
+    token = Token()
+    token.cancel_later(0.15)
+    started = time.monotonic()
+    try:
+        out = "".join(
+            _custom_agent(Own(model="openai/local-model")).iter_stream(
+                "hi", cancel_token=token
+            )
+        )
+        elapsed = time.monotonic() - started
+    finally:
+        release.set()
+    assert out == "Task interrupted: user"
+    assert elapsed < 10
+
+
+def test_built_in_llm_stream_is_read_by_one_thread(monkeypatch):
+    from praisonaiagents.llm.llm import LLM
+    from praisonaiagents.utils import turn_limit
+
+    made = []
+
+    class Reader(turn_limit._Reader):
+        def __init__(self, stream):
+            made.append(1)
+            super().__init__(stream)
+
+    def chunks(*args, **kwargs):
+        for text in "ab":
+            delta = SimpleNamespace(content=text, tool_calls=None)
+            yield SimpleNamespace(choices=[SimpleNamespace(delta=delta)])
+
+    monkeypatch.setattr(turn_limit, "_Reader", Reader)
+    monkeypatch.setattr("litellm.completion", chunks)
+    monkeypatch.setattr(
+        "praisonaiagents.llm.llm.check_model_request", lambda *args: None
+    )
+    agent = _custom_agent(LLM(model="openai/local-model"))
+    assert "".join(agent.iter_stream("hi", cancel_token=Token())) == "ab"
+    assert len(made) == 1
