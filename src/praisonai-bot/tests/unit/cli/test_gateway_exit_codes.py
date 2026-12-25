@@ -154,6 +154,7 @@ def test_bot_gateway_start_command_propagates_fatal_exit_code(monkeypatch):
         bot_gateway_cmd.gateway_start(
             host="127.0.0.1", port=8765, agents="/missing.yaml",
             config=None, preflight=False, openai_api=False, mcp=False,
+            pure=False,  # its Typer default is truthy, which sets PRAISONAI_NO_PLUGINS
         )
     assert excinfo.value.exit_code == GATEWAY_FATAL_CONFIG_EXIT_CODE
 
@@ -183,5 +184,6 @@ def test_bot_gateway_start_command_clean_shutdown_exits_zero(monkeypatch, tmp_pa
         bot_gateway_cmd.gateway_start(
             host="127.0.0.1", port=8765, agents=None,
             config=str(cfg), preflight=False, openai_api=False, mcp=False,
+            pure=False,
         )
     assert excinfo.value.exit_code == GATEWAY_OK_EXIT_CODE

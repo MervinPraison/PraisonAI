@@ -5,7 +5,7 @@ agent = Agent(
                 "Help users design software systems, create architecture diagrams, "
                 "plan system integrations, and provide guidance on scalability, "
                 "security, and best practices for software development.",
-    model="openai/gpt-4o-mini"
+    model="openai/gpt-6-luna"
 )
 
 response = agent.start("Hello! I'm your software architect assistant. "

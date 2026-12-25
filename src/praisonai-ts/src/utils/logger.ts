@@ -1,4 +1,5 @@
 import { PrettyLogger } from './pretty-logger';
+import { createAsyncStore, type AsyncStore } from '../agent/run-scope';
 
 export enum LogLevel {
     DEBUG = 0,
@@ -82,6 +83,11 @@ function circularReplacer() {
                 return '[Circular]';
             }
             seen.add(value);
+        }
+        // JSON.stringify(new Error('x')) is '{}': name, message and stack are not enumerable.
+        if (value instanceof Error) {
+            const { name, message, stack } = value;
+            return { ...value, name, message, stack };
         }
         return value;
     };
@@ -237,11 +243,20 @@ export class StructuredFormatter implements LogFormatter {
     }
 }
 
+/** What a debug call that prints nothing returns. A turn makes several. */
+const NOTHING = Promise.resolve();
+
 export class Logger {
     private static _level?: LogLevel;
     private static verbose: boolean = true;
     private static pretty: boolean = false;
     private static formatter: LogFormatter | null = null;
+    /** Agent runs in progress (see {@link Logger.duringRun}). */
+    private static runs = { quiet: 0, verbose: 0 };
+    /** Quiet runs in progress that `runVerbosity` does not know about. */
+    private static mutes = 0;
+    /** Whether the run this code belongs to prints. */
+    private static runVerbosity: AsyncStore<boolean> | null | undefined;
 
     private static get level(): LogLevel {
         if (this._level === undefined) {
@@ -267,6 +282,43 @@ export class Logger {
 
     static setVerbose(verbose: boolean): void {
         this.verbose = verbose;
+    }
+
+    /**
+     * Run one agent turn, printing only errors when the agent is not `verbose`.
+     * `setVerbose` cannot do that: it is shared, and an agent made later may
+     * have turned output back on.
+     *
+     * An async store slows every `await` of the process, so a run is marked
+     * with one only while quiet and verbose runs overlap. The run that starts
+     * second is the one marked, so unmarked runs are always all of one kind.
+     * @internal
+     */
+    static async duringRun<T>(verbose: boolean, run: () => Promise<T>): Promise<T> {
+        const kind = verbose ? 'verbose' : 'quiet';
+        const inherited = this.runVerbosity?.getStore();
+        let marked = this.runs[verbose ? 'quiet' : 'verbose'] > 0 || (inherited !== undefined && inherited !== verbose);
+        if (marked) {
+            if (this.runVerbosity === undefined) this.runVerbosity = createAsyncStore<boolean>();
+            marked = this.runVerbosity !== null;
+        }
+        const mutes = !verbose && !marked;
+        this.runs[kind]++;
+        if (mutes) this.mutes++;
+        try {
+            return await (marked ? this.runVerbosity!.run(verbose, run) : run());
+        } finally {
+            this.runs[kind]--;
+            if (mutes) this.mutes--;
+        }
+    }
+
+    private static get silent(): boolean {
+        if (!this.verbose) return true;
+        // Without an async store (Node 18) overlapping runs cannot be told apart: print rather than lose a warning.
+        if (this.runVerbosity === null && this.runs.verbose > 0) return false;
+        const verbose = this.runVerbosity?.getStore();
+        return verbose === undefined ? this.mutes > 0 : !verbose;
     }
 
     static setPretty(pretty: boolean): void {
@@ -297,13 +349,14 @@ export class Logger {
         message: string,
         context?: any,
         name?: string,
-        extraData?: Record<string, unknown> | null
+        extraData?: Record<string, unknown> | null,
+        always = false
     ): Promise<void> {
         if (level < this.level) {
             return;
         }
         // Errors always print; everything else honours setVerbose(false).
-        if (level < LogLevel.ERROR && !this.verbose) {
+        if (level < LogLevel.ERROR && !always && this.silent) {
             return;
         }
 
@@ -332,7 +385,7 @@ export class Logger {
             if (level === LogLevel.WARN) {
                 await PrettyLogger.warning(labelled, context);
             } else if (level === LogLevel.ERROR) {
-                await PrettyLogger.error(labelled, context);
+                await PrettyLogger.error(labelled, context instanceof Error ? circularReplacer()('', context) : context);
             } else {
                 await PrettyLogger.info(labelled, context);
             }
@@ -355,8 +408,8 @@ export class Logger {
         }
     }
 
-    static async debug(message: string, context?: any): Promise<void> {
-        await this.log(LogLevel.DEBUG, message, context);
+    static debug(message: string, context?: any): Promise<void> {
+        return LogLevel.DEBUG < this.level ? NOTHING : this.log(LogLevel.DEBUG, message, context);
     }
 
     static async info(message: string, context?: any): Promise<void> {
@@ -367,12 +420,17 @@ export class Logger {
         await this.log(LogLevel.WARN, message, context);
     }
 
+    /** A warning about something lost, which `verbose: false` does not hide (Python: `logger.warning`). */
+    static async warnAlways(message: string, context?: any): Promise<void> {
+        await this.log(LogLevel.WARN, message, context, undefined, undefined, true);
+    }
+
     static async error(message: string, context?: any): Promise<void> {
         await this.log(LogLevel.ERROR, message, context);
     }
 
     static async success(message: string, data?: unknown): Promise<void> {
-        if (!this.verbose) return;
+        if (this.silent) return;
 
         if (this.pretty) {
             await PrettyLogger.success(message, data);
@@ -385,7 +443,7 @@ export class Logger {
     }
 
     static async startSpinner(text: string): Promise<void> {
-        if (!this.verbose) return;
+        if (this.silent) return;
 
         if (this.pretty) {
             await PrettyLogger.startSpinner(text);
@@ -395,7 +453,7 @@ export class Logger {
     }
 
     static async updateSpinner(text: string): Promise<void> {
-        if (!this.verbose) return;
+        if (this.silent) return;
 
         if (this.pretty) {
             await PrettyLogger.updateSpinner(text);
@@ -405,6 +463,7 @@ export class Logger {
     }
 
     static async stopSpinner(success: boolean = true): Promise<void> {
+        // Not `silent`: a spinner started before a mute must still stop.
         if (!this.verbose) return;
 
         if (this.pretty) {
@@ -415,7 +474,7 @@ export class Logger {
     }
 
     static async table(headers: string[], data: (string | number)[][]): Promise<void> {
-        if (!this.verbose) return;
+        if (this.silent) return;
 
         if (this.pretty) {
             await PrettyLogger.table(headers, data);
@@ -426,7 +485,7 @@ export class Logger {
     }
 
     static async section(title: string, content: string): Promise<void> {
-        if (!this.verbose) return;
+        if (this.silent) return;
 
         if (this.pretty) {
             await PrettyLogger.section(title, content);

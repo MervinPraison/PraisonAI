@@ -55,7 +55,7 @@ def tts_tool(
     Args:
         text: Text to convert to speech
         voice: Voice to use (e.g., "alloy", "echo", "fable", "onyx", "nova", "shimmer")
-        model: TTS model (default: "openai/tts-1")
+        model: TTS model (default: "openai/gpt-audio-1.5")
         output_dir: Directory to save audio (default: temp directory)
         output_format: Audio format (mp3, opus, aac, flac, wav)
         speed: Speaking-rate multiplier (0.25 to 4.0); provider default when None
@@ -87,7 +87,8 @@ def tts_tool(
             )
         
         # Build kwargs
-        kwargs = {"response_format": output_format}
+        # OpenAI's name for Ogg Opus, the voice-note format, is "opus".
+        kwargs = {"response_format": "opus" if output_format.lower() == "ogg" else output_format}
         if voice:
             kwargs["voice"] = voice
         if model:
@@ -137,7 +138,7 @@ def stt_tool(
     Args:
         audio_path: Path to audio file to transcribe
         language: Language code (e.g., "en", "es", "fr")
-        model: STT model (default: "openai/whisper-1")
+        model: STT model (default: "openai/gpt-transcribe")
         
     Returns:
         Dict with:
@@ -223,11 +224,14 @@ def create_tts_tool():
     return tts
 
 
-def create_stt_tool():
+def create_stt_tool(model: Optional[str] = None):
     """
     Create an STT tool function for use with agents.
     
     Returns a function that can be added to an agent's tools list.
+    
+    Args:
+        model: STT model the tool uses (default: "openai/gpt-transcribe")
     
     Example:
         from praisonai_bot.tools.audio import create_stt_tool
@@ -255,7 +259,7 @@ def create_stt_tool():
         Returns:
             Transcribed text, or error message
         """
-        result = stt_tool(audio_path, language=language)
+        result = stt_tool(audio_path, language=language, model=model)
         if result["success"]:
             return result["text"]
         return f"Error: {result['error']}"

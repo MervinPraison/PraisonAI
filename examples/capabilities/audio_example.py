@@ -11,12 +11,12 @@ from praisonai.capabilities import transcribe, speech
 
 print("=== Audio Transcription ===")
 print("To transcribe audio, use:")
-print("  result = transcribe('audio.mp3', model='whisper-1')")
+print("  result = transcribe('audio.mp3', model='gpt-transcribe')")
 print("  print(result.text)")
 
 print("\n=== Text-to-Speech ===")
 print("To generate speech, use:")
-print("  audio_data = speech('Hello world', model='tts-1', voice='alloy')")
+print("  audio_data = speech('Hello world', model='openai/gpt-audio-1.5', voice='alloy')")
 print("  # Save to file or play")
 
 print("\nNote: These operations require audio files or generate audio output.")

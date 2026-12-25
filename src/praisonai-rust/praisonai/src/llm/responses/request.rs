@@ -10,7 +10,7 @@ use super::super::endpoint::Endpoint;
 use super::super::noted::{replay, Notes, Part};
 use super::super::openai::{
     effort_and_temperature, json_schema, never_reasons, wire_model, wire_schema, BAD_SCHEMA,
-    NO_SCHEMAS, NO_TEMPERATURE,
+    NO_SCHEMAS, NO_STREAMING, NO_TEMPERATURE,
 };
 use super::super::output::instruction;
 use super::super::{LlmConfig, LlmRequest, Message, Role, ToolCall};
@@ -19,6 +19,7 @@ use crate::error::{LlmErrorKind, LlmFailure};
 use crate::tools::ToolDefinition;
 
 pub(super) const FALLBACKS: &[Fallback] = &[
+    NO_STREAMING,
     NO_TEMPERATURE,
     Fallback {
         signs: NO_SCHEMAS,
@@ -265,9 +266,10 @@ mod tests {
     use super::super::super::driver::Wire;
     use super::super::super::endpoint::Deadline;
     use super::super::super::test_server::{Reply, TestServer};
-    use super::super::super::{LlmProvider, OutputSchema};
+    use super::super::super::{LlmEvent, LlmProvider, OutputSchema};
     use super::super::{OpenAiResponsesProvider, Responses};
     use super::*;
+    use futures::StreamExt;
     use std::time::Duration;
     use LlmErrorKind::*;
 
@@ -455,8 +457,19 @@ mod tests {
             ("gpt-6-luna", (None, Some("none")), (None, Some("none"))),
             ("gpt-6-luna", (Some(0.5), Some("low")), (None, Some("low"))),
             ("gpt-5.4", (Some(0.5), None), (None, None)),
-            ("gpt-5.4", (Some(0.5), Some("none")), (None, Some("none"))),
+            ("gpt-5.4", (None, Some("none")), (None, Some("none"))),
+            (
+                "gpt-5.4",
+                (Some(0.5), Some("none")),
+                (Some(0.5), Some("none")),
+            ),
             ("ft:o4-mini:org::id", (Some(0.5), None), (None, None)),
+            ("o3", (Some(0.5), Some("none")), (None, Some("none"))),
+            (
+                "gpt-5-mini",
+                (Some(0.5), Some("none")),
+                (None, Some("none")),
+            ),
         ] {
             let mut config = config(model, OFFICIAL);
             if let Some(temperature) = set.0 {
@@ -792,6 +805,30 @@ mod tests {
         let error = error.unwrap_err();
         assert_eq!(error.llm_failure().unwrap().kind, InvalidRequest);
         assert_eq!(server.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_organization_that_may_not_stream_gets_the_whole_reply() {
+        let refusal = "Your organization must be verified to stream this model.";
+        let good = Reply::json(json!({"status": "completed", "output": [{
+            "type": "message", "role": "assistant",
+            "content": [{"type": "output_text", "text": "ok"}],
+        }]}));
+        let server = TestServer::start([refuses(BAD_REQUEST, refusal), good]).await;
+        let config = config("test-model", &server.base_url).max_retries(0);
+        let provider = OpenAiResponsesProvider::new(config);
+        let events = provider.chat_events(&[Message::user("Hi")], None).await;
+        let events: Vec<_> = events.unwrap().collect().await;
+        let Some(Ok(LlmEvent::Completed(reply))) = events.last() else {
+            panic!("{events:?}");
+        };
+        assert_eq!(reply.content, "ok");
+        let streams = server
+            .requests()
+            .iter()
+            .map(|r| r.body["stream"] == true)
+            .collect::<Vec<_>>();
+        assert_eq!(streams, [true, false]);
     }
 
     #[tokio::test]

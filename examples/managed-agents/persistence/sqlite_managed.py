@@ -29,7 +29,7 @@ db = DB(database_url=DB_PATH)
 managed = ManagedAgent(
     provider="local", db=db,
     config=LocalManagedConfig(
-        model="gpt-4o-mini", name="SQLite Memory Agent",
+        model="gpt-6-luna", name="SQLite Memory Agent",
         system="You are a helpful assistant. Remember all facts the user tells you.",
     ),
 )

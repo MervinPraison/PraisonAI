@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 from dotenv import find_dotenv, load_dotenv
 
 # Security: blocklist of environment variable keys that must not be set from
@@ -40,8 +42,14 @@ def _load_env_once():
     if not _env_loaded:
         # Search from the CWD, not this module's directory (which would pick
         # up a .env above the package/install location).
-        load_dotenv(find_dotenv(usecwd=True))
+        path, before = find_dotenv(usecwd=True), set(os.environ)
+        load_dotenv(path)
         _env_loaded = True
+        try:
+            from praisonaiagents.config.project_env import drop_project_env
+        except ImportError:  # an older praisonaiagents: the file loads as it did
+            return
+        drop_project_env(path, before)
 
 
 def _validate_env_key(key) -> None:

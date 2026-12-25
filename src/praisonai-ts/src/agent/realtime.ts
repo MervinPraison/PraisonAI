@@ -21,6 +21,9 @@
  *      pretends to have connected.
  */
 
+import { timerDelay } from '../utils/timers';
+import { setHidden } from '../utils/hidden';
+
 // ============================================================================
 // WebSocket transport abstraction
 // ============================================================================
@@ -373,18 +376,18 @@ export class RealtimeAgent {
   private readonly instructions?: string;
   private readonly verbose: boolean;
   private readonly realtimeConfig: Required<RealtimeConfig>;
-  private readonly apiKey?: string;
+  private readonly apiKey!: string | undefined;
   private readonly urlOverride?: string;
-  private readonly extraHeaders: Record<string, string>;
+  private readonly extraHeaders!: Record<string, string>;
   private readonly webSocketImpl?: WebSocketConstructorLike;
   private readonly connectTimeoutMs: number;
 
   private connected: boolean = false;
-  private ws: WebSocketLike | null = null;
+  private ws!: WebSocketLike | null;
   /** In-flight connect(), so concurrent callers share one handshake. */
   private connecting: Promise<void> | null = null;
   /** The socket being opened by the in-flight connect(), for cancellation. */
-  private connectingSocket: WebSocketLike | null = null;
+  private connectingSocket!: WebSocketLike | null;
   /** Bumped on every teardown/disconnect so a stale handshake can abort. */
   private connectGeneration: number = 0;
   private eventHandlers: Map<RealtimeEventType, Array<(event: RealtimeEvent) => void>> = new Map();
@@ -397,9 +400,14 @@ export class RealtimeAgent {
     this.llm = config.llm || process.env.OPENAI_REALTIME_MODEL || RealtimeAgent.DEFAULT_MODEL;
     this.instructions = config.instructions;
     this.verbose = config.verbose ?? true;
-    this.apiKey = config.apiKey || process.env.OPENAI_API_KEY;
+    // A Node socket keeps the headers of its handshake.
+    setHidden(this, {
+      apiKey: config.apiKey || process.env.OPENAI_API_KEY,
+      extraHeaders: { ...(config.headers ?? {}) },
+      ws: null,
+      connectingSocket: null,
+    });
     this.urlOverride = config.url;
-    this.extraHeaders = { ...(config.headers ?? {}) };
     this.webSocketImpl = config.webSocket;
     this.connectTimeoutMs = config.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
 
@@ -574,7 +582,7 @@ export class RealtimeAgent {
             /* already gone */
           }
           reject(new Error(`Timed out after ${this.connectTimeoutMs}ms connecting to ${url}`));
-        }, this.connectTimeoutMs);
+        }, timerDelay(this.connectTimeoutMs));
         if (typeof (timer as any).unref === 'function') (timer as any).unref();
 
         const settle = (error?: Error) => {

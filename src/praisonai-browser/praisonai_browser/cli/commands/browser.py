@@ -67,7 +67,7 @@ def start_server(
     to communicate with PraisonAI agents.
     
     Example:
-        praisonai browser start --port 8765 --model gpt-4o
+        praisonai browser start --port 8765 --model gpt-6-luna
     """
     try:
         from praisonai_browser import BrowserServer
@@ -509,7 +509,7 @@ def run_agent(
     which only forwards goal, model and max-steps. Playwright/hybrid honour
     goal, url, model and max-steps but do not implement these extras):
         --max-retries: Automatic retry with alternative selectors on failures
-        --vision: Enable vision-based element detection (requires gpt-4o)
+        --vision: Enable vision-based element detection (needs a model that takes images, e.g. gpt-6-luna)
         --screenshots: Save screenshots of each step for debugging
         --no-record: Disable session recording (CDP engine only)
     

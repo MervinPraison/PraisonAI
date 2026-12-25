@@ -20,8 +20,9 @@ logger = logging.getLogger(__name__)
 # Supported image extensions for vision/description
 SUPPORTED_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.svg', '.tiff'}
 
-# Default vision-capable models (gpt-4o has better vision support than gpt-4o-mini)
-DEFAULT_VISION_MODEL = "gpt-4o"
+# Default vision-capable model. The ``openai/`` prefix lets LiteLLM resolve the
+# provider even when its bundled model map does not list this id yet.
+DEFAULT_VISION_MODEL = "openai/gpt-6-luna"
 
 # Default image generation models
 DEFAULT_IMAGE_GEN_MODEL = "gpt-image-2.5-flare"
@@ -44,7 +45,7 @@ class ImageHandler(FlagHandler):
     """
     Handler for --image flag (Image Description/Vision).
     
-    Describes/analyzes existing images using vision-capable LLMs like GPT-4o.
+    Describes/analyzes existing images using vision-capable LLMs like GPT-6 Luna.
     This is for understanding what's IN an image, not generating new images.
     
     Example:
@@ -68,6 +69,7 @@ class ImageHandler(FlagHandler):
     def check_dependencies(self) -> Tuple[bool, str]:
         """Check if litellm is available for vision."""
         try:
+            import praisonaiagents.agent  # noqa: F401  (applies the project .env rule before litellm loads a .env)
             import litellm
             return True, ""
         except ImportError:
@@ -265,12 +267,12 @@ class ImageGenerateHandler(FlagHandler):
     """
     Handler for --image-generate flag (Image Generation).
     
-    Generates NEW images from text prompts using DALL-E or similar models.
+    Generates NEW images from text prompts using GPT Image or similar models.
     This is for CREATING images, not analyzing existing ones.
     
     Example:
         praisonai "A sunset over mountains" --image-generate
-        praisonai "A cat wearing a hat" --image-generate --llm dall-e-3
+        praisonai "A cat wearing a hat" --image-generate --llm gpt-image-2.6-sunburst
     """
     
     @property
@@ -307,7 +309,7 @@ class ImageGenerateHandler(FlagHandler):
         
         Args:
             prompt: Text description of the image to generate
-            llm: Image generation model (dall-e-3, dall-e-2, etc.)
+            llm: Image generation model (gpt-image-2.5-flare, gpt-image-2.6-sunburst, etc.)
             output_path: Optional path to save the generated image
             
         Returns:

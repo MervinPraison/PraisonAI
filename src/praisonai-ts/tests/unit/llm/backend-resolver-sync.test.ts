@@ -4,7 +4,7 @@
  * The sync resolver used to reach its providers through bare require() calls
  * inside its body. Replacing those with static imports must not change what it
  * resolves: the native registry when asked for it (or when the AI SDK check has
- * not run), the AI SDK backend once isAISDKAvailable() has cached a positive
+ * not run), the AI SDK backend for a provider without a client of our own once isAISDKAvailable() has cached a positive
  * result, and — the case the require() version got WRONG under native ESM,
  * where the shim repointed it at the CommonJS twin and hence at a second
  * registry — providers registered on the default registry by the caller.
@@ -89,11 +89,11 @@ describe('resolveBackendSync', () => {
   it('resolves through the AI SDK backend once availability is cached', async () => {
     // `ai` is a devDependency, so the check caches true.
     expect(await isAISDKAvailable()).toBe(true);
-    const result = resolveBackendSync('openai/gpt-4o-mini');
+    const result = resolveBackendSync('mistral/mistral-large-latest');
     expect(result.source).toBe('ai-sdk');
-    expect(result.providerId).toBe('openai');
-    expect(result.provider.providerId).toBe('openai');
-    expect(result.provider.modelId).toBe('gpt-4o-mini');
+    expect(result.providerId).toBe('mistral');
+    expect(result.provider.providerId).toBe('mistral');
+    expect(result.provider.modelId).toBe('mistral-large-latest');
   });
 
   it('resolves a provider the caller registered on the default registry', () => {

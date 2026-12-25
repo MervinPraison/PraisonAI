@@ -40,14 +40,15 @@ export {
 import type { LLMProvider, ProviderConfig } from './types';
 import { getDefaultRegistry } from './registry';
 import type { ProviderConstructor, ProviderRegistry } from './registry';
+import { googleApiKey } from './google';
 import { getEnv } from '../openaiClientOptions';
 import { FALLBACK_DEFAULT_MODEL } from '../default-model';
 
 /**
  * Parse model string into provider and model ID
  * Supports formats:
- * - "provider/model" (e.g., "openai/gpt-4o")
- * - "model" (defaults to OpenAI, e.g., "gpt-4o-mini")
+ * - "provider/model" (e.g., "openai/gpt-6-luna")
+ * - "model" (defaults to OpenAI, e.g., "gpt-6-luna")
  */
 export function parseModelString(model: string): { providerId: string; modelId: string } {
   if (model.includes('/')) {
@@ -95,10 +96,10 @@ export interface CreateProviderOptions {
  * 
  * @example String input (backward compatible)
  * ```typescript
- * const provider = createProvider('openai/gpt-4o');
+ * const provider = createProvider('openai/gpt-6-luna');
  * const provider = createProvider('anthropic/claude-3-5-sonnet-latest');
  * const provider = createProvider('google/gemini-2.0-flash');
- * const provider = createProvider('gpt-4o-mini'); // Defaults to OpenAI
+ * const provider = createProvider('gpt-6-luna'); // Defaults to OpenAI
  * ```
  * 
  * @example Custom provider (after registration)
@@ -115,7 +116,7 @@ export interface CreateProviderOptions {
  * 
  * @example Spec object
  * ```typescript
- * const provider = createProvider({ name: 'openai', modelId: 'gpt-4o', config: { timeout: 5000 } });
+ * const provider = createProvider({ name: 'openai', modelId: 'gpt-6-luna', config: { timeout: 5000 } });
  * ```
  */
 export function createProvider(
@@ -194,7 +195,7 @@ export function isProviderAvailable(providerId: string): boolean {
       return !!getEnv('ANTHROPIC_API_KEY');
     case 'google':
     case 'gemini':
-      return !!getEnv('GOOGLE_API_KEY');
+      return !!googleApiKey();
     default:
       // For custom providers, assume available if registered
       // Users can override this behavior

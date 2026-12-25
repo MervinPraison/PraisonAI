@@ -9,12 +9,12 @@ agents:
   personal:
     name: "Personal Assistant"
     instructions: "You are a friendly personal assistant. Help users with everyday tasks."
-    llm: "gpt-4o-mini"
+    llm: "gpt-6-luna"
 
   support:
     name: "Support Agent"
     instructions: "You are a customer support agent. Be professional and helpful."
-    llm: "gpt-4o-mini"
+    llm: "gpt-6-luna"
 
 channels:
   telegram:

@@ -10,6 +10,8 @@ Provides unified cost calculation with:
 import sys
 from typing import Any, Dict, Optional
 
+from .. import _litellm_env  # noqa: F401  (before litellm loads a .env)
+
 # Fallback pricing per 1M tokens (used when litellm not available)
 # These are approximate and cover the most common models.
 # Optional "cache_read"/"cache_write" are multipliers of the input rate for

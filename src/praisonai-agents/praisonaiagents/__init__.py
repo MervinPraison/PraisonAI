@@ -829,6 +829,7 @@ def warmup(include_litellm: bool = False, include_openai: bool = True) -> dict:
     if include_litellm:
         start = time.perf_counter()
         try:
+            from . import _litellm_env  # noqa: F401  (before litellm loads a .env)
             import litellm
             # Also configure litellm to avoid first-call overhead
             litellm.telemetry = False

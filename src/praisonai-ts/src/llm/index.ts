@@ -19,11 +19,17 @@
  *   named provider.
  */
 
-import OpenAI from 'openai';
+import type OpenAI from 'openai';
 import type { ChatCompletionMessageParam } from 'openai/resources/chat/completions';
 import { buildOpenAIClientOptions, resolveOpenAIApiKey } from './openaiClientOptions';
-import { openaiSamplingParams, openaiTokenLimitParam } from './openai';
+import { openaiSamplingParams, openaiTokenLimitParam } from './openai-service';
+import { checkModelRequest } from '../model-harness/guard';
+import { untilFinished } from './answer-outcome';
+import { OpenAIFetchClient, type ChatClient } from './openai-fetch';
+import { createChat } from './chat-request';
 import { FunctionTool, type ToolConfig, type ToolContext } from '../tools/decorator';
+import { timerDelay } from '../utils/timers';
+import { setHidden } from '../utils/hidden';
 
 // ============================================================================
 // Events (Python parity: `events: List[Any]` -> litellm callbacks)
@@ -403,22 +409,24 @@ function profileKey(profile: LLMFailoverProfile | null): string {
  * `apiVersion`, Ollama, vLLM, OpenRouter, LiteLLM proxies, ...).
  *
  * @example
- * const llm = new BaseLLM({ model: 'gpt-4o-mini', topP: 0.9, seed: 7, stopPhrases: ['END'] });
+ * const llm = new BaseLLM({ model: 'gpt-6-luna', topP: 0.9, seed: 7, stopPhrases: ['END'] });
  * const { text } = await llm.generate('Say hi');
  */
 export class BaseLLM implements LLM {
-  config: LLMConfig;
-  private client: OpenAI | null = null;
-  private profileClients = new Map<string, OpenAI>();
+  config!: LLMConfig;
+  private client!: OpenAI | null;
+  private chatClients = new Map<string, ChatClient>();
   private listeners: LLMEventListener[];
-  private resolvedAuth: LLMAuth | null = null;
-  private initialProfile: LLMFailoverProfile | null | undefined = undefined;
+  private resolvedAuth!: LLMAuth | null;
+  private initialProfile!: LLMFailoverProfile | null | undefined;
 
   constructor(config: LLMConfig) {
-    this.config = {
-      ...config,
-      events: config.events ?? [],
-    };
+    setHidden(this, {
+      config: { ...config, events: config.events ?? [] },
+      client: null,
+      resolvedAuth: null,
+      initialProfile: undefined,
+    });
     this.listeners = [...(this.config.events ?? [])];
     this.validateAnthropicOnlyOptions(config);
   }
@@ -544,24 +552,27 @@ export class BaseLLM implements LLM {
     this.resolvedAuth = await resolveAuth(this.config.auth);
   }
 
-  /** The lazily constructed OpenAI-compatible client (default credentials). */
+  /**
+   * A client of the `openai` package with this LLM's credentials, for the
+   * package's other features. Once you have asked for it, or when a subclass
+   * returns its own, chat requests go through it too.
+   */
   async getClient(): Promise<OpenAI> {
     await this.ensureAuth();
-    if (!this.client) {
-      this.client = new OpenAI(this.buildClientOptions() as ConstructorParameters<typeof OpenAI>[0]);
-    }
-    return this.client;
+    if (this.client) return this.client;
+    const { default: Client } = await import('openai');
+    return (this.client ??= new Client(this.buildClientOptions() as ConstructorParameters<typeof OpenAI>[0]));
   }
 
-  /** A client for a failover profile, cached per profile. */
-  private async getClientFor(profile: LLMFailoverProfile | null): Promise<OpenAI> {
-    if (!profile) return this.getClient();
+  /** The client that sends chat requests, kept for each failover profile. */
+  private async getClientFor(profile: LLMFailoverProfile | null): Promise<ChatClient> {
+    if (!profile && (this.client || this.getClient !== BaseLLM.prototype.getClient)) return this.getClient();
     await this.ensureAuth();
     const key = profileKey(profile);
-    let client = this.profileClients.get(key);
+    let client = this.chatClients.get(key);
     if (!client) {
-      client = new OpenAI(this.buildClientOptions(profile) as ConstructorParameters<typeof OpenAI>[0]);
-      this.profileClients.set(key, client);
+      client = new OpenAIFetchClient(this.buildClientOptions(profile));
+      this.chatClients.set(key, client);
     }
     return client;
   }
@@ -712,7 +723,8 @@ export class BaseLLM implements LLM {
       model,
       typeof out.temperature === 'number' ? out.temperature : 0.7,
       hasTools,
-      hasExplicitSampling
+      hasExplicitSampling,
+      this.config.baseURL
     );
     if (lunaSampling.reasoning_effort) {
       out.reasoning_effort = lunaSampling.reasoning_effort;
@@ -787,7 +799,7 @@ export class BaseLLM implements LLM {
 
   /** Overridable for tests; mirrors Python's `time.sleep(retry_delay)`. */
   protected sleep(ms: number): Promise<void> {
-    return new Promise(resolve => setTimeout(resolve, ms));
+    return new Promise(resolve => setTimeout(resolve, timerDelay(ms)));
   }
 
   /** Python parity: `resolve_failover_decision`. `attempt` is 1-based. */
@@ -851,9 +863,10 @@ export class BaseLLM implements LLM {
    * mark the active profile failed, rotate to the next profile and retry
    * (up to `DEFAULT_MAX_RETRIES`), surfacing the error when no alternate
    * profile exists or the error is not retryable. Without a manager the
-   * request is made once (the OpenAI SDK's own transport retries still apply).
+   * request only gets the usual quick retries of `createChat`.
    */
   protected async completion(body: Record<string, unknown>, signal?: AbortSignal): Promise<any> {
+    checkModelRequest(String(body.model ?? this.config.model));
     const options = this.buildRequestOptions(signal);
     const manager = this.config.failoverManager;
     let active = this.startingProfile();
@@ -866,7 +879,7 @@ export class BaseLLM implements LLM {
       this.emit({ type: 'llm_start', request, model: String(request.model) });
       try {
         const client = await this.getClientFor(active);
-        const response = await client.chat.completions.create(request as any, options as any);
+        const response = await createChat(client, request as any, { ...options, ...(manager ? { maxRetries: 0 } : {}) } as any);
         this.managerMarkSuccess(active);
         this.emit({ type: 'llm_end', request, response, durationMs: Date.now() - started, model: String(request.model) });
         return response;
@@ -956,7 +969,11 @@ export class BaseLLM implements LLM {
     const messages = this.buildMessages(prompt, options);
     const body = { ...this.buildRequestParams(messages), stream: true };
     const stream: any = await this.completion(body, options?.signal);
-    for await (const chunk of stream) {
+    const chunks = untilFinished(stream as AsyncIterable<any>, (chunk) => {
+      const choice = chunk?.choices?.[0];
+      return { text: choice?.delta?.content, finished: choice?.finish_reason };
+    }, options?.signal);
+    for await (const chunk of chunks) {
       const token = chunk?.choices?.[0]?.delta?.content;
       if (token) yield token;
     }

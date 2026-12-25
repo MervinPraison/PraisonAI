@@ -334,6 +334,17 @@ class TestFileSystemArtifactStore:
             loaded = loaded[0]
         assert loaded == {"password": "[REDACTED]"}
 
+    @pytest.mark.parametrize("content,stored", [
+        (b"found gho_" + b"a1B2" * 9 + b" here", b"found [REDACTED] here"),
+        (f"caf\u00e9 password={'x1' * 4}\r\n".encode(), "caf\u00e9 password=[REDACTED]\r\n".encode()),
+        (b"\x89PNG\xff password=" + b"x1" * 4, b"\x89PNG\xff password=" + b"x1" * 4),
+    ])
+    def test_text_in_bytes_is_redacted_and_binary_is_kept(self, temp_store, content, stored):
+        from praisonaiagents.context.artifacts import ArtifactMetadata
+
+        ref = temp_store.store(content, ArtifactMetadata(agent_id="agent1", run_id="run1"))
+        assert temp_store.load(ref) == stored
+
     def test_store_works_with_a_core_without_redact_content(self, tmp_path, monkeypatch):
         """An older praisonaiagents has no redact_content(); secrets are still masked."""
         import runpy
@@ -348,7 +359,7 @@ class TestFileSystemArtifactStore:
 
         assert store.load(store.store({"id": 1, "tokens": 5}, metadata)) == {"id": 1, "tokens": 5}
         fake = "x1" * 4
-        for content in (f"password={fake} x", {"password": fake}, {"token": 5}):
+        for content in (f"password={fake} x", f"password={fake} x".encode(), {"password": fake}, {"token": 5}):
             loaded = store.load(store.store(content, metadata))
             assert "[REDACTED]" in str(loaded) and fake not in str(loaded)
         assert store.load(store.store(f"password={fake} x".encode(), metadata)) == b"[REDACTED] x"

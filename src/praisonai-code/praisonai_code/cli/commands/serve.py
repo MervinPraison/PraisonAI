@@ -359,7 +359,7 @@ def serve_acp(
     Examples:
         praisonai serve acp
         praisonai serve acp --workspace ./my-project
-        praisonai serve acp --model gpt-4o
+        praisonai serve acp --model gpt-6-luna
     """
     output = get_output_controller()
     

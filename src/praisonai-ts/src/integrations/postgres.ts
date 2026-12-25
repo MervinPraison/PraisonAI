@@ -5,6 +5,8 @@
  */
 
 import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
+import { optionalImport } from '../utils/optional-import';
+import { setHidden } from '../utils/hidden';
 
 export interface PostgresConfig {
   /** Database connection URL */
@@ -128,6 +130,7 @@ export class NLPostgresClient {
       timeout: 30000,
       ...config,
     };
+    setHidden(this, { config: this.config });
   }
 
   /**
@@ -138,7 +141,7 @@ export class NLPostgresClient {
 
     try {
       // @ts-ignore - Optional dependency
-      const { Pool } = await import('pg');
+      const { Pool } = await optionalImport<any>('pg', () => import('pg'), { neededBy: 'The Postgres integration' });
       this.pool = new Pool({
         connectionString: this.config.connectionUrl,
         statement_timeout: this.config.timeout,
@@ -151,10 +154,7 @@ export class NLPostgresClient {
       // Load schema
       await this.loadSchema();
     } catch (error: any) {
-      throw new Error(
-        `Failed to connect to PostgreSQL: ${error.message}. ` +
-        'Install with: npm install pg'
-      );
+      throw new Error(`Failed to connect to PostgreSQL: ${error.message}`);
     }
   }
 

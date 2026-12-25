@@ -4,7 +4,8 @@
  * Python parity with praisonaiagents/tools/decorator.py `tool()`.
  */
 
-import { getApprovalManager, ToolApprovalDeniedError } from '../ai/tool-approval';
+import { createCLIApprovalPrompt, getApprovalManager, ToolApprovalDeniedError } from '../ai/tool-approval';
+import { timerDelay } from '../utils/timers';
 import {
   INPUT,
   OUTPUT,
@@ -14,6 +15,10 @@ import {
   type ToolGuardrailSpec,
 } from '../guardrails/tool-guardrails';
 import { ToolValidationError } from './base';
+import { toToolParameters } from '../schema/to-json-schema';
+import { checkArguments } from '../schema/check-arguments';
+import { describeFunction } from './from-function';
+import type { ArgsOf, InputOf, NotASchema, SchemaLike, Written } from './infer';
 
 export interface ToolParameters {
   type: 'object';
@@ -84,6 +89,11 @@ export interface ToolConfig<TParams = any, TResult = any> {
    */
   restartSafe?: boolean;
   /**
+   * `false` keeps calls of this tool from overlapping any other call of the
+   * same round, for example when it moves a shared browser or cursor.
+   */
+  parallel?: boolean;
+  /**
    * Python parity: input_guardrails (Optional[Any], default None). Guardrails
    * that gate THIS tool's arguments before it runs. A single guardrail or an
    * array; each entry is a function taking the arguments, or an object
@@ -103,6 +113,8 @@ export interface ToolContext {
   sessionId?: string;
   runId?: string;
   signal?: AbortSignal;
+  /** The model's id for this call, when an Agent runs the tool. */
+  toolCallId?: string;
   /**
    * Set by a durable-resume caller when this call was in flight at the time
    * of a crash and is being replayed. Tools that are not restart-safe refuse
@@ -218,6 +230,8 @@ export class FunctionTool<TParams = any, TResult = any> {
   readonly description: string;
   /** Base parameters schema (before dynamicSchemaOverrides). */
   readonly parameters: ToolParameters;
+  /** The parameters as given: a schema object checks and types the arguments itself. */
+  private readonly schema: unknown;
   readonly category?: string;
   /** Python parity: version (str, default "1.0.0"). */
   readonly version: string;
@@ -227,6 +241,8 @@ export class FunctionTool<TParams = any, TResult = any> {
   readonly approval?: boolean | string;
   /** Python parity: restart_safe. */
   readonly restartSafe?: boolean;
+  /** `false`: an Agent never runs this tool together with another call. */
+  readonly parallel?: boolean;
   private readonly executeFn: (params: TParams, context?: ToolContext) => Promise<TResult> | TResult;
   private readonly availabilityFn?: () => [boolean, string];
   private readonly schemaOverride?: (schema: ToolParameters) => ToolParameters;
@@ -242,7 +258,10 @@ export class FunctionTool<TParams = any, TResult = any> {
     // the tool schema the model reads, so a different wording is a different
     // prompt.
     this.description = config.description || `Tool: ${config.name}`;
-    this.parameters = this.normalizeParameters(config.parameters);
+    // Converted here, once, so a turn never pays for it and a bad schema fails
+    // where the tool is written.
+    this.parameters = toToolParameters(config.parameters, `Tool '${config.name}'`);
+    this.schema = config.parameters;
     this.category = config.category;
     this.executeFn = config.execute;
     this.version = config.version ?? '1.0.0';
@@ -252,6 +271,7 @@ export class FunctionTool<TParams = any, TResult = any> {
     this.approval = resolveApproval(config.approval, config.requiresApproval, config.name);
     this.toModelOutputFn = config.toModelOutput;
     this.restartSafe = config.restartSafe;
+    this.parallel = config.parallel;
     // Coerce at definition time so a malformed declaration surfaces where it
     // was written, and so the per-call path is a single property read.
     this.inputGuardrails = buildToolGuardrails(config.inputGuardrails, INPUT);
@@ -268,70 +288,6 @@ export class FunctionTool<TParams = any, TResult = any> {
       return typeof this.restartSafe === 'boolean' ? this.restartSafe : false;
     }
     return isReadOnlyToolName(this.name);
-  }
-
-  private normalizeParameters(params: any): ToolParameters {
-    if (!params) {
-      return { type: 'object', properties: {}, required: [] };
-    }
-
-    // Check if it's a Zod schema
-    if (params && typeof params.parse === 'function' && typeof params._def === 'object') {
-      return this.zodToJsonSchema(params);
-    }
-
-    // Already a JSON schema
-    return params;
-  }
-
-  private zodToJsonSchema(zodSchema: any): ToolParameters {
-    // Basic Zod to JSON Schema conversion
-    // For full support, use zod-to-json-schema package
-    const def = zodSchema._def;
-
-    if (def.typeName === 'ZodObject') {
-      const properties: Record<string, any> = {};
-      const required: string[] = [];
-
-      for (const [key, value] of Object.entries(def.shape())) {
-        const fieldDef = (value as any)._def;
-        properties[key] = this.zodFieldToJsonSchema(fieldDef);
-
-        // Check if field is required (not optional)
-        if (fieldDef.typeName !== 'ZodOptional' && fieldDef.typeName !== 'ZodDefault') {
-          required.push(key);
-        }
-      }
-
-      return { type: 'object', properties, required };
-    }
-
-    return { type: 'object', properties: {}, required: [] };
-  }
-
-  private zodFieldToJsonSchema(def: any): any {
-    const typeName = def.typeName;
-
-    switch (typeName) {
-      case 'ZodString':
-        return { type: 'string', description: def.description };
-      case 'ZodNumber':
-        return { type: 'number', description: def.description };
-      case 'ZodBoolean':
-        return { type: 'boolean', description: def.description };
-      case 'ZodArray':
-        return { type: 'array', items: this.zodFieldToJsonSchema(def.type._def) };
-      case 'ZodEnum':
-        return { type: 'string', enum: def.values };
-      case 'ZodOptional':
-        return this.zodFieldToJsonSchema(def.innerType._def);
-      case 'ZodDefault':
-        const inner = this.zodFieldToJsonSchema(def.innerType._def);
-        inner.default = def.defaultValue();
-        return inner;
-      default:
-        return { type: 'string' };
-    }
   }
 
   // ---------------------------------------------------------------- availability
@@ -395,6 +351,9 @@ export class FunctionTool<TParams = any, TResult = any> {
       input: params,
       toolInvocationId: context?.runId,
       reason: `Tool '${this.name}' requires approval (risk level: ${this.riskLevel})`,
+      signal: context?.signal,
+      // Nobody to ask in code: the terminal is asked, and without one the call is refused.
+      fallback: createCLIApprovalPrompt(),
     });
     if (!approved) {
       throw new ToolApprovalDeniedError(this.name, params);
@@ -429,7 +388,7 @@ export class FunctionTool<TParams = any, TResult = any> {
               resolve(value);
             };
             const onAbort = () => finish(false);
-            timer = setTimeout(() => finish(true), delay);
+            timer = setTimeout(() => finish(true), timerDelay(delay));
             signal?.addEventListener('abort', onAbort, { once: true });
             if (signal?.aborted) finish(false);
           });
@@ -441,13 +400,17 @@ export class FunctionTool<TParams = any, TResult = any> {
   }
 
   /**
-   * Execute and return the full result: approval gate, then the function
-   * under the retry policy. `toModelOutput` is not applied here.
+   * Execute and return the full result: the arguments are checked against the
+   * schema (a ToolValidationError says what does not fit), then the approval
+   * gate, then the function under the retry policy. `toModelOutput` is not
+   * applied here.
    */
   async executeRaw(params: TParams, context?: ToolContext): Promise<TResult> {
     if (context?.resumed && !this.isRestartSafe) {
       throw new ToolNotRestartSafeError(this.name);
     }
+    // The model saw the overridden schema, if there is one.
+    params = await checkArguments(this.schemaOverride ? this.getParameters() : this.schema, params, this.name);
     await this.gateApproval(params, context);
 
     // Per-tool input guardrail: closest layer to the tool, so it sees the
@@ -587,11 +550,32 @@ export class FunctionTool<TParams = any, TResult = any> {
 }
 
 /**
- * Create a tool from a configuration object
+ * Create a tool from a configuration object.
+ *
+ * With a schema object as `parameters`, `execute` knows its arguments: their
+ * types follow from the schema, and only arguments that fit it get there.
+ *
+ * @example
+ * ```typescript
+ * const weather = tool({
+ *   name: 'weather',
+ *   description: 'Weather for a city',
+ *   parameters: z.object({ city: z.string() }),
+ *   execute: async ({ city }) => `Sunny in ${city}`,
+ * });
+ * ```
  */
+export function tool<TSchema extends SchemaLike, TResult = any>(
+  config: ToolConfig<ArgsOf<TSchema>, TResult> & { parameters: TSchema }
+): FunctionTool<InputOf<TSchema>, TResult>;
 export function tool<TParams = any, TResult = any>(
-  config: ToolConfig<TParams, TResult>
-): FunctionTool<TParams, TResult> {
+  config: ToolConfig<TParams, TResult> & NotASchema
+): FunctionTool<TParams, TResult>;
+/** With the types written out: `tool<Args, Result>({ ... })`. */
+export function tool<TParams = never, TResult = any>(
+  config: [TParams] extends [never] ? never : ToolConfig<Written<TParams>, TResult>
+): FunctionTool<TParams, TResult>;
+export function tool(config: ToolConfig): FunctionTool {
   return new FunctionTool(config);
 }
 
@@ -634,46 +618,6 @@ interface ToolEntry {
 }
 
 /**
- * Parameter names of a plain function, in declaration order.
- *
- * Returns `[]` — meaning "hand it the argument object whole" — for the shapes
- * where positional mapping would be wrong or unreadable: a destructured
- * parameter (`({ city })`), a rest parameter, or a signature this cannot
- * parse. Guessing there would be worse than not mapping.
- */
-interface ParsedParam {
-  name: string;
-  /** True when the parameter declares a default value (`x = 1`) — it is optional. */
-  optional: boolean;
-}
-
-function paramNamesOf(fn: Function): ParsedParam[] {
-  const source = fn.toString();
-  const parenthesised = source.match(/\(([^)]*)\)/);
-  let raw: string;
-  if (parenthesised) {
-    raw = parenthesised[1];
-  } else {
-    // A single-parameter arrow with no parentheses: `city => ...`.
-    const bare = source.match(/^\s*(?:async\s+)?([A-Za-z_$][\w$]*)\s*=>/);
-    if (!bare) return [];
-    raw = bare[1];
-  }
-  // Destructuring or a rest parameter: the caller's object IS the argument.
-  if (/[{}\[\]]/.test(raw) || raw.includes('...')) return [];
-  return raw
-    .split(',')
-    .map(part => part.trim())
-    .filter(part => part.length > 0)
-    .map(part => ({
-      // Strip the type annotation and default so the name is clean.
-      name: part.split(/[:=]/)[0].trim(),
-      optional: part.includes('='),
-    }))
-    .filter(param => param.name.length > 0);
-}
-
-/**
  * Wrap a plain function as a {@link FunctionTool}, so
  * `register_tool(myFunction)` works the way it does in Python.
  *
@@ -687,27 +631,13 @@ export function functionToTool(
   fn: (...args: any[]) => any,
   options?: { name?: string; description?: string; parameters?: ToolParameters }
 ): FunctionTool {
-  const parsed = paramNamesOf(fn);
-  const names = parsed.map(p => p.name);
-  const parameters: ToolParameters = options?.parameters ?? {
-    type: 'object',
-    properties: Object.fromEntries(
-      names.map(n => [n, { type: 'string', description: `Parameter ${n}` }])
-    ),
-    // A parameter with a default is optional; leaving it out of `required`
-    // lets the model omit it and the function's default take over.
-    required: parsed.filter(p => !p.optional).map(p => p.name),
-  };
+  const name = options?.name || fn.name || 'anonymous_tool';
+  const described = describeFunction(fn, name);
   return new FunctionTool({
-    name: options?.name || fn.name || 'anonymous_tool',
+    name,
     description: options?.description,
-    parameters,
-    execute: (params: any) => {
-      if (names.length > 0 && params && typeof params === 'object' && !Array.isArray(params)) {
-        return fn(...names.map(n => (params as Record<string, any>)[n]));
-      }
-      return fn(params);
-    },
+    parameters: options?.parameters ?? described.parameters,
+    execute: described.call,
   });
 }
 
@@ -725,8 +655,8 @@ export function coerceToFunctionTool(tool: RegisterableTool, name?: string): Fun
 
   if (tool && typeof tool === 'object') {
     const candidate = tool as {
-      name?: string; description?: string; parameters?: any;
-      run?: Function; execute?: Function;
+      name?: string; description?: string; parameters?: any; inputSchema?: any;
+      run?: Function; execute?: Function; toOpenAITool?: () => any;
     };
     const impl = typeof candidate.execute === 'function'
       ? candidate.execute
@@ -741,7 +671,10 @@ export function coerceToFunctionTool(tool: RegisterableTool, name?: string): Fun
       return new FunctionTool({
         name: resolved,
         description: candidate.description,
-        parameters: candidate.parameters,
+        // A tool of this SDK checks its arguments against its own schema.
+        parameters: typeof candidate.toOpenAITool === 'function'
+          ? candidate.toOpenAITool().function?.parameters
+          : candidate.parameters ?? candidate.inputSchema,
         execute: (params: any, context?: ToolContext) => impl.call(candidate, params, context),
       });
     }

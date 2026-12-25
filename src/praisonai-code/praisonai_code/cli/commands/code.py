@@ -177,7 +177,7 @@ def code_main(
     Examples:
         praisonai code
         praisonai code "Refactor this function"
-        praisonai code --model gpt-4o --workspace ./src
+        praisonai code --model gpt-6-luna --workspace ./src
         praisonai code "Fix the bug" --file main.py
         praisonai code "What is 2+2?" --profile
         praisonai code -p "Write a parser" --output json  # headless, machine-readable

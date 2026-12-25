@@ -2,6 +2,10 @@
 Fine-tuning Capabilities Module
 
 Provides model fine-tuning functionality via LiteLLM.
+
+OpenAI removed its self-serve fine-tuning API on 2026-12-15 (HTTP 410), so
+creating a job with ``custom_llm_provider="openai"`` is refused. The functions
+stay for other endpoints that still serve the API.
 """
 
 from dataclasses import dataclass, field
@@ -42,7 +46,7 @@ def fine_tuning_create(
     
     Args:
         training_file: ID of the training file
-        model: Base model to fine-tune
+        model: Base model to fine-tune; pass one your endpoint supports
         validation_file: Optional validation file ID
         hyperparameters: Training hyperparameters
         suffix: Suffix for the fine-tuned model name

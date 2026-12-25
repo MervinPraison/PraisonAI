@@ -111,20 +111,20 @@ def cost_optimization_example():
     
     # Cheaper model first
     cost_manager.add_profile(AuthProfile(
-        name="gpt-4o-mini",
+        name="gpt-6-luna",
         provider="openai",
         api_key=os.environ.get("OPENAI_API_KEY", ""),
         priority=1,
-        metadata={"model": "gpt-4o-mini", "cost_per_1k": 0.00015}
+        metadata={"model": "gpt-6-luna", "cost_per_1k": 0.0001}
     ))
     
     # Premium model as fallback
     cost_manager.add_profile(AuthProfile(
-        name="gpt-4o",
+        name="gpt-6.1-terra",
         provider="openai",
         api_key=os.environ.get("OPENAI_API_KEY", ""),
         priority=2,
-        metadata={"model": "gpt-4o", "cost_per_1k": 0.005}
+        metadata={"model": "gpt-6.1-terra", "cost_per_1k": 0.001}
     ))
     
     # Most expensive as last resort
@@ -138,8 +138,8 @@ def cost_optimization_example():
     
     print("Cost-optimized failover chain:")
     for profile in [
-        cost_manager.get_profile("gpt-4o-mini"),
-        cost_manager.get_profile("gpt-4o"),
+        cost_manager.get_profile("gpt-6-luna"),
+        cost_manager.get_profile("gpt-6.1-terra"),
         cost_manager.get_profile("claude-opus"),
     ]:
         if profile:

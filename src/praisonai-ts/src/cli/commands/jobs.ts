@@ -4,8 +4,10 @@
  */
 
 import { JobQueue, createJobQueue, createFileJobStorage } from '../features/background-jobs';
+import { cliPath } from '../runtime/local-store';
 import { createError, ERROR_CODES } from '../output/errors';
 import { printPlainHelp } from '../output/help';
+import { askAgent } from '../runtime/ask-agent';
 import { EXIT_CODES } from '../spec/cli-spec';
 import { JobsClient, type JobRunStatus } from '../../jobs';
 
@@ -13,7 +15,7 @@ let globalQueue: JobQueue | null = null;
 
 function getQueue(storagePath?: string): JobQueue {
   if (!globalQueue) {
-    const storage = storagePath ? createFileJobStorage(storagePath) : undefined;
+    const storage = createFileJobStorage(storagePath ?? cliPath('jobs.json'));
     globalQueue = createJobQueue({ storage });
   }
   return globalQueue;
@@ -44,7 +46,7 @@ export async function execute(args: string[], options: Record<string, unknown>):
       await handleRetry(args.slice(1), isJson, storagePath);
       break;
     case 'process':
-      await handleProcess(args.slice(1), isJson, storagePath);
+      await handleProcess(args.slice(1), options, isJson, storagePath);
       break;
     case 'stats':
       await handleStats(isJson, storagePath);
@@ -91,7 +93,8 @@ function remoteStringOption(options: Record<string, unknown>, name: string): str
 }
 
 function remotePageOption(options: Record<string, unknown>, name: string, max?: number): number | undefined {
-  const value = remoteStringOption(options, name);
+  const given = options[name];
+  const value = typeof given === 'number' ? String(given) : remoteStringOption(options, name);
   if (value === undefined) return undefined;
   const number = Number(value);
   if (!/^\d+$/.test(value) || !Number.isSafeInteger(number) || number < 1 || (max !== undefined && number > max)) {
@@ -252,8 +255,9 @@ async function handleCancel(args: string[], isJson: boolean, storagePath?: strin
   if (isJson) {
     console.log(JSON.stringify({ success: cancelled, id }));
   } else {
-    console.log(cancelled ? `✓ Job ${id} cancelled` : `Could not cancel job ${id}`);
+    console.log(cancelled ? `✓ Job ${id} cancelled` : `Could not cancel job ${id}: only a waiting or failed job can be cancelled`);
   }
+  if (!cancelled) process.exit(EXIT_CODES.RUNTIME_ERROR);
 }
 
 async function handleRetry(args: string[], isJson: boolean, storagePath?: string): Promise<void> {
@@ -269,11 +273,12 @@ async function handleRetry(args: string[], isJson: boolean, storagePath?: string
   if (isJson) {
     console.log(JSON.stringify({ success: retried, id }));
   } else {
-    console.log(retried ? `✓ Job ${id} queued for retry` : `Could not retry job ${id}`);
+    console.log(retried ? `✓ Job ${id} queued for retry` : `Could not retry job ${id}: only a failed job can be retried`);
   }
+  if (!retried) process.exit(EXIT_CODES.RUNTIME_ERROR);
 }
 
-async function handleProcess(args: string[], isJson: boolean, storagePath?: string): Promise<void> {
+async function handleProcess(args: string[], options: Record<string, unknown>, isJson: boolean, storagePath?: string): Promise<void> {
   const id = args[0];
   if (!id) {
     console.error('Error: Job ID is required');
@@ -282,18 +287,23 @@ async function handleProcess(args: string[], isJson: boolean, storagePath?: stri
 
   const queue = getQueue(storagePath);
   
-  // Register a simple handler
-  queue.register('default', async (job) => {
-    return { processed: true, data: job.data };
-  });
-
   try {
+    const job = await queue.get(id);
+    if (job) {
+      queue.register(job.name, async ({ data }) => {
+        const prompt = data?.prompt ?? data?.input;
+        if (typeof prompt !== 'string' || !prompt.trim()) {
+          throw new Error('This job has nothing to do: add it with a prompt, as in: jobs add report "Write the report"');
+        }
+        return askAgent(prompt, options);
+      });
+    }
     const result = await queue.processNow(id);
     if (isJson) {
       console.log(JSON.stringify({ success: true, result }, null, 2));
     } else {
       console.log(`✓ Job ${id} processed`);
-      console.log(`  Result: ${JSON.stringify(result)}`);
+      console.log(`  Result: ${result}`);
     }
   } catch (error: any) {
     if (isJson) {
@@ -345,20 +355,20 @@ function showHelp(isJson: boolean): void {
       get: 'Get job details',
       cancel: 'Cancel a pending job',
       retry: 'Retry a failed job',
-      process: 'Process a job immediately',
+      process: 'Give the job\'s prompt to an agent now, and save its answer',
       stats: 'Show queue statistics',
       cleanup: 'Clean up old completed/failed jobs',
       remote: 'Manage runs on a Jobs server (see jobs remote --help)'
     },
     flags: {
-      '--storage': 'Path to job storage file',
+      '--storage': 'Path to job storage file (default: in the PraisonAI folder)',
       '--priority': 'Job priority (low, normal, high, critical)',
       '--status': 'Filter by status',
       '--days': 'Days for cleanup threshold',
       '--json': 'Output in JSON format'
     },
     examples: [
-      'praisonai-ts jobs add my-job \'{"input": "data"}\'',
+      'praisonai-ts jobs add report "Write the weekly report"',
       'praisonai-ts jobs add task --priority high',
       'praisonai-ts jobs list --status pending',
       'praisonai-ts jobs get <job-id>',

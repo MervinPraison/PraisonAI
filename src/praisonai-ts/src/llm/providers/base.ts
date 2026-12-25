@@ -14,19 +14,29 @@ import type {
   Message,
   ToolDefinition,
 } from './types';
+import { checkModelRequest } from '../../model-harness/guard';
+import { DEFAULT_MAX_RETRIES, withRetries } from '../retry';
+import { jsonSchemaOf } from '../../schema/to-json-schema';
+import { linkAbortSignal } from '../../utils/abort-link';
+import { timerDelay } from '../../utils/timers';
+import { setHidden } from '../../utils/hidden';
+
+/** Stands for the user in a chat that begins with the model, where the provider refuses that. */
+export const CHAT_SO_FAR = '(The conversation so far:)';
 
 export abstract class BaseProvider implements LLMProvider {
   abstract readonly providerId: string;
   readonly modelId: string;
-  protected config: ProviderConfig;
+  protected config!: ProviderConfig;
+  /** The caller's own `timeout`; the default below is not applied here. */
+  private readonly timeLimit?: number;
 
   constructor(modelId: string, config: ProviderConfig = {}) {
     this.modelId = modelId;
-    this.config = {
-      maxRetries: 3,
-      timeout: 60000,
-      ...config,
-    };
+    this.timeLimit = config.timeout;
+    setHidden(this, {
+      config: { maxRetries: DEFAULT_MAX_RETRIES, timeout: 60000, ...config },
+    });
   }
 
   abstract generateText(options: GenerateTextOptions): Promise<GenerateTextResult>;
@@ -43,35 +53,67 @@ export abstract class BaseProvider implements LLMProvider {
    */
   protected abstract formatMessages(messages: Message[]): any[];
 
-  /**
-   * Retry logic with exponential backoff
-   */
+  /** POST `body` through the caller's `fetch`, if any, and return the answer once it starts. */
+  protected async post(
+    url: string, headers: Record<string, string>, body: unknown, provider: string, signal?: AbortSignal
+  ): Promise<Response> {
+    const link = this.timeLimit ? linkAbortSignal(signal) : undefined;
+    let expired: Error | undefined;
+    const timer = link && setTimeout(() => {
+      expired = Object.assign(new Error('Request timed out.'), { code: 'TIMEOUT' });
+      link.abort(expired);
+    }, timerDelay(this.timeLimit!));
+    try {
+      const response = await (this.config.fetch ?? fetch)(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...headers },
+        body: JSON.stringify(body),
+        signal: link?.signal ?? signal,
+      });
+      if (!response.ok) throw await this.httpError(response, provider);
+      return response;
+    } catch (error) {
+      link?.unlink();
+      throw expired ?? error;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** The schema of a structured answer, as text for the model. */
+  protected schemaText(schema: unknown): string {
+    return JSON.stringify(jsonSchemaOf(schema), null, 2);
+  }
+
+  /** The error for a refused request: the provider's own message, and what a retry needs to know. */
+  protected async httpError(response: Response, provider: string): Promise<Error> {
+    const { error } = (await response.json().catch(() => null)) ?? {};
+    return Object.assign(new Error(error?.message || `${provider} API error: ${response.status}`), {
+      status: response.status,
+      type: error?.type ?? error?.status,
+      headers: response.headers,
+    });
+  }
+
+  /** Throws while `allowModelRequests(false)` blocks real requests. */
+  protected checkRequest(): void {
+    checkModelRequest(this.modelId);
+  }
+
+  /** Run `fn`, and again after a rate limit, server error or lost connection. */
   protected async withRetry<T>(
     fn: () => Promise<T>,
-    maxRetries: number = this.config.maxRetries ?? 3
+    maxRetries: number = this.config.maxRetries ?? DEFAULT_MAX_RETRIES,
+    signal?: AbortSignal
   ): Promise<T> {
-    let lastError: Error | undefined;
-    for (let attempt = 0; attempt <= maxRetries; attempt++) {
-      try {
-        return await fn();
-      } catch (error: any) {
-        lastError = error;
-        // Check if error is retryable (rate limit, server error)
-        const isRetryable = 
-          error.status === 429 || 
-          error.status >= 500 ||
-          error.code === 'ECONNRESET' ||
-          error.code === 'ETIMEDOUT';
-        
-        if (!isRetryable || attempt === maxRetries) {
-          throw error;
-        }
-        
-        // Exponential backoff
-        const delay = Math.min(1000 * Math.pow(2, attempt), 30000);
-        await new Promise(resolve => setTimeout(resolve, delay));
-      }
-    }
-    throw lastError;
+    return withRetries(() => {
+      this.checkRequest();
+      return fn();
+    }, { maxRetries, signal });
+  }
+
+  /** This client, for a caller that does its own retries. */
+  withMaxRetries(maxRetries: number): this {
+    return setHidden(Object.create(this), { config: { ...this.config, maxRetries } });
   }
 }

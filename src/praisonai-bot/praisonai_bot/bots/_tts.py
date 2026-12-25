@@ -55,7 +55,7 @@ class TtsConfig:
             on-by-default inbound transcription.
         mode: ``off`` | ``always`` | ``match_inbound``. Ignored when
             ``enabled`` is ``False``.
-        model: Optional TTS model override (default: ``openai/tts-1``).
+        model: Optional TTS model override (default: ``openai/gpt-audio-1.5``).
         voice: Optional voice name (e.g. ``"alloy"``).
         speed: Optional speaking-rate multiplier passed through to the provider.
         format: Output audio format. ``ogg``/``opus`` are the voice-note native
