@@ -369,8 +369,12 @@ class ExecutionMixin:
             and not self.planning_tools
             and getattr(self._planning_config, "llm", None) in (None, "", self.llm)
         ):
-            return await self._astart_with_planning(prompt, **kwargs)
-        return await self.achat(prompt, **kwargs)
+            result = await self._astart_with_planning(prompt, **kwargs)
+        else:
+            result = await self.achat(prompt, **kwargs)
+        if self.auto_save:
+            await asyncio.to_thread(self._auto_save_session)  # file work stays off the loop
+        return result
 
     def _caller_mode_result(self, response, turns, start_time, started_at):
         """AutonomyResult for a caller-mode run; as in iterative mode, only an answer is a success."""
