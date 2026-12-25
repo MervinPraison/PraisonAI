@@ -979,6 +979,11 @@ def _agent_tool_names(data: Dict[str, Any]) -> set:
     return tools
 
 
+def _tool_name_key(name: Any) -> str:
+    """A tool name without the differences that tool resolution ignores."""
+    return str(name).strip().lower().replace("-", "_")
+
+
 def _check_tool_policy(
     recipe_config: RecipeConfig,
     options: Optional[Dict[str, Any]] = None,
@@ -992,17 +997,22 @@ def _check_tool_policy(
     options = options or {}
     if options.get("allow_dangerous_tools", False):
         return None
-    allowed = set(recipe_config.get_allowed_tools())
-    denied = set(recipe_config.get_denied_tools())
+    allowed = {_tool_name_key(t) for t in recipe_config.get_allowed_tools()}
+    denied = {_tool_name_key(t) for t in recipe_config.get_denied_tools()}
+    denied_by_default = {_tool_name_key(t) for t in DEFAULT_DENIED_TOOLS}
     if workflow_config is None:
         declared = _collect_workflow_declared_tools(recipe_config)
     else:
         declared = _agent_tool_names(workflow_config)
     
     for tool in declared:
-        if tool in DEFAULT_DENIED_TOOLS and tool not in allowed:
+        # Every tool this name can resolve to, as in ToolResolver: also with
+        # another case or dash, or as the short form of `name_tool` / `nameTool`.
+        key = _tool_name_key(tool)
+        names = {key, f"{key}_tool", f"{key}tool"}
+        if names & denied_by_default and not names & allowed:
             return f"Tool '{tool}' is denied by default. Use allow_dangerous_tools=True to override."
-        if tool in denied:
+        if names & denied:
             return f"Tool '{tool}' is explicitly denied by recipe policy."
     
     return None
