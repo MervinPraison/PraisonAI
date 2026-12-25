@@ -1,0 +1,29 @@
+"""End a CLI together with everything it has started."""
+
+import asyncio
+import atexit
+import weakref
+
+from praisonaiagents.utils.process import end_async_process, ends_with_program, kill_tree
+
+# Started CLIs. Each has a session of its own, so Ctrl-C in the terminal does not reach it.
+running: "weakref.WeakSet" = weakref.WeakSet()
+
+
+@atexit.register
+def _end_running() -> None:
+    """The thread that waits for a CLI may be a daemon, which cannot end it at exit."""
+    for process in list(running):
+        if process.returncode is None:
+            kill_tree(process)
+
+
+async def communicate(process, input=None, *, timeout):
+    """``process.communicate()``; after a timeout or a cancellation nothing is left running."""
+    running.add(process)
+    try:
+        with ends_with_program(process):
+            return await asyncio.wait_for(process.communicate(input), timeout)
+    except BaseException:
+        await end_async_process(process)
+        raise

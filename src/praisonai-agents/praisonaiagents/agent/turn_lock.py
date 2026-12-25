@@ -31,6 +31,12 @@ class _Turn:
     wants = None  # the lock it waits for
     lent = False  # whether a worker or task may run as it
 
+    whole = property(lambda self: self._of or self)  # the turn that a branch belongs to
+
+    def __init__(self, whole=None):
+        self._of = whole  # not self: a cycle would leave every ended turn to the collector
+        self.branches = []  # calls that the turn runs side by side; it goes on after the last
+
     @contextmanager
     def here(self):
         before, self.place = self.place, _place()
@@ -38,6 +44,19 @@ class _Turn:
             yield
         finally:
             self.place = before
+
+    @contextmanager
+    def branch(self):
+        """One of several calls that the turn waits for together: with a place and a wait of its own."""
+        branch = _Turn(self.whole)
+        self.whole.branches.append(branch)
+        token = _turn.set(branch)
+        try:
+            with branch.here():
+                yield
+        finally:
+            _turn.reset(token)
+            self.whole.branches.remove(branch)
 
 
 _turn = contextvars.ContextVar("praisonai_agent_turn", default=None)
@@ -49,6 +68,8 @@ _create_guard = threading.Lock()
 # id(agent) -> a mark that is true while the turn holds the agent. A stream may end in another
 # context than one that it ran in, so it empties its mark instead of only dropping it.
 _held = contextvars.ContextVar("praisonai_agent_turn_held", default={})
+# The Event of a handoff that is about to start its target's turn.
+_begun = contextvars.ContextVar("praisonai_agent_turn_begun", default=None)
 _turn_ids = contextvars.ContextVar("praisonai_agent_turn_ids", default={})
 
 
@@ -131,18 +152,20 @@ def _blocked_turn():
     return turn
 
 
-def awaited(work):
+def awaited(work, *, batch=False):
     """Wrap a function for a worker thread, or a coroutine for another task, that the
-    caller waits for without a time limit."""
+    caller waits for without a time limit. ``batch``: it is one of several that run side
+    by side, and the caller waits for all of them."""
     turn = _blocked_turn()
     if turn is None:
         return work
     turn.lent = True
+    here = turn.branch if batch else turn.here
     if not asyncio.iscoroutine(work):
-        return turn.here()(work)
+        return here()(work)
 
     async def run():
-        with turn.here():
+        with here():
             return await work
 
     return run()
@@ -160,10 +183,14 @@ def _waiting(agent, lock):
     # being refused, so it has a limit: a stream collected inside it may hold it up.
     guarded = _graph_guard.acquire(timeout=1)
     try:
-        turn.wants, owner = lock, _owners.get(lock)
-        while owner is not None and owner is not turn:
-            owner = _owners.get(owner.wants)
-        if owner is turn:
+        turn.wants = lock
+        locks, seen = [lock], set()
+        while locks:
+            owner = _owners.get(locks.pop())
+            if owner is not None and owner not in seen:
+                seen.add(owner)
+                locks += [t.wants for t in (owner, *owner.branches) if t.wants is not None]
+        if turn.whole in seen:
             turn.wants = before
             raise AgentTurnDeadlockError(
                 f"Agent {getattr(agent, 'name', None)!r} is busy with a turn that is waiting for "
@@ -176,6 +203,35 @@ def _waiting(agent, lock):
         yield turn
     finally:
         turn.wants = before
+
+
+@contextmanager
+def reports_begin(event, agent):
+    """Keep ``event`` set, except while the first turn started in here is ``agent``'s and queues for it."""
+    event.set()
+    token = _begun.set([(event, agent)])
+    try:
+        yield
+    finally:
+        _begun.reset(token)
+
+
+def _first_turn(agent):
+    """The event of ``reports_begin``, for its first turn only: later turns and other agents get None."""
+    try:
+        event, target = _begun.get().pop()
+    except (AttributeError, IndexError):
+        return None
+    return event if target is agent else None
+
+
+@contextmanager
+def _queued(agent):
+    """Around the wait for ``agent``: gives a function to call when the turn begins."""
+    event = _first_turn(agent)
+    if event is not None:
+        event.clear()
+    yield event.set if event is not None else lambda: None
 
 
 @contextmanager
@@ -235,10 +291,12 @@ def serial_turn(method):
     def wrapper(self, *args, **kwargs):
         held = _held.get()
         if held.get(id(self)):
+            _first_turn(self)  # it runs at once
             with _bind_turn_id(self):
                 return method(self, *args, **kwargs)
         lock = _thread_lock(self)
-        with _waiting(self, lock) as waiter, lock, _running(lock, waiter), _bind_turn_id(self):
+        with _waiting(self, lock) as waiter, _queued(self) as begun, lock, _running(lock, waiter), _bind_turn_id(self):
+            begun()
             token = _held.set({**held, id(self): True})
             try:
                 return method(self, *args, **kwargs)
@@ -253,11 +311,13 @@ def serial_aturn(method):
     async def wrapper(self, *args, **kwargs):
         held = _held.get()
         if held.get(id(self)):
+            _first_turn(self)  # it runs at once
             with _bind_turn_id(self):
                 return await method(self, *args, **kwargs)
         lock = _loop_lock(self)
-        with _waiting(self, lock):
+        with _waiting(self, lock), _queued(self) as begun:
             async with lock:
+                begun()
                 token = _held.set({**held, id(self): True})
                 try:
                     with _running(lock), _bind_turn_id(self):

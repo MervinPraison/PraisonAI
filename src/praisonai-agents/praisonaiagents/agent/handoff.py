@@ -17,6 +17,7 @@ from enum import Enum
 import copy
 import inspect
 import re
+import sys
 from contextlib import ExitStack, contextmanager, asynccontextmanager, nullcontext
 from praisonaiagents._logging import get_logger
 from ..llm.model_providers import DEFAULT_MODEL
@@ -515,6 +516,63 @@ class HandoffResult:
         )
     
     
+class _HandoffDeadlineExpired(asyncio.TimeoutError):
+    """The handoff's own wait expired."""
+
+
+async def _wait_for_handoff(run, timeout: float) -> Any:
+    """Keep the timeout of the wait distinct from a timeout raised by the target."""
+    if not timeout > 0:
+        return await run
+
+    # wait_for runs a positive-timeout coroutine in the caller's task on 3.12+.
+    if sys.version_info >= (3, 12):
+        deadline = asyncio.timeout(timeout)
+        try:
+            async with deadline:
+                return await run
+        except asyncio.TimeoutError as err:
+            if deadline.expired():
+                raise _HandoffDeadlineExpired from err
+            raise
+
+    task = asyncio.ensure_future(run)
+    try:
+        done, _ = await asyncio.wait((task,), timeout=timeout)
+    except asyncio.CancelledError:
+        task.cancel()
+        await asyncio.wait((task,))  # unlike gather(), it never cancels the task again
+        raise
+    if task in done:
+        return task.result()
+
+    task.cancel()
+    await asyncio.wait((task,))
+    if task.cancelled():
+        raise _HandoffDeadlineExpired
+    try:
+        return task.result()
+    except asyncio.TimeoutError as err:
+        raise _HandoffDeadlineExpired from err
+
+
+def _remaining(deadline: Optional[float]) -> Optional[float]:
+    """Seconds until ``deadline`` (``time.monotonic()``), or None without one."""
+    if deadline is None:
+        return None
+    return min(threading.TIMEOUT_MAX, max(0.0, deadline - time.monotonic()))
+
+
+def _context_until(deadline: Optional[float]) -> contextvars.Context:
+    """A copy of this context for a target's thread: once abandoned, it sends no request and starts no tool."""
+    from ..utils.turn_limit import run_deadline
+    ctx = contextvars.copy_context()
+    if deadline is not None:
+        outer = run_deadline.get()
+        ctx.run(run_deadline.set, deadline if outer is None else min(deadline, outer))
+    return ctx
+
+
 class Handoff:
     """
     Represents a handoff configuration for delegating tasks to another agent.
@@ -816,6 +874,44 @@ class Handoff:
 
         return self._run_with_limits(source_agent, _call, prior_messages)
 
+    def _call_with_history(
+        self,
+        call: Callable[[], Any],
+        prior_messages: Optional[List[Any]],
+        deadline: Optional[float],
+        started: threading.Event,
+        expired: Callable[[], BaseException],
+        abandoned: Callable[[], bool] = lambda: False,
+    ) -> Any:
+        """Run ``call`` with the seeded history, whose lock this thread keeps until it returns.
+
+        If the wait for the lock outlasts ``deadline``, or the caller has gone, ``call`` is
+        not started and ``expired()`` is raised.
+        """
+        from .async_safety import _LockAcquireTimeout
+        from .turn_lock import reports_begin
+
+        token = _handoff_targets_var.set({**_handoff_targets_var.get(), id(self.agent): deadline})
+        try:
+            lock_timeout = _remaining(deadline)
+            if lock_timeout == 0.0:
+                raise expired()
+            with ExitStack() as stack:
+                try:
+                    stack.enter_context(
+                        self._seed_target_history(prior_messages, lock_timeout=lock_timeout)
+                    )
+                except _LockAcquireTimeout as exc:
+                    raise expired() from exc
+                with reports_begin(started, self.agent):
+                    # Look after the report: a caller that leaves now sees one or the other.
+                    if _remaining(deadline) == 0.0 or abandoned():
+                        started.clear()
+                        raise expired()
+                    return call()
+        finally:
+            _handoff_targets_var.reset(token)
+
     def _run_with_limits(
         self,
         source_agent: 'Agent',
@@ -823,8 +919,6 @@ class Handoff:
         prior_messages: Optional[List[Any]],
     ) -> Any:
         """Apply a shared deadline to admission, history locking and execution."""
-        from .async_safety import _LockAcquireTimeout
-
         timeout = self.config.timeout_seconds
         if timeout != timeout:  # NaN must not silently disable the deadline.
             raise PraisonAIConfigError("Handoff timeout_seconds cannot be NaN")
@@ -832,16 +926,14 @@ class Handoff:
         if timeout and timeout > 0:
             deadline = time.monotonic() + min(timeout, threading.TIMEOUT_MAX)
 
-        def remaining():
-            if deadline is None:
-                return None
-            return min(threading.TIMEOUT_MAX, max(0.0, deadline - time.monotonic()))
+        started = threading.Event()  # the target's turn has begun
 
         def timeout_error():
             source_name = getattr(source_agent, "name", "unknown")
             return HandoffTimeoutError(
                 f"Handoff to {self.agent.name} timed out after {timeout}s",
                 timeout_seconds=timeout,
+                target_started=started.is_set(),
                 source_agent=source_name,
                 target_agent=self.agent.name,
                 agent_id=source_name,
@@ -864,28 +956,13 @@ class Handoff:
 
         semaphore = self._sync_semaphore
         # Reject expired waits before allocating a worker thread.
-        if semaphore is not None and not semaphore.acquire(timeout=remaining()):
+        if semaphore is not None and not semaphore.acquire(timeout=_remaining(deadline)):
             raise timeout_error()
 
         def _limited():
-            token = _handoff_targets_var.set({**targets, target: deadline})
             try:
-                lock_timeout = remaining()
-                if lock_timeout == 0.0:
-                    raise timeout_error()
-                with ExitStack() as stack:
-                    try:
-                        stack.enter_context(
-                            self._seed_target_history(prior_messages, lock_timeout=lock_timeout)
-                        )
-                    except _LockAcquireTimeout as exc:
-                        raise timeout_error() from exc
-                    # The worker can have started or acquired the lock late.
-                    if remaining() == 0.0:
-                        raise timeout_error()
-                    return call()
+                return self._call_with_history(call, prior_messages, deadline, started, timeout_error)
             finally:
-                _handoff_targets_var.reset(token)
                 if semaphore is not None:
                     semaphore.release()
 
@@ -899,15 +976,11 @@ class Handoff:
                 outcome["response"] = ctx.run(_limited)
             except BaseException as e:  # re-raised on the caller's thread
                 # A stop at the deadline is the deadline; an earlier one is the target's own.
-                expired = isinstance(e, InterruptedError) and remaining() == 0.0
+                expired = isinstance(e, InterruptedError) and _remaining(deadline) == 0.0
                 outcome["error"] = timeout_error() if expired else e
 
         try:
-            ctx = contextvars.copy_context()
-            # The abandoned target must not send a request or start a tool later.
-            from ..utils.turn_limit import run_deadline
-            outer = run_deadline.get()
-            ctx.run(run_deadline.set, deadline if outer is None else min(deadline, outer))
+            ctx = _context_until(deadline)
             worker = threading.Thread(
                 target=_worker, name=f"handoff-{self.agent.name}", daemon=True
             )
@@ -919,7 +992,7 @@ class Handoff:
 
         # A running target cannot be killed. It keeps its slot and history
         # lock until it exits; only queued work is prevented from starting.
-        worker.join(remaining())
+        worker.join(_remaining(deadline))
         # An answer or an error that is there counts, even if this thread woke up late.
         if not outcome:
             raise timeout_error()
@@ -948,8 +1021,13 @@ class Handoff:
         effective_tools: Optional[List[Any]], 
         context: Dict[str, Any],
         prior_messages: Optional[List[Any]] = None,
+        started: Optional[threading.Event] = None,
     ) -> str:
-        """Execute handoff through the target agent's full async chat pipeline."""
+        """Execute handoff through the target agent's full async chat pipeline.
+
+        ``started`` is set when the target's turn begins, after the wait for its history.
+        A target without an async ``achat`` runs on a thread, see :meth:`_run_chat_on_thread`.
+        """
         target_model_ref = self._extract_model_ref(self.agent)
         logger.debug(
             "Async handoff to %s via agent chat (model=%s, depth=%s)",
@@ -958,18 +1036,53 @@ class Handoff:
             _get_handoff_depth(),
         )
         from .chat_mixin import _achat_or_raise_if_cut
+        from .turn_lock import reports_begin
 
+        started = started or threading.Event()
+        async_chat = getattr(self.agent, 'achat', None)
+        if not (callable(async_chat) and inspect.iscoroutinefunction(async_chat)):
+            return await self._run_chat_on_thread(prompt, effective_tools, prior_messages, started)
         async with self._seed_target_history_async(prior_messages):
-            async_chat = getattr(self.agent, 'achat', None)
-            if callable(async_chat) and inspect.iscoroutinefunction(async_chat):
+            with reports_begin(started, self.agent):
                 response = await _achat_or_raise_if_cut(self.agent, prompt, tools=effective_tools)
-            else:
-                loop = asyncio.get_running_loop()
-                response = await loop.run_in_executor(
-                    None, lambda: self.agent.chat(prompt, tools=effective_tools)
-                )
             return self._raise_if_target_failed(response)
-    
+
+    async def _run_chat_on_thread(
+        self,
+        prompt: str,
+        effective_tools: Optional[List[Any]],
+        prior_messages: Optional[List[Any]],
+        started: threading.Event,
+    ) -> Any:
+        """Await ``agent.chat()`` on a worker thread, for a target without an async ``achat``.
+
+        A cancel does not reach that thread. So the thread, not this task, holds the
+        seeded history and its lock, and gives them back when the target really ends.
+        """
+        from .chat_mixin import _chat_or_raise_if_cut, _stop_scope
+
+        timeout = self.config.timeout_seconds
+        deadline = time.monotonic() + min(timeout, threading.TIMEOUT_MAX) if timeout > 0 else None
+
+        def _call():
+            return self._raise_if_target_failed(
+                _chat_or_raise_if_cut(self.agent, prompt, tools=effective_tools))
+
+        def _worker():
+            try:
+                return self._call_with_history(
+                    _call, prior_messages, deadline, started, _HandoffDeadlineExpired, stop.is_set)
+            except InterruptedError as err:
+                if _remaining(deadline) == 0.0:  # stopped by the handoff's own limit
+                    raise _HandoffDeadlineExpired from err
+                raise
+
+        # Handoffs of this loop queue here first, so that they do not fill the thread pool.
+        async with _get_handoff_seed_lock(self.agent)._get_async_lock():
+            with _stop_scope() as stop:  # set once nobody waits for the thread any more
+                return await asyncio.get_running_loop().run_in_executor(
+                    None, _context_until(deadline).run, _worker)
+
     def _trace_handoff(self, source_agent: 'Agent', context: Optional[Dict[str, Any]], reason: Optional[str] = None) -> None:
         """Record the hand-off on the replay trace (no-op when tracing is off)."""
         from ..trace.context_events import get_context_emitter
@@ -1239,6 +1352,7 @@ class Handoff:
         """
         # Per-instance semaphore, bound to the current event loop
         semaphore = self._get_semaphore()
+        started = threading.Event()  # the target's turn has begun
         
         start_time = time.time()
         kwargs = context or {}
@@ -1273,7 +1387,7 @@ class Handoff:
                 # Resolve runtime at turn-time for async execution
                 response = await self._execute_with_runtime_resolution_async(
                     source_agent, full_prompt, effective_tools, kwargs,
-                    prior_messages=handoff_data.messages,
+                    prior_messages=handoff_data.messages, started=started,
                 )
                 
                 result = HandoffResult(
@@ -1307,26 +1421,14 @@ class Handoff:
         try:
             if semaphore is not None:
                 async with semaphore:
-                    if self.config.timeout_seconds > 0:
-                        result = await asyncio.wait_for(
-                            _execute(),
-                            timeout=self.config.timeout_seconds
-                        )
-                    else:
-                        result = await _execute()
+                    result = await _wait_for_handoff(_execute(), self.config.timeout_seconds)
             else:
-                if self.config.timeout_seconds > 0:
-                    result = await asyncio.wait_for(
-                        _execute(),
-                        timeout=self.config.timeout_seconds
-                    )
-                else:
-                    result = await _execute()
+                result = await _wait_for_handoff(_execute(), self.config.timeout_seconds)
             
             self._execute_callback(self.config.on_complete, source_agent, kwargs, result)
             return result
             
-        except asyncio.TimeoutError:
+        except asyncio.TimeoutError as err:
             result = HandoffResult(
                 success=False,
                 target_agent=self.agent.name,
@@ -1339,6 +1441,7 @@ class Handoff:
             raise HandoffTimeoutError(
                 f"Handoff to {self.agent.name} timed out after {self.config.timeout_seconds}s",
                 timeout_seconds=self.config.timeout_seconds,
+                target_started=isinstance(err, _HandoffDeadlineExpired) and started.is_set(),
                 source_agent=source_agent.name if hasattr(source_agent, "name") else "unknown",
                 target_agent=self.agent.name,
                 agent_id=source_agent.name if hasattr(source_agent, "name") else "unknown"
@@ -1484,6 +1587,8 @@ class Handoff:
                 logger.error(f"Handoff depth exceeded: {e}")
                 return {"error": f"Maximum handoff depth exceeded - {e}", "handoff_failed": True}
             except Exception as e:
+                from .tool_execution import _stopped_inside
+
                 logger.error(f"Error during handoff to {self.agent.name}: {str(e)}")
                 result = HandoffResult(
                     success=False,
@@ -1496,7 +1601,7 @@ class Handoff:
                 # Structured error so tool-failure handling (telemetry, hooks,
                 # run status) sees a failed call rather than a success string
                 failed = {"error": f"Error during handoff to {self.agent.name}: {e}", "handoff_failed": True}
-                if isinstance(e, InterruptedError):
+                if _stopped_inside(e):
                     failed["interrupted"] = True  # its tools may have run: never retried
                 return failed
             finally:
@@ -1793,7 +1898,8 @@ async def parallel_handoffs(
             return await _do_handoff()
     
     # Execute all handoffs concurrently
-    tasks = [_run_one(agent, prompt) for agent, prompt in targets]
+    from .turn_lock import awaited
+    tasks = [awaited(_run_one(agent, prompt), batch=True) for agent, prompt in targets]
     results = await asyncio.gather(*tasks, return_exceptions=True)
     
     # Convert any exceptions to failed results
@@ -2107,6 +2213,7 @@ class TypedHandoff(Handoff, Generic[T]):
         
         # Per-instance semaphore, bound to the current event loop
         semaphore = self._get_semaphore()
+        started = threading.Event()  # the target's turn has begun
         
         start_time = time.time()
         kwargs = context or {}
@@ -2152,7 +2259,7 @@ class TypedHandoff(Handoff, Generic[T]):
                 
                 response = await self._execute_with_runtime_resolution_async(
                     source_agent, full_prompt, self._compute_effective_tools(source_agent),
-                    kwargs, prior_messages=handoff_data.messages,
+                    kwargs, prior_messages=handoff_data.messages, started=started,
                 )
                 
                 return HandoffResult(
@@ -2170,21 +2277,9 @@ class TypedHandoff(Handoff, Generic[T]):
         try:
             if semaphore is not None:
                 async with semaphore:
-                    if self.config.timeout_seconds > 0:
-                        result = await asyncio.wait_for(
-                            _execute(),
-                            timeout=self.config.timeout_seconds
-                        )
-                    else:
-                        result = await _execute()
+                    result = await _wait_for_handoff(_execute(), self.config.timeout_seconds)
             else:
-                if self.config.timeout_seconds > 0:
-                    result = await asyncio.wait_for(
-                        _execute(),
-                        timeout=self.config.timeout_seconds
-                    )
-                else:
-                    result = await _execute()
+                result = await _wait_for_handoff(_execute(), self.config.timeout_seconds)
             
             self._execute_callback(self.config.on_complete, source_agent, kwargs, result)
             return result
@@ -2202,6 +2297,7 @@ class TypedHandoff(Handoff, Generic[T]):
             raise HandoffTimeoutError(
                 f"Typed handoff to {self.agent.name} timed out after {self.config.timeout_seconds}s",
                 timeout_seconds=self.config.timeout_seconds,
+                target_started=isinstance(err, _HandoffDeadlineExpired) and started.is_set(),
                 source_agent=source_agent.name,
                 target_agent=self.agent.name,
                 agent_id=source_agent.name

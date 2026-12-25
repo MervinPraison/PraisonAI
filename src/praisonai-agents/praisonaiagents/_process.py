@@ -6,6 +6,7 @@ functions here expect a command started with ``start_new_session=True``.
 """
 
 import asyncio
+import contextlib
 import os
 import signal
 import subprocess
@@ -15,6 +16,52 @@ from typing import Tuple
 from ._logging import get_logger
 
 logger = get_logger(__name__)
+
+# $1 is the process group of a command. The shell runs in this program's process
+# group, so Ctrl-C reaches it too. ``wait`` ends when this program reports the
+# end of the command (a line) or is gone (end of file).
+_GUARD = """
+end() {
+    trap '' INT
+    kill -s INT -- "-$1"
+    for _ in 1 2 3 4 5; do sleep 0.1; kill -s 0 -- "-$1" || exit; done
+    kill -s KILL -- "-$1"
+    exit
+}
+trap 'end "$1"' INT; trap '' HUP TERM QUIT
+exec 3<&0
+(read -r _ <&3) & wait $! && exit
+end "$1"
+"""
+
+
+@contextlib.contextmanager
+def ends_with_program(process):
+    """End a command and its children on Ctrl-C, and when this program ends in any way.
+
+    Its own session keeps the terminal's signals away from the command. This
+    program cannot always pass them on: a thread does not see Ctrl-C, and SIGHUP
+    ends the program at once. So a small shell does it, without a signal handler here.
+    """
+    if os.name == "nt":
+        yield
+        return
+    guard = None
+    try:
+        try:
+            guard = subprocess.Popen(
+                ["/bin/sh", "-c", _GUARD, "sh", str(process.pid)], cwd="/", bufsize=0,
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as e:
+            logger.warning("Process %s may outlive this program: %s", process.pid, e)
+        yield
+    except BaseException:
+        kill_tree(process)
+        raise
+    finally:
+        if guard is not None:
+            with guard, contextlib.suppress(OSError):
+                guard.stdin.write(b"\n")
 
 
 def kill_tree(process) -> None:
@@ -27,6 +74,14 @@ def kill_tree(process) -> None:
             logger.warning("Could not end all processes of process %s: %s", process.pid, e)
         return
     try:
+        if process.returncode is not None:
+            # Collected, so another process may have its id by now. That cannot
+            # be while members of its group are left.
+            try:
+                os.getpgid(process.pid)
+                return
+            except ProcessLookupError:
+                pass
         os.killpg(process.pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
         pass  # nothing left that can be killed
@@ -84,34 +139,43 @@ async def end_async_process(process: asyncio.subprocess.Process) -> None:
         threading.Thread(target=end_windows_tree, name="end-process").start()
     else:
         kill_tree(process)
+    cancelled = None
     try:
         # Not process.wait(): on Python 3.11 it returns only once every holder
         # of the pipes has closed them.
         for _ in range(500):
             if process.returncode is not None and (not windows or pipes_closed.is_set()):
                 break
-            await asyncio.sleep(0.01)
+            try:
+                await asyncio.sleep(0.01)
+            except asyncio.CancelledError as exc:
+                if not windows:
+                    raise
+                cancelled = exc  # the loop may close next, and the pipes need it
         else:
             logger.warning("Process %s cleanup did not finish", process.pid)
     finally:
         if not windows:
             _close_process_pipes(process)
+    if cancelled is not None:
+        raise cancelled
 
 
 def run_command(args, *, timeout, **kwargs) -> subprocess.CompletedProcess:
     """``subprocess.run(capture_output=True, text=True)`` for a command with children.
 
-    When it times out or is interrupted, the children are ended too. Output that
-    is not text does not raise: the bytes in question are replaced.
+    When it times out or is interrupted, or this program ends, the children are ended
+    too. Output that is not text does not raise: the bytes in question are replaced.
     """
     process = subprocess.Popen(
         args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         errors="replace", start_new_session=True, **kwargs,
     )
     try:
-        stdout, stderr = process.communicate(timeout=timeout)
+        with ends_with_program(process):
+            stdout, stderr = process.communicate(timeout=timeout)
     except BaseException:
-        if process.returncode is None:
-            end_process(process)
+        # Even if the command itself has ended: a child may still hold the pipes.
+        end_process(process)
         raise
     return subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)

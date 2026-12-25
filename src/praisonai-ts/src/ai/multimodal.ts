@@ -7,31 +7,11 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { base64Bytes, toBase64 } from '../utils/base64';
+import type { FilePart, ImagePart, TextPart } from './types';
+
+export type { FilePart, ImagePart, TextPart };
 
 export type InputPart = TextPart | ImagePart | FilePart | PdfPart;
-
-export interface TextPart {
-  type: 'text';
-  text: string;
-}
-
-export interface ImagePart {
-  type: 'image';
-  /** Image data as URL, base64 string, or Uint8Array */
-  image: string | Uint8Array | URL;
-  /** MIME type (auto-detected if not provided) */
-  mimeType?: string;
-}
-
-export interface FilePart {
-  type: 'file';
-  /** File data as URL, base64 string, or Uint8Array */
-  data: string | Uint8Array | URL;
-  /** MIME type (required) */
-  mimeType: string;
-  /** File name (optional) */
-  name?: string;
-}
 
 export interface PdfPart {
   type: 'pdf';

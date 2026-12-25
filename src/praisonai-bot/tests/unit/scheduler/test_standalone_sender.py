@@ -503,6 +503,7 @@ def test_whatsapp_standalone_send(monkeypatch):
     monkeypatch.setattr(ss, "_post_json", fake_post)
     monkeypatch.setenv("WHATSAPP_ACCESS_TOKEN", "WATOKEN")
     monkeypatch.setenv("WHATSAPP_PHONE_NUMBER_ID", "PN123")
+    monkeypatch.delenv("WHATSAPP_GRAPH_API_VERSION", raising=False)
 
     ex = _agent_executor(delivery_handler=None)
     result = _run(ex._execute_one(_job(deliver="whatsapp:15551234")))
@@ -510,7 +511,9 @@ def test_whatsapp_standalone_send(monkeypatch):
     assert result.delivered is True
     assert captured, "expected a whatsapp send"
     url, payload, headers = captured[0]
-    assert "/PN123/messages" in url
+    from praisonai_bot.bots.whatsapp import GRAPH_API_VERSION
+
+    assert url == f"https://graph.facebook.com/{GRAPH_API_VERSION}/PN123/messages"
     assert payload["to"] == "15551234"
     assert payload["text"]["body"] == "echo:hello"
     assert headers["Authorization"] == "Bearer WATOKEN"

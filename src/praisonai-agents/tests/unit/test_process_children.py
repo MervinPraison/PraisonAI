@@ -115,18 +115,78 @@ def test_timeout_ends_the_children(run, child, limit_when_up, tmp_path):
     assert limit_when_up[0].returncode is not None  # collected, so no zombie
 
 
-def test_interrupt_ends_the_children(child, monkeypatch):
+@pytest.mark.parametrize("command_ended", [False, True])
+def test_interrupt_ends_the_children(child, monkeypatch, command_ended):
     real = subprocess.Popen.communicate
 
     def interrupted(process, input=None, timeout=None):
         monkeypatch.setattr(subprocess.Popen, "communicate", real)
         child.wait_until_up()
+        if command_ended:
+            process.wait()  # communicate() collects it on Ctrl-C too
         raise KeyboardInterrupt
 
     monkeypatch.setattr(subprocess.Popen, "communicate", interrupted)
+    command = child.command()
+    if command_ended:
+        command = command.removesuffix("; true") + " &"
     with pytest.raises(KeyboardInterrupt):
-        run_command(["sh", "-c", child.command()], timeout=None)
+        run_command(["sh", "-c", command], timeout=None)
     assert child.is_gone()
+
+
+_PROGRAM = """
+import sys, threading
+from praisonaiagents import _process
+kind, command, ready = sys.argv[1:]
+_process._GUARD = _process._GUARD.replace("wait $!", f"echo > '{ready}'; wait $!")
+
+def hook():
+    from praisonaiagents.hooks import BeforeToolInput, HookEvent, HookRegistry, HookRunner
+    registry = HookRegistry()
+    registry.register_command(HookEvent.BEFORE_TOOL, command)
+    HookRunner(registry).execute_sync(HookEvent.BEFORE_TOOL, BeforeToolInput(
+        session_id="s", cwd=".", event_name="before_tool", timestamp="", tool_name="t", tool_input={}))
+
+def script():
+    _process.run_command(["sh", "-c", command], timeout=None)
+
+worker = threading.Thread(target=globals()[kind])  # as a tool call: Ctrl-C does not reach it
+worker.start()
+worker.join()
+"""
+
+
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGHUP, signal.SIGTERM, signal.SIGKILL])
+@pytest.mark.parametrize("kind", ["hook", "script"])
+def test_the_command_ends_with_the_program(kind, signum, child, tmp_path):
+    """Ctrl-C, a closed terminal and a killed program, while a thread waits for a command."""
+    (tmp_path / "guard").mkdir()
+    guard = Child(tmp_path / "guard")
+    program = subprocess.Popen(
+        [sys.executable, "-c", _PROGRAM, kind, child.command(), str(guard.path)],
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path), "PRAISONAI_HOME": str(tmp_path)},
+        stdout=subprocess.DEVNULL, start_new_session=True)
+    try:
+        child.wait_until_up()
+        assert select.select([guard.fd], [], [], 60)[0], "nothing watches the command"
+        if signum == signal.SIGKILL:
+            program.kill()
+        else:
+            os.killpg(program.pid, signum)  # as the terminal does
+        assert child.is_gone()
+        program.wait(30)
+    finally:
+        program.kill()
+        program.wait()
+        os.close(guard.fd)
+
+
+def test_an_id_that_was_given_out_again_is_not_signalled(monkeypatch):
+    killpg = MagicMock()
+    monkeypatch.setattr(os, "killpg", killpg)
+    _process.kill_tree(SimpleNamespace(pid=os.getpid(), returncode=0))
+    killpg.assert_not_called()
 
 
 def test_a_child_that_left_the_session_does_not_hold_up_the_caller(child):
@@ -221,4 +281,26 @@ async def test_a_second_cancellation_still_closes_the_pipes(windows):
     await asyncio.sleep(0)
     assert [call[0] for call in windows] == [process]
     process.stdin.transport.abort.assert_called_once_with()
+    process._transport.close.assert_called_once_with()
+
+
+def test_windows_pipes_are_closed_before_the_loop(windows, monkeypatch):
+    """The program ends: asyncio.run() cancels the call again and then closes the loop."""
+    from praisonaiagents.tools.shell_tools import ShellTools
+    started, release = threading.Event(), threading.Event()
+    monkeypatch.setattr(ShellTools, "_kill_process_tree",
+                        staticmethod(lambda process: (started.set(), release.wait(60))))
+    process = MagicMock(pid=4321, returncode=1)
+    tasks = []
+
+    async def program():
+        tasks.append(asyncio.create_task(end_async_process(process)))
+        await asyncio.to_thread(started.wait, 60)
+        asyncio.get_running_loop().call_later(0.2, release.set)
+
+    try:
+        asyncio.run(program())
+    finally:
+        release.set()
+    assert tasks[0].cancelled()
     process._transport.close.assert_called_once_with()
