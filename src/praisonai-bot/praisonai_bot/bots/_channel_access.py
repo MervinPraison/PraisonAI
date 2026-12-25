@@ -19,6 +19,8 @@ ACCESS_KEYS = (
     "allowed_users", "allowlist", "blocklist", "allowed_channels", "admin_users",
     "user_allowed_commands", "unknown_user_policy", "owner_user_id",
 )
+# WhatsApp's own settings for the same purpose; see ``whatsapp_filter``.
+RESPOND_KEYS = ("respond_to", "respond_to_groups", "respond_to_all")
 # Ids are phone numbers here ("+1 555", "1555@s.whatsapp.net", "1555").
 _PHONE_PLATFORMS = ("whatsapp", "signal")
 _UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
@@ -53,7 +55,7 @@ def top_level_access(cfg: Mapping[str, Any]) -> Dict[str, Any]:
     """The access settings a single-bot file has at its top level, as a channel block takes them."""
     return {
         key: [str(v) for v in value] if isinstance(value, list) else str(value)
-        for key in ACCESS_KEYS if (value := cfg.get(key)) is not None
+        for key in (*ACCESS_KEYS, *RESPOND_KEYS) if (value := cfg.get(key)) is not None
     }
 
 
@@ -131,6 +133,34 @@ def with_access(config: Any, access: Mapping[str, Any]) -> Any:
     for key, value in {**access, **own, "metadata": metadata}.items():
         setattr(merged, key, value)
     return merged
+
+
+def whatsapp_filter(cfg: Mapping[str, Any]) -> Dict[str, Any]:
+    """WhatsApp's own settings for who is answered, as ``WhatsAppBot`` takes them.
+
+    ``respond_to`` and ``respond_to_groups`` are second names for
+    ``allowed_numbers`` and ``allowed_groups``. ``None`` stands for not written,
+    ``[""]`` for a list that is written but names nobody.
+    """
+    def ids(*keys: str) -> List[str] | None:
+        written = [v for key in keys if (v := cfg.get(key)) is not None and v != []]
+        return [i for v in written for i in split_ids(v)] or ([""] if written else None)
+
+    everyone = cfg.get("respond_to_all")
+    if isinstance(everyone, str):
+        everyone = everyone.strip().lower() in ("1", "true", "yes", "on")
+    return {
+        "allowed_numbers": ids("allowed_numbers", "respond_to"),
+        "allowed_groups": ids("allowed_groups", "respond_to_groups"),
+        "respond_to_all": everyone,
+    }
+
+
+def with_numbers(config: Any, only: Mapping[str, Any]) -> Any:
+    """*config* with the numbers of a ``whatsapp_filter`` in ``allowed_users`` (Cloud mode)."""
+    if not only["allowed_numbers"] or only["respond_to_all"]:
+        return config
+    return with_access(config, channel_access_kwargs({"allowed_users": only["allowed_numbers"]}))
 
 
 def accepts(adapter_cls: Any, name: str) -> bool:

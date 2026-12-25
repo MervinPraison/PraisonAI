@@ -22,7 +22,9 @@ import shlex
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, NoReturn, Optional
 
-from praisonai_bot.bots._channel_access import ACCESS_KEYS, channel_access_kwargs
+from praisonai_bot.bots._channel_access import (
+    ACCESS_KEYS, channel_access_kwargs, split_ids, whatsapp_filter,
+)
 from praisonai_bot.bots._streaming import StreamingConfig
 
 logger = logging.getLogger(__name__)
@@ -375,6 +377,7 @@ class BotHandler:
                 agent_config_dict=agent_config_dict,
             )
         elif platform == "whatsapp":
+            only = whatsapp_filter(dict(channel))
             self.start_whatsapp(
                 token=token or None,
                 phone_number_id=channel.phone_number_id or None,
@@ -390,12 +393,11 @@ class BotHandler:
                 mode=channel.whatsapp_mode if hasattr(channel, 'whatsapp_mode') and channel.whatsapp_mode else "cloud",
                 creds_dir=channel.creds_dir if hasattr(channel, 'creds_dir') else None,
                 graph_api_version=getattr(channel, "graph_api_version", None),
-                allowed_numbers=[*channel.allowed_users, *channel.allowlist] or None,
-                allowed_groups=None,  # Could be extracted from allowlist
-                respond_to_all=not (
-                    channel.allowed_users or channel.allowlist or channel.blocklist
+                **{**only, "respond_to_all": only["respond_to_all"] is not False and not (
+                    only["allowed_numbers"] or only["allowed_groups"]
+                    or channel.allowed_users or channel.allowlist or channel.blocklist
                     or channel.unknown_user_policy in ("deny", "pair")
-                ),
+                )},
             )
         elif platform == "email":
             self.start_email(
@@ -772,7 +774,7 @@ class BotHandler:
             graph_api_version: Meta Graph API version (Cloud mode, or WHATSAPP_GRAPH_API_VERSION env var)
             mode: Connection mode — 'cloud' (default) or 'web' (experimental)
             creds_dir: Credentials directory for Web mode
-            allowed_numbers: Phone numbers the bot may respond to (besides self)
+            allowed_numbers: Phone numbers the bot may respond to (besides self in Web mode)
             allowed_groups: Group JIDs the bot may respond in
             respond_to_all: If True, respond to every message (no filtering)
         """
@@ -819,6 +821,8 @@ class BotHandler:
             )
         
         agent = self._load_agent(agent_file, capabilities, agent_config_dict=agent_config_dict)
+        if allowed_numbers == []:
+            allowed_numbers = [""]  # --respond-to is written, but names nobody
         bot = WhatsAppBot(
             token=token or "",
             phone_number_id=phone_number_id or "",
@@ -837,14 +841,16 @@ class BotHandler:
         if mode == "web":
             self._print_startup_info("WhatsApp (Web mode)", capabilities)
             chats = bot.config.allowed_channels
+            numbers = split_ids([*split_ids(allowed_numbers), *bot.config.allowed_users])
+            groups = split_ids(allowed_groups)
             if respond_to_all and not chats:
                 print("Filtering: responding to ALL messages")
-            elif allowed_numbers or allowed_groups:
+            elif numbers or groups:
                 parts = []
-                if allowed_numbers:
-                    parts.append(f"numbers: {', '.join(allowed_numbers)}")
-                if allowed_groups:
-                    parts.append(f"groups: {', '.join(allowed_groups)}")
+                if numbers:
+                    parts.append(f"numbers: {', '.join(numbers)}")
+                if groups:
+                    parts.append(f"groups: {', '.join(groups)}")
                 print(f"Filtering: self + {' + '.join(parts)}")
             elif (bot.config.metadata.get("deny_unknown_users")
                   or bot.config.unknown_user_policy == "pair"):
@@ -1617,8 +1623,8 @@ Examples:
         # Parse respond-to flags
         respond_to_raw = getattr(args, "respond_to", None)
         respond_to_groups_raw = getattr(args, "respond_to_groups", None)
-        allowed_numbers = [n.strip() for n in respond_to_raw.split(",") if n.strip()] if respond_to_raw else None
-        allowed_groups = [g.strip() for g in respond_to_groups_raw.split(",") if g.strip()] if respond_to_groups_raw else None
+        allowed_numbers = None if respond_to_raw is None else split_ids(respond_to_raw)
+        allowed_groups = None if respond_to_groups_raw is None else split_ids(respond_to_groups_raw)
         handler.start_whatsapp(
             token=getattr(args, "token", None),
             phone_number_id=getattr(args, "phone_id", None),

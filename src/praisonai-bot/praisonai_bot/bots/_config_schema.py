@@ -1217,6 +1217,9 @@ class GatewayConfigSchema(BaseModel):
     allowed_channels: _IdList = None
     admin_users: _IdList = None
     user_allowed_commands: _IdList = None
+    respond_to: _IdList = None  # these three: WhatsApp
+    respond_to_groups: _IdList = None
+    respond_to_all: Optional[Union[bool, str]] = None
 
     # Set by the single-bot migration when a top-level ``platform:`` was
     # declared. Credential-presence autofill uses it to refuse to bring up any

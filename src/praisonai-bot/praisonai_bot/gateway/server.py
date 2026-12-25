@@ -13163,7 +13163,8 @@ class WebSocketGateway:
         from praisonaiagents.bots import BotConfig
         from praisonai_bot.bots import _unknown_user as access
         from praisonai_bot.bots._channel_access import (
-            channel_access_kwargs, is_sender_blocked, user_key,
+            channel_access_kwargs, is_sender_blocked, split_ids, user_key, whatsapp_filter,
+            with_numbers,
         )
 
         bot = self._channel_bots.get(name)
@@ -13188,12 +13189,15 @@ class WebSocketGateway:
             _pairing_store=SimpleNamespace(is_paired=is_paired),
         )
         web = platform == "whatsapp" and str(ch_cfg.get("mode")).lower().strip() == "web"
+        only = whatsapp_filter(ch_cfg)
         if web:
-            channel._respond_to_all = ch_cfg.get("respond_to_all")
-            channel._allowed_groups = {g.strip() for g in ch_cfg.get("allowed_groups") or ()}
+            channel._respond_to_all = only["respond_to_all"]
+            channel._allowed_groups = set(split_ids(only["allowed_groups"]))
             channel._allowed_numbers = [
-                *(ch_cfg.get("allowed_numbers") or ()), *channel.config.allowed_users
+                *split_ids(only["allowed_numbers"]), *channel.config.allowed_users
             ]
+        elif platform == "whatsapp":
+            channel.config = with_numbers(channel.config, only)
 
         def admits(ids: List[str], sender: str, chat_id: str) -> bool:
             if platform == "signal":
