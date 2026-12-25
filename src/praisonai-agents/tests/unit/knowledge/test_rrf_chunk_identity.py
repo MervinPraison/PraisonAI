@@ -1,5 +1,7 @@
 """reciprocal_rank_fusion must keep distinct chunks of the same document apart."""
 
+import pytest
+
 from praisonaiagents.knowledge.retrieval import RetrievalResult, reciprocal_rank_fusion
 
 
@@ -28,3 +30,22 @@ def test_same_chunk_is_still_merged_across_lists():
 
     assert len(fused) == 1
     assert abs(fused[0].score - 2 / 61) < 1e-9
+
+
+@pytest.mark.parametrize("indexed_first", [True, False])
+def test_chunk_without_index_merges_with_the_same_indexed_chunk(indexed_first):
+    """A vector hit carries chunk_index from metadata; a keyword hit may not."""
+    vector = [
+        RetrievalResult(text="A", score=0.9, doc_id="doc", chunk_index=0),
+        RetrievalResult(text="B", score=0.8, doc_id="doc", chunk_index=1),
+    ]
+    keyword = [
+        RetrievalResult(text="B", score=7.1, doc_id="doc"),
+        RetrievalResult(text="A", score=3.2, doc_id="doc"),
+    ]
+    lists = [vector, keyword] if indexed_first else [keyword, vector]
+
+    fused = reciprocal_rank_fusion(lists, k=60)
+
+    assert sorted(r.text for r in fused) == ["A", "B"]
+    assert all(abs(r.score - (1 / 61 + 1 / 62)) < 1e-9 for r in fused)
