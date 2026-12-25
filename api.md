@@ -1025,7 +1025,7 @@ Methods:
 Types/Exports:
 ```ts
 export { Agent, AgentTeam, Agents, CodeAgent, EmbeddingAgent, OCRAgent, PraisonAIAgents, RealtimeAgent, Router, TASK_STATUS, Team, VideoAgent, VisionAgent, createCodeAgent, createEmbeddingAgent, createOCRAgent, createRealtimeAgent, createSubprocessExecutor, createVideoAgent, createVisionAgent } from "./agent";
-export type { AgentChatCallOptions, AgentChatOptions, AgentEvent, AgentExecuteTask, AgentGuardrailEntry, AgentGuardrailFunction, AgentGuardrailInput, AgentHooksInput, AgentMemoryStore, AgentMessage, AgentRetryConfig, AgentStreamOptions, AgentTaskLike, AgentTeamConfig, AgentTeamProcess, AgentTeamRunOptions, AgentTeamStartDictOptions, AgentTeamStartOptions, AgentTeamStartOptionsInput, AgentTeamStartResultOptions, AgentTeamStreamOptions, AgentWebConfig, PraisonAIAgentsConfig, SimpleAgentConfig, SimpleRouteConfig, SimpleRouterConfig, StopReason, TaskCallback, TaskGuardrail, TaskOnError, TeamEvent, TeamEventSource, TeamResult, TeamRunError, TeamTaskResult, TeamUsageMetrics, TeamUsageReport, TeamUsageSummary } from "./agent";
+export type { AgentChatCallOptions, AgentChatOptions, AgentEvent, AgentExecuteTask, AgentGuardrailEntry, AgentGuardrailFunction, AgentGuardrailInput, AgentHooksInput, AgentMemoryStore, AgentMessage, AgentOptions, AgentRetryConfig, AgentStreamOptions, AgentTaskLike, AgentTeamConfig, AgentTeamProcess, AgentTeamRunOptions, AgentTeamStartDictOptions, AgentTeamStartOptions, AgentTeamStartOptionsInput, AgentTeamStartResultOptions, AgentTeamStreamOptions, AgentWebConfig, PraisonAIAgentsConfig, RunOptions, SimpleAgentConfig, SimpleRouteConfig, SimpleRouterConfig, StopReason, TaskCallback, TaskGuardrail, TaskOnError, TeamEvent, TeamEventSource, TeamResult, TeamRunError, TeamTaskResult, TeamUsageMetrics, TeamUsageReport, TeamUsageSummary } from "./agent";
 export { AudioAgent, createAudioAgent } from "./agent/audio";
 export type { AudioAgentConfig, AudioConfig, AudioProvider, AudioSpeakOptions, AudioSpeakResult, AudioTranscribeOptions, AudioTranscribeResult } from "./agent/audio";
 export type { AutonomyCompletionReason, AutonomyResult, RunAutonomousOptions } from "./agent/autonomous-run";
@@ -1035,7 +1035,7 @@ export type { VerificationHook, VerificationResult } from "./agent/features/auto
 export type { AgentCostSummary } from "./agent/features/budget";
 export type { AgentPromptParts } from "./agent/features/chat-options";
 export type { AgentKnowledgeInput, AgentKnowledgeStore } from "./agent/features/knowledge-input";
-export type { AgentModelInput } from "./agent/features/model-input";
+export type { AgentModelInput, AgentModelSettings } from "./agent/features/model-input";
 export { registerManagedRuntime, registerToolPlace, unregisterManagedRuntime, unregisterToolPlace } from "./agent/features/placement";
 export { registerSandboxRunner, unregisterSandboxRunner } from "./agent/features/sandbox";
 export { loadTools } from "./agent/features/toolsets";
@@ -1045,6 +1045,9 @@ export type { HandoffAgent } from "./agent/handoff";
 export { Heartbeat, HeartbeatConfig, parseHeartbeatSchedule } from "./agent/heartbeat";
 export type { HeartbeatAgent, HeartbeatOnError, HeartbeatOptions } from "./agent/heartbeat";
 export { ImageAgent, createImageAgent } from "./agent/image";
+export type { AgentAnswerEvent, AgentAnswerOptions } from "./agent/loop/typed-output";
+export type { RunStep, RunToolCall } from "./agent/loop/types";
+export type { AgentRunOptions, WithOutcome } from "./agent/options";
 export type { ProjectInstructionsConfig } from "./agent/project-instructions";
 export { PromptExpanderAgent, createPromptExpanderAgent } from "./agent/prompt-expander";
 export { Task } from "./agent/public-task";
@@ -1055,7 +1058,7 @@ export type { JitteredBackoffOptions, RetryBackoffConfigOptions } from "./agent/
 export { RouterAgent, createRouter, routeConditions } from "./agent/router";
 export { // Canonical terminal-outcome contract (praisonaiagents/run_outcome.py)
   RunTerminal, AGENT_RUN_STATUSES, AgentRunOutcome, PROVIDER_BLOCK_REASONS, RunOutcome, TERMINAL_REASON_PRECEDENCE, TERMINATION_TO_RUN_STATUS, TerminationReason, classifyFinishReason, collapse, isSticky, is_sticky, mergeRunTerminal, merge_run_terminal, terminationToRunStatus, termination_to_run_status, validateDecisionString, validate_decision_string } from "./agent/run-outcome";
-export type { AgentRunOutcomeFailureOptions, AgentRunOutcomeInit, AgentRunOutcomeOptions, AgentRunStatus, RunOutcomeInit, RunTerminalInit, TerminalKind, TerminalReason, TerminalSource } from "./agent/run-outcome";
+export type { AgentRunOutcomeFailureOptions, AgentRunOutcomeInit, AgentRunOutcomeOptions, AgentRunStatus, EndedRun, RunOutcomeInit, RunTerminalInit, TerminalKind, TerminalReason, TerminalSource } from "./agent/run-outcome";
 export { reviewTaskOutput } from "./agent/task-review";
 export { // Agent loop
   createAgentLoop, // DevTools
@@ -1210,6 +1213,7 @@ export { // Python parity additions
 export { // Subagent Tool (agent-as-tool pattern)
   SubagentTool, BaseTool, FunctionTool, TOOL_TRUST_LEVELS, ToolRegistry, ToolValidationError, add_tool, createDelegator, createSubagentTool, createSubagentTools, createTool, getRegistry, getTool, getToolDefinitions, get_registry, get_tool, get_tool_definitions, hasTool, has_tool, listTools, list_tools, registerTool, register_tool, removeTool, remove_tool, tool, validateTool, validate_tool } from "./tools";
 export { airweaveSearch, bedrockBrowserClick, bedrockBrowserFill, bedrockBrowserNavigate, bedrockCodeInterpreter, codeExecution, codeMode, createCustomTool, crwCrawl, crwScrape, exaSearch, firecrawlCrawl, firecrawlScrape, parallelSearch, perplexitySearch, registerCustomTool, registerLocalTool, registerNpmTool, superagentGuard, superagentRedact, superagentVerify, tavilyCrawl, tavilyExtract, tavilySearch, valyuBioSearch, valyuCompanyResearch, valyuEconomicsSearch, valyuFinanceSearch, valyuPaperSearch, valyuPatentSearch, valyuSecSearch, valyuWebSearch } from "./tools/builtins";
+export type { Infer, JsonSchema, Schema } from "./tools/infer";
 export { MCP, MCPToolTransportType } from "./tools/mcp";
 export type { MCPConnectionOptions } from "./tools/mcpHttpStreaming";
 export { BudgetExceededError, MissingDependencyError, MissingEnvVarError, ToolConstructionError, ToolNotRegisteredError, ToolsRegistry, composeMiddleware, createLoggingMiddleware, createRateLimitMiddleware, createRedactionMiddleware, createRetryMiddleware, createTimeoutMiddleware, createToolInstance, createToolsRegistry, createTracingMiddleware, createValidationMiddleware, getToolsRegistry, registerToolFactory, resetToolsRegistry, tryCreateToolInstance, validateToolInstall } from "./tools/registry";
