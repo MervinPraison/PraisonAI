@@ -4,6 +4,7 @@ Unit tests for Feature Parity Tracker.
 Tests the Python and TypeScript feature extractors and the parity tracker generator.
 """
 
+import copy
 import json
 import os
 import re
@@ -1009,6 +1010,19 @@ class TestGenerateParityTracker:
 # Integration against the real checkout (skipped when the layout is absent)
 # ---------------------------------------------------------------------------
 
+@pytest.fixture(scope='module')
+def _shared_typescript_features():
+    from praisonai._dev.parity.typescript_extractor import TypeScriptFeatureExtractor
+
+    return TypeScriptFeatureExtractor(REAL_REPO_ROOT).extract()
+
+
+@pytest.fixture
+def real_typescript_features(_shared_typescript_features):
+    # Reading the repository is slow, so it happens once; each test gets a copy.
+    return copy.deepcopy(_shared_typescript_features)
+
+
 class TestRealExtraction:
     """Integration tests using the real PraisonAI repository."""
 
@@ -1028,11 +1042,9 @@ class TestRealExtraction:
         assert 'agent' in features.modules
 
     @requires_real_repo
-    def test_extract_real_typescript_features(self):
+    def test_extract_real_typescript_features(self, real_typescript_features):
         """Test extraction from real TypeScript SDK, including export * targets."""
-        from praisonai._dev.parity.typescript_extractor import TypeScriptFeatureExtractor
-
-        features = TypeScriptFeatureExtractor(REAL_REPO_ROOT).extract()
+        features = real_typescript_features
 
         assert len(features.exports) > 10
         export_names = features.get_export_names()
@@ -1811,9 +1823,7 @@ class TestRegexLiteralsAreNotTemplateLiterals:
             assert 'AfterDivision' in TypeScriptFeatureExtractor(root).extract().get_export_names()
 
     @requires_real_repo
-    def test_real_bots_module_exports_survive(self):
-        from praisonai._dev.parity.typescript_extractor import TypeScriptFeatureExtractor
-
-        names = TypeScriptFeatureExtractor(REAL_REPO_ROOT).extract().get_export_names()
+    def test_real_bots_module_exports_survive(self, real_typescript_features):
+        names = real_typescript_features.get_export_names()
         assert 'escapeMarkdownV2' in names
         assert 'markdownToSlack' in names

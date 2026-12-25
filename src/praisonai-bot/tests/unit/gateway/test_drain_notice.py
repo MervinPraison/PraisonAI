@@ -64,7 +64,7 @@ class _StalledWS:
 
 
 @pytest.mark.asyncio
-async def test_a_stalled_client_delays_shutdown_by_one_second_at_most():
+async def test_a_stalled_client_delays_shutdown_by_one_second_at_most(skip_waits):
     """Its full buffer makes the notice evict it, which waits for its socket."""
     gateway = WebSocketGateway(config=GatewayConfig(auth_token=TOKEN, max_queued_frames=1))
     gateway.add_client("stalled", _StalledWS())

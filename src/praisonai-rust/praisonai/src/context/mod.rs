@@ -1222,7 +1222,7 @@ mod tests {
 
     /// Two finished turns, then a turn that is still running tools.
     fn conversation() -> Vec<Message> {
-        let long = "word ".repeat(200);
+        let long = "word ".repeat(50);
         vec![
             Message::system("Be brief."),
             Message::user(format!("first {long}")),
