@@ -51,7 +51,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Knowledge | 4 | 17 | 5619 |
 | ✅ LLM | 3 | 19 | 7694 |
 | ✅ Loops | 4 | 5 | 1650 |
-| ✅ MCP | 1 | 70 | 18281 |
+| ✅ MCP | 1 | 70 | 18330 |
 | ✅ Memory | 6 | 17 | 6829 |
 | ✅ OCR | 2 | 1 | 239 |
 | ✅ Observability | 2 | 24 | 2944 |
