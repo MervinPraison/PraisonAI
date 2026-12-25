@@ -196,7 +196,7 @@ export async function createAISDKProvider(
   if (!providerInfo) {
     throw new AISDKError(
       `Provider '${providerId}' is not supported. ` +
-      `Supported providers: ${listSupportedProviders().join(', ')}`,
+      `Supported providers: ${listSupportedProviders().join(', ')}. ${getInstallHint(resolved)}`,
       'PROVIDER_NOT_FOUND',
       false
     );
@@ -321,7 +321,8 @@ export function getInstallHint(providerId: string): string {
   const resolved = resolveProviderAlias(providerId.toLowerCase());
   const info = AISDK_PROVIDERS[resolved];
   if (!info) {
-    return 'Check the provider name, or add your own with registerProvider().';
+    return 'Check the provider name, or add your own with registerProvider(). ' +
+      "For a model on a server of your own, set its baseURL and write 'openai/' before the name.";
   }
   if (UNPUBLISHED_PROVIDER_PACKAGES.has(info.package)) {
     return `'${info.package}' is not on npm. If the service is OpenAI-compatible, pass its baseURL and the model name ` +

@@ -28,6 +28,7 @@ jest.mock('@ai-sdk/togetherai', () => mockPackage('createTogetherAI', 'togethera
 jest.mock('@ai-sdk/deepinfra', () => mockPackage('createDeepInfra', 'deepinfra'), { virtual: true });
 jest.mock('@openrouter/ai-sdk-provider', () => mockPackage('createOpenRouter', 'openrouter'), { virtual: true });
 jest.mock('@ai-sdk/mistral', () => mockPackage('createMistral', 'mistral'), { virtual: true });
+jest.mock('@ai-sdk/xai', () => mockPackage('createXai', 'xai'), { virtual: true });
 // A package with a ready-made instance and no create function.
 jest.mock('@ai-sdk/cerebras', () => ({ cerebras: () => ({}) }), { virtual: true });
 jest.mock('@ai-sdk/amazon-bedrock', () => ({ createAmazonBedrock: (options: object) => Object.assign(() => ({}), { options }) }), { virtual: true });
@@ -138,11 +139,39 @@ describe('explicit apiKey and baseURL', () => {
     ['mistral-large-latest', '/vendor/v1/chat/completions'],
     ['codestral-latest', '/vendor/v1/chat/completions'],
     ['deepseek-flash', '/vendor/v1/chat/completions'],
+    ['grok-4', '/vendor/v1/chat/completions'],
     ['gpt-6-luna', '/openai/v1/chat/completions'],
     ['some-model', '/openai/v1/chat/completions'],
   ])('an agent asks the vendor of the plain name %s', async (llm, path) => {
     await expect(chat({ llm, apiKey: 'given-key', fetch: vendors })).resolves.toBe('hello');
     expect(seen).toEqual([{ path, key: 'given-key', model: llm }]);
+  });
+
+  it.each(['meta-llama/Llama-3.3-70B', 'qwen/qwen3-32b'])('a name with a slash of its own, %s, stays whole on a server of your own', async (llm) => {
+    const own = { path: '/v1/chat/completions', key: 'k', model: llm };
+    const agent = new Agent({ instructions: 'x', verbose: false, stream: false, llm, apiKey: 'k', baseURL: `${origin}/v1` });
+    await expect(agent.chat('hi')).resolves.toBe('hello');
+    await agent.embed('hi').catch(() => { /* The answer is no vector. */ });
+    const models = [`${llm}-2`, 'other', 'openai/google/gemma'];
+    for (const model of models) {
+      agent.switchModel(model);
+      await expect(agent.chat('hi')).resolves.toBe('hello');
+      agent.switchModel('anthropic/claude-sonnet-5-5');
+    }
+    expect(seen).toEqual([own, { path: '/v1/embeddings', key: 'k', model: 'text-embedding-3-small' },
+      ...models.map((model) => ({ ...own, model: model.replace('openai/', '') }))]);
+    seen.length = 0;
+    const messages = [{ role: 'user' as const, content: 'hi' }];
+    await resolveBackendSync(llm, { config: { apiKey: 'k', baseUrl: `${origin}/v1` } }).provider.generateText({ messages });
+    process.env.OPENAI_BASE_URL = `${origin}/v1`;
+    await expect(chat({ llm, apiKey: 'k' })).resolves.toBe('hello');
+    expect(seen).toEqual([own, own]);
+  });
+
+  it('without an address such a name is an error that says what to do', async () => {
+    await expect(chat({ llm: 'meta-llama/Llama-3.3-70B', apiKey: 'k' })).rejects.toThrow(/set its baseURL and write 'openai\/' before the name/);
+    await expect(chat({ llm: 'meta-llama/Llama-3.3-70B', apiKey: 'k', baseURL: 'https://api.openai.com/v1' })).rejects.toThrow('not supported');
+    expect(seen).toEqual([]);
   });
 
   it('gives the instructions to the AI SDK without a warning', async () => {

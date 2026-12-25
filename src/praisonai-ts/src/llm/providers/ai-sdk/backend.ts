@@ -30,6 +30,7 @@ import type {
 import { AISDKError, SAFE_DEFAULTS } from './types';
 import { timerDelay } from '../../../utils/timers';
 import { setHidden } from '../../../utils/hidden';
+import { hasNoEffect } from '../../../utils/parity-notice';
 import { isOutOfCredit, withRetries } from '../../retry';
 import { parseModelString, createAISDKProvider, validateProviderApiKey, getMissingApiKeyMessage } from './provider-map';
 import { toAISDKPrompt, toAISDKSchema, toAISDKTools, fromAISDKResult, fromAISDKStreamChunk, toAISDKToolChoice, mapFinishReasonToProvider, toPraisonUsage } from './adapter';
@@ -137,6 +138,7 @@ function mergeOpenAIProviderOptions(
  */
 function applyModelCompatCallOptions(callOptions: Record<string, unknown>, modelId: string): void {
   if (anthropicRejectsSamplingParams(modelId)) {
+    if (callOptions.topP !== undefined) hasNoEffect('Agent', 'llm.topP', `${modelId} takes no topP, so it is not sent.`);
     delete callOptions.temperature;
     delete callOptions.topP;
     delete callOptions.topK;

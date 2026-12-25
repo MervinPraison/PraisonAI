@@ -31,7 +31,7 @@ import { hasNoEffect, notYetHonoured, unhonouredFor } from '../utils/parity-noti
 import { Handoff, promptWithHandoffInstructions } from './handoff';
 import { ambientHandoffChain } from './handoff-context';
 import { agentAsTool, type AgentAsTool } from './features/as-tool';
-import { pointAtModel, runWithFallback } from './features/fallback-models';
+import { pointAtModel, runWithFallback, type Home } from './features/fallback-models';
 import { loadNodeOnly } from './features/node-only';
 import type { FileDiff, FileHistory } from '../snapshot/file-history';
 import type { ProjectInstructions, ProjectInstructionsConfig } from './project-instructions';
@@ -956,7 +956,9 @@ function wrapFetchWithBodyExtras(
         const url = String(input?.url ?? input);
         // The Responses API has other names for the same fields.
         const toResponses = /\/responses(?:\?|$)/.test(url);
-        if (parsed && (toResponses || Array.isArray(parsed.messages))) {
+        // A body that AWS has signed must stay as it is.
+        const signed = /^AWS4-/.test(new Headers(init.headers).get('authorization') ?? '');
+        if (parsed && !signed && (toResponses || Array.isArray(parsed.messages))) {
           const fields = extras(parsed.model);
           const isOpenAI = isOpenAIHost(url);
           const body = toResponses
@@ -1159,6 +1161,8 @@ export class Agent {
   private _plainFetch?: typeof fetch;
   /** The caller's `fetch`, without the headers of `auth`. */
   private _ownFetch?: typeof fetch;
+  /** Set while the agent asks another provider than the one its key and address are for. */
+  private declare _home?: Home;
   /** True when the outgoing fetch is wrapped so body extras (seed, reasoning_effort) can be injected. */
   private _fetchWrapped: boolean = false;
   /** Whether the caller chose the model explicitly (AgentTeam only overrides an implicit default). */
@@ -1613,6 +1617,10 @@ export class Agent {
       hasNoEffect('Agent', 'attribution', 'This model object makes its own requests, so it has to send the headers itself.');
     }
 
+    if (this._modelObject && this._baseURL && !config.runtime) {
+      hasNoEffect('Agent', 'baseURL', "The model object asks its own server. Give it the address: openai('gpt-6-luna', { baseURL }).");
+    }
+
     // Where does this run? Resolved before anything else is built so a
     // contradiction fails at the call site, with the parameter name the caller
     // actually wanted, instead of surfacing later as tools mysteriously
@@ -1712,23 +1720,20 @@ export class Agent {
 
   /** Extra JSON body fields for OpenAI-compatible requests (see wrapFetchWithBodyExtras). */
   private requestExtras(model = this.llm): Record<string, unknown> {
-    // Anthropic's own API rejects a request that carries OpenAI's field names;
-    // of these fields it only knows max_tokens.
-    if (this._useAISDKBackend && parseModelString(this.llm).providerId === 'anthropic') {
-      return this.defaultMaxTokens === undefined ? {} : { max_tokens: this.defaultMaxTokens };
-    }
+    // These refuse OpenAI's field names, and Bedrock signs the body as it is.
+    if (this._useAISDKBackend && /^(anthropic|claude|amazon-bedrock|bedrock|aws)$/.test(parseModelString(this.llm).providerId)) return {};
     const extras: Record<string, unknown> = {};
     // Most agents set none of it, and this is asked for each request.
     if (!this._llmConfig && !this._toolConfig && this.reasoningEffort === undefined && this.defaultMaxTokens === undefined
       && currentTurnSeed(this) === undefined) return extras;
     const bare = model.split('/').pop() ?? model;
     const nimReasoning = nvidiaNimReasoningKwargs(this.llm, this.reasoningEffort);
-    const { seed, reasoningEffort, ...sampling } = this.modelSettings();
+    const { reasoningEffort, ...sampling } = this.modelSettings();
     if (nimReasoning) extras.chat_template_kwargs = nimReasoning;
-    // The AI SDK writes the sampling settings into the request itself.
+    // The other clients write the sampling settings, the seed and the token limit themselves, in the vendor's words.
     const more = this._useAISDKBackend ? {} : { ...this._llmConfig, ...sampling };
-    Object.assign(extras, openaiSettings(model, { ...more, seed, reasoningEffort }));
-    if (this.defaultMaxTokens !== undefined) {
+    Object.assign(extras, openaiSettings(model, { ...more, reasoningEffort }));
+    if (this.defaultMaxTokens !== undefined && !this._useAISDKBackend) {
       if (/^(gpt-5|gpt-6|o1|o3|o4)(?:$|[.-])/i.test(bare)) {
         extras.max_completion_tokens = this.defaultMaxTokens;
       } else {
@@ -4868,10 +4873,11 @@ export class Agent {
    * ```
    */
   async embed(text: string | string[], options?: { model?: string }): Promise<number[] | number[][]> {
-    const [{ settingsOfAgent }, { embed, embedMany }] = await Promise.all([import('../embeddings'), import('../llm/embeddings')]);
+    const [{ settingsOfAgent }, { embed, embedMany }, { isNameOnOwnServer }] =
+      await Promise.all([import('../embeddings'), import('../llm/embeddings'), import('../llm/backend-resolver')]);
     await this.ensureAuthCredentials();
     const settings = settingsOfAgent({
-      provider: this._useAISDKBackend ? parseModelString(this.llm).providerId : 'openai',
+      provider: this._useAISDKBackend && !isNameOnOwnServer(this.llm, this._baseURL || undefined) ? parseModelString(this.llm).providerId : 'openai',
       apiKey: this._apiKey, baseUrl: this._baseURL, fetch: this._plainFetch,
     }, { model: options?.model });
     return Array.isArray(text) ? (await embedMany(text, settings)).embeddings : (await embed(text, settings)).embedding;
@@ -4886,7 +4892,8 @@ export class Agent {
 
   /**
    * Ask another model from the next request on. The conversation is kept; the
-   * key, the address and the headers are kept only for the same provider.
+   * key, the address and the headers are used only for the provider they were
+   * given for, also when the agent comes back to it.
    * Python parity: `Agent.switch_model`.
    */
   switchModel(newModel: string): void {
