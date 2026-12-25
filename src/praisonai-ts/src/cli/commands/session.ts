@@ -6,6 +6,7 @@ import { isConversation, openStore, type CliStore } from '../runtime/local-store
 import { outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
 import { exitMissingArg, exitWithError, handleCommandError } from '../output/errors';
+import { printCommandHelp } from '../output/help';
 import { randomUUID } from '../../utils/uuid';
 
 export interface SessionOptions {
@@ -181,23 +182,13 @@ async function showHelp(outputFormat: string): Promise<void> {
     ]
   };
 
-  if (outputFormat === 'json') {
-    outputJson(formatSuccess(help));
-  } else {
-    await pretty.heading('Session Command');
-    await pretty.plain('Manage agent sessions\n');
-    await pretty.plain('Subcommands:');
-    for (const cmd of help.subcommands) {
-      await pretty.plain(`  ${cmd.name.padEnd(20)} ${cmd.description}`);
-    }
-    await pretty.newline();
-    await pretty.plain('Options:');
-    for (const opt of help.options) {
-      await pretty.plain(`  ${opt.name.padEnd(20)} ${opt.description}`);
-    }
-    await pretty.newline();
-    await pretty.dim('Examples:');
-    await pretty.dim('  praisonai-ts session create my-session');
-    await pretty.dim('  praisonai-ts session list --db sqlite:./data.db');
-  }
+  await printCommandHelp(outputFormat, help, {
+    heading: 'Session Command',
+    description: 'Manage agent sessions\n',
+    width: 20,
+    examples: [
+      'praisonai-ts session create my-session',
+      'praisonai-ts session list --db sqlite:./data.db',
+    ],
+  });
 }

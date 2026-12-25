@@ -599,14 +599,14 @@ def resolve_agent_guardrails(guardrails: Any, guardrail: Any, max_guardrail_retr
     # enforcement path wired up, so accepting it silently would run with zero
     # enforcement — a "safe by default" violation. Checked before resolution
     # so the clear message wins over the generic resolver's error. Direct
-    # users to the working `Agent(policy=PolicyEngine(...))` param.
+    # users to the working `agent.policy = PolicyEngine(...)` property.
     if isinstance(guardrails, (list, tuple)):
         from .parse_utils import is_policy_string
         _policy_strs = [g for g in guardrails if isinstance(g, str) and is_policy_string(g)]
         if _policy_strs:
             raise ValueError(
                 f"Policy-string guardrails {_policy_strs} are not enforced. "
-                "Use Agent(policy=PolicyEngine(...)) for tool policy enforcement, "
+                "Set agent.policy = PolicyEngine(...) for tool policy enforcement, "
                 "or pass a validator via guardrails=... / GuardrailConfig(validator=...)."
             )
 
@@ -634,24 +634,9 @@ def resolve_agent_guardrails(guardrails: Any, guardrail: Any, max_guardrail_retr
         # the agent ran with zero enforcement. Adapt it into a
         # ``GuardrailChain``, which is callable (so it satisfies the existing
         # guardrail runner) and forwards every protocol method.
-        from ..guardrails.protocols import is_guardrail_object
-        if is_guardrail_object(guardrails):
-            from ..guardrails import GuardrailChain
-            _guardrails_config = GuardrailChain([guardrails])
-        elif isinstance(guardrails, (list, tuple)) and any(
-            is_guardrail_object(g) for g in guardrails
-        ):
-            _bad = [g for g in guardrails if not is_guardrail_object(g)]
-            if _bad:
-                raise TypeError(
-                    "guardrails=[...] may not mix guardrail objects with "
-                    f"{[type(g).__name__ for g in _bad]}. Every item must implement "
-                    "validate_input/validate_output/validate_tool_call, or wrap the "
-                    "list yourself with GuardrailChain([...])."
-                )
-            from ..guardrails import GuardrailChain
-            _guardrails_config = GuardrailChain(list(guardrails))
-        else:
+        from ..guardrails.chain import chain_guardrail_objects
+        _guardrails_config = chain_guardrail_objects(guardrails)
+        if _guardrails_config is None:
             from .param_resolver import resolve_guardrails as _resolve_guardrails
             _guardrails_config = _resolve_guardrails(
                 value=guardrails,
@@ -666,7 +651,7 @@ def resolve_agent_guardrails(guardrails: Any, guardrail: Any, max_guardrail_retr
     ):
         raise ValueError(
             "GuardrailConfig.policy/.policies are not enforced. "
-            "Use Agent(policy=PolicyEngine(...)) for tool policy enforcement, "
+            "Set agent.policy = PolicyEngine(...) for tool policy enforcement, "
             "or pass a validator via GuardrailConfig(validator=...)."
         )
     # GuardrailConfig.on_fail has a single implemented policy (retry, then

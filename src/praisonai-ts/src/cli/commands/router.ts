@@ -6,6 +6,7 @@ import { outputJson, formatSuccess, formatError } from '../output/json';
 import * as pretty from '../output/pretty';
 import { EXIT_CODES } from '../spec/cli-spec';
 import { ERROR_CODES, handleCommandError } from '../output/errors';
+import { printCommandHelp } from '../output/help';
 
 export interface RouterOptions {
   model?: string;
@@ -102,16 +103,9 @@ async function showHelp(outputFormat: string): Promise<void> {
     usage: 'For programmatic routing with actual agents, use the RouterAgent SDK class'
   };
 
-  if (outputFormat === 'json') {
-    outputJson(formatSuccess(help));
-  } else {
-    await pretty.heading('Router Command');
-    await pretty.plain('Route requests to appropriate agents\n');
-    await pretty.plain('Subcommands:');
-    for (const cmd of help.subcommands) {
-      await pretty.plain(`  ${cmd.name.padEnd(25)} ${cmd.description}`);
-    }
-    await pretty.newline();
-    await pretty.dim('Note: For full routing with agents, use the RouterAgent SDK class');
-  }
+  await printCommandHelp(outputFormat, help, {
+    heading: 'Router Command',
+    description: 'Route requests to appropriate agents\n',
+    note: ['Note: For full routing with agents, use the RouterAgent SDK class'],
+  });
 }

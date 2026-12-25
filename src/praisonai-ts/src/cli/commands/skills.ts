@@ -9,6 +9,7 @@ import { outputJson, formatSuccess, formatError } from '../output/json';
 import * as pretty from '../output/pretty';
 import { EXIT_CODES } from '../spec/cli-spec';
 import { ERROR_CODES, exitWithError, handleCommandError } from '../output/errors';
+import { printCommandHelp } from '../output/help';
 
 export interface SkillsOptions {
   verbose?: boolean;
@@ -218,14 +219,5 @@ async function showHelp(outputFormat: string): Promise<void> {
     ]
   };
 
-  if (outputFormat === 'json') {
-    outputJson(formatSuccess(help));
-  } else {
-    await pretty.heading('Skills Command');
-    await pretty.plain('Manage agent skills\n');
-    await pretty.plain('Subcommands:');
-    for (const cmd of help.subcommands) {
-      await pretty.plain(`  ${cmd.name.padEnd(20)} ${cmd.description}`);
-    }
-  }
+  await printCommandHelp(outputFormat, help, { heading: 'Skills Command', description: 'Manage agent skills\n', width: 20 });
 }

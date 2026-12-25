@@ -1064,15 +1064,24 @@ class AgentsGenerator:
                 for agent_config, block in blocks:
                     agent_config['approval'] = block
 
+            def merged(agent_config, field, value):
+                """A retry policy is merged by field: one flag keeps the rest of the YAML policy."""
+                own = agent_config.get(field)
+                if field == 'tool_retry_policy' and isinstance(own, dict) and isinstance(value, dict):
+                    return {**own, **value}
+                return value
+
             # Apply to 'roles' section (canonical format)
             for role_name, role_config in roles.items():
                 for field, value in agent_overrides.items():
+                    value = merged(role_config, field, value)
                     role_config[field] = value
                     self.logger.debug(f"CLI override for role {role_name}: {field} = {value}")
             
             # Apply to 'agents' section (backward compatibility)
             for agent_name, agent_config in agents.items():
                 for field, value in agent_overrides.items():
+                    value = merged(agent_config, field, value)
                     agent_config[field] = value
                     self.logger.debug(f"CLI override for agent {agent_name}: {field} = {value}")
 

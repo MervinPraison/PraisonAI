@@ -2043,22 +2043,24 @@ class PraisonAI:
             if getattr(self.args, '_tool_timeout_explicit', False):
                 cli_config['_tool_timeout_explicit'] = True
         
-        # Extract --tool-retry-* flags for retry policy
-        retry_attempts = getattr(self.args, 'tool_retry_attempts', 3)
-        retry_delay = getattr(self.args, 'tool_retry_delay', 1000)
-        retry_backoff = getattr(self.args, 'tool_retry_backoff', 2.0)
-        retry_on_str = getattr(self.args, 'tool_retry_on', "timeout,rate_limit,connection_error")
-        retry_on = set(error_type.strip() for error_type in retry_on_str.split(',') if error_type.strip())
-        
-        if retry_attempts > 1:  # Only create retry policy if retries are enabled
-            from praisonaiagents.tools.retry import RetryPolicy
-            cli_config['tool_retry_policy'] = RetryPolicy(
-                max_attempts=retry_attempts,
-                initial_delay_ms=retry_delay,
-                backoff_factor=retry_backoff,
-                retry_on=retry_on
-            )
-            
+        # Extract --tool-retry-* flags: only those the user passed, in the YAML
+        # spelling, so that a default never replaces an agent's own policy.
+        # Args without the parser's marker: a value other than the default counts.
+        explicit = getattr(self.args, '_tool_retry_explicit', None)
+        retry_policy = {}
+        for flag, field, default, convert in (
+            ('tool_retry_attempts', 'max_attempts', 3, lambda n: max(1, n)),
+            ('tool_retry_delay', 'delay', 1000, lambda ms: ms / 1000.0),
+            ('tool_retry_backoff', 'backoff_factor', 2.0, float),
+            ('tool_retry_on', 'retry_on', "timeout,rate_limit,connection_error",
+             lambda names: [name.strip() for name in names.split(',') if name.strip()]),
+        ):
+            value = getattr(self.args, flag, default)
+            if (value != default) if explicit is None else (flag in explicit):
+                retry_policy[field] = convert(value)
+        if retry_policy:
+            cli_config['tool_retry_policy'] = retry_policy
+
         # Extract --planning-tools flag
         planning_tools = getattr(self.args, 'planning_tools', None)
         if planning_tools:

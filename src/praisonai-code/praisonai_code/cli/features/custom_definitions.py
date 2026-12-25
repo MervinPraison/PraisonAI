@@ -21,6 +21,7 @@ Discovery order (later wins on name collision):
    imported ones on a name collision.
 """
 
+import contextlib
 import inspect
 import os
 import re
@@ -814,6 +815,8 @@ class TemplateInterpolator:
         ``keep_terminal`` is for a command that may ask the user for a password:
         it stays in this program's session, so only the shell itself is killed.
         """
+        from praisonaiagents.utils.process import ends_with_program
+
         try:
             process = subprocess.Popen(
                 command,
@@ -832,7 +835,10 @@ class TemplateInterpolator:
         collected = bytearray()
         capped = ended = False
         assert process.stdout is not None
+        guard = contextlib.ExitStack()
         try:
+            if not keep_terminal:
+                guard.enter_context(ends_with_program(process))
             os.set_blocking(process.stdout.fileno(), False)
             os.set_blocking(process.stderr.fileno(), False)  # a child may keep it open
             while True:
@@ -867,6 +873,7 @@ class TemplateInterpolator:
         finally:
             if not ended:  # timeout, cap or Ctrl-C
                 TemplateInterpolator._kill_process(process, tree=not keep_terminal)
+            guard.close()
             try:
                 process.stdout.close()
             except OSError:

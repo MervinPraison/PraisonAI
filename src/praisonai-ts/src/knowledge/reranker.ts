@@ -40,6 +40,29 @@ export abstract class BaseReranker {
   ): Promise<RerankResult[]>;
 }
 
+/** The results for these scores: best first, those below the threshold left out, `topK` at most. */
+function ranked(
+  documents: Array<{ id: string; content: string; metadata?: Record<string, any> }>,
+  scores: Array<{ index: number; score: number }>,
+  config?: RerankConfig
+): RerankResult[] {
+  const threshold = config?.threshold || 0;
+  const topK = config?.topK || documents.length;
+
+  return scores
+    .sort((a, b) => b.score - a.score)
+    .filter(s => s.score >= threshold)
+    .slice(0, topK)
+    .map((s, newRank) => ({
+      id: documents[s.index].id,
+      score: s.score,
+      content: documents[s.index].content,
+      metadata: documents[s.index].metadata,
+      originalRank: s.index,
+      newRank
+    }));
+}
+
 /**
  * Cohere Reranker - Uses Cohere's rerank API
  */
@@ -83,18 +106,8 @@ export class CohereReranker extends BaseReranker {
     }
 
     const data = await response.json();
-    const threshold = config?.threshold || 0;
-
-    return (data.results || [])
-      .filter((r: any) => r.relevance_score >= threshold)
-      .map((r: any, newRank: number) => ({
-        id: documents[r.index].id,
-        score: r.relevance_score,
-        content: documents[r.index].content,
-        metadata: documents[r.index].metadata,
-        originalRank: r.index,
-        newRank
-      }));
+    const scores = (data.results || []).map((r: any) => ({ index: r.index, score: r.relevance_score }));
+    return ranked(documents, scores, config);
   }
 }
 
@@ -133,23 +146,7 @@ export class CrossEncoderReranker extends BaseReranker {
       score: cosineSimilarity(queryEmbedding, docEmb)
     }));
 
-    // Sort by score descending
-    scores.sort((a, b) => b.score - a.score);
-
-    const threshold = config?.threshold || 0;
-    const topK = config?.topK || documents.length;
-
-    return scores
-      .filter(s => s.score >= threshold)
-      .slice(0, topK)
-      .map((s, newRank) => ({
-        id: documents[s.index].id,
-        score: s.score,
-        content: documents[s.index].content,
-        metadata: documents[s.index].metadata,
-        originalRank: s.index,
-        newRank
-      }));
+    return ranked(documents, scores, config);
   }
 
   private keywordRerank(
@@ -163,22 +160,7 @@ export class CrossEncoderReranker extends BaseReranker {
       .map((hit) => [hit.item.index, hit.score]));
     const scores = documents.map((_, i) => ({ index: i, score: found.get(i) ?? 0 }));
 
-    scores.sort((a, b) => b.score - a.score);
-
-    const threshold = config?.threshold || 0;
-    const topK = config?.topK || documents.length;
-
-    return scores
-      .filter(s => s.score >= threshold)
-      .slice(0, topK)
-      .map((s, newRank) => ({
-        id: documents[s.index].id,
-        score: s.score,
-        content: documents[s.index].content,
-        metadata: documents[s.index].metadata,
-        originalRank: s.index,
-        newRank
-      }));
+    return ranked(documents, scores, config);
   }
 
 }
@@ -216,22 +198,7 @@ Respond with only a number between 0 and 10.`;
       scores.push({ index: i, score: isNaN(score) ? 0 : Math.min(1, Math.max(0, score)) });
     }
 
-    scores.sort((a, b) => b.score - a.score);
-
-    const threshold = config?.threshold || 0;
-    const topK = config?.topK || documents.length;
-
-    return scores
-      .filter(s => s.score >= threshold)
-      .slice(0, topK)
-      .map((s, newRank) => ({
-        id: documents[s.index].id,
-        score: s.score,
-        content: documents[s.index].content,
-        metadata: documents[s.index].metadata,
-        originalRank: s.index,
-        newRank
-      }));
+    return ranked(documents, scores, config);
   }
 }
 
