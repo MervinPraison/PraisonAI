@@ -887,6 +887,15 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 attachments.append(path)
             elif not content:
                 content = "[Document received]"
+        elif msg_type == "sticker":
+            # Often the whole message. A static one is a WEBP image (Issue #7786).
+            sticker = msg.get("sticker", {})
+            content = "[sticker]"
+            bot_message_type = MessageType.STICKER
+            if not sticker.get("animated"):
+                path = await self._cache_inbound_media(sticker.get("id"), "image", filename="sticker.webp")
+                if path:
+                    attachments.append(path)
         elif msg_type == "location":
             loc = msg.get("location", {})
             content = f"Location: {loc.get('latitude', 0)}, {loc.get('longitude', 0)}"

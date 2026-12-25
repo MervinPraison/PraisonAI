@@ -386,6 +386,8 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         data_msg = envelope.get("dataMessage") or {}
         content = data_msg.get("message")
         has_attachments = bool(data_msg.get("attachments"))
+        if not content and data_msg.get("sticker"):
+            content = "[sticker]"  # often the whole message (Issue #7786)
         if not content and not has_attachments:
             return  # receipts, typing, empty — nothing to answer
 

@@ -47,6 +47,7 @@ from ._commands import (
     build_command_access_policy,
 )
 from ._failure import failure_reply_text
+from ._media import sticker_label_part
 from ._group_policy import decide_group_admission, record_passive_group_message
 from praisonaiagents.bots.admission import MentionFacts
 from ._session import BotSessionManager
@@ -1217,6 +1218,9 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         if self._client and self._client.user:
             content = content.replace(f"<@{self._client.user.id}>", "").strip()
             content = content.replace(f"<@!{self._client.user.id}>", "").strip()
+        if not content and (stickers := getattr(message, "stickers", None)):
+            # Often the whole message (Issue #7786).
+            content = f"[sticker: {sticker_label_part(stickers[0].name) or 'unknown'}]"
         
         msg_type = MessageType.COMMAND if content.startswith(self.config.command_prefix) else MessageType.TEXT
         

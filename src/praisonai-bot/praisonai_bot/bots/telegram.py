@@ -77,6 +77,7 @@ from ._streaming import (
 from ._rate_limit import RateLimiter
 from ._resilience import deliver_with_retry, BackoffPolicy, TELEGRAM_BACKOFF
 from ._dlq import OutboundDLQ
+from ._media import sticker_label_part
 from ..gateway.unicode_utils import safe_log_message
 from ..gateway.pairing import PairingStore
 
@@ -2678,24 +2679,10 @@ def _is_reply_to_bot(update, bot: "TelegramBot") -> bool:
         return False
 
 
-def _sticker_label_part(value, limit: int = 64) -> str:
-    """Return ``value`` as a short single-line label, or ``""`` if not text.
-
-    Sticker metadata is sender-controlled, so brackets and control characters
-    are dropped to keep it inside the ``[sticker: ...]`` frame.
-    """
-    if not isinstance(value, str):
-        return ""
-    cleaned = "".join(
-        ch for ch in value if ch.isprintable() and ch not in "[]"
-    ).strip()
-    return cleaned[:limit]
-
-
 def _sticker_placeholder(sticker) -> str:
     """Render a Telegram sticker as turn text, e.g. ``[sticker: 👍 (set: cats)]``."""
-    emoji = _sticker_label_part(getattr(sticker, "emoji", None), limit=16)
-    set_name = _sticker_label_part(getattr(sticker, "set_name", None))
+    emoji = sticker_label_part(getattr(sticker, "emoji", None), limit=16)
+    set_name = sticker_label_part(getattr(sticker, "set_name", None))
     label = emoji or "unknown"
     if set_name:
         label = f"{label} (set: {set_name})"
