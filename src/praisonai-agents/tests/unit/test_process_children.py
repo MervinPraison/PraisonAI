@@ -115,18 +115,31 @@ def test_timeout_ends_the_children(run, child, limit_when_up, tmp_path):
     assert limit_when_up[0].returncode is not None  # collected, so no zombie
 
 
-def test_interrupt_ends_the_children(child, monkeypatch):
+@pytest.mark.parametrize("command_ended", [False, True])
+def test_interrupt_ends_the_children(child, monkeypatch, command_ended):
     real = subprocess.Popen.communicate
 
     def interrupted(process, input=None, timeout=None):
         monkeypatch.setattr(subprocess.Popen, "communicate", real)
         child.wait_until_up()
+        if command_ended:
+            process.wait()  # communicate() collects it on Ctrl-C too
         raise KeyboardInterrupt
 
     monkeypatch.setattr(subprocess.Popen, "communicate", interrupted)
+    command = child.command()
+    if command_ended:
+        command = command.removesuffix("; true") + " &"
     with pytest.raises(KeyboardInterrupt):
-        run_command(["sh", "-c", child.command()], timeout=None)
+        run_command(["sh", "-c", command], timeout=None)
     assert child.is_gone()
+
+
+def test_an_id_that_was_given_out_again_is_not_signalled(monkeypatch):
+    killpg = MagicMock()
+    monkeypatch.setattr(os, "killpg", killpg)
+    _process.kill_tree(SimpleNamespace(pid=os.getpid(), returncode=0))
+    killpg.assert_not_called()
 
 
 def test_a_child_that_left_the_session_does_not_hold_up_the_caller(child):
@@ -221,4 +234,26 @@ async def test_a_second_cancellation_still_closes_the_pipes(windows):
     await asyncio.sleep(0)
     assert [call[0] for call in windows] == [process]
     process.stdin.transport.abort.assert_called_once_with()
+    process._transport.close.assert_called_once_with()
+
+
+def test_windows_pipes_are_closed_before_the_loop(windows, monkeypatch):
+    """The program ends: asyncio.run() cancels the call again and then closes the loop."""
+    from praisonaiagents.tools.shell_tools import ShellTools
+    started, release = threading.Event(), threading.Event()
+    monkeypatch.setattr(ShellTools, "_kill_process_tree",
+                        staticmethod(lambda process: (started.set(), release.wait(60))))
+    process = MagicMock(pid=4321, returncode=1)
+    tasks = []
+
+    async def program():
+        tasks.append(asyncio.create_task(end_async_process(process)))
+        await asyncio.to_thread(started.wait, 60)
+        asyncio.get_running_loop().call_later(0.2, release.set)
+
+    try:
+        asyncio.run(program())
+    finally:
+        release.set()
+    assert tasks[0].cancelled()
     process._transport.close.assert_called_once_with()

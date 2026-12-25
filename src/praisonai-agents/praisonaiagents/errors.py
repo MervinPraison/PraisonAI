@@ -467,8 +467,12 @@ class HandoffDepthError(HandoffError):
 class HandoffTimeoutError(HandoffError):
     """Handoff operation timed out."""
     
-    def __init__(self, message: str, timeout_seconds: Optional[float] = None, **kwargs):
+    def __init__(self, message: str, timeout_seconds: Optional[float] = None,
+                 target_started: bool = False, **kwargs):
         super().__init__(message, is_retryable=True, **kwargs)  # Timeouts may be retryable
+        # The target's turn had begun, so its tools may have run: the engine does not
+        # repeat such a call by itself. False: it was still waiting for its place.
+        self.target_started = target_started
         if timeout_seconds:
             self.context["timeout_seconds"] = timeout_seconds
         # Backward compatibility alias

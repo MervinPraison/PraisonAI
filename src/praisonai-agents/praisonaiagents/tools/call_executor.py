@@ -565,6 +565,8 @@ class ParallelToolCallExecutor:
                 timeout_ms=timeout_ms, cancel_token=cancel_token,
             )
         
+        from ..agent.turn_lock import awaited
+
         # Use ThreadPoolExecutor for sync tools. Per-tool timeout/cancellation
         # is enforced inside run_single_tool_call, so a hung tool resolves to a
         # typed timeout result rather than blocking collection indefinitely.
@@ -572,7 +574,7 @@ class ParallelToolCallExecutor:
             # Submit all tool calls with context propagation
             future_to_index = {
                 # Preserve contextvars (tracing/session context) across worker threads.
-                executor.submit(copy_context_to_callable(_execute_single_tool), tool_call): i
+                executor.submit(copy_context_to_callable(awaited(_execute_single_tool, batch=True)), tool_call): i
                 for i, tool_call in enumerate(tool_calls)
             }
             
