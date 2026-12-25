@@ -489,6 +489,10 @@ def test_pair_admits_the_owner_and_paired_users(start, platform, tmp_path, monke
     ({"allowed_channels": ["g1@g.us"], "blocklist": ["1"]}, "self + everyone in chats: g1@g.us"),
     ({"allowed_channels": ["g1@g.us"], "unknown_user_policy": "pair"}, "self + the owner and paired users"),
     ({"allowed_users": ["15550004"]}, "self + numbers: 15550004"),
+    ({"respond_to_all": True, "respond_to_groups": ["g1@g.us"], "allowed_channels": ["g2@g.us"]},
+     "self + everyone in chats: g2@g.us"),
+    ({"respond_to_all": True, "respond_to": ["15550004"], "allowed_channels": ["g2@g.us"]},
+     "self + numbers: 15550004 + everyone in chats: g2@g.us"),
 ])
 def test_whatsapp_web_start_line_names_who_is_answered(channel, line, tmp_path, monkeypatch, capsys):
     import test_channel_access_settings as routes
