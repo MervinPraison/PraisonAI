@@ -7,6 +7,7 @@ import pytest
 
 from praisonaiagents import Agent
 from praisonaiagents.approval import ApprovalDecision
+from praisonaiagents.approval.backends import AutoApproveBackend
 from praisonaiagents.approval.utils import action_approval_risk
 from praisonaiagents.permissions import PermissionMode
 from praisonaiagents.permissions.manager import set_user_permissions
@@ -306,3 +307,40 @@ def test_a_mode_that_never_asks_holds_for_the_action_after_a_handoff(source_mode
         target._exit_turn_tool_scope(scope)
     assert "did send" in str(_call(target, call_mode, "mail", {"action": "send"}))  # outside the handoff
     assert mail.ran == ["list", "send"] and not answering.requests
+
+
+@pytest.mark.parametrize("call_mode", ["sync", "async"])
+@pytest.mark.parametrize("asks, middle_approves_all, asked", [
+    ("target", False, "default"), ("target", True, "default"), ("middle", False, "default"),
+    ("source", False, "source"), ("source middle", False, "default"), ("source middle", True, "source")])
+def test_after_a_handoff_the_agent_whose_rule_asks_says_who_answers(
+        asks, middle_approves_all, asked, call_mode, monkeypatch, tmp_path):
+    from praisonaiagents.agent.handoff import Handoff
+    from praisonaiagents.approval import get_approval_registry
+    from praisonaiagents.permissions import PermissionAction, PermissionManager, PermissionRule
+
+    def note(text: str) -> str:
+        """Keep a note."""
+        return "noted"
+
+    answers = {"source": Backend(approved=True), "default": Backend(approved=True)}
+    monkeypatch.setattr(get_approval_registry(), "get_backend", lambda agent_name=None: answers["default"])
+    agents = {name: Agent(name=name, instructions="x", llm="gpt-4o-mini", tools=[note])
+              for name in ("source", "middle", "target")}
+    agents["source"]._approval_backend = answers["source"]
+    if middle_approves_all:
+        agents["middle"]._approval_backend = AutoApproveBackend()
+    for name in asks.split():
+        manager = agents[name]._permission_manager = PermissionManager(storage_dir=str(tmp_path / name))
+        manager.add_rule(PermissionRule(pattern="note*", action=PermissionAction.ASK))
+    scopes = []
+    try:
+        for giver, taker in (("source", "middle"), ("middle", "target")):
+            tools = Handoff(agent=agents[taker])._compute_effective_tools(agents[giver])
+            scopes.append((agents[taker], agents[taker]._enter_turn_tool_scope(tools)))
+        assert "noted" in str(_call(agents["target"], call_mode, "note", {"text": "a"}))
+    finally:
+        for agent, scope in reversed(scopes):
+            agent._exit_turn_tool_scope(scope)
+    assert {name: len(backend.requests) for name, backend in answers.items()} == {
+        "source": 0, "default": 0, asked: 1}
