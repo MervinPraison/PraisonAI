@@ -152,3 +152,18 @@ def test_on_error_may_use_the_agent_and_the_error_stays(server, monkeypatch):  #
     turn = faults._turn(agent, "chat", faults._always(faults._status(500)), "go")
     assert replies == ["hello"]
     assert turn.error is not None
+    assert agent._last_stop_reason == "error"
+
+
+@pytest.mark.parametrize("mode", faults.MODES)
+def test_on_error_is_called_once_when_the_knowledge_search_fails(server, monkeypatch, mode):  # noqa: F811
+    agent = faults._agent("native_chat", server, monkeypatch, fallbacks=False, retry=False)
+    seen = _calls(agent)
+
+    def search(*args, **kwargs):
+        raise RuntimeError("store is down")
+
+    agent.knowledge = object()
+    monkeypatch.setattr(agent, "_add_knowledge_context", search)
+    assert str(faults._turn(agent, mode, lambda n, req: None, "go").error) == "store is down"
+    assert [str(error.__cause__) for error, _ in seen] == ["store is down"]

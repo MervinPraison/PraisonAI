@@ -657,6 +657,7 @@ class ChatMixin:
         # A budget stop, a cancel or a tool's own error is no failed model call.
         if not callback or isinstance(exc, (BudgetExceededError, InterruptedError, ToolExecutionError)):
             return
+        stop_reason = getattr(self, "_last_stop_reason", None)
         try:
             from ..errors import LLMError
             from ..llm.error_classifier import classify_llm_error, is_shutdown_error
@@ -673,6 +674,8 @@ class ChatMixin:
             callback(error)
         except Exception as hook_error:
             logger.debug(f"Error in on_error hook: {hook_error}")
+        finally:
+            self._last_stop_reason = stop_reason  # the callback may have asked the agent again
 
     def _on_error_input(self, exc):
         """Build the terminal event for a failed turn with ON_ERROR observers."""
@@ -5453,8 +5456,7 @@ class ChatMixin:
                 self.execution.resume_run_id = None
             raise
         except Exception as exc:
-            if _is_fatal_model_error(exc):  # raised to the caller instead of returning None
-                self._call_on_error(exc)
+            self._call_on_error(exc)  # raised to the caller instead of returning None
             raise
         finally:
             try:
@@ -6217,8 +6219,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 self.execution.resume_run_id = None
             raise
         except Exception as exc:
-            if _is_fatal_model_error(exc):  # raised to the caller instead of returning None
-                self._call_on_error(exc)
+            self._call_on_error(exc)  # raised to the caller instead of returning None
             raise
         finally:
             try:
@@ -8377,6 +8378,19 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     _yielded_text = True
                                     yield piece
                             check_stream_end([c for c in (_finish, _last) if c is not None], self._openai_client)
+                            _notice = ""
+                            from .run_outcome import classify_finish_reason
+                            if not followup_text and _tool_round >= _max_tool_rounds and not classify_finish_reason(
+                                    _finish and _finish.choices[0].finish_reason, _refusal):
+                                # Steps spent and still no answer: say so, as chat() does.
+                                from ..llm.llm import LLM
+                                _notice = LLM.STEP_LIMIT_FALLBACK_MESSAGE
+                                followup_last_content_time = time_module.perf_counter()
+                                self.stream_emitter.emit(StreamEvent(
+                                    type=StreamEventType.FIRST_TOKEN,
+                                    timestamp=followup_last_content_time,
+                                    content=_notice,
+                                ))
                             _followup_prompt_tokens = _followup_completion_tokens = 0
                             _followup_cost = None
                             _followup_budget_error = None
@@ -8398,7 +8412,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             self.stream_emitter.emit(StreamEvent(
                                 type=StreamEventType.STREAM_END,
                                 timestamp=time_module.perf_counter(),
-                                metadata={"response_length": len(followup_text)}
+                                metadata={"response_length": len(followup_text or _notice)}
                             ))
                             _stream_trace.llm_response(
                                 self.name,
@@ -8427,12 +8441,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 response_text = followup_text
                                 response_reasoning = followup_reasoning
                                 continue
-                            from .run_outcome import classify_finish_reason
-                            if not followup_text and _tool_round >= _max_tool_rounds and not classify_finish_reason(
-                                    _finish and _finish.choices[0].finish_reason, _refusal):
-                                # Steps spent and still no answer: say so, as chat() does.
-                                from ..llm.llm import LLM
-                                followup_text = active_stream["text"] = LLM.STEP_LIMIT_FALLBACK_MESSAGE
+                            if _notice:
+                                followup_text = active_stream["text"] = _notice
                                 _yielded_text = True
                                 yield followup_text
                             if followup_text:
