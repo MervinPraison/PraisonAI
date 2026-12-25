@@ -33,7 +33,8 @@ class TestCheckpointConfig:
     def test_config_creation(self):
         """Test creating a config."""
         config = CheckpointConfig(workspace_dir="/tmp/test")
-        assert config.workspace_dir == "/tmp/test"
+        # abspath: on Windows the result also has a drive letter.
+        assert config.workspace_dir == os.path.abspath("/tmp/test")
         assert config.enabled
         assert config.auto_checkpoint
         assert config.max_checkpoints == 100
@@ -46,6 +47,51 @@ class TestCheckpointConfig:
         )
         assert not config.workspace_dir.startswith("~")
         assert not config.storage_dir.startswith("~")
+
+    def test_relative_paths_become_absolute(self, tmp_path, monkeypatch):
+        """A relative folder means the same place for every Git command."""
+        monkeypatch.chdir(tmp_path)
+        config = CheckpointConfig(workspace_dir="project", storage_dir="store")
+        assert config.workspace_dir == os.path.abspath("project")
+        assert config.storage_dir == os.path.abspath("store")
+
+    def test_an_existing_absolute_path_keeps_its_checkpoint_directory(self, tmp_path):
+        """An upgrade must retain the disk key for an already absolute path."""
+        import hashlib
+
+        workspace = str(tmp_path / "project") + os.sep
+        storage = str(tmp_path / "store")
+        existing_key = hashlib.sha256(workspace.encode()).hexdigest()[:12]
+
+        config = CheckpointConfig(workspace_dir=workspace, storage_dir=storage)
+
+        assert config.get_checkpoint_dir() == os.path.join(storage, existing_key)
+
+    def test_dot_is_a_different_workspace_in_each_folder(self, tmp_path, monkeypatch):
+        """Two projects opened as "." must not share one checkpoint store."""
+        stores = set()
+        for name in ("one", "two"):
+            (tmp_path / name).mkdir()
+            monkeypatch.chdir(tmp_path / name)
+            stores.add(CheckpointConfig(
+                workspace_dir=".", storage_dir=str(tmp_path / "store")
+            ).get_checkpoint_dir())
+        assert len(stores) == 2
+
+    def test_service_works_with_a_relative_workspace(self, tmp_path, monkeypatch):
+        """initialize and save work when the folder is given as a relative path."""
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "project").mkdir()
+        (tmp_path / "project" / "notes.txt").write_text("first")
+
+        async def run():
+            service = CheckpointService(workspace_dir="project", storage_dir="store")
+            assert await service.initialize()
+            return await service.save("first state")
+
+        result = asyncio.run(run())
+        assert result.success, result.error
+        assert result.checkpoint is not None
     
     def test_config_default_storage(self):
         """Test default storage directory."""
