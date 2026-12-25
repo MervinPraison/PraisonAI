@@ -21,6 +21,7 @@ from uuid import uuid4
 
 # Shared lazy display helpers (cached, thread-safe; avoid circular imports)
 from ._lazy_display import _get_console, _get_live, _get_display_functions
+from .tool_execution import approver_edits_scope
 from .turn_lock import _loop_lock, serial_aturn
 from ..utils.turn_limit import tool_limit, wait_for
 from ..llm.model_providers import DEFAULT_MODEL, resolve_provider
@@ -2165,7 +2166,8 @@ Write the complete compiled report:"""
             if refusal is not None:
                 result = refusal
             elif result is None:
-                result = await self._execute_tool_async_retry_loop(function_name, arguments, tool_call_id, tools_override)
+                with approver_edits_scope():
+                    result = await self._execute_tool_async_retry_loop(function_name, arguments, tool_call_id, tools_override)
             # The loop detector (a gate) and the loop guard (in the retry loop) both set it.
             loop_blocked = isinstance(result, dict) and result.get("loop_blocked") is True
             _duration_ms = (time.time() - _tool_start_time) * 1000
