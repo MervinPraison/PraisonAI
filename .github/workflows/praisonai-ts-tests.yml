@@ -97,9 +97,6 @@ jobs:
       # Without the build: packing runs it.
       - name: Install
         run: npm ci --no-audit --no-fund --legacy-peer-deps --ignore-scripts
-      # The package and its tests: jest compiles without checking types.
-      - name: Typecheck
-        run: npx tsc -p tsconfig.test.json
       - name: Pack, install, run and measure on Node 22
         id: pack
         run: node scripts/check-package.mjs --app "$RUNNER_TEMP/app"
@@ -111,6 +108,11 @@ jobs:
       - name: Loadable in a webview
         if: ${{ !cancelled() && steps.pack.outcome != 'skipped' }}
         run: npm run check:webview
+      # The package and its tests: jest compiles without checking types.
+      # After packing, so that a type error does not hide what packing found.
+      - name: Typecheck
+        if: ${{ !cancelled() && steps.pack.outcome != 'skipped' }}
+        run: npx tsc -p tsconfig.test.json
       - uses: actions/setup-node@v4
         with:
           node-version: '18'
