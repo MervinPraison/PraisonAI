@@ -87,3 +87,47 @@ def test_a_sub_agent_sees_the_chat_of_its_turn(background):
         if background:
             get_job_manager().get_result(job["job_id"], timeout=5)
     assert seen == ["chat-1", "default"]
+
+
+@pytest.mark.parametrize("background", [False, True])
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_a_sub_agent_sees_the_session_of_its_parent(tmp_path, monkeypatch, background, asynchronous):
+    from praisonaiagents.background.job_manager import get_job_manager
+    from praisonaiagents.tools.subagent_tool import create_subagent_tool
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setattr(Session, "_restore_agent_chat_history", lambda self, key: [])
+    seen = []
+
+    class Child:
+        def chat(self, prompt):
+            seen.append(_agent().execute_tool("where", {}))
+            return "ok"
+
+    spawn = create_subagent_tool(agent_factory=lambda **kwargs: Child())["function"]
+    parents = [
+        Session(session_id="S2").Agent(name="p", instructions="x", tools=[spawn], llm="gpt-4o-mini", memory=False),
+        Agent(name="p", instructions="x", tools=[spawn], llm="gpt-4o-mini"),
+    ]
+    for parent in parents:
+        arguments = {"task": "research", "background": background}
+        job = (asyncio.run(parent.execute_tool_async("spawn_subagent", arguments)) if asynchronous
+               else parent.execute_tool("spawn_subagent", arguments))
+        if background:
+            get_job_manager().get_result(job["job_id"], timeout=5)
+    assert seen == ["S2", "default"]
+
+
+def test_the_chat_a_tool_answers_wins_over_the_callers():
+    """A tool that runs a turn of another chat gives that turn the other chat's id."""
+    def answer_other_chat() -> str:
+        """Answer in another chat."""
+        token = set_session_context(session_id="other")
+        try:
+            return _agent().execute_tool("where", {})
+        finally:
+            clear_session_context(token)
+
+    caller = Agent(name="p", instructions="x", tools=[answer_other_chat], llm="gpt-4o-mini",
+                   memory={"session_id": "own"})
+    assert caller.execute_tool("answer_other_chat", {}) == "other"

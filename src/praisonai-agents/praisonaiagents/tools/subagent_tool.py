@@ -400,7 +400,9 @@ def create_subagent_tool(
                 set_session_context,
             )
 
-            turn_session_id = get_session_context().session_id
+            from .injected import current_conversation_id
+
+            turn_session_id = current_conversation_id()
 
             # The worker thread has no turn context: carry the turn's memory user
             # and the conversation's id.

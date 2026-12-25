@@ -585,6 +585,7 @@ def _build_execution_context(agents_instance, task_id, skip_memory_init=False):
     if executor_agent is None and getattr(task, 'agent_config', None):
         executor_agent = agents_instance._create_agent_from_config(task.agent_config)
         task.agent = executor_agent
+        agents_instance._join_batch_item(executor_agent)
     
     # Validate executor agent exists
     if executor_agent is None:
@@ -3498,11 +3499,25 @@ class AgentTeam(SpawnAnnounceProtocol):
             )
         return item_input
 
+    @contextlib.contextmanager
     def _batch_item_histories(self):
         """Scope in which the agents keep one batch item's messages from the next item."""
         from ..agent.agent import _agents_with_private_history, _isolate_agent_histories
-        agents = [*(self.agents or []), *(task.agent for task in self.tasks.values())]
-        return _isolate_agent_histories(_agents_with_private_history(agents), None)
+        agents = _agents_with_private_history([*(self.agents or []), *(task.agent for task in self.tasks.values())])
+        # A Session() object saves its agents' history itself, after the batch.
+        agents = [agent for agent in agents if getattr(agent, "_owner_session_id", None) is None]
+        with _isolate_agent_histories(agents, None) as self._batch_item_agent_ids:
+            try:
+                yield
+            finally:
+                self._batch_item_agent_ids = None
+
+    def _join_batch_item(self, agent):
+        """Keep the messages of an agent that a batch item created in that item too."""
+        agent_ids = getattr(self, "_batch_item_agent_ids", None)
+        if agent_ids is not None:
+            from ..agent.agent import _agents_with_private_history
+            agent_ids.update(id(a) for a in _agents_with_private_history([agent]))
 
     def start_for_each(
         self,

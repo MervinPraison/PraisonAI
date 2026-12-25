@@ -103,7 +103,7 @@ def _isolate_agent_histories(agents, branch_agents):
     scope = ({id(agent) for agent in agents}, branch_agents or {}, {}, _SCOPED_CHAT_HISTORY.get())
     token = _SCOPED_CHAT_HISTORY.set(scope)
     try:
-        yield
+        yield scope[0]  # an agent created in this scope joins it by its id
     finally:
         _SCOPED_CHAT_HISTORY.reset(token)
 
