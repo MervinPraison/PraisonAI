@@ -106,7 +106,8 @@ _FILE_TOOL_PREFIXES: Dict[str, str] = {
 # Tools that only write or edit files or create folders: what "accept edits" accepts.
 FILE_EDIT_TOOLS = frozenset({
     *(name for name, prefix in _FILE_TOOL_PREFIXES.items() if prefix in ("edit", "write")),
-    "edit", "write", "apply_patch", "multiedit", "multi_edit", "ast_grep_rewrite", "code_write_file",
+    "edit", "write", "apply_patch", "multiedit", "multi_edit", "ast_grep_rewrite",
+    "code_write_file", "code_apply_diff", "code_search_replace",
     "create_file", "save_file", "append_file", "append_to_file", "mkdir", "create_directory",
 })
 

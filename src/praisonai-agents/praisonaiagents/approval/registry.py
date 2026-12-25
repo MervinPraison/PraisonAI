@@ -47,6 +47,10 @@ DEFAULT_DANGEROUS_TOOLS: Dict[str, str] = {
     "acp_edit_file": "high",
     "acp_delete_file": "high",
     "multiedit": "high",
+    "code_execute_command": "critical",
+    "code_write_file": "high",
+    "code_apply_diff": "high",
+    "code_search_replace": "high",
     "execute_query": "high",
     "github_create_branch": "high",
     "github_commit_and_push": "high",
@@ -115,7 +119,7 @@ DOOM_LOOP_TARGET = "__doom_loop__"
 PERMISSION_PRESETS = {
     # "default" — blocks delete + shell/code exec + git push/PR. Allows read/create/edit.
     "default": frozenset({
-        "execute_command", "kill_process", "execute_code", "acp_execute_command",
+        "execute_command", "kill_process", "execute_code", "acp_execute_command", "code_execute_command",
         "execute_code_with_tools", "delete_file", "move_file", "copy_file", "acp_delete_file",
         "github_create_branch", "github_commit_and_push", "github_create_pull_request",
         "computer_click", "computer_move", "computer_type", "computer_key", "computer_scroll",

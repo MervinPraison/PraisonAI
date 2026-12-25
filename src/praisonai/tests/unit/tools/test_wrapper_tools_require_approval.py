@@ -8,6 +8,10 @@ from praisonaiagents.approval.registry import PERMISSION_PRESETS
 
 NEEDS_APPROVAL = {
     "multiedit": "high",  # changes files, like edit_file
+    "code_write_file": "high",
+    "code_apply_diff": "high",
+    "code_search_replace": "high",
+    "code_execute_command": "critical",  # like execute_command
     "skill_manage": "low",  # writes skills, like the tool of praisonaiagents
     # A ready task starts an agent later, unattended, like a schedule.
     "kanban_create": "medium",
@@ -36,6 +40,13 @@ def test_every_kanban_tool_is_classified():
     names = {t.__name__ for t in KANBAN_TOOLS}
     assert names == EXEMPT | {n for n in NEEDS_APPROVAL if n.startswith("kanban_")}
     assert not any(get_approval_registry().is_required(n) for n in EXEMPT)
+
+
+def test_every_code_tool_that_changes_something_is_listed():
+    from praisonai.code import CODE_TOOLS
+
+    free = {t.__name__ for t in CODE_TOOLS} - set(NEEDS_APPROVAL)
+    assert free == {"code_read_file", "code_list_files"}
 
 
 def test_tools_of_a_board_need_the_same_approvals():
