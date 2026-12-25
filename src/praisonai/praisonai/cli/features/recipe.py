@@ -1109,7 +1109,7 @@ OPENAI_API_KEY=your-api-key
             
             output_dir = Path(parsed["output"])
             
-            from praisonai.recipe.registry import _safe_extractall
+            from praisonai.recipe.registry import _safe_extractall, _validate_name
             
             with tarfile.open(bundle_path, "r:gz") as tar:
                 # Read manifest
@@ -1122,6 +1122,14 @@ OPENAI_API_KEY=your-api-key
                         recipe_name = bundle_path.stem.split("-")[0]
                 except Exception:
                     recipe_name = bundle_path.stem.split("-")[0]
+                
+                # The name becomes a folder below the output directory.
+                if not isinstance(recipe_name, str) or not _validate_name(recipe_name):
+                    self._print_error(
+                        f"Invalid recipe name in bundle: {recipe_name!r}. "
+                        "Names must be alphanumeric with optional dots, hyphens, or underscores."
+                    )
+                    return self.EXIT_VALIDATION_ERROR
                 
                 # Extract to recipe directory
                 recipe_dir = output_dir / recipe_name
