@@ -116,6 +116,7 @@ class EditorOutput:
         args: Optional[Dict[str, Any]] = None,
         result: Optional[str] = None,
         duration: Optional[float] = None,
+        success: bool = True,
     ) -> None:
         """Display a tool call as a numbered step with emoji."""
         with self._lock:
@@ -131,6 +132,8 @@ class EditorOutput:
 
         # Format result for display
         display_result = self._format_result(result)
+        if not success and not (display_result or "").startswith("⚠"):
+            display_result = f"⚠ Failed: {str(result)[:80]}" if result else "⚠ Failed"
 
         self._add_block(BlockType.COMMAND, action, output=display_result)
         self._render_command(action, display_result)
@@ -409,9 +412,9 @@ class EditorOutput:
                     if data.get('success') is True:
                         return f"✓ Created: {data['file_created']}" if data.get('file_created') else "✓ Success"
                     if data.get('success') is False:
-                        return f"⚠ Failed: {data.get('error', 'Unknown')[:80]}"
+                        return f"⚠ Failed: {str(data.get('error') or 'Unknown')[:80]}"
                     if data.get('error'):
-                        return f"⚠ {data['error'][:80]}"
+                        return f"⚠ {str(data['error'])[:80]}"
                     if data.get('stdout'):
                         first_line = data['stdout'].strip().split('\n')[0][:80]
                         return f"✓ {first_line}"
@@ -499,6 +502,7 @@ def enable_editor_output(
         tool_name: str = None,
         tool_input: dict = None,
         tool_output: str = None,
+        success: bool = True,
         **kwargs,
     ):
         if not _editor_output_enabled or _editor_output is None:
@@ -508,6 +512,7 @@ def enable_editor_output(
                 tool_name=tool_name,
                 args=tool_input,
                 result=str(tool_output)[:500] if tool_output else None,
+                success=success,
             )
 
     def on_interaction(

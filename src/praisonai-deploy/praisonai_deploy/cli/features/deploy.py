@@ -8,24 +8,10 @@ from rich.table import Table
 from rich.panel import Panel
 from rich import print as rprint
 
+from praisonai_deploy.__main__ import _configure_stdio
+
 
 console = Console()
-
-
-def _configure_stdio() -> None:
-    """Force UTF-8 on stdout/stderr so emoji banners never crash on cp1252 consoles.
-
-    The ``praisonai deploy`` bridge dispatches straight into
-    ``handle_deploy_command`` without going through the ``praisonai-deploy``
-    console entry point, so the same safeguard is applied here.
-    """
-    for stream in (sys.stdout, sys.stderr):
-        reconfigure = getattr(stream, "reconfigure", None)
-        if reconfigure is not None:
-            try:
-                reconfigure(encoding="utf-8", errors="replace")
-            except (ValueError, OSError):
-                pass
 
 
 def _build_deploy_config_from_args(args):
@@ -530,6 +516,26 @@ class DeployHandler:
             console.print(f"[bold red]❌ {exc}[/bold red]")
         sys.exit(1)
 
+    def _report(self, args, result, on_error=None):
+        """Print a DeployResult; True after a success text, exit 1 after a failure text.
+
+        ``on_error`` adds lines below the error of a failed result.
+        """
+        if args.json:
+            self._print_json(result.model_dump())
+            return False
+        if result.success:
+            console.print(f"[bold green]✅ {result.message}[/bold green]")
+            if result.url:
+                console.print(f"[bold cyan]🔗 URL:[/bold cyan] {result.url}")
+            return True
+        console.print(f"[bold red]❌ {result.message}[/bold red]")
+        if result.error:
+            console.print(f"[red]{result.error}[/red]")
+            if on_error:
+                on_error()
+        sys.exit(1)
+
     def handle_compose_up(self, args):
         """Start Docker Compose agents stack."""
         try:
@@ -539,19 +545,7 @@ class DeployHandler:
             stack_dir = getattr(args, 'stack_dir', None)
             result = compose_up(args.file, stack_dir=stack_dir, detach=detach)
 
-            if args.json:
-                self._print_json(result.model_dump())
-            elif result.success:
-                console.print(f"[bold green]✅ {result.message}[/bold green]")
-                if result.url:
-                    console.print(f"[bold cyan]🔗 URL:[/bold cyan] {result.url}")
-            else:
-                console.print(f"[bold red]❌ {result.message}[/bold red]")
-                if result.error:
-                    console.print(f"[red]{result.error}[/red]")
-                sys.exit(1)
-        except SystemExit:
-            raise
+            self._report(args, result)
         except Exception as e:
             self._handle_unexpected(args, e)
 
@@ -564,51 +558,35 @@ class DeployHandler:
             volumes = getattr(args, 'volumes', False)
             result = compose_down(args.file, stack_dir=stack_dir, volumes=volumes)
 
-            if args.json:
-                self._print_json(result.model_dump())
-            elif result.success:
-                console.print(f"[bold green]✅ {result.message}[/bold green]")
-            else:
-                console.print(f"[bold red]❌ {result.message}[/bold red]")
-                if result.error:
-                    console.print(f"[red]{result.error}[/red]")
-                sys.exit(1)
-        except SystemExit:
-            raise
+            self._report(args, result)
         except Exception as e:
             self._handle_unexpected(args, e)
+
+    def _print_template_names(self):
+        from praisonai_deploy.starters import list_templates
+
+        available = list_templates()
+        if available:
+            names = ", ".join(t['name'] for t in available)
+            console.print(f"[dim]Available templates: {names}[/dim]")
 
     def handle_create(self, args):
         """Scaffold project from starter template."""
         try:
-            from praisonai_deploy.starters import create_from_template, list_templates
+            from praisonai_deploy.starters import create_from_template
 
             template = args.template
             directory = getattr(args, 'directory', '.') or '.'
             force = getattr(args, 'force', False)
             result = create_from_template(template, directory, force=force)
 
-            if args.json:
-                self._print_json(result.model_dump())
-            elif result.success:
-                console.print(f"[bold green]✅ {result.message}[/bold green]")
+            if self._report(args, result, on_error=self._print_template_names):
                 if result.metadata.get('description'):
                     console.print(f"[dim]{result.metadata['description']}[/dim]")
                 console.print("\n[bold]Next steps:[/bold]")
                 console.print("  1. cd into the project directory")
                 console.print("  2. Set OPENAI_API_KEY (and other secrets)")
                 console.print("  3. praisonai deploy compose up  OR  praisonai deploy run")
-            else:
-                console.print(f"[bold red]❌ {result.message}[/bold red]")
-                if result.error:
-                    console.print(f"[red]{result.error}[/red]")
-                    available = list_templates()
-                    if available:
-                        names = ", ".join(t['name'] for t in available)
-                        console.print(f"[dim]Available templates: {names}[/dim]")
-                sys.exit(1)
-        except SystemExit:
-            raise
         except Exception as e:
             self._handle_unexpected(args, e)
 
@@ -627,17 +605,7 @@ class DeployHandler:
                 install=install,
             )
 
-            if args.json:
-                self._print_json(result.model_dump())
-            elif result.success:
-                console.print(f"[bold green]✅ {result.message}[/bold green]")
-            else:
-                console.print(f"[bold red]❌ {result.message}[/bold red]")
-                if result.error:
-                    console.print(f"[red]{result.error}[/red]")
-                sys.exit(1)
-        except SystemExit:
-            raise
+            self._report(args, result)
         except Exception as e:
             self._handle_unexpected(args, e)
 

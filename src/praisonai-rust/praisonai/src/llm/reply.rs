@@ -296,6 +296,11 @@ pub(crate) fn invalid(message: impl Into<String>) -> LlmFailure {
     LlmFailure::new(LlmErrorKind::InvalidResponse, message)
 }
 
+/// The request cannot work and is not sent.
+pub(super) fn refused(message: impl Into<String>) -> LlmFailure {
+    LlmFailure::new(LlmErrorKind::InvalidRequest, message)
+}
+
 fn first_choice(body: &Value) -> Option<&Value> {
     body.get("choices")?.get(0)
 }

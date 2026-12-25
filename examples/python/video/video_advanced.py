@@ -16,4 +16,4 @@ if completed.status == "completed":
 # List all videos
 videos = agent.list()
 
-# Models: vertex_ai/veo-3.1-generate-001, openrouter/google/veo-3.1, azure/sora-2
+# Models: vertex_ai/veo-3.1-generate-001, azure/sora-2, replicate/minimax/video-01
