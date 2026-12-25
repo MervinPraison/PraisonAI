@@ -567,11 +567,6 @@ def test_many_rules_are_matched_once_per_name(source, monkeypatch):
     assert len(matched) == 400  # ``my_tool`` and ``tool:my_tool``
 
 
-    assert _bind_call_args(tool, ("ls",), {"cwd": None, "timeout": 30}) == {"command": "ls"}
-    assert _bind_call_args(tool, ("ls",), {"timeout": 31, "background": 0}) == {
-        "command": "ls", "timeout": 31, "background": 0}
-
-
 @pytest.fixture
 def no_answer(monkeypatch):
     with open(os.devnull) as stdin:
