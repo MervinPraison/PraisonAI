@@ -126,3 +126,8 @@ def test_channel_setting_reaches_the_bot_start_command(monkeypatch, tmp_path):
 def test_a_malformed_version_fails_at_start(value):
     with pytest.raises(ValueError, match="Graph API version"):
         _bot(graph_api_version=value)
+
+
+def test_web_mode_does_not_check_the_version(monkeypatch):
+    monkeypatch.setenv("WHATSAPP_GRAPH_API_VERSION", "latest")
+    assert WhatsAppBot(mode="web").mode == "web"

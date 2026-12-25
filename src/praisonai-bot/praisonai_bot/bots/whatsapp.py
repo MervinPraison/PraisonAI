@@ -199,7 +199,8 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             raise ValueError(f"Invalid mode '{self._mode}'. Use 'cloud' or 'web'.")
 
         self._token = token or os.environ.get("WHATSAPP_ACCESS_TOKEN", "")
-        self._graph_api_base = graph_api_base(graph_api_version)
+        # Web mode never calls the Graph API, so it does not check the version either.
+        self._graph_api_base = graph_api_base(graph_api_version) if self._mode == "cloud" else ""
         self._phone_number_id = phone_number_id or os.environ.get("WHATSAPP_PHONE_NUMBER_ID", "")
         self._agent = agent
         self.config = config or BotConfig(token=self._token)

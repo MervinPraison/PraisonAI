@@ -503,6 +503,7 @@ def test_whatsapp_standalone_send(monkeypatch):
     monkeypatch.setattr(ss, "_post_json", fake_post)
     monkeypatch.setenv("WHATSAPP_ACCESS_TOKEN", "WATOKEN")
     monkeypatch.setenv("WHATSAPP_PHONE_NUMBER_ID", "PN123")
+    monkeypatch.delenv("WHATSAPP_GRAPH_API_VERSION", raising=False)
 
     ex = _agent_executor(delivery_handler=None)
     result = _run(ex._execute_one(_job(deliver="whatsapp:15551234")))
