@@ -146,6 +146,7 @@ class TestIndexResultSuccessReflectsErrors:
         k = Knowledge.__new__(Knowledge)
         k._verbose = 0
         k.add = add_fn
+        k.memory = None
         k._emit_knowledge_event = lambda *a, **kw: None
         return k
 

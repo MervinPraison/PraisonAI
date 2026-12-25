@@ -65,21 +65,13 @@ from typing import Any, Awaitable, Callable, Dict, List, Literal, Optional, Tupl
 
 from ._resilience import (
     BackoffPolicy,
-    LocalDeadLetterPolicy,
     compute_backoff,
     is_permanent_target_failure,
     is_recoverable_error,
     server_retry_after,
 )
 
-try:  # Core delivery-guarantee policy (Issue #3519); optional at import time.
-    from praisonaiagents.gateway import AttemptAndAgeDeadLetterPolicy
-except Exception:  # pragma: no cover - only when core predates the shared policy
-    # Core installs older than the policy (the dependency floor
-    # ``praisonaiagents>=1.6.152`` admits them) lack this symbol; fall back to
-    # the dependency-free local policy so the age gate still holds instead of
-    # silently reverting to attempt-only dead-lettering.
-    AttemptAndAgeDeadLetterPolicy = LocalDeadLetterPolicy  # type: ignore[assignment,misc]
+from praisonaiagents.gateway import AttemptAndAgeDeadLetterPolicy
 
 logger = logging.getLogger(__name__)
 
@@ -191,18 +183,15 @@ class OutboundQueue:
         self.backoff = backoff or BackoffPolicy()
         # Issue #3519: dead-letter only when BOTH attempt-exhausted AND old
         # enough, so a transient channel outage no longer drops deliverable
-        # traffic. An explicit policy wins; otherwise build the core default
-        # (or fall back to attempt-only if core is unavailable).
+        # traffic. An explicit policy wins; otherwise build the core default.
         self.dead_letter_min_age = max(0.0, float(dead_letter_min_age))
         if dead_letter_policy is not None:
             self._dead_letter_policy = dead_letter_policy
-        elif AttemptAndAgeDeadLetterPolicy is not None:
+        else:
             self._dead_letter_policy = AttemptAndAgeDeadLetterPolicy(
                 max_attempts=self.max_attempts,
                 min_age_seconds=self.dead_letter_min_age,
             )
-        else:  # pragma: no cover - core always present in full installs
-            self._dead_letter_policy = None
         if ordering not in ("strict", "best_effort"):
             raise ValueError(
                 f"ordering must be 'strict' or 'best_effort', got {ordering!r}"
@@ -727,11 +716,8 @@ class OutboundQueue:
     def _should_dead_letter(self, entry: OutboundEntry) -> bool:
         """Whether an attempt-exhausted entry may be dead-lettered now.
 
-        Consults the injected dead-letter policy (Issue #3519). Falls back to
-        the legacy attempt-count-only behaviour if core is unavailable.
+        Consults the injected dead-letter policy (Issue #3519).
         """
-        if self._dead_letter_policy is None:  # pragma: no cover - full installs have core
-            return True
         decision = self._dead_letter_policy.should_dead_letter(
             attempts=entry.attempts,
             first_seen_epoch=entry.ts,

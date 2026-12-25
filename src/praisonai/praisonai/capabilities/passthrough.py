@@ -10,6 +10,8 @@ import asyncio
 import threading
 import weakref
 
+from ._request import call_kwargs
+
 
 # Shared HTTP clients for the httpx fallback path (used when litellm's
 # passthrough route is unavailable). Reused across calls so the hot passthrough
@@ -181,6 +183,37 @@ def _build_request(client: Any, method: str, url: str, safe_ips: Optional[List[s
     return request
 
 
+def _fallback_request(
+    client, endpoint, method, data, json_data, headers, timeout, api_key, api_base, safe_ips
+) -> Any:
+    url = f"{api_base or 'https://api.openai.com'}{endpoint}"
+    request_headers = headers or {}
+    if api_key:
+        request_headers['Authorization'] = f"Bearer {api_key}"
+    return _build_request(
+        client, method, url, safe_ips,
+        headers=request_headers, json=json_data, data=data, timeout=timeout,
+    )
+
+
+def _to_result(response: Any, metadata: Optional[Dict[str, Any]]) -> PassthroughResult:
+    return PassthroughResult(
+        data=response.json() if hasattr(response, 'json') else response,
+        status_code=getattr(response, 'status_code', 200),
+        headers=dict(response.headers) if hasattr(response, 'headers') else None,
+        metadata=metadata or {},
+    )
+
+
+def _to_fallback_result(response: Any, metadata: Optional[Dict[str, Any]]) -> PassthroughResult:
+    return PassthroughResult(
+        data=response.json() if response.headers.get('content-type', '').startswith('application/json') else response.text,
+        status_code=response.status_code,
+        headers=dict(response.headers),
+        metadata=metadata or {},
+    )
+
+
 def passthrough(
     endpoint: str,
     method: str = "POST",
@@ -225,63 +258,32 @@ def passthrough(
     """
     import litellm
     
-    call_kwargs = {
-        'endpoint': endpoint,
-        'method': method,
-        'timeout': timeout,
-    }
-    
-    if model:
-        call_kwargs['model'] = model
-    if custom_llm_provider:
-        call_kwargs['custom_llm_provider'] = custom_llm_provider
-    if data:
-        call_kwargs['data'] = data
-    if json_data:
-        call_kwargs['json'] = json_data
-    if headers:
-        call_kwargs['request_headers'] = headers
-    if api_key:
-        call_kwargs['api_key'] = api_key
-    if api_base:
-        call_kwargs['api_base'] = api_base
-    
-    call_kwargs.update(kwargs)
-    
-    if metadata:
-        call_kwargs['metadata'] = metadata
+    options = call_kwargs(
+        {'endpoint': endpoint, 'method': method, 'timeout': timeout},
+        {
+            'model': model,
+            'custom_llm_provider': custom_llm_provider,
+            'data': data,
+            'json': json_data,
+            'request_headers': headers,
+            'api_key': api_key,
+            'api_base': api_base,
+        },
+        kwargs, metadata,
+    )
     
     # Use passthrough route if available
     try:
-        response = litellm.llm_passthrough_route(**call_kwargs)
-        
-        return PassthroughResult(
-            data=response.json() if hasattr(response, 'json') else response,
-            status_code=getattr(response, 'status_code', 200),
-            headers=dict(response.headers) if hasattr(response, 'headers') else None,
-            metadata=metadata or {},
-        )
+        return _to_result(litellm.llm_passthrough_route(**options), metadata)
     except AttributeError:
         # Fallback to a shared httpx client if the passthrough route is missing.
         safe_ips = _validate_api_base(api_base) if api_base else None
-        url = f"{api_base or 'https://api.openai.com'}{endpoint}"
-        request_headers = headers or {}
-        if api_key:
-            request_headers['Authorization'] = f"Bearer {api_key}"
-        
         client = _get_sync_client()
-        request = _build_request(
-            client, method, url, safe_ips,
-            headers=request_headers, json=json_data, data=data, timeout=timeout,
+        request = _fallback_request(
+            client, endpoint, method, data, json_data, headers, timeout, api_key, api_base, safe_ips
         )
         response = client.send(request, follow_redirects=False)
-        
-        return PassthroughResult(
-            data=response.json() if response.headers.get('content-type', '').startswith('application/json') else response.text,
-            status_code=response.status_code,
-            headers=dict(response.headers),
-            metadata=metadata or {},
-        )
+        return _to_fallback_result(response, metadata)
 
 
 async def apassthrough(
@@ -305,59 +307,28 @@ async def apassthrough(
     """
     import litellm
     
-    call_kwargs = {
-        'endpoint': endpoint,
-        'method': method,
-        'timeout': timeout,
-    }
-    
-    if model:
-        call_kwargs['model'] = model
-    if custom_llm_provider:
-        call_kwargs['custom_llm_provider'] = custom_llm_provider
-    if data:
-        call_kwargs['data'] = data
-    if json_data:
-        call_kwargs['json'] = json_data
-    if headers:
-        call_kwargs['request_headers'] = headers
-    if api_key:
-        call_kwargs['api_key'] = api_key
-    if api_base:
-        call_kwargs['api_base'] = api_base
-    
-    call_kwargs.update(kwargs)
-    
-    if metadata:
-        call_kwargs['metadata'] = metadata
+    options = call_kwargs(
+        {'endpoint': endpoint, 'method': method, 'timeout': timeout},
+        {
+            'model': model,
+            'custom_llm_provider': custom_llm_provider,
+            'data': data,
+            'json': json_data,
+            'request_headers': headers,
+            'api_key': api_key,
+            'api_base': api_base,
+        },
+        kwargs, metadata,
+    )
     
     try:
-        response = await litellm.allm_passthrough_route(**call_kwargs)
-        
-        return PassthroughResult(
-            data=response.json() if hasattr(response, 'json') else response,
-            status_code=getattr(response, 'status_code', 200),
-            headers=dict(response.headers) if hasattr(response, 'headers') else None,
-            metadata=metadata or {},
-        )
+        return _to_result(await litellm.allm_passthrough_route(**options), metadata)
     except AttributeError:
         # DNS resolution blocks; keep it off the event loop.
         safe_ips = await asyncio.to_thread(_validate_api_base, api_base) if api_base else None
-        url = f"{api_base or 'https://api.openai.com'}{endpoint}"
-        request_headers = headers or {}
-        if api_key:
-            request_headers['Authorization'] = f"Bearer {api_key}"
-        
         client = _get_async_client()
-        request = _build_request(
-            client, method, url, safe_ips,
-            headers=request_headers, json=json_data, data=data, timeout=timeout,
+        request = _fallback_request(
+            client, endpoint, method, data, json_data, headers, timeout, api_key, api_base, safe_ips
         )
         response = await client.send(request, follow_redirects=False)
-        
-        return PassthroughResult(
-            data=response.json() if response.headers.get('content-type', '').startswith('application/json') else response.text,
-            status_code=response.status_code,
-            headers=dict(response.headers),
-            metadata=metadata or {},
-        )
+        return _to_fallback_result(response, metadata)

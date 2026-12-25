@@ -674,7 +674,7 @@ class SQLiteKnowledgeAdapter:
         conn = self._get_conn()
         
         # Build query with filters
-        sql = "SELECT id, content, metadata FROM knowledge WHERE 1=1"
+        sql = "SELECT id, content, metadata, user_id, agent_id, run_id FROM knowledge WHERE 1=1"
         params = []
         
         if user_id:
@@ -696,6 +696,8 @@ class SQLiteKnowledgeAdapter:
         items = []
         for row in rows:
             metadata = json.loads(row[2] or "{}")
+            owner = zip(("user_id", "agent_id", "run_id"), row[3:])
+            metadata.update({key: value for key, value in owner if value})  # as Chroma does
             items.append(SearchResultItem(
                 id=row[0],
                 text=row[1],

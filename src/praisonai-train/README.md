@@ -619,7 +619,7 @@ cd src/praisonai-train
 PYTHONPATH="../praisonai-agents:." python -m pytest tests/unit/train -q
 
 # Import-direction gate (train must not import the wrapper)
-bash ../../scripts/check_c10_train_imports.sh
+bash ../../scripts/check_c10_c14_imports.sh train
 ```
 
 Boundary details: `src/praisonai/tests/PRAISONAI_TRAIN_MANIFEST.md`.

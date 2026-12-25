@@ -30,6 +30,7 @@
 use crate::error::{Error, Result};
 use crate::llm::{Message, Role, ToolCall};
 use crate::memory::Memory;
+use crate::sync;
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -647,13 +648,11 @@ impl InMemorySessionStore {
     }
 
     fn read(&self) -> std::sync::RwLockReadGuard<'_, HashMap<String, SessionData>> {
-        self.sessions.read().unwrap_or_else(PoisonError::into_inner)
+        sync::read(&self.sessions)
     }
 
     fn write(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<String, SessionData>> {
-        self.sessions
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
+        sync::write(&self.sessions)
     }
 }
 
