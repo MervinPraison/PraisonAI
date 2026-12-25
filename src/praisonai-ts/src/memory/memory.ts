@@ -62,9 +62,8 @@ export class Memory {
       metadata
     };
 
-    if (this.embeddingProvider) {
-      entry.embedding = await this.embeddingProvider.embed(content);
-    }
+    const provider = this.embeddingProvider;
+    if (provider) entry.embedding = await embedOnce(provider, (text) => provider.embed(text), content);
 
     this.entries.set(id, entry);
     this.enforceLimit();
@@ -172,4 +171,29 @@ export class Memory {
  */
 export function createMemory(config?: MemoryConfig): Memory {
   return new Memory(config);
+}
+
+/**
+ * One turn of an agent looks a prompt up in its knowledge and in its memory, and
+ * then saves it. Each of them needs the vector of the same text, and embedding
+ * services are paid by the call: so the last few vectors are kept.
+ */
+const KEPT = 8;
+const byEmbedder = new WeakMap<object, Map<string, Promise<number[]>>>();
+
+/** `embed(text)`, or its answer from a moment ago. `embedder` is what the vectors belong to. */
+export function embedOnce(embedder: object, embed: (text: string) => Promise<number[]>, text: string, model = ''): Promise<number[]> {
+  let recent = byEmbedder.get(embedder);
+  if (!recent) byEmbedder.set(embedder, (recent = new Map()));
+  const key = `${model}\n${text}`;
+  let vector = recent.get(key);
+  if (!vector) {
+    const known = recent;
+    vector = Promise.resolve().then(() => embed(text)); // also when it answers without a promise
+    known.set(key, vector);
+    if (known.size > KEPT) known.delete(known.keys().next().value!);
+    const forget = () => { if (known.get(key) === vector) known.delete(key); };
+    vector.then((numbers) => { if (!numbers?.length) forget(); }, forget);
+  }
+  return vector;
 }

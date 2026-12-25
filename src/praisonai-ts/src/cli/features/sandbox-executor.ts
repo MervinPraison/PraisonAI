@@ -111,7 +111,7 @@ export function containsShellMetacharacters(command: string): boolean {
 }
 
 /** Split a command into words as `sh` does: quotes and backslashes are resolved, nothing is expanded. */
-function parseCommandParts(command: string): { cmd: string; args: string[] } {
+export function parseCommandParts(command: string): { cmd: string; args: string[] } {
   // A backslash outside quotes is part of the path on Windows.
   const word = process.platform === 'win32' ? /(?:[^\s"']|"[^"]*"|'[^']*')+/g : /(?:\\.|[^\s"'\\]|"(?:\\.|[^"\\])*"|'[^']*')+/g;
   const part = process.platform === 'win32' ? /"([^"]*)"|'([^']*)'/g : /"((?:\\.|[^"\\])*)"|'([^']*)'|\\(.)/g;
@@ -300,71 +300,17 @@ export class SandboxExecutor {
    * Spawn the command without shell when allowlisted or in strict mode
    */
   private async spawn(command: string): Promise<Omit<ExecutionResult, 'duration'>> {
-    const { spawn } = await import('child_process');
-    const env = this.buildEnv();
+    const { runProcess } = await import('../../tools/local/run-process');
     const useDirectSpawn = Boolean(this.config.allowedCommands) || this.config.mode === 'strict';
     const { cmd, args } = parseCommandParts(command);
-
-    return new Promise((resolve) => {
-      const proc = useDirectSpawn
-        ? spawn(cmd, args, {
-            cwd: this.config.cwd,
-            env,
-            timeout: this.config.timeout,
-            shell: false,
-            stdio: ['pipe', 'pipe', 'pipe'],
-          })
-        : spawn('sh', ['-c', command], {
-            cwd: this.config.cwd,
-            env,
-            timeout: this.config.timeout,
-            stdio: ['pipe', 'pipe', 'pipe'],
-          });
-
-      let stdout = '';
-      let stderr = '';
-      let truncated = false;
-      const maxSize = this.config.maxOutputSize || 1024 * 1024;
-
-      proc.stdout?.on('data', (data) => {
-        if (stdout.length < maxSize) {
-          stdout += data.toString();
-          if (stdout.length > maxSize) {
-            stdout = stdout.slice(0, maxSize);
-            truncated = true;
-          }
-        }
-      });
-
-      proc.stderr?.on('data', (data) => {
-        if (stderr.length < maxSize) {
-          stderr += data.toString();
-          if (stderr.length > maxSize) {
-            stderr = stderr.slice(0, maxSize);
-            truncated = true;
-          }
-        }
-      });
-
-      proc.on('close', (code) => {
-        resolve({
-          success: code === 0,
-          stdout,
-          stderr,
-          exitCode: code || 0,
-          truncated
-        });
-      });
-
-      proc.on('error', (error) => {
-        resolve({
-          success: false,
-          stdout,
-          stderr: error.message,
-          exitCode: 1
-        });
-      });
+    const { cwd, timeout, maxOutputSize } = this.config;
+    // The whole group is ended after `timeout`: also what the command started.
+    const result = await runProcess(useDirectSpawn ? cmd : 'sh', useDirectSpawn ? args : ['-c', command], {
+      cwd, fullEnv: this.buildEnv(), timeoutMs: timeout ?? 30000, maxOutput: maxOutputSize || 1024 * 1024,
     });
+    const { stdout, exitCode, stopped, truncated = false } = result;
+    const stderr = stopped ? `${result.stderr}\nThe command was stopped after ${timeout} ms`.trim() : result.stderr;
+    return { success: exitCode === 0 && !stopped, stdout, stderr, exitCode: stopped === 'timeout' ? 124 : exitCode ?? 1, truncated };
   }
 
   /**

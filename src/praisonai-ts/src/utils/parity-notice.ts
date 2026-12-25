@@ -105,3 +105,16 @@ export function unhonouredOptions(): string[] {
 export function resetParityNotices(): void {
   seen.clear();
 }
+
+/** The settings that are not in `known`, which is in camelCase; the snake_case of a known one counts as known. */
+export function unknownFields(value: Record<string, unknown>, known: readonly string[]): Record<string, unknown> {
+  const camel = (key: string) => key.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase());
+  return Object.fromEntries(Object.entries(value).filter(([key]) => !known.includes(camel(key))));
+}
+
+/** Say which settings of an option nothing reads, a misspelled one for example. */
+export function warnUnknownFields(option: string, value: Record<string, unknown>, known: readonly string[]): void {
+  const unknown = Object.keys(unknownFields(value, known));
+  if (unknown.length === 0 || silenced()) return;
+  console.warn(`[praisonai] ${option}: nothing reads ${unknown.join(', ')}. Valid fields: ${known.join(', ')}`);
+}

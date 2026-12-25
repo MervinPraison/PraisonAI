@@ -95,8 +95,8 @@ function toUsage(usage?: { tokens: number }): EmbeddingResult['usage'] {
 /**
  * Generate embedding for a single text.
  *
- * Delegates to the network-backed embedder in `../llm/embeddings` (AI SDK
- * preferred, native OpenAI fallback), loaded on first use. The returned
+ * Delegates to the network-backed embedder in `../llm/embeddings` (OpenAI,
+ * Mistral and Voyage with the built-in client, others with the AI SDK), loaded on first use. The returned
  * `dimensions` is the real vector length, not a lookup.
  *
  * Python parity: praisonaiagents/knowledge
@@ -107,7 +107,7 @@ export async function aembed(text: string, config?: EmbeddingConfig): Promise<Em
   const { embedding, usage } = await embedAsync(text, cfg);
   return {
     embedding,
-    model: cfg.model ?? getDefaultEmbeddingModel(cfg.provider),
+    model: cfg.model ?? getDefaultEmbeddingModel(cfg.provider, cfg.apiKey),
     dimensions: embedding.length,
     usage: toUsage(usage),
   };
@@ -132,7 +132,7 @@ export async function aembeddings(texts: string[], config?: EmbeddingConfig): Pr
   const { embeddings: vectors, usage } = await embedMany(texts, cfg);
   return {
     embeddings: vectors,
-    model: cfg.model ?? getDefaultEmbeddingModel(cfg.provider),
+    model: cfg.model ?? getDefaultEmbeddingModel(cfg.provider, cfg.apiKey),
     dimensions: vectors[0]?.length ?? getDimensions(cfg.model),
     usage: toUsage(usage),
   };
@@ -169,7 +169,7 @@ export function cosineSimilarity(a: number[], b: number[]): number {
     normB += b[i] * b[i];
   }
   
-  return dotProduct / (Math.sqrt(normA) * Math.sqrt(normB));
+  return normA === 0 || normB === 0 ? 0 : dotProduct / (Math.sqrt(normA) * Math.sqrt(normB));
 }
 
 /**
@@ -194,5 +194,5 @@ export function euclideanDistance(a: number[], b: number[]): number {
  */
 export function normalizeEmbedding(embedding: number[]): number[] {
   const norm = Math.sqrt(embedding.reduce((sum, val) => sum + val * val, 0));
-  return embedding.map(val => val / norm);
+  return norm === 0 ? [...embedding] : embedding.map(val => val / norm);
 }

@@ -4,8 +4,8 @@
  * Python parity with praisonaiagents protocols
  * 
  * Provides:
- * - A2A (Agent-to-Agent) protocol types
- * - AGUI (Agent GUI) protocol types
+ * - A2A (Agent-to-Agent) server and protocol types
+ * - AGUI (AG-UI) server
  * - AutoRagAgent configuration
  * - Tools class
  * - Global singletons (config, memory, obs, workflows)
@@ -26,6 +26,12 @@ export enum A2ATaskState {
   COMPLETED = 'completed',
   FAILED = 'failed',
   CANCELED = 'canceled',
+  /** The states of A2A 0.3; `PENDING` and `RUNNING` are never sent. A2A 1.0 writes `TASK_STATE_COMPLETED`. */
+  SUBMITTED = 'submitted',
+  WORKING = 'working',
+  INPUT_REQUIRED = 'input-required',
+  AUTH_REQUIRED = 'auth-required',
+  REJECTED = 'rejected',
 }
 
 /**
@@ -140,6 +146,8 @@ export interface A2AAgentCapabilities {
   streaming?: boolean;
   pushNotifications?: boolean;
   stateTransitionHistory?: boolean;
+  /** Callers with the token can ask for a fuller card. */
+  extendedAgentCard?: boolean;
 }
 
 /**
@@ -164,6 +172,19 @@ export interface A2AAgentCard {
   defaultInputModes?: string[];
   defaultOutputModes?: string[];
   skills?: A2AAgentSkill[];
+  /** A2A 1.0: where and how the agent can be called */
+  supportedInterfaces?: Array<{ url: string; protocolBinding: string; protocolVersion: string }>;
+  /** A2A 0.3 */
+  protocolVersion?: string;
+  /** A2A 0.3 */
+  preferredTransport?: string;
+  /** A2A 0.3 */
+  supportsAuthenticatedExtendedCard?: boolean;
+  securitySchemes?: Record<string, Record<string, unknown>>;
+  /** A2A 0.3 */
+  security?: Array<Record<string, string[]>>;
+  /** A2A 1.0 */
+  securityRequirements?: Array<{ schemes: Record<string, { list: string[] }> }>;
 }
 
 /**
@@ -187,59 +208,8 @@ export interface A2ASendMessageRequest {
   };
 }
 
-/**
- * A2A class placeholder.
- * Python parity: praisonaiagents/ui/a2a/a2a.py
- */
-export class A2A {
-  private agentCard: A2AAgentCard;
-
-  constructor(config: {
-    name: string;
-    description?: string;
-    url?: string;
-    version?: string;
-    skills?: A2AAgentSkill[];
-  }) {
-    this.agentCard = {
-      name: config.name,
-      description: config.description,
-      url: config.url ?? 'http://localhost:8000',
-      version: config.version ?? '1.0.0',
-      skills: config.skills,
-    };
-  }
-
-  getAgentCard(): A2AAgentCard {
-    return this.agentCard;
-  }
-}
-
-// ============================================================================
-// AGUI Protocol Types (Agent GUI)
-// ============================================================================
-
-/**
- * AGUI class placeholder.
- * Python parity: praisonaiagents/ui/agui/agui.py
- */
-export class AGUI {
-  private config: {
-    name: string;
-    description?: string;
-  };
-
-  constructor(config: {
-    name: string;
-    description?: string;
-  }) {
-    this.config = config;
-  }
-
-  getName(): string {
-    return this.config.name;
-  }
-}
+export { A2A, type A2AOptions } from '../ui/a2a';
+export { AGUI, type AGUIOptions } from '../ui/agui';
 
 // ============================================================================
 // AutoRagAgent Types

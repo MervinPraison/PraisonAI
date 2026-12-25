@@ -38,7 +38,7 @@ export interface AISDKUserMessage {
 export interface AISDKAssistantMessage {
   role: 'assistant';
   content: Array<
-    | { type: 'text'; text: string }
+    | { type: 'text'; text: string } | { type: 'reasoning'; text: string }
     | { type: 'tool-call'; toolCallId: string; toolName: string; args: unknown; input: unknown }
   >;
 }
@@ -77,9 +77,13 @@ function toAISDKUserContent(content: unknown): AISDKUserMessage['content'] {
 
 /**
  * Convert praisonai-ts messages to AI SDK prompt format
+ *
+ * @param reasoningOf - What the model thought before a message, to send back with it
  */
-export function toAISDKPrompt(messages: Message[]): AISDKMessage[] {
+export function toAISDKPrompt(messages: Message[], reasoningOf?: (message: Message) => string | undefined): AISDKMessage[] {
   return messages.map(msg => {
+    const thought = msg.role === 'assistant' ? reasoningOf?.(msg) : undefined;
+    const thoughts = thought ? [{ type: 'reasoning' as const, text: thought }] : [];
     switch (msg.role) {
       case 'system':
         return {
@@ -100,6 +104,7 @@ export function toAISDKPrompt(messages: Message[]): AISDKMessage[] {
           return {
             role: 'assistant' as const,
             content: [
+              ...thoughts,
               ...(msg.content ? [{ type: 'text' as const, text: msg.content }] : []),
               ...msg.tool_calls.map(tc => {
                 const args = toolCallInput(tc.function.arguments);
@@ -116,7 +121,7 @@ export function toAISDKPrompt(messages: Message[]): AISDKMessage[] {
         }
         return {
           role: 'assistant' as const,
-          content: [{ type: 'text' as const, text: msg.content || '' }]
+          content: [...thoughts, { type: 'text' as const, text: msg.content || '' }]
         };
         
       case 'tool': {

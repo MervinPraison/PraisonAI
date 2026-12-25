@@ -18,6 +18,8 @@
 //      webpack, Turbopack and esbuild fail the build on a missing package unless
 //      the import itself sits in a try: then they bundle it when it is installed
 //      and leave an error for run time when it is not.
+//   5. Comments are taken out of the .js files: they were a third of the package.
+//      The .d.ts files keep them, and that is where editors read the docs.
 //
 // Source files are never touched.
 
@@ -158,6 +160,45 @@ function transformCjs(code, file) {
   });
 }
 
+/** Comments that a bundler or a license reads. */
+const KEPT_COMMENT = /[@#]__[A-Z_]+__|(?:webpack|turbopack|vite)[\w-]*ignore|^\/\*!|@license|@preserve/i;
+
+/** The code without comments and blank lines. Line breaks stay where they end a statement. */
+function stripComments(code, file) {
+  const source = ts.createSourceFile(file, code, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+  const shebang = ts.getShebang(code) ?? '';
+  let out = shebang;
+  let at = shebang.length;
+  const visit = (node) => {
+    if (ts.isJSDoc(node)) return;
+    const children = node.getChildren(source);
+    if (children.length > 0) return children.forEach(visit);
+    const start = node.getStart(source);
+    if (start > at) out += gap(at, start);
+    out += code.slice(start, node.end);
+    at = Math.max(at, node.end);
+  };
+  const gap = (from, to) => {
+    const space = code.slice(from, to);
+    if (!/\/[/*]/.test(space)) return space.replace(/\n\s*\n/g, '\n');
+    const comments = [...(ts.getTrailingCommentRanges(code, from) ?? []), ...(ts.getLeadingCommentRanges(code, from) ?? [])];
+    let text = '';
+    let end = from;
+    for (const comment of comments.sort((a, b) => a.pos - b.pos)) {
+      if (comment.pos < end) continue;
+      const body = code.slice(comment.pos, comment.end);
+      text += code.slice(end, comment.pos) + (KEPT_COMMENT.test(body) ? body : body.includes('\n') ? '\n' : ' ');
+      end = comment.end;
+    }
+    text += code.slice(end, to);
+    if (KEPT_COMMENT.test(text)) return text;
+    const lines = text.split('\n');
+    return lines.length > 1 ? `\n${lines[lines.length - 1]}` : text.trim() ? text : from === shebang.length ? '' : ' ';
+  };
+  visit(source);
+  return out.trim() + '\n';
+}
+
 function main() {
   if (!fs.existsSync(ESM_DIR)) {
     throw new Error(`ESM output not found at ${ESM_DIR}. Run the ESM tsc build first.`);
@@ -169,7 +210,7 @@ function main() {
     const original = fs.readFileSync(file, 'utf8');
     const inEsm = !path.relative(ESM_DIR, file).startsWith('..');
     try {
-      const code = (inEsm ? transformEsm : transformCjs)(original, file);
+      const code = stripComments((inEsm ? transformEsm : transformCjs)(original, file), file);
       if (code !== original) fs.writeFileSync(file, code);
     } catch (error) {
       problems.push(error.message);
@@ -193,4 +234,4 @@ if (require.main === module) {
   main();
 }
 
-module.exports = { transformEsm, transformCjs, isOptionalPackage };
+module.exports = { transformEsm, transformCjs, stripComments, isOptionalPackage };

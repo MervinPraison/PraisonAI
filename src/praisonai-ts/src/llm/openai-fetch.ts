@@ -10,7 +10,7 @@
 import { APIConnectionError, APIConnectionTimeoutError, APIError, APIUserAbortError, OpenAIError } from 'openai/core/error';
 import { linkAbortSignal, type AbortLink } from '../utils/abort-link';
 import { timerDelay } from '../utils/timers';
-import { setHidden } from '../utils/hidden';
+import { setHidden, withoutKeys } from '../utils/hidden';
 import { getEnv, isBrowserLikeRuntime } from './openaiClientOptions';
 import { readLines } from './sse';
 
@@ -89,7 +89,7 @@ export class OpenAIFetchClient implements ChatClient {
     let streaming = false;
     try {
       const response = await this.send(url, { method: 'POST', headers, body, signal: link.signal }, link, options);
-      if (!response.ok) throw await statusError(response);
+      if (!response.ok) throw await statusError(response, headers);
       if (!params.stream) return await readAnswer(response);
       streaming = true;
       return new ChatStream(response, link);
@@ -110,7 +110,8 @@ export class OpenAIFetchClient implements ChatClient {
       new Headers(request.headers);
       // Runtimes also give up by themselves, each with its own words.
       const timedOut = link.signal.aborted || /timed? ?out|^AbortError/i.test(`${error} ${error?.cause ?? ''}`);
-      if (timedOut) throw new APIConnectionTimeoutError();
+      // The code tells a server that was never reached from one that did not answer.
+      if (timedOut) throw Object.assign(new APIConnectionTimeoutError(), { code: error?.cause?.code });
       throw new APIConnectionError({ cause: typeof error === 'object' ? error : new Error(String(error)) });
     } finally {
       clearTimeout(timer);
@@ -195,8 +196,8 @@ function joinHeaders(...sources: Array<HeaderValues | undefined>): Record<string
   return joined;
 }
 
-async function statusError(response: Response): Promise<APIError> {
-  const text = await response.text().catch((error) => String(error?.message ?? error));
+async function statusError(response: Response, sent: Record<string, string>): Promise<APIError> {
+  const text = withoutKeys(await response.text().catch((error) => String(error?.message ?? error)), sent);
   let body: any;
   try {
     body = JSON.parse(text);

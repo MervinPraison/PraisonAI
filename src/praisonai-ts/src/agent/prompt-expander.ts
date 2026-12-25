@@ -6,7 +6,8 @@ import { type LLMProvider } from '../llm/providers';
 import { resolveBackend } from '../llm/backend-resolver';
 import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
 
-export type ExpandStrategy = 'detail' | 'context' | 'examples' | 'constraints' | 'auto';
+const STRATEGIES = ['detail', 'context', 'examples', 'constraints', 'auto'] as const;
+export type ExpandStrategy = typeof STRATEGIES[number];
 
 export interface ExpandResult {
   original: string;
@@ -57,6 +58,9 @@ export class PromptExpanderAgent {
    */
   async expand(prompt: string, strategy?: ExpandStrategy): Promise<ExpandResult> {
     const useStrategy = strategy || this.defaultStrategy;
+    if (!STRATEGIES.includes(useStrategy)) {
+      throw new TypeError(`Unknown expand strategy '${useStrategy}'. Use one of: ${STRATEGIES.join(', ')}.`);
+    }
     const actualStrategy = useStrategy === 'auto' ? this.detectStrategy(prompt) : useStrategy;
 
     const systemPrompt = this.getSystemPrompt(actualStrategy);

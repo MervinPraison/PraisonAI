@@ -7,6 +7,7 @@
 import { Agent, SimpleAgentConfig } from './simple';
 import { buildChildEnv } from '../utils/child-env';
 import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
+import { nodeBuiltin } from '../utils/node-builtin';
 import { timerDelay } from '../utils/timers';
 
 // ============================================================================
@@ -100,6 +101,8 @@ export interface CodeAgentConfig {
   name?: string;
   /** LLM model (default: gpt-6-luna) */
   llm?: string;
+  /** The same as `llm`, under Python's name */
+  model?: string;
   /** Code configuration (bool, object, or CodeConfig) */
   code?: boolean | CodeConfig;
   /** System instructions */
@@ -134,22 +137,22 @@ const DEFAULT_CODE_CONFIG: ResolvedCodeConfig = {
  * 
  * This agent provides capabilities for:
  * - Generating code from natural language descriptions
- * - Executing code in a sandboxed environment
+ * - Executing code with the `executor` you name
  * - Reviewing code for issues and improvements
  * - Refactoring and fixing code
  * - Explaining code functionality
  * 
  * @example
  * ```typescript
- * import { CodeAgent } from 'praisonai';
+ * import { CodeAgent, createSubprocessExecutor } from 'praisonai';
  * 
- * const agent = new CodeAgent({ name: 'Coder' });
+ * const agent = new CodeAgent({ name: 'Coder', code: { executor: createSubprocessExecutor() } });
  * 
  * // Generate code
  * const code = await agent.generate('Write a function to calculate fibonacci');
  * 
  * // Execute code
- * const result = await agent.execute("console.log('Hello, World!')");
+ * const result = await agent.execute("print('Hello, World!')");
  * 
  * // Review code
  * const review = await agent.review(code);
@@ -161,11 +164,10 @@ export class CodeAgent {
   private readonly instructions?: string;
   private readonly verbose: boolean;
   private readonly codeConfig: ResolvedCodeConfig;
-  private readonly agent: Agent;
 
-  constructor(config: CodeAgentConfig) {
+  constructor(config: CodeAgentConfig = {}) {
     this.name = config.name || 'CodeAgent';
-    this.llm = config.llm || process.env.OPENAI_MODEL_NAME || FALLBACK_DEFAULT_MODEL;
+    this.llm = config.llm || config.model || process.env.OPENAI_MODEL_NAME || FALLBACK_DEFAULT_MODEL;
     this.instructions = config.instructions;
     this.verbose = config.verbose ?? true;
 
@@ -177,27 +179,20 @@ export class CodeAgent {
     } else {
       this.codeConfig = { ...DEFAULT_CODE_CONFIG };
     }
-
-    // Create underlying agent for LLM calls
-    this.agent = new Agent({
-      name: this.name,
-      instructions: this.buildSystemPrompt(),
-      llm: this.llm,
-      verbose: this.verbose,
-    });
   }
 
-  private buildSystemPrompt(): string {
-    let prompt = `You are an expert programmer and code assistant.
-You can generate, review, refactor, fix, and explain code.
-Follow best practices and coding standards.
-Write clean, well-documented, production-ready code.`;
+  /** Ask the model one thing. Nothing is remembered, so a review is not swayed by the task before it. */
+  private ask(system: string, user: string): Promise<string> {
+    const instructions = this.instructions ? `${system}\n\nAdditional instructions: ${this.instructions}` : system;
+    return new Agent({ name: this.name, instructions, llm: this.llm, verbose: this.verbose }).chat(user);
+  }
 
-    if (this.instructions) {
-      prompt += `\n\nAdditional instructions: ${this.instructions}`;
-    }
-
-    return prompt;
+  /** The same for an answer that is only code: without the Markdown fence that models like to put around it. */
+  private async askForCode(system: string, user: string): Promise<string> {
+    const answer = await this.ask(system, user);
+    const fenced = /^\s*(`{3,})[^\n`]*\n([\s\S]*?)\n?\1\s*$/.exec(answer);
+    // More than one block: which of them is wanted is not for us to say.
+    return fenced && !fenced[2].split('\n').some((line) => line.startsWith(fenced[1])) ? fenced[2] : answer;
   }
 
   // =========================================================================
@@ -209,19 +204,13 @@ Write clean, well-documented, production-ready code.`;
    * 
    * @param prompt - Natural language description of desired code
    * @param language - Target programming language (default: python)
-   * @returns Generated code as string
+   * @returns Generated code as string, ready for `execute()`
    */
   async generate(prompt: string, language: string = 'python'): Promise<string> {
-    const systemPrompt = `You are an expert ${language} programmer.
+    return this.askForCode(`You are an expert ${language} programmer.
 Generate clean, well-documented, production-ready code.
 Only output the code, no explanations unless asked.
-Follow best practices and coding standards.`;
-
-    const response = await this.agent.chat(
-      `Generate ${language} code for: ${prompt}`,
-    );
-    
-    return response;
+Follow best practices and coding standards.`, `Generate ${language} code for: ${prompt}`);
   }
 
   /**
@@ -236,7 +225,7 @@ Follow best practices and coding standards.`;
   // =========================================================================
 
   /**
-   * Execute code in a sandboxed environment.
+   * Execute code with the configured `executor`. Without one, nothing runs.
    * 
    * @param code - Code to execute
    * @param language - Programming language (default: python)
@@ -313,11 +302,15 @@ Follow best practices and coding standards.`;
    * @returns Review feedback
    */
   async review(code: string, language?: string): Promise<string> {
-    const langHint = language ? ` (${language})` : '';
-    const response = await this.agent.chat(
-      `Review the following code${langHint} for issues, bugs, and improvements:\n\n\`\`\`\n${code}\n\`\`\``,
-    );
-    return response;
+    return this.ask(`You are an expert ${language ? `${language} ` : ''}code reviewer.
+Analyze the code for:
+1. Bugs and potential issues
+2. Security vulnerabilities
+3. Performance problems
+4. Code style and best practices
+5. Suggestions for improvement
+
+Provide clear, actionable feedback.`, `Review this code:\n\n${block(code, language)}`);
   }
 
   /**
@@ -338,13 +331,15 @@ Follow best practices and coding standards.`;
    * @param instructions - Specific refactoring instructions
    * @returns Refactored code
    */
-  async refactor(code: string, instructions?: string): Promise<string> {
-    const prompt = instructions
-      ? `Refactor the following code according to these instructions: ${instructions}\n\n\`\`\`\n${code}\n\`\`\``
-      : `Refactor the following code for better readability, performance, and maintainability:\n\n\`\`\`\n${code}\n\`\`\``;
-    
-    const response = await this.agent.chat(prompt);
-    return response;
+  async refactor(code: string, instructions?: string, language?: string): Promise<string> {
+    return this.askForCode(`You are an expert ${language ? `${language} ` : ''}programmer.
+Refactor the code to improve:
+1. Readability and maintainability
+2. Performance where possible
+3. Code organization
+4. Following best practices
+
+Only output the refactored code.`, `Refactor this code:\n\n${block(code, language)}${instructions ? `\n\nSpecific instructions: ${instructions}` : ''}`);
   }
 
   /**
@@ -354,13 +349,13 @@ Follow best practices and coding standards.`;
    * @param errorMessage - Optional error message to help identify the bug
    * @returns Fixed code
    */
-  async fix(code: string, errorMessage?: string): Promise<string> {
-    const prompt = errorMessage
-      ? `Fix the bug in the following code. Error: ${errorMessage}\n\n\`\`\`\n${code}\n\`\`\``
-      : `Fix any bugs in the following code:\n\n\`\`\`\n${code}\n\`\`\``;
-    
-    const response = await this.agent.chat(prompt);
-    return response;
+  async fix(code: string, errorMessage?: string, language?: string): Promise<string> {
+    return this.askForCode(`You are an expert ${language ? `${language} ` : ''}debugger.
+Fix the bugs in the code. Only output the fixed code.
+Ensure the fix:
+1. Addresses the root cause
+2. Doesn't introduce new bugs
+3. Maintains existing functionality`, `Fix this code:\n\n${block(code, language)}${errorMessage ? `\n\nError/Bug description: ${errorMessage}` : ''}`);
   }
 
   /**
@@ -369,12 +364,19 @@ Follow best practices and coding standards.`;
    * @param code - Code to explain
    * @returns Explanation of the code
    */
-  async explain(code: string): Promise<string> {
-    const response = await this.agent.chat(
-      `Explain what the following code does in detail:\n\n\`\`\`\n${code}\n\`\`\``,
-    );
-    return response;
+  async explain(code: string, language?: string): Promise<string> {
+    return this.ask(`You are an expert ${language ? `${language} ` : ''}programmer and teacher.
+Explain the code in clear, simple terms that anyone can understand.
+Include:
+1. What the code does overall
+2. Key components and their purpose
+3. How data flows through the code
+4. Any important patterns or techniques used`, `Explain this code:\n\n${block(code, language)}`);
   }
+}
+
+function block(code: string, language = ''): string {
+  return `\`\`\`${language}\n${code}\n\`\`\``;
 }
 
 // ============================================================================
@@ -387,7 +389,7 @@ Follow best practices and coding standards.`;
  * @param config - CodeAgent configuration
  * @returns CodeAgent instance
  */
-export function createCodeAgent(config: CodeAgentConfig): CodeAgent {
+export function createCodeAgent(config: CodeAgentConfig = {}): CodeAgent {
   return new CodeAgent(config);
 }
 
@@ -446,7 +448,7 @@ export function createSubprocessExecutor(
       };
     }
 
-    const { spawn } = await import('child_process');
+    const { spawn } = await nodeBuiltin('child_process');
     const limit = context.maxOutputLength;
 
     return await new Promise<CodeExecutionResult>((resolve) => {

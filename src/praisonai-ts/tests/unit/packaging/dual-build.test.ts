@@ -194,7 +194,7 @@ describe('praisonai dual ESM+CJS packaging', () => {
     afterAll(() => fs.rmSync(app, { recursive: true, force: true }));
 
     const use = [
-      `const audio = new AudioAgent({ verbose: false, model: 'tts-1' }).speak('hi').catch((e) => e.message);`,
+      `const audio = new AudioAgent({ verbose: false, provider: 'deepgram' }).speak('hi').catch((e) => e.message);`,
       `const pg = createPostgresTool({ connectionUrl: 'x' }).catch((e) => e.message);`,
       `Promise.all([audio, pg]).then((seen) => console.log(JSON.stringify([VERSION, ...seen])));`,
     ].join('\n');
@@ -212,7 +212,7 @@ describe('praisonai dual ESM+CJS packaging', () => {
         const out = execFileSync(process.execPath, [outfile], { cwd: app, encoding: 'utf8', env: { ...process.env, HOME: app } });
         const [version, audio, pg] = JSON.parse(out.trim().split('\n').pop()!);
         expect(version).toMatch(/^\d+\.\d+\.\d+/);
-        expect(audio).toContain('npm install ai @ai-sdk/openai');
+        expect(audio).toContain('npm install ai @ai-sdk/deepgram');
         expect(pg).toContain('BUNDLED_PG');
       } finally {
         fs.renameSync(path.join(app, 'gone'), path.join(app, 'node_modules'));

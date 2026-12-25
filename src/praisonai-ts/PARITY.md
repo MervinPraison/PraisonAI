@@ -1,6 +1,6 @@
 # Feature Parity Tracker
 
-> **Version:** 1.7.6 | **Last Updated:** 2026-12-24
+> **Version:** 1.7.6 | **Last Updated:** 2026-12-25
 > **Source of Truth:** Python SDK (praisonaiagents)
 
 > [!IMPORTANT]
@@ -23,8 +23,8 @@
 | Metric | Count |
 |--------|-------|
 | Python Core Features | 433 |
-| Python Wrapper Features | 21 |
-| TypeScript Features | 2151 |
+| Python Wrapper Features | 0 |
+| TypeScript Features | 2254 |
 | **Gap Count** | **3** |
 | Stub Exported (parity shim only) | 0 |
 | P0 (Critical) | 0 |
@@ -757,10 +757,10 @@ from praisonaiagents import AgentFlow, If, Include, Loop, MAX_NESTING_DEPTH, Par
 **Path:** `src/praisonai-ts/src`
 
 <details>
-<summary><strong>agent</strong> (204 exports)</summary>
+<summary><strong>agent</strong> (230 exports)</summary>
 
 ```typescript
-import { AGENT_RUN_STATUSES, Agent, AgentChatCallOptions, AgentChatOptions, AgentCostSummary, AgentEvent, AgentExecuteTask, AgentGuardrailEntry, AgentGuardrailFunction, AgentGuardrailInput... } from 'praisonai';
+import { AGENT_RUN_STATUSES, Agent, AgentAsTool, AgentChatCallOptions, AgentChatOptions, AgentCostSummary, AgentEvent, AgentExecuteTask, AgentGuardrailEntry, AgentGuardrailFunction... } from 'praisonai';
 ```
 
 </details>
@@ -811,7 +811,7 @@ import { AGGRESSIVE_POLICY, BALANCED_POLICY, BudgetAllocation, CONSERVATIVE_POLI
 </details>
 
 <details>
-<summary><strong>db</strong> (26 exports)</summary>
+<summary><strong>db</strong> (27 exports)</summary>
 
 ```typescript
 import { DbAdapter, DbConfig, DbMessage, DbRun, DbTrace, MemoryPostgresAdapter, MemoryRedisAdapter, NeonPostgresAdapter, PostgresAdapter, PostgresConfig... } from 'praisonai';
@@ -820,10 +820,10 @@ import { DbAdapter, DbConfig, DbMessage, DbRun, DbTrace, MemoryPostgresAdapter, 
 </details>
 
 <details>
-<summary><strong>eval</strong> (40 exports)</summary>
+<summary><strong>eval</strong> (43 exports)</summary>
 
 ```typescript
-import { AccuracyEvalConfig, AccuracyJudge, AggregatedResults, CriteriaJudge, EvalCriteria, EvalResult, EvalResults, EvalSuite, Evaluator, EvaluatorConfig... } from 'praisonai';
+import { AccuracyEvalConfig, AccuracyJudge, AggregatedResults, CriteriaJudge, EvalCriteria, EvalResult, EvalResults, EvalSuite, EvaluationLoopResult, Evaluator... } from 'praisonai';
 ```
 
 </details>
@@ -838,10 +838,10 @@ import { AgentEventBus, AgentEvents, Event, EventEmitterPubSub, EventHandler, Pu
 </details>
 
 <details>
-<summary><strong>guardrails</strong> (34 exports)</summary>
+<summary><strong>guardrails</strong> (37 exports)</summary>
 
 ```typescript
-import { ATTR_FOR, Guardrail, GuardrailConfig, GuardrailContext, GuardrailDirection, GuardrailFunction, GuardrailManager, GuardrailResult, GuardrailRetry, GuardrailStatus... } from 'praisonai';
+import { ATTR_FOR, DEFAULT_GUARDRAIL_RETRIES, Guardrail, GuardrailConfig, GuardrailContext, GuardrailDirection, GuardrailFunction, GuardrailManager, GuardrailResult, GuardrailRetry... } from 'praisonai';
 ```
 
 </details>
@@ -865,7 +865,7 @@ import { BaseObservabilityProvider, BaseVectorStore, BaseVoiceProvider, ChromaVe
 </details>
 
 <details>
-<summary><strong>knowledge</strong> (110 exports)</summary>
+<summary><strong>knowledge</strong> (119 exports)</summary>
 
 ```typescript
 import { AddResult, BackendNotAvailableError, BaseKnowledgeBase, BaseReranker, ChonkieAdapter, ChonkieChunk, ChonkieConfig, ChonkieStrategy, Chunk, ChunkStrategy... } from 'praisonai';
@@ -883,19 +883,19 @@ import { ADAPTERS, AISDKModelObject, AISDK_PROVIDERS, AdapterInfo, AnthropicProv
 </details>
 
 <details>
-<summary><strong>mcp</strong> (18 exports)</summary>
+<summary><strong>mcp</strong> (23 exports)</summary>
 
 ```typescript
-import { MCPClient, MCPClientConfig, MCPSecurity, MCPServer, MCPServerConfig, MCPServerTool, MCPSession, MCPSessionManager, MCPTransportType, SecurityPolicy... } from 'praisonai';
+import { MCPClient, MCPClientConfig, MCPOAuthOptions, MCPSecurity, MCPServer, MCPServerConfig, MCPServerTool, MCPSession, MCPSessionManager, MCPToolContext... } from 'praisonai';
 ```
 
 </details>
 
 <details>
-<summary><strong>memory</strong> (115 exports)</summary>
+<summary><strong>memory</strong> (117 exports)</summary>
 
 ```typescript
-import { AfterDeleteHook, AfterRetrieveHook, AfterSearchHook, AfterStoreHook, AsyncLearnProtocol, AutoMemory, AutoMemoryConfig, AutoMemoryContext, AutoMemoryKnowledgeBase, AutoMemoryPolicy... } from 'praisonai';
+import { AfterDeleteHook, AfterRetrieveHook, AfterSearchHook, AfterStoreHook, AgentMemoryConfig, AsyncLearnProtocol, AutoMemory, AutoMemoryConfig, AutoMemoryContext, AutoMemoryKnowledgeBase... } from 'praisonai';
 ```
 
 </details>
@@ -919,7 +919,7 @@ import { AgentApp, AgentAppConfig, AgentAppOptions, AgentAppProtocol, AgentOS, A
 </details>
 
 <details>
-<summary><strong>other</strong> (548 exports)</summary>
+<summary><strong>other</strong> (583 exports)</summary>
 
 ```typescript
 import { A2UI, A2UIAdapter, A2UINotInstalledError, A2UISystemPromptOptions, A2UIToolResultProtocol, A2UI_MIME_TYPE, AGENT_ERROR_KINDS, ARITY, AUTONOMY_PRESETS, ActionRecord... } from 'praisonai';
@@ -946,10 +946,10 @@ import { BaseProcess, Process, ProcessConfig } from 'praisonai';
 </details>
 
 <details>
-<summary><strong>protocols</strong> (31 exports)</summary>
+<summary><strong>protocols</strong> (33 exports)</summary>
 
 ```typescript
-import { A2A, A2AAgentCapabilities, A2AAgentCard, A2AAgentSkill, A2AArtifact, A2ADataPart, A2AFilePart, A2AMessage, A2APart, A2ARole... } from 'praisonai';
+import { A2A, A2AAgentCapabilities, A2AAgentCard, A2AAgentSkill, A2AArtifact, A2ADataPart, A2AFilePart, A2AMessage, A2AOptions, A2APart... } from 'praisonai';
 ```
 
 </details>
@@ -964,7 +964,7 @@ import { EnhancedSession, EnhancedSessionConfig, FileSessionStore, HierarchicalS
 </details>
 
 <details>
-<summary><strong>skills</strong> (26 exports)</summary>
+<summary><strong>skills</strong> (27 exports)</summary>
 
 ```typescript
 import { EnforcementLevel, RemoteSkillSource, Skill, SkillDiscoveryOptions, SkillLoader, SkillManager, SkillMetadata, SkillParseError, SkillProperties, SkillState... } from 'praisonai';
@@ -982,7 +982,7 @@ import { AgentTask, AgentTaskConfig, BaseTask, TaskOutput, createTaskOutput } fr
 </details>
 
 <details>
-<summary><strong>telemetry</strong> (32 exports)</summary>
+<summary><strong>telemetry</strong> (33 exports)</summary>
 
 ```typescript
 import { AgentStats, AgentTelemetry, MetricEntry, MinimalTelemetry, PerformanceMonitor, PerformanceMonitorConfig, PerformanceStats, TelemetryCollector, TelemetryConfig, TelemetryEvent... } from 'praisonai';
@@ -991,7 +991,7 @@ import { AgentStats, AgentTelemetry, MetricEntry, MinimalTelemetry, PerformanceM
 </details>
 
 <details>
-<summary><strong>tools</strong> (140 exports)</summary>
+<summary><strong>tools</strong> (142 exports)</summary>
 
 ```typescript
 import { ArxivDownloadTool, ArxivPaper, ArxivSearchTool, BaseTool, BudgetExceededError, DelegatorConfig, FunctionTool, InstallHints, MCP, MCPConnectionOptions... } from 'praisonai';
@@ -1009,10 +1009,10 @@ import { AdapterBackendNotAvailableError, AdapterClass, AdapterCreationError, Ad
 </details>
 
 <details>
-<summary><strong>workflows</strong> (57 exports)</summary>
+<summary><strong>workflows</strong> (66 exports)</summary>
 
 ```typescript
-import { AgentFlow, AgentLikeStep, DEFAULT_MAX_PARALLEL_WORKERS, FlowStep, If, IncludableWorkflow, Include, Loop, LoopConfig, LoopResult... } from 'praisonai';
+import { AgentFlow, AgentFlowConfig, AgentFlowRunOptions, AgentLikeStep, DEFAULT_MAX_PARALLEL_WORKERS, FlowEvent, FlowEventSource, FlowHistoryEntry, FlowResult, FlowStep... } from 'praisonai';
 ```
 
 </details>

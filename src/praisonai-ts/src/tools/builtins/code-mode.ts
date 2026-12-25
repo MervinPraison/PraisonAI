@@ -37,7 +37,7 @@ export interface CodeModeConfig {
   blockedTools?: string[];
   /** Enable network access (default: false) */
   allowNetwork?: boolean;
-  /** Allowed file paths (glob patterns) */
+  /** Not used: the code sees no real files, only the `files` it is given. */
   allowedPaths?: string[];
   /** Execution timeout in ms (default: 30000) */
   timeoutMs?: number;
@@ -133,12 +133,13 @@ try {
   }));
 }`;
 
-async function runCodeWorker(setup: string, source: string, timeoutMs: number): Promise<unknown> {
+async function runCodeWorker(setup: string, source: string, timeoutMs: number, maxMemoryMb: number): Promise<unknown> {
   const worker = new Worker(CODE_WORKER_SOURCE, {
     eval: true,
     workerData: { setup, source },
     env: {},
     execArgv: [],
+    resourceLimits: { maxOldGenerationSizeMb: maxMemoryMb },
   });
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -257,6 +258,7 @@ export function codeMode(config?: CodeModeConfig): PraisonTool<CodeModeInput, Co
           buildSetupSource(JSON.stringify(env || {}), JSON.stringify(files || {})),
           `__praisonSettle((async function() { ${code} })());`,
           settings.timeoutMs,
+          settings.maxMemoryMb,
         );
         const state = typeof raw === 'string' ? JSON.parse(raw) : null;
         if (!state || typeof state !== 'object') return fail('Code execution failed');

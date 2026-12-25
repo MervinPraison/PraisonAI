@@ -237,6 +237,33 @@ Respond with only a number between 0 and 10.`;
   }
 }
 
+/**
+ * The reranker that a Python `reranker` block names: `{ provider: "cohere", config: { model } }`,
+ * or "llm" with a model of yours. Without a provider: by the words of the query, no service needed.
+ */
+export function createReranker(settings: { provider?: string; config?: Record<string, any> } = {}): BaseReranker {
+  const { model: named, api_key: apiKey } = settings.config ?? {};
+  const [prefix, ...rest] = String(named ?? '').split('/');
+  const provider = settings.provider ?? (rest.length > 0 ? prefix : undefined);
+  switch (provider) {
+    case undefined:
+    case 'simple':
+      return new CrossEncoderReranker();
+    case 'cohere':
+      return new CohereReranker({ apiKey, model: prefix === 'cohere' && rest.length > 0 ? rest.join('/') : named });
+    case 'llm':
+      return new LLMReranker({
+        generateFn: async (prompt) => {
+          const { createProvider } = await import('../llm/providers');
+          const { resolveDefaultModel } = await import('../llm/default-model');
+          return (await createProvider(named ?? resolveDefaultModel()).generateText({ messages: [{ role: 'user', content: prompt }] })).text;
+        },
+      });
+    default:
+      throw new Error(`Unknown reranker "${provider}". Use "cohere", "llm" or "simple", or pass a reranker object.`);
+  }
+}
+
 // Factory functions
 export function createCohereReranker(config?: { apiKey?: string; model?: string }): CohereReranker {
   return new CohereReranker(config);

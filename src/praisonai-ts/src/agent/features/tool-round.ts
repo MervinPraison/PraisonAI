@@ -6,7 +6,7 @@
  * one at a time, and up to five then run together. A round whose calls touch
  * the same files, or a call that must run alone, keeps the model's order.
  */
-import { resolveUnderlyingCall } from './tool-search';
+import { resolveUnderlyingCall } from './tool-search-option';
 
 /** Python `ParallelToolCallExecutor(max_workers=5)`. */
 export const MAX_TOOLS_TOGETHER = 5;
@@ -18,18 +18,23 @@ const SHELL_TOOLS = new Set([
 const WRITE_HINT = /write|edit|patch|create|save|update|delete|remove|mkdir|rmdir|move|copy|persist|modify|append|skill_manage/;
 const READ_NAME = /^(read|get|fetch|load|list|ls|search|find|query|select|scan|inspect|view|show|describe|head|tail|cat)(_|$)/;
 const PATH_ARGS = new Set([
-  'path', 'file_path', 'filePath', 'filepath', 'dest', 'destination', 'target', 'source', 'src', 'output',
+  'path', 'file_path', 'filePath', 'filepath', 'dst', 'dest', 'destination', 'target', 'source', 'src', 'output',
   'output_path', 'outputPath', 'filename', 'file', 'directory', 'dir', 'folder',
 ]);
 const PAYLOAD_ARGS = new Set(['content', 'data', 'text', 'body', 'patch', 'diff', 'value']);
 
 interface PlannedCall { name: string; args: Record<string, unknown> }
 
+/** readFile and read_file are the same name. */
+const plainName = (name: string): string => name.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase();
+
+/** Whether a tool only reads, going by its name. */
+export const isReadTool = (name: string): boolean => READ_NAME.test(plainName(name));
+
 function mayWrite({ name, args }: PlannedCall): boolean {
   if (SHELL_TOOLS.has(name)) return true;
-  // readFile and read_file are the same name.
-  const plain = name.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase();
-  if (READ_NAME.test(plain)) return false;
+  if (isReadTool(name)) return false;
+  const plain = plainName(name);
   if (WRITE_HINT.test(plain)) return true;
   const given = Object.keys(args);
   return given.some((a) => PATH_ARGS.has(a)) && given.some((a) => PAYLOAD_ARGS.has(a));
@@ -72,6 +77,8 @@ function touchSameFiles(calls: PlannedCall[]): boolean {
 
 /** Which calls of a round run alone, by position. `runsAlone` answers for one tool. */
 export function planToolRound(toolCalls: readonly any[], runsAlone: (name: string) => boolean): (at: number) => boolean {
+  // One call has nothing beside it to disturb.
+  if (toolCalls.length < 2) return () => false;
   const calls = toolCalls.map((call): PlannedCall => {
     const { name, arguments: json } = call.function;
     try {

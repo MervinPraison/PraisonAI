@@ -1,6 +1,9 @@
 import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 
+/** Progress from the server starts the time limit of a call again. Servers report it only to a client that listens. */
+export const moreTimeOnProgress = { onprogress: () => undefined, resetTimeoutOnProgress: true };
+
 const MAX_TOOL_DISCOVERY_PAGES = 1_000;
 
 interface ToolPage<T> {
@@ -50,7 +53,7 @@ export function createToolDiscoveryClient(
 
 /** Let close interrupt both connection setup and tool discovery. */
 export async function discoverMcpTools(
-  client: Client, transport: Parameters<Client['connect']>[0], signal: AbortSignal,
+  client: Client, transport: Parameters<Client['connect']>[0], signal: AbortSignal, connectTimeout?: number,
 ) {
   signal.throwIfAborted();
   let cancel!: () => void;
@@ -59,7 +62,7 @@ export async function discoverMcpTools(
     signal.addEventListener('abort', cancel, { once: true });
   });
   try {
-    await Promise.race([client.connect(transport), closed]);
+    await Promise.race([client.connect(transport, { timeout: connectTimeout }), closed]);
     signal.throwIfAborted();
     return await Promise.race([client.listTools(), closed]);
   } finally {
@@ -87,4 +90,17 @@ export function createMcpLifecycle(connect: (signal: AbortSignal) => Promise<voi
     });
     return attempt;
   };
+}
+
+/** The error for a connection that failed; `cause` is the original one. */
+export function connectFailed(what: string, error: unknown): Error {
+  return Object.assign(new Error(`${what}: ${(error as Error | undefined)?.message ?? 'Unknown error'}`), { cause: error });
+}
+
+/** On a tool that calls an MCP server, so an agent can tell it from a local one (`pre_mcp_tool_use`). */
+export const MCP_TOOL = Symbol.for('praisonai.mcp-tool');
+
+export function markMcpTool<T extends object>(tool: T): T {
+  // Not enumerable: a copy or a log of the tool looks as before.
+  return Object.defineProperty(tool, MCP_TOOL, { value: true });
 }

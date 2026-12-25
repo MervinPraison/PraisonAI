@@ -95,7 +95,7 @@ function createValyuTool(
       if (searchFn && typeof searchFn === 'function') {
         const tool = searchFn(config);
         if (tool && typeof tool.execute === 'function') {
-          return await tool.execute(input);
+          return await tool.execute(input, { toolCallId: 'valyu-search', messages: [], abortSignal: context?.signal });
         }
       }
       

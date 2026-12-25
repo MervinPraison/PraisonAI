@@ -49,6 +49,13 @@ describe.each([['the PraisonAI folder', []], ['--db', ['--db', 'sqlite:./data.db
     expect(JSON.stringify(await json('memory', 'list', '--user-id', 'ann', ...db))).toContain('someone else');
   });
 
+  it('knowledge, from a Word file, and not from a file that is missing', async () => {
+    await json('knowledge', 'add', path.join(__dirname, '../../fixtures/knowledge/handbook.docx'), ...db);
+    expect(JSON.stringify(await json('knowledge', 'search', 'refunds', ...db))).toContain('14 working days');
+    await fails(['knowledge', 'add', 'missing.pdf', ...db], /File not found: missing\.pdf/);
+    await fails(['knowledge', 'add', 'http://127.0.0.1:1/', ...db], /URL blocked/);
+  });
+
   it('knowledge, from text and from a file', async () => {
     fs.writeFileSync('notes.txt', 'whales are mammals');
     await json('knowledge', 'add', 'cats purr', ...db);
@@ -102,6 +109,22 @@ it('keeps entries that several commands add at the same time', async () => {
 
 it('refuses a database that ends with the command', async () => {
   await fails(['memory', 'add', 'x', '--db', 'memory:'], /lost when this command ends/);
+});
+
+it('graph-rag keeps a graph and follows its relations', async () => {
+  await json('graph-rag', 'add', 'ts', 'TypeScript adds types');
+  await json('graph-rag', 'add', 'js', 'A language for the web');
+  await json('graph-rag', 'add', 'tea', 'Tea is a drink');
+  await json('graph-rag', 'relate', 'ts', 'extends', 'js');
+  const { data } = await json('graph-rag', 'search', 'typescript');
+  expect(data.results.map((hit: any) => [hit.id, hit.content])).toEqual([
+    ['ts', 'TypeScript adds types\nts extends js'], ['js', 'A language for the web'],
+  ]);
+  expect((await json('graph-rag', 'search', 'coffee')).data.results).toEqual([]);
+  expect((await json('graph-rag', 'list')).data).toMatchObject({ nodes: { length: 3 }, edges: [{ source: 'ts', type: 'extends', target: 'js' }] });
+  expect((await runCli('graph-rag', 'list')).out).toContain('ts extends js');
+  await fails(['graph-rag', 'relate', 'ts', 'likes', 'nobody'], /no document "nobody"/);
+  await fails(['graph-rag', 'add', 'only-id'], /graph-rag add <id> <text>/);
 });
 
 describe('saved lists of the CLI', () => {
@@ -200,7 +223,7 @@ describe('saved lists of the CLI', () => {
 });
 
 it.each([
-  [['telemetry', 'disable'], /PRAISONAI_|DO_NOT_TRACK/],
+  [['telemetry', 'enable'], /PRAISONAI_TELEMETRY_ENABLED=true/],
   [['approval', 'cancel', 'nosuch'], /not found|no pending/i],
   [['approval', 'auto-approve', 'shell'], /./],
   [['jobs', 'retry', 'nosuch'], /only a failed job/i],

@@ -24,7 +24,7 @@ export class MemoryDbAdapter implements DbAdapter {
   // Session operations
   async createSession(session: DbSession): Promise<void> {
     this.sessions.set(session.id, session);
-    this.messages.set(session.id, []);
+    if (!this.messages.has(session.id)) this.messages.set(session.id, []);
   }
 
   async getSession(id: string): Promise<DbSession | null> {
@@ -39,8 +39,19 @@ export class MemoryDbAdapter implements DbAdapter {
   }
 
   async deleteSession(id: string): Promise<void> {
+    this.removeToolCalls(id);
+    for (const [traceId, trace] of this.traces) {
+      if (trace.sessionId !== id) continue;
+      this.traces.delete(traceId);
+      this.spans.delete(traceId);
+    }
+    for (const [runId, run] of this.runs) if (run.sessionId === id) this.runs.delete(runId);
     this.sessions.delete(id);
     this.messages.delete(id);
+  }
+
+  private removeToolCalls(sessionId: string): void {
+    for (const [runId, run] of this.runs) if (run.sessionId === sessionId) this.toolCalls.delete(runId);
   }
 
   async listSessions(limit = 100, offset = 0): Promise<DbSession[]> {
@@ -63,7 +74,9 @@ export class MemoryDbAdapter implements DbAdapter {
     return messages;
   }
 
+  /** Remove what was said: the messages, and the tool calls, which hold the same text. */
   async deleteMessages(sessionId: string): Promise<void> {
+    this.removeToolCalls(sessionId);
     this.messages.set(sessionId, []);
   }
 

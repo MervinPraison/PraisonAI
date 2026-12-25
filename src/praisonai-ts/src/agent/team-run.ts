@@ -173,11 +173,11 @@ export async function startMember(
   previousResult: string | undefined,
   options: AgentChatOptions | undefined,
 ): Promise<string> {
-  const { signal: own, answersMayChange } = agent as unknown as { signal?: AbortSignal; answersMayChange?(): boolean };
+  const own = agent['signal'];
   const link = run.signal && own ? linkAbortSignal(run.signal, own) : undefined;
   const emit = run.emit && ((event: TeamEvent) => { if (!run.signal?.aborted) run.emit!(event); });
   // The same mark as in `Agent.streamEvents`: a `retry` may still withdraw this text.
-  const mark = emit && answersMayChange?.call(agent) ? { provisional: true as const } : undefined;
+  const mark = emit && agent['answersMayChange']?.() ? { provisional: true as const } : undefined;
   try {
     return await agent.start(
       prompt,

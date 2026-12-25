@@ -19,12 +19,14 @@
  *   named provider.
  */
 
+import { notYetHonoured } from '../utils/parity-notice';
 import type OpenAI from 'openai';
 import type { ChatCompletionMessageParam } from 'openai/resources/chat/completions';
 import { buildOpenAIClientOptions, resolveOpenAIApiKey } from './openaiClientOptions';
 import { openaiSamplingParams, openaiTokenLimitParam } from './openai-service';
+import { refusesN } from './openai-settings';
 import { checkModelRequest } from '../model-harness/guard';
-import { untilFinished } from './answer-outcome';
+import { spokenText, untilFinished } from './answer-outcome';
 import { OpenAIFetchClient, type ChatClient } from './openai-fetch';
 import { createChat } from './chat-request';
 import { FunctionTool, type ToolConfig, type ToolContext } from '../tools/decorator';
@@ -312,6 +314,13 @@ export interface LLMConfig {
    */
   failoverManager?: LLMFailoverManager;
   /**
+   * Python parity: fallback_models (Optional[List[str]], default None). Models an
+   * Agent asks in turn when `model` is overloaded, out of reach or gone, after
+   * the usual retries. Each turn starts with `model` again. A model of another
+   * provider takes its key from the environment.
+   */
+  fallbackModels?: string[];
+  /**
    * Python parity: auth (Optional[str], default None). Credentials resolved
    * through {@link resolveAuth}: `{ apiKey, baseURL, headers }`, a function
    * returning that, or a name registered with {@link registerAuthProvider}.
@@ -429,6 +438,7 @@ export class BaseLLM implements LLM {
     });
     this.listeners = [...(this.config.events ?? [])];
     this.validateAnthropicOnlyOptions(config);
+    if (config.fallbackModels?.length) notYetHonoured('LLM', 'fallbackModels', 'Only an Agent changes to another model.');
   }
 
   /**
@@ -733,6 +743,8 @@ export class BaseLLM implements LLM {
       delete out.presence_penalty;
       delete out.frequency_penalty;
       delete out.logit_bias;
+      delete out.stop;
+      if (refusesN(model)) delete out.n;
       if ((lunaSampling.reasoning_effort as string | undefined) !== 'none') {
         delete out.temperature;
         delete out.top_p;
@@ -935,7 +947,7 @@ export class BaseLLM implements LLM {
       throw new Error('No response from LLM');
     }
     const response: LLMResponse = {
-      text: message.content ?? '',
+      text: spokenText(message),
       metadata: {
         model: completion.model ?? this.config.model,
         finishReason: choice.finish_reason,
@@ -971,10 +983,10 @@ export class BaseLLM implements LLM {
     const stream: any = await this.completion(body, options?.signal);
     const chunks = untilFinished(stream as AsyncIterable<any>, (chunk) => {
       const choice = chunk?.choices?.[0];
-      return { text: choice?.delta?.content, finished: choice?.finish_reason };
+      return { text: spokenText(choice?.delta), finished: choice?.finish_reason };
     }, options?.signal);
     for await (const chunk of chunks) {
-      const token = chunk?.choices?.[0]?.delta?.content;
+      const token = spokenText(chunk?.choices?.[0]?.delta);
       if (token) yield token;
     }
   }

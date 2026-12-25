@@ -434,7 +434,7 @@ export interface UIMessageStreamOptions {
 
 /** What the stream helpers below take. */
 export type UIMessageStreamSource =
-  /** `agent.stream()`, `agent.streamEvents()`, `team.streamEvents()`, or chunks already in the `useChat` format. */
+  /** `agent.stream()`, `agent.streamEvents()`, `team.streamEvents()`, `flow.streamEvents()`, or chunks already in the `useChat` format. */
   | AsyncIterable<any>
   /** The result of `streamText()`. */
   | StreamTextLike;
@@ -481,8 +481,8 @@ class UIMessageChunks {
   /** The chunks for one piece of the source. Anything that is not from an agent passes unchanged. */
   next(piece: any): object[] {
     const event = typeof piece === 'string' ? { type: 'text', delta: piece } : piece;
-    // From a team: what each task writes is not the answer. That comes with `finish`.
-    if (typeof event?.taskId === 'number' && !/^tool_/.test(event.type)) return this.begin();
+    // From a team or a flow: what each task or step writes is not the answer. That comes with `finish`.
+    if ((typeof event?.taskId === 'number' || typeof event?.stepId === 'number') && !/^tool_/.test(event.type)) return this.begin();
     switch (event?.type) {
       case 'text':
         if (typeof event.delta !== 'string') break;

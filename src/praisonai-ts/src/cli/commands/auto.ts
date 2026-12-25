@@ -43,6 +43,7 @@ export async function execute(args: string[], options: AutoOptions): Promise<voi
     const autoAgents = createAutoAgents({
       llm: config.model,
       pattern: options.pattern as any,
+      ...(options.agents !== undefined && { maxAgents: Number(options.agents) }),
       verbose: options.verbose
     });
 

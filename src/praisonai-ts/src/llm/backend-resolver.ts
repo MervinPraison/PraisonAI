@@ -29,6 +29,9 @@ import { createProvider, hasProvider, OpenAIProvider } from './providers';
 import { importAISDK } from './providers/ai-sdk/import-ai';
 import { isLocalServerProvider, resolveLocalServer } from './local-server';
 import { resolveDefaultModel } from './default-model';
+import { parseModelString } from './model-string';
+
+export { parseModelString };
 
 export type BackendSource = 'ai-sdk' | 'native' | 'custom' | 'legacy';
 
@@ -100,30 +103,6 @@ export function getPreferredBackend(): 'ai-sdk' | 'native' | 'auto' {
   if (env === 'ai-sdk' || env === 'aisdk') return 'ai-sdk';
   if (env === 'native' || env === 'legacy') return 'native';
   return 'auto';
-}
-
-/**
- * Parse model string into provider and model ID
- */
-export function parseModelString(model: string): { providerId: string; modelId: string } {
-  if (model.includes('/')) {
-    const [providerId, ...rest] = model.split('/');
-    return { providerId: providerId.toLowerCase(), modelId: rest.join('/') };
-  }
-  
-  // Default to OpenAI for common model prefixes
-  if (model.startsWith('gpt-') || model.startsWith('o1') || model.startsWith('o3')) {
-    return { providerId: 'openai', modelId: model };
-  }
-  if (model.startsWith('claude-')) {
-    return { providerId: 'anthropic', modelId: model };
-  }
-  if (model.startsWith('gemini-')) {
-    return { providerId: 'google', modelId: model };
-  }
-  
-  // Default to OpenAI
-  return { providerId: 'openai', modelId: model };
 }
 
 /**

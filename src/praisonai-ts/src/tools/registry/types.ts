@@ -317,6 +317,8 @@ export class BudgetExceededError extends PraisonAIError {
   readonly totalCost: number | null;
   /** Legacy alias of `limit`. */
   readonly maxBudget: number | null;
+  /** The answer that was paid for with the call that reached the budget, if there was one. */
+  declare readonly partialText?: string;
 
   constructor(message: string, options?: BudgetExceededErrorOptions);
   /** Legacy cost-based form: `(agentName, totalCost, maxBudget)`. */

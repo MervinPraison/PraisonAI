@@ -35,6 +35,14 @@
  * is that id. For a separate one, choose a `sessionId` that does not start with
  * the name of a served agent and a colon.
  * 
+ * `POST /api/chat/stream` takes the same body and answers while the agent works,
+ * as server-sent events: `{"delta": "..."}` for each piece of the answer, or one
+ * `{"response": "..."}` for an answer that is only known at the end, then
+ * `{"done": true}`. `{"error": "..."}` ends an answer that failed.
+ * 
+ * `POST /api/teams/<name>/run` and `POST /api/flows/<name>/run` take
+ * `{"message": "..."}`. Every run stands alone.
+ * 
  * @example With Teams and Flows
  * ```typescript
  * const app = new AgentOS({
@@ -50,39 +58,32 @@
 import type { AgentOSProtocol } from './protocols';
 import type { AgentOSConfig } from './config';
 import { AGENTOS_BIND, DEFAULT_AGENTOS_CONFIG, mergeConfig } from './config';
-import { requireBindToken, tokenMatches } from '../utils/bind-guard';
-import { AgentSessions } from './agent-sessions';
+import { FOREIGN_PAGE, isFromForeignPage, requireBindToken, tokenMatches } from '../utils/bind-guard';
+import type { AgentSessions } from './agent-sessions';
+import { corsHeaders, HttpError, MAX_BODY_BYTES, sseEvent, streamResponse, toNodeHandler } from '../utils/web-server';
+import { separateRun } from '../workflows/loop-scope';
+import { linkAbortSignal } from '../utils/abort-link';
 import { nodeRequire } from '../utils/node-require';
 import { isMissingPackage, MissingPackageError, optionalImport } from '../utils/optional-import';
 
-type ServerPackages = { express: any; cors: any };
-
-/** For serve(): a bundler can include these. `cors` may be missing; the app then sets the headers itself. */
-async function importServerPackages(): Promise<ServerPackages> {
-    const [express, cors] = await Promise.all([
-        // @ts-ignore - optional dependency
-        optionalImport('express', () => import('express'), { neededBy: 'AgentOS' }),
-        // @ts-ignore - optional dependency
-        optionalImport('cors', () => import('cors')).catch(() => null),
-    ]);
-    return { express: express.default ?? express, cors: cors && (cors.default ?? cors) };
+/** For serve(): a bundler can include it. */
+async function importExpress(): Promise<any> {
+    // @ts-ignore - optional dependency
+    const express = await optionalImport('express', () => import('express'), { neededBy: 'AgentOS' });
+    return (express as any).default ?? express;
 }
 
 /** For getApp(), which is not async. */
-function loadServerPackages(): ServerPackages {
-    const load = nodeRequire();
-    let cors: any = null;
+function loadExpress(): any {
     try {
-        cors = load('cors');
-    } catch {
-        // Optional: the app sets the headers itself.
-    }
-    try {
-        return { express: load('express'), cors };
+        return nodeRequire()('express');
     } catch (error) {
         throw isMissingPackage(error, 'express') ? new MissingPackageError('express', { neededBy: 'AgentOS' }, error) : error;
     }
 }
+
+/** The origin of a page served on this machine. */
+const LOCAL_PAGE = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/;
 
 /** Longest accepted `session_id`. */
 const MAX_SESSION_ID_LENGTH = 512;
@@ -96,13 +97,14 @@ type Agent = {
 };
 
 type AgentTeam = {
+    name?: string;
     agents?: Agent[];
-    start: () => Promise<string[]>;
+    start: (...args: any[]) => Promise<any>;
 };
 
 type AgentFlow = {
     name?: string;
-    run: (input: any) => Promise<any>;
+    run: (input: any, options?: any) => Promise<any>;
 };
 
 /**
@@ -178,10 +180,13 @@ export class AgentOS implements AgentOSProtocol {
 
     /** Express app instance (lazy initialized) */
     private _app: any = null;
-    private _serverPackages?: ServerPackages;
+    private _express?: any;
+    /** Set only when the caller chose one. */
+    private readonly _timeoutSeconds?: number;
+    private readonly _corsChosen: boolean;
 
     /** One conversation per agent and session_id. */
-    private readonly _sessions: AgentSessions;
+    private _sessions?: Promise<AgentSessions>;
 
     /**
      * Create a new AgentOS instance.
@@ -201,7 +206,11 @@ export class AgentOS implements AgentOSProtocol {
             name: this.name,
             ...options.config,
         });
-        this._sessions = new AgentSessions(this.config.maxSessions);
+        this._timeoutSeconds = options.config?.timeout;
+        this._corsChosen = options.config?.corsOrigins !== undefined;
+        if (this.config.workers > 1) {
+            console.warn('AgentOS: `workers` is not supported. Run several processes behind a load balancer instead.');
+        }
     }
 
     /**
@@ -210,33 +219,27 @@ export class AgentOS implements AgentOSProtocol {
      * @returns Express app instance
      */
     private _createApp(): any {
-        const { express, cors } = this._serverPackages ??= loadServerPackages();
+        const express = this._express ??= loadExpress();
         const app = express();
 
-        // Parse JSON bodies
-        app.use(express.json());
-
-        // Add CORS middleware
-        if (cors) {
-            app.use(cors({
-                origin: this.config.corsOrigins,
+        app.use((req: any, res: any, next: any) => {
+            const { origin } = req.headers;
+            // Without a key, `*` would let every website its owner visits use the agents. That has to be asked for.
+            const closed = !this.config.apiKey && !this._corsChosen;
+            // Only for the server of serve(): in an app of your own, who may call is up to you.
+            if (closed && this._server && isFromForeignPage(req)) return res.status(403).json({ error: FOREIGN_PAGE });
+            if (closed && !LOCAL_PAGE.test(origin ?? '')) return next();
+            const headers = corsHeaders({
+                origin: closed ? origin : this.config.corsOrigins,
                 credentials: true,
                 methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-                allowedHeaders: ['Content-Type', 'Authorization'],
-            }));
-        } else {
-            // Manual CORS handling
-            app.use((req: any, res: any, next: any) => {
-                res.header('Access-Control-Allow-Origin', this.config.corsOrigins[0] || '*');
-                res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-                res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization');
-                res.header('Access-Control-Allow-Credentials', 'true');
-                if (req.method === 'OPTIONS') {
-                    return res.sendStatus(200);
-                }
-                next();
-            });
-        }
+                headers: ['Content-Type', 'Authorization', 'X-Auth-Token'],
+            }, origin);
+            if (closed) headers.Vary = 'Origin';
+            for (const [name, value] of Object.entries(headers)) res.setHeader(name, value);
+            if (req.method === 'OPTIONS') return res.sendStatus(204);
+            next();
+        });
 
         // Optional API key middleware (except /health)
         if (this.config.apiKey) {
@@ -261,8 +264,20 @@ export class AgentOS implements AgentOSProtocol {
             });
         }
 
+        app.use(express.json({ limit: MAX_BODY_BYTES }));
+
         // Register routes
         this._registerRoutes(app);
+
+        // What a route throws, and a body that is not JSON or too long.
+        app.use((error: any, _req: any, res: any, next: any) => {
+            if (res.headersSent) return next(error);
+            // A model provider's error has a status too, which is not about this request.
+            const own = error instanceof HttpError || error instanceof URIError || error?.expose;
+            const status = own ? Number(error.status) || 400 : 500;
+            if (status >= 500) console.error('AgentOS error:', error);
+            res.status(status).json({ error: error?.message || 'Internal server error' });
+        });
 
         return app;
     }
@@ -306,59 +321,45 @@ export class AgentOS implements AgentOSProtocol {
             });
         });
 
+        // Express 4 does not catch what an async route throws.
+        const route = (run: (req: any, res: any) => Promise<unknown>) =>
+            (req: any, res: any, next: any) => run(req, res).catch(next);
+
         // POST /api/chat - Chat with an agent
-        app.post(`${apiPrefix}/chat`, async (req: any, res: any) => {
-            try {
-                const { message, agent_name, session_id }: ChatRequest = req.body;
+        app.post(`${apiPrefix}/chat`, route(async (req, res) => {
+            const { agent, message, sessionId } = this._readChat(req.body);
+            const signal = this._deadline();
+            const response = await (await this._openSessions()).chat(agent, message, sessionId, signal).catch((error) => {
+                throw this._timedOut(signal) ?? error;
+            });
+            const result: ChatResponse = {
+                response: String(response),
+                agent_name: agent.name || 'unknown',
+                session_id: req.body.session_id,
+            };
+            res.json(result);
+        }));
 
-                if (!message) {
-                    return res.status(400).json({ error: 'Message is required' });
-                }
+        // POST /api/chat/stream - The same, as server-sent events
+        app.post(`${apiPrefix}/chat/stream`, route(async (req, res) => {
+            const chat = this._readChat(req.body);
+            await toNodeHandler(async () => streamResponse((gone) => this._chatFrames(chat, gone)))(req, res);
+        }));
 
-                const validSessionId = session_id === undefined || session_id === null
-                    || typeof session_id === 'string' || typeof session_id === 'number';
-                const sessionId = validSessionId ? String(session_id ?? '') : '';
-                if (!validSessionId || sessionId.length > MAX_SESSION_ID_LENGTH) {
-                    return res.status(400).json({
-                        error: `session_id must be a string of at most ${MAX_SESSION_ID_LENGTH} characters`,
-                    });
-                }
-
-                // Find the agent
-                let agent: Agent | undefined;
-
-                if (agent_name) {
-                    agent = this.agents.find(a => a.name === agent_name);
-                    if (!agent) {
-                        return res.status(404).json({ error: `Agent '${agent_name}' not found` });
-                    }
-                } else if (this.agents.length > 0) {
-                    agent = this.agents[0];
-                } else {
-                    return res.status(400).json({ error: 'No agents available' });
-                }
-
-                // Call the agent
-                const response = await this._sessions.chat(agent, message, sessionId || undefined);
-
-                const result: ChatResponse = {
-                    response: String(response),
-                    agent_name: agent.name || 'unknown',
-                    session_id,
-                };
-
-                res.json(result);
-            } catch (error: any) {
-                console.error('Chat error:', error);
-                res.status(500).json({ error: error.message || 'Internal server error' });
-            }
-        });
+        // GET /api/sessions/:id - What was said in a conversation
+        app.get(`${apiPrefix}/sessions/:sessionId`, route(async (req, res) => {
+            const agent = this._findAgent(req.query.agent_name);
+            const messages = await (await this._openSessions()).history(agent, String(req.params.sessionId));
+            if (!messages) throw new HttpError(404, `No session '${req.params.sessionId}'`);
+            const limit = Math.min(Math.max(Number(req.query.limit) || 100, 1), 500);
+            res.json({ session_id: req.params.sessionId, messages: messages.slice(-limit) });
+        }));
 
         // GET /api/teams - List teams
         app.get(`${apiPrefix}/teams`, (req: any, res: any) => {
             res.json({
                 teams: this.teams.map((team, i) => ({
-                    name: `team_${i}`,
+                    name: team.name || `team_${i}`,
                     agents: team.agents?.length || 0,
                 })),
             });
@@ -372,6 +373,108 @@ export class AgentOS implements AgentOSProtocol {
                 })),
             });
         });
+
+        // POST /api/teams/:name/run and /api/flows/:name/run
+        const find = <T extends { name?: string }>(kind: string, list: T[], name: string): T => {
+            const found = list.find((item, i) => (item.name || `${kind.toLowerCase()}_${i}`) === name);
+            if (!found) throw new HttpError(404, `${kind} '${name}' not found`);
+            return found;
+        };
+        app.post(`${apiPrefix}/teams/:name/run`, route(async (req, res) => {
+            const team = find('Team', this.teams, req.params.name);
+            const message = this._readMessage(req.body);
+            let result = '';
+            const { servedEvents } = await import('../agent/served-events');
+            for await (const event of servedEvents(team as any, message)) if (event.type === 'finish') result = event.text;
+            res.json({ team: req.params.name, result, session_id: req.body.session_id });
+        }));
+        app.post(`${apiPrefix}/flows/:name/run`, route(async (req, res) => {
+            const flow = find('Flow', this.flows, req.params.name);
+            const run = await flow.run(this._readMessage(req.body), separateRun({}));
+            const failed = run?.output === undefined && run?.results?.find((step: any) => step.status === 'failed');
+            if (failed) throw failed.error ?? new Error(`Step ${failed.stepName} failed`);
+            const output = run && typeof run === 'object' && 'output' in run ? run.output : run;
+            const result = typeof output === 'string' ? output : JSON.stringify(output) ?? '';
+            res.json({ flow: req.params.name, result, session_id: req.body.session_id });
+        }));
+
+        // The description of all of this, and a page that shows it.
+        app.get(this.config.openapiUrl, route(async (_req, res) => {
+            res.json((await import('./openapi')).describeApi(this.name, apiPrefix, Boolean(this.config.apiKey)));
+        }));
+        app.get(this.config.docsUrl, route(async (_req, res) => {
+            res.type('html').send((await import('./openapi')).docsPage(this.name, this.config.openapiUrl));
+        }));
+    }
+
+    private _readMessage(body: any): string {
+        const message = body?.message;
+        if (!message) throw new HttpError(400, 'Message is required');
+        if (typeof message !== 'string') throw new HttpError(400, 'message must be a string');
+        return message;
+    }
+
+    private _findAgent(name: unknown): Agent {
+        if (!name) {
+            if (this.agents.length === 0) throw new HttpError(400, 'No agents available');
+            return this.agents[0];
+        }
+        const agent = this.agents.find(a => a.name === name);
+        if (!agent) throw new HttpError(404, `Agent '${name}' not found`);
+        return agent;
+    }
+
+    private _readChat(body: ChatRequest): { agent: Agent; message: string; sessionId?: string } {
+        const message = this._readMessage(body);
+        const { session_id } = body;
+        const valid = session_id === undefined || session_id === null
+            || typeof session_id === 'string' || typeof session_id === 'number';
+        const sessionId = valid ? String(session_id ?? '') : '';
+        if (!valid || sessionId.length > MAX_SESSION_ID_LENGTH) {
+            throw new HttpError(400, `session_id must be a string of at most ${MAX_SESSION_ID_LENGTH} characters`);
+        }
+        return { agent: this._findAgent(body.agent_name), message, sessionId: sessionId || undefined };
+    }
+
+    /** A signal for the end of `config.timeout`. */
+    private _deadline(): AbortSignal | undefined {
+        return this._timeoutSeconds ? AbortSignal.timeout(this._timeoutSeconds * 1000) : undefined;
+    }
+
+    private _openSessions(): Promise<AgentSessions> {
+        return (this._sessions ??= import('./agent-sessions').then((m) => new m.AgentSessions(this.config.maxSessions)));
+    }
+
+    private _timedOut(deadline: AbortSignal | undefined): HttpError | undefined {
+        return deadline?.aborted ? new HttpError(504, `No answer within ${this._timeoutSeconds} seconds`) : undefined;
+    }
+
+    /** The events of one answer. A client that leaves, or the deadline, stops the agent. */
+    private async *_chatFrames(
+        { agent, message, sessionId }: { agent: Agent; message: string; sessionId?: string },
+        gone: AbortSignal,
+    ): AsyncGenerator<string, void> {
+        const deadline = this._deadline();
+        const link = linkAbortSignal(gone, deadline);
+        try {
+            let streamed = false;
+            for await (const event of (await this._openSessions()).stream(agent, message, { sessionId, signal: link.signal })) {
+                if (event.type === 'text') {
+                    streamed = true;
+                    yield sseEvent({ delta: event.delta });
+                } else if (event.type === 'finish' && event.rest) {
+                    yield sseEvent(streamed ? { delta: event.rest } : { response: event.rest });
+                }
+            }
+            yield sseEvent({ done: true });
+        } catch (error: any) {
+            if (gone.aborted) return;
+            const problem = this._timedOut(deadline) ?? error;
+            console.error('Chat error:', problem);
+            yield sseEvent({ error: problem?.message || 'Internal server error' });
+        } finally {
+            link.unlink();
+        }
     }
 
     /**
@@ -398,16 +501,22 @@ export class AgentOS implements AgentOSProtocol {
         reload?: boolean;
     } = {}): Promise<void> {
         const host = options.host || this.config.host;
-        const port = options.port || this.config.port;
+        const port = options.port ?? this.config.port;
         // Re-check here: serve({ host }) can differ from the constructor's host.
         requireBindToken(host, this.config.apiKey, AGENTOS_BIND);
 
-        if (!this._app) this._serverPackages ??= await importServerPackages();
+        if (options.reload ?? this.config.reload) {
+            console.warn('AgentOS: `reload` is not supported. Run your script with `node --watch` instead.');
+        }
+        if (!this._app) this._express ??= await importExpress();
         const app = this.getApp();
 
         return new Promise((resolve, reject) => {
             try {
-                this._server = app.listen(port, host, () => {
+                this._server = app.listen(port, host, (error?: Error) => {
+                    // Express 5 reports a port in use here, and not as an event.
+                    if (error) return reject(error);
+                    const port = this._server.address()?.port;
                     console.log(`🚀 AgentOS "${this.name}" running at http://${host}:${port}`);
                     console.log(`   Agents: ${this.agents.length}`);
                     console.log(`   Teams: ${this.teams.length}`);
@@ -437,6 +546,10 @@ export class AgentOS implements AgentOSProtocol {
                     this._server = null;
                     resolve();
                 });
+                // Answers under way may finish; connections that only wait must not hold up the stop.
+                this._server.closeIdleConnections?.();
+                // Nor may the others wait for a next request after their answer.
+                this._server.keepAliveTimeout = 1;
             });
         }
     }

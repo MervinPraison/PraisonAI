@@ -7,14 +7,31 @@
  * checked again. `ALLOW_LOCAL_CRAWL=true` lifts the address check, for example
  * to index a server on your own machine or network.
  *
- * Node only: load it lazily from code that a browser bundle can reach.
+ * Works on Node only, and loads Node's modules on first use, so that a web app
+ * that holds the Agent can still be built.
  */
-import * as dns from 'dns';
-import * as http from 'http';
-import * as https from 'https';
-import * as net from 'net';
-import { promisify } from 'util';
-import * as zlib from 'zlib';
+import type * as Dns from 'dns';
+import type * as Http from 'http';
+import type * as Https from 'https';
+import type * as Net from 'net';
+import type * as Zlib from 'zlib';
+import { nodeBuiltin } from './node-builtin';
+
+let dns: typeof Dns;
+let http: typeof Http;
+let https: typeof Https;
+let net: typeof Net;
+let zlib: typeof Zlib;
+let ready: Promise<void> | undefined;
+
+/** Load what the checks need. {@link isBlockedAddress} can be called after it; the fetch functions wait for it themselves. */
+export function loadUrlSafety(): Promise<void> {
+  return ready ??= (async () => {
+    [dns, http, https, net, zlib] = await Promise.all([
+      nodeBuiltin('dns'), nodeBuiltin('http'), nodeBuiltin('https'), nodeBuiltin('net'), nodeBuiltin('zlib'),
+    ]);
+  })();
+}
 
 const MAX_REDIRECTS = 5;
 const IDLE_TIMEOUT_MS = 60_000;
@@ -36,9 +53,9 @@ const NON_PUBLIC: ReadonlyArray<[string, number]> = [
   ['3fff::', 20], ['5f00::', 16], ['fc00::', 7], ['fe80::', 9], ['ff00::', 8],
 ];
 
-let blockList: net.BlockList | undefined;
+let blockList: Net.BlockList | undefined;
 
-function nonPublic(): net.BlockList {
+function nonPublic(): Net.BlockList {
   if (!blockList) {
     blockList = new net.BlockList();
     for (const [address, prefix] of NON_PUBLIC) {
@@ -84,7 +101,7 @@ function refuse(host: string): UnsafeURLError {
 }
 
 /** `dns.lookup` that fails when any resolved address is non-public, so only a checked one is dialled. */
-const checkedLookup = ((hostname: string, options: dns.LookupOptions, callback: (...args: any[]) => void) => {
+const checkedLookup = ((hostname: string, options: Dns.LookupOptions, callback: (...args: any[]) => void) => {
   dns.lookup(hostname, { ...options, all: true }, (error, addresses) => {
     if (error) return callback(error);
     if (addresses.length === 0 || (!localAllowed() && addresses.some((a) => isBlockedAddress(a.address)))) {
@@ -92,7 +109,7 @@ const checkedLookup = ((hostname: string, options: dns.LookupOptions, callback: 
     }
     return options.all ? callback(null, addresses) : callback(null, addresses[0].address, addresses[0].family);
   });
-}) as net.LookupFunction;
+}) as Net.LookupFunction;
 
 function parseUrl(url: string, base?: URL): URL {
   let parsed: URL;
@@ -111,12 +128,19 @@ function parseUrl(url: string, base?: URL): URL {
   return parsed;
 }
 
-function request(url: URL): Promise<http.IncomingMessage> {
+export interface SafeFetchOptions {
+  signal?: AbortSignal;
+  /** Fail when the body, packed or unpacked, is larger than this. */
+  maxBytes?: number;
+}
+
+function request(url: URL, signal?: AbortSignal): Promise<Http.IncomingMessage> {
   return new Promise((resolve, reject) => {
     const client = url.protocol === 'https:' ? https : http;
     const req = client.get(url, {
       lookup: checkedLookup,
       agent: false,
+      signal,
       headers: { accept: '*/*', 'accept-encoding': 'gzip, deflate, br', 'user-agent': 'praisonai' },
     }, resolve);
     req.setTimeout(IDLE_TIMEOUT_MS, () => req.destroy(new Error(`Timed out loading ${url.href}`)));
@@ -124,24 +148,33 @@ function request(url: URL): Promise<http.IncomingMessage> {
   });
 }
 
-async function readText(response: http.IncomingMessage): Promise<string> {
+async function readBody(response: Http.IncomingMessage, maxBytes?: number): Promise<Buffer> {
   const chunks: Buffer[] = [];
-  for await (const chunk of response) chunks.push(chunk as Buffer);
+  let size = 0;
+  for await (const chunk of response) {
+    chunks.push(chunk as Buffer);
+    size += (chunk as Buffer).length;
+    if (maxBytes && size > maxBytes) throw new Error(`The page is larger than ${maxBytes} bytes`);
+  }
   const body = Buffer.concat(chunks);
-  if (body.length === 0) return '';
+  if (body.length === 0) return body;
   // Listed in the order they were applied, so the last one comes off first.
   const encodings = String(response.headers['content-encoding'] ?? '').toLowerCase().split(',').map((name) => name.trim());
   let data: Buffer = body;
-  for (const encoding of encodings.reverse()) data = await unpack(data, encoding);
-  return new TextDecoder().decode(data);
+  for (const encoding of encodings.reverse()) data = await unpack(data, encoding, maxBytes);
+  return data;
 }
 
-async function unpack(data: Buffer, encoding: string): Promise<Buffer> {
+type Unpack = (data: Buffer, options: Zlib.ZlibOptions, done: (error: Error | null, result: Buffer) => void) => void;
+
+async function unpack(data: Buffer, encoding: string, maxOutputLength?: number): Promise<Buffer> {
+  const options = maxOutputLength ? { maxOutputLength } : {};
   // Some servers send `deflate` without its zlib header.
-  if (encoding === 'deflate' && (data[0] & 15) !== 8) return promisify(zlib.inflateRaw)(data);
-  if (encoding === 'gzip' || encoding === 'x-gzip' || encoding === 'deflate') return promisify(zlib.unzip)(data);
-  if (encoding === 'br') return promisify(zlib.brotliDecompress)(data);
-  return data;
+  const unpacker = (encoding === 'deflate' && (data[0] & 15) !== 8 ? zlib.inflateRaw
+    : encoding === 'gzip' || encoding === 'x-gzip' || encoding === 'deflate' ? zlib.unzip
+    : encoding === 'br' ? zlib.brotliDecompress : undefined) as Unpack | undefined;
+  if (!unpacker) return data;
+  return new Promise((resolve, reject) => unpacker(data, options, (error, result) => (error ? reject(error) : resolve(result))));
 }
 
 export interface SafeFetchResult {
@@ -149,22 +182,30 @@ export interface SafeFetchResult {
   contentType: string;
   /** Empty when `status` is not 2xx: the body of an error is not read. */
   text: string;
+  /** Where the text came from, after redirects. */
+  url: string;
 }
 
 /** GET an untrusted URL and read it as text. Throws {@link UnsafeURLError} when it may not be loaded. */
-export async function safeFetchText(url: string): Promise<SafeFetchResult> {
+export async function safeFetchText(url: string, options: SafeFetchOptions = {}): Promise<SafeFetchResult> {
+  const { body, ...result } = await safeFetch(url, options);
+  return { ...result, text: new TextDecoder().decode(body) };
+}
+
+/** Like {@link safeFetchText}, for content that may not be text: the bytes as they were sent, unpacked. */
+export async function safeFetch(
+  url: string, options: SafeFetchOptions = {},
+): Promise<Omit<SafeFetchResult, 'text'> & { body: Buffer }> {
+  await loadUrlSafety();
   let current = parseUrl(url);
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-    const response = await request(current);
+    const response = await request(current, options.signal);
     const status = response.statusCode ?? 0;
+    const contentType = response.headers['content-type'] ?? '';
     const location = response.headers.location;
-    if (status >= 200 && status < 300) {
-      return { status, contentType: response.headers['content-type'] ?? '', text: await readText(response) };
-    }
+    if (status >= 200 && status < 300) return { status, contentType, body: await readBody(response, options.maxBytes), url: current.href };
     response.destroy();
-    if (![301, 302, 303, 307, 308].includes(status) || !location) {
-      return { status, contentType: response.headers['content-type'] ?? '', text: '' };
-    }
+    if (![301, 302, 303, 307, 308].includes(status) || !location) return { status, contentType, body: Buffer.alloc(0), url: current.href };
     current = parseUrl(location, current);
   }
   throw new UnsafeURLError(`Too many redirects: ${url}`);

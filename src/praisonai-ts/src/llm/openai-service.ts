@@ -3,7 +3,7 @@ import { Logger } from '../utils/logger';
 import { logErrorOnce } from '../utils/log-once';
 import { setHidden } from '../utils/hidden';
 import { checkModelRequest } from '../model-harness/guard';
-import { cancelledOr, readUntilFinished, tokenLimitError } from './answer-outcome';
+import { cancelledOr, readUntilFinished, refusedError, spokenText, tokenLimitError } from './answer-outcome';
 import { OpenAIFetchClient, type ChatClient } from './openai-fetch';
 import { createChat } from './chat-request';
 import { activeTracer } from '../trace/active';
@@ -29,6 +29,8 @@ export interface LLMResponse {
     }>;
     /** The provider's finish reason. `length` means `content` was cut at the token limit. */
     finishReason?: string;
+    /** The tokens of this call, when the server reports them. */
+    usage?: unknown;
 }
 
 // Using OpenAI's types for compatibility
@@ -334,8 +336,10 @@ export class OpenAIService {
         return this.client;
     }
 
-    private reportUsage(usage: unknown): void {
-        if (usage && this.options.onUsage) this.options.onUsage(usage);
+    private reportUsage(usage: unknown, onUsage?: (usage: unknown) => void): void {
+        if (!usage) return;
+        onUsage?.(usage);
+        this.options.onUsage?.(usage);
     }
 
     private reportFinish(finishReason: string | null | undefined, onFinish = this.options.onFinish): void {
@@ -349,7 +353,8 @@ export class OpenAIService {
         stream: AsyncIterable<any>,
         onChoice: (choice: any) => void,
         signal?: AbortSignal,
-        onFinish?: (finishReason: string) => void
+        onFinish?: (finishReason: string) => void,
+        onUsage?: (usage: unknown) => void
     ): Promise<void> {
         // A server may repeat the usage as it grows: the last one is the call's.
         let usage: unknown;
@@ -358,8 +363,8 @@ export class OpenAIService {
             const choice = chunk.choices?.[0];
             if (choice?.finish_reason) this.reportFinish(choice.finish_reason, onFinish);
             if (choice) onChoice(choice);
-            return { text: choice?.delta?.content, finished: choice?.finish_reason };
-        }, signal, () => this.reportUsage(usage));
+            return { text: spokenText(choice?.delta), finished: choice?.finish_reason };
+        }, signal, () => this.reportUsage(usage, onUsage));
     }
 
     private uncountedWarned = false;
@@ -434,9 +439,10 @@ export class OpenAIService {
                 return 'The model wants to use tools. Please use generateChat or chatCompletion instead.';
             }
             
-            const response = message.content;
+            const response = spokenText(message);
             if (!response) {
                 if (finishReason === 'length') throw tokenLimitError();
+                if (finishReason === 'content_filter') throw refusedError();
                 throw new Error('No content in response from OpenAI');
             }
 
@@ -489,9 +495,10 @@ export class OpenAIService {
 
             await Logger.stopSpinner(true);
             const result: LLMResponse = {
-                content: response.content || '',
+                content: spokenText(response),
                 role: response.role,
-                ...(finishReason ? { finishReason } : {})
+                ...(finishReason ? { finishReason } : {}),
+                ...(completion.usage ? { usage: completion.usage } : {})
             };
             
             // Add tool calls if they exist
@@ -554,7 +561,7 @@ export class OpenAIService {
                 const completion = await createChat(client, { ...requestParams, stream: false }, { signal, maxRetries: this.options.maxRetries });
                 this.reportFinish(completion.choices[0]?.finish_reason);
                 const msg = completion.choices[0]?.message;
-                if (msg?.content) onToken(msg.content);
+                if (spokenText(msg)) onToken(spokenText(msg));
                 if (msg?.tool_calls && onToolCall) {
                     for (const tc of msg.tool_calls) onToolCall(tc);
                 }
@@ -566,8 +573,8 @@ export class OpenAIService {
             
             await this.readStream(stream, ({ delta }) => {
                 // Handle content tokens
-                if (delta?.content) {
-                    const token = delta.content;
+                const token = spokenText(delta);
+                if (token) {
                     fullResponse += token;
                     onToken(token);
                 }
@@ -614,7 +621,8 @@ export class OpenAIService {
         temperature: number = 0.7,
         onToken: (token: string) => void,
         signal?: AbortSignal,
-        onFinish?: (finishReason: string) => void
+        onFinish?: (finishReason: string) => void,
+        onUsage?: (usage: unknown) => void
     ): Promise<string> {
         await Logger.debug('Starting chat stream with messages...', {
             model: this.model,
@@ -637,10 +645,10 @@ export class OpenAIService {
                 if (!isUnverifiedStreamError(streamError)) throw streamError;
                 await warnUnverifiedStreamFallback(this.model, this.unverifiedStreamWarned);
                 const completion = await createChat(client, { ...requestParams, stream: false }, { signal, maxRetries: this.options.maxRetries });
-                this.reportUsage(completion.usage);
+                this.reportUsage(completion.usage, onUsage);
                 const finishReason = completion.choices[0]?.finish_reason;
                 this.reportFinish(finishReason, onFinish);
-                const content = completion.choices[0]?.message?.content || '';
+                const content = spokenText(completion.choices[0]?.message);
                 if (content) onToken(content);
                 else if (finishReason === 'length') throw tokenLimitError();
                 return content;
@@ -651,12 +659,12 @@ export class OpenAIService {
 
             await this.readStream(stream, ({ delta, finish_reason }) => {
                 finishReason = finish_reason ?? finishReason;
-                if (delta?.content) {
-                    const token = delta.content;
+                const token = spokenText(delta);
+                if (token) {
                     fullResponse += token;
                     onToken(token);
                 }
-            }, signal, onFinish);
+            }, signal, onFinish, onUsage);
 
             if (!fullResponse && finishReason === 'length') throw tokenLimitError();
 
@@ -716,18 +724,20 @@ export class OpenAIService {
                 const finishReason = completion.choices[0]?.finish_reason;
                 this.reportFinish(finishReason);
                 const msg = completion.choices[0]?.message;
-                const content = msg?.content || '';
+                const content = spokenText(msg);
                 if (content && onToken) onToken(content);
                 return {
                     content,
                     role: msg?.role || 'assistant',
                     ...(finishReason ? { finishReason } : {}),
+                    ...(completion.usage ? { usage: completion.usage } : {}),
                     ...(msg?.tool_calls && msg.tool_calls.length > 0 ? { tool_calls: msg.tool_calls } : {})
                 };
             }
 
             let fullResponse = '';
             let finishReason: string | undefined;
+            let usage: unknown;
             const toolCalls = new ToolCallCollector();
 
             await this.readStream(stream, ({ delta, finish_reason }) => {
@@ -735,19 +745,20 @@ export class OpenAIService {
                 if (!delta) return;
 
                 // Stream text deltas as they arrive.
-                if (delta.content) {
-                    const token = delta.content;
+                const token = spokenText(delta);
+                if (token) {
                     fullResponse += token;
                     if (onToken) onToken(token);
                 }
 
                 for (const piece of delta.tool_calls ?? []) toolCalls.add(piece);
-            }, signal);
+            }, signal, undefined, (used) => { usage = used; });
 
             const result: LLMResponse = {
                 content: fullResponse,
                 role: 'assistant',
-                ...(finishReason ? { finishReason } : {})
+                ...(finishReason ? { finishReason } : {}),
+                ...(usage ? { usage } : {})
             };
             const collected = toolCalls.list();
             if (collected.length > 0) {
@@ -798,7 +809,7 @@ export class OpenAIService {
             this.reportFinish(finishReason);
             const message = completion.choices[0].message;
             const response: LLMResponse = {
-                content: message.content || '',
+                content: spokenText(message),
                 role: message.role,
                 ...(finishReason ? { finishReason } : {})
             };

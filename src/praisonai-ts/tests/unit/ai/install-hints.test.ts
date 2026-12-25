@@ -23,11 +23,12 @@ describe('install hints', () => {
   });
 
   it('AudioAgent', async () => {
-    // gpt-audio-1.5, the default, speaks without the AI SDK.
-    const speak = (provider: string) => messageOf(new AudioAgent({ provider: provider as any, model: 'tts-1' }).speak('hi'));
+    // OpenAI needs no AI SDK.
+    const speak = (provider: string) => messageOf(new AudioAgent({ provider: provider as any }).speak('hi'));
     const transcribe = (provider: string) => messageOf(new AudioAgent({ provider: provider as any }).transcribe(Buffer.from('x')));
-    expect(await speak('openai')).toContain('Install it with: npm install ai @ai-sdk/openai');
-    expect(await transcribe('openai')).toContain('Install it with: npm install ai @ai-sdk/openai');
+    expect(await speak('deepgram')).toContain('Install it with: npm install ai @ai-sdk/deepgram');
+    expect(await transcribe('groq')).toContain('Install it with: npm install ai @ai-sdk/groq');
+    expect(await transcribe('not-a-provider')).not.toContain('npm install');
   });
 
   it('llm validate offers no command for a package that is not on npm', async () => {

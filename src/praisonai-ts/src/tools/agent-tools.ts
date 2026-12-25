@@ -4,6 +4,7 @@
  */
 import { checkArguments } from '../schema/check-arguments';
 import { toToolParameters } from '../schema/to-json-schema';
+import { isToolCallResult, toolCallOutput } from '../mcp/result';
 import { describeFunction } from './from-function';
 
 /** One entry of an Agent's `tools`: a function, a tool object, or a named set of tool objects. */
@@ -11,6 +12,9 @@ export type AgentTool = ((...args: any[]) => any) | object;
 
 /** An Agent's `tools`: a list, or a named set as the AI SDK and `createMCP()` give it. */
 export type AgentTools = AgentTool[] | Record<string, object>;
+
+/** Tools of enabled plugins, offered to every agent made while they are here. */
+export const pluginTools: Array<{ name: string; description?: string; parameters?: any; execute: (args: any) => Promise<unknown> }> = [];
 
 export interface NormalizedTool {
   name: string;
@@ -68,6 +72,10 @@ function namedSet(tools: Record<string, any>): NormalizedTool[] | undefined {
 function normalizeTool(tool: Record<string, any>, place: string, key?: string): NormalizedTool {
   const name: string | undefined = key ?? (tool.name || tool.function?.name);
   if (!isExecutable(tool)) {
+    // The list a server gave: it says what the tool takes, and nothing here could call it.
+    if (name && isObject(tool.inputSchema) && tool.type === undefined && !tool.function) {
+      throw new TypeError(`${place} only describes the tool "${name}": it has no execute(). For an MCP client, pass \`await client.getToolsAsAISDK()\` instead of \`listTools()\`.`);
+    }
     // Already a definition: OpenAI's, a flat one, or a tool the provider runs itself.
     if (name || typeof tool.type === 'string') return { name: name ?? tool.type, definition: tool };
     throw notATool(tool, place);
@@ -98,11 +106,15 @@ function normalizeTool(tool: Record<string, any>, place: string, key?: string): 
         parameters: toToolParameters(schema, `Tool '${name}'`),
       },
     },
-    run: async (args, context) => tool[execute](
-      await checkArguments(schema, args, name),
-      // AI SDK tools read `{ toolCallId, messages, abortSignal }` from it.
-      tool.inputSchema ? { messages: [], ...context } : context,
-    ),
+    run: async (args, context) => {
+      const result = await tool[execute](
+        await checkArguments(schema, args, name),
+        // AI SDK tools read `{ toolCallId, messages, abortSignal }` from it.
+        tool.inputSchema ? { messages: [], ...context } : context,
+      );
+      // Tools of `createMCP()` and `@ai-sdk/mcp` give the answer as MCP sends it.
+      return tool.inputSchema && isToolCallResult(result) ? toolCallOutput(name, result) : result;
+    },
     tool,
   };
 }

@@ -1,4 +1,4 @@
-import { tokenLimitError } from '../llm/answer-outcome';
+import { refusedError, tokenLimitError } from '../llm/answer-outcome';
 import type { StopReason } from './simple';
 
 /**
@@ -11,7 +11,10 @@ export function stopReasonFor(finishReason: string | undefined, text: string): S
     if (!text) throw tokenLimitError();
     return 'length_truncated';
   }
-  if (finishReason === 'content_filter') return 'content_filtered';
+  if (finishReason === 'content_filter') {
+    if (!text) throw refusedError();
+    return 'content_filtered';
+  }
   if (finishReason === 'error') {
     if (!text) throw new Error('The model stopped with an error before answering.');
     return 'error';

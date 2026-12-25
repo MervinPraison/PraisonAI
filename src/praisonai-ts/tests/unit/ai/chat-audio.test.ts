@@ -149,7 +149,7 @@ describe('every way to speak', () => {
 
   it.each<[string, () => Promise<Uint8Array | ArrayBuffer>]>([
     ['generateSpeech', async () => (await generateSpeech({ model: 'openai/gpt-audio-1.5', text: 'hello there', voice: 'nova' })).audio],
-    ['OpenAIVoiceProvider', () => new OpenAIVoiceProvider({ apiKey: 'test-key' }).speak('hello there', { voice: 'nova' })],
+    ['OpenAIVoiceProvider', () => new OpenAIVoiceProvider({ apiKey: 'test-key', model: 'gpt-audio-1.5' }).speak('hello there', { voice: 'nova' })],
     ['AudioAgent', async () => (await new AudioAgent({ model: 'gpt-audio-1.5', voice: 'nova' }).speak('hello there')).audio],
     ['voice speak', () => cli('gpt-audio-1.5')],
   ])('%s returns the bytes of the chat model', async (_name, speak) => {
@@ -164,6 +164,7 @@ describe('every way to speak', () => {
   it.each<[string, () => Promise<unknown>]>([
     ['AudioAgent', () => new AudioAgent().speak('hello there')],
     ['generateSpeech', () => generateSpeech({ model: 'openai/', text: 'hello there' })],
+    ['OpenAIVoiceProvider', () => new OpenAIVoiceProvider({ apiKey: 'test-key' }).speak('hello there')],
     ['voice speak', () => cli()],
   ])('%s keeps /audio/speech and tts-1 on another server', async (_name, speak) => {
     await speak();

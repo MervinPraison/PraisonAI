@@ -207,7 +207,7 @@ async function testCommand(args: string[], options: LLMOptions, outputFormat: st
       groq: 'openai/gpt-oss-20b',
       mistral: 'mistral-small-latest',
       cohere: 'command-a-03-2025',
-      deepseek: 'deepseek-chat',
+      deepseek: 'deepseek-flash',
     };
 
     const modelId = options.model || testModels[providerId] || 'default';
@@ -352,9 +352,9 @@ async function validateCommand(args: string[], options: LLMOptions, outputFormat
         await pretty.success('All checks passed!');
       } else {
         await pretty.warn('Some checks failed. Fix the issues above.');
-        process.exit(LLM_EXIT_CODES.GENERAL_ERROR);
       }
     }
+    if (!allPassed) process.exitCode = LLM_EXIT_CODES.GENERAL_ERROR;
   } catch (error) {
     handleError(error, outputFormat, `Failed to validate provider '${providerId}'`);
   }
@@ -471,14 +471,14 @@ async function modelsCommand(args: string[], options: LLMOptions, outputFormat: 
 
     // Common models per provider (not exhaustive)
     const commonModels: Record<string, string[]> = {
-      openai: ['gpt-6-luna', 'gpt-6-sol', 'gpt-4-turbo', 'gpt-3.5-turbo', 'o1', 'o1-mini'],
+      openai: ['gpt-6-luna', 'gpt-6-sol', 'gpt-6.1-terra'],
       anthropic: ['claude-sonnet-5-5', 'claude-haiku-4-5-20251001', 'claude-opus-5-5'],
       google: ['gemini-3.8-flash', 'gemini-3.5-flash-lite'],
       groq: ['openai/gpt-oss-120b', 'openai/gpt-oss-20b'],
       mistral: ['mistral-large-latest', 'mistral-small-latest', 'codestral-latest'],
       cohere: ['command-a-03-2025', 'command-r-plus-08-2024', 'command-r-08-2024'],
-      deepseek: ['deepseek-chat', 'deepseek-coder'],
-      xai: ['grok-2', 'grok-2-mini'],
+      deepseek: ['deepseek-flash', 'deepseek-v4-pro'],
+      xai: ['grok-4.7', 'grok-4.6'],
     };
 
     const providers = listSupportedProviders();

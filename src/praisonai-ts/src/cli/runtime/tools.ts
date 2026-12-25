@@ -52,6 +52,14 @@ export async function loadTools(list: string | undefined): Promise<Array<Praison
       tools.push(await loadSource(known ? known.source : path.resolve(name)));
       continue;
     }
+    if (name.startsWith('schedule_')) {
+      const { scheduleTools } = await import('../../scheduler/tools');
+      const tool = Object.values(scheduleTools()).find((candidate) => candidate.name === name);
+      if (tool) {
+        tools.push(tool as never);
+        continue;
+      }
+    }
     const { registerBuiltinTools } = await import('../../tools/tools');
     const { getToolsRegistry } = await import('../../tools/registry/registry');
     registerBuiltinTools();

@@ -17,12 +17,17 @@
     },
     {
       "file": "src/praisonai-ts/src/agent/simple.ts",
-      "option": "knowledge",
+      "option": "memory",
       "surface": "Agent"
     },
     {
-      "file": "src/praisonai-ts/src/agent/simple.ts",
-      "option": "memory",
+      "file": "src/praisonai-ts/src/agent/features/planner-credentials.ts",
+      "option": "planning",
+      "surface": "Agent"
+    },
+    {
+      "file": "src/praisonai-ts/src/agent/features/model-settings.ts",
+      "option": "reasoningEffort",
       "surface": "Agent"
     },
     {
@@ -31,8 +36,43 @@
       "surface": "Agent"
     },
     {
+      "file": "src/praisonai-ts/src/llm/openai-settings.ts",
+      "option": "reasoningEffort",
+      "surface": "Agent"
+    },
+    {
+      "file": "src/praisonai-ts/src/llm/openai-settings.ts",
+      "option": "reasoningEffort",
+      "surface": "Agent"
+    },
+    {
+      "file": "src/praisonai-ts/src/llm/providers/reasoning.ts",
+      "option": "reasoningEffort",
+      "surface": "Agent"
+    },
+    {
+      "file": "src/praisonai-ts/src/llm/providers/reasoning.ts",
+      "option": "reasoningEffort",
+      "surface": "Agent"
+    },
+    {
+      "file": "src/praisonai-ts/src/llm/providers/reasoning.ts",
+      "option": "reasoningEffort",
+      "surface": "Agent"
+    },
+    {
+      "file": "src/praisonai-ts/src/llm/providers/reasoning.ts",
+      "option": "reasoningEffort",
+      "surface": "Agent"
+    },
+    {
       "file": "src/praisonai-ts/src/agent/simple.ts",
       "option": "web",
+      "surface": "Agent"
+    },
+    {
+      "file": "src/praisonai-ts/src/agent/simple.ts",
+      "option": "web.fetch",
       "surface": "Agent"
     },
     {
@@ -76,13 +116,18 @@
       "surface": "ChromaMemory"
     },
     {
-      "file": "src/praisonai-ts/src/agent/video.ts",
-      "option": "video.transcribeAudio",
-      "surface": "VideoAgent"
+      "file": "src/praisonai-ts/src/llm/index.ts",
+      "option": "fallbackModels",
+      "surface": "LLM"
+    },
+    {
+      "file": "src/praisonai-ts/src/rag/pipeline.ts",
+      "option": "retrievalStrategy",
+      "surface": "RAG"
     },
     {
       "file": "src/praisonai-ts/src/agent/vision.ts",
-      "option": "vision.detail",
+      "option": "vision.maxImageSize",
       "surface": "VisionAgent"
     }
   ],

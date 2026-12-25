@@ -4,6 +4,7 @@
  * model server receives.
  */
 import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
+import { startChroma } from '../../helpers/vector-servers';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -54,6 +55,32 @@ describe('memory', () => {
     for (let day = 0; day < 12; day++) await agent({ memory }).chat('What is my dog called?');
     expect(system()).toContain('- (user) My dog is called Rex');
     expect(system()).not.toContain('What is my dog called?');
+  });
+
+  it.each(['memory', 'chroma'])('embeds the prompt once for knowledge, for %s and to save it', async (kind) => {
+    const asked: string[] = [];
+    let fail = true;
+    const embeddingProvider = {
+      async embed(text: string) {
+        if (fail) { fail = false; throw new Error('busy'); }
+        asked.push(text);
+        return [1, text.length];
+      },
+      async embedBatch(texts: string[]) { return texts.map((text) => [1, text.length]); },
+    };
+    const chroma = await startChroma();
+    try {
+      const memory = kind === 'memory' ? { embeddingProvider }
+        : { backend: 'chroma', userId: 'u1', embeddingProvider, config: { path: chroma.url } };
+      const one = agent({ memory, knowledge: { sources: ['Refunds take 5 days.'], embeddingProvider } });
+      await one.chat('Hello.');
+      asked.length = 0;
+      await one.chat('Who are you?');
+      expect(asked).toEqual(['Who are you?']); // the answer was "Noted." before
+      expect(system()).toContain('Hello.');
+    } finally {
+      await chroma.close();
+    }
   });
 
   it.each(['team', 'task'])('a %s does not send the long answers of earlier tasks again in full', async (owner) => {

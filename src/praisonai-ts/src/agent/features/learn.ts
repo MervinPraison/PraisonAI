@@ -8,6 +8,7 @@
  * `src/memory/learn` in a later port stream; until it exists the Agent keeps
  * a precise parity notice so the setting never vanishes silently.
  */
+import { warnUnknownFields } from '../../utils/parity-notice';
 
 export type LearnMode = 'disabled' | 'agentic' | 'propose';
 export type LearnScope = 'private' | 'shared' | 'global';
@@ -76,6 +77,10 @@ export function resolveLearnConfig(
     return undefined;
   }
 
+  warnUnknownFields('learn', raw, [
+    'persona', 'insights', 'thread', 'patterns', 'decisions', 'feedback', 'improvements', 'nudgeInterval', 'nudgeMinToolIters',
+    'proposeSkills', 'mode', 'scope', 'backend', 'dbUrl', 'storePath', 'maxEntries', 'retentionDays', 'llm',
+  ]);
   const modeRaw = (str(raw, 'mode', 'mode') ?? 'disabled').toLowerCase();
   if (!LEARN_MODES.has(modeRaw)) throw new Error(`Invalid learn mode "${modeRaw}". Valid modes: disabled, agentic, propose`);
   return {

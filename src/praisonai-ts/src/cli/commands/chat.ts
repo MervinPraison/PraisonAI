@@ -3,19 +3,18 @@
  */
 
 import { resolveBackend } from '../../llm/backend-resolver';
-import { randomUUID } from '../../utils/uuid';
-import { openStore } from '../runtime/local-store';
+import { openExtras, type AgentExtras, type ExtrasOptions } from '../runtime/agent-extras';
+import { openConversation, type Turn } from '../runtime/conversation';
 import { resolveConfig } from '../config/resolve';
 import { printSuccess, printError, outputJson, formatSuccess, formatError } from '../output/json';
 import * as pretty from '../output/pretty';
 import { EXIT_CODES } from '../spec/cli-spec';
 import { ERROR_CODES, normalizeError } from '../output/errors';
 
-export interface ChatOptions {
+export interface ChatOptions extends ExtrasOptions {
   model?: string;
   stream?: boolean;
   session?: string;
-  db?: string;
   verbose?: boolean;
   profile?: string;
   config?: string;
@@ -23,21 +22,18 @@ export interface ChatOptions {
   json?: boolean;
 }
 
-/** The conversation `--session` names: what was said before, and a way to add to it. */
-async function openConversation(options: ChatOptions) {
-  const id = options.session;
-  if (id === undefined) return { history: [], save: async () => undefined };
-  if (typeof id !== 'string' || !id) throw new Error('--session needs a session ID');
-  const { store } = await openStore(options);
-  const history = (await store.getMessages(id)).flatMap(({ role, content }) =>
-    (role === 'user' || role === 'assistant') && content ? [{ role, content }] : []);
-  const save = async (question: string, answer: string) => {
-    const now = Date.now();
-    if (!(await store.getSession(id))) await store.createSession({ id, createdAt: now, updatedAt: now });
-    await store.saveMessage({ id: randomUUID(), sessionId: id, role: 'user', content: question, createdAt: now });
-    await store.saveMessage({ id: randomUUID(), sessionId: id, role: 'assistant', content: answer, createdAt: now });
+/** An answer from an agent, for the options that need one (tools, memory, knowledge, MCP servers). */
+async function askWithExtras(extras: AgentExtras, prompt: string, history: Turn[], model: string, onToken?: (token: string) => void) {
+  const { Agent } = await import('../../agent/simple');
+  const agent = new Agent({ name: 'CLI Agent', instructions: 'You are a helpful AI assistant.', llm: model, verbose: false, ...extras.config });
+  if (history.length > 0) agent.setHistory(history);
+  let input = 0;
+  let output = 0;
+  agent['_budget'].onUsage = (_model, promptTokens, completionTokens) => {
+    input += promptTokens;
+    output += completionTokens;
   };
-  return { history, save };
+  return { text: await agent.start(prompt, undefined, onToken), input, output };
 }
 
 export async function execute(args: string[], options: ChatOptions): Promise<void> {
@@ -64,8 +60,9 @@ export async function execute(args: string[], options: ChatOptions): Promise<voi
   const startTime = Date.now();
   const outputFormat = options.json ? 'json' : (options.output || 'pretty');
 
+  let extras: AgentExtras | undefined;
   try {
-    const { provider } = await resolveBackend(config.model);
+    extras = await openExtras(options);
     const conversation = await openConversation(options);
     const messages = [...conversation.history, { role: 'user' as const, content: prompt }];
 
@@ -75,27 +72,37 @@ export async function execute(args: string[], options: ChatOptions): Promise<voi
 
     if (config.stream && outputFormat !== 'json') {
       // Streaming mode (only for non-JSON output)
-      const stream = await provider.streamText({
-        messages,
-        onToken: (token: string) => {
-          process.stdout.write(token);
-          responseText += token;
+      const onToken = (token: string) => {
+        process.stdout.write(token);
+        responseText += token;
+      };
+      if (extras) {
+        const { text } = await askWithExtras(extras, prompt, conversation.history, config.model, onToken);
+        if (!responseText) process.stdout.write(text);
+        responseText = text;
+      } else {
+        const { provider } = await resolveBackend(config.model);
+        const stream = await provider.streamText({ messages, onToken });
+        for await (const chunk of stream) {
+          // Stream is consumed by onToken
         }
-      });
-
-      for await (const chunk of stream) {
-        // Stream is consumed by onToken
       }
       console.log(); // New line after streaming
       await conversation.save(prompt, responseText);
     } else {
       // Non-streaming mode
-      const result = await provider.generateText({
-        messages
-      });
-      responseText = result.text;
-      inputTokens = result.usage?.promptTokens || 0;
-      outputTokens = result.usage?.completionTokens || 0;
+      if (extras) {
+        const result = await askWithExtras(extras, prompt, conversation.history, config.model);
+        responseText = result.text;
+        inputTokens = result.input;
+        outputTokens = result.output;
+      } else {
+        const { provider } = await resolveBackend(config.model);
+        const result = await provider.generateText({ messages });
+        responseText = result.text;
+        inputTokens = result.usage?.promptTokens || 0;
+        outputTokens = result.usage?.completionTokens || 0;
+      }
       await conversation.save(prompt, responseText);
 
       if (outputFormat === 'json') {
@@ -116,7 +123,9 @@ export async function execute(args: string[], options: ChatOptions): Promise<voi
       }
     }
 
+    await extras?.close();
   } catch (error) {
+    await extras?.close();
     const cliError = normalizeError(error);
     
     if (outputFormat === 'json') {

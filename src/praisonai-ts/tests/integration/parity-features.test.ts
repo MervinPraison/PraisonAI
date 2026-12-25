@@ -12,6 +12,9 @@
  * src/index.ts together with their own tests.
  */
 
+import { existsSync, mkdtempSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
 import {
   // P0: Specialized Agents
   CodeAgent,
@@ -321,7 +324,9 @@ describe('Parity Features Integration Tests', () => {
     });
 
     test('ensure_plugin_dir - returns true', () => {
-      expect(ensure_plugin_dir('./test-plugins')).toBe(true);
+      const dir = join(mkdtempSync(join(tmpdir(), 'praisonai-')), 'plugins');
+      expect(ensure_plugin_dir(dir)).toBe(true);
+      expect(existsSync(dir)).toBe(true);
     });
 
     test('get_plugin_template - returns a plugin template for the name', () => {

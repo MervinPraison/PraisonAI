@@ -129,7 +129,7 @@ async function* streamUntilGone(
   visitor?: AbortSignal
 ): AsyncGenerator<any, void> {
   // A signal given to stream() replaces the agent's own, so follow both.
-  const link = linkAbortSignal(isSdkAgent(own) ? (own as any).signal : undefined);
+  const link = linkAbortSignal(isSdkAgent(own) ? own['signal'] : undefined);
   const leave = () => link.abort(visitor?.reason);
   if (visitor?.aborted) leave();
   else visitor?.addEventListener('abort', leave, { once: true });

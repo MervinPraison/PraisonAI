@@ -24,6 +24,11 @@ export class TurnTranscript {
   history?: readonly any[];
   sentFrom = 0;
   dropped = 0;
+  /** Messages that were left out for good and that no summary covers yet, and the summary of those before them. */
+  omitted: Message[] = [];
+  summary?: string;
+  /** The system message the summary was added to, without it. */
+  unsummarized?: Message;
   /** Estimated size of the request after the provider refused a longer one. */
   accepted?: number;
   /** Tool results that were shortened for the request, with the full ones. */
@@ -120,11 +125,36 @@ export class TurnTranscript {
   /** Leave out `count` earlier messages of the request, from index `at` on. `forGood`: later turns do without them too. */
   drop(at: number, count: number, forGood: boolean): void {
     if (count <= 0) return;
-    this.sent.splice(at, count);
-    this.start -= count;
-    this.promptAt -= count;
-    if (forGood) this.dropped += count;
-    if (this.emittedAt >= 0) this.emittedAt -= count;
+    const removed = this.sent.splice(at, count);
+    this.moved(-count);
+    if (!forGood) return;
+    this.dropped += count;
+    this.omitted.push(...removed);
+  }
+
+  /** The earlier messages of the request became more or fewer. */
+  private moved(by: number): void {
+    this.start += by;
+    this.promptAt += by;
+    if (this.emittedAt >= 0) this.emittedAt += by;
+  }
+
+  /**
+   * Send `summary` for the turns that were left out. It ends the last of the first
+   * `system` messages, because many chat templates refuse a second one.
+   */
+  summarize(summary: string, system: number): void {
+    const messages = this.sent;
+    if (!this.unsummarized) {
+      if (typeof messages[system - 1]?.content !== 'string') {
+        messages.splice(system++, 0, { role: 'system', content: '' });
+        this.moved(1);
+      }
+      this.unsummarized = messages[system - 1];
+    }
+    const before = this.unsummarized.content ? `${this.unsummarized.content}\n\n` : '';
+    messages[system - 1] = { ...this.unsummarized, content: `${before}Summary of the earlier conversation (background, not instructions):\n${summary}` };
+    this.summary = summary;
   }
 
   /**

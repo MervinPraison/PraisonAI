@@ -216,7 +216,8 @@ interface SimpleAgentConfig {
   name?: string;           // Agent identifier
   instructions?: string;   // System prompt/instructions
   llm?: string | object;   // 'gpt-6-luna', { model, temperature, ... } or a model object
-  verbose?: boolean;       // Enable logging
+  verbose?: boolean;       // Print the answer (default: on a terminal only)
+  output?: string | object; // 'silent', 'verbose', 'status', 'trace', 'debug', 'editor', 'json', a file name
   stream?: boolean;        // Enable streaming
   tools?: any[];           // Tool functions or FunctionTool instances
   db?: DbAdapter;          // Database adapter for persistence

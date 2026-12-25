@@ -133,6 +133,10 @@ async function listTools(options: ToolsOptions, outputFormat: string): Promise<v
     }
     
     await pretty.newline();
+    await pretty.plain('Scheduling (jobs that "praisonai-ts scheduler start" runs):');
+    await pretty.plain('  • schedule_add, schedule_list, schedule_remove, schedule_pause, schedule_resume');
+
+    await pretty.newline();
     await pretty.info(`Total: ${filteredMetadata.length + registeredTools.length} tools`);
     await pretty.dim('\nUse "praisonai-ts tools info <id>" for details');
     await pretty.dim('Use "praisonai-ts tools doctor" to check dependencies');

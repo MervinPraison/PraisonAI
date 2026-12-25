@@ -24,6 +24,9 @@
  * ```
  */
 
+import { linkAbortSignal } from '../utils/abort-link';
+import { expectAbort } from '../utils/log-once';
+import type { ToolContext } from './decorator';
 import { randomUUID } from '../utils/uuid';
 import { timerDelay } from '../utils/timers';
 
@@ -109,7 +112,7 @@ export class SubagentTool {
     /**
      * Execute the subagent
      */
-    async execute(params: { input: string }): Promise<any> {
+    async execute(params: { input: string }, context?: Pick<ToolContext, 'signal'> & { abortSignal?: AbortSignal }): Promise<any> {
         const { input } = params;
 
         // Transform input
@@ -119,7 +122,7 @@ export class SubagentTool {
         const prompt = this.config.promptTemplate.replace(/\{\{input\}\}/g, transformedInput);
 
         // Execute with timeout
-        const result = await this.executeWithTimeout(prompt);
+        const result = await this.executeWithTimeout(prompt, context?.signal ?? context?.abortSignal);
 
         // Transform output
         return this.config.outputTransform(result);
@@ -128,26 +131,30 @@ export class SubagentTool {
     /**
      * Execute agent with timeout
      */
-    private async executeWithTimeout(prompt: string): Promise<any> {
+    private async executeWithTimeout(prompt: string, signal?: AbortSignal): Promise<any> {
         let timer: ReturnType<typeof setTimeout> | undefined;
+        // Stops the agent too, when the time is up or the run that called it is cancelled.
+        const link = linkAbortSignal(signal);
         return Promise.race([
-            this.invokeAgent(prompt),
+            this.invokeAgent(prompt, link.signal),
             new Promise((_, reject) => {
-                timer = setTimeout(
-                    () => reject(new Error(`Subagent ${this.name} timed out after ${this.config.timeout}ms`)),
-                    timerDelay(this.config.timeout)
-                );
+                timer = setTimeout(() => {
+                    const error = new Error(`Subagent ${this.name} timed out after ${this.config.timeout}ms`);
+                    reject(error);
+                    expectAbort(error);
+                    link.abort(error);
+                }, timerDelay(this.config.timeout));
             }),
-        ]).finally(() => clearTimeout(timer));
+        ]).finally(() => { clearTimeout(timer); link.unlink(); });
     }
 
     /**
      * Invoke the wrapped agent
      */
-    private async invokeAgent(prompt: string): Promise<any> {
+    private async invokeAgent(prompt: string, signal: AbortSignal): Promise<any> {
         // Check if agent has chat method
         if (typeof this.agent.chat === 'function') {
-            const result = await this.agent.chat(prompt);
+            const result = await this.agent.chat(prompt, undefined, signal);
             // Handle different response formats
             if (typeof result === 'string') return result;
             if (result?.text) return result.text;

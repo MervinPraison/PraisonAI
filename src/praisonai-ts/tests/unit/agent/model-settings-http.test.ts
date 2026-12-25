@@ -1,0 +1,185 @@
+/** Reasoning effort, token limits, seed and sampling settings, as each provider receives them. */
+import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
+import { Agent } from '../../../src/agent/simple';
+import { Logger } from '../../../src/utils/logger';
+import { resetParityNotices, unhonouredOptions } from '../../../src/utils/parity-notice';
+
+let server: ModelServer;
+beforeAll(async () => { server = await startModelServer(); });
+afterAll(() => server.close());
+beforeEach(() => {
+  server.requests.length = 0;
+  server.setScript(() => ({ text: 'ok' }));
+});
+
+const make = (config: object) => new Agent({
+  instructions: 'x', verbose: false, apiKey: 'test',
+  baseURL: JSON.stringify(config).includes('gemini') ? server.geminiUrl : server.url, ...config,
+} as any);
+
+describe.each([false, true])('stream: %s', (stream) => {
+  const ask = async (config: object, options?: object) => {
+    await make({ stream, ...config }).chat('q', undefined, undefined, options);
+    return server.requests[server.requests.length - 1].body;
+  };
+
+  it('sends Claude an effort, and room to think', async () => {
+    expect(await ask({ model: 'anthropic/claude-sonnet-5-5', reasoningEffort: 'high' }))
+      .toMatchObject({ output_config: { effort: 'high' }, max_tokens: 20096 });
+    expect(await ask({ model: 'anthropic/claude-opus-4-7', reasoningEffort: 'minimal' }))
+      .toMatchObject({ thinking: { type: 'adaptive' }, output_config: { effort: 'low' } });
+  });
+
+  it('sends older Claude models a number of tokens to think, and no temperature', async () => {
+    const body = await ask({ model: 'anthropic/claude-haiku-4-5', reasoningEffort: 'medium' });
+    expect(body).toMatchObject({ thinking: { type: 'enabled', budget_tokens: 8000 }, max_tokens: 12096 });
+    expect(body).not.toHaveProperty('temperature');
+    expect(await ask({ llm: { model: 'anthropic/claude-haiku-4-5', maxTokens: 6000 }, reasoningEffort: 'high' }))
+      .toMatchObject({ thinking: { budget_tokens: 3000 }, max_tokens: 6000 });
+  });
+
+  it('turns thinking off, or down where Claude cannot stop', async () => {
+    expect((await ask({ model: 'anthropic/claude-haiku-5-5', reasoningEffort: 'off' })).thinking).toEqual({ type: 'disabled' });
+    expect(await ask({ model: 'anthropic/claude-opus-5-6', reasoningEffort: 'off' })).toMatchObject({ output_config: { effort: 'low' } });
+    expect(await ask({ model: 'anthropic/claude-haiku-4-5', reasoningEffort: 'off' })).not.toHaveProperty('thinking');
+  });
+
+  it('sends Gemini a level or a number of tokens, and the seed', async () => {
+    expect((await ask({ model: 'google/gemini-3.5-flash', reasoningEffort: 'medium' }, { seed: 7 })).generationConfig)
+      .toMatchObject({ thinkingConfig: { thinkingLevel: 'medium' }, seed: 7 });
+    expect((await ask({ model: 'google/gemini-2.5-flash', reasoningEffort: 'low' })).generationConfig.thinkingConfig).toEqual({ thinkingBudget: 4000 });
+    expect((await ask({ model: 'google/gemini-2.5-flash' })).generationConfig).not.toHaveProperty('thinkingConfig');
+  });
+
+  it.each([['gemini-3.8-flash', 'low'], ['gemini-4-carbon', 'low'], ['gemini-3.6-flash', 'minimal'], ['gemini-3.5-flash-lite', 'minimal']])(
+    'asks %s for the least it can think', async (model, thinkingLevel) => {
+      expect((await ask({ model: `google/${model}`, reasoningEffort: 'off' })).generationConfig.thinkingConfig).toEqual({ thinkingLevel });
+    });
+
+  it('leaves room for the thinking that Claude 5 does unasked', async () => {
+    expect((await ask({ model: 'anthropic/claude-sonnet-5-5' })).max_tokens).toBe(20096);
+    expect((await ask({ model: 'anthropic/claude-opus-5-6', reasoningEffort: 'off' })).max_tokens).toBe(8096);
+    expect((await ask({ llm: { model: 'anthropic/claude-sonnet-5-5', maxTokens: 300 } })).max_tokens).toBe(300);
+    expect((await ask({ model: 'anthropic/claude-haiku-4-5' })).max_tokens).toBe(4096);
+  });
+
+  it('sends GPT-6 the levels it knows', async () => {
+    expect((await ask({ model: 'gpt-6-luna', reasoningEffort: 'high' })).reasoning_effort).toBe('high');
+    expect((await ask({ model: 'gpt-6-luna', reasoningEffort: 'minimal' })).reasoning_effort).toBe('low');
+    expect((await ask({ model: 'gpt-6-luna', reasoningEffort: 'off' })).reasoning_effort).toBe('none');
+    expect((await ask({ model: 'gpt-6-sol', reasoningEffort: 'off' })).reasoning_effort).toBe('none');
+  });
+
+  const settings = { maxTokens: 50, topP: 0.3, seed: 9, stopPhrases: 'END', frequencyPenalty: 1, presencePenalty: 0.5 };
+
+  it('sends every setting of llm', async () => {
+    expect(await ask({ llm: { model: 'gpt-4o', ...settings, n: 2, logprobs: true } })).toMatchObject({
+      max_tokens: 50, top_p: 0.3, seed: 9, stop: ['END'], frequency_penalty: 1, presence_penalty: 0.5, n: 2, logprobs: true,
+    });
+    expect(await ask({ llm: { model: 'anthropic/claude-haiku-4-5', ...settings } }))
+      .toMatchObject({ max_tokens: 50, top_p: 0.3, stop_sequences: ['END'] });
+    // Claude refuses a temperature beside `top_p`, so the Agent's own default stays out.
+    expect(await ask({ llm: { model: 'anthropic/claude-haiku-4-5', topP: 0.3 } })).not.toHaveProperty('temperature');
+    expect((await ask({ llm: { model: 'google/gemini-3.5-flash', ...settings } })).generationConfig).toMatchObject({
+      maxOutputTokens: 50, topP: 0.3, seed: 9, stopSequences: ['END'], frequencyPenalty: 1, presencePenalty: 0.5,
+    });
+  });
+
+  it.each(['gpt-6-luna', 'openai/gpt-6-luna'])('leaves out what %s refuses, and says so', async (model) => {
+    resetParityNotices();
+    const sent = await ask({ llm: { model, stopPhrases: 'END', n: 2, seed: 9 } });
+    expect(sent).toMatchObject({ seed: 9 });
+    expect(sent).not.toHaveProperty('stop');
+    expect(sent).not.toHaveProperty('n');
+    expect(unhonouredOptions()).toContain('Agent.llm.stop');
+  });
+
+  it('says that Claude has no seed', async () => {
+    resetParityNotices();
+    expect(await ask({ model: 'anthropic/claude-sonnet-5-5' }, { seed: 7 })).not.toHaveProperty('seed');
+    expect(unhonouredOptions()).toEqual(['Agent.llm.seed']);
+  });
+
+  it('prefers the seed of the call', async () => {
+    expect((await ask({ llm: { model: 'gpt-4o', seed: 1 } }, { seed: 2 })).seed).toBe(2);
+  });
+
+  it('leaves out what a reasoning model refuses, and says so', async () => {
+    const warn = jest.spyOn(Logger, 'warn').mockResolvedValue(undefined as any);
+    const console_ = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const body = await ask({ llm: { model: `gpt-5-${stream}`, ...settings } });
+    expect(body).toMatchObject({ max_completion_tokens: 50, seed: 9 });
+    expect(body).not.toHaveProperty('top_p');
+    expect(body).not.toHaveProperty('frequency_penalty');
+    if (!stream) expect([...warn.mock.calls, ...console_.mock.calls].flat().join(' ')).toMatch(/llm\.top_p/);
+    jest.restoreAllMocks();
+  });
+});
+
+it('gives Claude its thinking back with the tool results', async () => {
+  const thinking = { type: 'thinking', thinking: 'I need the time.', signature: 'sig' };
+  server.setScript((_request, index) => (index ? { text: 'noon' } : {
+    body: { content: [thinking, { type: 'tool_use', id: 't1', name: 'now', input: {} }], stop_reason: 'tool_use', usage: {} },
+  }));
+  const agent = make({ stream: false, model: 'anthropic/claude-haiku-4-5', reasoningEffort: 'low', tools: [function now() { return 'noon'; }] });
+  await expect(agent.chat('time?')).resolves.toBe('noon');
+  const [, second] = server.requests;
+  expect(second.body.thinking).toEqual({ type: 'enabled', budget_tokens: 4000 });
+  expect(second.messages[1].content[0]).toEqual(thinking);
+});
+
+it('gives the settings to a model object', async () => {
+  const seen: any[] = [];
+  const model = {
+    providerId: 'mine', modelId: 'm',
+    generateText: async (options: any) => { seen.push(options); return { text: 'ok', finishReason: 'stop', usage: {} }; },
+    streamText: async () => { throw new Error('unused'); },
+    generateObject: async () => { throw new Error('unused'); },
+  };
+  await make({ stream: false, llm: model, reasoningEffort: 'low' }).chat('q', undefined, undefined, { seed: 3 });
+  expect(seen[0]).toMatchObject({ reasoningEffort: 'low', seed: 3 });
+});
+
+it('takes the options of a call right after the prompt', async () => {
+  const agent = make({ stream: false, model: 'gpt-4o' });
+  const answer: string = await agent.chat('q', { seed: 7, temperature: 0.1 });
+  expect(answer).toBe('ok');
+  expect(server.requests[0].body).toMatchObject({ seed: 7, temperature: 0.1 });
+  server.setScript(() => ({ status: 400 }));
+  const failed: string | null = await agent.chat('q', { errorsAsNull: true });
+  expect(failed).toBeNull();
+});
+
+it('says where a model setting written on the Agent belongs', async () => {
+  const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+  make({ model: 'gpt-4o', maxTokens: 10 });
+  expect(warn.mock.calls.flat().join(' ')).toContain('llm: { model');
+  warn.mockRestore();
+});
+
+describe('through the AI SDK', () => {
+  const ask = async (config: object) => {
+    await new Agent({ instructions: 'x', verbose: false, stream: false, ...config } as any).chat('q', { seed: 7 });
+    return server.requests[server.requests.length - 1].body;
+  };
+
+  it.each(['object', 'name'])('sends Claude and Gemini their own reasoning fields (model as %s)', async (as) => {
+    process.env.PRAISONAI_BACKEND = 'ai-sdk';
+    try {
+      const { createAnthropic } = await import('@ai-sdk/anthropic');
+      const { createGoogleGenerativeAI } = await import('@ai-sdk/google');
+      const model = (vendor: string, id: string): object => {
+        const baseURL = vendor === 'google' ? server.geminiUrl : server.url;
+        if (as === 'name') return { model: `${vendor}/${id}`, baseURL, apiKey: 'test' };
+        return { llm: vendor === 'google' ? createGoogleGenerativeAI({ baseURL, apiKey: 'test' })(id) : createAnthropic({ baseURL, apiKey: 'test' })(id) };
+      };
+      expect(await ask({ ...model('anthropic', 'claude-haiku-4-5'), reasoningEffort: 'low' }))
+        .toMatchObject({ thinking: { type: 'enabled', budget_tokens: 4000 } });
+      expect(await ask({ ...model('anthropic', 'claude-opus-5-6'), reasoningEffort: 'high' })).toMatchObject({ output_config: { effort: 'high' } });
+      expect((await ask({ ...model('google', 'gemini-3.5-flash'), reasoningEffort: 'low' })).generationConfig)
+        .toMatchObject({ seed: 7, thinkingConfig: { thinkingLevel: 'low' } });
+    } finally {
+      delete process.env.PRAISONAI_BACKEND;
+    }
+  });
+});

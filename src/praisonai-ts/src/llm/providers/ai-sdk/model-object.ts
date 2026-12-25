@@ -11,6 +11,7 @@
  */
 import { BaseProvider } from '../base';
 import { readImage } from '../image-parts';
+import { aiSdkReasoning } from '../reasoning';
 import type {
   GenerateObjectOptions,
   GenerateObjectResult,
@@ -109,8 +110,11 @@ export class AISDKModelProvider extends BaseProvider {
       call.responseFormat = { type: 'json', schema, name: 'response' };
       // Strict mode refuses optional fields and open objects. Azure models may read either name.
       const lax = { strictJsonSchema: false };
-      if (/^(openai|azure)\b/.test(this.providerId)) call.providerOptions = { openai: lax, azure: lax };
-      else if (/^groq\b/.test(this.providerId)) call.providerOptions = { groq: lax };
+      const settings = /^(openai|azure)\b/.test(this.providerId) ? { openai: lax, azure: lax }
+        : /^groq\b/.test(this.providerId) ? { groq: lax } : undefined;
+      for (const [name, value] of Object.entries(settings ?? {})) {
+        call.providerOptions = { ...call.providerOptions, [name]: { ...call.providerOptions?.[name], ...value } };
+      }
     }
     const result = await this.call('doGenerate', call, options.signal);
     const parts = v1 ? contentOfV1(result) : (result.content ?? []).map(toPromptPart);
@@ -140,15 +144,22 @@ export class AISDKModelProvider extends BaseProvider {
   }
 
   private callOptions(options: GenerateTextOptions): Part {
-    const limit = options.maxTokens ?? this.maxTokens();
+    const given = options.maxTokens ?? this.maxTokens();
+    const forced = options.toolChoice === 'required' || typeof options.toolChoice === 'object';
+    const last = options.messages[options.messages.length - 1];
+    const asked = last?.role === 'tool' && options.messages.filter((m) => m.tool_calls?.length).pop();
+    const reasoning = aiSdkReasoning(this.providerId, this.modelId, options.reasoningEffort, given, forced || Boolean(asked && !this.saidBefore(asked)));
+    const limit = given === undefined ? undefined : reasoning.maxTokens ?? given;
     const call: Part = {
       prompt: this.formatMessages(options.messages),
-      temperature: options.temperature,
-      topP: options.topP,
+      temperature: reasoning.thinks ? undefined : options.temperature,
+      topP: reasoning.thinks ? undefined : options.topP,
       frequencyPenalty: options.frequencyPenalty,
       presencePenalty: options.presencePenalty,
       stopSequences: options.stop,
+      seed: options.seed,
       abortSignal: options.signal,
+      ...(reasoning.providerOptions ? { [this.v1 ? 'providerMetadata' : 'providerOptions']: reasoning.providerOptions } : {}),
     };
     const toolChoice = toToolChoice(options.toolChoice);
     const tools = options.tools?.length && !(this.v1 && toolChoice?.type === 'none') ? this.formatTools(options.tools) : undefined;

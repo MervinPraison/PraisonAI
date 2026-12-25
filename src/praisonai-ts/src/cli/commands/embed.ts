@@ -214,6 +214,9 @@ async function fileCommand(args: string[], options: EmbedOptions, outputFormat: 
       const saveData = {
         file: absolutePath,
         embedding: result.embedding,
+        // As `embed text --save` writes them, for `embed query --file`.
+        texts: [content],
+        embeddings: [result.embedding],
         model,
         backend: aiSdkAvailable ? 'ai-sdk' : 'native',
         timestamp: new Date().toISOString(),
@@ -287,8 +290,8 @@ async function queryCommand(args: string[], options: EmbedOptions, outputFormat:
     
     // Load embeddings data
     const data = JSON.parse(fs.readFileSync(dataFile, 'utf-8'));
-    const texts: string[] = data.texts || [];
-    const embeddings: number[][] = data.embeddings || [];
+    const embeddings: number[][] = data.embeddings || (data.embedding ? [data.embedding] : []);
+    const texts: string[] = data.texts || (data.file ? [data.file] : []);
     
     if (embeddings.length === 0) {
       throw new Error('No embeddings found in data file');
