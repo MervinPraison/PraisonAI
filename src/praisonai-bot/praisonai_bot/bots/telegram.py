@@ -610,6 +610,8 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
             except Exception:  # noqa: BLE001
                 pass
         self._approval_backend = backend
+        if bind_loop := getattr(backend, "bind_loop", None):
+            bind_loop()  # A turn in a worker thread asks through this loop.
 
     async def rehydrate_approvals(self) -> int:
         """Restore approvals left pending across a restart, if a backend is wired.

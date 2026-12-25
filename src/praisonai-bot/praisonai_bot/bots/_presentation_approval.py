@@ -548,9 +548,18 @@ class PresentationApprovalHandler:
         })
 
         # Complete the future (may be absent after a restart re-hydration)
-        if future is not None and not future.done():
-            future.set_result(result)
-        
+        if future is not None:
+            def answer() -> None:
+                if not future.done():
+                    future.set_result(result)
+
+            loop = future.get_loop()
+            if loop is asyncio.get_running_loop():
+                answer()
+            elif not loop.is_closed():
+                # set_result() from another thread does not wake the waiting loop.
+                loop.call_soon_threadsafe(answer)
+
         return True
     
     @property
