@@ -138,6 +138,29 @@ def test_a_restart_knows_the_latest_of_many_equal_results(web, monkeypatch):
     assert len(web.sent) == 2
 
 
+def test_a_receipt_that_cannot_be_written_does_not_undo_a_send(web, monkeypatch):
+    delivery = SchedulerDelivery("telegram:7", job_id="j")
+    assert delivery.deliver("all good")
+
+    def fail(key):
+        raise OSError("read-only")
+
+    monkeypatch.setattr(delivery._store, "record", fail)
+    assert delivery.deliver("all good") is True
+    assert len(web.sent) == 2
+
+
+def test_an_older_bot_package_still_sends_to_a_named_chat(web, monkeypatch):
+    monkeypatch.delattr(_standalone_sender, "can_send_directly")
+    monkeypatch.delattr(_standalone_sender, "_with_home")
+    monkeypatch.setitem(
+        _standalone_sender._STANDALONE_SENDERS, "telegram",
+        lambda target, text: web.sent.append((target.channel_id, text)),
+    )
+    assert SchedulerDelivery("telegram:7").deliver("report") is True
+    assert web.sent == [("7", "report")]
+
+
 def test_missing_credentials_without_a_gateway_are_named(web, monkeypatch, caplog):
     monkeypatch.delenv("TELEGRAM_BOT_TOKEN")
     assert SchedulerDelivery("telegram:7").deliver("report") is False

@@ -25,6 +25,7 @@ scheduled run itself is unaffected.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import inspect
 import logging
@@ -474,10 +475,13 @@ class SchedulerDelivery:
         if not self._ensure_router():
             return False
 
-        from praisonai_bot.scheduler._standalone_sender import _with_home
+        channel, target = self._target.channel or "", self._target
+        try:
+            from praisonai_bot.scheduler._standalone_sender import _with_home
 
-        channel = self._target.channel or ""
-        target = _with_home(self._target, channel.lower(), f"{channel.upper()}_HOME_CHANNEL")
+            target = _with_home(target, channel.lower(), f"{channel.upper()}_HOME_CHANNEL")
+        except ImportError:  # an older praisonai-bot; a target that names its chat still works
+            pass
         if self._bot is not None:
             self._bot.target = target
         channel_id, thread_id = target.channel_id or "", target.thread_id or ""
@@ -509,8 +513,6 @@ class SchedulerDelivery:
             delivered = run_sync(
                 self._router.deliver(route, text, idempotency_key=idem)
             )
-            if delivered and idem != key and self._store is not None:
-                self._store.record(key)  # a restart must know the latest send
         except Exception as e:
             logger.warning(
                 "Scheduler delivery to '%s' failed: %s", route, e,
@@ -518,6 +520,11 @@ class SchedulerDelivery:
             return False
 
         if delivered:
+            if idem != key and self._store is not None:
+                # A restart must know the latest send. The message is out, so a
+                # store that cannot be written does not make it a failure.
+                with contextlib.suppress(Exception):
+                    self._store.record(key)
             self._sent.add(digest)
             logger.info("Scheduler delivered result to %s", route)
         else:
