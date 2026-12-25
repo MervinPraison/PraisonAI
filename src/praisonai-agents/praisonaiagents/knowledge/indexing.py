@@ -17,10 +17,9 @@ import json
 import logging
 import os
 import re
-from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 logger = logging.getLogger(__name__)
 
@@ -525,15 +524,17 @@ class FileTracker:
                 pass
 
 
-def _find_stored_files(paths: List[str], entries: list) -> Dict[str, List[str]]:
-    """Those of ``paths`` that ``entries`` come from, with the ids that are surely theirs.
+def _find_stored_files(paths: List[str], entries: list) -> Set[str]:
+    """Those of ``paths`` that ``entries`` come from. For records without ids.
 
-    For records without ids. An entry names its file but not the folder, so files
-    of one name are told apart by the text: it has to stand in only one of them.
+    An entry names its file but not the folder, so its text has to stand in the
+    file, and in only one of that name. That is no proof that the entry is not
+    from another folder, so nothing may be deleted because of it.
     """
-    named: Dict[str, list] = {}
+    from .knowledge import DOCUMENT_EXTENSIONS
+    named: Dict[str, Set[str]] = {}
     for entry in entries:
-        named.setdefault(entry.metadata.get("filename"), []).append(entry)
+        named.setdefault(entry.metadata.get("filename"), set()).add(entry.text)
     files: Dict[str, Dict[str, str]] = {}
     for path in paths:
         name = os.path.basename(path)
@@ -543,15 +544,15 @@ def _find_stored_files(paths: List[str], entries: list) -> Dict[str, List[str]]:
                     files.setdefault(name, {})[path] = f.read()
             except OSError:
                 continue  # gone: there is nothing to skip
-    found: Dict[str, List[str]] = {}
+    converted = tuple(e for kind, ends in DOCUMENT_EXTENSIONS.items() if kind != "text" for e in ends)
+    found: Set[str] = set()
     for name, contents in files.items():
-        if len(contents) == 1:  # the name is enough, as the text of a PDF is not in the file
-            found[next(iter(contents))] = []
-        times = Counter(e.text for e in named[name])
-        for e in named[name]:
-            owners = [path for path, content in contents.items() if e.text and e.text in content]
-            if len(owners) == 1 and times[e.text] == 1:
-                found.setdefault(owners[0], []).append(e.id)
+        if len(contents) == 1 and name.lower().endswith(converted):
+            found.update(contents)  # the text of a PDF is not in the file as it is
+        for text in filter(None, named[name]):
+            owners = [path for path, content in contents.items() if text in content]
+            if len(owners) == 1:
+                found.update(owners)
     return found
 
 
@@ -560,7 +561,8 @@ def load_file_tracker(knowledge: Any, state_dir: str, scope: Dict[str, Any]) -> 
 
     Older versions kept one state for all scopes. A file in it counts for this
     scope only if the store holds its chunks here, and only those are taken over:
-    the chunks of a record are deleted when the file is indexed again.
+    the chunks of a record are deleted when the file is indexed again. Chunks of a
+    record without ids therefore stay.
     """
     scope = {key: value or None for key, value in scope.items()}
     key = hashlib.sha256(json.dumps(scope, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:16]
@@ -582,7 +584,7 @@ def load_file_tracker(knowledge: Any, state_dir: str, scope: Dict[str, Any]) -> 
     found = _find_stored_files([path for path in ids if not ids[path]], own)
     for path, record in shared._tracked.items():
         recorded = ids[path]
-        held = [i for i in recorded if i in stored] or found.get(path, [])
+        held = [i for i in recorded if i in stored]
         if len(held) < len(recorded):
             record = {**record, "hash": None}  # not complete here: index it again
         if held or path in found:
@@ -628,8 +630,8 @@ def _list_entries(knowledge: Any, scope: Dict[str, Any]) -> Optional[list]:
         found = SearchResult(metadata={"error": str(e)})
     if not isinstance(found, SearchResult):
         found = normalize_search_result(found)
-    if isinstance(found.metadata, dict) and found.metadata.get("error"):  # a list with mem0's graph
-        logger.warning("Could not list the stored knowledge: %s", found.metadata["error"])
+    if isinstance(found.metadata, dict) and found.metadata.get("error") is not None:  # a list with mem0's graph
+        logger.warning("Could not list the stored knowledge: %s", found.metadata["error"] or "no reason given")
         return None
     return found.results
 

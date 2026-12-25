@@ -192,7 +192,7 @@ class SmartRetriever:
             # mem0's adapter reports a failure in the result instead of raising.
             metadata = getattr(results, "metadata", None)  # a list with mem0's graph
             failure = metadata.get("error") if isinstance(metadata, dict) else None
-            return results, str(failure) if failure else None
+            return results, None if failure is None else str(failure) or "The knowledge store failed without a reason"
         except Exception as e:
             # Record the failure rather than returning a bare [] that is
             # indistinguishable from "nothing matched". Knowledge.search itself
@@ -238,9 +238,13 @@ class SmartRetriever:
             if isinstance(item, dict):
                 text = item.get('text') or item.get('memory', '')
                 metadata = item.get('metadata') or {}
+                metadata = dict(metadata) if isinstance(metadata, dict) else {}
+                for key in ('source', 'filename'):  # typed items have them outside the metadata
+                    if item.get(key):
+                        metadata.setdefault(key, item[key])
                 normalized.append({
                     'text': str(text),
-                    'metadata': metadata if isinstance(metadata, dict) else {},
+                    'metadata': metadata,
                     'score': float(item.get('score', 0.0) or 0.0),
                 })
         

@@ -4,6 +4,7 @@ import json
 import pytest
 
 from praisonaiagents.knowledge import Knowledge
+from praisonaiagents.knowledge.models import SearchResult, SearchResultItem
 
 
 class LineChunker:
@@ -93,7 +94,6 @@ def test_smart_retriever_reads_the_results_of_a_built_in_store(knowledge, docs):
 
 
 def test_smart_retriever_reports_an_error_that_the_store_returned():
-    from praisonaiagents.knowledge.models import SearchResult, SearchResultItem
     from praisonaiagents.rag.retriever import SmartRetriever
 
     class Store:
@@ -105,6 +105,9 @@ def test_smart_retriever_reports_an_error_that_the_store_returned():
     store = Store()
     found = SmartRetriever(knowledge=store).retrieve("q")
     assert found.retrieval_failed and found.error == "no connection"
+    store.result = SearchResult(metadata={"error": ""})
+    found = SmartRetriever(knowledge=store).retrieve("q")
+    assert found.retrieval_failed and found.error
     store.result = [SearchResultItem(text="typed item in a list", score=0.5)]
     assert [c["text"] for c in SmartRetriever(knowledge=store).retrieve("q").chunks] == ["typed item in a list"]
 
@@ -149,7 +152,30 @@ def test_older_state_without_ids_does_not_store_twice(knowledge, docs):
     assert knowledge.index(str(docs), user_id="u2").files_indexed == 1
     assert texts(knowledge, user_id="u1") == texts(knowledge, user_id="u2") == BOTH
     knowledge.index(str(docs), user_id="u1", force=True)
-    assert texts(knowledge, user_id="u1") == texts(knowledge, user_id="u2") == BOTH
+    assert set(texts(knowledge, user_id="u1")) == set(BOTH)  # the old ones stay: no proof whose they are
+    assert texts(knowledge, user_id="u2") == BOTH
+
+
+def test_older_state_without_ids_never_deletes_chunks_of_another_folder(knowledge, docs, tmp_path):
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "a.txt").write_text("alpha\n")  # this text also stands in docs/a.txt
+    knowledge.index(str(other), user_id="u1")
+    knowledge.index(str(docs), user_id="u1")
+    older_state(docs, lambda record: record.pop("memory_ids"))
+    assert knowledge.index(str(docs), user_id="u1", force=True).files_indexed == 1
+    assert "alpha" in texts(knowledge, user_id="u1")
+
+
+def test_older_state_without_ids_needs_more_than_the_name_of_a_text_file(knowledge, docs, tmp_path):
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "a.txt").write_text("unrelated\n")
+    knowledge.index(str(docs), user_id="u1")
+    knowledge.index(str(other), user_id="u2")
+    older_state(docs, lambda record: record.pop("memory_ids"))
+    assert knowledge.index(str(docs), user_id="u2").files_indexed == 1
+    assert texts(knowledge, user_id="u2") == [*BOTH, "unrelated"]
 
 
 def test_nothing_is_indexed_when_the_store_cannot_tell_what_an_older_state_means(knowledge, docs, monkeypatch):
@@ -175,6 +201,39 @@ def test_a_store_that_returns_the_id_of_an_unchanged_chunk_keeps_it(knowledge, d
     assert sorted(rows) == ["alpha one", "alpha three"]
 
 
+def test_a_partly_failed_run_does_not_make_an_unchanged_chunk_incomplete(knowledge, docs, monkeypatch):
+    rows, failing = {}, []
+
+    def add(content=None, messages=None, **kwargs):
+        text = messages[0]["content"]
+        if text in failing:
+            raise RuntimeError("busy")
+        return rows.setdefault(text, text)
+
+    monkeypatch.setattr(knowledge.memory, "add", add)
+    monkeypatch.setattr(knowledge.memory, "delete", lambda item_id: bool(rows.pop(item_id, None)))
+    knowledge.index(str(docs), user_id="u1")
+    for text in reversed(BOTH):
+        failing[:] = [text]
+        knowledge.index(str(docs), user_id="u1", force=True)
+        assert sorted(rows) == BOTH
+
+
+@pytest.mark.parametrize("wrap", [list, lambda items: SearchResult(results=items)], ids=["list", "result"])
+def test_smart_retriever_filters_typed_items_by_their_source(wrap):
+    from praisonaiagents.rag.retriever import SmartRetriever
+
+    class Store:
+        def search(self, query, **kwargs):
+            return wrap([SearchResultItem(text=s, source=s, score=0.5) for s in ("docs/a.md", "docs/b.txt")])
+
+    def found(**options):
+        return [c["text"] for c in SmartRetriever(knowledge=Store()).retrieve("q", **options).chunks]
+
+    assert found(exclude_glob=["*.md"]) == ["docs/b.txt"]
+    assert found(include_glob=["*.md"]) == ["docs/a.md"]
+
+
 def test_a_partly_failed_run_keeps_the_old_chunks_and_is_repeated(knowledge, docs, monkeypatch):
     knowledge.index(str(docs), user_id="u1")
     add = knowledge.memory.add
@@ -193,7 +252,6 @@ def test_a_partly_failed_run_keeps_the_old_chunks_and_is_repeated(knowledge, doc
 
 
 def test_smart_retriever_accepts_the_graph_relations_of_mem0():
-    from praisonaiagents.knowledge.models import SearchResult, SearchResultItem
     from praisonaiagents.rag.retriever import SmartRetriever
 
     class Store:
@@ -223,7 +281,7 @@ def test_older_state_without_ids_tells_files_of_one_name_apart(knowledge, docs):
     (docs / "y" / "README.md").write_text("new y\n")
     knowledge.index(str(docs), user_id="u1")
     stored = texts(knowledge, user_id="u1")
-    assert "new y" in stored and "about x" in stored and "about y" not in stored
+    assert "new y" in stored and "about x" in stored
 
 
 def test_a_chunk_that_keeps_failing_does_not_pile_up_the_others(knowledge, docs, monkeypatch):

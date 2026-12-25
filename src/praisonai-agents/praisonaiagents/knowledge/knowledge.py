@@ -1035,6 +1035,7 @@ class Knowledge:
                 # entry, so there they go first.
                 old_ids = tracker.get_memory_ids(filepath)
                 partial_ids = tracker.get_memory_ids(filepath, "partial_ids")
+                complete_ids = [i for i in old_ids if i not in partial_ids]
                 delete_first = bool(old_ids) and getattr(self.memory, "merges_entries", False)
                 if delete_first:
                     old_ids = self._delete_stale_chunks(old_ids, filepath)
@@ -1088,7 +1089,8 @@ class Knowledge:
                 file_info = tracker.get_file_info(filepath)
                 if failed_chunks:
                     file_info["hash"] = None  # incomplete: index it again next time
-                    file_info["partial_ids"] = [i for i in old_ids if i in partial_ids] + new_memory_ids
+                    file_info["partial_ids"] = [i for i in old_ids if i in partial_ids] + [
+                        i for i in new_memory_ids if i not in complete_ids]
                 tracker.mark_indexed(filepath, file_info, memory_ids=old_ids + new_memory_ids)
                 
                 result.files_indexed += 1
