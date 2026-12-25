@@ -49,6 +49,20 @@ export function redact(value: unknown): unknown {
   return copyOf(value, [], { left: MAX_OBJECTS });
 }
 
+/** What to log in place of `error`: the same, with its text, stack, fields and causes put through {@link redactText}. */
+export function redactError(error: unknown, depth = 0): unknown {
+  if (!(error instanceof Error)) return redact(error);
+  const { name, message, stack, cause, errors } = error as Error & { cause?: unknown; errors?: unknown };
+  const shown = Object.assign(new Error(redactText(String(message))), redact({ ...error }));
+  Object.defineProperty(shown, 'name', { value: name, configurable: true, writable: true });
+  shown.stack = typeof stack === 'string' ? redactText(stack) : undefined;
+  if (depth > MAX_DEPTH) return shown;
+  // Neither is among the fields that a copy takes along.
+  if (cause !== undefined) Object.assign(shown, { cause: redactError(cause, depth + 1) });
+  if (Array.isArray(errors)) Object.assign(shown, { errors: errors.slice(0, 10).map((one) => redactError(one, depth + 1)) });
+  return shown;
+}
+
 function copyOf(value: unknown, inside: object[], objects: { left: number }): unknown {
   if (typeof value === 'string') return redactText(value);
   if (typeof value === 'bigint' || typeof value === 'function' || typeof value === 'symbol') return String(value);

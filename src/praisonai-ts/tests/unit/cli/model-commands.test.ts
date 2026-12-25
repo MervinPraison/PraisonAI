@@ -88,6 +88,15 @@ describe('interactive', () => {
   });
 });
 
+it('git log gives the whole subject and author of a commit, with | in them', async () => {
+  const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=A | B', '-c', 'user.email=a@example.com', ...args]);
+  git('init', '-q');
+  git('commit', '-q', '--allow-empty', '-m', 'first | commit | here');
+  const { json } = await runCli('git', 'log', '--json');
+  expect(JSON.stringify(json)).toContain('"first | commit | here"');
+  expect(JSON.stringify(json)).toContain('"A | B"');
+});
+
 describe('agents run', () => {
   it.each(['sequential', 'parallel'])('runs every agent (%s)', async (mode) => {
     await start(({ body }) => ({ text: `answer of ${body.messages[0].content.match(/plan|write|check/)?.[0]}` }));
@@ -257,6 +266,7 @@ it('eval performance asks what it is given, as often as it is told', async () =>
 });
 
 it('chat gives the model AGENTS.md, as run does', async () => {
+  delete process.env.PRAISONAI_INSTRUCTION_FILES; // set for the tests in jest.setup.ts
   fs.writeFileSync('AGENTS.md', 'Answer in French.');
   await start(() => ({ text: 'Bonjour.' }));
   expect((await runMain('chat', 'Hi')).out).toBe('Bonjour.\n');
@@ -265,6 +275,42 @@ it('chat gives the model AGENTS.md, as run does', async () => {
   expect(json).toMatchObject({ data: { response: 'Bonjour.' }, meta: { tokens: { input: 100, output: 20 } } });
   expect(server.requests).toHaveLength(3);
   for (const { body } of server.requests) expect(body.messages[0]).toMatchObject({ role: 'system', content: expect.stringContaining('Answer in French.') });
+});
+
+it('chat asks for markdown only when a person reads the answer in a terminal', async () => {
+  await start(() => ({ text: 'ok' }));
+  const asked = async (terminal: boolean, ...argv: string[]) => {
+    const before = Object.getOwnPropertyDescriptor(process.stdout, 'isTTY');
+    Object.defineProperty(process.stdout, 'isTTY', { value: terminal, configurable: true });
+    try {
+      expect((await runCli('chat', 'Hi', ...argv)).code).toBe(0);
+    } finally {
+      if (before) Object.defineProperty(process.stdout, 'isTTY', before);
+      else delete (process.stdout as { isTTY?: boolean }).isTTY;
+    }
+    return JSON.stringify(server.requests[server.requests.length - 1].body.messages).includes('markdown');
+  };
+  expect(await asked(true)).toBe(true);
+  expect(await asked(true, '--stream')).toBe(true);
+  expect(await asked(false)).toBe(false);
+  expect(await asked(false, '--stream')).toBe(false);
+  expect(await asked(true, '--json')).toBe(false);
+  expect(await asked(true, '--output', 'text')).toBe(false);
+});
+
+it.each([['chat'], ['run'], ['agent']])('%s --json keeps the lines of LOGLEVEL=debug off stdout', async (command) => {
+  await start(() => ({ text: 'ok' }));
+  const { info } = console;
+  process.env.LOGLEVEL = 'debug';
+  try {
+    const { json, err } = await runMain(command, 'Hi', '--json');
+    expect(json.success).toBe(true);
+    expect(err).toContain('[DEBUG]');
+    expect((await runMain(command, 'Hi')).out).toContain('[DEBUG]');
+  } finally {
+    delete process.env.LOGLEVEL;
+    console.info = info;
+  }
 });
 
 it('a failed job says so in short lines, and with --verbose in full', async () => {

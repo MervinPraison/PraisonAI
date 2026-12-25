@@ -11,6 +11,8 @@
  *
  * Beyond Python, a condition without any `{{ }}` names its variable directly
  * (`score > 80`), and quotes around a text do not count (`{{kind}} == "bug"`).
+ * `and`, `or`, `not` and brackets cannot be read: the condition is false, with a warning.
+ * They are words like others in a quoted text, and in one that names no variable (`{{title}} == rock and roll`).
  */
 
 import { Logger } from '../../utils/logger';
@@ -43,6 +45,7 @@ const PLACEHOLDER = /\{\{([^}]+)\}\}/g;
 const OPERATOR = /\s(?:contains|in)\s|===|!==|>=|<=|==|!=|>|</i;
 const NUMBER = /^[+-]?(\d+(\.\d*)?|\.\d+)(e[+-]?\d+)?$/i;
 const QUOTED = /^(["'])(.*)\1$/s;
+const JOINED = /\s(?:and|or)\s|&&|\|\|/i;
 const FALSY = new Set(['', 'false', 'no', 'off', 'none', 'null', 'undefined']);
 
 const unquoted = (text: string): string => text.replace(QUOTED, '$2');
@@ -80,13 +83,15 @@ export function evaluateWhen(condition: unknown, variables: Record<string, any> 
     .replace(PLACEHOLDER, (match) => '\0'.repeat(match.length))
     .replace(/(^|[^\w])("[^"]*"|'[^']*')(?!\w)/g, (match, before: string) => before + '\0'.repeat(match.length - before.length));
   const found = OPERATOR.exec(masked);
+  const oneOnly = 'It can make one comparison only: there is no `and`, `or`, `not` or bracket. Quote a text that has them';
 
   if (!found) {
     const text = condition.trim();
+    if (!bare && /^[!(]|\b(?:not|and|or)\b|&&|\|\|/i.test(masked.trim())) return unreadable(oneOnly);
     if (!bare || QUOTED.test(text)) return isTrue(unquoted(fill(text).trim()));
     const value = lookup(text);
     if (value !== undefined) return isTrue(valueText(value).trim());
-    if (/\s/.test(text)) return unreadable('Use one comparison, such as score >= 80');
+    if (/\s|^[!(]/.test(text)) return unreadable('Use one comparison, such as score >= 80');
     return /^(true|yes|on)$/i.test(text) || (NUMBER.test(text) && Number(text) !== 0);
   }
 
@@ -96,10 +101,24 @@ export function evaluateWhen(condition: unknown, variables: Record<string, any> 
   const from = condition.slice(0, found.index).trim();
   const to = condition.slice(found.index + found[0].length).trim();
 
-  // A second comparison. After `==`, words with an operator in them can also be the text to compare with.
-  const more = masked.slice(found.index + found[0].length).split(/\s(?:and|or|&&|\|\|)\s/i).slice(1);
-  if (more.some((part) => OPERATOR.test(part) && (bare || part.trimStart()[0] === '\0' || !(equality || word)))) {
-    return unreadable('It can make one comparison only: there is no `and` or `or`');
+  // More than one comparison. Beside `==` and `contains`, such words can also be part of the text to
+  // compare with, unless they stand next to a value.
+  const maskedFrom = masked.slice(0, found.index).trim();
+  const maskedTo = masked.slice(found.index + found[0].length).trim();
+  const isValue = (part: string): boolean => {
+    const operand = part.replace(/^[\s(]*(?:not\s+|!)?[\s(]*/i, '');
+    return operand[0] === '\0' || (bare && lookup(operand.replace(/[\s)]+$/, '')) !== undefined);
+  };
+  const isCompound = (side: string, first: number): boolean => {
+    if (bare && lookup(side) !== undefined) return false;
+    const parts = side.split(JOINED);
+    return (/^[\s(]*(?:not\s|!)/i.test(side) && isValue(side)) || (parts.length > 1 && (!(equality || word)
+      || parts.slice(first).some(isValue) || (bare && parts.slice(1).some((part) => OPERATOR.test(part)))));
+  };
+  const open = (side: string): number => side.split('(').length - side.split(')').length;
+  if (isCompound(maskedFrom, 0) || isCompound(maskedTo, 1) || (word && /\0\s+(?:is\s+)?not$/i.test(maskedFrom))
+    || (maskedFrom[0] === '(' && open(maskedFrom) > 0 && open(maskedTo) < 0)) {
+    return unreadable(oneOnly);
   }
 
   // Without `{{ }}`, one side is the name of a variable: the left one, or the right one of

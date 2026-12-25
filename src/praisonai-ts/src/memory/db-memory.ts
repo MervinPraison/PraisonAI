@@ -4,16 +4,28 @@ import { createKeywordSearch } from '../search/keyword';
 import { randomUUID } from '../utils/uuid';
 import type { MemoryProtocol, MemoryRecord } from './adapters';
 
+/** The connections of this program. Nothing says when an agent is done with its memory, so all at one address share one. */
+const servers = new Map<string, DbAdapter>();
+
+function shared(address: string, open: () => DbAdapter): DbAdapter {
+  let server = servers.get(address);
+  if (!server) servers.set(address, (server = open()));
+  return server;
+}
+
 /** `db()` at the given address or the one in the environment; or what to do when there is none. */
 export async function openServer(type: 'redis' | 'postgres', config: Record<string, any>): Promise<DbAdapter | string> {
   const { db, createDbAdapter } = await import('../db');
   const url = config.url ?? config.connectionString ?? config.connection_string;
-  if (url) return db(url);
+  if (url) return shared(url, () => db(url));
   const { host, port, database, password } = config;
-  if (host) return createDbAdapter({ type, host, port, database, username: config.username ?? config.user, password });
+  if (host) {
+    const parts = { type, host, port, database, username: config.username ?? config.user, password };
+    return shared(JSON.stringify(parts), () => createDbAdapter(parts));
+  }
   const variable = type === 'redis' ? 'REDIS_URL' : 'DATABASE_URL';
   const known = process.env[variable];
-  if (known && (type === 'redis' ? /^(rediss?|upstash):/ : /^(postgres(ql)?|neon):/).test(known)) return db(known);
+  if (known && (type === 'redis' ? /^(rediss?|upstash):/ : /^(postgres(ql)?|neon):/).test(known)) return shared(known, () => db(known));
   return `Set ${variable} to a ${type}:// address, or pass { backend: '${type}', config: { url } }.`;
 }
 

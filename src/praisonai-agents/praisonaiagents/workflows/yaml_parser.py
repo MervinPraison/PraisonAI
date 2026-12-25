@@ -691,7 +691,7 @@ class YAMLWorkflowParser:
         
         Args:
             name: Agent name
-            llm: LLM model (e.g., openai/sora-2)
+            llm: LLM model (e.g., vertex_ai/veo-3.1-fast-generate-001)
             config: Full agent configuration
             
         Returns:

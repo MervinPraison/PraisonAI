@@ -6,7 +6,10 @@
 import { createHash } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
+import { ToolApprovalDeniedError, approvedArguments } from '../../ai/tool-approval';
 import { resolveWorkspacePath } from '../../utils/safe-path';
+import type { ToolContext } from '../decorator';
+import { isSecretFile } from './secret-files';
 
 export interface LocalToolOptions {
   /** The folder the tools stay inside. Default: the current folder. */
@@ -45,6 +48,25 @@ export class Workspace {
   /** The same, but a path that names a link stays that link. Its folder must be in the workspace. */
   resolveEntry(given: string): string {
     return resolveWorkspacePath(this.root, given, true);
+  }
+
+  /**
+   * Ask a person before `tool` reads `given`, when that is a file of keys or passwords. Gives the
+   * arguments to go on with, and throws on a refusal. An approval of the agent's own counts when
+   * the path it was asked about says what the file is, so not for `notes.txt` that links to `.env`.
+   */
+  async askForSecret<T extends object>(tool: string, args: T, given: string, context?: ToolContext): Promise<T> {
+    const target = this.resolve(given);
+    const named = isSecretFile(given);
+    if (!(named || isSecretFile(target)) || (named && context?.approved)) return args;
+    if (!fs.statSync(target, { throwIfNoEntry: false })?.isFile()) return args;
+    const reason = `${this.show(target)} can hold keys or passwords, so ${tool} needs approval to read it`;
+    try {
+      return await approvedArguments({ toolName: tool, input: args, reason, riskLevel: 'high' }, context);
+    } catch (error) {
+      if (error instanceof ToolApprovalDeniedError) error.message += `. ${reason}.`;
+      throw error;
+    }
   }
 
   /** A path as the model should see and use it. */

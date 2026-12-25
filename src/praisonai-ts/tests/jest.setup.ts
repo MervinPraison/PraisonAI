@@ -17,6 +17,9 @@ if (!/[\\/]tests[\\/]live[\\/]/.test(expect.getState().testPath ?? '')) {
   };
 }
 
+// This package has an AGENTS.md of its own, which agents would read here.
+process.env.PRAISONAI_INSTRUCTION_FILES ??= 'false';
+
 // Global test setup can go here
 beforeAll(() => {
   // Setup any global test environment

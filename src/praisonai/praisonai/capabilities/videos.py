@@ -8,6 +8,11 @@ from dataclasses import dataclass, field
 from typing import Optional, List, Any, Dict
 
 
+# Same as VideoAgent.DEFAULT_MODEL; a test keeps them equal.
+_DEFAULT_MODEL = "vertex_ai/veo-3.1-fast-generate-001"
+_DEFAULT_MODEL_SECONDS = "4"
+
+
 @dataclass
 class VideoResult:
     """Result from video generation."""
@@ -19,7 +24,7 @@ class VideoResult:
 
 
 def _build_call_kwargs(
-    model: str,
+    model: Optional[str],
     prompt: str,
     duration: Optional[int],
     aspect_ratio: Optional[str],
@@ -34,21 +39,36 @@ def _build_call_kwargs(
     present. Map ``duration`` to ``seconds`` and drop anything left unset.
     """
     call_kwargs: Dict[str, Any] = {
-        'model': model,
+        'model': model or _DEFAULT_MODEL,
         'prompt': prompt,
         'timeout': timeout,
     }
     if duration is not None and 'seconds' not in kwargs:
         call_kwargs['seconds'] = str(duration)
+    elif 'seconds' not in kwargs and not model:
+        # Veo makes, and bills, 8 seconds when no length is sent. A caller who
+        # names the model keeps that provider default.
+        call_kwargs['seconds'] = _DEFAULT_MODEL_SECONDS
     if aspect_ratio is not None:
         call_kwargs['aspect_ratio'] = aspect_ratio
     call_kwargs.update(kwargs)
     return call_kwargs
 
 
+def _raise_if_google_auth_missing(error: Exception) -> None:
+    try:
+        from praisonaiagents.agent.video_agent import google_setup_error
+    except ImportError:  # praisonaiagents 1.10.0 and older
+        return
+
+    setup_error = google_setup_error(error)
+    if setup_error:
+        raise setup_error from error
+
+
 def video_generate(
     prompt: str,
-    model: str = "openai/sora-2",
+    model: Optional[str] = None,
     duration: Optional[int] = None,
     aspect_ratio: Optional[str] = None,
     timeout: float = 600.0,
@@ -62,10 +82,11 @@ def video_generate(
     
     Args:
         prompt: Text description of the video to generate
-        model: Model name (e.g., "openai/sora-2")
+        model: Model name. When None, "vertex_ai/veo-3.1-fast-generate-001".
         duration: Video duration in seconds. Sent as ``seconds`` (the OpenAI
             Videos API field) unless ``seconds`` is passed explicitly.
-            Omitted when None, so the provider default applies.
+            When None, a call without a model makes 4 seconds, and a named
+            model uses its provider's default.
         aspect_ratio: Aspect ratio (e.g., "16:9", "9:16", "1:1"). Only
             forwarded when set; OpenAI-style providers take ``size`` instead.
         timeout: Request timeout in seconds
@@ -100,7 +121,7 @@ def video_generate(
             url=getattr(response, 'url', None),
             id=getattr(response, 'id', None),
             status=getattr(response, 'status', 'completed'),
-            model=model,
+            model=call_kwargs['model'],
             metadata=metadata or {},
         )
     except AttributeError:
@@ -109,11 +130,14 @@ def video_generate(
             "Video generation is not yet fully supported. "
             "Please check LiteLLM documentation for available video models."
         )
+    except Exception as error:
+        _raise_if_google_auth_missing(error)
+        raise
 
 
 async def avideo_generate(
     prompt: str,
-    model: str = "openai/sora-2",
+    model: Optional[str] = None,
     duration: Optional[int] = None,
     aspect_ratio: Optional[str] = None,
     timeout: float = 600.0,
@@ -146,7 +170,7 @@ async def avideo_generate(
             url=getattr(response, 'url', None),
             id=getattr(response, 'id', None),
             status=getattr(response, 'status', 'completed'),
-            model=model,
+            model=call_kwargs['model'],
             metadata=metadata or {},
         )
     except AttributeError:
@@ -154,3 +178,6 @@ async def avideo_generate(
             "Video generation is not yet fully supported. "
             "Please check LiteLLM documentation for available video models."
         )
+    except Exception as error:
+        _raise_if_google_auth_missing(error)
+        raise

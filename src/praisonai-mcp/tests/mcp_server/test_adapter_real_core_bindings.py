@@ -215,6 +215,31 @@ def test_default_models_reach_the_capability(isolated_registry, monkeypatch):
     assert calls["agent"]["llm"] == "gpt-6-luna"
 
 
+def test_video_tool_shows_the_google_setup_message(isolated_registry, monkeypatch):
+    """A missing provider package is not the same as a missing video capability."""
+    from praisonai_mcp.mcp_server.adapters import extended_capabilities
+
+    def generate(**kwargs):
+        raise ImportError("pip install google-auth")
+
+    monkeypatch.setattr(extended_capabilities, "_cap", lambda name: generate)
+    extended_capabilities.register_extended_capability_tools()
+
+    answer = _tool(isolated_registry, "praisonai.videos.generate")(prompt="a cat")
+    assert "pip install google-auth" in answer
+
+
+def test_video_tool_default_model_matches_core(isolated_registry):
+    import inspect
+
+    from praisonai_mcp.mcp_server.adapters import extended_capabilities
+    from praisonaiagents import VideoAgent
+
+    extended_capabilities.register_extended_capability_tools()
+    tool = _tool(isolated_registry, "praisonai.videos.generate")
+    assert inspect.signature(tool).parameters["model"].default == VideoAgent.DEFAULT_MODEL
+
+
 def test_generators_signatures_accept_adapter_args():
     """AgentsGenerator needs config_list; AutoGenerator takes pattern in ctor."""
     pytest.importorskip("praisonai")

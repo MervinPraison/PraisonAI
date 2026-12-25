@@ -2,7 +2,7 @@
  * File tools: read_file, write_file, list_files, get_file_info, copy_file,
  * move_file and delete_file. Same names and arguments as Python
  * (`tools/file_tools.py`). They stay inside one folder, and those that change
- * something ask for approval first.
+ * something ask for approval first, as does reading a file of keys or passwords.
  */
 import * as fs from 'fs';
 import * as path from 'path';
@@ -66,8 +66,8 @@ export function fileTools(options: LocalToolOptions | Workspace = {}) {
         'limit?': ['integer', `How many lines to read, at most ${MAX_LINES}`],
         'line_numbers?': ['boolean', 'false returns the text without line numbers. Default: true'],
       }),
-      execute: ({ filepath, offset = 1, limit = MAX_LINES, line_numbers = true }:
-        { filepath: string; offset?: number; limit?: number; line_numbers?: boolean }) => {
+      execute: async (given: { filepath: string; offset?: number; limit?: number; line_numbers?: boolean }, context) => {
+        const { filepath, offset = 1, limit = MAX_LINES, line_numbers = true } = await workspace.askForSecret('read_file', given, given.filepath, context);
         const target = workspace.resolve(filepath);
         const { text } = workspace.read(target);
         workspace.remember(target, text);

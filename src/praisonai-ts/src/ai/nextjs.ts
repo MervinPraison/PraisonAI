@@ -5,7 +5,10 @@
  */
 
 import type { RouteAgentSource } from './request-agent';
-import { corsHeaders, errorText, HttpError, sendResponse, sseEvent, streamResponse, textEvents } from '../utils/web-server';
+import { redactError } from '../observability/redact';
+import {
+  corsHeaders, errorText, hasText, HttpError, sendResponse, sseEvent, streamResponse, textEvents, textPieces, wholeAnswer,
+} from '../utils/web-server';
 
 export interface RouteHandlerConfig {
   /**
@@ -98,16 +101,17 @@ export function createRouteHandler(config: RouteHandlerConfig) {
       const result = await limit.race(run(body, visitor.signal, limit.signal));
 
       // Handle streaming response
-      if (config.streaming !== false && result.textStream) {
+      const pieces = textPieces(result);
+      if (config.streaming !== false && pieces) {
         return streamResponse((gone) => {
           // The visitor left: stop the model too.
           gone.addEventListener('abort', () => visitor.abort(), { once: true });
-          return sseEvents(limit.stream(result.textStream), Boolean(config.agent), visitor.signal);
+          return sseEvents(limit.stream(pieces), Boolean(config.agent), visitor.signal);
         }, cors);
       }
 
       // Handle toDataStreamResponse if available (AI SDK)
-      if (result.toDataStreamResponse && !result.textStream) {
+      if (result.toDataStreamResponse && !pieces) {
         return result.toDataStreamResponse();
       }
 
@@ -122,7 +126,7 @@ export function createRouteHandler(config: RouteHandlerConfig) {
       });
     } catch (error: any) {
       const badRequest = error.name === 'BadRequestError';
-      if (!badRequest && !visitor.signal.aborted) console.error('Route handler error:', error);
+      if (!badRequest && !visitor.signal.aborted) console.error('Route handler error:', redactError(error));
       return new Response(
         JSON.stringify({ error: errorText(error) }),
         {
@@ -184,13 +188,14 @@ export function createPagesHandler(config: RouteHandlerConfig) {
       const result = await limit.race(run(req.body, visitor.signal, limit.signal));
 
       // Handle streaming response
-      if (config.streaming !== false && result.textStream) {
+      const pieces = textPieces(result);
+      if (config.streaming !== false && pieces) {
         res.setHeader('Content-Type', 'text/event-stream');
         // `no-transform`: the gzip of `next start` would hold the stream back until its end.
         res.setHeader('Cache-Control', 'no-cache, no-transform');
         res.setHeader('Connection', 'keep-alive');
 
-        for await (const event of sseEvents(limit.stream(result.textStream), Boolean(config.agent), visitor.signal)) {
+        for await (const event of sseEvents(limit.stream(pieces), Boolean(config.agent), visitor.signal)) {
           if (visitor.signal.aborted) return;
           res.write(event);
         }
@@ -205,7 +210,7 @@ export function createPagesHandler(config: RouteHandlerConfig) {
     } catch (error: any) {
       if (visitor.signal.aborted) return;
       const badRequest = error.name === 'BadRequestError';
-      if (!badRequest) console.error('Pages handler error:', error);
+      if (!badRequest) console.error('Pages handler error:', redactError(error));
       res.status(badRequest ? 400 : error instanceof HttpError ? error.status : 500).json({ error: errorText(error) });
     }
   };
@@ -291,7 +296,7 @@ async function* sseEvents(
     yield sseEvent({ type: 'done' });
   } catch (error: any) {
     if (signal.aborted) return;
-    if (error?.code !== 'CANCELLED') console.error('Route handler error:', error);
+    if (error?.code !== 'CANCELLED') console.error('Route handler error:', redactError(error));
     yield sseEvent({ type: 'error', error: errorText(error) });
   }
 }
@@ -300,6 +305,8 @@ async function* sseEvents(
 async function toResponseData(result: any, fromAgent: boolean): Promise<unknown> {
   if (fromAgent) return { text: result.text, response: result.text };
   if (typeof result === 'string') return { text: result };
+  const pieces = textPieces(result);
+  if (pieces && !hasText(result)) return wholeAnswer(result, pieces);
   return result.text ? { text: await result.text, usage: await result.usage } : result;
 }
 

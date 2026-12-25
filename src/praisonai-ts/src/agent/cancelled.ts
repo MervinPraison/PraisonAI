@@ -13,7 +13,7 @@ export function untilAborted<T>(work: Promise<T>, signal: AbortSignal | undefine
   return new Promise((resolve, reject) => {
     const stop = () => {
       // The run says once that it was cancelled: not every agent at work as well.
-      if (typeof signal.reason === 'object' && signal.reason !== null) expectAbort(signal.reason);
+      expectAbort(signal.reason);
       reject(cancelledOr(undefined, signal));
     };
     if (signal.aborted) stop();

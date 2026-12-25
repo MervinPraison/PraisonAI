@@ -2,7 +2,7 @@
 import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { MCPTool, MCPToolInfo, type MCPToolSettings } from './mcpSse';
 import type { MCPConnectionOptions } from './mcpHttpStreaming';
-import { connectFailed, createMcpLifecycle, createToolDiscoveryClient, discoverMcpTools } from '../utils/mcp-pagination';
+import { connectFailed, connectWithin, createMcpLifecycle, createToolDiscoveryClient, discoverMcpTools } from '../utils/mcp-pagination';
 import { setHidden } from '../utils/hidden';
 
 export type TransportType = 'auto' | 'sse' | 'http-streaming' | 'stdio' | 'websocket';
@@ -171,7 +171,7 @@ export class MCP implements Iterable<MCPTool> {
       const client = this.createClient(Client);
       const { transport, timeout } = await this.createTransport();
       try {
-        await client.connect(transport, { timeout });
+        await connectWithin(client, transport, timeout);
         if (this.client !== old) throw new Error('the MCP client is closed');
       } catch (error) {
         await client.close().catch(() => {});

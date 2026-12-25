@@ -21,6 +21,12 @@ export interface ParsedArgs {
 /** Still flags of this CLI after the command line of another program (`mcp add fs npx -y server --json`). */
 const OUTPUT_FLAGS = new Set(['--json', '--output', '--verbose']);
 
+/** Whether the last word is the argument that the command needs: `sandbox exec --json true` runs `true`. */
+function isOnlyArgument({ command, subcommand, args }: ParsedArgs, wordsLeft: number): boolean {
+  const spec = subcommand ? COMMANDS[command].subcommands?.[subcommand] : COMMANDS[command];
+  return wordsLeft === 1 && args.length === 0 && Boolean(spec?.args?.[0]?.required);
+}
+
 /**
  * Parse command line arguments according to CLI spec
  */
@@ -51,7 +57,9 @@ function parseArgs(argv: string[]): ParsedArgs {
 
     const isLongFlag = arg.startsWith('--');
     if (isLongFlag || (arg.startsWith('-') && arg.length === 2)) {
-      const key = arg.slice(isLongFlag ? 2 : 1);
+      // `--json=true`. For an option that is not on/off the text stays whole, and is refused.
+      const [, onOff, given] = /^--([^=]+)=(true|false)$/.exec(arg) ?? [];
+      const key = onOff ?? arg.slice(isLongFlag ? 2 : 1);
       const matches = (flag: { name: string; short?: string }) =>
         (isLongFlag ? flag.name : flag.short) === key;
       const command = COMMANDS[result.command];
@@ -66,7 +74,14 @@ function parseArgs(argv: string[]): ParsedArgs {
       const flagName = flag?.name ?? key;
       const nextArg = argv[i + 1];
 
-      if (flag?.type === 'boolean' || !nextArg || nextArg.startsWith('-')) {
+      if (given && flag?.type !== 'boolean') {
+        result.options[arg.slice(2)] = true;
+      } else if (given) {
+        result.options[flagName] = given === 'true';
+      } else if (flag?.type === 'boolean' && literalFrom === undefined && /^(true|false)$/.test(nextArg ?? '') && !isOnlyArgument(result, argv.length - i - 1)) {
+        result.options[flagName] = nextArg === 'true';
+        i++;
+      } else if (flag?.type === 'boolean' || !nextArg || nextArg.startsWith('-')) {
         result.options[flagName] = true;
       } else {
         // `0` stays text: commands take a number 0 for a flag that was not given.
@@ -127,9 +142,12 @@ function keepCompiledCode(): void {
 /**
  * Log lines without their context: a stack, and what the server sent. A command
  * says itself what went wrong; `--verbose` and LOGLEVEL=debug show the rest.
+ * With `--json` all of them go to stderr.
  */
-async function shortLogLines(): Promise<void> {
+async function setUpLogs(options: ParsedArgs['options']): Promise<void> {
   const { Logger } = await import('../utils/logger');
+  Logger.offStdout = options.output === 'json';
+  if (options.verbose || process.env.LOGLEVEL === 'debug') return;
   Logger.setFormatter({ format: ({ level, message }) => `[${level === 'WARNING' ? 'WARN' : level}] ${message}` });
 }
 
@@ -138,8 +156,6 @@ async function shortLogLines(): Promise<void> {
  */
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
-  // A person who works in a project folder wants its AGENTS.md used, as other coding tools do.
-  process.env.PRAISONAI_INSTRUCTION_FILES ??= 'true';
 
   // Fast path for version
   if (argv.length === 0 || argv[0] === '--help' || argv[0] === '-h') {
@@ -158,7 +174,7 @@ async function main(): Promise<void> {
   const parsed = parseArgs(argv);
   // The AI SDK announces its warnings here, which must not end up in the JSON on stdout.
   if (parsed.options.output === 'json') console.info = console.error;
-  if (!parsed.options.verbose && process.env.LOGLEVEL !== 'debug') await shortLogLines();
+  await setUpLogs(parsed.options);
   await executeCommand(parsed);
 }
 

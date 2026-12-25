@@ -3,7 +3,7 @@ import { randomUUID } from 'crypto';
 import { completeToolRounds } from '../agent/features/conversation-window';
 import { isSdkAgent } from '../agent/fork';
 import type { Answerer } from '../agent/served-events';
-import { redactText } from '../observability/redact';
+import { redactError, redactText } from '../observability/redact';
 import { AgentSessions } from '../os/agent-sessions';
 import { errorText } from '../utils/web-server';
 import { a2uiMessagesOf, A2UI_MIME_TYPE } from './a2ui';
@@ -110,7 +110,7 @@ export class AGUIRuns {
       yield { type: 'RUN_FINISHED', threadId, runId, outcome: { type: 'success' } };
     } catch (error: any) {
       if (signal.aborted) return;
-      console.error('AG-UI run failed:', error);
+      console.error('AG-UI run failed:', redactError(error));
       yield { type: 'RUN_ERROR', message: errorText(error, 'The agent failed') };
     }
   }

@@ -65,6 +65,9 @@ def _record_turns():
         _turn_counters.reset(token)
 
 
+record_turns = _record_turns  # public name for other PraisonAI packages (G-22); the private name stays
+
+
 def _turn_error(turns, agent):
     """Why the last of ``agent``'s own ``turns`` failed, or None.
 
@@ -167,7 +170,7 @@ async def _abackoff(agent, seconds, cancel_token):
         cancel_token is not None and getattr(cancel_token, "is_set", lambda: False)()))
 
 
-def _uses_builtin_llm_request_limits(llm, *, asynchronous):
+def _uses_builtin_llm_request_limits(llm, *, asynchronous, entry="get_response"):
     """Check whether dispatch and the underlying request path honor per-request limits."""
     from ..llm.llm import LLM
 
@@ -180,7 +183,7 @@ def _uses_builtin_llm_request_limits(llm, *, asynchronous):
          "_call_responses_api_async", "_call_responses_api_async_impl",
          "_stream_responses_api_async", "_stream_responses_api_async_impl")
         if asynchronous
-        else ("get_response", "_completion_with_retry", "_call_with_retry",
+        else (entry, "_completion_with_retry", "_call_with_retry",
               "_call_responses_api", "_call_responses_api_impl",
               "_stream_responses_api", "_stream_responses_api_impl",
               "_stream_responses_api_events", "_responses_stream_events")
@@ -312,6 +315,25 @@ def _stopped_unanswered(cancel_token):
     return not (turn and len(turn) > 2 and turn[2]["answered"])
 
 
+def _acquire_slot(limiter, cancel_token):
+    """Wait for a slot of the agent's rate limiter, if it has one, but not longer than the turn."""
+    if limiter is None:
+        return
+    if cancel_token is None:
+        return limiter.acquire()
+    run_limited(partial(_check_chat_cancelled, cancel_token), limiter.acquire)
+
+
+async def _aacquire_slot(limiter, cancel_token, *, on_thread=False):
+    """Async twin of :func:`_acquire_slot`. ``on_thread``: use the limiter's synchronous wait."""
+    if limiter is None:
+        return
+    wait = asyncio.to_thread(limiter.acquire) if on_thread else limiter.acquire_async()
+    if cancel_token is None:
+        return await wait
+    await arun_limited(partial(_check_chat_cancelled, cancel_token), wait)
+
+
 def _note_stopped_turn(agent, cancel_token):
     """Keep why the turn stopped, if one of its checks saw it cancelled or out of time."""
     if getattr(cancel_token, "timed_out", False):
@@ -327,7 +349,8 @@ def _enter_turn(agent, cancel):
     outer = _active_turn_cancel.get()
     deadline = getattr(cancel, "deadline", None)
     limit = _run_deadline.set(deadline) if isinstance(deadline, (int, float)) else None
-    counters = {"tools": 0, "error": None, "timed_out": False, "emptied": False,
+    counters = {"tools": 0, "given": (),  # tools started, and the turn's own ``tools=`` once one did
+                "error": None, "timed_out": False, "emptied": False,
                 "answered": False,  # an answer of the model was approved
                 "notice": None,  # LiteLLM's reply for a stopped turn, once it gave one
                 "agent": agent,
@@ -452,6 +475,9 @@ def _stop_scope(stop=None):
         if owned:
             stop.set()
         _run_stops.reset(token)
+
+
+stop_scope = _stop_scope  # public name for other PraisonAI packages (G-22); the private name stays
 
 
 def _run_is_over():
@@ -753,6 +779,20 @@ class ChatMixin:
         if explicit or not callable(begin_turn):
             return _TurnCancelToken(source, deadline=deadline)
         return _TurnCancelToken(source, turn_id=begin_turn(), deadline=deadline)
+
+    @contextlib.contextmanager
+    def _backend_turn(self, cancel_token):
+        """A turn of a managed backend, with its cancel token. A stop during the run is this turn's."""
+        self._last_stop_reason = "completed"
+        cancel = cancel_token if cancel_token is not None else getattr(self, "interrupt_controller", None)
+        turn_token = self._turn_cancel_token(cancel, explicit=cancel_token is not None)
+        try:
+            _check_chat_cancelled(turn_token)
+            yield turn_token
+        finally:
+            if turn_token is not None:
+                _note_stopped_turn(self, turn_token)
+                turn_token.close()
 
     _notify_tool_call = staticmethod(notify_tool_call)
 
@@ -3083,9 +3123,8 @@ class ChatMixin:
                     limiter if limiter is not None and _uses_builtin_llm_request_limits(llm, asynchronous=False) else None
                 )
                 with self._llm_usage_sink(llm, tally), _bind_agent_request_limiter(llm, request_limiter, cancel_token):
-                    if limiter is not None and request_limiter is None:
-                        limiter.acquire()
-                        _check_chat_cancelled(cancel_token)
+                    if request_limiter is None:
+                        _acquire_slot(limiter, cancel_token)
                     return llm.get_response(**llm_kwargs)
             except (ToolExecutionError, BudgetExceededError, InterruptedError):
                 raise
@@ -3113,9 +3152,8 @@ class ChatMixin:
                     limiter if limiter is not None and _uses_builtin_llm_request_limits(llm, asynchronous=True) else None
                 )
                 with self._llm_usage_sink(llm, tally), _bind_agent_request_limiter(llm, request_limiter, cancel_token):
-                    if limiter is not None and request_limiter is None:
-                        await limiter.acquire_async()
-                        _check_chat_cancelled(cancel_token)
+                    if request_limiter is None:
+                        await _aacquire_slot(limiter, cancel_token)
                     return await llm.get_response_async(**llm_kwargs)
             except (ToolExecutionError, BudgetExceededError, InterruptedError):
                 raise
@@ -3979,9 +4017,8 @@ class ChatMixin:
                 with self._llm_usage_sink(llm, custom_usage), _bind_agent_request_limiter(
                     llm, request_limiter, cancel_token
                 ):
-                    if limiter is not None and request_limiter is None:
-                        limiter.acquire()
-                        _check_chat_cancelled(cancel_token)
+                    if request_limiter is None:
+                        _acquire_slot(limiter, cancel_token)
                     return self._chat_completion_with_retry(**kwargs)
 
         # Smart fallback for streaming: try streaming first, fall back to non-streaming if unsupported
@@ -4889,12 +4926,8 @@ class ChatMixin:
                 with self._llm_usage_sink(dispatched_llm, usage_tally), _bind_agent_request_limiter(
                     dispatched_llm, request_limiter, cancel_token
                 ):
-                    if limiter is not None and request_limiter is None:
-                        if _sync_rate_limit:
-                            await asyncio.to_thread(limiter.acquire)
-                        else:
-                            await limiter.acquire_async()
-                        _check_chat_cancelled(cancel_token)
+                    if request_limiter is None:
+                        await _aacquire_slot(limiter, cancel_token, on_thread=_sync_rate_limit)
                     final_response = await dispatcher.achat_completion(**dispatch_kwargs)
 
             _prompt_tokens, _completion_tokens, _cost_usd = self._extract_llm_usage(
@@ -5316,15 +5349,6 @@ class ChatMixin:
             # handing off to the managed backend, so backend requests obey the
             # same request limits and cancel token as direct-LLM calls instead
             # of bypassing both guards (parity with the async achat() path).
-            _cancel = cancel_token if cancel_token is not None else getattr(self, "interrupt_controller", None)
-            if _cancel is not None and getattr(_cancel, "is_set", lambda: False)():
-                reason = getattr(_cancel, "reason", None) or "cancelled before backend call"
-                raise InterruptedError(f"Agent chat cancelled: {reason}")
-            if self._rate_limiter is not None:
-                self._rate_limiter.acquire()
-            if _cancel is not None and getattr(_cancel, "is_set", lambda: False)():
-                reason = getattr(_cancel, "reason", None) or "cancelled before backend call"
-                raise InterruptedError(f"Agent chat cancelled: {reason}")
             # Extract kwargs for delegation, excluding 'self' and function locals
             delegation_kwargs = {
                 'temperature': temperature,
@@ -5342,7 +5366,9 @@ class ChatMixin:
                 'attachments': attachments,
                 'tool_choice': tool_choice
             }
-            return self._delegate_to_backend(prompt, **delegation_kwargs)
+            with self._backend_turn(cancel_token) as _cancel:
+                _acquire_slot(self._rate_limiter, _cancel)
+                return self._delegate_to_backend(prompt, **delegation_kwargs)
 
         # Emit context trace event (zero overhead when not set)
         from ..trace.context_events import get_context_emitter
@@ -5442,8 +5468,8 @@ class ChatMixin:
         self._last_stop_reason = "completed"
         self._last_error = None
         cli_backend = getattr(self, "_cli_backend", None)
-        if self._rate_limiter is not None and cli_backend is not None:
-            self._rate_limiter.acquire()
+        if cli_backend is not None:
+            _acquire_slot(self._rate_limiter, cancel_token)
         
         # Initialize DB session on first chat (lazy)
         self._init_db_session()
@@ -6078,15 +6104,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             # handing off to the managed backend, so backend requests obey the
             # same request limits and cancel token as direct-LLM calls instead
             # of bypassing both guards.
-            _cancel = cancel_token if cancel_token is not None else getattr(self, "interrupt_controller", None)
-            if _cancel is not None and getattr(_cancel, "is_set", lambda: False)():
-                reason = getattr(_cancel, "reason", None) or "cancelled before backend call"
-                raise InterruptedError(f"Agent chat cancelled: {reason}")
-            if self._rate_limiter is not None:
-                await self._rate_limiter.acquire_async()
-            if _cancel is not None and getattr(_cancel, "is_set", lambda: False)():
-                reason = getattr(_cancel, "reason", None) or "cancelled before backend call"
-                raise InterruptedError(f"Agent chat cancelled: {reason}")
             delegation_kwargs = {
                 'temperature': temperature,
                 'tools': tools,
@@ -6103,7 +6120,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 'attachments': attachments,
                 'tool_choice': tool_choice,
             }
-            return await self._adelegate_to_backend(prompt, **delegation_kwargs)
+            with self._backend_turn(cancel_token) as _cancel:
+                await _aacquire_slot(self._rate_limiter, _cancel)
+                return await self._adelegate_to_backend(prompt, **delegation_kwargs)
 
         # Emit context trace event (zero overhead when not set)
         from ..trace.context_events import get_context_emitter
@@ -6283,11 +6302,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         self._last_stop_reason = "completed"
         self._last_error = None
         cli_backend = getattr(self, "_cli_backend", None)
-        if self._rate_limiter is not None and (
-            cli_backend is not None
-            or (not self._using_custom_llm and not getattr(self, "_use_unified_llm_dispatch", True))
+        if cli_backend is not None or (
+            not self._using_custom_llm and not getattr(self, "_use_unified_llm_dispatch", True)
         ):
-            await self._rate_limiter.acquire_async()
+            await _aacquire_slot(self._rate_limiter, cancel_token)
         # C2 - cooperative cancellation: abort early if a pre-set token is given
         _cancel = cancel_token if cancel_token is not None else getattr(self, "interrupt_controller", None)
         if _cancel is not None and getattr(_cancel, "is_set", lambda: False)():
@@ -7303,6 +7321,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         status = "completed"
         if _trace_emitter._enabled:
             _trace_emitter.agent_start(self.name, {"role": self.role, "goal": self.goal})
+        # Cancellation and time limit, resolved once for the whole turn before its first
+        # wait (explicit token first, then the interrupt controller, as chat() does).
+        cancel = kwargs.get("cancel_token")
+        kwargs["cancel_token"] = turn_token = self._turn_cancel_token(
+            cancel if cancel is not None else getattr(self, "interrupt_controller", None),
+            explicit=cancel is not None)
         try:
             # _start_stream_turn returns "failed" when a guardrail or hook blocks the turn
             # and "cancelled" when a cancel or time limit cut it, matching chat().
@@ -7321,10 +7345,18 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         finally:
             if _trace_emitter._enabled:
                 _trace_emitter.agent_end(self.name, {"status": status})
+            if turn_token is not None:
+                _note_stopped_turn(self, turn_token)
+                turn_token.close()
             try:
                 _turn_loop_guard.reset(guard_token)
             except (ValueError, LookupError):
                 _turn_loop_guard.set(None)
+
+    def _llm_takes_stream_slots(self):
+        """Whether the LLM takes a rate-limit slot before each request of a stream, as it does in chat()."""
+        return self._using_custom_llm and _uses_builtin_llm_request_limits(
+            self.llm_instance, asynchronous=False, entry="get_response_stream")
 
     def _start_stream_turn(self, prompt: str, **kwargs) -> Generator[str, None, Optional[str]]:
         self._last_stop_reason = "completed"
@@ -7353,8 +7385,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
         # Same pre-turn checks as chat()/achat(): a streamed turn must not
         # bypass a configured rate limit or a blocking BEFORE_AGENT hook.
-        if getattr(self, '_rate_limiter', None) is not None:
-            self._rate_limiter.acquire()
+        if not self._llm_takes_stream_slots():
+            _acquire_slot(getattr(self, '_rate_limiter', None), kwargs.get('cancel_token'))
         tools = kwargs.get("tools")
         if isinstance(tools, list) and not tools:
             tools = self.tools  # Match the streaming tool selection below.
@@ -7408,14 +7440,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # begin_durable_run), so the prompt reaching this generator is already
         # validated/transformed. Kept out of this impl so a blocked prompt never
         # opens a durable run that would then finalize as "succeeded".
-        # Cancellation, resolved once for the whole streamed turn (explicit
-        # token first, then the interrupt controller, as chat() does). A token
-        # that is already set stops the turn before any request (F-09).
-        _stream_cancel_source = kwargs.get('cancel_token')
-        if _stream_cancel_source is None:
-            _stream_cancel_source = getattr(self, "interrupt_controller", None)
-        _stream_cancel_token = self._turn_cancel_token(
-            _stream_cancel_source, explicit=kwargs.get('cancel_token') is not None)
+        # The turn's token comes from _start_stream. One that is already set stops
+        # the turn before any request (F-09).
+        _stream_cancel_token = kwargs.get('cancel_token')
         if _stream_cancel_token is not None and _stream_cancel_token.is_set():
             _note_stopped_turn(self, _stream_cancel_token)
             reason = getattr(_stream_cancel_token, "reason", None) or "cancelled before LLM call"
@@ -7621,10 +7648,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # any tool follow-ups) is recorded on the agent (F-08).
                     from ..llm.llm import LLM, _bind_agent_request_limiter
                     _bind_turn = self._llm_turn_binding(self.llm_instance, _custom_llm_tally, live=True)
+                    _limiter = getattr(self, "_rate_limiter", None) if self._llm_takes_stream_slots() else None
 
                     @contextlib.contextmanager
                     def _bind_step():
-                        with _bind_turn(), _bind_agent_request_limiter(self.llm_instance, None, _stream_cancel_token):
+                        with _bind_turn(), _bind_agent_request_limiter(self.llm_instance, _limiter, _stream_cancel_token):
                             yield
 
                     _start_custom = partial(self.llm_instance.get_response_stream, **stream_llm_kwargs)
@@ -8255,6 +8283,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             attempt = 0
                             while True:
                                 _check_chat_cancelled(_stream_cancel_token)
+                                _acquire_slot(getattr(self, "_rate_limiter", None), _stream_cancel_token)
                                 try:
                                     _client = self._openai_client.sync_client
                                     provider_stream = _send_natively(
@@ -8265,8 +8294,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     if delay is None:
                                         raise
                                     _sleep_unless_cancelled(delay, _stream_cancel_token)
-                                    if getattr(self, "_rate_limiter", None) is not None:
-                                        self._rate_limiter.acquire()
                                     attempt += 1
                             if _model_middleware is not None:
                                 provider_stream = _model_middleware.tee(provider_stream)
@@ -8427,8 +8454,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     if _tools_ran or _yielded_text or _no_replay or is_hook_failure(e):
                         raise
                     # Fall back to simulated streaming (preserving newlines/indentation)
-                    if _stream_cancel_token is not None:  # the same limit, not a new one
-                        kwargs["cancel_token"] = _stream_cancel_token
                     response = self._stream_fallback_chat(
                         self._prompt_with_steering(prompt, _steering_notes), kwargs, e, _prompt_stored)
                     if response:
@@ -8482,8 +8507,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 return "failed"
             # Graceful fallback to non-streaming if streaming fails
             logger.warning("Streaming failed, falling back to regular response: %s", _redacted(e))
-            if _stream_cancel_token is not None:  # the same limit, not a new one
-                kwargs["cancel_token"] = _stream_cancel_token
             response = self._stream_fallback_chat(
                 self._prompt_with_steering(prompt, _steering_notes), kwargs, e, _prompt_stored)
             if response:

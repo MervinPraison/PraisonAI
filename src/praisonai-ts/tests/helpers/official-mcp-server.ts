@@ -1,10 +1,15 @@
-/** MCP servers made with the official SDK, over real HTTP: streamable HTTP at /mcp and the older SSE at /sse. */
+/**
+ * MCP servers made with the official SDK, over real HTTP: streamable HTTP at /mcp and the older SSE at /sse.
+ * The same server answers over a WebSocket at every address.
+ */
 import { randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
+import WebSocket, { WebSocketServer } from 'ws';
 import { z } from 'zod';
 
 export interface OfficialServerOptions {
@@ -16,6 +21,8 @@ export interface OfficialServerOptions {
   path?: string;
   /** Status for a session the server does not know. Default: a new session is started. */
   unknownSession?: number;
+  /** Subprotocol of the WebSocket: 'required' as in the Python SDK's server, 'unknown' for a server that knows none. */
+  subprotocol?: 'required' | 'unknown';
 }
 
 export async function startOfficialServer(options: OfficialServerOptions = {}) {
@@ -66,11 +73,34 @@ export async function startOfficialServer(options: OfficialServerOptions = {}) {
       res.writeHead(404).end();
     }
   });
+  const sockets = new WebSocketServer({ noServer: true, ...(options.subprotocol === 'unknown' ? { handleProtocols: () => false } : {}) });
+  http.on('upgrade', (req, socket, head) => {
+    requests.push(req);
+    const wrong = options.token && req.headers.authorization !== `Bearer ${options.token}` ? '401 Unauthorized'
+      : options.subprotocol === 'required' && req.headers['sec-websocket-protocol'] !== 'mcp' ? '400 Bad Request' : undefined;
+    if (wrong) return void socket.end(`HTTP/1.1 ${wrong}\r\nConnection: close\r\n\r\n`);
+    sockets.handleUpgrade(req, socket, head, connection => void build().connect(socketTransport(connection)));
+  });
   await new Promise<void>(resolve => http.listen(0, '127.0.0.1', resolve));
   return {
     base: `http://127.0.0.1:${(http.address() as AddressInfo).port}`,
     requests,
     sessions,
-    close: () => new Promise<void>(resolve => { http.close(() => resolve()); http.closeAllConnections(); }),
+    /** Open WebSocket connections. */
+    sockets: sockets.clients,
+    close: () => new Promise<void>(resolve => { sockets.clients.forEach(socket => socket.terminate()); http.close(() => resolve()); http.closeAllConnections(); }),
   };
+}
+
+/** The SDK has no WebSocket transport for servers. */
+function socketTransport(socket: WebSocket): Transport {
+  const transport: Transport = {
+    start: async () => {
+      socket.on('message', data => transport.onmessage?.(JSON.parse(String(data))));
+      socket.on('close', () => transport.onclose?.());
+    },
+    send: async message => socket.send(JSON.stringify(message)),
+    close: async () => socket.close(),
+  };
+  return transport;
 }

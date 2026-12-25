@@ -6,6 +6,8 @@ import { hasAnyHook, runHooks, type HookedAgent, type HookedCall, type HookedChu
 type Context = Record<string, any>;
 
 function blocked(agent: HookedAgent, what: string, event: HookEvent): Error {
+  // Two of these events come before the turn that would set it.
+  agent.lastStopReason = 'error';
   return new Error(`Agent ${agent.name}: ${what} blocked by ${event === 'agent_start' ? 'an' : 'a'} ${event} hook`);
 }
 

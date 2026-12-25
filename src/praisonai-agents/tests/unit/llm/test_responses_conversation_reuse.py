@@ -332,7 +332,8 @@ def test_string_input_override_is_forwarded_without_automatic_continuation(
 
 @pytest.mark.parametrize("mode", ["sync", "async", "stream", "astream", "events"])
 @pytest.mark.parametrize("setting", ["constructor", "per_call"])
-def test_explicit_store_fallback_preserves_string_input(endpoint, mode, setting):
+@pytest.mark.parametrize("status", [400, 404])  # a 404 is not taken for a server without /responses
+def test_explicit_store_fallback_preserves_string_input(endpoint, mode, setting, status):
     base, requests, control = endpoint
     llm = LLM(
         model="gpt-4o-mini",
@@ -357,7 +358,7 @@ def test_explicit_store_fallback_preserves_string_input(endpoint, mode, setting)
     assert invoke("First") == "hello"
     control["errors"].append(
         (
-            400,
+            status,
             {
                 "message": "Unsupported parameter: store",
                 "type": "invalid_request_error",

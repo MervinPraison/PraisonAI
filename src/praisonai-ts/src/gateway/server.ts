@@ -23,7 +23,7 @@ import type { BotAgent } from '../bots/chat-bot';
 import { answerNodeRequest, readRawBody } from '../bots/http';
 import type { PairingStore } from '../bots/pairing';
 import { AgentSessions, type ChatAgent } from '../os/agent-sessions';
-import { redactText } from '../observability/redact';
+import { redactError, redactText } from '../observability/redact';
 import { isLoopbackHost, requireBindToken } from '../utils/bind-guard';
 import { setHidden } from '../utils/hidden';
 import { Logger } from '../utils/logger';
@@ -89,6 +89,8 @@ interface Client {
   watching?: Session;
   streaming: boolean;
   alive: boolean;
+  /** Bytes it was sent at once to catch up, which do not count as reading slowly. */
+  caughtUp?: number;
 }
 
 interface Session {
@@ -103,6 +105,8 @@ interface Session {
   cursor: number;
   queue: Turn[];
   turn?: AbortController;
+  /** The request that the turn answers. */
+  turnRequest?: string;
   requests: Map<string, string>;
   leftAt: number;
 }
@@ -388,7 +392,7 @@ export class WebSocketGateway {
       if (needed) return await this.onPairing(pathname.slice('/api/pairing/'.length), req, send);
       send(404, { error: 'not found' });
     } catch (error) {
-      void Logger.error('Gateway: a request failed:', error);
+      void Logger.error('Gateway: a request failed:', redactError(error));
       if (!res.headersSent) send(500, { error: 'internal error' });
     }
   }
@@ -482,7 +486,7 @@ export class WebSocketGateway {
 
   private send(client: Client | undefined, frame: Frame): void {
     if (!client || client.socket.readyState !== 1) return;
-    if (client.socket.bufferedAmount > MAX_BUFFERED) return client.socket.terminate();
+    if (client.socket.bufferedAmount > MAX_BUFFERED + (client.caughtUp ?? 0)) return client.socket.terminate();
     client.socket.send(JSON.stringify(frame));
   }
 
@@ -499,7 +503,7 @@ export class WebSocketGateway {
       if (session && frame.type === 'server_reply') return this.onReply(client, frame, refuse);
       if (client.watching) return refuse({ code: 'read_only', message: 'This client only watches the session' });
     }
-    if (!session) return this.send(client, { type: 'error', message: 'Not joined to any session' });
+    if (!session) return this.send(client, { type: 'error', message: 'Not joined to any session', ...(typeof frame.request_id === 'string' ? { request_id: frame.request_id } : {}) });
     switch (frame.type) {
       case 'message':
         return this.onMessage(client, session, frame);
@@ -598,11 +602,14 @@ export class WebSocketGateway {
     }
     for (const request of this.approvals.openRequests(operator)) this.send(client, request);
     if (since === null) return;
+    // Without this a client that missed much would be dropped, and again each time it comes back.
+    client.caughtUp = Infinity;
     for (const event of session.events) {
       if (event.cursor <= since) continue;
       const { type, data = event } = event;
       this.send(client, { type: 'replay', event: { type, data: { ...data, cursor: event.cursor }, source: agentId, target: client.id } });
     }
+    client.caughtUp = client.socket.bufferedAmount;
   }
 
   private leave(client: Client): void {
@@ -632,13 +639,13 @@ export class WebSocketGateway {
     const { request_id: requestId } = frame;
     const content = typeof frame.content === 'string' ? frame.content : JSON.stringify(frame.content ?? '');
     const id = requestId === undefined || requestId === null ? {} : { request_id: requestId };
+    if ('request_id' in id && (typeof requestId !== 'string' || requestId.length > 256)) {
+      return this.send(client, { type: 'error', code: 'invalid_request_id', message: 'request_id must be a string of up to 256 characters' });
+    }
     if (STOP_WORDS.includes(content.trim().toLowerCase())) {
-      return this.sendAborted(client, session, ['/stop all', '/cancel'].includes(content.trim().toLowerCase()));
+      return this.sendAborted(client, session, ['/stop all', '/cancel'].includes(content.trim().toLowerCase()), id);
     }
     if ('request_id' in id) {
-      if (typeof requestId !== 'string' || requestId.length > 256) {
-        return this.send(client, { type: 'error', code: 'invalid_request_id', message: 'request_id must be a string of up to 256 characters' });
-      }
       // A client that is not sure whether its message arrived can send it again.
       const known = session.requests.get(requestId);
       if (known !== undefined) {
@@ -663,6 +670,7 @@ export class WebSocketGateway {
   private async runQueue(session: Session): Promise<void> {
     for (let next = session.queue.shift(); next; next = session.queue.shift()) {
       session.turn = new AbortController();
+      session.turnRequest = next.requestId;
       const startedAt = Date.now();
       for (const viewer of session.viewers) {
         this.send(viewer, { type: T.MESSAGE, data: { content: next.content, session_id: session.id }, source: 'user', target: session.agentId });
@@ -690,7 +698,7 @@ export class WebSocketGateway {
     } catch (error) {
       if (!signal.aborted) {
         // The reason can hold internal detail, so it goes to the log only.
-        void Logger.error(`Gateway: agent '${session.agentId}' failed:`, error);
+        void Logger.error(`Gateway: agent '${session.agentId}' failed:`, redactError(error));
         this.stream(session, T.STREAM_ERROR, { error: 'The agent failed.' });
         return { status: 'error', content: 'The agent could not answer. Please try again.' };
       }
@@ -748,23 +756,27 @@ export class WebSocketGateway {
   }
 
   private stream(session: Session, type: GatewayEventType, data: Frame): void {
-    const frame = { type, data: { ...data, session_id: session.id }, source: session.agentId };
+    const frame = { type, data: { ...data, session_id: session.id, ...(session.turnRequest ? { request_id: session.turnRequest } : {}) }, source: session.agentId };
     if (!session.client || session.client.streaming) return this.deliver(session, frame);
     // The owner did not ask for these, so they are not counted or kept: only viewers that did get them.
     for (const viewer of session.viewers) if (viewer.streaming) this.send(viewer, frame);
   }
 
   private abort(session: Session, all: boolean): { turn_aborted: boolean; pending_cancelled: number } {
-    const pending = all ? session.queue.splice(0).length : 0;
+    const cancelled = all ? session.queue.splice(0) : [];
+    // Nobody waits for ever, also not after a dropped connection.
+    for (const { requestId } of cancelled) if (requestId !== undefined) {
+      this.deliver(session, { type: 'response', status: 'final', content: 'Stopped.', session_id: session.id, outcome: { status: 'aborted' }, request_id: requestId });
+    }
     const running = session.turn !== undefined && !session.turn.signal.aborted;
     session.turn?.abort();
-    return { turn_aborted: running, pending_cancelled: pending };
+    return { turn_aborted: running, pending_cancelled: cancelled.length };
   }
 
-  private sendAborted(client: Client, session: Session, all: boolean): void {
+  private sendAborted(client: Client, session: Session, all: boolean, id: { request_id?: string } = {}): void {
     const result = this.abort(session, all);
     const type = result.turn_aborted || result.pending_cancelled ? 'aborted' : 'no_active_turn';
-    this.send(client, { type, session_id: session.id, scope: all ? 'session' : 'turn', ...result });
+    this.send(client, { type, session_id: session.id, scope: all ? 'session' : 'turn', ...result, ...id });
   }
 }
 

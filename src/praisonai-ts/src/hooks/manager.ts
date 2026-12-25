@@ -41,6 +41,11 @@ import { Logger } from '../utils/logger';
  * operation: a tool call is refused and the model is told so, anything else fails
  * the run. From the other events `null` changes nothing.
  *
+ * A handler that throws, or takes longer than its `timeout`, is skipped: a warning
+ * is logged and the operation goes on. One that guards something should stop it
+ * instead. Give it `blockOnFailure: true`, in the third argument of
+ * {@link HooksManager.register} or beside `handler` in an Agent's `hooks` list.
+ *
  * One turn, in order:
  *
  * | Event | When | Context | A handler can |
@@ -111,8 +116,12 @@ export interface HookConfig {
     enabled: boolean;
     priority: number;
     timeout: number;
+    /** Whether a failure of the handler blocks, at the events that can block (default: false). */
     blockOnFailure: boolean;
 }
+
+/** What {@link HooksManager.register} takes besides the event and its handler. */
+export type HookOptions = Partial<Omit<HookConfig, 'id' | 'event' | 'handler'>>;
 
 /**
  * HooksManager configuration
@@ -128,23 +137,29 @@ export interface HooksManagerConfig {
     workspacePath?: string;
 }
 
+let hookCount = 0;
+
 /**
  * HooksManager - Central hook orchestration
  */
 export class HooksManager {
-    readonly id: string;
+    private _id?: string;
     private hooks: Map<HookEvent, HookConfig[]> = new Map();
     private config: Required<HooksManagerConfig>;
     private loaded: boolean = false;
 
     constructor(config: HooksManagerConfig = {}) {
-        this.id = randomUUID();
         this.config = {
             timeout: config.timeout ?? 30000,
             enabled: config.enabled ?? true,
             logging: config.logging ?? false,
-            workspacePath: config.workspacePath ?? process.cwd(),
+            workspacePath: config.workspacePath ?? globalThis.process?.cwd?.() ?? '', // A page and a Worker have no folder.
         };
+    }
+
+    /** Made when first read: Cloudflare Workers allow no random values where an agent at module level is made. */
+    get id(): string {
+        return this._id ??= randomUUID();
     }
 
     /**
@@ -153,10 +168,10 @@ export class HooksManager {
     register(
         event: HookEvent,
         handler: HookHandler,
-        options: Partial<Omit<HookConfig, 'id' | 'event' | 'handler'>> = {}
+        options: HookOptions = {}
     ): string {
         const hookConfig: HookConfig = {
-            id: randomUUID(),
+            id: `hook-${++hookCount}`,
             event,
             handler,
             enabled: options.enabled ?? true,

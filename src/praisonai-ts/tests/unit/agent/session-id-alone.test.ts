@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Agent } from '../../../src';
 import { forkAgent } from '../../../src/agent/fork';
+import { SessionFileStore } from '../../../src/session/file-store';
 import { Logger } from '../../../src/utils/logger';
 
 describe('an agent with a sessionId and no db', () => {
@@ -57,6 +58,24 @@ describe('an agent with a sessionId and no db', () => {
     }
   });
 
+  it('on Cloudflare Workers says that a db is needed, and writes no file', async () => {
+    const navigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    Object.defineProperty(globalThis, 'navigator', { value: { userAgent: 'Cloudflare-Workers' }, configurable: true });
+    const warn = jest.spyOn(Logger, 'warnAlways').mockResolvedValue(undefined as never);
+    try {
+      await agent({ sessionId: 'w', autoPersist: false }).chat('Hello.');
+      expect(warn).not.toHaveBeenCalled();
+      await agent({ sessionId: 'w' }).chat('Hello.');
+      await agent({ sessionId: 'w' }).chat('Hello.');
+      expect(warn.mock.calls).toEqual([[expect.stringMatching(/Workers keep no files.*Give the agent a db/)]]);
+      expect(files()).toEqual([]);
+    } finally {
+      warn.mockRestore();
+      if (navigator) Object.defineProperty(globalThis, 'navigator', navigator);
+      else delete (globalThis as any).navigator;
+    }
+  });
+
   it('keeps ids apart that differ in case only', async () => {
     await agent({ sessionId: 'Bob' }).chat('I am the first.');
     await agent({ sessionId: 'bob' }).chat('Hello.');
@@ -78,6 +97,32 @@ describe('an agent with a sessionId and no db', () => {
     }
   });
 
+  it('takes a number as an id, the same as its text', async () => {
+    const warn = jest.spyOn(Logger, 'warnAlways').mockResolvedValue(undefined as never);
+    try {
+      await agent({ sessionId: 42 }).chat('One.');
+      await agent({ sessionId: 42 }).chat('Two.');
+      await agent({ sessionId: '42' }).chat('Three.');
+      expect(texts(server.requests[2])).toEqual(['One.', 'Noted.', 'Two.', 'Noted.', 'Three.']);
+      expect(files()).toEqual(['42.jsonl']);
+      expect((await new SessionFileStore().listSessions()).map(({ id }) => id)).toEqual(['42']);
+      const next = agent({ sessionId: 42 });
+      await next.clearHistory();
+      await next.chat('Four.');
+      expect(texts(server.requests[3])).toEqual(['Four.']);
+      expect(warn.mock.calls.filter(([text]) => /could not/.test(String(text)))).toEqual([]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('takes 0 as an id', async () => {
+    await agent({ sessionId: 0 }).chat('One.');
+    await agent({ sessionId: 0 }).chat('Two.');
+    expect(texts(server.requests[1])).toEqual(['One.', 'Noted.', 'Two.']);
+    expect(files()).toEqual(['0.jsonl']);
+  });
+
   it('writes nothing without a sessionId', async () => {
     await agent().chat('Hello.');
     expect(files()).toEqual([]);
@@ -86,6 +131,10 @@ describe('an agent with a sessionId and no db', () => {
   it('follows autoPersist and autoRestore', async () => {
     await agent({ sessionId: 's', autoPersist: false }).chat('Not kept.');
     expect(files()).toEqual([]);
+    await agent({ sessionId: 's', autoPersist: false }).runGoal('A task.', 'A secret goal.', { maxTurns: 1 });
+    expect(files()).toEqual([]);
+    server.requests.length = 0;
+    await agent({ sessionId: 's', autoPersist: false }).chat('Not kept.');
     await agent({ sessionId: 's' }).chat('Kept.');
     await agent({ sessionId: 's', autoRestore: false }).chat('Fresh.');
     expect(texts(server.requests[2])).toEqual(['Fresh.']);
@@ -109,6 +158,19 @@ describe('an agent with a sessionId and no db', () => {
     expect(texts(server.requests[1])).toEqual(['A caller.']);
     expect(files()).toEqual([name]);
     expect(fs.readFileSync(path.join(sessions(), name), 'utf8')).toBe(saved);
+  });
+
+  it('says once when the chat cannot be read, not with every turn', async () => {
+    fs.mkdirSync(path.join(sessions(), 's.jsonl'), { recursive: true }); // reading a folder fails for every user
+    const warn = jest.spyOn(Logger, 'warnAlways').mockResolvedValue(undefined as never);
+    try {
+      const one = agent({ sessionId: 's' });
+      for (const text of ['One.', 'Two.', 'Three.']) expect(await one.chat(text)).toBe('Noted.');
+      expect(texts(server.requests[2])).toEqual(['One.', 'Noted.', 'Two.', 'Noted.', 'Three.']);
+      expect(warn.mock.calls.filter(([text]) => /could not be read/.test(String(text)))).toHaveLength(1);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it('says once when the folder cannot be written, and still answers', async () => {

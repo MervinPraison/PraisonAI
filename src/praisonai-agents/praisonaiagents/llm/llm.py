@@ -1764,6 +1764,8 @@ Respond with ONLY a valid JSON tool call in this format:
             kwargs["api_key"] = profile.api_key
         if profile.base_url:
             kwargs["base_url"] = profile.base_url
+            if "input" in kwargs:  # litellm.responses() routes on api_base
+                kwargs["api_base"] = profile.base_url
         self._apply_nvidia_nim_credentials(kwargs)
         return kwargs
 
@@ -8128,7 +8130,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # Add extra settings for provider-specific parameters (e.g., num_ctx for Ollama)
         if self.extra_settings:
             # Filter out internal parameters that shouldn't be passed to the API
-            filtered_extra_settings = {k: v for k, v in self.extra_settings.items() if k not in ('metrics', 'network_retry_budget')}
+            filtered_extra_settings = {k: v for k, v in self.extra_settings.items() if k not in ('metrics', 'network_retry_budget', 'rate_limiter')}
             params.update(filtered_extra_settings)
         
         # Inject subscription credentials if auth provider is set
@@ -9195,13 +9197,20 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
         params["stream"] = True
         # tools accumulator: {output_index: {"id":..., "name":..., "arguments":...}}
-        state: Dict[str, Any] = {"text": StringIO(), "tools": {}, "final": None, "ended": False}
+        state: Dict[str, Any] = {"text": StringIO(), "tools": {}, "final": None, "ended": False, "sent": params}
         _emit = emit_events and stream_callback is not None
 
-        def submit(**provider_params):
-            self._acquire_responses_request_limits()
-            return self._send_in_turn(litellm.responses, **provider_params)
+        def send(**provider_params):
+            state["sent"] = provider_params
+            try:
+                return litellm.responses(**provider_params)
+            except Exception as exc:
+                if request is None:  # else it may only have refused the stored conversation
+                    self._raise_if_responses_missing(exc, provider_params)
+                raise
 
+        # Repeats a request that got no reply, as for one that does not stream.
+        submit = partial(self._call_with_retry, send)
         request = self._prepare_responses_continuation(params)
         response_stream = None
         try:
@@ -9213,10 +9222,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         on_text_delta()
                     yield delta_text
 
+        except _ResponsesEndpointMissing:
+            raise  # stream creation already classified the missing route
         except Exception as exc:
             from .error_classifier import _unverified_stream_fallback_params
             if not state["text"].tell():
-                self._raise_if_responses_missing(exc, params)
+                self._raise_if_responses_missing(exc, state["sent"])
             fb = None if state["text"].tell() else _unverified_stream_fallback_params(exc, logger, params.get("model", self.model), self, params)
             if fb is None:
                 raise
@@ -9270,13 +9281,19 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         import litellm
 
         params["stream"] = True
-        state: Dict[str, Any] = {"text": StringIO(), "tools": {}, "final": None, "ended": False}
+        state: Dict[str, Any] = {"text": StringIO(), "tools": {}, "final": None, "ended": False, "sent": params}
         _emit = emit_events and stream_callback is not None
 
-        async def submit(**provider_params):
-            await self._acquire_responses_request_limits_async()
-            return await self._asend_in_turn(litellm.aresponses, **provider_params)
+        async def send(**provider_params):
+            state["sent"] = provider_params
+            try:
+                return await litellm.aresponses(**provider_params)
+            except Exception as exc:
+                if request is None:  # else it may only have refused the stored conversation
+                    self._raise_if_responses_missing(exc, provider_params)
+                raise
 
+        submit = partial(self._call_with_retry_async, send)
         request = self._prepare_responses_continuation(params)
         response_stream = None
         try:
@@ -9284,10 +9301,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             async for event in response_stream:
                 self._apply_responses_stream_event(event, state, stream_callback, _emit)
 
+        except _ResponsesEndpointMissing:
+            raise  # stream creation already classified the missing route
         except Exception as exc:
             from .error_classifier import _unverified_stream_fallback_params
             if not state["text"].tell():
-                self._raise_if_responses_missing(exc, params)
+                self._raise_if_responses_missing(exc, state["sent"])
             fb = None if state["text"].tell() else _unverified_stream_fallback_params(exc, logger, params.get("model", self.model), self, params)
             if fb is None:
                 raise

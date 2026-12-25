@@ -4,6 +4,7 @@
  * Node only. Node's modules are loaded on first use, because a web app that
  * holds the Agent must still be built.
  */
+import { isSecretFile } from '../tools/local/secret-files';
 import type { UnpackBudget } from './office';
 import { HTMLReader, OfficeReader, PDFReader } from './readers';
 
@@ -56,6 +57,10 @@ async function zipText(data: Buffer, source: string): Promise<string> {
   for (const name of zip.names()) {
     const extension = extensionOf(name);
     if (extension === 'zip' || isMediaFile(name) || name.startsWith('__MACOSX/')) continue;
+    if (isSecretFile(name)) {
+      console.warn(`Skipped in ${source}: ${name} can hold keys or passwords`);
+      continue;
+    }
     const part = (await zip.read(name))!;
     try {
       const text = (await textOf(part, extension, `${source}/${name}`, undefined, zip.budget)).trim();
@@ -104,13 +109,14 @@ export async function readUrlText(url: string): Promise<string> {
   return text;
 }
 
-/** Every file below `root`. A link to a file outside of it is left out, with a warning. `skipDependencies` leaves out `node_modules`. */
+/** Every file below `root`. A link to a file outside of it, and a file of keys or passwords, is left out with a warning. `skipDependencies` leaves out `node_modules`. */
 export async function listFiles(
   root: string, options: { skipHiddenDirs?: boolean; skipDependencies?: boolean } = {},
 ): Promise<string[]> {
   const fs = await import('fs');
   const path = await import('path');
   const files: string[] = [];
+  const secret: string[] = [];
   const inside = (file: string) => {
     if (!fs.statSync(file, { throwIfNoEntry: false })?.isFile()) return false;
     const way = path.relative(fs.realpathSync(root), fs.realpathSync(file));
@@ -132,10 +138,16 @@ export async function listFiles(
         if (options.skipDependencies && entry.name === 'node_modules') continue;
         walk(full);
       } else if (entry.isFile() || (entry.isSymbolicLink() && inside(full))) {
-        files.push(full);
+        if (isSecretFile(full) || (entry.isSymbolicLink() && isSecretFile(fs.realpathSync(full)))) secret.push(full);
+        else files.push(full);
       }
     }
   };
   walk(root);
+  if (secret.length > 0) {
+    console.warn(
+      `Skipped ${secret[0]}${secret.length > 1 ? ` and ${secret.length - 1} more` : ''}: such files can hold keys or passwords. To use one, give its own path.`,
+    );
+  }
   return files;
 }

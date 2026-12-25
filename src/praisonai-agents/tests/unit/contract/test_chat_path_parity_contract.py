@@ -13,6 +13,7 @@ import threading
 import pytest
 
 from praisonaiagents.config.feature_configs import ExecutionConfig
+from tests.unit.contract import test_chat_path_contract as contract
 from tests.unit.contract.test_chat_path_contract import (  # noqa: F401  (fixture)
     REQUESTS, STATE, USAGE_IN, USAGE_OUT, _agent, _cells, _drift, _tool_outputs, _turn, stub,
 )
@@ -659,3 +660,91 @@ def test_a_turn_after_a_cancelled_first_one_does_not_ingest_again(stub, slow_sou
 
     assert asyncio.run(main()) == "hello"
     assert len(stores) == 1
+
+
+class _CountingLimiter:
+    requests_per_minute = tokens_per_minute = None
+
+    def __init__(self):
+        self.slots = 0
+
+    def acquire(self):
+        self.slots += 1
+
+    async def acquire_async(self):
+        self.slots += 1
+
+
+@pytest.mark.parametrize("mode,route", _cells())
+def test_every_request_of_a_turn_takes_a_rate_limit_slot(stub, mode, route):  # noqa: F811
+    STATE["tool_rounds"] = 2
+    agent = _agent(route, stub, tools=[contract.lookup])
+    agent._rate_limiter = _CountingLimiter()
+    assert _turn(agent, mode) == "hello"
+    assert (len(REQUESTS), agent._rate_limiter.slots) == (3, 3)
+
+
+@pytest.mark.parametrize("model", ["openai/local-model", "openai/gpt-4o-mini"], ids=["chat", "responses"])
+@pytest.mark.parametrize("mode", contract.MODES)
+def test_a_limiter_shared_with_the_llm_counts_each_request_once(stub, mode, model):  # noqa: F811
+    from praisonaiagents.llm import LLM
+    from praisonaiagents.llm.rate_limiter import RateLimiter
+
+    taken = []
+
+    class Limiter(RateLimiter):
+        def _take_or_wait(self):
+            wait = super()._take_or_wait()
+            if wait <= 0:
+                taken.append(1)
+            return wait
+
+    limiter = Limiter(requests_per_minute=60_000, burst=100)
+    llm = LLM(model=model, base_url=stub, api_key="sk-local-fake", rate_limiter=limiter)
+    agent = _agent("litellm_chat", stub, llm=llm, tools=[contract.lookup],
+                   execution=ExecutionConfig(rate_limiter=limiter))
+    assert _turn(agent, mode) == "hello"
+    assert (len(REQUESTS), len(taken)) == (2, 2)
+
+
+def test_a_follow_up_that_a_stream_repeats_takes_one_more_rate_limit_slot(stub, monkeypatch):  # noqa: F811
+    send, sent = contract._Handler._send, []
+
+    def fail(handler, status, body, ctype="application/json"):
+        sent.append(status)
+        if len(sent) == 2:
+            return send(handler, 503, '{"error": {"message": "overloaded"}}')
+        return send(handler, status, body, ctype)
+
+    monkeypatch.setattr(contract._Handler, "_send", fail)
+    agent = _agent("openai_client", stub, tools=[contract.lookup])
+    monkeypatch.setattr(agent, "_native_endpoint_retries", lambda: 2)
+    monkeypatch.setattr(agent, "_followup_delay", lambda error, attempt: 0)
+    agent._rate_limiter = _CountingLimiter()
+    assert _turn(agent, "stream") == "hello"
+    assert (len(REQUESTS), agent._rate_limiter.slots) == (3, 3)
+
+
+@pytest.mark.parametrize("waits_at", [1, 2], ids=["first", "follow_up"])
+@pytest.mark.parametrize("route", ["openai_client", "litellm_chat"])
+def test_a_streams_wait_for_a_slot_ends_with_the_turn(stub, route, waits_at):  # noqa: F811
+    cancel, go_on = threading.Event(), threading.Event()
+
+    class Limiter(_CountingLimiter):
+        def acquire(self):
+            super().acquire()
+            if self.slots == waits_at:
+                cancel.set()
+                assert go_on.wait(30)
+
+    agent = _agent(route, stub, tools=[contract.lookup])
+    agent._rate_limiter = Limiter()
+    try:
+        try:
+            answer = _turn(agent, "stream", cancel_token=cancel)
+        except InterruptedError as error:
+            answer = str(error)
+        assert not go_on.is_set() and "hello" not in answer
+        assert len(REQUESTS) == waits_at - 1 and agent.last_stop_reason == "cancelled"
+    finally:
+        go_on.set()

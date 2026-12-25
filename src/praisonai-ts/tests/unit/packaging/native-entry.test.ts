@@ -33,7 +33,7 @@ const nativeFetch = async (url: string, init: RequestInit) => {
   return { ok: response.ok, status: response.status, headers: response.headers, text: async () => text, json: async () => JSON.parse(text) };
 };
 
-function load(output: object = {}): any {
+function load(output: object = {}, own: object = {}): any {
   const module = { exports: {} as any };
   const globals: Record<string, unknown> = {
     module, exports: module.exports, console: { ...console, log() {}, warn() {}, error() {}, ...output },
@@ -43,7 +43,7 @@ function load(output: object = {}): any {
       return require(name);
     },
     setTimeout, clearTimeout, setInterval, clearInterval, setImmediate, queueMicrotask, TextEncoder,
-    AbortController, Headers, URL, URLSearchParams, process: { env: {} }, navigator: { product: 'ReactNative' }, fetch: nativeFetch,
+    AbortController, Headers, URL, URLSearchParams, process: { env: {} }, navigator: { product: 'ReactNative' }, fetch: nativeFetch, ...own,
   };
   globals.global = globals.window = globals.self = globals;
   vm.runInNewContext(code, globals);
@@ -64,6 +64,30 @@ it('runs an agent with tools in React Native', async () => {
   const seen: string[] = [];
   for await (const event of agent().streamEvents('weather')) seen.push(event.output ?? event.type);
   expect([seen[0], seen[1], seen[seen.length - 1]]).toEqual(['tool_call', 'Rome sunny', 'finish']);
+});
+
+/** The `abort-controller` package, which React Native 0.79 to 0.86 uses: its signals have no `reason`. */
+class OldAbortController {
+  signal = Object.assign(new EventTarget(), { aborted: false });
+  abort(): void {
+    if (this.signal.aborted) return;
+    this.signal.aborted = true;
+    this.signal.dispatchEvent(new Event('abort'));
+  }
+}
+
+it('streams with the AbortController of React Native 0.79', async () => {
+  const { Agent } = load({}, { AbortController: OldAbortController, fetch: (url: string, { signal, ...init }: RequestInit) => nativeFetch(url, init) });
+  const agent = (options = {}) => new Agent({ instructions: 'x', llm: 'gpt-4o-mini', apiKey: 'k', baseURL: model.url, ...options });
+  let text = '';
+  for await (const part of agent().stream('hi')) text += part;
+  expect(text).toBe('one two');
+  for await (const event of agent().streamEvents('hi')) if (event) break;
+  await expect(agent({ maxExecutionTime: 0.001 }).chat('hi')).rejects.toMatchObject({ code: 'TIME_LIMIT' });
+  const caller = new OldAbortController();
+  const run = agent().chat('hi', { signal: caller.signal });
+  caller.abort();
+  await expect(run).rejects.toMatchObject({ name: 'AbortError' });
 });
 
 it('answers from a text in React Native, and leaves out a file', async () => {

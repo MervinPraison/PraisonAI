@@ -12,10 +12,19 @@ export interface AbortLink {
 
 export function linkAbortSignal(...sources: Array<AbortSignal | undefined>): AbortLink {
   const controller = new AbortController();
+  const abort = (reason?: unknown) => {
+    // The AbortController of React Native before 0.87 loses the reason, which tells a time limit from a cancel.
+    if (!('reason' in controller.signal)) {
+      Object.defineProperty(controller.signal, 'reason', {
+        value: reason ?? Object.assign(new Error('This operation was aborted'), { name: 'AbortError' }),
+      });
+    }
+    controller.abort(reason);
+  };
   const undo: Array<() => void> = [];
   for (const source of sources) {
     if (!source) continue;
-    const follow = () => controller.abort(source.reason);
+    const follow = () => abort(source.reason);
     if (source.aborted) {
       follow();
       continue;
@@ -25,7 +34,7 @@ export function linkAbortSignal(...sources: Array<AbortSignal | undefined>): Abo
   }
   return {
     signal: controller.signal,
-    abort: (reason) => controller.abort(reason),
+    abort,
     unlink: () => undo.forEach((remove) => remove()),
   };
 }

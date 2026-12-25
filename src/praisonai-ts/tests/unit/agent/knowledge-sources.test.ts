@@ -48,6 +48,71 @@ describe('knowledge sources of an Agent', () => {
   });
   const sent = (index = 0) => JSON.stringify(model.requests[index].body);
 
+  describe('without other settings its texts go to the server of the agent', () => {
+    const openai = { url: process.env.OPENAI_BASE_URL, key: process.env.OPENAI_API_KEY };
+    let other: ModelServer; // what the environment names
+    const vector = (text: string) => [/refund/i.test(text) ? 1 : 0.1, /dog/i.test(text) ? 1 : 0.1];
+    const answer = ({ path: to, body, messages }: any) => (to.endsWith('/embeddings')
+      ? { body: { object: 'list', model: body.model, data: [body.input].flat().map((text: string, index: number) => ({ object: 'embedding', index, embedding: vector(text) })) } }
+      : { text: /Rate the relevance[^]*dog/.test(JSON.stringify(messages)) ? '9' : '1' });
+    const seen = (server: ModelServer) => server.requests.map(({ path: to, body, headers }) => [to.replace(/^.*v1/, ''), (body as any).model, headers.authorization]);
+    const sources = ['Refunds take 14 days.', 'My dog is called Rex.'];
+    const agent = (knowledge: any) => new Agent({ instructions: 'x', knowledge, model: 'llama3', apiKey: 'own', baseURL: model.url, stream: false, verbose: false });
+
+    beforeEach(async () => {
+      await model.close();
+      model = await startModelServer(answer);
+      other = await startModelServer(answer);
+      Object.assign(process.env, { OPENAI_BASE_URL: other.url, OPENAI_API_KEY: 'from-env' });
+    });
+    afterEach(async () => {
+      Object.assign(process.env, { OPENAI_BASE_URL: openai.url, OPENAI_API_KEY: openai.key });
+      await other.close();
+    });
+
+    it.each([
+      ['a vector store', { vectorStore: () => createMemoryVectorStore() }, 'text-embedding-3-small'],
+      ['embedder: openai', { embedder: 'openai', embedderConfig: { model: 'nomic' } }, 'nomic'],
+      ['semantic chunks', { chunker: { type: 'semantic', embedding_model: 'nomic' } }, 'nomic'],
+    ])('%s', async (_name, { vectorStore, ...settings }: any, embedding) => {
+      const text = [[
+        'Refunds take 14 working days after the shop has the goods back in its store room.', 'A refund needs the receipt of the shop where the goods were bought by the customer.',
+        'My dog is called Rex, and he likes to bark at the neighbours in the evening hours.', 'The dog sleeps in the kitchen, next to the stove that keeps him warm in the winter.',
+      ].join(' ')];
+      const found = await agent({ sources: settings.chunker ? text : sources, ...settings, ...(vectorStore && { vectorStore: vectorStore() }) }).retrieve('the dog');
+      expect(found.citations[0].text).toContain('dog');
+      expect(seen(model).length).toBeGreaterThan(0);
+      for (const request of seen(model)) expect(request).toEqual(['/embeddings', embedding, 'Bearer own']);
+      expect(other.requests).toEqual([]);
+    });
+
+    it('a chat model that ranks, by its name or that of the agent', async () => {
+      for (const [settings, asked] of [[{ rerankModel: 'small' }, 'small'], [{ reranker: { provider: 'llm', default_rerank: true } }, 'llama3']] as const) {
+        model.requests.length = 0;
+        expect((await agent({ sources, ...settings }).retrieve('refunds dog')).citations[0].text).toContain('dog');
+        expect(seen(model)).toEqual([['/chat/completions', asked, 'Bearer own'], ['/chat/completions', asked, 'Bearer own']]);
+      }
+      expect(other.requests).toEqual([]);
+    });
+
+    it('a second Claude model, with the key of a Claude agent', async () => {
+      const claude = new Agent({
+        instructions: 'x', model: 'anthropic/claude-sonnet-5-6', apiKey: 'own', baseURL: model.url, stream: false, verbose: false,
+        knowledge: { sources, rerankModel: 'anthropic/claude-haiku-5-5' },
+      });
+      expect((await claude.retrieve('refunds dog')).citations[0].text).toContain('dog');
+      expect(model.requests.map(({ body, headers }) => [(body as any).model, headers['x-api-key']])).toEqual(Array(2).fill(['claude-haiku-5-5', 'own']));
+      expect(other.requests).toEqual([]);
+    });
+
+    it('a key and an address in the settings win', async () => {
+      const own = { api_key: 'named', base_url: other.url };
+      await agent({ sources, embedder: { provider: 'openai', config: own }, reranker: { default_rerank: true, config: { model: 'small', ...own } } }).retrieve('my dog');
+      expect(model.requests).toEqual([]);
+      expect(new Set(seen(other).map(String))).toEqual(new Set(['/embeddings,text-embedding-3-small,Bearer named', '/chat/completions,small,Bearer named']));
+    });
+  });
+
   it('answers from a Word file and from a nested folder', async () => {
     fs.mkdirSync(path.join(dir, 'policies/node_modules'), { recursive: true });
     fs.writeFileSync(path.join(dir, 'policies/pets.md'), 'Dogs are allowed on the second floor.');
@@ -76,6 +141,13 @@ describe('knowledge sources of an Agent', () => {
     await agentWith(['The code of the door is 4711.', './no such folder/', 'missing.md']).chat('What is the door code?');
     expect(sent()).toContain('4711');
     expect(warnings).toEqual(['Knowledge source not found: ./no such folder/', 'Knowledge source not found: missing.md']);
+  });
+
+  it('takes a text that is longer than the name of a file can be', async () => {
+    const text = `${'The museum is old. '.repeat(20)}Refunds take 14 days.`;
+    expect(await agentWith([text]).chat('How long do refunds take?')).toBe('ok');
+    expect(sent()).toContain('Refunds take 14 days.');
+    expect(warnings).toEqual([]);
   });
 
   it('splits sources as the chunk options say', async () => {

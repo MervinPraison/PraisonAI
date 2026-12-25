@@ -283,6 +283,28 @@ describe("AgentTeam with context: 'summarize'", () => {
     expect(last).not.toContain('answer-0');
   });
 
+  it('hands on a summary of one answer that is too long alone, made from all of it', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const long = `BEGIN ${'word '.repeat(5000)} END`;
+    await serve(({ messages }) => ({ text: /task-0/.test(messages[1].content) ? long : 'short' }));
+    await team(3, { strategy: 'summarize', maxTokens: 3000 }).start();
+    expect(summaries()).toHaveLength(1);
+    expect(all(summaries()[0])).toContain('BEGIN');
+    expect(all(summaries()[0])).toContain('END');
+    for (const turn of turns().slice(1)) expect(all(turn)).toContain('SUMMARY');
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
+  it.each([{ strategy: 'summarize', maxTokens: 500 }, { maxTokens: 500 }])('has room for short answers in a small limit: %j', async (context) => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await serve(() => ({ text: 'a short answer' }));
+    await team(2, context).start();
+    expect(all(turns()[1])).toContain('a short answer');
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
   it.each(['summarize', 'sliding_window', 'truncate'])('knows the preset %s, and asks for no summary while all fits', async (context) => {
     const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
     await serve(() => ({ text: 'ok' }));
@@ -316,6 +338,22 @@ describe('AgentTeam with context: true', () => {
       await team('gpt-4o-mini', { maxTokens: 8000 }).start();
       expect(String(server.requests[1].messages.at(-1)!.content)).not.toContain('word');
       expect(warn.mock.calls.flat().join(' ')).toMatch(/shared context holds 7000 tokens and is full, so later tasks do not get the answer of '/);
+
+      // The limit the warning names is enough.
+      const said = warn.mock.calls.flat().join(' ');
+      expect(said).toContain("or use context: 'summarize'");
+      const enough = Number(/\(now 8000\) to (\d+) or more/.exec(said)![1]);
+      warn.mockClear();
+      await server.close();
+      await serve(script);
+      await team('gpt-4o-mini', { maxTokens: enough }, ['Task 1', 'Task 2']).start();
+      expect(warn.mock.calls.flat().join(' ')).not.toContain('shared context');
+      warn.mockClear();
+      await server.close();
+      await serve(script, () => ({ status: 400 }) as any);
+      await team('gpt-4o-mini', { maxTokens: 8000, strategy: 'summarize' }).start();
+      expect(warn.mock.calls.flat().join(' ')).toMatch(/to \d+ or more$/m);
+      expect(warn.mock.calls.flat().join(' ')).not.toContain("use context: 'summarize'");
 
       // The last answer pushes an earlier one out, but no task is left that would read it.
       warn.mockClear();

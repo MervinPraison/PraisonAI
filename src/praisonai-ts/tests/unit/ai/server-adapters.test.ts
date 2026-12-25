@@ -1,11 +1,13 @@
 /** The same handler in real http, Express, Hono, Fastify and Nest-style servers, with a model on a local socket. */
 import * as http from 'http';
 import type { AddressInfo } from 'net';
+import { createOpenAI } from '@ai-sdk/openai';
+import { MockLanguageModelV3, convertArrayToReadableStream } from 'ai/test';
 import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
 import { Agent } from '../../../src';
 import {
   createExpressHandler, createFastifyHandler, createHonoHandler, createHttpHandler, createNestHandler, createPagesHandler,
-  createRouteHandler, type ServerHandlerConfig,
+  createRouteHandler, streamText, type ServerHandlerConfig,
 } from '../../../src/ai';
 
 let model: ModelServer;
@@ -18,7 +20,14 @@ beforeEach(() => {
   model.setScript(() => ({ text: 'one two three' }));
   jest.spyOn(console, 'error').mockImplementation(() => {});
 });
+/** Each one would end a server's process. */
+const unhandled: unknown[] = [];
+const note = (reason: unknown) => { unhandled.push(reason); };
+beforeAll(() => { process.on('unhandledRejection', note); });
+afterAll(() => { process.off('unhandledRejection', note); });
 afterEach(async () => {
+  await new Promise(setImmediate);
+  expect(unhandled.splice(0)).toEqual([]);
   jest.restoreAllMocks();
   await stop?.();
   stop = undefined;
@@ -64,6 +73,21 @@ const post = (url: string, body: unknown = { message: 'hi' }, init: RequestInit 
 const events = (text: string) => text.trim().split('\n\n').map((e) => e.replace(/^data: /, '')).map((e) => (e === '[DONE]' ? e : JSON.parse(e)));
 const newAgent = () => new Agent({ instructions: 'Help.', llm: 'gpt-4o-mini', apiKey: 'dummy', baseURL: model.url, verbose: false });
 const streams = async (input: any, { signal }: { signal: AbortSignal }) => ({ textStream: newAgent().stream(input.message, { signal }) });
+/** As in the docs of the handlers. */
+const viaStreamText = ({ passSignal = false, own }: { passSignal?: boolean; own?: any } = {}) =>
+  async (input: any, request?: { signal: AbortSignal }) => streamText({
+    model: own ?? createOpenAI({ apiKey: 'dummy', baseURL: model.url }).chat('gpt-4o-mini'),
+    prompt: input.message, maxRetries: 0, ...(passSignal && { abortSignal: request?.signal }),
+  });
+/** Its server sends an error event after half an answer. */
+const failsHalfway = () => new MockLanguageModelV3({
+  doStream: async () => ({
+    stream: convertArrayToReadableStream<any>([
+      { type: 'stream-start', warnings: [] }, { type: 'text-start', id: 't' }, { type: 'text-delta', id: 't', delta: 'half' },
+      { type: 'error', error: { type: 'server_error', message: 'fell over' } },
+    ]),
+  }),
+});
 
 describe.each(names)('%s', (name) => {
   const start = (config: ServerHandlerConfig) => servers[name](config);
@@ -90,6 +114,42 @@ describe.each(names)('%s', (name) => {
     const url = await start({ handler: async () => ({ textStream: (async function* () { yield 'a'; throw new Error('lost'); })() }) });
     expect(events(await (await post(url)).text())).toEqual([{ text: 'a' }, { error: 'lost' }]);
     expect((await post(url)).status).toBe(200);
+  });
+
+  it('streams what agent.stream() gives, and collects it with streaming: false', async () => {
+    const handler = async (input: any, { signal }: { signal: AbortSignal }) => newAgent().stream(input.message, { signal });
+    const sent = events(await (await post(await start({ handler }))).text());
+    expect(sent.pop()).toBe('[DONE]');
+    expect(sent.length).toBeGreaterThan(1);
+    expect(sent.map((e) => e.text).join('')).toBe('one two three');
+    await stop!();
+    expect(await (await post(await start({ handler, streaming: false }))).json()).toEqual({ text: 'one two three' });
+  });
+
+  it('says so when the model of a streamText() answer refuses or fails, and leaves no promise that ends the process', async () => {
+    const url = await start({ handler: viaStreamText() });
+    model.setScript([{ status: 401, error: { message: 'bad key' } }, { text: 'fine' }]);
+    expect(events(await (await post(url)).text())).toEqual([{ error: 'bad key' }]);
+    const next = events(await (await post(url)).text());
+    expect([next.map((e) => e.text ?? '').join(''), next.pop()]).toEqual(['fine', '[DONE]']);
+    await stop!();
+    const halfway = await post(await start({ handler: viaStreamText({ own: failsHalfway() }) }));
+    expect(events(await halfway.text())).toEqual([{ text: 'half' }, { error: 'fell over' }]);
+    await stop!();
+    model.setScript([{ status: 401, error: { message: 'bad key' } }]);
+    const whole = await post(await start({ handler: viaStreamText(), streaming: false }));
+    expect([whole.status, await whole.json()]).toEqual([500, { error: 'bad key' }]);
+  });
+
+  it.each([true, false])('stops the model of a streamText() answer when the client leaves (signal passed on: %s)', async (passSignal) => {
+    model.setScript([{ chunks: (async function* () { yield 'a'; await new Promise(() => {}); })() }]);
+    const before = model.aborted;
+    const client = new AbortController();
+    const response = await post(await start({ handler: viaStreamText({ passSignal }) }), undefined, { signal: client.signal });
+    await response.body!.getReader().read();
+    client.abort();
+    await model.waitForAborts(before + 1);
+    await new Promise((resolve) => setTimeout(resolve, 20));
   });
 
   it('answers 500 for a failed handler, or what onError sends', async () => {
@@ -162,6 +222,15 @@ describe.each(names)('%s', (name) => {
   });
 });
 
+it('keeps the process when a handler passes on only parts of a streamText() answer that fails', async () => {
+  model.setScript(() => ({ status: 401, error: { message: 'bad key' } }));
+  const handler = async (input: any) => {
+    const { text, usage, textStream } = await viaStreamText()(input);
+    return { text, usage, textStream };
+  };
+  expect(await (await post(await servers.http({ handler }))).text()).toBe('data: [DONE]\n\n');
+});
+
 it.each(['http', 'express without express.json()'])('%s: answers 413 for a body that is too long', async (name) => {
   const url = await servers[name]({ handler: streams });
   for (const megabytes of [11, 40]) {
@@ -210,6 +279,22 @@ describe('Next.js handlers', () => {
     const page = await post(url, {}, { headers });
     expect(page.headers.get('access-control-allow-origin')).toBe('https://b.example');
     expect(events(await page.text())).toEqual([{ text: 'a' }, { error: 'lost' }]);
+  });
+
+  it('streams what agent.stream() gives, and says why a streamText() answer failed, in both routers', async () => {
+    const ask = async (config: Parameters<typeof createPagesHandler>[0]) => [
+      await createRouteHandler(config)(new Request('http://localhost/', { method: 'POST', body: '{"message":"hi"}' })),
+      await post(await pages(config)),
+    ];
+    const agentStream = async (input: any) => newAgent().stream(input.message);
+    for (const response of await ask({ handler: agentStream })) {
+      expect(events(await response.text()).map((e) => e.text ?? '').join('')).toBe('one two three');
+    }
+    await stop!();
+    for (const response of await ask({ handler: agentStream, streaming: false })) expect(await response.json()).toEqual({ text: 'one two three' });
+    await stop!();
+    model.setScript(() => ({ status: 401, error: { message: 'bad key' } }));
+    for (const response of await ask({ handler: viaStreamText() })) expect(events(await response.text())).toEqual([{ error: 'bad key' }]);
   });
 
   describe('maxDuration', () => {

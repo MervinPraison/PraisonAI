@@ -7,7 +7,7 @@ import { AgentFlow, Task, TaskConfig, type WorkflowContext } from './index';
 import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
 import * as fs from 'fs';
 import * as path from 'path';
-import { chatInScope, noteStepAgent } from './loop-scope';
+import { chatInScope, noteNamesake, noteStepAgent } from './loop-scope';
 import { actionPrompt, fillTask, flowCondition, flowVariables, inputPrompt } from './step-prompt';
 import { Logger } from '../utils/logger';
 import { functionTool } from '../tools/agent-tools';
@@ -32,6 +32,7 @@ export interface YAMLStepDefinition {
   condition?: string;
   onError?: 'fail' | 'skip' | 'retry';
   maxRetries?: number;
+  /** Milliseconds. In the files of `YAMLWorkflowParser` and of the command line, `timeout` counts in seconds. */
   timeout?: number;
   steps?: YAMLStepDefinition[]; // For parallel/loop
   loopCondition?: string;
@@ -256,7 +257,8 @@ function fillInput(template: string | Record<string, any>, input: any, context: 
 }
 
 /**
- * Load workflow from YAML file
+ * Load a workflow whose steps all start with `- name:` and have a `type`. For a file in
+ * Python's format, with `- agent:` steps, patterns or `roles:`, use `new YAMLWorkflowParser().parseFile(path)`.
  */
 export async function loadWorkflowFromFile(
   filePath: string,
@@ -296,7 +298,24 @@ export async function loadWorkflowFromFile(
 
   const content = await fs.readFile(effectivePath, 'utf-8');
   const definition = parseYAMLWorkflow(content);
-  return createWorkflowFromYAML(definition, agents, tools);
+  const parsed = createWorkflowFromYAML(definition, agents, tools);
+  const written = stepsWritten(content);
+  if (definition.steps.length < written) {
+    parsed.errors.push(`${written - definition.steps.length} of ${written} step(s) in ${filePath} could not be read, as loadWorkflowFromFile() only knows `
+      + "steps that start with '- name:'. For a file in Python's format, use new YAMLWorkflowParser().parseFile(path)");
+  }
+  return parsed;
+}
+
+/** How many steps, or tasks of roles, stand in the file. */
+function stepsWritten(content: string): number {
+  try {
+    const data = parseYamlDocument(content) ?? {};
+    if (Array.isArray(data.steps)) return data.steps.length;
+    return Object.values<any>(data.roles ?? data.agents ?? {}).reduce((count, role) => count + Object.keys(role?.tasks ?? {}).length, 0);
+  } catch {
+    return 0;
+  }
 }
 
 /**
@@ -727,6 +746,10 @@ function warnUnsupported(place: string, kind: keyof typeof UNSUPPORTED | 'agent'
   if (found.length > 0) warn(`${place}: ${found.map((key) => `'${key}'`).join(', ')} has no effect in a YAML workflow of the JavaScript SDK`);
 }
 
+/** `yes`, `no`, `on` and `off` where a setting is on or off, as Python reads them. Anything else stays as it is. */
+const onOff = (value: any): any =>
+  (typeof value !== 'string' ? value : /^(yes|on)$/i.test(value) ? true : /^(no|off)$/i.test(value) ? false : value);
+
 const warn = (message: string): void => { void Logger.warnAlways(message); };
 
 /** `callbacks:` names that a flow calls (Python: `_WORKFLOW_HOOK_NAMES`). */
@@ -989,7 +1012,7 @@ export class YAMLWorkflowParser {
     }
 
     const settings = data.workflow && typeof data.workflow === 'object' ? data.workflow : {};
-    this._defaults = { llm: settings.llm ?? settings.default_llm ?? undefined, verbose: settings.verbose === true };
+    this._defaults = { llm: settings.llm ?? settings.default_llm ?? undefined, verbose: onOff(settings.verbose) === true };
     warnUnsupported(`Workflow '${name}'`, 'workflow', data);
     warnUnsupported(`Workflow '${name}'`, 'settings', settings);
     if (data.process && !['sequential', 'workflow'].includes(data.process)) {
@@ -1006,7 +1029,7 @@ export class YAMLWorkflowParser {
     const input = data.input ?? data.topic ?? undefined;
 
     return new AgentFlow({
-      name, description, steps, variables, hooks: this.workflowHooks(), history: data.history === true,
+      name, description, steps, variables, hooks: this.workflowHooks(), history: onOff(data.history) === true,
       defaultInput: typeof input === 'string' ? substituteWorkflowVariables(input, variables) : input,
     });
   }
@@ -1056,10 +1079,10 @@ export class YAMLWorkflowParser {
       ...(connection.base_url && { baseURL: connection.base_url }),
       ...(connection.api_key && { apiKey: connection.api_key }),
       tools: this.resolveTools(config.tools, agentId),
-      verbose: config.verbose ?? this._defaults.verbose ?? false,
+      verbose: onOff(config.verbose) ?? this._defaults.verbose ?? false,
       ...yamlLimits(config),
-      ...(config.planning && { planning: config.planning }),
-      ...(config.cache === false && { cache: false }),
+      ...(onOff(config.planning) && { planning: onOff(config.planning) }),
+      ...(onOff(config.cache) === false && { cache: false }),
       ...(Object.keys(reflection).length > 0 && { reflection }),
       ...(Object.keys(templates).length > 0 && { templates }),
     } as any) as unknown as AgentLikeStep;
@@ -1105,8 +1128,14 @@ export class YAMLWorkflowParser {
   parseSteps(stepsData: any[]): FlowStep[] {
     const steps: FlowStep[] = [];
     const names = new Set<string>(stepsData.map((step) => step?.name).filter(Boolean));
+    const given = new Set(names);
     for (const stepData of stepsData) {
-      const step = this.parseSingleStep(this.withOwnName(stepData, names, steps.length + 1));
+      const named = this.withOwnName(stepData, names, steps.length + 1);
+      const step = this.parseSingleStep(named);
+      if (step && named !== stepData) {
+        const agent = this._agents[stepData.agent]?.name ?? stepData.agent;
+        if (!given.has(agent)) noteNamesake(step, agent);
+      }
       if (step !== null && step !== undefined) steps.push(step);
     }
     return steps;
@@ -1156,14 +1185,16 @@ export class YAMLWorkflowParser {
    */
   private agentTask(agent: AgentLikeStep, agentId: string, stepData: Record<string, any>): Task {
     const action: string | undefined = stepData.action ?? stepData.description ?? stepData.task ?? undefined;
-    const outputJson = Boolean(stepData.output_json);
+    const outputJson = Boolean(onOff(stepData.output_json));
+    // As an AgentTeam says it.
+    const expected = stepData.expected_output ? `\n\nExpected output: ${String(stepData.expected_output).trim()}` : '';
     const schema = answerSchema(stepData.output_json);
     warnUnsupported(`Step '${stepData.name ?? agentId}'`, 'step', stepData);
 
     const task = new Task({
       name: stepData.name ?? agent.name ?? agentId,
       execute: async (input: any, context: WorkflowContext) => {
-        const prompt = action ? actionPrompt(action, input, context) : inputPrompt(input, context);
+        const prompt = action ? actionPrompt(action + expected, input, context) : inputPrompt(input, context) + fillTask(expected, input, context);
         const toolChoice = this._toolChoices.get(agent);
         return chatInScope(agent, prompt, context, toolChoice || schema ? { toolChoice, outputJson: schema } : undefined);
       },
@@ -1171,7 +1202,7 @@ export class YAMLWorkflowParser {
       output: stepData.output_variable || stepData.output_file || outputJson ? {
         outputVariable: stepData.output_variable ?? undefined,
         outputFile: stepData.output_file ?? undefined,
-        createDirectory: stepData.create_directory === true,
+        createDirectory: onOff(stepData.create_directory) === true,
         outputJson,
       } : undefined,
     });
@@ -1186,7 +1217,7 @@ export class YAMLWorkflowParser {
     if (asked !== undefined && asked !== null && !['stop', 'continue', 'retry'].includes(policy ?? '')) {
       warn(`Step '${stepData.name ?? stepData.agent}': on_error '${asked}' is not 'stop', 'continue' or 'retry', so a failure stops the workflow`);
     }
-    const goesOn = policy === 'continue' || policy === 'retry' || stepData.skip_on_failure === true;
+    const goesOn = policy === 'continue' || policy === 'retry' || onOff(stepData.skip_on_failure) === true;
     const maxRetries = stepData.max_retries !== undefined && stepData.max_retries !== null ? Number(stepData.max_retries) : undefined;
     return {
       onError: goesOn ? 'skip' : maxRetries && maxRetries > 0 ? 'retry' : 'fail',
@@ -1302,7 +1333,7 @@ export class YAMLWorkflowParser {
     const fromCsv: string | undefined = cfg.from_csv ?? undefined;
     const fromFile: string | undefined = cfg.from_file ?? undefined;
     const varName: string = cfg.var_name ?? 'item';
-    const parallel = cfg.parallel === true;
+    const parallel = onOff(cfg.parallel) === true;
     let maxWorkers: number | undefined;
     if (cfg.max_workers !== undefined && cfg.max_workers !== null) {
       const n = Number(cfg.max_workers);
@@ -1389,6 +1420,7 @@ export class YAMLWorkflowParser {
     }
     const tool = toolName ? this.toolRegistry[toolName] : undefined;
     warnUnsupported(`Step '${name}'`, 'step', stepData);
+    if (stepData.expected_output) warn(`Step '${name}': 'expected_output' has no effect without an agent`);
 
     return new Task({
       name,
@@ -1404,7 +1436,7 @@ export class YAMLWorkflowParser {
       output: stepData.output_variable || stepData.output_file ? {
         outputVariable: stepData.output_variable ?? undefined,
         outputFile: stepData.output_file ?? undefined,
-        createDirectory: stepData.create_directory === true,
+        createDirectory: onOff(stepData.create_directory) === true,
       } : undefined,
     });
   }

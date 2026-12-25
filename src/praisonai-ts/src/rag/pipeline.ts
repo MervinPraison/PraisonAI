@@ -147,7 +147,10 @@ export class RAG {
     }
   }
 
-  /** Answer a question from the knowledge, with citations. An error of the model is thrown. */
+  /**
+   * Answer a question from the knowledge, with citations. An error of the model is thrown.
+   * Without `llm` or `config.model` it asks the default model, which needs a key: `retrieve()` needs none.
+   */
   async query(question: string, options: RAGQueryOptions = {}): Promise<RAGResult> {
     const stream = this.answer(question, options, async function* (this: RAG, prompt: string) {
       yield await this.generate(prompt, options.signal);
@@ -286,7 +289,13 @@ export class RAG {
       const { createProvider } = await import('../llm/providers');
       const { resolveDefaultModel } = await import('../llm/default-model');
       return createProvider((this.llm as string | undefined) ?? this.config.model ?? resolveDefaultModel());
-    })();
+    })().catch((error) => {
+      this.provider = undefined; // a key may be set later
+      throw Object.assign(new Error(
+        `RAG cannot ask a model for the answer: ${(error as Error)?.message ?? error} ` +
+        'Name one with `llm`, and set its key. To get the texts that were found without a model, call retrieve() instead.',
+      ), { cause: error });
+    });
     return this.provider;
   }
 

@@ -89,6 +89,13 @@ it.each(['/mcp', '/sse'])('a remote MCP server at %s gets the saved headers, and
       expect(out).toContain('Authorization');
       expect(out).not.toContain('example-token');
     }
+
+    // Version 1.12 saved the headers as arguments.
+    fs.writeFileSync('cli/mcp.json', JSON.stringify({ old: { command: remote.base + address, args: ['--header', 'Authorization=Bearer example-token-1', '-H', 'X-Team: a=b'] } }));
+    expect((await runCli('mcp', 'tools', 'old', '--json')).json.data.count).toBe(3);
+    expect(remote.requests[remote.requests.length - 1].headers['x-team']).toBe('a=b');
+    expect((await runCli('mcp', 'list', '--json')).json.data.servers).toEqual([{ name: 'old', command: remote.base + address, headers: ['Authorization', 'X-Team'], status: 'remote' }]);
+    expect((await runCli('mcp', 'list')).out).not.toContain('example-token');
   } finally {
     await remote.close();
   }
@@ -118,6 +125,32 @@ it('run takes the agent from a file', async () => {
   expect(server.requests[0].body.model).toBe('gpt-5-mini');
   expect(server.requests[0].toolNames).toEqual(['schedule_add']);
   expect((await runCli('run', 'Go', '--agent', 'nobody')).code).not.toBe(0);
+});
+
+it.each(['agent.yaml', 'agent.json'])('run --json names the model of the block in %s, and none of its settings', async (file) => {
+  const llm = { model: 'gpt-5-mini', apiKey: 'example-key-1', baseURL: server.url };
+  fs.writeFileSync(file, file.endsWith('.json')
+    ? `\uFEFF${JSON.stringify({ name: 'Poet', instructions: 'You write.', role: null, llm }, null, 2)}`
+    : `name: Poet\ninstructions: You write.\nllm:\n  model: ${llm.model}\n  apiKey: ${llm.apiKey}\n  baseURL: ${llm.baseURL}\n`);
+  const { code, out, err, json } = await runCli('run', 'Go', '--agent', file, '--json');
+  expect({ code, err }).toEqual({ code: 0, err: '' });
+  expect(json).toMatchObject({ data: { agent: 'Poet', result: 'Fine.' }, meta: { model: 'gpt-5-mini' } });
+  expect(out).not.toContain('example-key-1');
+  expect(server.requests[0]).toMatchObject({ body: { model: 'gpt-5-mini' }, headers: { authorization: 'Bearer example-key-1' } });
+  expect(system(0)).not.toContain('null');
+});
+
+it('run --json names the default model when the block of the agent file has none', async () => {
+  fs.writeFileSync('agent.json', JSON.stringify({ instructions: 'You write.', llm: { apiKey: 'example-key-1' } }));
+  const { json } = await runCli('run', 'Go', '--agent', 'agent.json', '--json');
+  expect(json.meta.model).toBe(server.requests[0].body.model);
+});
+
+it('run --agent does not repeat the text of a damaged JSON file', async () => {
+  fs.writeFileSync('agent.json', '{"llm": {"apiKey": example-key-1}}');
+  const { code, json, out } = await runCli('run', 'Go', '--agent', 'agent.json', '--json');
+  expect({ code, message: json.error.message }).toEqual({ code: 1, message: 'agent.json is not valid JSON' });
+  expect(out).not.toContain('example-key-1');
 });
 
 it('knowledge reads folders and splits long files, and does not save what it cannot read', async () => {

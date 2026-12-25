@@ -11,7 +11,9 @@ import * as fs from 'fs';
 import * as os from 'os';
 import { tool } from '../decorator';
 import { buildChildEnv } from '../../utils/child-env';
-import { runProcess } from './run-process';
+import type { RunOnPlace } from '../../compute/tool-place';
+import { shellQuote } from '../../compute/types';
+import { Output, runProcess } from './run-process';
 import { Workspace, fields, type LocalToolOptions } from './workspace';
 
 const MAX_TIMEOUT_S = 600;
@@ -62,10 +64,36 @@ export function splitCommand(command: string, env: Record<string, string>): stri
   return words;
 }
 
+type CommandArgs = { command: string; cwd?: string; timeout?: number; max_output_size?: number };
+
+const secondsOf = (timeout: unknown) => Math.min(MAX_TIMEOUT_S, Number(timeout) > 0 ? Number(timeout) : 30);
+const outputOf = (size: unknown) => Math.min(200_000, Math.max(200, Number(size) || 10_000));
+
+/** `execute_command` of an agent with `toolsRunOn: 'docker'`: in the container, with a result like that of this computer. */
+const commandOnPlace: RunOnPlace = async ({ command, cwd, timeout, max_output_size }, execute, placeName) => {
+  if (typeof command !== 'string' || !command.trim()) throw new Error('The command is empty');
+  const seconds = secondsOf(timeout);
+  const result = await execute(cwd ? `cd -- ${shellQuote(cwd)} && sh -c ${shellQuote(command)}` : command, seconds);
+  const cut = (text: string) => {
+    const output = new Output(outputOf(max_output_size));
+    output.add(text);
+    return String(output);
+  };
+  return {
+    stdout: cut(result.stdout),
+    stderr: cut(result.stderr),
+    exit_code: result.exitCode,
+    success: result.exitCode === 0 && !result.timedOut,
+    execution_time: result.durationMs / 1000,
+    ran_on: placeName,
+    ...(result.timedOut && { error: `Stopped after ${seconds} seconds` }),
+  };
+};
+
 export function shellTools(options: LocalToolOptions | Workspace = {}) {
   const workspace = options instanceof Workspace ? options : new Workspace(options);
   return {
-    execute_command: tool({
+    execute_command: Object.assign(tool({
       name: 'execute_command',
       category: 'system',
       approval: 'critical',
@@ -76,12 +104,11 @@ export function shellTools(options: LocalToolOptions | Workspace = {}) {
         'timeout?': ['number', `Seconds before it is stopped. Default: 30, at most ${MAX_TIMEOUT_S}`],
         'max_output_size?': ['integer', 'Characters of output to return. Default: 10000'],
       }),
-      execute: async ({ command, cwd, timeout = 30, max_output_size = 10_000 }:
-        { command: string; cwd?: string; timeout?: number; max_output_size?: number }, context) => {
+      execute: async ({ command, cwd, timeout, max_output_size }: CommandArgs, context) => {
         const folder = cwd ? workspace.resolve(cwd) : workspace.root;
         if (!fs.statSync(folder, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`Folder not found: ${cwd}`);
         const [program, ...args] = splitCommand(command, buildChildEnv());
-        const seconds = Math.min(MAX_TIMEOUT_S, timeout > 0 ? timeout : 30);
+        const seconds = secondsOf(timeout);
         const started = Date.now();
         let result;
         try {
@@ -89,7 +116,7 @@ export function shellTools(options: LocalToolOptions | Workspace = {}) {
             cwd: folder,
             timeoutMs: seconds * 1000,
             signal: context?.signal,
-            maxOutput: Math.min(200_000, Math.max(200, max_output_size)),
+            maxOutput: outputOf(max_output_size),
           });
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new Error(`Program not found: ${program}`);
@@ -105,7 +132,7 @@ export function shellTools(options: LocalToolOptions | Workspace = {}) {
           ...(stopped && { error: stopped === 'timeout' ? `Stopped after ${seconds} seconds` : 'Stopped because the run was cancelled' }),
         };
       },
-    }),
+    }), { runOnPlace: commandOnPlace }),
 
     list_processes: tool({
       name: 'list_processes',
