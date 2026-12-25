@@ -169,17 +169,84 @@ def test_after_model_sees_the_answer(stub, mode, route):
     assert "hello" in seen
 
 
-@pytest.mark.parametrize("mode,route", _cells())
-def test_output_guardrail_rewrites_or_warns_on_stream(stub, mode, route, caplog):
-    """Tokens already streamed cannot be validated: that path says so instead (guardrails docs)."""
-    def shout(output):
-        return True, output.raw.upper()
+class _OutputGuard:
+    def __init__(self, rewrite):
+        self.rewrite = rewrite
 
-    agent = _agent(route, stub, guardrails=shout)
+    def validate_output(self, content, **kwargs):
+        return True, self.rewrite(content)
+
+
+@pytest.mark.parametrize("rewrite,expected", [(str.upper, "HELLO"), (lambda text: "", "")], ids=["text", "empty"])
+@pytest.mark.parametrize("as_object", [False, True], ids=["function", "object"])
+@pytest.mark.parametrize("mode,route", _cells())
+def test_output_guardrail_rewrites_or_warns_on_stream(stub, mode, route, as_object, rewrite, expected, caplog):
+    """Tokens already streamed cannot be validated: that path says so instead (guardrails docs)."""
+    guard = _OutputGuard(rewrite) if as_object else lambda output: (True, rewrite(output.raw))
+    agent = _agent(route, stub, guardrails=guard)
     with caplog.at_level(logging.WARNING):
         result = _turn(agent, mode)
     warned = "output guardrail is not applied to streamed responses" in caplog.text
-    assert (result, warned) == (("hello", True) if mode == "stream" else ("HELLO", False))
+    assert (result, warned) == (("hello", True) if mode == "stream" else (expected, False))
+    if mode != "stream":
+        assert agent.chat_history[-1]["content"] == expected
+
+
+@pytest.mark.parametrize("as_object", [False, True], ids=["function", "object"])
+@pytest.mark.parametrize("entry", ["start", "astart"])
+@pytest.mark.parametrize("route", ["openai_client", "litellm_chat"])
+def test_an_emptied_answer_completes_the_task(stub, route, entry, as_object):
+    """The guardrail approved it: no second model call, and dependent tasks run."""
+    from praisonaiagents import AgentTeam, Task
+    guard = _OutputGuard(lambda text: "") if as_object else lambda output: (True, "")
+    first = Task(description="a", expected_output="b", agent=_agent(route, stub, guardrails=guard))
+    second = Task(description="c", expected_output="d", agent=_agent(route, stub), context=[first])
+    team = AgentTeam(agents=[first.agent, second.agent], tasks=[first, second], output="silent")
+    asyncio.run(team.astart()) if entry == "astart" else team.start()
+    assert (first.status, first.result.raw) == ("completed", "")
+    assert (second.status, second.result.raw) == ("completed", "hello")
+    assert len(REQUESTS) == 2
+
+
+@pytest.mark.parametrize("entry", ["execute_task", "aexecute_task"])
+@pytest.mark.parametrize("rewritten", [False, True], ids=["empty-model", "guardrail-rewrite"])
+def test_direct_task_distinguishes_empty_model_output_and_approved_rewrite(stub, entry, rewritten):
+    from praisonaiagents import AgentTeam, Task
+
+    guard = _OutputGuard(lambda text: "") if rewritten else None
+    agent = _agent("openai_client", stub, guardrails=guard)
+    if not rewritten:
+        async def empty_async(*args, **kwargs):
+            return ""
+
+        agent.chat = lambda *args, **kwargs: ""
+        agent.achat = empty_async
+    task = Task(description="a", expected_output="b", agent=agent)
+    team = AgentTeam(agents=[agent], tasks=[task], output="silent")
+
+    task_id = next(iter(team.tasks))
+    result = getattr(team, entry)(task_id)
+    if entry == "aexecute_task":
+        result = asyncio.run(result)
+
+    if rewritten:
+        assert result is task.result
+        assert result.raw == ""
+        assert getattr(task, "_last_error", None) is None
+        assert len(REQUESTS) == 1
+    else:
+        assert result is None
+        assert task.result is None
+        assert task._last_error is not None
+
+
+def test_an_empty_model_answer_still_fails_the_task(stub):
+    from praisonaiagents import AgentTeam, Task
+    agent = _agent("openai_client", stub, guardrails=lambda output: (True, output))
+    agent.chat = lambda *args, **kwargs: ""
+    task = Task(description="a", expected_output="b", agent=agent, max_retries=1)
+    AgentTeam(agents=[agent], tasks=[task], output="silent").start()
+    assert (task.status, task.result) == ("failed", None)
 
 
 # --- live control -----------------------------------------------------------------

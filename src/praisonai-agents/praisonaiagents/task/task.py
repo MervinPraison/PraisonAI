@@ -202,7 +202,7 @@ class Task:
         self.output_pydantic = output_pydantic
         # Handle callback/on_task_complete: on_task_complete is canonical, callback is deprecated
         if callback is not None and on_task_complete is None:
-            from ..utils.deprecation import warn_deprecated_param
+            from ..utils import warn_deprecated_param
             warn_deprecated_param(
                 "callback",
                 since="1.0.0",
@@ -222,6 +222,7 @@ class Task:
         self.status = TaskStatus(status) if status in TaskStatus._value2member_map_ else status
         self.result = result
         self._last_agent_error: Optional[Exception] = None
+        self._guardrail_emptied = False
         self.create_directory = create_directory
         self.images = images if images else []
         self.next_tasks = next_tasks if next_tasks else []
@@ -242,7 +243,7 @@ class Task:
         self.retain_full_context = retain_full_context
         # Handle guardrail/guardrails: guardrails (plural) is canonical, guardrail (singular) is deprecated
         if guardrail is not None and guardrails is None:
-            from ..utils.deprecation import warn_deprecated_param
+            from ..utils import warn_deprecated_param
             warn_deprecated_param(
                 "guardrail",
                 since="1.0.0", 
@@ -735,7 +736,8 @@ class Task:
             self.memory = await self.initialize_memory_async()
 
         logger.info(f"Memory object exists: {self.memory is not None}")
-        if self.memory and self._verify_memory_ready():
+        # An answer that a guardrail emptied has nothing to store or to score.
+        if task_output.raw and self.memory and self._verify_memory_ready():
             logger.info(f"Memory config: {self.memory.cfg}")
             # Store task output in memory
             try:
@@ -760,7 +762,7 @@ class Task:
 
         logger.info(f"Task output: {task_output.raw[:100]}...")
 
-        if self.quality_check and self.memory and self._verify_memory_ready():
+        if task_output.raw and self.quality_check and self.memory and self._verify_memory_ready():
             try:
                 logger.info(f"Task {self.id}: Starting memory operations")
                 logger.info(f"Task {self.id}: Calculating quality metrics for output: {task_output.raw[:100]}...")
@@ -844,7 +846,7 @@ class Task:
                 logger.error(f"Task {self.id}: Failed to process memory operations: {e}")
                 logger.exception(e)  # Print full stack trace
                 # Continue execution even if memory operations fail
-        elif self.quality_check and self.config.get('memory_config'):
+        elif task_output.raw and self.quality_check and self.config.get('memory_config'):
             # Only log as error if quality_check was enabled AND memory was explicitly requested via config
             logger.warning(f"Task {self.id}: Memory requested for quality checks but not available, skipping memory operations")
             self.non_fatal_errors.append("memory requested for quality checks but not available")

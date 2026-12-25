@@ -220,21 +220,29 @@ class IgnoreMatcher:
         # Check exclude patterns
         ignored = False
         for pattern in self._exclude_patterns:
-            if self._matches(path, pattern) or self._matches(basename, pattern):
+            if self._rule_matches(path, basename, pattern):
                 ignored = True
                 break
         
         # Check include patterns (negation)
         if ignored:
             for pattern in self._include_patterns:
-                if self._matches(path, pattern) or self._matches(basename, pattern):
+                if self._rule_matches(path, basename, pattern):
                     return False
         
         return ignored
     
+    def _rule_matches(self, path: str, basename: str, pattern: str) -> bool:
+        """Check a rule against the path and, unless it is anchored, the basename."""
+        if self._matches(path, pattern):
+            return True
+        # A leading slash anchors the rule to the root, as in gitignore, so
+        # "/build" must not match a nested "src/build" by its basename.
+        return not pattern.startswith("/") and self._matches(basename, pattern)
+
     def _matches(self, path: str, pattern: str) -> bool:
         """Check if path matches pattern."""
-        if "**" in pattern:
+        if "**" in pattern or pattern.startswith("/"):
             return self._matches_recursive(path, pattern)
 
         # Handle trailing slash for directories
