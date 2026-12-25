@@ -534,3 +534,94 @@ class TestErrorHandling:
         [step_line] = [line for line in result.output.splitlines() if "SPAN" in line]
         assert time_line.split("Timestamp:")[1].strip() == trace_time
         assert step_line.split("│")[3].strip() == start_time
+
+
+# -----------------------------------------------------------------------------
+# Address of the local server, and files that hold credentials
+# -----------------------------------------------------------------------------
+
+COMPOSE = """services:
+  langfuse-worker:
+    ports:
+      - 127.0.0.1:3030:3030
+  langfuse-web:
+    ports:
+      - 3000:3000
+  minio:
+    ports:
+      - 9090:9000
+"""
+
+
+@pytest.fixture
+def start(tmp_path):
+    """Run `praisonai langfuse` on a cloned repository, with Docker stubbed."""
+    repo = tmp_path / "langfuse"
+    repo.mkdir()
+    (repo / "docker-compose.yml").write_text(COMPOSE)
+
+    def run(*args):
+        done = MagicMock(returncode=0, stdout="", stderr="")
+        with patch("praisonai.cli.commands.langfuse.subprocess.run", return_value=done), \
+                patch("requests.get", return_value=MagicMock(status_code=200)):
+            result = runner.invoke(app, ["--data-dir", str(tmp_path), *args])
+        ports = [line.strip()[2:].strip("\"'") for line in
+                 (repo / "docker-compose.yml").read_text().splitlines() if line.strip().startswith("- ")]
+        return result, ports
+
+    run.repo = repo
+    return run
+
+
+@pytest.mark.parametrize("args, mapping", [
+    ([], "127.0.0.1:3000:3000"),
+    (["--host", "localhost"], "127.0.0.1:3000:3000"),
+    (["--host", "0.0.0.0", "--port", "8080"], "0.0.0.0:8080:3000"),
+    (["--host", "::1"], "[::1]:3000:3000"),
+])
+def test_start_publishes_the_ui_on_the_chosen_address(start, args, mapping):
+    result, ports = start(*args)
+    assert result.exit_code == 0, result.output
+    assert ports == ["127.0.0.1:3030:3030", mapping, "9090:9000"]
+
+
+def test_a_later_start_changes_address_and_port(start):
+    for args, mapping in [(["--port", "8080"], "127.0.0.1:8080:3000"),
+                          (["--port", "8081", "--host", "::1"], "[::1]:8081:3000"),
+                          ([], "127.0.0.1:3000:3000")]:
+        assert start(*args)[1][1] == mapping
+
+
+def test_quoted_mapping_with_a_comment(start):
+    compose = start.repo / "docker-compose.yml"
+    compose.write_text(COMPOSE.replace("- 3000:3000", '- "3000:3000"  # web UI'))
+    start()
+    assert '- "127.0.0.1:3000:3000"  # web UI' in compose.read_text()
+
+
+def test_start_says_when_the_address_is_not_applied(start):
+    (start.repo / "docker-compose.yml").write_text(COMPOSE.replace("3000:3000", "${UI_PORT}"))
+    result, _ = start()
+    assert "not applied" in " ".join(result.output.split())
+
+
+def test_start_stops_on_a_host_without_address(start):
+    with patch("praisonai.cli.commands.langfuse.socket.gethostbyname", side_effect=OSError):
+        result, ports = start("--host", "no-such-host")
+    assert result.exit_code != 0 and ports[1] == "3000:3000"
+
+
+def _mode(path):
+    return path.stat().st_mode & 0o777
+
+
+@pytest.mark.skipif("os.name != 'posix'")
+def test_files_with_credentials_are_private(start, tmp_path):
+    start()
+    assert _mode(start.repo / ".env") == 0o600
+    config = tmp_path / ".praisonai" / "langfuse.env"
+    with patch("pathlib.Path.home", return_value=tmp_path):
+        for key in ("sk-one", "sk-two"):  # a new file, then one that others could read
+            assert runner.invoke(app, ["config", "--secret-key", key]).exit_code == 0
+            assert _mode(config) == 0o600 and key in config.read_text()
+            config.chmod(0o644)
