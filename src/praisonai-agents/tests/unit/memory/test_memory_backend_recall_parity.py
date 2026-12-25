@@ -100,6 +100,14 @@ def test_live_memory_instance_recalls_its_own_users_facts(use_async):
     assert not _sent_to_model(model, "SECRETOWL")
 
 
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+def test_live_memory_instance_without_a_user_is_not_recalled(use_async):
+    from praisonaiagents.memory.memory import Memory
+
+    store = Memory({"provider": "sqlite", "short_db": "shared_short.db", "long_db": "shared_long.db"})
+    assert not _sent_to_model(_ask(store, use_async=use_async), "BLUEHERON")
+
+
 def test_store_long_term_stamps_configured_user_id():
     from praisonaiagents.memory.memory import Memory
 

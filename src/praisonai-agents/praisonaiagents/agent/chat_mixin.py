@@ -817,13 +817,17 @@ class ChatMixin:
         return execute_tool_fn
 
     def _memory_recall_config(self) -> Any:
-        """The config for turn-start recall; a store passed as ``memory=`` gets the defaults and its own user."""
+        """The config for turn-start recall; a store passed as ``memory=`` gets the defaults and its own user.
+
+        A store that names no user is not recalled from: nothing tells whose records it holds.
+        """
         config = getattr(self, "_memory_config", None)
         memory = getattr(self, "_memory_instance", None)
         if config is None and memory is not None and getattr(self, "memory", None) is memory:
-            from ..config.feature_configs import MemoryConfig
             user_id = getattr(memory, "_default_user_id", None)
-            return MemoryConfig(user_id=user_id if isinstance(user_id, str) else None)
+            if user_id:
+                from ..config.feature_configs import MemoryConfig
+                return MemoryConfig(user_id=user_id)
         return config
 
     def _memory_prefetch_scope(self) -> Dict[str, Any]:
