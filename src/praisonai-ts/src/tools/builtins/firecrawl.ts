@@ -5,8 +5,9 @@
  * Package: @mendable/firecrawl-js
  */
 
-import type { ToolMetadata, PraisonTool, ToolExecutionContext } from '../registry/types';
+import type { ToolMetadata, PraisonTool } from '../registry/types';
 import { MissingDependencyError, MissingEnvVarError } from '../registry/types';
+import { isMissingPackage } from '../../utils/optional-import';
 
 export const FIRECRAWL_METADATA: ToolMetadata = {
   id: 'firecrawl',
@@ -70,26 +71,68 @@ export interface FirecrawlCrawlResult {
   }>;
 }
 
-async function loadFirecrawlPackage() {
-  if (!process.env.FIRECRAWL_API_KEY) {
-    throw new MissingEnvVarError(
-      FIRECRAWL_METADATA.id,
-      'FIRECRAWL_API_KEY',
-      FIRECRAWL_METADATA.docsSlug
-    );
-  }
+/** One page, as every version of the package returns it. */
+interface FirecrawlDocument {
+  markdown?: string;
+  html?: string;
+  links?: string[];
+  metadata?: Record<string, unknown>;
+}
 
+/** The client: `scrape` and `crawl` since version 2 of the API, `scrapeUrl` and `crawlUrl` before. */
+interface FirecrawlClient {
+  scrape?(url: string, options?: object): Promise<FirecrawlDocument>;
+  crawl?(url: string, options?: object): Promise<{ status?: string; data?: FirecrawlDocument[] }>;
+  scrapeUrl(url: string, options?: object): Promise<FirecrawlDocument & { success?: boolean; error?: string }>;
+  crawlUrl(url: string, options?: object): Promise<{ success?: boolean; error?: string; status?: string; data?: FirecrawlDocument[] }>;
+}
+
+/** A client for Firecrawl, or for the service of `metadata` that speaks its API at `apiUrl`. */
+async function firecrawlClient(metadata: ToolMetadata, apiUrl?: string): Promise<FirecrawlClient> {
+  const [keyName] = metadata.requiredEnv;
+  const apiKey = process.env[keyName];
+  if (!apiKey) throw new MissingEnvVarError(metadata.id, keyName, metadata.docsSlug);
+  let pkg: { default: unknown };
   try {
-    return await import('@mendable/firecrawl-js');
-  } catch {
-    throw new MissingDependencyError(
-      FIRECRAWL_METADATA.id,
-      FIRECRAWL_METADATA.packageName,
-      FIRECRAWL_METADATA.install,
-      FIRECRAWL_METADATA.requiredEnv,
-      FIRECRAWL_METADATA.docsSlug
-    );
+    pkg = await import('@mendable/firecrawl-js') as unknown as typeof pkg;
+  } catch (error) {
+    if (!isMissingPackage(error, metadata.packageName)) throw error;
+    throw new MissingDependencyError(metadata.id, metadata.packageName, metadata.install, metadata.requiredEnv, metadata.docsSlug);
   }
+  const Client = pkg.default as new (options: { apiKey: string; apiUrl?: string }) => FirecrawlClient;
+  return new Client({ apiKey, ...(apiUrl && { apiUrl }) });
+}
+
+export async function scrapePage(metadata: ToolMetadata, url: string, config: FirecrawlScrapeConfig = {}, apiUrl?: string): Promise<FirecrawlScrapeResult> {
+  const client = await firecrawlClient(metadata, apiUrl);
+  const page = client.scrape ? await client.scrape(url, config) : checked(await client.scrapeUrl(url, config));
+  const { markdown, html, links, metadata: about } = page;
+  return { content: markdown || '', markdown, html, links, metadata: about };
+}
+
+export async function crawlSite(metadata: ToolMetadata, url: string, config: FirecrawlCrawlConfig = {}, apiUrl?: string): Promise<FirecrawlCrawlResult> {
+  const client = await firecrawlClient(metadata, apiUrl);
+  const { maxDepth, allowBackwardLinks, ...rest } = config;
+  const job = client.crawl
+    ? await client.crawl(url, {
+      ...rest,
+      ...(maxDepth !== undefined && { maxDiscoveryDepth: maxDepth }),
+      ...(allowBackwardLinks !== undefined && { crawlEntireDomain: allowBackwardLinks }),
+    })
+    : checked(await client.crawlUrl(url, config));
+  const pages = (job.data || []).map(({ markdown, metadata: about }) => ({
+    url: String(about?.sourceURL ?? about?.url ?? ''),
+    content: markdown || '',
+    markdown,
+  }));
+  if (pages.length === 0 && job.status && job.status !== 'completed') throw new Error(`${metadata.displayName}: the crawl of ${url} ended as ${job.status}`);
+  return { pages };
+}
+
+/** Version 1 of the package returns some errors instead of throwing them. */
+function checked<T extends { success?: boolean; error?: string }>(answer: T): T {
+  if (answer.success === false) throw new Error(answer.error || 'Firecrawl answered without a result');
+  return answer;
 }
 
 /**
@@ -109,28 +152,7 @@ export function firecrawlScrape(config?: FirecrawlScrapeConfig): PraisonTool<Fir
       },
       required: ['url'],
     },
-    execute: async (input: FirecrawlScrapeInput, context?: ToolExecutionContext): Promise<FirecrawlScrapeResult> => {
-      const pkg = await loadFirecrawlPackage();
-      
-      // Firecrawl uses a class-based API
-      const FirecrawlApp = (pkg as Record<string, unknown>).default || pkg;
-      if (typeof FirecrawlApp === 'function') {
-        const app = new (FirecrawlApp as new (options: { apiKey: string }) => {
-          scrapeUrl: (url: string, options?: FirecrawlScrapeConfig) => Promise<{ data?: { markdown?: string; html?: string; links?: string[]; metadata?: Record<string, unknown> } }>;
-        })({ apiKey: process.env.FIRECRAWL_API_KEY! });
-        
-        const result = await app.scrapeUrl(input.url, config);
-        return {
-          content: result.data?.markdown || '',
-          markdown: result.data?.markdown,
-          html: result.data?.html,
-          links: result.data?.links,
-          metadata: result.data?.metadata,
-        };
-      }
-      
-      return { content: '' };
-    },
+    execute: async (input) => scrapePage(FIRECRAWL_METADATA, input.url, config),
   };
 }
 
@@ -151,27 +173,7 @@ export function firecrawlCrawl(config?: FirecrawlCrawlConfig): PraisonTool<Firec
       },
       required: ['url'],
     },
-    execute: async (input: FirecrawlCrawlInput, context?: ToolExecutionContext): Promise<FirecrawlCrawlResult> => {
-      const pkg = await loadFirecrawlPackage();
-      
-      const FirecrawlApp = (pkg as Record<string, unknown>).default || pkg;
-      if (typeof FirecrawlApp === 'function') {
-        const app = new (FirecrawlApp as new (options: { apiKey: string }) => {
-          crawlUrl: (url: string, options?: FirecrawlCrawlConfig) => Promise<{ data?: Array<{ url: string; markdown?: string }> }>;
-        })({ apiKey: process.env.FIRECRAWL_API_KEY! });
-        
-        const result = await app.crawlUrl(input.url, config);
-        return {
-          pages: (result.data || []).map(page => ({
-            url: page.url,
-            content: page.markdown || '',
-            markdown: page.markdown,
-          })),
-        };
-      }
-      
-      return { pages: [] };
-    },
+    execute: async (input) => crawlSite(FIRECRAWL_METADATA, input.url, config),
   };
 }
 

@@ -68,6 +68,25 @@ def test_stored_jid_field_dump_is_read_as_its_address(server):
     assert WhatsAppWebAdapter._normalize_jid(dump) == f"15550100@{server}"
 
 
+@pytest.mark.parametrize("account", [None, "work"])
+def test_schedule_with_a_stored_jid_field_dump_is_delivered(tmp_path, account):
+    from praisonai_bot.bots import OutboundQueue
+    from praisonai_bot.gateway.server import WebSocketGateway
+    from praisonaiagents.scheduler.models import DeliveryTarget
+
+    bot, gateway = _web_bot(return_value="id-1"), WebSocketGateway()
+    gateway._channel_bots[account or "whatsapp"] = bot
+    gateway._scheduled_outbox = OutboundQueue(tmp_path / "outbox.sqlite")
+    gateway._seed_continuable_session = Mock()
+    dump = 'User: "15550100"\nRawAgent: 0\nDevice: 0\nIntegrator: 0\nServer: "s.whatsapp.net"\n'
+    target = DeliveryTarget(channel="whatsapp", channel_id=dump, account=account)
+    assert asyncio.run(gateway._deliver_scheduled_result(target, "report")) is True
+    bot._web_adapter.send_message.assert_awaited_once_with("15550100@s.whatsapp.net", "report")
+    # A reply is looked up under the address; the stored schedule is left alone.
+    assert gateway._seed_continuable_session.call_args.args[0].channel_id == "15550100@s.whatsapp.net"
+    assert target.channel_id == dump
+
+
 @pytest.mark.parametrize("name", ["team-2024", "family", ""])
 def test_a_name_is_not_sent_to_as_a_number(name):
     adapter = WhatsAppWebAdapter()

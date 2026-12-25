@@ -243,6 +243,12 @@ export class StructuredFormatter implements LogFormatter {
     }
 }
 
+/**
+ * What an agent run lets through: every line, warnings and errors only (they go
+ * to stderr), or errors only.
+ */
+export type RunLogs = 'all' | 'warnings' | 'none';
+
 /** What a debug call that prints nothing returns. A turn makes several. */
 const NOTHING = Promise.resolve();
 
@@ -252,11 +258,11 @@ export class Logger {
     private static pretty: boolean = false;
     private static formatter: LogFormatter | null = null;
     /** Agent runs in progress (see {@link Logger.duringRun}). */
-    private static runs = { quiet: 0, verbose: 0 };
-    /** Quiet runs in progress that `runVerbosity` does not know about. */
-    private static mutes = 0;
-    /** Whether the run this code belongs to prints. */
-    private static runVerbosity: AsyncStore<boolean> | null | undefined;
+    private static runs: Record<RunLogs, number> = { all: 0, warnings: 0, none: 0 };
+    /** What the runs let through that `runVerbosity` does not know about, and how many there are. */
+    private static unmarked: { logs: RunLogs; count: number } = { logs: 'all', count: 0 };
+    /** What the run this code belongs to lets through. */
+    private static runVerbosity: AsyncStore<RunLogs> | null | undefined;
 
     private static get level(): LogLevel {
         if (this._level === undefined) {
@@ -280,45 +286,54 @@ export class Logger {
         }
     }
 
+    /** The lowest level that is printed, in place of the environment variable `LOGLEVEL`. */
+    static setLevel(level: 'debug' | 'info' | 'warn' | 'error'): void {
+        this._level = LogLevel[level.toUpperCase() as keyof typeof LogLevel] ?? this.level;
+    }
+
     static setVerbose(verbose: boolean): void {
         this.verbose = verbose;
     }
 
     /**
-     * Run one agent turn, printing only errors when the agent is not `verbose`.
+     * Run one agent turn, printing what its agent asked for (`true`: all, `false`: errors only).
      * `setVerbose` cannot do that: it is shared, and an agent made later may
      * have turned output back on.
      *
      * An async store slows every `await` of the process, so a run is marked
-     * with one only while quiet and verbose runs overlap. The run that starts
+     * with one only while runs of different kinds overlap. The run that starts
      * second is the one marked, so unmarked runs are always all of one kind.
      * @internal
      */
-    static async duringRun<T>(verbose: boolean, run: () => Promise<T>): Promise<T> {
-        const kind = verbose ? 'verbose' : 'quiet';
+    static async duringRun<T>(output: boolean | RunLogs, run: () => Promise<T>): Promise<T> {
+        const logs: RunLogs = output === true ? 'all' : output === false ? 'none' : output;
         const inherited = this.runVerbosity?.getStore();
-        let marked = this.runs[verbose ? 'quiet' : 'verbose'] > 0 || (inherited !== undefined && inherited !== verbose);
+        const others = this.runs.all + this.runs.warnings + this.runs.none - this.runs[logs];
+        let marked = others > 0 || (inherited !== undefined && inherited !== logs);
         if (marked) {
-            if (this.runVerbosity === undefined) this.runVerbosity = createAsyncStore<boolean>();
+            if (this.runVerbosity === undefined) this.runVerbosity = createAsyncStore<RunLogs>();
             marked = this.runVerbosity !== null;
         }
-        const mutes = !verbose && !marked;
-        this.runs[kind]++;
-        if (mutes) this.mutes++;
+        this.runs[logs]++;
+        if (!marked) this.unmarked = { logs, count: this.unmarked.count + 1 };
         try {
-            return await (marked ? this.runVerbosity!.run(verbose, run) : run());
+            return await (marked ? this.runVerbosity!.run(logs, run) : run());
         } finally {
-            this.runs[kind]--;
-            if (mutes) this.mutes--;
+            this.runs[logs]--;
+            if (!marked) this.unmarked = { logs: this.unmarked.logs, count: this.unmarked.count - 1 };
         }
     }
 
-    private static get silent(): boolean {
-        if (!this.verbose) return true;
+    private static get allowed(): RunLogs {
+        if (!this.verbose) return 'none';
         // Without an async store (Node 18) overlapping runs cannot be told apart: print rather than lose a warning.
-        if (this.runVerbosity === null && this.runs.verbose > 0) return false;
-        const verbose = this.runVerbosity?.getStore();
-        return verbose === undefined ? this.mutes > 0 : !verbose;
+        if (this.runVerbosity === null) return this.runs.all > 0 ? 'all' : this.runs.warnings > 0 ? 'warnings' : this.runs.none > 0 ? 'none' : 'all';
+        return this.runVerbosity?.getStore() ?? (this.unmarked.count > 0 ? this.unmarked.logs : 'all');
+    }
+
+    /** Whether lines that are no warning, which go to stdout, are left out. */
+    private static get silent(): boolean {
+        return this.allowed !== 'all';
     }
 
     static setPretty(pretty: boolean): void {
@@ -356,7 +371,7 @@ export class Logger {
             return;
         }
         // Errors always print; everything else honours setVerbose(false).
-        if (level < LogLevel.ERROR && !always && this.silent) {
+        if (level < LogLevel.ERROR && !always && (level === LogLevel.WARN ? this.allowed === 'none' : this.silent)) {
             return;
         }
 

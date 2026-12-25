@@ -64,9 +64,34 @@ _stream_emitter_class = None
 _DEFAULT_USER_ID = "praison"
 
 
-def _knowledge_scope(agent) -> Dict[str, Any]:
-    """Ids that every knowledge read and write of ``agent`` is scoped to."""
-    return {"user_id": agent.user_id, "agent_id": agent.agent_id}
+def _knowledge_scope(agent: "Agent") -> Dict[str, Any]:
+    """Ids that this agent's knowledge reads are scoped to.
+
+    - ``knowledge=[...]`` sources belong to the agent, under a key that is stable
+      across restarts (``agent.agent_id`` is new for every ``Agent``), or to the
+      partition named by ``KnowledgeConfig(agent_id=...)``.
+    - A ``Knowledge`` instance passed in is shared by all agents of a user, except
+      for entries stored under an ``agent_id``: only that agent reads those.
+    - Any other object given as ``knowledge=`` receives both ids and applies them itself.
+    """
+    if getattr(agent, "_knowledge_partition", None):
+        return dict(agent._knowledge_partition)
+    from praisonaiagents.knowledge import Knowledge
+    named = getattr(agent, "_knowledge_agent_id", None)
+    if not isinstance(getattr(agent, "knowledge", None), Knowledge):
+        return {"user_id": agent.user_id, "agent_id": named or agent.agent_id}
+    scope: Dict[str, Any] = {"user_id": agent.user_id or _DEFAULT_USER_ID}
+    if named:
+        return {**scope, "agent_id": named}
+    return {**scope, "visible_to": getattr(agent, "_agent_id", None) or ""}
+
+
+def _knowledge_call(agent: "Agent", kwargs: Dict[str, Any]) -> Dict[str, Any]:
+    """``kwargs`` of a retrieval call, on top of the agent's own scope."""
+    scope = _knowledge_scope(agent)
+    if "agent_id" in kwargs:  # The caller chose, also with None: every entry of the user
+        scope.pop("visible_to", None)
+    return {**scope, **kwargs}
 
 
 _SCOPED_CHAT_HISTORY = ContextVar("praisonai_scoped_chat_history", default=None)
@@ -266,6 +291,10 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
     _agent_counter = 0
     # Partial result of the last cancelled run_autonomous_async(); None otherwise.
     _last_autonomy_result = None
+    # After a failed listing of the knowledge store: when to try again (monotonic).
+    # One turn asks up to three times, and concurrent turns wait for each other.
+    _knowledge_retry_at = 0.0
+    _KNOWLEDGE_RETRY_SECONDS = 5.0
     _agent_counter_lock = threading.Lock()
     # Class-level cache for environment variables (avoid repeated os.environ.get)
     # Protected by _env_cache_lock for thread safety
@@ -1896,6 +1925,13 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         self._hooks_config = _hooks_config
         self._skills_config = _skills_config
         self._knowledge_config = _knowledge_config
+        # The merged settings include KnowledgeConfig.agent_id.
+        self._knowledge_agent_id = (
+            retrieval_config.get("agent_id") if isinstance(retrieval_config, dict)
+            else _knowledge_config.agent_id if isinstance(_knowledge_config, KnowledgeConfig)
+            else None  # A store passed as knowledge= may have an unrelated agent_id
+        )
+        self._knowledge_partition = None  # Fixed when the sources are indexed
         self._planning_config = _planning_config
         self._reflection_config = _reflection_config
         self._web_config = _web_config
@@ -2714,6 +2750,10 @@ Your Role: {self.role}
         clone = self.__class__(**{k: v for k, v in clone_kwargs.items() if v is not None})
         # The clone receives the resolved model even when it was an SDK default.
         clone._llm_explicit = self._llm_explicit
+        # retrieval_config= is not a clone argument. Without it the clone would use
+        # another store, or rebuild the sources it shares with this agent.
+        clone._retrieval_config = copy.copy(self._retrieval_config)
+        clone._knowledge_agent_id = self._knowledge_agent_id
         # Memory and knowledge are scoped to the user.
         clone.user_id, clone._user_named = self.user_id, self._user_named
         clone._team_named_user = self._team_named_user
@@ -5622,20 +5662,36 @@ Summary:"""
         if self._knowledge_processed or not self._knowledge_sources:
             return
         with self._knowledge_lock:
-            if self._knowledge_processed:
-                return  # A concurrent caller ingested them while we waited
+            if self._knowledge_processed or time.monotonic() < self._knowledge_retry_at:
+                return  # A concurrent caller ingested them while we waited, or has just failed to
             # Initialize Knowledge with config from retrieval_config
             from praisonaiagents.knowledge import Knowledge
+            from praisonaiagents.knowledge.indexing import partition_key, stored_entries
             
             knowledge_config = None
             if self._retrieval_config is not None:
                 knowledge_config = self._retrieval_config.to_knowledge_config()
             
             self.knowledge = Knowledge(knowledge_config)
+            self._rag_instance = None  # An earlier attempt's RAG reads the store of that attempt
             
+            # Reads keep using the scope the sources were stored under, even if
+            # user_id is assigned later (AgentTeam and the gateway do that).
+            self._knowledge_partition = {
+                "user_id": self.user_id or _DEFAULT_USER_ID,
+                "agent_id": self._knowledge_agent_id or partition_key(self.name, self._knowledge_sources),
+            }
+            # This agent's per-instance id keeps working as a filter on its store.
+            self.knowledge._agent_partitions = {self.agent_id: self._knowledge_partition}
+
             # Process all knowledge sources
+            stored = stored_entries(self.knowledge, self._knowledge_partition)
+            if stored is None:
+                # Storing now could duplicate every source; a later use tries again
+                self._knowledge_retry_at = time.monotonic() + self._KNOWLEDGE_RETRY_SECONDS
+                return
             for source in self._knowledge_sources:
-                self._process_knowledge(source)
+                self._process_knowledge(source, stored)
             
             self._knowledge_processed = True
     
@@ -5665,8 +5721,8 @@ Summary:"""
         if not self._knowledge_sources and self.knowledge is None:
             return None
         
+        self._ensure_knowledge_processed()  # Tries again when the store could not be listed
         if self._rag_instance is None:
-            self._ensure_knowledge_processed()
             if self.knowledge:
                 try:
                     from praisonaiagents.rag import RAG, RAGConfig
@@ -5794,12 +5850,13 @@ Summary:"""
         if not self._knowledge_sources and self.knowledge is None:
             raise ValueError("No knowledge configured. Add knowledge=[] to Agent init.")
         
-        if not self.rag:
+        rag = self.rag
+        if not rag:
             raise ImportError("RAG module not available. Install with: pip install 'praisonaiagents[rag]'")
         
-        kwargs = {**_knowledge_scope(self), **kwargs}
+        kwargs = _knowledge_call(self, kwargs)
         
-        return self.rag.retrieve(query, **kwargs)
+        return rag.retrieve(query, **kwargs)
     
     def query(self, question: str, **kwargs) -> "RAGResult":
         """
@@ -5829,12 +5886,13 @@ Summary:"""
         if not self._knowledge_sources and self.knowledge is None:
             raise ValueError("No knowledge configured. Add knowledge=[] to Agent init.")
         
-        if not self.rag:
+        rag = self.rag
+        if not rag:
             raise ImportError("RAG module not available. Install with: pip install 'praisonaiagents[rag]'")
         
-        kwargs = {**_knowledge_scope(self), **kwargs}
+        kwargs = _knowledge_call(self, kwargs)
         
-        return self.rag.query(question, **kwargs)
+        return rag.query(question, **kwargs)
     
     def rag_query(self, question: str, **kwargs) -> "RAGResult":
         """
@@ -5863,13 +5921,14 @@ Summary:"""
         if not self._knowledge_sources:
             raise ValueError("No knowledge sources configured. Add knowledge=[] to Agent init.")
         
-        if not self.rag:
+        rag = self.rag
+        if not rag:
             raise ImportError("RAG module not available. Install with: pip install 'praisonaiagents[rag]'")
         
         # Pass agent context
-        kwargs = {**_knowledge_scope(self), **kwargs}
+        kwargs = _knowledge_call(self, kwargs)
         
-        return self.rag.query(question, **kwargs)
+        return rag.query(question, **kwargs)
     
     def chat_with_context(
         self,
@@ -5927,12 +5986,16 @@ Answer:"""
         
         return response
     
-    def _process_knowledge(self, knowledge_item):
-        """Process and store knowledge from a file path, URL, or string."""
+    def _process_knowledge(self, knowledge_item, stored):
+        """Process and store knowledge from a file path, URL, or string.
+
+        ``stored`` holds the partition's entries, so unchanged sources are skipped.
+        """
         try:
+            from praisonaiagents.knowledge.indexing import index_source
             if os.path.exists(knowledge_item):
                 # It's a file path
-                self.knowledge.add(knowledge_item, **_knowledge_scope(self))
+                index_source(self.knowledge, knowledge_item, self._knowledge_partition, stored)
             elif knowledge_item.startswith("http://") or knowledge_item.startswith("https://"):
                 # It's a URL. URL knowledge ingestion is not yet implemented in the
                 # core SDK, so warn instead of silently dropping the source. Log only
@@ -5949,7 +6012,7 @@ Answer:"""
                 )
             else:
                 # It's a string content
-                self.knowledge.store(knowledge_item, **_knowledge_scope(self))
+                index_source(self.knowledge, knowledge_item, self._knowledge_partition, stored)
         except Exception as e:
             logger.error(f"Error processing knowledge item: {knowledge_item}, error: {e}")
 
@@ -6018,23 +6081,12 @@ Answer:"""
                 raise ValueError("Agent guardrail function must accept exactly one parameter (TaskOutput)")
             
             # Check return annotation if present
-            from typing import get_args, get_origin
             return_annotation = sig.return_annotation
             if return_annotation != inspect.Signature.empty:
-                return_annotation_args = get_args(return_annotation)
-                if not (
-                    get_origin(return_annotation) is tuple
-                    and len(return_annotation_args) == 2
-                    and return_annotation_args[0] is bool
-                    and (
-                        return_annotation_args[1] is Any
-                        or return_annotation_args[1] is str
-                        or str(return_annotation_args[1]).endswith('TaskOutput')
-                        or str(return_annotation_args[1]).startswith('typing.Union')
-                    )
-                ):
+                from ..guardrails.guardrail_result import is_verdict_annotation
+                if not is_verdict_annotation(return_annotation):
                     raise ValueError(
-                        "If return type is annotated, it must be Tuple[bool, Any] or Tuple[bool, Union[str, TaskOutput]]"
+                        "If return type is annotated, it must be bool, GuardrailResult, GuardrailRetry or Tuple[bool, Any]"
                     )
             
             self._guardrail_fn = self.guardrail
@@ -6301,10 +6353,13 @@ Answer:"""
             # Return the potentially modified result
             if guardrail_result.result and hasattr(guardrail_result.result, 'raw'):
                 approved = guardrail_result.result.raw
-            elif guardrail_result.result is not None:
-                approved = str(guardrail_result.result)
-            else:
+            elif isinstance(guardrail_result.result, str):
+                approved = guardrail_result.result
+            elif guardrail_result.result is None:
                 approved = response_text
+            else:
+                kind = type(guardrail_result.result).__name__
+                return False, None, f"Guardrail returned {kind}, expected text or a TaskOutput"
             outcome["answered"] = bool(response_text)
             if approved == "" and response_text:
                 # A task tells this answer from a model that returned nothing.

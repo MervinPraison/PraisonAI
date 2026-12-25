@@ -6,7 +6,6 @@ and server endpoints. Extracted from agent.py for maintainability.
 """
 
 import time
-import json
 from praisonaiagents._logging import get_logger
 import inspect
 from functools import partial
@@ -1854,9 +1853,9 @@ Write the complete compiled report:"""
                     _loop_detection.record_tool_outcome(
                         _ld_history, function_name, arguments, _result, _ld_config
                     )
-            # Sync parity: a successful tool is progress, not a doom loop.
+            # A successful tool is progress, not a doom loop, also when it returns None.
             tracker = getattr(self, '_doom_loop_tracker', None)
-            if tracker is not None and _result is not None and not (
+            if tracker is not None and not (
                 isinstance(_result, dict) and _result.get("error")
             ):
                 tracker.mark_progress(f"tool:{function_name}")
@@ -2807,21 +2806,9 @@ Write the complete compiled report:"""
                         return _swap_in_model_facing(
                             result, {"override": _model_facing_override, "annotations": _model_facing_annotations})
 
-                # Ensure result is JSON serializable
+                # Raw, as on the sync path: each loop encodes it once for the model.
                 logger.debug("Raw result from tool: %s", result)
-                if result is None:
-                    return {"result": None}
-                from ..tools.call_executor import DeferredToolResult
-                if isinstance(result, DeferredToolResult):
-                    return result  # the loop registers it; as on the sync path (F-12)
-                if _normalize_multimodal_result(result) is not None:
-                    return result  # the message builder reads its parts
-                try:
-                    json.dumps(result)  # Test serialization
-                    return result
-                except TypeError:
-                    logger.warning(f"Result not JSON serializable, converting to string: {result}")
-                    return {"result": str(result)}
+                return result
 
             except Exception as e:
                 logger.error(f"Error executing {function_name}: {str(e)}", exc_info=True)

@@ -3,7 +3,7 @@
  */
 import { resolveConfig } from '../config/resolve';
 
-export async function askAgent(prompt: string, options: Record<string, unknown> = {}): Promise<string> {
+export async function askAgent(prompt: string, options: Record<string, unknown> = {}, signal?: AbortSignal): Promise<string> {
   const { Agent } = await import('../../agent/simple');
   const config = resolveConfig({
     configPath: options.config as string | undefined,
@@ -11,5 +11,5 @@ export async function askAgent(prompt: string, options: Record<string, unknown> 
     model: options.model as string | undefined,
   });
   const agent = new Agent({ name: 'CLI Agent', instructions: 'You are a helpful AI assistant.', llm: config.model, verbose: false });
-  return agent.start(prompt);
+  return agent.start(prompt, undefined, undefined, signal);
 }

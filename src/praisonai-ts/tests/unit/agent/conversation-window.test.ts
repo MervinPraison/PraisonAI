@@ -127,7 +127,7 @@ describe('context', () => {
     expect(server.requests[29].messages).toHaveLength(1 + 29 * 2 + 1);
   });
 
-  it.each([true, 'sliding_window', 'truncate', { historyRatio: 0.5 }])('follows the window of the model with %p', async (context) => {
+  it.each([true, 'sliding_window', 'truncate', 'summarize', { historyRatio: 0.5 }])('follows the window of the model with %p', async (context) => {
     await serve(() => ({ text: 'ok' }));
     const a = agent({ context, llm: 'gpt-4' }); // 8,192 tokens
     a.setHistory(Array.from({ length: 200 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: long }) as any));

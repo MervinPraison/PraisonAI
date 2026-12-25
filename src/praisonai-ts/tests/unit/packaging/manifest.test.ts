@@ -46,10 +46,15 @@ describe('npm install praisonai', () => {
 
   it('declares every other package the source loads as an optional peer', () => {
     const used = new Set(sources.flatMap(({ tree }) => packagesIn(tree)));
-    const declared = new Set([...Object.keys(pkg.dependencies), ...Object.keys(pkg.peerDependencies)]);
+    const optional = Object.keys(pkg.peerDependenciesMeta);
+    const declared = new Set([...Object.keys(pkg.dependencies), ...optional]);
     expect([...used].filter((name) => !declared.has(name))).toEqual([]);
-    expect(Object.keys(pkg.peerDependenciesMeta)).toEqual(Object.keys(pkg.peerDependencies));
-    expect(Object.values(pkg.peerDependenciesMeta)).toEqual(Object.keys(pkg.peerDependencies).map(() => ({ optional: true })));
+    expect(Object.values(pkg.peerDependenciesMeta)).toEqual(optional.map(() => ({ optional: true })));
+    // Without a range. Its own optional peers want an older @opentelemetry/api than
+    // @opentelemetry/sdk-node does, and npm refused to install the two with praisonai.
+    // pnpm and Yarn read the name in peerDependenciesMeta as "any version".
+    const withoutRange = ['bedrock-agentcore'];
+    expect(optional.filter((name) => !withoutRange.includes(name))).toEqual(Object.keys(pkg.peerDependencies));
   });
 
   it('names the AI SDK majors that were tested, not "anything newer"', () => {

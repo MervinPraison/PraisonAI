@@ -11,7 +11,9 @@
  * can be tested without a provider and so the Agent decides which transport
  * (OpenAI-compatible service or AI SDK backend) performs the calls.
  */
+import { jsonIn } from '../../schema/json-in-text';
 import { BudgetExceededError } from '../../tools/registry/types';
+import { warnUnknownFields } from '../../utils/parity-notice';
 
 /** Resolved reflection settings (Python `ReflectionConfig`). */
 export interface ReflectionConfig {
@@ -68,6 +70,7 @@ export function resolveReflection(
     }
     return { ...preset };
   }
+  warnUnknownFields('reflection', input, ['minIterations', 'maxIterations', 'llm', 'prompt']);
   const min = numberField(input, 'minIterations', 'min_iterations') ?? 1;
   const max = numberField(input, 'maxIterations', 'max_iterations') ?? 3;
   const llm = stringField(input, 'llm');
@@ -113,14 +116,8 @@ export interface ReflectionOutput {
  * fence (Python `clean_json_output`). Throws when no verdict can be read.
  */
 export function parseReflectionOutput(text: string): ReflectionOutput {
-  let candidate = text.trim();
-  const fenced = candidate.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fenced) candidate = fenced[1].trim();
-  const start = candidate.indexOf('{');
-  const end = candidate.lastIndexOf('}');
-  if (start >= 0 && end > start) candidate = candidate.slice(start, end + 1);
-  const parsed = JSON.parse(candidate) as Record<string, unknown>;
-  const verdict = String(parsed.satisfactory ?? '').trim().toLowerCase();
+  const parsed = jsonIn(text)?.value;
+  const verdict = String(parsed?.satisfactory ?? '').trim().toLowerCase();
   if (verdict !== 'yes' && verdict !== 'no') {
     throw new Error(`Reflection output has no yes/no "satisfactory" field: ${text}`);
   }
@@ -153,6 +150,8 @@ export interface RunReflectionLoopOptions {
    * response_format or ignore it and rely on the prompt.
    */
   complete: (messages: ReflectionMessage[], schema?: Record<string, unknown>) => Promise<string>;
+  /** Ends the loop when it aborts. */
+  signal?: AbortSignal;
   /** Observer for each critique (Python's `display_self_reflection`). */
   onReflection?: (round: ReflectionRound) => void;
 }
@@ -174,8 +173,8 @@ export async function runReflectionLoop(opts: RunReflectionLoopOptions): Promise
       const raw = await complete(messages, REFLECTION_OUTPUT_SCHEMA);
       output = parseReflectionOutput(raw);
     } catch (err) {
-      // A spent budget must stop the run, not count as a failed critique.
-      if (err instanceof BudgetExceededError) throw err;
+      // A spent budget or a cancelled run must stop here, not count as a failed critique.
+      if (err instanceof BudgetExceededError || opts.signal?.aborted) throw err;
       // Python: a failed critique is recorded, counted, and the loop moves on.
       messages.push({ role: 'assistant', content: 'Self Reflection failed.' });
       count++;

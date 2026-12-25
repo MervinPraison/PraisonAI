@@ -11,6 +11,7 @@ import {
   CodexCliAgent,
   AiderAgent
 } from '../features/external-agents';
+import { fail } from '../output/errors';
 import { printPlainHelp } from '../output/help';
 
 export async function execute(args: string[], options: Record<string, unknown>): Promise<void> {
@@ -58,8 +59,7 @@ async function handleCheck(args: string[], isJson: boolean): Promise<void> {
   const name = args[0];
   
   if (!name) {
-    console.error('Error: Agent name is required');
-    process.exit(1);
+    fail('Agent name is required', isJson);
   }
 
   const agent = createExternalAgent(name);
@@ -91,13 +91,11 @@ async function handleRun(args: string[], options: Record<string, unknown>, isJso
   const prompt = args.slice(1).join(' ');
 
   if (!name) {
-    console.error('Error: Agent name is required');
-    process.exit(1);
+    fail('Agent name is required', isJson);
   }
 
   if (!prompt) {
-    console.error('Error: Prompt is required');
-    process.exit(1);
+    fail('Prompt is required', isJson);
   }
 
   const cwd = options.cwd as string | undefined;
@@ -125,14 +123,12 @@ async function handleRun(args: string[], options: Record<string, unknown>, isJso
 
   if (isJson) {
     console.log(JSON.stringify(result, null, 2));
+  } else if (result.success) {
+    console.log(result.output);
   } else {
-    if (result.success) {
-      console.log(result.output);
-    } else {
-      console.error(`Error: ${result.error}`);
-      process.exit(result.exitCode);
-    }
+    console.error(`Error: ${result.error}`);
   }
+  if (!result.success) process.exit(result.exitCode || 1);
 }
 
 function showHelp(isJson: boolean): void {

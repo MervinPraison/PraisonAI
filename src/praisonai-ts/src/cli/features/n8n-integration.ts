@@ -47,10 +47,10 @@ export class N8NIntegration {
 
   constructor(config: N8NConfig = {}) {
     this.config = {
+      ...config,
       baseUrl: config.baseUrl || process.env.N8N_BASE_URL || 'http://localhost:5678',
       apiKey: config.apiKey || process.env.N8N_API_KEY,
-      webhookPath: config.webhookPath || '/webhook',
-      ...config
+      webhookPath: config.webhookPath || '/webhook'
     };
     setHidden(this, { config: this.config });
   }

@@ -2,6 +2,7 @@
  * Reads the pictures of a message. The SDK keeps them in OpenAI's `image_url`
  * form; the parts of `createImagePart()` and of the AI SDK are read as well.
  */
+import { toBase64 } from '../../utils/base64';
 
 export type ImageSource = { mediaType: string; data: string } | { mediaType: string; url: string };
 
@@ -29,7 +30,7 @@ export function pictureOf(part: any): PictureLink | undefined {
 function toLink(image: unknown, mediaType?: string): string {
   if (image instanceof URL) return image.href;
   if (typeof image === 'string' && /^(https?:|data:)/i.test(image)) return image;
-  const base64 = typeof image === 'string' ? image : toBase64(image);
+  const base64 = typeof image === 'string' ? image : base64Of(image);
   if (!base64 || !/^[A-Za-z0-9+/\s]+={0,2}\s*$/.test(base64)) {
     throw new TypeError(
       `Cannot read the picture ${typeof image === 'string' ? JSON.stringify(image.slice(0, 80)) : `(${typeof image})`}. ` +
@@ -40,14 +41,9 @@ function toLink(image: unknown, mediaType?: string): string {
   return `data:${mediaType?.includes('/') ? mediaType : known ?? 'image/jpeg'};base64,${base64}`;
 }
 
-function toBase64(value: unknown): string | undefined {
-  const bytes = value instanceof ArrayBuffer ? new Uint8Array(value)
-    : ArrayBuffer.isView(value) ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength) : undefined;
-  if (!bytes) return undefined;
-  if (typeof Buffer !== 'undefined') return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64');
-  let binary = '';
-  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-  return btoa(binary);
+function base64Of(value: unknown): string | undefined {
+  if (value instanceof ArrayBuffer) return toBase64(new Uint8Array(value));
+  return ArrayBuffer.isView(value) ? toBase64(new Uint8Array(value.buffer, value.byteOffset, value.byteLength)) : undefined;
 }
 
 /** Message content for an OpenAI-compatible API; anything but a picture stays as it is. */

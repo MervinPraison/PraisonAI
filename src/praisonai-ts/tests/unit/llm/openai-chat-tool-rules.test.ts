@@ -1,6 +1,7 @@
 /**
  * Which OpenAI models take tools on Chat Completions, as OpenAI documents it.
- * The rule and its sources are in OPENAI_CHAT_TOOL_RULES (src/llm/openai.ts).
+ * The rule and its sources are in src/llm/openai-service.ts. Models that take
+ * them only on the Responses API are in openai-responses.test.ts.
  */
 jest.unmock('openai');
 
@@ -12,7 +13,6 @@ const tools = [{ type: 'function' as const, function: { name: 'add', description
 const messages = [{ role: 'user' as const, content: 'hi' }];
 
 const NEEDS_NONE = ['gpt-6-sol', 'openai/gpt-6-sol', 'gpt-6-luna'];
-const RESPONSES_ONLY = ['gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.3-astra'];
 
 describe('tools on Chat Completions', () => {
   let server: http.Server;
@@ -106,14 +106,6 @@ describe('tools on Chat Completions', () => {
     const service = new OpenAIService('gpt-5.4-second-error', { apiKey: 'test', baseURL });
     await expect(service.generateChat(messages, 0.7, tools)).rejects.toMatchObject({ status, message: expect.stringContaining(message) });
     expect(bodies).toHaveLength(2);
-  });
-
-  it.each(RESPONSES_ONLY)('%s with tools fails before any request, naming the Responses API', async (model) => {
-    const fetchSpy = jest.fn();
-    const service = new OpenAIService(model, { apiKey: 'test', baseURL: 'https://api.openai.com/v1', fetch: fetchSpy as any });
-    await expect(service.generateChat(messages, 0.7, tools)).rejects.toThrow(/Responses API/);
-    await expect(service.streamChatWithTools(messages, 0.7, tools)).rejects.toThrow(/Responses API/);
-    expect(fetchSpy).not.toHaveBeenCalled();
   });
 
   it('leaves the same models alone behind another base URL, and without tools', async () => {

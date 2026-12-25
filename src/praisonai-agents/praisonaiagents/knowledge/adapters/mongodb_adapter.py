@@ -40,6 +40,9 @@ class MongoDBKnowledgeAdapter:
         })
     """
     
+    # Rows that vector search cannot find because their embedding failed
+    unembedded = 0
+
     def __init__(self, config: Dict[str, Any], verbose: int = 0, **kwargs):
         """
         Initialize MongoDB knowledge adapter.
@@ -188,6 +191,11 @@ class MongoDBKnowledgeAdapter:
                     embedding = response.data[0].embedding
                 except Exception as e:
                     logger.warning(f"Failed to generate embedding: {e}")
+            if embedding is None and self.use_vector_search and self._is_atlas_connection():
+                # Vector search cannot find this row. Without the hash the
+                # next start stores its source again (knowledge/indexing.py).
+                metadata = {k: v for k, v in (metadata or {}).items() if k != "source_hash"}
+                self.unembedded += 1
             
             # Prepare document
             document = {
@@ -287,6 +295,7 @@ class MongoDBKnowledgeAdapter:
                                 "_id": 1,
                                 "content": 1,
                                 "metadata": 1,
+                                "agent_id": 1,
                                 "timestamp": 1,
                                 "score": {"$meta": "vectorSearchScore"}
                             }
@@ -301,6 +310,7 @@ class MongoDBKnowledgeAdapter:
                             "id": str(doc["_id"]),
                             "text": doc["content"],
                             "metadata": doc.get("metadata", {}),
+                            "agent_id": doc.get("agent_id"),
                             "score": doc.get("score", 0.0),
                             "timestamp": doc.get("timestamp")
                         })
@@ -324,6 +334,7 @@ class MongoDBKnowledgeAdapter:
                     "id": str(doc["_id"]),
                     "text": doc["content"],
                     "metadata": doc.get("metadata", {}),
+                    "agent_id": doc.get("agent_id"),
                     "score": doc.get("score", 0.0),
                     "timestamp": doc.get("timestamp")
                 })
@@ -415,7 +426,7 @@ class MongoDBKnowledgeAdapter:
             return SearchResult(results=items)
         except Exception as e:
             logger.error(f"Failed to get_all from MongoDB: {e}")
-            return SearchResult(results=[])
+            return SearchResult(results=[], metadata={"error": str(e)})
 
     def update(self, item_id: str, content: Any, **kwargs):
         """Update an existing document's content/metadata by ID.
@@ -426,7 +437,21 @@ class MongoDBKnowledgeAdapter:
         from ..models import AddResult
         try:
             from bson import ObjectId
-            update_fields: Dict[str, Any] = {"content": str(content)}
+            text = str(content)
+            embedding = None
+            if self.embedding_model and text:
+                try:
+                    response = self.embedding_model.embedding(
+                        model=self.embedding_model_name,
+                        input=[text]
+                    )
+                    embedding = response.data[0].embedding
+                except Exception as e:
+                    if self.use_vector_search and self._is_atlas_connection():
+                        # Vector search couldn't find the item without one: keep it as it was.
+                        return AddResult(success=False, message=f"Failed to generate embedding: {e}")
+                    logger.warning(f"Failed to generate embedding: {e}")
+            update_fields: Dict[str, Any] = {"content": text, "embedding": embedding}
             if "metadata" in kwargs and kwargs["metadata"] is not None:
                 update_fields["metadata"] = kwargs["metadata"]
             result = self.collection.update_one(

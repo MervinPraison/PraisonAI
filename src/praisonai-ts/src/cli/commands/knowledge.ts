@@ -16,6 +16,43 @@ export interface KnowledgeOptions {
   db?: string;
 }
 
+/** A text to keep, and where it came from. */
+interface Source { name: string; content: string }
+
+/** Longer texts are kept in pieces, so that a search finds the part that answers. */
+const PIECE = 1000;
+
+async function readFile(file: string, name = path.basename(file)): Promise<Source> {
+  const { readFileText } = await import('../../knowledge/source-text');
+  const content = await readFileText(file);
+  if (!content.trim()) throw new Error(`No text found in ${file}`);
+  return { name, content };
+}
+
+/** The documents below a folder. Hidden folders and files, node_modules, pictures, sound and video are left out. */
+async function readFolder(root: string): Promise<Source[]> {
+  const { isMediaFile, listFiles } = await import('../../knowledge/source-text');
+  const sources: Source[] = [];
+  for (const file of await listFiles(root, { skipHiddenDirs: true, skipDependencies: true })) {
+    if (path.basename(file).startsWith('.') || isMediaFile(file)) continue;
+    try {
+      sources.push(await readFile(file, path.relative(root, file)));
+    } catch (error) {
+      console.error(`Left out: ${(error as Error).message}`);
+    }
+  }
+  if (sources.length === 0) throw new Error(`No files with text found in ${root}`);
+  return sources;
+}
+
+async function readUrl(url: string): Promise<Source> {
+  const { readUrlText } = await import('../../knowledge/source-text');
+  return { name: url, content: await readUrlText(url) };
+}
+
+/** Text that only looks like a file gives an error, rather than an entry that says "./notes.pdf". */
+const looksLikeFile = (text: string) => !/\s/.test(text) && (/^(\.{1,2}|~)?\//.test(text) || /\.(txt|md|csv|json|xml|html?|pdf|docx?|xlsx?|pptx?|zip)$/i.test(text));
+
 export async function execute(args: string[], options: KnowledgeOptions): Promise<void> {
   const action = args[0] || 'help';
   const actionArgs = args.slice(1);
@@ -25,11 +62,13 @@ export async function execute(args: string[], options: KnowledgeOptions): Promis
     switch (action) {
       case 'add':
       case 'search':
-      case 'list': {
+      case 'list':
+      case 'clear': {
         const { store, place } = await openStore(options);
         const kb = new SavedList(store, 'knowledge');
         if (action === 'add') await addKnowledge(kb, actionArgs, outputFormat, place);
         else if (action === 'search') await searchKnowledge(kb, actionArgs, outputFormat);
+        else if (action === 'clear') await clearKnowledge(kb, outputFormat);
         else await listKnowledge(kb, outputFormat, place);
         break;
       }
@@ -49,36 +88,52 @@ async function addKnowledge(kb: SavedList, args: string[], outputFormat: string,
     await exitMissingArg(outputFormat, 'Please provide a file path or text content');
   }
 
-  let content: string;
-  let sourceName: string;
+  let sources: Source[];
+  if (/^https?:\/\/\S+$/i.test(source)) sources = [await readUrl(source)];
+  else if (!fs.existsSync(source)) {
+    if (args.length === 1 && looksLikeFile(source)) throw new Error(`File not found: ${source}`);
+    sources = [{ name: 'text-input', content: args.join(' ') }];
+  } else sources = fs.statSync(source).isDirectory() ? await readFolder(source) : [await readFile(source)];
 
-  // Check if it's a file path
-  if (fs.existsSync(source)) {
-    content = fs.readFileSync(source, 'utf-8');
-    sourceName = path.basename(source);
-  } else {
-    // Treat as direct text content
-    content = args.join(' ');
-    sourceName = 'text-input';
+  const { Chunking } = await import('../../knowledge/chunking');
+  const chunking = new Chunking({ chunkSize: PIECE, overlap: 100 });
+  const ids: string[] = [];
+  let contentLength = 0;
+  for (const { name, content } of sources) {
+    contentLength += content.length;
+    const pieces = content.length > PIECE ? chunking.chunk(content).map((piece) => piece.content) : [content];
+    for (const [index, piece] of pieces.entries()) {
+      ids.push(await kb.add(piece, {
+        role: 'system',
+        metadata: {
+          type: 'text', source: name, addedAt: new Date().toISOString(),
+          ...(pieces.length > 1 ? { part: index + 1, parts: pieces.length } : {}),
+        },
+      }));
+    }
   }
-
-  const id = await kb.add(content, {
-    role: 'system',
-    metadata: { type: 'text', source: sourceName, addedAt: new Date().toISOString() }
-  });
+  const sourceName = sources.length === 1 ? sources[0].name : source;
 
   if (outputFormat === 'json') {
     outputJson(formatSuccess({
       added: true,
-      id,
+      id: ids[0],
       source: sourceName,
-      contentLength: content.length,
+      contentLength,
+      documents: sources.length,
+      entries: ids.length,
       persistent: true
     }));
   } else {
     await pretty.success(`Knowledge added from: ${sourceName}`);
-    await pretty.dim(`Content length: ${content.length} characters, saved in ${place}`);
+    await pretty.dim(`${sources.length > 1 ? `${sources.length} documents, ` : ''}${ids.length === 1 ? '' : `${ids.length} entries, `}content length: ${contentLength} characters, saved in ${place}`);
   }
+}
+
+async function clearKnowledge(kb: SavedList, outputFormat: string): Promise<void> {
+  const cleared = await kb.clear();
+  if (outputFormat === 'json') outputJson(formatSuccess({ cleared: true, count: cleared }));
+  else await pretty.success(`Knowledge cleared: ${cleared} entries`);
 }
 
 async function searchKnowledge(kb: SavedList, args: string[], outputFormat: string): Promise<void> {
@@ -152,9 +207,10 @@ async function showHelp(outputFormat: string): Promise<void> {
   const help = {
     command: 'knowledge',
     subcommands: [
-      { name: 'add <file|text>', description: 'Add knowledge from file or text' },
+      { name: 'add <source>', description: 'Add a text, a file (text, PDF, Word, Excel or PowerPoint), a folder or a web page' },
       { name: 'search <query>', description: 'Search knowledge base' },
       { name: 'list', description: 'List all knowledge entries' },
+      { name: 'clear', description: 'Remove every knowledge entry' },
       { name: 'help', description: 'Show this help' }
     ],
     options: [
@@ -179,6 +235,8 @@ async function showHelp(outputFormat: string): Promise<void> {
     await pretty.newline();
     await pretty.dim('Examples:');
     await pretty.dim('  praisonai-ts knowledge add "Important fact"');
+    await pretty.dim('  praisonai-ts knowledge add ./docs');
+    await pretty.dim('  praisonai-ts chat "What do the docs say?" --knowledge');
     await pretty.dim('  praisonai-ts knowledge list --db sqlite:./data.db');
   }
 }

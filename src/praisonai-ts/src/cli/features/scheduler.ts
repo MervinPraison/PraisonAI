@@ -216,9 +216,10 @@ export class Scheduler {
     entry.task.status = 'running';
     entry.task.lastRun = new Date();
 
+    // A failed run counts too, so a task with maxRuns ends.
+    entry.task.runCount++;
     try {
       const result = await entry.config.task();
-      entry.task.runCount++;
       entry.task.status = 'idle';
       entry.task.lastError = undefined;
       this.stats.totalRuns++;
@@ -229,7 +230,11 @@ export class Scheduler {
       entry.task.lastError = error.message;
       this.stats.errors++;
 
-      entry.config.onError?.(error);
+      try {
+        entry.config.onError?.(error);
+      } catch (handlerError) {
+        console.error(`Scheduled task ${entry.task.name}: onError failed: ${(handlerError as Error)?.message ?? handlerError}`);
+      }
     }
 
     // Schedule next run
@@ -246,9 +251,10 @@ export class Scheduler {
     entry.task.status = 'running';
     entry.task.lastRun = new Date();
 
+    // A failed run counts too, so a task with maxRuns ends.
+    entry.task.runCount++;
     try {
       const result = await entry.config.task();
-      entry.task.runCount++;
       entry.task.status = 'idle';
       this.stats.totalRuns++;
       return result;

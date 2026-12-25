@@ -2,11 +2,13 @@
  * Skills command - Manage agent skills
  */
 
+import * as fs from 'fs';
+import * as path from 'path';
 import { SkillManager, createSkillManager, Skill } from '../../skills';
 import { outputJson, formatSuccess, formatError } from '../output/json';
 import * as pretty from '../output/pretty';
 import { EXIT_CODES } from '../spec/cli-spec';
-import { ERROR_CODES, handleCommandError } from '../output/errors';
+import { ERROR_CODES, exitWithError, handleCommandError } from '../output/errors';
 
 export interface SkillsOptions {
   verbose?: boolean;
@@ -21,7 +23,11 @@ export async function execute(args: string[], options: SkillsOptions): Promise<v
 
   try {
     const searchPath = action === 'list' || action === 'discover' ? actionArgs[0] : undefined;
-    const manager = createSkillManager({ paths: searchPath ? [searchPath] : ['.', './skills'] });
+    if (searchPath && !fs.existsSync(searchPath)) return await exitWithError(outputFormat, `Folder not found: ${searchPath}`);
+    // A folder that is named is the only one searched.
+    const manager = createSkillManager(searchPath
+      ? { paths: [searchPath], includeProject: false, includeUser: false }
+      : { paths: ['.', './skills'] });
     if (action === 'list' || action === 'info') await manager.discover();
 
     switch (action) {
@@ -125,9 +131,10 @@ async function validateSkill(manager: SkillManager, args: string[], outputFormat
 
   try {
     // Load the skill first, then validate
-    const skill = await manager.loadSkill(skillPath);
+    const skill = await manager.loadSkill(fs.statSync(skillPath).isDirectory() ? path.join(skillPath, 'SKILL.md') : skillPath);
     const result = manager.validate(skill);
     
+    if (!result.valid) process.exitCode = EXIT_CODES.RUNTIME_ERROR;
     if (outputFormat === 'json') {
       outputJson(formatSuccess({
         valid: result.valid,
@@ -138,7 +145,6 @@ async function validateSkill(manager: SkillManager, args: string[], outputFormat
       if (result.valid) {
         await pretty.success(`Skill is valid: ${skillPath}`);
       } else {
-        process.exitCode = EXIT_CODES.RUNTIME_ERROR;
         await pretty.error(`Skill validation failed: ${skillPath}`);
         if (result.errors) {
           for (const err of result.errors) {

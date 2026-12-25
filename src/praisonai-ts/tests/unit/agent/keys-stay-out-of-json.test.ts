@@ -1,9 +1,10 @@
 import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
 import { inspect } from 'node:util';
 import {
-  Agent, AgentTeam, CohereReranker, JobsClient, OCRAgent, OpenAIVoiceProvider, PineconeVectorStore, QdrantVectorStore,
+  Agent, AgentTeam, CodeAgent, CohereReranker, ContextAgent, PromptExpanderAgent, QueryRewriterAgent, JobsClient, OCRAgent, OpenAIVoiceProvider, PineconeVectorStore, QdrantVectorStore,
   RealtimeAgent, SlackBot, WeaviateVectorStore,
 } from '../../../src/index';
+import { EnhancedAgent } from '../../../src/agent/enhanced';
 import { NeonPostgresAdapter } from '../../../src/db/postgres';
 import { UpstashRedisAdapter } from '../../../src/db/redis';
 import { MCPClient } from '../../../src/mcp';
@@ -51,6 +52,11 @@ it.each<[string, () => object]>([
   ['UpstashRedisAdapter', () => new UpstashRedisAdapter({ url: 'http://127.0.0.1:9', token: KEY })],
   ['NeonPostgresAdapter', () => new NeonPostgresAdapter({ connectionString: `postgres://u:${KEY}@127.0.0.1/db` })],
   ['SlackBot', () => new SlackBot({ botToken: KEY })],
+  ['CodeAgent', () => new CodeAgent({ apiKey: KEY })],
+  ['ContextAgent', () => new ContextAgent({ instructions: 'x', apiKey: KEY })],
+  ['EnhancedAgent', () => new EnhancedAgent({ instructions: 'x', apiKey: KEY })],
+  ['PromptExpanderAgent', () => new PromptExpanderAgent({ apiKey: KEY })],
+  ['QueryRewriterAgent', () => new QueryRewriterAgent({ apiKey: KEY })],
   ['OCRAgent', () => new OCRAgent({ apiKey: KEY, ocr: { apiKey: KEY } })],
   ['OpenAIVoiceProvider', () => new OpenAIVoiceProvider({ apiKey: KEY })],
   ['CohereReranker', () => new CohereReranker({ apiKey: KEY })],

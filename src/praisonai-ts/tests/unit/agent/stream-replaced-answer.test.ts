@@ -66,7 +66,7 @@ describe('a stream whose answer is replaced', () => {
   });
 
   it('leaves other agents as they are: live, and unmarked', async () => {
-    const plain = agent([{ text: 'a b' }], { guardrails: () => true });
+    const plain = agent([{ text: 'a b' }], { guardrails: () => true, maxGuardrailRetries: 0 });
     expect(await all(plain.streamEvents('go'))).toEqual([
       { type: 'text', delta: 'a ' }, { type: 'text', delta: 'b' }, { type: 'finish', text: 'a b' },
     ]);

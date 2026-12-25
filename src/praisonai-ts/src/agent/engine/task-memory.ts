@@ -13,7 +13,7 @@
  *   unless `failOnMemoryError` is set, in which case it is re-raised.
  */
 
-import { Memory } from '../../memory/memory';
+import { resolveMemory } from '../../memory/source';
 import type { Task } from '../types';
 
 /** The store shape both `Memory` and `Agent`'s memory satisfy. */
@@ -26,7 +26,8 @@ export interface TaskMemoryStore {
 export type MemoryFactory = (config: Record<string, unknown>) => TaskMemoryStore;
 
 function defaultMemoryFactory(config: Record<string, unknown>): TaskMemoryStore {
-    return new Memory(config) as TaskMemoryStore;
+    const { store, source } = resolveMemory(config);
+    return (store ?? source) as TaskMemoryStore;
 }
 
 function isStore(value: unknown): value is TaskMemoryStore {

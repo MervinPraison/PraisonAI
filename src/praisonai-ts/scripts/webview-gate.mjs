@@ -16,9 +16,11 @@
  * at module load and kills the bundle outright. A dynamic `await import()`
  * inside a function only fails if that function is called -- `readline` is
  * reached only from `createCLIApprovalPrompt`, which is CLI-only by name and
- * contract, so a phone never calls it. Failing on it would force a shim for a
- * code path that cannot be taken, which is how a gate gets worked around
- * instead of fixed.
+ * contract, so a phone never calls it.
+ *
+ * webpack and esbuild still have to find it, or the app does not build at all.
+ * So a dynamic import is fine for the names that `browser` in package.json
+ * makes empty. Any other goes through `src/utils/node-builtin.ts`.
  */
 import * as esbuild from "esbuild";
 import { readFileSync } from "node:fs";
@@ -29,7 +31,7 @@ const FORBIDDEN = new Set([
   "assert", "buffer", "child_process", "cluster", "crypto", "dgram", "dns",
   "events", "fs", "http", "http2", "https", "module", "net", "os", "path",
   "perf_hooks", "process", "querystring", "readline", "repl", "stream",
-  "string_decoder", "timers", "tls", "tty", "url", "util", "v8", "vm",
+  "sqlite", "string_decoder", "timers", "tls", "tty", "url", "util", "v8", "vm",
   "worker_threads", "zlib",
 ]);
 
@@ -131,11 +133,16 @@ export async function inspect(entry) {
 
   const fatal = new Set();
   const lazy = new Set();
-  for (const input of Object.values(result.metafile.inputs)) {
+  const unresolved = new Set();
+  for (const [file, input] of Object.entries(result.metafile.inputs)) {
+    // webpack reads import(`${x}.js`) as a pattern, and adds every file that fits.
+    if (/\bimport\(\s*(\/\*.*?\*\/\s*)*`/.test(readFileSync(file, "utf8"))) unresolved.add(`import(\`...\`) in ${file}`);
     for (const imported of input.imports ?? []) {
       if (imported.external !== true || imported.path.startsWith(".")) continue;
       const name = imported.path.replace(/^node:/, "").split("/")[0];
-      if (!FORBIDDEN.has(name) || mayBeEmpty(entry, name)) continue;
+      if (!FORBIDDEN.has(name)) continue;
+      if (!EMPTY_IN_BROWSER.has(name)) unresolved.add(name);
+      if (mayBeEmpty(entry, name)) continue;
       // Static wins: one static import anywhere is import-time fatal, whatever
       // else is true of the same module elsewhere.
       if (imported.kind !== "dynamic-import") {
@@ -146,7 +153,7 @@ export async function inspect(entry) {
       }
     }
   }
-  return { entry, fatal: [...fatal].sort(), lazy: [...lazy].sort() };
+  return { entry, fatal: [...fatal].sort(), lazy: [...lazy].sort(), unresolved: [...unresolved].sort() };
 }
 
 const invokedDirectly =
@@ -162,7 +169,7 @@ if (invokedDirectly) {
 
   let failed = false;
   for (const entry of [...WEBVIEW_ENTRIES, ...built]) {
-    const { fatal, lazy } = await inspect(entry);
+    const { fatal, lazy, unresolved } = await inspect(entry);
     for (const name of lazy) {
       console.log(`  ~ ${entry}: ${name} imported lazily, fine while no webview path calls it`);
     }
@@ -174,6 +181,12 @@ if (invokedDirectly) {
       console.error(`       behind a Node-only entry point.`);
     } else {
       console.log(`  OK   ${entry}: loadable in a webview`);
+    }
+
+    if (unresolved.length > 0) {
+      failed = true;
+      console.error(`  FAIL ${entry}: webpack and esbuild cannot build this for a browser, not even as import(): ${unresolved.join(", ")}`);
+      console.error(`       Load them with nodeBuiltin() from src/utils/node-builtin.ts, or loadNodeOnly().`);
     }
 
     const floor = await bundlesAtFloor(entry);
