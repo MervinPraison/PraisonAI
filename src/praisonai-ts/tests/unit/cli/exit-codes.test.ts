@@ -39,6 +39,8 @@ it.each([
   [2, 'agent hi --session-id'],
   [2, 'mcp add far http://127.0.0.1:1/mcp --token x'],
   [2, 'mcp add far http://127.0.0.1:1/mcp --header x'],
+  [2, 'planning todo nonsense'],
+  [2, 'planning todo complete 1'],
   [1, 'jobs add'],
   [1, 'jobs get'],
   [1, 'checkpoints export nosuch'],
