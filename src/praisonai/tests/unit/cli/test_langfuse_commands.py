@@ -563,8 +563,9 @@ def start(tmp_path):
     def run(*args):
         done = MagicMock(returncode=0, stdout="", stderr="")
         with patch("praisonai.cli.commands.langfuse.subprocess.run", return_value=done), \
-                patch("requests.get", return_value=MagicMock(status_code=200)):
+                patch("requests.get", return_value=MagicMock(status_code=200)) as get:
             result = runner.invoke(app, ["--data-dir", str(tmp_path), *args])
+        run.asked = get.call_args and get.call_args.args[0]
         ports = [line.strip()[2:].strip("\"'") for line in
                  (repo / "docker-compose.yml").read_text().splitlines() if line.strip().startswith("- ")]
         return result, ports
@@ -583,6 +584,12 @@ def test_start_publishes_the_ui_on_the_chosen_address(start, args, mapping):
     result, ports = start(*args)
     assert result.exit_code == 0, result.output
     assert ports == ["127.0.0.1:3030:3030", mapping, "9090:9000"]
+
+
+def test_an_ipv6_address_is_in_brackets_in_links_and_checks(start):
+    result, _ = start("--host", "::1")
+    assert start.asked == "http://[::1]:3000"
+    assert "Web UI: http://[::1]:3000" in result.output
 
 
 def test_a_later_start_changes_address_and_port(start):

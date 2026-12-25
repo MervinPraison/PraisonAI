@@ -138,6 +138,9 @@ def langfuse_start(
     else:
         console.print("[green]✅ Langfuse repository already exists[/green]")
     
+    if ":" in host:
+        host = f"[{host.strip('[]')}]"  # an IPv6 address in a URL
+
     # Check if containers are already running
     try:
         result = subprocess.run([
