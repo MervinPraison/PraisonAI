@@ -6,6 +6,8 @@ IDEs/editors to communicate with PraisonAI agents.
 """
 
 import asyncio
+import contextvars
+import json
 import logging
 import sys
 from pathlib import Path
@@ -71,6 +73,88 @@ def _build_agent_instructions(config: ACPConfig) -> str:
     return " ".join(parts)
 
 
+class _Turn:
+    """One running prompt."""
+
+    def __init__(self, session_id: str):
+        self.session_id = session_id
+        self.allowed: List[Any] = []  # tool calls the user allowed so far
+        self.cancelled = False
+        self.task: Optional[asyncio.Future] = None
+
+    def cancel(self) -> None:
+        self.cancelled = True
+        if self.task is not None:
+            self.task.cancel()
+
+
+_current_turn: contextvars.ContextVar = contextvars.ContextVar("acp_turn", default=None)
+
+
+class _EditorApproval:
+    """Ask the user in the editor before a gated tool runs.
+
+    The default console prompt would use stdin and stdout, which carry the
+    protocol. Anything but an explicit "allow" denies the call.
+    """
+
+    reuse_answers = False  # "Allow" is for one call, so the registry asks each time
+
+    def __init__(self, server: "ACPServer", loop: asyncio.AbstractEventLoop):
+        self._server = server
+        self._loop = loop
+
+    async def request_approval(self, request: Any) -> Any:
+        from praisonaiagents.approval import ApprovalDecision
+
+        turn = _current_turn.get()
+        if turn is None:
+            return ApprovalDecision(approved=False, reason="No editor session to ask")
+        if turn.cancelled:
+            return ApprovalDecision(approved=False, reason="The prompt was cancelled")
+        arguments = request.arguments or {}
+        # Some tools ask again from inside the call the agent just got allowed
+        # (no agent name, default arguments filled in). Ask the user only once.
+        if request.agent_name is None and any(
+            name == request.tool_name
+            and all(key in arguments and arguments[key] == given[key] for key in given)
+            for name, given in turn.allowed
+        ):
+            return ApprovalDecision(approved=True, reason="Already allowed in the editor")
+
+        details = json.dumps(arguments, indent=2, default=str, ensure_ascii=False)
+        try:
+            # A tool may ask from a worker thread; the connection lives on this loop.
+            response = await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(
+                self._server._client.request_permission(
+                    session_id=turn.session_id,
+                    tool_call={
+                        "toolCallId": request.approval_id,
+                        "title": request.tool_name,
+                        "status": "pending",
+                        "content": [{
+                            "type": "content",
+                            "content": {"type": "text", "text": details},
+                        }],
+                    },
+                    options=[
+                        {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                        {"optionId": "reject", "name": "Reject", "kind": "reject_once"},
+                    ],
+                ),
+                self._loop,
+            ))
+        except Exception as e:
+            logger.error(f"Could not ask the editor to approve {request.tool_name}: {e}")
+            return ApprovalDecision(approved=False, reason="The editor could not be asked")
+        if getattr(response.outcome, "outcome", None) == "cancelled":
+            self._loop.call_soon_threadsafe(turn.cancel)
+        if turn.cancelled or getattr(response.outcome, "option_id", None) != "allow":
+            return ApprovalDecision(approved=False, reason="Not allowed in the editor")
+        turn.allowed.append((request.tool_name, dict(arguments)))
+        return ApprovalDecision(approved=True, reason="Allowed in the editor")
+
+
 class ACPServer:
     """
     ACP Server that exposes PraisonAI agents to IDE clients.
@@ -98,7 +182,7 @@ class ACPServer:
         self._session_store = SessionStore()
         self._sessions: Dict[str, ACPSession] = {}
         self._client = None  # ACP client connection
-        self._cancelled_sessions: set = set()
+        self._turns: Dict[str, _Turn] = {}  # running prompt per session
         self._agents_by_workspace: Dict[str, Any] = {}
         
         _setup_stderr_logging(self.config.debug)
@@ -146,7 +230,9 @@ class ACPServer:
 
         tool_config = ToolConfig(
             workspace=str(workspace),
-            approval_mode=self.config.approval_mode,
+            # "prompt": the user is asked once, in the editor, and the tools
+            # add no refusal of their own after that.
+            approval_mode="auto" if self.config.approval_mode == "auto" else "prompt",
         )
         return get_interactive_tools(
             groups=["basic", "acp", "edit", "search", "lsp"],
@@ -181,11 +267,12 @@ class ACPServer:
         ]
 
     @staticmethod
-    def _reject_unsupported_mcp_servers(mcp_servers: List[Dict[str, Any]]) -> None:
-        """Fail closed until client-provided MCP lifecycle is implemented."""
+    def _warn_unsupported_mcp_servers(mcp_servers: Optional[List[Any]]) -> None:
+        """Editors send their configured MCP servers; say that they are not started."""
         if mcp_servers:
-            raise ValueError(
-                "MCP servers are not supported by the PraisonAI ACP server yet"
+            logger.warning(
+                f"Ignoring {len(mcp_servers)} MCP server(s) from the editor: "
+                "the PraisonAI ACP server does not support them yet"
             )
     
     def on_connect(self, client) -> None:
@@ -248,7 +335,7 @@ class ACPServer:
     async def new_session(
         self,
         cwd: str,
-        mcp_servers: List[Dict[str, Any]],
+        mcp_servers: Optional[List[Any]] = None,
         **kwargs: Any,
     ) -> Dict[str, Any]:
         """
@@ -256,27 +343,30 @@ class ACPServer:
         
         Args:
             cwd: Working directory for the session
-            mcp_servers: List of MCP server configurations
+            mcp_servers: MCP servers from the editor (not supported yet, ignored)
         """
         logger.info(f"New session: cwd={cwd}")
 
-        self._reject_unsupported_mcp_servers(mcp_servers)
+        self._warn_unsupported_mcp_servers(mcp_servers)
         
         workspace = Path(cwd).resolve()
         session = ACPSession.create(
             workspace=workspace,
             agent_id=self.config.agent,
         )
-        session.mcp_servers = mcp_servers
         
         self._sessions[session.session_id] = session
         self._session_store.save(session)
         
         logger.info(f"Created session: {session.session_id}")
         
+        mode = "auto" if self.config.approval_mode == "auto" else "manual"
         return {
             "sessionId": session.session_id,
-            "modes": self._get_available_modes(),
+            # Only the mode in effect: set_session_mode does not change approvals.
+            "modes": {"currentModeId": mode, "availableModes": [
+                m for m in self._get_available_modes() if m["id"] == mode
+            ]},
         }
     
     async def load_session(
@@ -293,7 +383,7 @@ class ACPServer:
         """
         logger.info(f"Load session: session_id={session_id}")
 
-        self._reject_unsupported_mcp_servers(mcp_servers)
+        self._warn_unsupported_mcp_servers(mcp_servers)
         
         # Try to load from store
         session = self._session_store.load(session_id)
@@ -301,9 +391,8 @@ class ACPServer:
             logger.warning(f"Session not found: {session_id}")
             return None
         
-        # Update workspace and MCP servers
+        # Update workspace
         session.workspace = Path(cwd).resolve()
-        session.mcp_servers = mcp_servers
         session.update_activity()
         
         self._sessions[session_id] = session
@@ -389,27 +478,31 @@ class ACPServer:
             logger.error(f"Session not found: {session_id}")
             return {"stopReason": "refusal"}
         
-        # Check if cancelled
-        if session_id in self._cancelled_sessions:
-            self._cancelled_sessions.discard(session_id)
-            return {"stopReason": "cancelled"}
-        
         # Extract text from prompt blocks
         user_message = self._extract_prompt_text(prompt)
         session.add_message("user", user_message)
+        turn = self._turns[session_id] = _Turn(session_id)
+        _current_turn.set(turn)
         
         try:
             # Get agent response
             agent = self._get_agent(session.workspace)
             
             # Send thinking update
-            await self._send_thought(session_id, "Processing your request...")
+            await self._send_update(session_id, "agent_thought_chunk", "Processing your request...")
             
             # Generate response
-            response = await self._generate_response(agent, user_message, session)
+            if turn.cancelled:
+                return {"stopReason": "cancelled"}
+            turn.task = asyncio.ensure_future(
+                self._generate_response(agent, user_message, session)
+            )
+            response = await turn.task
+            if turn.cancelled:
+                return {"stopReason": "cancelled"}
             
             # Send response as agent message chunks
-            await self._send_agent_message(session_id, response)
+            await self._send_update(session_id, "agent_message_chunk", response)
             
             # Save session
             session.add_message("assistant", response)
@@ -421,8 +514,11 @@ class ACPServer:
             return {"stopReason": "cancelled"}
         except Exception as e:
             logger.exception(f"Error processing prompt: {e}")
-            await self._send_agent_message(session_id, f"Error: {str(e)}")
+            await self._send_update(session_id, "agent_message_chunk", f"Error: {str(e)}")
             return {"stopReason": "refusal"}
+        finally:
+            if self._turns.get(session_id) is turn:
+                del self._turns[session_id]
     
     async def fork_session(
         self,
@@ -433,6 +529,8 @@ class ACPServer:
     ) -> Dict[str, Any]:
         """Fork an existing session."""
         logger.info(f"Fork session: session_id={session_id}")
+
+        self._warn_unsupported_mcp_servers(mcp_servers)
         
         original = self._sessions.get(session_id)
         if original is None:
@@ -440,7 +538,7 @@ class ACPServer:
         
         if original is None:
             # Create new session if original not found
-            return await self.new_session(cwd, mcp_servers or [])
+            return await self.new_session(cwd)
         
         # Create forked session
         forked = ACPSession.create(
@@ -448,7 +546,6 @@ class ACPServer:
             agent_id=original.agent_id,
         )
         forked.messages = original.messages.copy()
-        forked.mcp_servers = mcp_servers or original.mcp_servers
         
         self._sessions[forked.session_id] = forked
         self._session_store.save(forked)
@@ -466,9 +563,11 @@ class ACPServer:
         return await self.load_session(cwd, mcp_servers or [], session_id)
     
     async def cancel(self, session_id: str, **kwargs: Any) -> None:
-        """Cancel ongoing operations for a session."""
+        """Stop the running prompt; without one there is nothing to cancel."""
         logger.info(f"Cancel: session_id={session_id}")
-        self._cancelled_sessions.add(session_id)
+        turn = self._turns.get(session_id)
+        if turn is not None:
+            turn.cancel()
     
     async def ext_method(self, method: str, params: Dict[str, Any]) -> Dict[str, Any]:
         """Handle extension method calls."""
@@ -489,7 +588,7 @@ class ACPServer:
         except ImportError:
             return "0.0.0"
     
-    def _get_available_modes(self) -> Optional[List[Dict[str, Any]]]:
+    def _get_available_modes(self) -> List[Dict[str, Any]]:
         """Get available operating modes."""
         return [
             {
@@ -504,18 +603,21 @@ class ACPServer:
             },
         ]
     
-    def _extract_prompt_text(self, prompt: List[Dict[str, Any]]) -> str:
-        """Extract text content from prompt blocks."""
+    def _extract_prompt_text(self, prompt: List[Any]) -> str:
+        """Extract text content from prompt blocks (ACP SDK models or dicts)."""
         texts = []
         for block in prompt:
-            if isinstance(block, dict):
-                block_type = block.get("type", "")
-                if block_type == "text":
-                    texts.append(block.get("text", ""))
-                elif block_type == "resource":
-                    resource = block.get("resource", {})
-                    if "text" in resource:
-                        texts.append(f"[File: {resource.get('uri', 'unknown')}]\n{resource['text']}")
+            if not isinstance(block, dict):
+                block = block.model_dump(mode="json", by_alias=True)
+            block_type = block.get("type", "")
+            if block_type == "text":
+                texts.append(block.get("text", ""))
+            elif block_type == "resource":
+                resource = block.get("resource", {})
+                if "text" in resource:
+                    texts.append(f"[File: {resource.get('uri', 'unknown')}]\n{resource['text']}")
+            elif block_type == "resource_link":
+                texts.append(f"[File: {block.get('uri', 'unknown')}]")
         return "\n".join(texts)
     
     async def _generate_response(
@@ -542,56 +644,25 @@ class ACPServer:
             logger.exception(f"Error generating response: {e}")
             return f"Error generating response: {str(e)}"
     
-    async def _send_agent_message(self, session_id: str, text: str) -> None:
-        """Send agent message chunk to client."""
-        if self._client is None:
-            return
-        
+    async def _send_update(self, session_id: str, kind: str, text: str) -> None:
+        """Send a text chunk to the client; log it when it cannot be sent."""
         try:
-            from acp import update_agent_message_text
-            update = update_agent_message_text(text)
-            await self._client.session_update(session_id=session_id, update=update)
-        except ImportError:
-            # Fallback without ACP SDK
-            logger.debug(f"Agent message: {text[:100]}...")
-    
-    async def _send_thought(self, session_id: str, text: str) -> None:
-        """Send agent thought to client."""
-        if self._client is None:
-            return
-        
-        try:
-            from acp import update_agent_thought_text
-            update = update_agent_thought_text(text)
-            await self._client.session_update(session_id=session_id, update=update)
-        except ImportError:
-            logger.debug(f"Agent thought: {text}")
-    
+            # Plain data: the SDK validates it, and its helper functions and
+            # class names differ between versions.
+            await self._client.session_update(session_id=session_id, update={
+                "sessionUpdate": kind,
+                "content": {"type": "text", "text": text},
+            })
+        except Exception as e:
+            logger.error(f"Could not send {kind} to the client: {e}")
+
     async def _replay_session_history(self, session: ACPSession) -> None:
         """Replay session history to client."""
-        if self._client is None:
-            return
-        
-        try:
-            from acp import update_user_message_text, update_agent_message_text
-            
-            for msg in session.messages:
-                role = msg.get("role", "")
-                content = msg.get("content", "")
-                
-                if role == "user":
-                    update = update_user_message_text(str(content))
-                elif role == "assistant":
-                    update = update_agent_message_text(str(content))
-                else:
-                    continue
-                
-                await self._client.session_update(
-                    session_id=session.session_id,
-                    update=update,
-                )
-        except ImportError:
-            logger.debug("Skipping history replay (ACP SDK not available)")
+        kinds = {"user": "user_message_chunk", "assistant": "agent_message_chunk"}
+        for msg in session.messages:
+            kind = kinds.get(msg.get("role", ""))
+            if kind:
+                await self._send_update(session.session_id, kind, str(msg.get("content", "")))
 
 
 async def _run_server(config: ACPConfig) -> None:
@@ -606,8 +677,17 @@ async def _run_server(config: ACPConfig) -> None:
         )
         sys.exit(1)
     
+    from praisonaiagents.approval import AutoApproveBackend, get_approval_registry
+
     server = ACPServer(config=config)
     
+    # Process-wide, because some tools check the registry again without naming
+    # their agent and would otherwise prompt on stdin and stdout.
+    get_approval_registry().set_backend(
+        AutoApproveBackend() if config.approval_mode == "auto"
+        else _EditorApproval(server, asyncio.get_running_loop())
+    )
+
     # Create ACP-compatible agent wrapper
     class PraisonACPAgent(ACPAgent):
         def on_connect(self, conn):
@@ -619,7 +699,7 @@ async def _run_server(config: ACPConfig) -> None:
         async def authenticate(self, method_id, **kwargs):
             return await server.authenticate(method_id, **kwargs)
         
-        async def new_session(self, cwd, mcp_servers, **kwargs):
+        async def new_session(self, cwd, mcp_servers=None, **kwargs):
             return await server.new_session(cwd, mcp_servers, **kwargs)
         
         async def load_session(self, cwd, mcp_servers, session_id, **kwargs):

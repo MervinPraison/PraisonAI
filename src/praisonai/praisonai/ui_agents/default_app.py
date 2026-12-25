@@ -34,7 +34,7 @@ app = build_ui_app(UIPreset(
     agent_kwargs={
         "name": "AgentsRunner",
         "instructions": "You are an agent runner that coordinates YAML-defined workflows.",
-        "llm": os.getenv("MODEL_NAME", os.getenv("PRAISONAI_MODEL", "gpt-4o-mini")),
+        "llm": os.getenv("MODEL_NAME", os.getenv("PRAISONAI_MODEL", "gpt-6-luna")),
     },
     starters=[
         {"label": "List Agents", "message": "Show me available agents", "icon": "📋"},

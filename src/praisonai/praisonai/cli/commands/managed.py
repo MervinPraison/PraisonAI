@@ -127,7 +127,7 @@ def managed_main(
     Examples:
         praisonai managed run "Say hello"
         praisonai managed run "Write fibonacci" --model claude-sonnet-4-6
-        praisonai managed run "Analyze data" --provider local --model gpt-4o
+        praisonai managed run "Analyze data" --provider local --model gpt-6-luna
         praisonai managed run --stream --provider ollama --model llama3 "Explain decorators"
     """
     managed = _build_managed(provider=provider, model=model, system=system, name=name, packages=packages, networking=networking, database_url=database_url)
@@ -172,7 +172,7 @@ def managed_multi(
     Examples:
         praisonai managed multi
         praisonai managed multi --model claude-sonnet-4-6
-        praisonai managed multi --provider local --model gpt-4o
+        praisonai managed multi --provider local --model gpt-6-luna
     """
     managed = _build_managed(provider=provider, model=model, system=system, name=name, database_url=database_url)
 

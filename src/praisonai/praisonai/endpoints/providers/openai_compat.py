@@ -10,7 +10,7 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional, Iterator
 
-from ...capabilities.completions import _DEFAULT_TEXT_COMPLETION_MODEL
+from ...capabilities.completions import _DEFAULT_CHAT_MODEL, _DEFAULT_TEXT_COMPLETION_MODEL
 from .base import BaseProvider, InvokeResult, HealthResult
 from ..discovery import EndpointInfo, ProviderInfo
 
@@ -80,7 +80,7 @@ class OpenAICompatProvider(BaseProvider):
                                 }
                             }
                         },
-                        "model": {"type": "string", "default": "gpt-4o-mini"},
+                        "model": {"type": "string", "default": _DEFAULT_CHAT_MODEL},
                         "temperature": {"type": "number", "default": 1.0},
                         "max_tokens": {"type": "integer"},
                         "stream": {"type": "boolean", "default": False},
@@ -207,7 +207,7 @@ class OpenAICompatProvider(BaseProvider):
             input_data = input_data or {}
             # Extract OpenAI-format request
             messages = input_data.get("messages", [])
-            model = input_data.get("model", "gpt-4o-mini")
+            model = input_data.get("model", _DEFAULT_CHAT_MODEL)
             temperature = input_data.get("temperature", 1.0)
             max_tokens = input_data.get("max_tokens")
             tools = input_data.get("tools")
@@ -398,7 +398,7 @@ class OpenAICompatProvider(BaseProvider):
                 "id": chunk_id,
                 "object": "chat.completion.chunk",
                 "created": int(time.time()),
-                "model": response.get("model", "gpt-4o-mini"),
+                "model": response.get("model", _DEFAULT_CHAT_MODEL),
                 "choices": [
                     {
                         "index": 0,
@@ -416,7 +416,7 @@ class OpenAICompatProvider(BaseProvider):
                         "id": chunk_id,
                         "object": "chat.completion.chunk",
                         "created": int(time.time()),
-                        "model": response.get("model", "gpt-4o-mini"),
+                        "model": response.get("model", _DEFAULT_CHAT_MODEL),
                         "choices": [
                             {
                                 "index": 0,
@@ -447,7 +447,7 @@ class OpenAICompatProvider(BaseProvider):
                         "id": chunk_id,
                         "object": "chat.completion.chunk",
                         "created": int(time.time()),
-                        "model": response.get("model", "gpt-4o-mini"),
+                        "model": response.get("model", _DEFAULT_CHAT_MODEL),
                         "choices": [
                             {
                                 "index": 0,
@@ -463,7 +463,7 @@ class OpenAICompatProvider(BaseProvider):
                 "id": chunk_id,
                 "object": "chat.completion.chunk",
                 "created": int(time.time()),
-                "model": response.get("model", "gpt-4o-mini"),
+                "model": response.get("model", _DEFAULT_CHAT_MODEL),
                 "choices": [
                     {
                         "index": 0,
@@ -497,7 +497,7 @@ class OpenAICompatProvider(BaseProvider):
             "id": result.id or f"chatcmpl-{uuid.uuid4().hex[:8]}",
             "object": "chat.completion",
             "created": int(time.time()),
-            "model": result.model or "gpt-4o-mini",
+            "model": result.model or _DEFAULT_CHAT_MODEL,
             "choices": [
                 {
                     "index": 0,

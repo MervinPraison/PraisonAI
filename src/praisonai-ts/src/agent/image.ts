@@ -3,8 +3,10 @@
  */
 
 import { type LLMProvider, type Message } from '../llm/providers';
-import { resolveBackend } from '../llm/backend-resolver';
+import { parseModelString, resolveBackend } from '../llm/backend-resolver';
 import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
+import { checkModelRequest } from '../model-harness/guard';
+import { toImageUrl } from './features/media-input';
 
 export interface ImageGenerationConfig {
   prompt: string;
@@ -53,6 +55,7 @@ export class ImageAgent {
   readonly name: string;
   private provider: LLMProvider | null = null;
   private providerPromise: Promise<LLMProvider> | null = null;
+  private visionProvider: Promise<LLMProvider> | null = null;
   private llmModel: string;
   private imageModel: string;
   private verbose: boolean;
@@ -85,42 +88,52 @@ export class ImageAgent {
     return this.providerPromise;
   }
 
-  /**
-   * Analyze an image
-   */
-  async analyze(config: ImageAnalysisConfig): Promise<string> {
-    const prompt = config.prompt || 'Describe this image in detail.';
-
+  /** Ask the model about pictures, sending the pictures themselves. */
+  private async look(
+    prompt: string,
+    images: string[],
+    detail: ImageAnalysisConfig['detail'] = 'auto'
+  ): Promise<string> {
+    const urls = await Promise.all(images.map(toImageUrl));
     const messages: Message[] = [
       {
         role: 'user',
         content: [
           { type: 'text', text: prompt },
-          {
-            type: 'image_url',
-            image_url: {
-              url: config.imageUrl,
-              detail: config.detail || 'auto'
-            }
-          }
-        ] as any
-      }
+          ...urls.map(url => ({ type: 'image_url', image_url: { url, detail } })),
+        ] as any,
+      },
     ];
 
-    const provider = await this.getProvider();
-    const result = await provider.generateText({ messages });
+    // The parts above are OpenAI's own format, which the native OpenAI provider
+    // sends as they are.
+    this.visionProvider ??= parseModelString(this.llmModel).providerId === 'openai'
+      ? resolveBackend(this.llmModel, { backend: 'native' }).then(result => result.provider)
+      : this.getProvider();
+    const provider = await this.visionProvider;
+    return (await provider.generateText({ messages })).text;
+  }
+
+  /**
+   * Analyze an image (URL, data URI or file path)
+   */
+  async analyze(config: ImageAnalysisConfig): Promise<string> {
+    const prompt = config.prompt || 'Describe this image in detail.';
+
+    const text = await this.look(prompt, [config.imageUrl], config.detail);
 
     if (this.verbose) {
-      console.log(`[ImageAgent] Analysis: ${result.text.substring(0, 100)}...`);
+      console.log(`[ImageAgent] Analysis: ${text.substring(0, 100)}...`);
     }
 
-    return result.text;
+    return text;
   }
 
   /**
    * Generate an image (supports OpenAI GPT-image and DALL-E models)
    */
   async generate(config: ImageGenerationConfig): Promise<string[]> {
+    checkModelRequest(this.imageModel);
     if (this.verbose) {
       console.log(`[ImageAgent] Generating image: ${config.prompt}`);
     }
@@ -153,7 +166,8 @@ export class ImageAgent {
         }
       }
 
-      const response = await client.images.generate(params);
+      // openai 6 has a streamed form too, which is not asked for here.
+      const response = await client.images.generate(params) as { data?: Array<{ url?: string; b64_json?: string }> };
 
       const images = (response.data ?? [])
         .map((img) => img.url || (img.b64_json ? `data:image/png;base64,${img.b64_json}` : ''))
@@ -194,20 +208,7 @@ export class ImageAgent {
   async compare(imageUrl1: string, imageUrl2: string, prompt?: string): Promise<string> {
     const comparePrompt = prompt || 'Compare these two images and describe the differences and similarities.';
 
-    const messages: Message[] = [
-      {
-        role: 'user',
-        content: [
-          { type: 'text', text: comparePrompt },
-          { type: 'image_url', image_url: { url: imageUrl1 } },
-          { type: 'image_url', image_url: { url: imageUrl2 } }
-        ] as any
-      }
-    ];
-
-    const provider = await this.getProvider();
-    const result = await provider.generateText({ messages });
-    return result.text;
+    return this.look(comparePrompt, [imageUrl1, imageUrl2]);
   }
 }
 

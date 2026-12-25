@@ -16,8 +16,8 @@ from praisonai.cli.features.compare import (
 
 # Create custom mode configurations
 custom_modes = {
-    "fast": {"llm": "gpt-4o-mini"},
-    "accurate": {"llm": "gpt-4o", "planning": True},
+    "fast": {"llm": "gpt-6-luna"},
+    "accurate": {"llm": "gpt-6-luna", "planning": True},
     "research": {"research": True, "web_search": True},
 }
 
@@ -75,7 +75,7 @@ print("""
 praisonai "What is AI?" --compare "basic,tools"
 
 # Compare with specific model
-praisonai "Explain quantum computing" --compare "basic,planning,research" --model gpt-4o
+praisonai "Explain quantum computing" --compare "basic,planning,research" --model gpt-6-luna
 
 # Save results to file
 praisonai "Latest tech news" --compare "basic,tools,web_search" --compare-output results.json

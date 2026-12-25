@@ -47,7 +47,7 @@ import { createGraphRAG, GraphStore } from 'praisonai';
 
 // Create a graph RAG instance
 const graphRag = createGraphRAG({
-  llm: 'openai/gpt-4o-mini',
+  llm: 'openai/gpt-6-luna',
   graphStore: new GraphStore()
 });
 

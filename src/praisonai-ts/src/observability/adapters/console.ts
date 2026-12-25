@@ -46,11 +46,15 @@ export class ConsoleObservabilityAdapter implements ObservabilityAdapter {
   ): TraceContext {
     const ctx = this.memory.startTrace(name, metadata, attribution);
     console.log(`[TRACE START] ${name}`, this.verbose ? { traceId: ctx.traceId, metadata, attribution } : '');
-    return ctx;
+    return {
+      traceId: ctx.traceId,
+      startSpan: (spanName, kind, parentId) => this.startSpan(ctx.traceId, spanName, kind, parentId),
+      end: (status) => this.endTrace(ctx.traceId, status),
+    };
   }
   
   endTrace(traceId: string, status?: SpanStatus): void {
-    console.log(`[TRACE END] ${traceId} - ${status || 'completed'}`);
+    console.log(`[TRACE END] ${this.memory.getTrace(traceId)?.name ?? traceId} - ${status || 'completed'}`);
     this.memory.endTrace(traceId, status);
   }
   
@@ -62,7 +66,15 @@ export class ConsoleObservabilityAdapter implements ObservabilityAdapter {
   ): SpanContext {
     const ctx = this.memory.startSpan(traceId, name, kind, parentId);
     console.log(`  [SPAN START] ${name} (${kind})`, this.verbose ? { spanId: ctx.spanId, parentId } : '');
-    return ctx;
+    return {
+      spanId: ctx.spanId,
+      traceId,
+      addEvent: (event, attributes) => this.addEvent(ctx.spanId, event, attributes),
+      setAttributes: (attributes) => ctx.setAttributes(attributes),
+      setProviderMetadata: (metadata) => ctx.setProviderMetadata(metadata),
+      recordError: (error) => this.recordError(ctx.spanId, error),
+      end: (status) => this.endSpan(ctx.spanId, status),
+    };
   }
   
   endSpan(
@@ -70,8 +82,11 @@ export class ConsoleObservabilityAdapter implements ObservabilityAdapter {
     status?: SpanStatus, 
     attributes?: Record<string, unknown>
   ): void {
-    console.log(`  [SPAN END] ${spanId} - ${status || 'completed'}`, this.verbose && attributes ? attributes : '');
     this.memory.endSpan(spanId, status, attributes);
+    const span = this.memory.getSpan(spanId);
+    const took = span ? ` (${span.endTime! - span.startTime}ms)` : '';
+    const details = span && { ...span.attributes, ...(span.providerMetadata && { model: span.providerMetadata }) };
+    console.log(`  [SPAN END] ${span?.name ?? spanId} - ${status || 'completed'}${took}`, (this.verbose && (details ?? attributes)) || '');
   }
   
   addEvent(spanId: string, name: string, attributes?: Record<string, unknown>): void {

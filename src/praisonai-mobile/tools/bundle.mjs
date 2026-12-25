@@ -210,11 +210,18 @@ export function praisonaiRoot() {
  * 1750 onto an unrelated open PR in reaction to a red check (reverted, see
  * #4873), and the 1700 above -- so the bar is a measurement, not a round number.
  *
+ * Lowered to 420kB for praisonai 1.12, by the same two bounds. `ai` and what it
+ * is built from left the bundle, because praisonai no longer names it inside an
+ * `import()`: it only drives provider packages that a phone cannot load. The
+ * `openai` client left too: praisonai sends chat requests itself, and only its
+ * error classes remain. Measured: 354.8kB, so the floor is 384.8 and the lid
+ * 454.8.
+ *
  * `tools/depgraph.test.mjs` pins both values; `bundle.test.mjs` proves each
  * can fail, and that neither is the other in disguise.
  */
 export const SHELL_BUDGET_BYTES = 400 * 1024;
-export const LAZY_BUDGET_BYTES = 1000 * 1024;
+export const LAZY_BUDGET_BYTES = 420 * 1024;
 
 /**
  * Every bare (non-relative) import esbuild could not resolve.

@@ -143,7 +143,7 @@ describe('LLMConfig parity', () => {
         { role: 'system', content: 'Be brief' },
         { role: 'user', content: 'Hello' },
       ]);
-      expect(options).toEqual({ timeout: 30_000 });
+      expect(options).toEqual({ timeout: 30_000, maxRetries: 0 });
     });
 
     it('forwards the abort signal and timeout as request options', async () => {

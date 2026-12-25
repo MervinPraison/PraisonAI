@@ -8,6 +8,7 @@ message handling, and agent integration.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import time
 from functools import partial
@@ -128,7 +129,7 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
 
         # Per-command authorization, shared with Telegram/Slack so privileged
         # commands (e.g. /learn) can be restricted consistently across channels.
-        self._command_policy = build_command_access_policy(self.config)
+        self._command_policy = build_command_access_policy(self.config, "discord")
         # Use helper to build session manager
         from ._session import build_session_manager
         self._session: BotSessionManager = build_session_manager(
@@ -378,7 +379,7 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                     model_name = parts[1] if len(parts) > 1 else None
                     response = handle_model_command(
                         self._session, user_id, model_name, self._agent,
-                        trusted_operator=user_id in self._command_policy.admin_users,
+                        trusted_operator=self._command_policy.is_admin(user_id),
                     )
                     await message.reply(response)
                     return
@@ -775,10 +776,12 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         """Streamer senders: the answer points at *message*, its later chunks do not."""
         # The answer is still sent if the question was deleted meanwhile.
         reference = message.to_reference(fail_if_not_exists=False)
-        return {
-            "send_message": partial(self.send_message, reference=reference),
-            "send_follow_on": self.send_message,
-        }
+        send = self.send_message
+        accepted = inspect.signature(send).parameters.values()
+        if any(p.name == "reference" or p.kind is p.VAR_KEYWORD for p in accepted):
+            send = partial(send, reference=reference)
+        # else: a subclass whose send_message was written before ``reference`` existed
+        return {"send_message": send, "send_follow_on": self.send_message}
 
     async def _resolve_channel(self, channel_id: str) -> Any:
         """The channel from the cache, or from the API: DM channels are not cached."""
@@ -1400,7 +1403,8 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             # Defer the interaction
             await interaction.response.defer()
             if not is_sender_allowed(
-                self, interaction.user.id, getattr(interaction, "channel_id", "")
+                self, interaction.user.id, getattr(interaction, "channel_id", ""),
+                getattr(interaction.user, "name", None),
             ):
                 return
             

@@ -1,0 +1,523 @@
+# Changelog
+
+What changed in each release of the `praisonai` npm package.
+
+## 1.12.0 (December 2026)
+
+A lighter package, tools that run together, teams you can watch and cancel, and
+answers and limits you can rely on. Read
+[Behaviour changes](#behaviour-changes-in-1120) before you upgrade.
+
+### Agents
+
+- Tools that the model asks for in one reply run together, up to five at a time.
+- At `maxIterations` the agent asks once more, without tools, and returns that
+  answer. The same call with the same result is stopped at the 8th time.
+- Tool calls and their results are remembered in later turns and in saved chats.
+- `context` limits what is sent. A request refused as too long is shortened and
+  sent again.
+- Structured answers are checked against their schema, on every provider and for
+  every kind of schema. An answer that does not fit goes back to the model within
+  `maxGuardrailRetries`. `stream()` with tools and a schema gives the structured
+  answer too.
+- Cancelling a run ends it at once, also while a tool runs.
+- `JSON.stringify(agent)` and `console.log(agent)` do not show API keys. The same goes
+  for teams and provider clients.
+- `agent.costSummary` and `agent.totalCost` tell you the tokens, calls and cost of
+  an agent so far. `maxBudget` counts a stream once when the server repeats its
+  usage.
+- `agent.chat([{ type: 'text', text }, createImagePart(url)])` sends pictures, and
+  they reach OpenAI, Claude, Gemini and the AI SDK in the right format, also without
+  a question.
+- Memory and knowledge answer normal questions without an embedding key: "What is
+  my dog called?" finds "My dog is called Rex". Other word forms, numbers, German,
+  Tamil and Chinese work too.
+- Long knowledge files are embedded in pieces. A file that cannot be embedded gives
+  a warning instead of failing the turn.
+- `setHistory()` accepts a history that was cut or filtered. To keep only the text,
+  leave out the entries with the role `tool`.
+- After a handoff, the target agent sees the user's earlier question also when tools
+  ran in between. A saved chat cut by `historyLimit` no longer starts with half a
+  turn.
+- `FileMemory` entries saved before you set an embedding provider are found again.
+- Saved chats keep their order when turns overlap within one millisecond.
+
+### Teams and workflows
+
+- `team.streamEvents()` streams a whole team; each event names its agent and task.
+- `team.start(input, { signal })` can be cancelled. `returnResult: true` returns the
+  status, answer and error of every task. `rerun: true` runs `Task` objects again
+  that already have an answer.
+- `new AutoAgents().start(text)` runs the team it plans; `tools` lists what it may
+  use.
+- `repeat(agent, { until }).run(input)` works. The planner uses its agent's key.
+- A task's answer that does not fit its schema is asked for again within the task's
+  `maxRetries`.
+- A team with `memory: true` finds up to 3 fitting entries for each task.
+
+### Tools
+
+- `tool()` and `createTool()` know the types of their arguments from a zod, Valibot
+  or ArkType schema. `createTool()` also accepts `execute`.
+- `tools` takes MCP tools, AI SDK tools and named sets such as
+  `await client.tools()`, besides lists. So does `tools` of a `Task`.
+- A tool's `execute` gets `{ agentName, sessionId, signal, toolCallId }` as second
+  argument.
+- Plain functions with default values or destructured inputs are described
+  correctly; minified ones give a warning. A tool that takes nothing runs when the
+  model sends no arguments.
+- The terminal asks one approval question at a time.
+
+### Models
+
+- `praisonai/anthropic`, `/google`, `/openai` and `/openai-compatible`:
+  `llm: anthropic('claude-sonnet-5-5')`.
+- Any AI SDK model object, such as `openai('gpt-6-luna')`, works as `llm` or `model`,
+  with AI SDK 4 to 7. The `ai` package is not needed for that.
+- `Retry-After` is honoured, and a request that failed because no credit is left
+  fails at once.
+- Tool arguments that are not valid JSON no longer end a Claude run.
+- `toolChoice: 'required'` and a tool name work on Claude. Models that no longer
+  take a forced choice are asked in the system prompt.
+- `openaiCompatible()`, `ollama/...` and `lm-studio/...` report token usage for
+  streams. A server that refuses `stream_options` is asked once, then streams
+  without it.
+- A provider added with `registerProvider` is used when `ai` is installed.
+- OpenAI embeddings work for more than 2048 texts, and from servers that ignore
+  base64.
+- `generateSpeech()`, `transcribe()` and everything on ai 4 use `OPENAI_BASE_URL`;
+  `generateImage()` works on ai 4 and 5.
+- `praisonai-ts voice speak` uses the `--model` you give it.
+
+### Web apps
+
+- `createRouteHandler` and `createPagesHandler` accept `streaming: 'ui-message'`:
+  the answer, tool calls and errors arrive in the format that `useChat` (ai 5, 6
+  and 7) reads. `streaming: true` is unchanged.
+- `toUIMessageStreamResponse` and `pipeUIMessageStreamToResponse` take
+  `agent.stream()`, `agent.streamEvents()` or a `streamText()` result.
+- A team route with `streaming: 'ui-message'` shows the tool calls of its members and
+  the answer.
+- `createRouteHandler({ agent })` with your own `chat()` object passes the earlier
+  messages in the prompt. Give a function (`agent: () => new MyAgent()`) if the
+  object remembers conversations.
+
+### Tracing
+
+- `setObservabilityAdapter()` records every agent, team and workflow run, with spans
+  for model calls (token usage), tools, handoffs, tasks and steps. Content is left
+  out unless you pass `{ recordInputs: true, recordOutputs: true }`.
+- The same runs give OpenTelemetry spans after `initOpenTelemetry()` and
+  `enableAITelemetry()`.
+- LangSmith runs get valid ids and keep all metadata and the real error. Langfuse
+  `flush()` waits for batches already being sent. LangSmith runs are sent in
+  batches; at most 5,000 wait, and `flush()` reports any that were lost.
+- A cancelled run is recorded as cancelled, and an answer that was cut off as failed.
+
+### Testing
+
+- `praisonai/testing` tests an agent offline: `mockModel()`, scripted tool calls and
+  errors, `expectToolCalled()` and `model.assertComplete()`. It works in Jest,
+  Vitest and node:test.
+- `ScriptedModel` can script tool calls, errors, token usage and finish reasons, and
+  records the whole request.
+
+### Command line
+
+- Commands keep their data between runs, in `~/.praisonai/cli` or in the `--db`
+  database (lists and sessions).
+- `interactive` answers with the model, `chat --session` remembers, `run --tools`
+  works, and `agents run --agents` runs every agent.
+- New: `scheduler start`, `--timezone` and `planning list`. A wrong cron expression
+  is an error.
+
+### Package
+
+- `npm install praisonai` installs about a third of the packages it used to.
+- `praisonai/core` is a small entry (Agent, AgentTeam, Task, tools, handoffs) for
+  servers, browsers and edge runtimes.
+- Next.js 15 and 16 build with Turbopack and webpack without
+  `serverExternalPackages`. webpack, Turbopack, esbuild, Rollup and Vite's server
+  build work when optional packages are not installed; a missing one gives the
+  install command when it is used.
+- Bundlers drop unused parts, and ES module users get ES module types.
+- `groq/...` and similar model names work in Next.js without
+  `serverExternalPackages` when `node_modules` is deployed with the app. If it is
+  not, pass a model object.
+- The ES module build no longer loads a second copy of the SDK, so
+  `instanceof Agent` holds for agents a team builds.
+
+### Behaviour changes in 1.12.0
+
+**Agents and tools**
+
+- Tools can overlap. If yours must not, mark them `tool({ parallel: false })` or set
+  `toolConfig: { parallel: false }`. `tool_result` events can arrive in another
+  order than `tool_call`: pair them by `callId`.
+- Reaching `maxIterations` used to throw. Check
+  `agent.lastStopReason === 'max_steps'` instead. It still throws when there is no
+  text at all. If that last answer was itself cut off, the reason is
+  `length_truncated`.
+- A tool that polls should wait inside the tool, or return something that changes:
+  the 8th equal result in a row ends the round.
+- A forced `toolChoice` applies to the first round only. Calls over
+  `maxToolCallsPerTurn` are reported to the model, not dropped, and the limit holds
+  for every provider.
+- Arguments that do not fit a tool's schema no longer reach your function; the model
+  gets an error that names the field. If a tool relied on loose input, loosen its
+  schema. With a schema object, your function gets the parsed value: defaults filled
+  in, transforms applied, unknown fields dropped by zod.
+- A value in `tools` that is not a tool (a number, a string, null) throws when the
+  agent is created.
+- A tool with `approval: true` is refused at once when nobody can be asked.
+- `getHistory()` also returns tool calls and results (role `tool`), and
+  `historyLimit` counts them. Agents that use many tools send more tokens per turn:
+  set `context: true` to bound it.
+- `context: true` follows the window of the model. It was 8,000 tokens, for
+  recording only.
+- Cancelling `stream()` or `chat()` in the middle of an answer throws an `AbortError`;
+  they used to end as if complete. Put `try`/`catch` around a loop that you cancel.
+- `agent.totalCost` and `agent.costSummary` are read-only getters.
+- An answer that does not fit its schema fails with the code `INVALID_OUTPUT`; the
+  answer is in `partialText`. It is not asked for again unless you set
+  `maxGuardrailRetries`, for example to 2. Do that for Claude, which gets the schema
+  as text. JSON inside a code fence is returned without the fence.
+- `streamEvents()` marks the text of an agent with a schema as `provisional` until the
+  answer is checked.
+- With reflection or guardrail retries, `stream()` gives only the final answer, so
+  its text arrives later. Use `streamEvents()` for live text and drop it on the new
+  `retry` event.
+- Agents and tasks with memory add up to 5 fitting memories to a prompt, teams up to
+  3; long ones are cut to their best passages. To leave them out, with the knowledge,
+  call `agent.chat(text, undefined, undefined, { skipRetrieval: true })`.
+- Tool calls and results count in a handoff's `maxContextMessages`.
+- Update every process that shares a chat database together. Older versions send
+  saved tool results without their call id, which providers may refuse.
+- A saved chat that cannot be read or saved is always reported, also with
+  `verbose: false`.
+
+**Teams and workflows**
+
+- When a parallel task fails, `start()` waits for the other tasks, then throws the
+  same error with their answers on `error.teamResult`. To stop early, abort a
+  `signal`.
+- A team whose manager fails throws. It used to return empty answers.
+- Teams that use the same `Task` objects at the same time work on copies: read what
+  `start()` returns, not the Task.
+- `{{name}}`, `{{input}}` and `{{previous_output}}` in the task of a flow's agent
+  step are filled in, and a placed `{{previous_output}}` is not added at the end as
+  well.
+- When AutoAgents gets no usable plan it warns, and its one agent gets your task.
+
+**Models and search**
+
+- A failing model call sends at most three requests on every provider. It was up to
+  nine. `retry: { maxRetries: 3 }` means four requests in all, and the first wait is
+  then `baseDelay`, 5 seconds. Set it lower for quick retries.
+- OpenAI, Claude and Gemini use the built-in client even when `ai` is installed. Set
+  `PRAISONAI_BACKEND=ai-sdk` for the old behaviour. For Claude and Gemini, errors
+  then carry `status` and the provider's message instead of the `AISDKError` codes. A
+  Claude `baseURL` always calls `/v1/messages`; a gateway with another path needs
+  `PRAISONAI_BACKEND=ai-sdk`.
+- Chat and embedding requests are sent with `fetch`, not with the `openai` package.
+  Tests that replace the `openai` package now send real requests: use
+  `allowModelRequests(false)`, a local server or your own `fetch`.
+- `VisionAgent`, `VideoAgent` and `createComputerUseAgent()` use `gpt-6-luna` by
+  default, because OpenAI switches `gpt-4o` off on 14 January 2027. If your own code
+  names `gpt-4o`, `gpt-4o-mini`, `gpt-4.1` or `gpt-4.1-mini`, change it before then.
+- `AudioAgent`, `OpenAIVoiceProvider`, `voice speak` and `generateSpeech()` without a
+  model name speak with `gpt-audio-1.5`, because OpenAI switches `tts-1`, `tts-1-hd`
+  and `gpt-4o-mini-tts` off on 6 January 2027. If your own code names one of them,
+  change it before then; until then it works and logs a warning. The new model costs
+  about $0.08 per minute of speech, not $0.015, and needs a paid OpenAI usage tier. It
+  is a chat model: `speed` is only a hint, and a warning tells you when much of the
+  text was read differently. With an `OPENAI_BASE_URL` that is not OpenAI's, the
+  default stays `tts-1`; `OpenAIVoiceProvider` always uses OpenAI.
+- The default models are `openai/gpt-oss-120b` for Groq and `command-a-03-2025` for
+  Cohere. The old ones were shut down.
+- Streamed OpenAI requests include `stream_options: { include_usage: true }`. If you
+  compare request bodies in tests, update them.
+- `agent.getBackend()` returns a counting wrapper, not the object you passed. Compare
+  `modelId`.
+- `KnowledgeBase` with an embedding provider no longer drops results below 0.7
+  similarity. To keep that, set `similarityThreshold: 0.7`.
+- Search scores have a new scale, where 1 means that the text holds the whole query.
+  Check any limit you compare scores with.
+
+**Web apps and tracing**
+
+- A memory file or your own memory store is shared by all visitors of a route. Use
+  `memory: true` to keep them apart.
+- `toUIMessageStreamResponse` used to send plain text as bare JSON strings, which no
+  `useChat` could read. Visitors see "An error occurred."; pass `onError` to choose
+  the text.
+- Leaving a `streamText()` loop early stops the model. To let it finish, await
+  `result.text` or call `consumeStream()`.
+- If you already call `setObservabilityAdapter()` with Langfuse or LangSmith, or
+  `initOpenTelemetry()` with `enableAITelemetry()`, runs are now sent there. Use
+  `noopAdapter` or `disableAITelemetry()` to stop it.
+- Trace and span ids are UUIDs.
+
+**Command line**
+
+- Commands that did nothing now exit with 1, an unknown command with 2. Scripts that
+  ignored this need a check. `eval reliability` needs `--input`.
+- `--help` after a command shows help and does not run the command. `guardrail check`
+  exits with 1 when the content fails.
+
+**Package**
+
+- These packages are no longer installed with `praisonai`: `@airweave/sdk`,
+  `@mendable/firecrawl-js`, `bedrock-agentcore`, `better-sqlite3`, `boxen`, `chalk`,
+  `cli-table3`, `figlet` and `ora`. Install the ones you use.
+- Without `better-sqlite3`, SQLite storage uses the driver built into Node (22.13
+  and later). On older Node install `better-sqlite3`, or sessions stay in memory and
+  a warning says so.
+- The SDK uses openai 6. If you check errors with `instanceof OpenAI.APIError`,
+  update openai in your app too, or check `error.status`. `error.headers` is now a
+  `Headers` object (`error.headers.get('retry-after')`), and `error.request_id` is
+  `error.requestID`.
+- An update with an old lock file keeps the packages that were dropped. Run
+  `npm uninstall praisonai && npm install praisonai` to remove them.
+- Errors about a missing package have a new wording. Check
+  `error.code === 'MODULE_NOT_FOUND'`.
+- Known problem: `praisonai/core` in a browser page does not build while `ora` or `boxen`
+  is installed, for example left over from 1.10.0. Uninstall them.
+- Yarn 1 on Node 20 refuses `@hono/node-server` 2.2. Add
+  `"resolutions": { "@hono/node-server": "2.1.13" }` to your package.json.
+
+## 1.11.0 (not published on npm: upgrade to 1.12.0)
+
+This release makes the README and the main docs pages work as written, and
+stops options from failing silently. Some of the corrections change what
+existing programs do: read [Behaviour changes](#behaviour-changes) before you
+upgrade.
+
+### Agents
+
+- `maxTokens`, `reasoningEffort`, `seed` and parallel tool calls work. They used
+  to break OpenAI requests.
+- When a model takes tools only without reasoning, the request is sent again in
+  the form the model accepts. A model that needs OpenAI's Responses API gives an
+  error that says so.
+- `start()` and `stream()` remember the conversation, as `chat()` does.
+- An answer that was cut short, blocked, cancelled or failed is reported as
+  such, never as a complete or empty answer. `lastStopReason` says which, also
+  when a guardrail, rule or hook ends the run.
+- An empty answer no longer makes later turns fail with Anthropic.
+- `outputSchema` and `outputJson` work with every provider, and `outputSchema`
+  can be a zod schema.
+- `learn` works from ES modules.
+- With a `db`, a question and its answer are saved after the turn, one after the
+  other. A failed or cancelled turn leaves nothing behind.
+- A reflection model from OpenAI uses `OPENAI_API_KEY` when the agent's own
+  `apiKey` is for another provider.
+- The model object or `Knowledge` object you pass to an Agent is the one it
+  uses. An object it cannot use is an error that names the accepted kinds.
+- An Agent with `knowledge` finds texts that share words with the question, also
+  without an embedding model.
+- `verbose: false` prints nothing. A guardrail retry tells the model what was
+  wrong. A retry after a rate limit does not run a finished tool again.
+- The approval backend you set is the one that is asked. `approval: true` in a
+  program without a terminal refuses quickly instead of waiting.
+- An `LLMGuardrail` object can be given to an Agent directly.
+- Several programs can write to one SQLite file with Node's built-in driver.
+  Saved messages used to be lost.
+
+### Teams, workflows and handoffs
+
+- `AgentTeam` accepts the exported `Task` and plain task objects.
+- Task options that were accepted but ignored now work: guardrails, `context`,
+  `outputFile`, `humanInput` and `shouldRun`.
+- Overlapping runs of one team each get their own answers. Your `Task` objects
+  show the first of them.
+- A task with `onError: 'continue'` or `skipOnFailure` fails alone when its model
+  call fails, and the run goes on.
+- Every step of a parallel loop sees its own item, and `loop()` runs as the docs
+  show.
+- Each handoff has its own conversation, and its callbacks, timeout, depth
+  limit, cycle check and context policy take effect. A tool policy also covers the
+  target's `web` and `toolsets` tools from the first handoff on.
+- A loop's `onError` is called for each failed item, also inside a flow.
+- In parallel branches and loops, a value that an included workflow sets back to
+  its starting value is kept.
+
+### Tools and MCP
+
+- Tools written with zod 3 or zod 4 send their full parameters, including nested
+  objects, choices and records.
+- Tools keep their parameters when the `ai` package (4, 5, 6 or 7) is installed.
+- `new MCP(url)` connects to streamable HTTP servers instead of hanging, and
+  sends the `headers` you give it.
+- Tools from `createMCP()` and the arXiv search tool tell the model their
+  parameters.
+- `createComputerUseAgent()` gives the model its tools under their own names, and
+  the Pinecone store keeps the `content` of a document. Both used to be lost.
+- arXiv search finds papers for several words, quoted titles and field prefixes
+  such as `cat:cs.AI`. These used to match nothing.
+
+### Models, images and audio
+
+- Your `apiKey` and `baseURL` are used for every provider, and names such as
+  `ollama/llama3.2` work with a local server.
+- Claude models that refuse `temperature`, `top_p` and `top_k` no longer get them.
+- Gemini gets back the id of each function call, and the results of parallel tool
+  calls go to Gemini and Claude in one message. `stop` also works when streaming
+  from them, and `topP` when streaming from Gemini.
+- Google models accept `GOOGLE_API_KEY` or `GEMINI_API_KEY` with the AI SDK too.
+- `allowModelRequests(false)` blocks every model call, including embeddings,
+  images and audio. Mock model objects still answer.
+- Image analysis, video frames, transcription and speech reach the model and
+  return real results. Claude and Gemini get pictures in their own format, also
+  without the `ai` package.
+- `generateText` with tools, the agent loop, the route handler and the dev tools
+  work with current versions of the `ai` package.
+- `embed()`, `embedding()` and `embeddings()` from `praisonai` return vectors.
+- `AudioAgent.transcribe(audio, { timestamps: true })` returns the time of each
+  word (with OpenAI, from `whisper-1`), or fails if the provider sends none.
+- A streaming route made with `createRouteHandler({ agent })` or
+  `createPagesHandler({ agent })` stops the model request when the visitor leaves.
+  Pages routes reach browsers piece by piece under `next start`.
+
+### Package
+
+- Every folder imports by name in ESM, CommonJS and TypeScript, for example
+  `praisonai/observability` and `praisonai/llm`. Subpath types also resolve with
+  TypeScript's older `node` module resolution.
+- Next.js 16 apps build with Turbopack without extra settings.
+- `axios` is no longer a dependency and importing the package is faster.
+- `fast-xml-parser` is updated to version 5. It loads only on an arXiv search.
+
+### Other fixes
+
+- Jobs scheduled weeks ahead run when they are due, not at once.
+- Programs that use telemetry exit when their work is done, and what is added
+  to telemetry or a session while they end is still saved.
+- Cache keys that differ only in special characters stay separate.
+- Safer defaults and stricter input checks in several features.
+- The README and the main JavaScript docs pages were corrected.
+
+### Behaviour changes
+
+Each entry says what is different and what to do if you relied on the old way.
+
+**Agents**
+
+- `start()` and `stream()` remember earlier turns, so requests grow, without a
+  limit. With a `db` and a fixed `sessionId` they also continue after a restart. Do
+  not share one Agent between visitors: create one per conversation. For unrelated
+  prompts, use a new Agent or call `clearHistory()`.
+- `llm`, `model`, `knowledge` or `approval` values that an Agent cannot use throw
+  when it is created or first used. They used to be ignored.
+- `knowledge: { vectorStore }` and `knowledge: { graphRag }` never had an effect
+  and now say so once. Pass an object with a `search(query)` function instead.
+- An answer without any text because it hit the token limit is an error, and so
+  is a stream that breaks off. Catch `ModelAnswerError`, or raise `maxTokens`.
+- `approval: true` refuses when there is no terminal, also when input is piped in
+  (`echo y | node app.js`). Answer in code with
+  `setApprovalBackend(new CallbackBackend((tool, args) => true))`. For piped
+  answers, use `const m = new ApprovalManager()`, then
+  `m.onApprovalRequest(createCLIApprovalPrompt({ input: process.stdin }))` and
+  `new Agent({ approval: m })`, with both names from `praisonai/ai`.
+- `setApprovalBackend()` throws when it is given something that is not a backend.
+  It used to refuse every tool.
+- `verbose: false` no longer prints streamed text. Use `stream()` to show it.
+- A cancelled run throws an `AbortError` with `code: 'CANCELLED'` for every
+  provider. The message used to come from the provider's package.
+- `LLMGuardrail` without `criteria` throws an error that says so.
+- A guardrail written as a rule blocks the answer when its judge fails or gives
+  no clear verdict. To let such answers through, use
+  `new LLMGuardrail({ ..., onError: 'warn' })`.
+
+**Teams, workflows and handoffs**
+
+- An answer that a task's guardrail or reviewer rejects is written again, 3 tries
+  in all. `maxRetries` on the task sets another number. On the team's `execution`
+  it can only raise it. Then the task is `failed`: `start()` returns `''` for it,
+  `task.result` is `null`, and nothing is thrown, so check the task's `status`.
+  The run stops there, unless the task has `skipOnFailure` or another `onError`,
+  or the team is hierarchical. A task with `maxRetries: 0` throws at the first
+  rejection, unless it has `skipOnFailure` or `onError: 'continue'`.
+- A guardrail written as text is judged by a model, one extra call for each try. A
+  guardrail that returns `[true, 'text']` replaces the answer with that text.
+- `humanInput: true` waits for a person. Set an approval backend for programs
+  without a terminal, or the answer is refused at once and the task fails.
+- A task with `context` or `dependsOn` gets only those results.
+- `outputFile` must be inside the working folder. To write elsewhere, set
+  `PRAISONAI_PROJECT_ROOT`.
+- Parallel branches and loops work on their own copy of the context, and an Agent
+  they share has one conversation per branch or item. A counter that several
+  branches add to in the context ends at one branch's value. Return what later
+  steps need and add it up afterwards.
+- A `Task` that has run keeps its result, and a new team skips it. Create new
+  Tasks for each request, or start the same team again.
+- A handoff's target sees a recent part of the caller's conversation and not its
+  own earlier turns. By default it has 300 seconds, a depth limit of 10 and no
+  cycles. Set `contextPolicy`, `timeoutSeconds`, `maxDepth` or `detectCycles` on
+  the handoff to change that.
+- To limit a target's tools, set `toolPolicy` on the handoff. When the model hands
+  over and nothing is set, the target keeps its own tools, as before.
+
+**Servers, tools and files**
+
+- AgentOS: a request without `session_id` stands alone. Send the same `session_id`
+  to continue a conversation. The 1,000 used most recently stay in
+  memory (`config.maxSessions`); give the agent a `db` to keep the rest. They are
+  saved under `<agent name>:<session_id>`, so agents that share a `db` keep
+  separate conversations. Give each agent its own name and keep it. Chats saved
+  before were one conversation for all visitors, under the agent's own
+  `sessionId`, and are not continued. They stay in the database. If one belongs
+  to a single visitor, you can continue it: with the server stopped, change its
+  session id there to `<agent name>:<session_id>`, with a `session_id` nobody has
+  used and with `:` and `%` in the name as `%3A` and `%25`.
+- If a saved chat cannot be read, the next turn tries again. Before, the agent
+  went on without it until a restart.
+- `createRouteHandler({ agent })`, which did not work before, treats every request
+  as its own conversation and answers in JSON. Send `messages` to continue a conversation, and set
+  `streaming: true` for a stream.
+- A tool whose parameters are not an object, or have a required field that JSON
+  cannot carry, throws when it is defined. Wrap the value in `z.object({ ... })`.
+- Sandbox: `$` and line breaks in a command are refused, and programs get only a
+  small part of your environment. Pass what they need in `env`.
+- `new Knowledge().add(url)` works for public addresses. An Agent's `knowledge`
+  list does not load URLs, and says so. For a server on your
+  own network, set `ALLOW_LOCAL_CRAWL=true`. This load does not use a proxy.
+- MCP server: request bodies over 10 MB are refused. Raise `maxBodyBytes` if yours
+  are larger.
+- Slack: requests more than 5 minutes old are refused. Keep the server's clock
+  right.
+- File cache: entries whose keys have special characters or are very long are
+  missed once after the upgrade. `keys()` returns the keys as you wrote them.
+
+**Models, media and package**
+
+- A missing image file, or a video without `ffmpeg` installed, is an error. It
+  used to give an invented answer.
+- `AudioAgent` no longer assumes English. Set `language` if the detection is
+  wrong.
+- The dev tools use port 4983, not 3001.
+- `embed()`, `embedding()` and `embeddings()` return a promise, so `await` them.
+  They used to throw.
+- `aembed()` and `aembeddings()` now also use `dimensions`, `provider`,
+  `backend`, `apiKey`, `baseUrl`, `maxRetries`, `headers` and `abortSignal`. Only
+  `model` was used before.
+- `dimensions` now reaches Google embedding models, which used to return their full
+  size. Check the size of an existing vector table.
+- `usage` from `generateText` in `praisonai/ai` is the total of all steps, not the
+  last one, and has no `raw` field.
+- An `apiKey` for an embedding provider that is not supported throws. If the
+  service is OpenAI-compatible, pass its `baseUrl` too. With `backend: 'ai-sdk'`,
+  also leave the prefix off the model name.
+- `praisonai-ts embed --provider` uses that provider. `gemini` used OpenAI before:
+  leave the option out to keep that.
+- Embedding models of Google and Cohere need the AI SDK: `npm install ai`
+  with `@ai-sdk/google` or `@ai-sdk/cohere`. Without it they were sent to OpenAI, which does not have them.
+  With `OPENAI_BASE_URL` set they still go to that server.
+- Google's default embedding model is `gemini-embedding-2`, because Google shut
+  down `text-embedding-004`. Its vectors have 3072 numbers, not 768, so embed
+  stored texts again.
+- The arXiv tools and LangSmith delivery use Node's built-in `fetch`, which does
+  not read `HTTPS_PROXY` by default. Behind a proxy, set `NODE_USE_ENV_PROXY=1`
+  (Node 22.21 or later, or Node 24).
+- If your own code imports `axios` without listing it, add it to your
+  dependencies.

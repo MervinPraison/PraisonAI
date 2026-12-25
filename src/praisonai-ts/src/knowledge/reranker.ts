@@ -3,6 +3,10 @@
  * Inspired by mastra's rerank module
  */
 
+import { cosineSimilarity } from '../search/entries';
+import { createKeywordSearch } from '../search/keyword';
+import { setHidden } from '../utils/hidden';
+
 export interface RerankResult {
   id: string;
   score: number;
@@ -39,12 +43,12 @@ export abstract class BaseReranker {
  * Cohere Reranker - Uses Cohere's rerank API
  */
 export class CohereReranker extends BaseReranker {
-  private apiKey: string;
+  private apiKey!: string;
   private model: string;
 
   constructor(config: { apiKey?: string; model?: string } = {}) {
     super('CohereReranker');
-    this.apiKey = config.apiKey || process.env.COHERE_API_KEY || '';
+    setHidden(this, { apiKey: config.apiKey || process.env.COHERE_API_KEY || '' });
     this.model = config.model || 'rerank-english-v3.0';
   }
 
@@ -125,7 +129,7 @@ export class CrossEncoderReranker extends BaseReranker {
     // Calculate similarity scores
     const scores = docEmbeddings.map((docEmb, i) => ({
       index: i,
-      score: this.cosineSimilarity(queryEmbedding, docEmb)
+      score: cosineSimilarity(queryEmbedding, docEmb)
     }));
 
     // Sort by score descending
@@ -152,23 +156,11 @@ export class CrossEncoderReranker extends BaseReranker {
     documents: Array<{ id: string; content: string; metadata?: Record<string, any> }>,
     config?: RerankConfig
   ): RerankResult[] {
-    const queryTerms = query.toLowerCase().split(/\s+/);
-    
-    const scores = documents.map((doc, i) => {
-      const content = doc.content.toLowerCase();
-      let score = 0;
-      
-      for (const term of queryTerms) {
-        if (content.includes(term)) {
-          score += 1;
-        }
-      }
-      
-      // Normalize by query length
-      score = score / queryTerms.length;
-      
-      return { index: i, score };
-    });
+    // By position, not by id: ids may repeat. A document that does not match keeps its place at the end.
+    const items = documents.map((doc, i) => ({ id: String(i), content: doc.content, index: i }));
+    const found = new Map(createKeywordSearch<(typeof items)[number]>().search(items, query, items.length)
+      .map((hit) => [hit.item.index, hit.score]));
+    const scores = documents.map((_, i) => ({ index: i, score: found.get(i) ?? 0 }));
 
     scores.sort((a, b) => b.score - a.score);
 
@@ -188,12 +180,6 @@ export class CrossEncoderReranker extends BaseReranker {
       }));
   }
 
-  private cosineSimilarity(a: number[], b: number[]): number {
-    const dot = a.reduce((sum, x, i) => sum + x * b[i], 0);
-    const normA = Math.sqrt(a.reduce((sum, x) => sum + x * x, 0));
-    const normB = Math.sqrt(b.reduce((sum, x) => sum + x * x, 0));
-    return dot / (normA * normB);
-  }
 }
 
 /**

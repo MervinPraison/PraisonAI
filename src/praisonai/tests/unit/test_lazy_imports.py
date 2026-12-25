@@ -22,7 +22,8 @@ class TestLazyImports(unittest.TestCase):
 
     def test_trainer_lazy_imports_smoke(self):
         """Smoke test: trainer module imports quickly without heavy deps."""
-        # Remove any cached imports to get fresh import time
+        # Remove any cached imports to get fresh import time. The limits below
+        # count CPU time, so other test workers on the runner can't use them up.
         modules_to_remove = [
             'praisonai.train.llm.trainer',
             'torch', 'transformers', 'unsloth', 'trl', 'datasets', 'psutil'
@@ -31,12 +32,12 @@ class TestLazyImports(unittest.TestCase):
             if module in sys.modules:
                 del sys.modules[module]
         
-        start_time = time.time()
+        start_time = time.process_time()
         
         # Import should be fast without triggering heavy deps
         from praisonai.train.llm.trainer import TrainModel
         
-        import_time = time.time() - start_time
+        import_time = time.process_time() - start_time
         
         # Should import in well under 200ms per AGENTS.md performance target
         self.assertLess(import_time, 0.2, 
@@ -63,12 +64,12 @@ class TestLazyImports(unittest.TestCase):
             if module in sys.modules:
                 del sys.modules[module]
         
-        start_time = time.time()
+        start_time = time.process_time()
         
         # Import should be fast
         from praisonai.upload_vision import UploadVisionModel
         
-        import_time = time.time() - start_time
+        import_time = time.process_time() - start_time
         
         # Should import quickly
         self.assertLess(import_time, 0.2,
@@ -180,12 +181,12 @@ class TestLazyImports(unittest.TestCase):
         for module in saved:
             del sys.modules[module]
         try:
-            start_time = time.time()
+            start_time = time.process_time()
 
             # Import the main package
             import praisonai
 
-            total_import_time = time.time() - start_time
+            total_import_time = time.process_time() - start_time
         finally:
             for module in [m for m in sys.modules if _ours(m)]:
                 del sys.modules[module]

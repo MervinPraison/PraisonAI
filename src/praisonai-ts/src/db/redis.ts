@@ -3,6 +3,8 @@
  * For session state, caching, and pub/sub
  */
 
+import { setHidden } from '../utils/hidden';
+
 export interface RedisConfig {
   url?: string;
   host?: string;
@@ -49,13 +51,13 @@ export interface RedisAdapter {
  */
 export class UpstashRedisAdapter implements RedisAdapter {
   private url: string;
-  private token: string;
+  private token!: string;
   private keyPrefix: string;
   private connected: boolean = false;
 
   constructor(config: { url: string; token: string; keyPrefix?: string }) {
     this.url = config.url;
-    this.token = config.token;
+    setHidden(this, { token: config.token });
     this.keyPrefix = config.keyPrefix || '';
   }
 

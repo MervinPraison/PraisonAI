@@ -8,6 +8,8 @@
  * process-global tool registry.
  */
 
+import { timerDelay } from '../../utils/timers';
+
 /** Python `RetryPolicy` (the subset the Agent honours). */
 export interface ToolRetryPolicy {
   /** Total attempts including the first (Python `max_attempts`, default 3). */
@@ -39,7 +41,7 @@ export interface ToolConfig {
   outputDirection: ToolOutputDirection;
   /** Resolve a tool name missing from the agent's tools via the global registry (Python `allow_global_tools`). */
   allowGlobalTools: boolean;
-  /** Run a round's tool calls concurrently (Python `parallel`; `undefined` = not set here). */
+  /** `false` runs a round's tool calls one after another. Default: together (Python's `parallel` is off by default). */
   parallel?: boolean;
 }
 
@@ -103,7 +105,7 @@ export class ToolTimeoutError extends Error {
 function withTimeout<T>(promise: Promise<T>, toolName: string, seconds: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new ToolTimeoutError(toolName, seconds)), seconds * 1000);
+    timer = setTimeout(() => reject(new ToolTimeoutError(toolName, seconds)), timerDelay(seconds * 1000));
   });
   return Promise.race([promise, timeout]).finally(() => { if (timer) clearTimeout(timer); });
 }
@@ -116,7 +118,9 @@ export async function executeWithToolConfig(
   config: ToolConfig,
   toolName: string,
   fn: () => Promise<unknown>,
-  sleep: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms))
+  sleep: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, timerDelay(ms))),
+  /** A cancelled run does not try again. */
+  signal?: AbortSignal
 ): Promise<unknown> {
   const attempts = config.retryPolicy?.maxAttempts ?? 1;
   let attempt = 0;
@@ -126,11 +130,14 @@ export async function executeWithToolConfig(
       const run = fn();
       return config.timeout !== undefined ? await withTimeout(run, toolName, config.timeout) : await run;
     } catch (error) {
+      // The same arguments will not fit the schema next time either; the model has to correct them.
+      if ((error as Error | undefined)?.name === 'ToolValidationError') throw error;
       const policy = config.retryPolicy;
       const retryable = policy ? (policy.shouldRetry ? policy.shouldRetry(error) : true) : false;
-      if (!policy || !retryable || attempt >= attempts) throw error;
+      if (!policy || !retryable || attempt >= attempts || signal?.aborted) throw error;
       const delay = Math.min(policy.initialDelay * policy.backoffFactor ** (attempt - 1), policy.maxDelay);
       await sleep(delay * 1000);
+      if (signal?.aborted) throw error;
     }
   }
 }

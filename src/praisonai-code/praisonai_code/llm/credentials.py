@@ -291,6 +291,14 @@ def is_configured(model: Optional[str] = None) -> bool:
     """Check if credentials are configured for the specified or default model."""
     import os
 
+    # Ranking the models imported litellm here about once an hour, and that import
+    # loads the .env of a project that holds the virtual environment. Read it every time.
+    try:
+        from praisonaiagents.config.project_env import load_env_beside_litellm
+        load_env_beside_litellm()
+    except ImportError:  # an older praisonaiagents
+        pass
+
     known_keys = _known_credential_vars()
 
     explicit_model = model is not None

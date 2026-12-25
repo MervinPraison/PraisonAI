@@ -39,7 +39,8 @@ struct Cli {
     /// Single-shot prompt (when no subcommand is given)
     prompt: Vec<String>,
 
-    /// Model to use. In a workflow, for agents that name none
+    /// Model to use. In a workflow, for agents that name none. Not for `jobs`,
+    /// where the request names it
     #[arg(short, long, global = true, default_value = DEFAULT_MODEL)]
     model: String,
 
@@ -130,6 +131,12 @@ async fn run(cli: Cli) -> Result<ExitCode> {
     if output_schema.is_some() && command.is_none() && prompt.is_empty() {
         let message = "--output-schema needs a prompt";
         let error = Cli::command().error(ErrorKind::MissingRequiredArgument, message);
+        output::note(error.to_string()).await;
+        return Ok(ExitCode::from(2));
+    }
+    if command.is_some() && prompt.iter().any(|word| !word.is_empty()) {
+        let message = "there is text before the subcommand; put a whole prompt in quotes";
+        let error = Cli::command().error(ErrorKind::ArgumentConflict, message);
         output::note(error.to_string()).await;
         return Ok(ExitCode::from(2));
     }

@@ -222,12 +222,9 @@ describe('LangSmithObservabilityAdapter delivery (mock HTTP transport)', () => {
     const patches: any[] = [];
     const client = {
       async post(url: string, body: any) {
-        posts.push({ url, body });
-        return { status: 201 };
-      },
-      async patch(url: string, body: any) {
-        patches.push({ url, body });
-        return { status: 200 };
+        for (const run of body.post) posts.push({ url, body: run });
+        for (const run of body.patch) patches.push({ url, body: run });
+        return { status: 202 };
       }
     };
     return { client, posts, patches };
@@ -265,8 +262,7 @@ describe('LangSmithObservabilityAdapter delivery (mock HTTP transport)', () => {
       const adapter = new LangSmithObservabilityAdapter();
       // A client whose POST rejects simulates a bad key / network / 4xx.
       (adapter as any).client = {
-        async post() { throw new Error('401 unauthorized'); },
-        async patch() { return { status: 200 }; }
+        async post() { throw new Error('401 unauthorized'); }
       };
       expect(adapter.isEnabled).toBe(true);
       const trace = adapter.startTrace('agent-run', {});
@@ -282,7 +278,7 @@ describe('LangSmithObservabilityAdapter delivery (mock HTTP transport)', () => {
   it('exports span events into the run payload (OBS-DEL-005)', async () => {
     const { LangSmithObservabilityAdapter } = require(path.join(EXTERNAL_DIR, 'langsmith'));
     const adapter = new LangSmithObservabilityAdapter();
-    const { client, patches } = makeMockClient();
+    const { client, posts, patches } = makeMockClient();
     (adapter as any).client = client;
     const trace = adapter.startTrace('agent-run', {});
     const span = adapter.startSpan(trace.traceId, 'search', 'tool');
@@ -290,7 +286,7 @@ describe('LangSmithObservabilityAdapter delivery (mock HTTP transport)', () => {
     adapter.endSpan(span.spanId, 'completed');
     adapter.endTrace(trace.traceId, 'completed');
     await adapter.flush();
-    const eventPatch = patches.find(
+    const eventPatch = [...posts, ...patches].find(
       (p: any) => p.body.extra && Array.isArray(p.body.extra.events)
     );
     expect(eventPatch).toBeDefined();
@@ -329,7 +325,7 @@ describe('LangSmithObservabilityAdapter delivery (mock HTTP transport)', () => {
     expect((adapter as any).dottedBySpan.size).toBe(0);
   });
 
-  it('posts a run for the agent root and child spans, and patches on end (OBS-DEL-001/003)', async () => {
+  it('sends a run for the agent root and child spans, then their ends (OBS-DEL-001/003)', async () => {
     const { LangSmithObservabilityAdapter } = require(path.join(EXTERNAL_DIR, 'langsmith'));
     const adapter = new LangSmithObservabilityAdapter();
     const { client, posts, patches } = makeMockClient();
@@ -339,12 +335,13 @@ describe('LangSmithObservabilityAdapter delivery (mock HTTP transport)', () => {
 
     const trace = adapter.startTrace('agent-run', { task: 'demo' });
     const toolSpan = adapter.startSpan(trace.traceId, 'search', 'tool');
+    await new Promise((resolve) => setImmediate(resolve));
     adapter.endSpan(toolSpan.spanId, 'completed');
     adapter.endTrace(trace.traceId, 'completed');
     await adapter.flush();
 
     // Root run + one child run posted.
-    expect(posts.map(p => p.url)).toEqual(['/runs', '/runs']);
+    expect(posts.map(p => p.url)).toEqual(['/runs/batch', '/runs/batch']);
     const root = posts[0].body;
     const child = posts[1].body;
     expect(root.run_type).toBe('chain');

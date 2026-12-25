@@ -17,6 +17,7 @@ use serde_json::Value;
 use super::driver::{Driver, Fallback, Wire};
 use super::endpoint::Endpoint;
 use super::http::{Service, OPENAI};
+use super::openai::warn_if_temperature_is_ignored;
 use super::{text_of, LlmConfig, LlmEventStream, LlmProvider, LlmRequest, LlmResponse, Message};
 use crate::error::{self, LlmFailure};
 use crate::tools::ToolDefinition;
@@ -29,7 +30,7 @@ pub(super) const EXTRA: &str = "praisonai_openai";
 /// Unlike with Chat Completions, models from GPT-5.4 on can reason and use tools
 /// in the same request, and keep their reasoning between the calls of a turn.
 ///
-/// It is used only where it is named.
+/// [`provider_for`](super::provider_for) picks it for OpenAI's own models.
 ///
 /// With a base URL it calls that server, which has to offer this API. A
 /// restricted API key of OpenAI needs write permission for Responses
@@ -65,6 +66,7 @@ pub struct OpenAiResponsesProvider(Driver<Responses>);
 impl OpenAiResponsesProvider {
     /// Create a new provider
     pub fn new(config: LlmConfig) -> Self {
+        warn_if_temperature_is_ignored(&config);
         Self(Driver::new(config))
     }
 }

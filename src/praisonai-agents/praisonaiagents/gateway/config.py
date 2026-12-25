@@ -234,23 +234,25 @@ class LegacyConfigRule:
     reason: str
 
 
+def _csv_ids(channel: Any) -> List[str]:
+    """Ids in a string ``allowed_users``; empty for any other shape."""
+    value = channel.get("allowed_users") if isinstance(channel, dict) else None
+    return [u.strip() for u in value.split(",") if u.strip()] if isinstance(value, str) else []
+
+
 def _detect_allowed_users_csv(raw: Dict[str, Any]) -> bool:
     channels = raw.get("channels")
     if not isinstance(channels, dict):
         return False
-    return any(
-        isinstance(ch, dict) and isinstance(ch.get("allowed_users"), str)
-        for ch in channels.values()
-    )
+    return any(_csv_ids(ch) for ch in channels.values())
 
 
 def _fix_allowed_users_csv(raw: Dict[str, Any]) -> Dict[str, Any]:
+    # A string that names nobody stays as written: ``""`` refuses unknown users,
+    # while ``[]`` counts as not written.
     for ch in raw.get("channels", {}).values():
-        if isinstance(ch, dict) and isinstance(ch.get("allowed_users"), str):
-            value = ch["allowed_users"]
-            ch["allowed_users"] = (
-                [u.strip() for u in value.split(",") if u.strip()] if value else []
-            )
+        if ids := _csv_ids(ch):
+            ch["allowed_users"] = ids
     return raw
 
 

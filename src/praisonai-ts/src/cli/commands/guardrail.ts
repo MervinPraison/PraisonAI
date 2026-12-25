@@ -96,6 +96,7 @@ async function checkContent(args: string[], options: GuardrailOptions, config: a
     await pretty.newline();
     await pretty.dim(`Checked in ${duration}ms`);
   }
+  if (result.status === 'failed') process.exitCode = EXIT_CODES.RUNTIME_ERROR;
 }
 
 async function showHelp(outputFormat: string): Promise<void> {

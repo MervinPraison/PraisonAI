@@ -929,7 +929,7 @@ def resolve_agent_model(
             "llm",
             since="1.0.0",
             removal="2.0.0",
-            alternative="use 'model' instead. Example: Agent(model='gpt-4o-mini')",
+            alternative="use 'model' instead. Example: Agent(model='gpt-6-luna')",
             stacklevel=4,  # warn_deprecated_param -> here -> Agent.__init__ -> caller
         )
 

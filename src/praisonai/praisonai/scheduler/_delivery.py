@@ -135,6 +135,16 @@ class SchedulerDelivery:
 
         preview = self._target.preview()
         channel = (self._target.channel or "").strip()
+        if self._needs_gateway_account():
+            return DeliveryValidation(
+                ok=False,
+                reason=(
+                    f"origin belongs to the '{self._target.account}' account, "
+                    f"but only the default {channel} account is available here"
+                ),
+                hint="Run the gateway to deliver through that account.",
+                preview=preview,
+            )
         if channel:
             return DeliveryValidation(ok=True, preview=preview)
 
@@ -172,6 +182,11 @@ class SchedulerDelivery:
             hint="Use a 'platform' or 'platform:channel_id' token.",
             preview=preview,
         )
+
+    def _needs_gateway_account(self) -> bool:
+        """Whether the target names an account other than the platform's default."""
+        account = (getattr(self._target, "account", None) or "").strip().lower()
+        return bool(account) and account != (self._target.channel or "").strip().lower()
 
     @property
     def preview(self) -> str:
@@ -237,12 +252,14 @@ class SchedulerDelivery:
         token = f"{channel}:{channel_id}" if channel_id else channel
         if thread_id:
             token = f"{token}:{thread_id}"
-        return DeliveryTarget(
+        resolved = DeliveryTarget(
             channel=channel,
             channel_id=channel_id,
             thread_id=thread_id,
             deliver=token,
         )
+        resolved.account = getattr(origin, "account", None)
+        return resolved
 
     @staticmethod
     def _parse_target(deliver: str):
@@ -303,6 +320,15 @@ class SchedulerDelivery:
         if self._router is not None:
             return True
         if self._unavailable or self._target is None:
+            return False
+
+        if self._needs_gateway_account():
+            logger.warning(
+                "Scheduler delivery: '%s' was created from the '%s' account; "
+                "run the gateway to deliver through it",
+                self._target.preview(), self._target.account,
+            )
+            self._unavailable = True
             return False
 
         channel = (self._target.channel or "").strip()
