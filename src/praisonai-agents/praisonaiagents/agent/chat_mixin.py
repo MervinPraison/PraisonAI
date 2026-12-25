@@ -8809,6 +8809,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     logger.error("OpenAI streaming error: %s", _redacted(e))
                     if not _tools_ran:
                         self._remove_from_chat_history(_own_messages)
+                    from ..llm.error_classifier import _is_billing_error
+                    # Without credit the same request fails again: end the turn, here and in the outer handler.
+                    _no_replay = _no_replay or _is_billing_error(e)
                     if _tools_ran or _yielded_text or _no_replay or is_hook_failure(e):
                         raise
                     # Fall back to simulated streaming (preserving newlines/indentation)
