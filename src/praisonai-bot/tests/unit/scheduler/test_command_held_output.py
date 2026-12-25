@@ -49,8 +49,8 @@ def _running(pid):
     return bool(state.strip()) and not state.startswith("Z")
 
 
-def _run_all(tmp_path, runners, command):
-    """Run ``command`` with each runner at once. Return the results; no child may have ended."""
+def _run_all(tmp_path, runners, command, *, ended=False):
+    """Run ``command`` with each runner at once. Return the results; the children must run on, or be ``ended``."""
     folders = [tmp_path / runner.__name__ for runner in runners]
     for folder in folders:
         folder.mkdir()
@@ -64,7 +64,12 @@ def _run_all(tmp_path, runners, command):
                 if (folder / "pid").exists():
                     break
                 time.sleep(0.02)
-            assert _running(int((folder / "pid").read_text())), f"{folder.name} waited for the child"
+            pid = int((folder / "pid").read_text())
+            for _ in range(500):
+                if not ended or not _running(pid):
+                    break
+                time.sleep(0.02)
+            assert _running(pid) is not ended, f"{folder.name}: the child of the command"
         return results
     finally:
         for folder in folders:
@@ -79,6 +84,12 @@ def test_a_child_that_left_the_group_is_not_waited_for(tmp_path):
     assert (monitor[0], monitor[3]) == ("hi", True)
     assert "timed out" in pre_run.reason
     assert seconds < LIMIT + 4  # it used to wait 5 s more
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process group")
+def test_a_child_in_the_group_is_ended_at_the_limit(tmp_path):
+    _run_all(tmp_path, [_command, _monitor, _pre_run],
+             f"{shlex.quote(sys.executable)} -S child.py stay; true", ended=True)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shell")

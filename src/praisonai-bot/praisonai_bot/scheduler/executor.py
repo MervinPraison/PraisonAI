@@ -64,11 +64,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# On POSIX, start the command in its own session so a timeout can kill the whole
-# process group (shell + children) rather than orphaning them. Mirrors the
-# pattern used by the pre-run ``ShellConditionGate``.
-_POSIX = os.name == "posix"
-
 # Bound the delivered output so a chatty command cannot flood the channel or
 # disk. stdout is truncated to this many characters (with a marker) verbatim.
 _MAX_COMMAND_OUTPUT_CHARS = 8000
@@ -1133,9 +1128,7 @@ class ScheduledAgentExecutor:
         kills the process group on breach. A process that the command left behind
         may keep running and hold the output; it is not waited for after that.
         """
-        popen_kwargs: dict = {}
-        if _POSIX:
-            popen_kwargs["start_new_session"] = True
+        from praisonaiagents.utils.process import kill_tree
 
         # Hard cap the number of chars we retain in memory regardless of how much
         # the command emits; once past the cap we keep reading (to let the pipe
@@ -1168,7 +1161,7 @@ class ScheduledAgentExecutor:
                 stderr=subprocess.STDOUT,
                 text=True,
                 bufsize=1,
-                **popen_kwargs,
+                start_new_session=True,  # for kill_tree()
             )
             reader = threading.Thread(
                 target=_drain, args=(proc.stdout,), daemon=True,
@@ -1193,13 +1186,7 @@ class ScheduledAgentExecutor:
                 if proc.poll() is None and time.monotonic() >= deadline:
                     # Genuinely past the deadline and still running → timed out.
                     timed_out = True
-                    try:
-                        if _POSIX:
-                            os.killpg(os.getpgid(proc.pid), 9)
-                        else:  # pragma: no cover - non-POSIX
-                            proc.kill()
-                    except (ProcessLookupError, PermissionError, OSError):  # pragma: no cover
-                        proc.kill()
+                    kill_tree(proc)
             proc.wait(timeout=5)
             reader.join(timeout=LAST_OUTPUT_SECONDS)
             code = 124 if timed_out else (proc.returncode if proc.returncode is not None else 0)

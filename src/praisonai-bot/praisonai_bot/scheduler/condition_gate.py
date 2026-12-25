@@ -33,7 +33,6 @@ import hashlib
 import http.client
 import ipaddress
 import logging
-import os
 import shlex
 import socket
 import ssl
@@ -45,14 +44,11 @@ from typing import Any
 from urllib import parse
 
 from praisonaiagents.scheduler.protocols import GateResult
+from praisonaiagents.utils.process import kill_tree
 
 from ._command_output import LAST_OUTPUT_SECONDS, read_output
 
 logger = logging.getLogger(__name__)
-
-# On POSIX, start the shell in its own session so a timeout can kill the whole
-# process group (shell + any children it spawned) rather than orphaning them.
-_POSIX = os.name == "posix"
 
 # Cap captured gate output so a chatty pre-run script cannot blow up the prompt.
 _MAX_CONTEXT_CHARS = 8000
@@ -202,17 +198,13 @@ class MonitorGate:
         return encoded.decode("utf-8", errors="ignore")
 
     def _run_command(self, command: str) -> tuple[str, str, int, bool, bool]:
-        popen_kwargs: dict = {}
-        if _POSIX:
-            popen_kwargs["start_new_session"] = True
-
         proc = subprocess.Popen(
             command,
             shell=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            **popen_kwargs,
+            start_new_session=True,  # for kill_tree()
         )
         stdout_chunks: list[str] = []
         stderr_chunks: list[str] = []
@@ -227,7 +219,7 @@ class MonitorGate:
                     retained += min(len(chunk), room)
                 if len(chunk) > room and stop_on_limit:
                     output_exceeded.set()
-                    self._kill_process(proc)
+                    kill_tree(proc)
                     break
 
         stdout_reader = threading.Thread(
@@ -250,7 +242,7 @@ class MonitorGate:
             proc.wait(timeout=self._timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
-            self._kill_process(proc)
+            kill_tree(proc)
             proc.wait(timeout=5)
         # A process that the command left behind may hold the output for longer.
         deadline = max(deadline, time.monotonic() + LAST_OUTPUT_SECONDS)
@@ -264,19 +256,6 @@ class MonitorGate:
             timed_out,
             output_exceeded.is_set(),
         )
-
-    @staticmethod
-    def _kill_process(proc: subprocess.Popen) -> None:
-        try:
-            if _POSIX:
-                os.killpg(os.getpgid(proc.pid), 9)
-            else:  # pragma: no cover - non-POSIX
-                proc.kill()
-        except (ProcessLookupError, PermissionError, OSError):
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
 
     def _fetch_url(self, url: str) -> str:
         from praisonaiagents.tools.url_safety import is_blocked_ip
@@ -425,10 +404,6 @@ class ShellConditionGate:
         # On POSIX, run the shell in a new session (its own process group) so a
         # timeout kills the whole group — otherwise ``subprocess.run`` only kills
         # the shell and leaves any children it spawned running as orphans.
-        popen_kwargs: dict = {}
-        if _POSIX:
-            popen_kwargs["start_new_session"] = True
-
         proc = None
         try:
             proc = subprocess.Popen(
@@ -437,7 +412,7 @@ class ShellConditionGate:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
-                **popen_kwargs,
+                start_new_session=True,  # for kill_tree()
             )
             stdout, stderr = proc.communicate(timeout=self._timeout)
             completed = subprocess.CompletedProcess(
@@ -447,13 +422,7 @@ class ShellConditionGate:
             # Kill the whole process group (POSIX) so children don't orphan,
             # then reap the shell to avoid a zombie.
             if proc is not None:
-                try:
-                    if _POSIX:
-                        os.killpg(os.getpgid(proc.pid), 9)
-                    else:  # pragma: no cover - non-POSIX
-                        proc.kill()
-                except (ProcessLookupError, PermissionError, OSError):  # pragma: no cover
-                    proc.kill()
+                kill_tree(proc)
                 try:
                     proc.wait(timeout=5)  # its output is not needed, and may stay open
                 except Exception:  # pragma: no cover - best-effort reap
