@@ -5228,6 +5228,18 @@ class WebSocketGateway:
                 session = self._sessions.get(session_id)
                 if session:
                     content = data.get("content", "")
+                    if data.get("attachments"):
+                        # No attachment store is wired (Issue #7100). Running the
+                        # turn without the files would lose them silently.
+                        request_id = data.get("request_id")
+                        await self._send_to_client(client_id, {
+                            "type": "error", "code": "attachments_unsupported",
+                            "message": "This gateway does not accept attachments. "
+                                       "Send the message again without them.",
+                            "session_id": session_id,
+                            **({"request_id": request_id} if isinstance(request_id, str) else {}),
+                        })
+                        return True
                     # Issue #5193: optional client-supplied request idempotency
                     # key. A client that queues a request while reconnecting and
                     # flushes it on reconnect resends the SAME ``request_id``; the
