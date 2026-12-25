@@ -1718,12 +1718,15 @@ class BotSessionManager:
         original = getattr(agent, "tools", None)
         if not original:
             return None
+        # A lone tool, such as ``tools=MCP(...)``, counts as a list of one.
+        tools = list(original) if isinstance(original, (list, tuple, set, frozenset)) else [original]
         try:
-            filtered = filter_tools(list(original))
+            filtered = filter_tools(tools)
         except Exception as e:  # pragma: no cover - defensive
             logger.warning("Tool policy could not scope agent tools: %s", e)
             return None
-        if len(filtered) == len(original):
+        # An MCP server that keeps some of its tools is replaced, not removed.
+        if len(filtered) == len(tools) and all(a is b for a, b in zip(filtered, tools)):
             return None
         try:
             agent.tools = filtered
@@ -1731,11 +1734,11 @@ class BotSessionManager:
             logger.warning("Tool policy could not assign scoped tools: %s", e)
             return None
 
-        removed = len(original) - len(filtered)
+        removed = len(tools) - len(filtered)
         logger.info(
             "Route tool policy scoped agent tools for inbound turn: "
             "%d -> %d (%d removed)",
-            len(original),
+            len(tools),
             len(filtered),
             removed,
         )
