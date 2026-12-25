@@ -14,6 +14,7 @@ import json
 import os
 import shlex
 import subprocess
+import threading
 import sys
 import tempfile
 from datetime import datetime
@@ -1048,24 +1049,40 @@ class TestCommandHooks:
                 tmp_path, command, how="timeout", sync=sync)
             assert self._running(grandchild)  # so the runner did not wait for it
             assert process.returncode is not None
+            assert process.stdin.transport.get_write_buffer_size() == 0  # no pipe waits for a reader
             assert "did not end" not in caplog.text
             assert "timed out" in results[0].error
         finally:
             (tmp_path / "release").touch()
 
     @pytest.mark.asyncio
-    async def test_command_hook_timeout_on_windows_ends_the_tree(self):
-        """Without process groups, the helper of the shell tool ends the tree."""
+    @pytest.mark.parametrize("error", [None, RuntimeError("access denied")])
+    async def test_command_hook_timeout_on_windows_ends_the_tree(self, error):
+        """Without process groups, the helper of the shell tool ends the tree.
+
+        It may block, so it runs outside the loop's thread, and an error in it
+        does not keep the pipes open.
+        """
         from praisonaiagents.hooks import runner as module
         from praisonaiagents.tools.shell_tools import ShellTools
 
         process = MagicMock(pid=4321, returncode=1)
+        threads = []
+
+        def end_tree(_):
+            threads.append(threading.current_thread())
+            if error:
+                raise error
+
         with patch.object(module, "os", MagicMock(wraps=os)) as fake_os, \
-             patch.object(ShellTools, "_kill_process_tree") as kill:
+             patch.object(ShellTools, "_kill_process_tree", side_effect=end_tree) as kill:
             fake_os.name = "nt"
+            fake_os.killpg = MagicMock()  # Windows has none
             await HookRunner._end_command(process)
         kill.assert_called_once_with(process)
         fake_os.killpg.assert_not_called()
+        assert threads and threads[0] is not threading.current_thread()
+        process._transport.close.assert_called_once_with()
 
     @pytest.mark.asyncio
     async def test_command_hook_starts_nothing_for_input_that_is_not_json(self):

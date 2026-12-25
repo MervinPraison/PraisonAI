@@ -406,23 +406,31 @@ class HookRunner:
     @staticmethod
     async def _end_command(process: asyncio.subprocess.Process) -> None:
         """End a command hook with all its children, without waiting for their output."""
-        if os.name == "nt":
-            from ..tools.shell_tools import ShellTools
-            ShellTools._kill_process_tree(process)
-        else:
-            try:
+        try:
+            if os.name == "nt":
+                from ..tools.shell_tools import ShellTools
+                # In a thread: ``taskkill`` can take seconds.
+                await asyncio.to_thread(ShellTools._kill_process_tree, process)
+            else:
                 os.killpg(process.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass  # nothing left in the group
-        # Not process.wait(): on Python 3.11 it returns only once the pipes
-        # are closed, and a child that left the group may still hold them.
-        for _ in range(500):
-            if process.returncode is not None:
-                break
-            await asyncio.sleep(0.01)
-        else:
-            logger.warning("Hook process %s did not end after it was killed", process.pid)
-        process._transport.close()  # our ends of the pipes
+        except (ProcessLookupError, PermissionError):
+            pass  # nothing left in the group
+        except Exception as e:  # must not replace the caller's cancellation or denial
+            logger.warning("Could not end all processes of hook process %s: %s", process.pid, e)
+        try:
+            # Not process.wait(): on Python 3.11 it returns only once the pipes
+            # are closed, and a child that left the group may still hold them.
+            for _ in range(500):
+                if process.returncode is not None:
+                    break
+                await asyncio.sleep(0.01)
+            else:
+                logger.warning("Hook process %s did not end after it was killed", process.pid)
+        finally:
+            stdin = process.stdin.transport
+            if stdin.get_write_buffer_size():
+                stdin.abort()  # close() would wait until a child reads the rest
+            process._transport.close()  # our ends of the pipes
 
     async def _execute_function_hook(
         self,
