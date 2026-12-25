@@ -1,8 +1,10 @@
 """``praisonai schedule start`` sends with the platform's credentials alone, no running bot."""
 
+import asyncio
 import io
 import json
 import sys
+import time
 from types import SimpleNamespace
 from urllib.error import HTTPError
 
@@ -13,6 +15,8 @@ pytest.importorskip("praisonai_bot.scheduler._standalone_sender")
 from praisonaiagents.scheduler import DeliveryTarget
 from praisonai.scheduler._delivery import SchedulerDelivery
 from praisonai.scheduler.agent_scheduler import AgentScheduler
+from praisonai.scheduler.async_agent_scheduler import AsyncAgentScheduler
+from praisonai.scheduler.daemon_manager import DaemonManager
 from praisonai_bot.bots import _idempotency, _registry
 from praisonai_bot.scheduler import _handoff, _standalone_sender
 
@@ -126,6 +130,45 @@ def test_a_restart_does_not_repeat_a_result_but_a_later_run_does(web):
     assert len(web.sent) == 2
     assert restarted.deliver("all good") is True
     assert len(web.sent) == 3
+
+
+def _run_job(scheduler_class, agent="Checker", task="Check the disks", **config):
+    """What one new scheduler process does: a run that answers "all good"."""
+    async def astart(task):
+        return "all good"
+
+    agent = SimpleNamespace(name=agent, start=lambda task: "all good", astart=astart)
+    scheduler = scheduler_class(agent, task, config=config, deliver="telegram:7")
+    ran = scheduler._execute_with_retry(1)
+    if scheduler_class is AsyncAgentScheduler:
+        asyncio.run(ran)
+    assert scheduler.get_stats_sync()["delivered_deliveries"] == 1
+
+
+@pytest.mark.parametrize("scheduler_class", [AgentScheduler, AsyncAgentScheduler])
+def test_two_jobs_with_the_same_answer_are_two_messages(web, monkeypatch, scheduler_class):
+    for name in ("one", "two"):  # as `schedule start one ...` and `schedule start two ...`
+        monkeypatch.setenv("PRAISONAI_SCHEDULER_NAME", name)
+        _run_job(scheduler_class)
+    assert len(web.sent) == 2
+    _run_job(scheduler_class)  # "two" again, after a restart
+    assert len(web.sent) == 2
+
+    monkeypatch.delenv("PRAISONAI_SCHEDULER_NAME")
+    jobs = [{}, {"agent": "Other"}, {"task": "Check the mail"}, {"agent_id": "a"}]
+    for job in jobs + jobs:  # each one is restarted once
+        _run_job(scheduler_class, **job)
+    assert len(web.sent) == 2 + len(jobs)
+
+
+def test_a_daemon_knows_the_name_of_its_job(tmp_path):
+    code = "import os; print(os.environ['PRAISONAI_SCHEDULER_NAME'])"
+    manager = DaemonManager(log_dir=tmp_path)
+    manager.start_daemon("disks", "Check the disks", "hourly", [sys.executable, "-c", code])
+    log, deadline = tmp_path / "disks.log", time.monotonic() + 30
+    while not log.read_text() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert log.read_text().strip() == "disks"
 
 
 def test_a_restart_knows_the_latest_of_many_equal_results(web, monkeypatch):

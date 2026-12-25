@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import Optional, Dict, List
 from datetime import datetime
 
+from ._delivery import JOB_NAME_ENV
+
 
 class DaemonManager:
     """Manages daemon processes for schedulers."""
@@ -78,7 +80,8 @@ class DaemonManager:
                 stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,
                 start_new_session=True,  # Detach from terminal
-                cwd=os.getcwd()
+                cwd=os.getcwd(),
+                env={**os.environ, JOB_NAME_ENV: name},
             )
         
         return proc.pid

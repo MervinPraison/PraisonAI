@@ -98,6 +98,19 @@ class StoreRegistry(PluginRegistry[Callable[..., Any]]):
             _register_builtin_state_stores(self)
 
 
+def _sqlite_path(url: Optional[str]) -> Optional[str]:
+    """Return the file path of a ``sqlite://`` URL; other values pass through.
+
+    ``sqlite3.connect`` takes a path, not a URL. Follows the usual convention:
+    ``sqlite:///data.db`` is relative, ``sqlite:////var/data.db`` is absolute
+    and ``sqlite://`` is in memory.
+    """
+    if not url or not url.lower().startswith("sqlite://"):
+        return url
+    path = url[len("sqlite://"):]
+    return path.removeprefix("/") or ":memory:"
+
+
 def _register_builtin_conversation_stores(registry: StoreRegistry):
     """Register built-in conversation stores with lazy imports."""
     
@@ -119,18 +132,18 @@ def _register_builtin_conversation_stores(registry: StoreRegistry):
     
     def _sqlite(url=None, path=None, **kwargs):
         from .conversation.sqlite import SQLiteConversationStore
-        return SQLiteConversationStore(path=url or path, **kwargs)
+        return SQLiteConversationStore(path=_sqlite_path(url) or path, **kwargs)
     
     def _sync_sqlite(url=None, path=None, **kwargs):
         from .conversation.sync_sqlite import SyncSQLiteConversationStore
-        resolved_path = url or path
+        resolved_path = _sqlite_path(url) or path
         if resolved_path is None:
             return SyncSQLiteConversationStore(**kwargs)
         return SyncSQLiteConversationStore(path=resolved_path, **kwargs)
     
     def _async_sqlite(url=None, path=None, **kwargs):
         from .conversation.async_sqlite import AsyncSQLiteConversationStore
-        return AsyncSQLiteConversationStore(path=url or path, **kwargs)
+        return AsyncSQLiteConversationStore(path=_sqlite_path(url) or path, **kwargs)
     
     def _json(url=None, path=None, **kwargs):
         from .conversation.json_store import JSONConversationStore
