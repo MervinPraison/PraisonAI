@@ -46,7 +46,7 @@ def _route(delivery: Any) -> Tuple[Optional[str], str]:
 
     from ..cli.commands.gateway import _fetch_gateway
     from ..gateway.server import WebSocketGateway, _ChannelBotOS
-    from ._standalone_sender import _resolve_chat_id
+    from ._standalone_sender import _with_home
 
     host = "localhost" if lock["host"] in ("0.0.0.0", "::", "::1") else lock["host"]
     _, health = _fetch_gateway(host, lock["port"], "/health")
@@ -62,12 +62,11 @@ def _route(delivery: Any) -> Tuple[Optional[str], str]:
     bot = _ChannelBotOS(channels).get_bot(head) if head else None
     if bot is None or not bot.running:
         return None, f"the gateway does not report channel {head!r} as running"
-    chat = delivery.channel_id
-    if not chat and "/" not in head:  # a platform's home chat may belong to another account
-        chat = _resolve_chat_id(delivery, head.lower(), f"{head.upper()}_HOME_CHANNEL")
-    if not chat:
+    if not delivery.channel_id and "/" not in head:  # a platform's home chat may belong to another account
+        delivery = _with_home(delivery, head.lower(), f"{head.upper()}_HOME_CHANNEL")
+    if not delivery.channel_id:
         return None, f"no chat id for channel {head!r}"
-    return ":".join(str(part) for part in (head, chat, delivery.thread_id) if part), ""
+    return ":".join(str(part) for part in (head, delivery.channel_id, delivery.thread_id) if part), ""
 
 
 def run_key(job: Any) -> Optional[str]:

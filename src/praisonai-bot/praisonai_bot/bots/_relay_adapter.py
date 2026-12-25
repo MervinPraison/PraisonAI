@@ -106,7 +106,7 @@ class RelayAdapter:
             from ._session import build_session_manager
 
             config = self._config or BotConfig(token="")
-            self._session = build_session_manager(config, self._platform)
+            self._session = build_session_manager(config, self._platform, relayed=True)
         return self._session
 
     async def start(self) -> None:

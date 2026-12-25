@@ -31,11 +31,45 @@ from .models import (
     ContextLedger, BudgetAllocation, OptimizerStrategy, OptimizationResult,
     ContextConfig as ManagerConfig  # Deprecated alias for backward compatibility
 )
-from .tokens import estimate_tokens_heuristic, estimate_messages_tokens, estimate_message_tokens
+from .tokens import (
+    ASCII_TOKENS_PER_CHAR, MESSAGE_ARRAY_OVERHEAD,
+    estimate_tokens_heuristic, estimate_messages_tokens, estimate_message_tokens,
+)
 from .budgeter import ContextBudgeter
 from .ledger import ContextLedgerManager, MultiAgentLedger
 from .optimizer import get_optimizer, _skip_leading_tool_messages
 from .monitor import ContextMonitor, MultiAgentMonitor
+
+
+def _fit_user_message(msg: Dict[str, Any], budget: int) -> Optional[Dict[str, Any]]:
+    """Keep both ends of each long text, including the marker and metadata in the estimate."""
+    content = msg["content"]
+
+    def cut(text: str, keep: int) -> str:
+        marker = f"\n...[{len(text):,} chars, showing first/last portions]...\n"
+        if len(text) <= keep + len(marker):
+            return text
+        tail = max(1, min(keep // 10, 100))
+        return text[:keep - tail] + marker + text[-tail:]
+
+    # Grow the head and tail without overlap. Each extra character can only
+    # increase the heuristic cost, even when the prompt mixes scripts.
+    low, high = 2, int(budget / ASCII_TOKENS_PER_CHAR)
+    best = None
+    while low <= high:
+        keep = (low + high) // 2
+        candidate = {**msg, "content": cut(content, keep) if isinstance(content, str) else [
+            {**part, "text": cut(part["text"], keep)}
+            if isinstance(part, dict) and isinstance(part.get("text"), str) else part
+            for part in content
+        ]}
+        if estimate_message_tokens(candidate) <= budget:
+            best = candidate
+            low = keep + 1
+        else:
+            high = keep - 1
+    return best
+
 
 class SessionDeduplicationCache:
     """
@@ -913,7 +947,8 @@ class ContextManager:
         
         # Keep system messages (they're usually small)
         result = list(system_msgs)
-        system_tokens = estimate_messages_tokens(system_msgs)
+        # A nonempty list pays the array overhead even without a system prompt.
+        system_tokens = estimate_messages_tokens(system_msgs) if system_msgs else MESSAGE_ARRAY_OVERHEAD
         remaining_budget = target_tokens - system_tokens
         
         if remaining_budget <= 0:
@@ -942,17 +977,14 @@ class ContextManager:
                 kept_latest_user |= msg is latest_user
             else:
                 # Try to fit a truncated version
-                if msg.get("role") == "user" and isinstance(msg.get("content"), str):
+                if msg.get("role") == "user" and isinstance(msg.get("content"), (str, list)):
                     # Keep user messages but truncate content
                     available = remaining_budget - tokens_used
                     if available > 50:
-                        truncated_msg = msg.copy()
-                        max_chars = available * 4  # ~4 chars per token
-                        content = msg["content"]
-                        tail_size = min(max_chars // 10, 100)
-                        truncated_msg["content"] = f"{content[:max_chars - tail_size]}\n...[{len(content):,} chars, showing first/last portions]...\n{content[-tail_size:] if tail_size > 0 else ''}"
-                        kept_msgs.insert(0, truncated_msg)
-                        kept_latest_user |= msg is latest_user
+                        truncated_msg = _fit_user_message(msg, available)
+                        if truncated_msg is not None:
+                            kept_msgs.insert(0, truncated_msg)
+                            kept_latest_user |= msg is latest_user
                 break
         
         # Keep the current request if the system prompt or a recent tool turn

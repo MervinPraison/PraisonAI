@@ -15,6 +15,10 @@ from .context import DefaultContextBuilder, build_context, search_knowledge
 
 logger = get_logger(__name__)
 
+# Named options of retrieve() and of a store's search(): never sent to the model
+_SEARCH_ONLY_OPTIONS = ("top_k", "limit", "hybrid", "rerank", "filters", "visible_to")
+
+
 class DefaultCitationFormatter:
     """
     Default implementation of CitationFormatterProtocol.
@@ -552,7 +556,7 @@ class RAG:
             run_id=run_id,
             **kwargs,
         )
-        for option in ("top_k", "rerank"):  # for the search, not for the model
+        for option in _SEARCH_ONLY_OPTIONS:
             kwargs.pop(option, None)
         
         # 3. Build context
@@ -616,7 +620,7 @@ class RAG:
             run_id=run_id,
             **kwargs,
         )
-        for option in ("top_k", "rerank"):  # for the search, not for the model
+        for option in _SEARCH_ONLY_OPTIONS:
             kwargs.pop(option, None)
         
         # 3. Build context
