@@ -154,11 +154,7 @@ impl Default for Provider {
 
 impl std::fmt::Display for Provider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::OpenAI => write!(f, "openai"),
-            Self::Gemini => write!(f, "gemini"),
-            Self::LiteLLM => write!(f, "litellm"),
-        }
+        self.serialize(f)
     }
 }
 

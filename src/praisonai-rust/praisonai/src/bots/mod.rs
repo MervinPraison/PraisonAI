@@ -56,22 +56,7 @@ impl Default for MessageType {
 
 impl std::fmt::Display for MessageType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let s = match self {
-            Self::Text => "text",
-            Self::Image => "image",
-            Self::Audio => "audio",
-            Self::Video => "video",
-            Self::File => "file",
-            Self::Location => "location",
-            Self::Sticker => "sticker",
-            Self::Command => "command",
-            Self::Callback => "callback",
-            Self::Reaction => "reaction",
-            Self::Reply => "reply",
-            Self::Edit => "edit",
-            Self::Delete => "delete",
-        };
-        write!(f, "{}", s)
+        self.serialize(f)
     }
 }
 

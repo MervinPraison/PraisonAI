@@ -132,16 +132,7 @@ pub enum DisplayType {
 
 impl std::fmt::Display for DisplayType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            DisplayType::Interaction => write!(f, "interaction"),
-            DisplayType::SelfReflection => write!(f, "self_reflection"),
-            DisplayType::ToolCall => write!(f, "tool_call"),
-            DisplayType::Error => write!(f, "error"),
-            DisplayType::Generating => write!(f, "generating"),
-            DisplayType::Instruction => write!(f, "instruction"),
-            DisplayType::Reasoning => write!(f, "reasoning"),
-            DisplayType::Working => write!(f, "working"),
-        }
+        self.serialize(f)
     }
 }
 

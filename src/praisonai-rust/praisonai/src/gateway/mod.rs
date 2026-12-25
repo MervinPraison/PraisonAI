@@ -67,24 +67,7 @@ impl Default for EventType {
 
 impl std::fmt::Display for EventType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let s = match self {
-            Self::Connect => "connect",
-            Self::Disconnect => "disconnect",
-            Self::Reconnect => "reconnect",
-            Self::SessionStart => "session_start",
-            Self::SessionEnd => "session_end",
-            Self::SessionUpdate => "session_update",
-            Self::AgentRegister => "agent_register",
-            Self::AgentUnregister => "agent_unregister",
-            Self::AgentStatus => "agent_status",
-            Self::Message => "message",
-            Self::MessageAck => "message_ack",
-            Self::Typing => "typing",
-            Self::Health => "health",
-            Self::Error => "error",
-            Self::Broadcast => "broadcast",
-        };
-        write!(f, "{}", s)
+        self.serialize(f)
     }
 }
 

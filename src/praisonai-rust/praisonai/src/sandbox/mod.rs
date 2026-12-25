@@ -44,15 +44,7 @@ impl Default for SandboxStatus {
 
 impl std::fmt::Display for SandboxStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let s = match self {
-            Self::Pending => "pending",
-            Self::Running => "running",
-            Self::Completed => "completed",
-            Self::Failed => "failed",
-            Self::Timeout => "timeout",
-            Self::Killed => "killed",
-        };
-        write!(f, "{}", s)
+        self.serialize(f)
     }
 }
 
