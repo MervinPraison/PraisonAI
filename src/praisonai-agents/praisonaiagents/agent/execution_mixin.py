@@ -361,7 +361,7 @@ class ExecutionMixin:
         return result
 
     async def _aexecute_run_prompt(self, prompt, **kwargs):
-        if self.auto_save:
+        if getattr(self, "auto_save", None):
             return await self._aexecute_and_save(prompt, **kwargs)
         return await self._aexecute_prompt(prompt, **kwargs)
 
