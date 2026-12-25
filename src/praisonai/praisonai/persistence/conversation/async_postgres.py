@@ -148,7 +148,16 @@ class AsyncPostgresConversationStore(AsyncConversationStore):
                 (f"idx_{sessions_table}_updated", f"{sessions_table}(updated_at DESC)"),
                 (f"idx_{messages_table}_session_created", f"{messages_table}(session_id, created_at)"),
             ):
-                await conn.execute(f"CREATE INDEX IF NOT EXISTS {index} ON {target}")
+                try:
+                    await conn.execute(f"CREATE INDEX IF NOT EXISTS {index} ON {target}")
+                except Exception as e:
+                    # Another process that starts at the same moment may win the
+                    # race for the name (unique_violation, duplicate_table).
+                    if getattr(e, "sqlstate", None) in ("23505", "42P07"):
+                        continue
+                    # An index only adds speed, so the store works without it.
+                    logger.warning("Index %s was not created: %s", index, e)
+                    break
     
     async def create_session(self, session: ConversationSession) -> ConversationSession:
         """Create a new session asynchronously."""

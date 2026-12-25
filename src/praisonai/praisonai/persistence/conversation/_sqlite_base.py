@@ -91,10 +91,6 @@ class _SQLiteConversationStoreBase(ConversationStore):
             CREATE INDEX IF NOT EXISTS idx_{self.table_prefix}sessions_agent
             ON {self.sessions_table}(agent_id)
         """)
-        cur.execute(f"""
-            CREATE INDEX IF NOT EXISTS idx_{self.table_prefix}sessions_updated
-            ON {self.sessions_table}(updated_at DESC)
-        """)
 
         cur.execute(f"""
             CREATE TABLE IF NOT EXISTS {self.messages_table} (
@@ -120,6 +116,16 @@ class _SQLiteConversationStoreBase(ConversationStore):
 
         cur.execute("PRAGMA foreign_keys = ON")
         conn.commit()
+
+        # Databases from before this index get it here. It only adds speed, so
+        # a read-only or busy file still opens without it.
+        try:
+            cur.execute(f"""
+                CREATE INDEX IF NOT EXISTS idx_{self.table_prefix}sessions_updated
+                ON {self.sessions_table}(updated_at DESC)
+            """)
+        except sqlite3.OperationalError as e:
+            logger.info("No updated_at index on %s: %s", self.sessions_table, e)
         logger.info(f"SQLite tables created: {self.sessions_table}, {self.messages_table}")
 
     # -------------------------------------------------------------------------

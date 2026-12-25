@@ -88,3 +88,74 @@ def test_postgres_schema_has_the_indexes():
         "praison_sessions(updated_at DESC)",
         "praison_sessions(user_id)",
     ]
+
+
+OLD_TABLES = """
+    CREATE TABLE praison_sessions (session_id TEXT PRIMARY KEY, user_id TEXT, agent_id TEXT,
+        name TEXT, state TEXT, metadata TEXT, created_at REAL, updated_at REAL);
+    CREATE TABLE praison_messages (id TEXT PRIMARY KEY, session_id TEXT, role TEXT, content TEXT,
+        tool_calls TEXT, tool_call_id TEXT, metadata TEXT, created_at REAL);
+    CREATE INDEX idx_praison_messages_session ON praison_messages(session_id);
+"""
+OLD_SYNC_INDEXES = """
+    CREATE INDEX idx_praison_sessions_user ON praison_sessions(user_id);
+    CREATE INDEX idx_praison_sessions_agent ON praison_sessions(agent_id);
+    CREATE INDEX idx_praison_messages_created ON praison_messages(session_id, created_at);
+"""
+
+
+def test_a_read_only_older_sqlite_database_still_opens(tmp_path):
+    from praisonai.persistence.conversation.sync_sqlite import SyncSQLiteConversationStore
+
+    path = str(tmp_path / "chat.db")
+    with sqlite3.connect(path) as conn:
+        conn.executescript(OLD_TABLES + OLD_SYNC_INDEXES)
+    conn.execute("PRAGMA query_only = ON")
+    SyncSQLiteConversationStore(path=path)._create_tables(conn)
+    names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
+    conn.close()
+    assert "idx_praison_sessions_updated" not in names
+
+
+def test_a_read_only_older_async_sqlite_database_still_opens(tmp_path):
+    aiosqlite = pytest.importorskip("aiosqlite")
+    from praisonai.persistence.conversation.async_sqlite import AsyncSQLiteConversationStore
+
+    path = str(tmp_path / "chat.db")
+    with sqlite3.connect(path) as conn:
+        conn.executescript(OLD_TABLES)
+    conn.close()
+
+    async def go():
+        store = AsyncSQLiteConversationStore(path=path)
+        store._conn = await aiosqlite.connect(path)
+        try:
+            await store._conn.execute("PRAGMA query_only = ON")
+            await store._create_tables()
+        finally:
+            await store._conn.close()
+
+    asyncio.run(go())
+
+
+class _PgError(Exception):
+    def __init__(self, sqlstate):
+        super().__init__(sqlstate)
+        self.sqlstate = sqlstate
+
+
+@pytest.mark.parametrize("sqlstate, tried", [
+    ("23505", 4),  # another process created the same index at the same moment
+    ("57014", 1),  # statement timeout on a large table: do not try the others too
+])
+def test_postgres_opens_when_an_index_cannot_be_built(sqlstate, tried):
+    class Pool(_FakePool):
+        async def execute(self, sql):
+            await super().execute(sql)
+            if "CREATE INDEX" in sql and "messages(session_id)" not in sql:
+                raise _PgError(sqlstate)
+
+    store = AsyncPostgresConversationStore()
+    store._pool = Pool()
+    asyncio.run(store._create_tables())
+    assert sum("CREATE INDEX" in s for s in store._pool.statements) == 1 + tried
