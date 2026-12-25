@@ -3,6 +3,7 @@ import tempfile
 import logging
 from praisonaiagents._logging import get_logger
 from datetime import datetime
+from ..errors import PraisonAIError
 from .chunking import Chunking, normalize_chunker_type
 from functools import cached_property
 
@@ -63,7 +64,7 @@ DOCUMENT_EXTENSIONS = {
 SUPPORTED_EXTENSIONS = sum(DOCUMENT_EXTENSIONS.values(), ())
 
 
-class EmptySourceError(ValueError):
+class EmptySourceError(ValueError, PraisonAIError):
     """A source was read, but there is no text in it."""
 
 

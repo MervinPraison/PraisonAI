@@ -40,6 +40,9 @@ class MongoDBKnowledgeAdapter:
         })
     """
     
+    # Rows that vector search cannot find because their embedding failed
+    unembedded = 0
+
     def __init__(self, config: Dict[str, Any], verbose: int = 0, **kwargs):
         """
         Initialize MongoDB knowledge adapter.
@@ -188,10 +191,11 @@ class MongoDBKnowledgeAdapter:
                     embedding = response.data[0].embedding
                 except Exception as e:
                     logger.warning(f"Failed to generate embedding: {e}")
-                    if self.use_vector_search and self._is_atlas_connection():
-                        # Vector search cannot find this row. Without the hash the
-                        # next start stores its source again (knowledge/indexing.py).
-                        metadata = {k: v for k, v in (metadata or {}).items() if k != "source_hash"}
+            if embedding is None and self.use_vector_search and self._is_atlas_connection():
+                # Vector search cannot find this row. Without the hash the
+                # next start stores its source again (knowledge/indexing.py).
+                metadata = {k: v for k, v in (metadata or {}).items() if k != "source_hash"}
+                self.unembedded += 1
             
             # Prepare document
             document = {

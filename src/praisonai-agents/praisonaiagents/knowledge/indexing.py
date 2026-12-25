@@ -601,12 +601,16 @@ def _index_one(knowledge: Any, source: str, scope: Dict[str, Any], stored: Dict[
     stored[source_id] = None
     # Old entries stay readable until the new ones are stored. mem0 may instead
     # merge new text into an old entry, so there they have to go first. So does what
-    # a cut-short run left: two such halves would count as a whole.
-    merges = getattr(getattr(knowledge, "memory", None), "merges_entries", False)
+    # a cut-short run left (two such halves would count as a whole) and what has no
+    # hash because its embedding failed.
+    store = getattr(knowledge, "memory", None)
+    merges = getattr(store, "merges_entries", False)
+    unembedded = getattr(store, "unembedded", 0)
     first, later = [], []
     for e in entries:
-        cut_short = not is_cloud and e.metadata.get("source_hash") == source_hash
-        (first if merges or cut_short else later).append(e)
+        entry_hash = e.metadata.get("source_hash")
+        incomplete = entry_hash is None or (not is_cloud and entry_hash == source_hash)
+        (first if merges or incomplete else later).append(e)
     if not _delete_entries(knowledge, first):
         raise RuntimeError(f"Could not remove outdated entries of {source_id}; trying again on the next start")
     entries = later
@@ -622,6 +626,7 @@ def _index_one(knowledge: Any, source: str, scope: Dict[str, Any], stored: Dict[
         # A native backend's panic must not end the process (issue #4376).
         raise RuntimeError(f"Knowledge indexing backend crashed on {source}") from e
     failed = result.get("failed_chunks") if isinstance(result, dict) else not getattr(result, "success", True)
+    failed = failed or getattr(store, "unembedded", 0) != unembedded
     if result and not failed:
         _delete_entries(knowledge, entries)
     elif entries:

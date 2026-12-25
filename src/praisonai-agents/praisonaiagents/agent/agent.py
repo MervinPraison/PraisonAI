@@ -5668,6 +5668,7 @@ Summary:"""
                 knowledge_config = self._retrieval_config.to_knowledge_config()
             
             self.knowledge = Knowledge(knowledge_config)
+            self._rag_instance = None  # An earlier attempt's RAG reads the store of that attempt
             
             # Reads keep using the scope the sources were stored under, even if
             # user_id is assigned later (AgentTeam and the gateway do that).
@@ -5713,8 +5714,8 @@ Summary:"""
         if not self._knowledge_sources and self.knowledge is None:
             return None
         
+        self._ensure_knowledge_processed()  # Tries again when the store could not be listed
         if self._rag_instance is None:
-            self._ensure_knowledge_processed()
             if self.knowledge:
                 try:
                     from praisonaiagents.rag import RAG, RAGConfig
@@ -5842,12 +5843,13 @@ Summary:"""
         if not self._knowledge_sources and self.knowledge is None:
             raise ValueError("No knowledge configured. Add knowledge=[] to Agent init.")
         
-        if not self.rag:
+        rag = self.rag
+        if not rag:
             raise ImportError("RAG module not available. Install with: pip install 'praisonaiagents[rag]'")
         
         kwargs = _knowledge_call(self, kwargs)
         
-        return self.rag.retrieve(query, **kwargs)
+        return rag.retrieve(query, **kwargs)
     
     def query(self, question: str, **kwargs) -> "RAGResult":
         """
@@ -5877,12 +5879,13 @@ Summary:"""
         if not self._knowledge_sources and self.knowledge is None:
             raise ValueError("No knowledge configured. Add knowledge=[] to Agent init.")
         
-        if not self.rag:
+        rag = self.rag
+        if not rag:
             raise ImportError("RAG module not available. Install with: pip install 'praisonaiagents[rag]'")
         
         kwargs = _knowledge_call(self, kwargs)
         
-        return self.rag.query(question, **kwargs)
+        return rag.query(question, **kwargs)
     
     def rag_query(self, question: str, **kwargs) -> "RAGResult":
         """
@@ -5911,13 +5914,14 @@ Summary:"""
         if not self._knowledge_sources:
             raise ValueError("No knowledge sources configured. Add knowledge=[] to Agent init.")
         
-        if not self.rag:
+        rag = self.rag
+        if not rag:
             raise ImportError("RAG module not available. Install with: pip install 'praisonaiagents[rag]'")
         
         # Pass agent context
         kwargs = _knowledge_call(self, kwargs)
         
-        return self.rag.query(question, **kwargs)
+        return rag.query(question, **kwargs)
     
     def chat_with_context(
         self,

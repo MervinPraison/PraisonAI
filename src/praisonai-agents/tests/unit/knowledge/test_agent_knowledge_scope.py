@@ -1,6 +1,8 @@
 """Regression tests for Agent knowledge scoping and restart deduplication (#7816 Gap 1)."""
 
+import itertools
 import sqlite3
+from types import SimpleNamespace
 
 import pytest
 
@@ -11,6 +13,16 @@ from praisonaiagents.knowledge import Knowledge
 
 def _sqlite_config(tmp_path, name="kb.db"):
     return {"vector_store": {"provider": "sqlite", "config": {"db_path": str(tmp_path / name)}}}
+
+
+@pytest.fixture(autouse=True)
+def _own_praisonai_home(monkeypatch, tmp_path):
+    """Defaults in the developer's own config must not reach the agents built here."""
+    from praisonaiagents.config.loader import clear_config_cache
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    clear_config_cache()
+    yield
+    clear_config_cache()
 
 
 def _row_count(db_path):
@@ -530,6 +542,28 @@ def test_failed_listing_does_not_store_the_sources_twice(db_path, tmp_path, monk
     assert _row_count(db_path) == 1
 
 
+@pytest.mark.parametrize("call", ["retrieve", "query", "rag_query"])
+def test_public_retrieval_indexes_once_the_store_can_list_again(db_path, monkeypatch, call):
+    from praisonaiagents.knowledge.adapters.factories import SQLiteKnowledgeAdapter
+    from praisonaiagents.rag import RAG
+    monkeypatch.setattr(RAG, "query", RAG.retrieve)  # no LLM call
+    listings = []
+
+    def locked(self, **kwargs):
+        listings.append(kwargs)
+        raise sqlite3.OperationalError("database is locked")
+
+    agent = _agent(db_path, ["The office opens at nine."])
+    with monkeypatch.context() as m:
+        m.setattr(SQLiteKnowledgeAdapter, "get_all", locked)
+        for _ in range(2):
+            assert getattr(agent, call)("office").context == ""
+    assert len(listings) == 2  # one attempt for each call
+    assert "nine" in getattr(agent, call)("office").context
+    assert agent.rag.knowledge is agent.knowledge
+    assert _row_count(db_path) == 1
+
+
 @pytest.mark.parametrize("backend", ["chroma", "mongodb", "mem0"])
 def test_a_store_reports_that_it_could_not_list_its_entries(backend):
     from praisonaiagents.knowledge.adapters.factories import ChromaKnowledgeAdapter
@@ -593,31 +627,86 @@ def test_embedding_model_from_the_environment_counts_as_a_setting(db_path, monke
     assert _row_count(db_path) == 1
 
 
-def test_mongodb_entry_without_an_embedding_is_not_marked_as_stored():
-    """Atlas cannot find it by vector, so the next start has to store it again."""
-    from types import SimpleNamespace
+class _MongoRows:
+    """Stand-in for a MongoDB collection."""
+
+    def __init__(self):
+        self.rows, self.ids = {}, itertools.count()
+
+    def insert_one(self, row):
+        key = str(next(self.ids))
+        self.rows[key] = {**row, "_id": key}
+        return SimpleNamespace(inserted_id=key)
+
+    def find(self, scope):
+        found = [r for r in self.rows.values() if all(r.get(k) == v for k, v in scope.items())]
+        return SimpleNamespace(limit=lambda n: found[:n])
+
+
+def _embedding(**kwargs):
+    return SimpleNamespace(data=[SimpleNamespace(embedding=[1.0])])
+
+
+def _embedding_down(**kwargs):
+    raise RuntimeError("embedding service down")
+
+
+@pytest.fixture
+def mongo():
+    """Returns a function that indexes a file as a new process would, and lists what is stored."""
     from praisonaiagents.knowledge.adapters.mongodb_adapter import MongoDBKnowledgeAdapter
+    from praisonaiagents.knowledge.indexing import index_source, stored_entries
+    collection = _MongoRows()
 
-    def embedding(**kwargs):
-        if not online:
-            raise RuntimeError("embedding service down")
-        return SimpleNamespace(data=[SimpleNamespace(embedding=[1.0])])
+    def start(source, embedding, atlas=True):
+        adapter = MongoDBKnowledgeAdapter.__new__(MongoDBKnowledgeAdapter)
+        adapter.connection_string = "mongodb+srv://host" if atlas else "mongodb://host"
+        adapter.use_vector_search, adapter.embedding_model_name = True, "m"
+        adapter.embedding_model = embedding and SimpleNamespace(embedding=embedding)
+        adapter.collection = collection
+        adapter.delete = lambda key: collection.rows.pop(key, None) is not None
+        knowledge, scope = Knowledge(), {"user_id": "u", "agent_id": "a"}
+        knowledge.__dict__["memory"] = adapter
+        index_source(knowledge, str(source), scope, stored_entries(knowledge, scope))
+        return sorted((r["content"], r["embedding"] is not None) for r in collection.rows.values())
 
-    rows = []
-    adapter = MongoDBKnowledgeAdapter.__new__(MongoDBKnowledgeAdapter)
-    adapter.connection_string, adapter.use_vector_search = "mongodb+srv://host", True
-    adapter.embedding_model, adapter.embedding_model_name = SimpleNamespace(embedding=embedding), "m"
-    adapter.collection = SimpleNamespace(
-        insert_one=lambda row: rows.append(row) or SimpleNamespace(inserted_id=len(rows)))
-    metadata = {"knowledge_source": "/a.md", "source_hash": "h"}
-    for online in (False, True):
-        adapter.add("text", metadata=metadata, user_id="u")
-    assert [row["metadata"] for row in rows] == [{"knowledge_source": "/a.md"}, metadata]
+    return start
+
+
+# None: the embedding library itself could not be loaded.
+@pytest.mark.parametrize("broken", [_embedding_down, None])
+def test_atlas_entry_without_an_embedding_is_stored_again(mongo, tmp_path, broken):
+    """Text search finds it meanwhile, vector search does not."""
+    doc = tmp_path / "guide.md"
+    doc.write_text("The refund window is 30 days.")
+    for _ in range(2):
+        assert mongo(doc, broken) == [("The refund window is 30 days.", False)]
+    for embedding in (_embedding, broken):  # complete now, so not touched again
+        assert mongo(doc, embedding) == [("The refund window is 30 days.", True)]
+
+
+@pytest.mark.parametrize("broken", [_embedding_down, None])
+def test_atlas_keeps_the_old_vectors_until_the_new_text_has_its_own(mongo, tmp_path, broken):
+    doc = tmp_path / "guide.md"
+    doc.write_text("The refund window is 30 days.")
+    mongo(doc, _embedding)
+    doc.write_text("The refund window is 14 days.")
+    for _ in range(2):
+        assert mongo(doc, broken) == [
+            ("The refund window is 14 days.", False), ("The refund window is 30 days.", True)]
+    assert mongo(doc, _embedding) == [("The refund window is 14 days.", True)]
+
+
+def test_mongodb_without_vector_search_needs_no_embedding(mongo, tmp_path):
+    doc = tmp_path / "guide.md"
+    for text in ("The refund window is 30 days.", "The refund window is 14 days."):
+        doc.write_text(text)
+        assert mongo(doc, None, atlas=False) == [(text, False)]
+    assert mongo(doc, _embedding, atlas=False) == [(text, False)]  # complete as it was
 
 
 def test_store_that_merges_entries_is_cleared_before_an_update():
     """mem0 can put new text in an old entry, which must not be deleted afterwards."""
-    from types import SimpleNamespace
     from praisonaiagents.knowledge.adapters.mem0_adapter import Mem0Adapter
     from praisonaiagents.knowledge.indexing import _source_id, index_source
 
