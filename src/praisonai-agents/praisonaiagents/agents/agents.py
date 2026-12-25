@@ -1828,6 +1828,8 @@ class AgentTeam(SpawnAnnounceProtocol):
                 f"Task {task_id} was rejected by a reviewer after "
                 f"{_task_retry_limit(self, task)} retries. Last reason: {reason}"
             )
+        # Reported in task_errors if this was the last attempt; the next one clears it.
+        task._last_error = RuntimeError(f"Task output was rejected by a reviewer: {reason}")
         task.retry_count += 1
         task.status = "in progress"
         return task_output, True
@@ -1890,6 +1892,8 @@ class AgentTeam(SpawnAnnounceProtocol):
                 f"Task failed {failure} after {task.retry_count} retries. Last error: {error}"
             ) from processing_error
 
+        # Reported in task_errors if this was the last attempt; the next one clears it.
+        task._last_error = RuntimeError(f"Task guardrail validation failed: {error}")
         task.retry_count += 1
         task.status = "in progress"
         logger.warning("Task %s: Guardrail validation failed (retry %s): %s", task_id, task.retry_count, error)

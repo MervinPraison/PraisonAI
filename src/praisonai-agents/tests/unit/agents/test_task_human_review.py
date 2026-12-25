@@ -10,6 +10,7 @@ import pytest
 
 from praisonaiagents import Agent, AgentTeam, Task
 from praisonaiagents.approval import ApprovalDecision, get_approval_registry
+from praisonaiagents.model_harness import ScriptedModel
 
 
 class _Backend:
@@ -181,3 +182,27 @@ def test_only_human_approved_output_reaches_later_tasks(monkeypatch, tmp_path, a
 
     assert len(backend.requests) == 1
     assert observed == (["candidate"] if approved else [None])
+
+
+@pytest.mark.parametrize("async_execution", [False, True])
+@pytest.mark.parametrize("max_retries", [1, 2])
+def test_exhausted_review_reports_the_reason_in_task_errors(monkeypatch, tmp_path, async_execution, max_retries):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "praisonai"))
+    monkeypatch.chdir(tmp_path)
+    backend = _Backend(False, "needs a citation")
+    get_approval_registry().set_backend(backend)
+    model = ScriptedModel(["DRAFT-TEXT"] * max_retries)
+    agent = Agent(name="writer", instructions="Write", llm=model, output="silent")
+    task = Task(
+        description="Write a draft", agent=agent, human_input=True,
+        max_retries=max_retries, async_execution=async_execution,
+    )
+    team = AgentTeam(agents=[agent], tasks=[task], output="silent")
+
+    result = asyncio.run(team.astart()) if async_execution else team.start()
+
+    assert len(model.requests) == len(backend.requests) == max_retries
+    assert result["task_status"] == {task.id: "failed"}
+    assert "needs a citation" in result["task_errors"][task.id]
+    assert "DRAFT-TEXT" not in result["task_errors"][task.id]
