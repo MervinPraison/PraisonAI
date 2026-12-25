@@ -2626,16 +2626,15 @@ class AgentFlow:
                         
                 except Exception as e:
                     step_error = e
-                    output = f"Error: {e}"
-                    
+                    output = None  # the error text is no output for the next step
+
                     # Gap 3b fix: Check if error is retryable and implement exponential backoff
                     is_retryable = getattr(e, 'is_retryable', not isinstance(e, InterruptedError))  # Default to retryable
                     if not is_retryable:
                         # Non-retryable error - break out of retry loop immediately
                         if verbose:
                             print(f"❌ {step.name} failed with non-retryable error: {redact_outbound(str(e))}")
-                        if isinstance(e, InterruptedError):
-                            self._notify_step_error(step, e)
+                        self._notify_step_error(step, e)
                         break
                     
                     retry_count += 1
@@ -2689,8 +2688,8 @@ class AgentFlow:
             # Honor the step's on_error flow-control setting. When a step
             # exhausts its retries (error or unresolved guardrail) and
             # on_error == "stop" (the Task default), abort the workflow and mark
-            # it failed instead of feeding the error string forward into the next
-            # step and falsely reporting overall success.
+            # it failed instead of running the next step without this one's output
+            # and falsely reporting overall success.
             if step_failed and getattr(step, 'on_error', 'stop') == 'stop':
                 self.status = "failed"
                 results.append({
@@ -2773,8 +2772,10 @@ class AgentFlow:
                     logger.warning("Could not cache workflow step '%s'", step.name)
             
             if verbose:
-                shown = redact_outbound(str(output)) if step_failed else str(output)
-                print(f"✅ {step.name}: {shown}")
+                if step_failed:
+                    print(f"⚠️ {step.name} failed: {redact_outbound(str(failure_reason))}")
+                else:
+                    print(f"✅ {step.name}: {output}")
             
             # Handle early stop
             if stop:
@@ -2787,7 +2788,9 @@ class AgentFlow:
             all_variables[var_name] = output
             
             # Validate output and warn about issues
-            if output is None:
+            if step_error:
+                pass  # reported above; there is no output to look at
+            elif output is None:
                 logger.warning(f"⚠️  Step '{step.name}': Output is None. Agent may not have returned expected format.")
                 if verbose:
                     print(f"⚠️  WARNING: Step '{step.name}' output is None!")
@@ -3164,8 +3167,9 @@ Respond with JSON: {{"approved": true/false, "reason": "Brief explanation"}}
                 
                 step_result = {
                     "step": step_name,
-                    "output": f"Error: {error_msg}",
-                    "status": "failed"
+                    "output": None,
+                    "status": "failed",
+                    "error": error_msg,
                 }
                 results.append(step_result)
                 
@@ -3892,7 +3896,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
             if isinstance(all_variables, _WriteTrackingDict):
                 all_variables.failed = True
             error_text = str(step_error) or type(step_error).__name__
-            if produced_nothing:
+            if produced_nothing or (output is None and var_name in all_variables):
                 # As at the top level; an earlier item's value must not remain.
                 all_variables[var_name] = None
             if hasattr(normalized, 'status'):
@@ -4003,6 +4007,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                 output = run_body(validation_feedback)
             except Exception as e:
                 step_error = e
+                output = None  # not the answer that a guardrail refused earlier
                 is_retryable = getattr(e, 'is_retryable', not isinstance(e, InterruptedError))
                 if not is_retryable:
                     break
@@ -4264,6 +4269,22 @@ CONCISE SUMMARY:"""
             return [n for i, child in enumerate(children) for n in self._output_names(child, i)]
         task = self._normalize_single_step(step, index)
         return [task.output_variable or f"{task.name}_output"]
+
+    def _failed_outputs(self) -> List[str]:
+        """Output variables of failed steps, those of an including flow too."""
+        return getattr(self, "_parent_failed_outputs", []) + self._failed_output_names(self.steps)
+
+    def _failed_output_names(self, step: Any, index: int = 0) -> List[str]:
+        """Output variables whose own step failed, so they hold no value."""
+        if isinstance(step, (Include, Discussion)):
+            return []
+        children = _child_steps(step)
+        if children is not None:
+            return [n for i, child in enumerate(children) for n in self._failed_output_names(child, i)]
+        names = self._output_names(step, index)
+        if names and self.step_statuses.get(self._normalize_single_step(step, index).name) != "failed":
+            return []
+        return names
 
     @staticmethod
     def _branch_variable_delta(
@@ -4748,14 +4769,27 @@ CONCISE SUMMARY:"""
         
         # Get items from variable, CSV, or file
         if loop_step.over:
-            if loop_step.over not in all_variables:
+            failed_writer = all_variables.get(loop_step.over) is None and (
+                loop_step.over in self._failed_outputs()
+                # Parallel siblings share the step statuses, so one that succeeded
+                # may have replaced the failure of this branch.
+                or isinstance(all_variables, _WriteTrackingDict) and all_variables.failed
+                and loop_step.over in self._output_names(self.steps)
+            )
+            if loop_step.over not in all_variables and not failed_writer:
                 # A typo in over= used to run zero iterations and report success.
                 raise WorkflowStepError(
                     f"loop(over={loop_step.over!r}): no such workflow variable; "
                     f"known: {sorted(all_variables)}"
                 )
-            items = all_variables[loop_step.over]
-            if isinstance(items, str):
+            items = all_variables.get(loop_step.over)
+            if failed_writer:
+                items = []  # the step that should have filled it failed
+            elif items is None:
+                raise WorkflowStepError(
+                    f"loop(over={loop_step.over!r}): the variable is None, expected a list"
+                )
+            elif isinstance(items, str):
                 # Try to parse as JSON list first (handles agent output like '["a", "b", "c"]')
                 items = self._parse_list_from_string(items)
         elif loop_step.from_csv:
@@ -5606,6 +5640,7 @@ CONCISE SUMMARY:"""
             included_workflow.variables.update(all_variables)
             included_workflow.variables["previous_output"] = previous_output
             included_workflow._parent_missing_outputs = self._missing_outputs(all_variables)
+            included_workflow._parent_failed_outputs = self._failed_outputs()
             
             # Execute the included workflow
             result = included_workflow.run(
@@ -5659,7 +5694,8 @@ CONCISE SUMMARY:"""
             return fail(f"Included {recipe_name} returned no result")
         if result.get("status") == "failed":
             steps = result.get("steps") or [{}]
-            detail = result.get("output") or (steps[-1] or {}).get("output") or result.get("error", "")
+            last = steps[-1] or {}
+            detail = result.get("error") or result.get("output") or last.get("error") or last.get("output") or ""
             return fail(f"Included {recipe_name} failed: {detail}")
         if verbose:
             print(f"✅ Included recipe {recipe_name} completed")
@@ -5688,6 +5724,7 @@ CONCISE SUMMARY:"""
             **all_variables, "previous_output": previous_output,
         }
         run_copy._parent_missing_outputs = self._missing_outputs(all_variables)
+        run_copy._parent_failed_outputs = self._failed_outputs()
         result = run_copy.run(
             input=recipe_input or "", llm=model, verbose=verbose, stream=stream
         )
