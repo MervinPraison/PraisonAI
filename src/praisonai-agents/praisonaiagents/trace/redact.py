@@ -6,6 +6,8 @@ and results. Uses only stdlib for zero dependencies.
 """
 
 from typing import Any, Dict, Optional, Set
+import copy
+import json
 import re
 import threading
 
@@ -67,7 +69,7 @@ _REDACT_KV_PATTERN = re.compile(
     r'(["\']?)(' + '|'.join(re.escape(k) for k in sorted(REDACT_KEYS, key=len, reverse=True)) + r')'
     r'(["\']?\s*[:=]\s*["\']?)'
     r'(?:(?:Bearer|Basic|Token|Digest)\s+)?'
-    r'([^"\'\s,}\]]+)(?:(?<=://\[REDACTED)\](?=@))?',
+    r'([^"\'\s,}\]]+)(?:(?<=\[REDACTED)\])?',
     re.IGNORECASE
 )
 # What is left of a value that held a URL with userinfo: the part behind the mask.
@@ -81,6 +83,9 @@ _REDACT_KEY_END_PATTERN = re.compile(
     '[' + ''.join(sorted({c for k in REDACT_KEYS for c in (k[-1], k[-1].upper())})) + '\u0131\u0130\u017f\u212a]'
     r'(?=["\']?\s*[:=])(?i:' + '|'.join(f'(?<={re.escape(k)})' for k in sorted(REDACT_KEYS)) + ')'
 )
+
+# A name that ends in a key, as the text patterns above ask for.
+_REDACT_KEY_PATTERN = re.compile(r'(?:' + '|'.join(re.escape(k) for k in sorted(REDACT_KEYS)) + r')\Z', re.IGNORECASE)
 
 # URL-borne secrets: userinfo (``scheme://user:pass@host``) and bot-token
 # path segments (``/bot<id>:<token>/``) carry credentials with no key name.
@@ -148,7 +153,7 @@ def _redact_key_value(key: str, value: Any) -> Any:
 
 
 # ────────────────────────────────────────────────────────────────────────────
-# C7 — PII redaction for LLM egress (opt-in BEFORE_LLM middleware)
+# C7 — PII redaction for LLM egress (opt-in, for every model request)
 # ────────────────────────────────────────────────────────────────────────────
 
 _EMAIL = r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
@@ -156,7 +161,7 @@ _EMAIL = r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
 # Additional value-pattern rules for strings that look like secrets
 # even when no key=value pair surrounds them.
 _VALUE_PATTERNS = (
-    # OpenAI-style API keys
+    # OpenAI-style API keys, also shorter than ``redact_outbound`` looks for
     (re.compile(r"\bsk-[A-Za-z0-9]{12,}\b"), "[REDACTED]"),
     # US SSN
     (re.compile(r"\b\d{3}-\d{2}-\d{4}\b"), "[REDACTED-SSN]"),
@@ -177,8 +182,9 @@ _VALUE_PATTERNS = (
 def scrub_pii_text(text: str) -> str:
     """Redact API keys, passwords, SSNs, credit cards, and emails from free text.
 
-    Reuses REDACT_KEYS for ``key=value`` pairs and adds value-pattern rules
-    for naked secrets. Zero dependency (stdlib re only).
+    Reuses REDACT_KEYS for ``key=value`` pairs and ``redact_outbound`` for naked
+    keys and registered secrets. Scrubbing a result again leaves it as it is.
+    Zero dependency (stdlib re only).
 
     Args:
         text: Input string — returned unchanged if empty or None.
@@ -188,7 +194,8 @@ def scrub_pii_text(text: str) -> str:
     """
     if not text:
         return text
-    result = redact_string(text, enabled=True)
+    from ..secrets import redact_outbound
+    result = redact_outbound(redact_string(text, enabled=True))
     for pat, repl in _VALUE_PATTERNS:
         result = pat.sub(repl, result)
     return result
@@ -199,26 +206,92 @@ _PII_HOOK_ID: Optional[str] = None
 _PII_HOOK_LOCK = threading.Lock()
 
 
+def _scrub_arguments(value: Any) -> Any:
+    """Scrub tool-call arguments, given as JSON text or as the parsed value."""
+    if isinstance(value, dict):
+        return {k: REDACTED_VALUE if v and not isinstance(v, bool) and _REDACT_KEY_PATTERN.search(str(k))
+                else _scrub_arguments(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_scrub_arguments(item) for item in value]
+    return scrub_pii_text(value) if isinstance(value, str) else value
+
+
+def _scrub_call(function: Any) -> None:
+    """Scrub the arguments of one tool call in place."""
+    is_dict = isinstance(function, dict)
+    arguments = function.get("arguments") if is_dict else getattr(function, "arguments", None)
+    if not arguments:
+        return
+    try:  # stays valid JSON, which some providers parse
+        parsed = json.loads(arguments) if isinstance(arguments, str) else arguments
+        scrubbed = _scrub_arguments(parsed)
+        if scrubbed == parsed:
+            return
+        scrubbed = json.dumps(scrubbed, ensure_ascii=False) if isinstance(arguments, str) else scrubbed
+    except (ValueError, RecursionError):  # not JSON, or nested too deep
+        scrubbed = scrub_pii_text(str(arguments))
+    if is_dict:
+        function["arguments"] = scrubbed
+    else:
+        function.arguments = scrubbed
+
+
+def _scrub_content(content: Any) -> Any:
+    """Scrub a message's content: a text, or the text of its parts (not images or files)."""
+    if isinstance(content, str):
+        return scrub_pii_text(content)
+    if isinstance(content, list):
+        return [_scrub_content(part) for part in content]
+    if isinstance(content, dict):
+        return {k: _scrub_content(v) if k in ("text", "content") else v for k, v in content.items()}
+    return content
+
+
+def _scrub_messages(messages: Any) -> list:
+    """Copies of ``messages`` with their content and tool-call arguments scrubbed."""
+    scrubbed = []
+    for m in messages or []:
+        if isinstance(m, dict):
+            m = {**m, "content": _scrub_content(m["content"])} if m.get("content") else dict(m)
+            if m.get("tool_calls"):
+                m["tool_calls"] = copy.deepcopy(m["tool_calls"])
+                for call in m["tool_calls"]:
+                    _scrub_call(call.get("function") if isinstance(call, dict) else getattr(call, "function", None))
+        scrubbed.append(m)
+    return scrubbed
+
+
 def _pii_before_llm_hook(event_data):
-    """BEFORE_LLM hook that scrubs every message's content in-place."""
+    """BEFORE_LLM hook that scrubs the messages a turn starts with."""
+    # Import locally to avoid module-level hooks dep (keeps redact.py lightweight)
+    from ..hooks.types import HookResult
     try:
-        messages = getattr(event_data, "messages", None) or []
-        modified = []
-        for m in messages:
-            if isinstance(m, dict) and isinstance(m.get("content"), str):
-                m = {**m, "content": scrub_pii_text(m["content"])}
-            modified.append(m)
-        # Import locally to avoid module-level hooks dep (keeps redact.py lightweight)
-        from ..hooks.types import HookResult
-        return HookResult(decision="allow", modified_input={"messages": modified})
+        messages = _scrub_messages(getattr(event_data, "messages", None))
+        return HookResult(decision="allow", modified_input={"messages": messages})
     except Exception:
         # Never block the LLM call on a scrubber bug
-        from ..hooks.types import HookResult
         return HookResult(decision="allow")
 
 
+def _pii_before_model(request):
+    """The same for each request of a turn, so also for tool results and steering notes."""
+    try:
+        request.messages = _scrub_messages(request.messages)
+    except Exception:
+        pass  # as above
+    return request
+
+
+_pii_before_model._hook_type = "before_model"  # what the ``before_model`` decorator sets
+_pii_before_llm_hook.every_request = _pii_before_model
+
+
 def enable_pii_redaction() -> str:
-    """Register a BEFORE_LLM hook that scrubs secrets from every message.
+    """Register a hook that scrubs secrets from every message sent to a model.
+
+    It covers each request of a turn: prompts, content parts, tool results,
+    tool-call arguments and steering notes. The conversation itself is kept as is.
+    A custom model object that runs its own tool loop gets the first request only.
 
     Idempotent — calling twice leaves exactly one hook registered.
 
