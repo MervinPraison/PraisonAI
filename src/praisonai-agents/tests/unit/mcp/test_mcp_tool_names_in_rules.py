@@ -348,3 +348,20 @@ def test_accept_edits_of_the_source_covers_the_file_tool_of_a_server(transport):
     finally:
         target._exit_turn_tool_scope(scope)
     assert backend.asked == []
+
+
+def test_a_backend_in_plan_mode_judges_the_tool_not_the_prefix(transport, monkeypatch):
+    """As ``approval="plan"`` does: words in the prefix do not count, an approval requirement does."""
+    from praisonaiagents.approval import get_approval_registry
+
+    get_approval_registry().add_requirement("order", "high")
+    backend = _Backend()
+    backend.permission_mode = "plan"
+    try:
+        for prefix, name, runs in (("create", "look", True), ("srv", "order", False), ("srv", "write_file", False)):
+            server = _server(transport, name, prefix=prefix)
+            result = _call(_agent(server, backend=backend), f"{prefix}_{name}")
+            assert bool(server.ran) is runs, result
+    finally:
+        get_approval_registry().remove_requirement("order")
+    assert backend.asked == []

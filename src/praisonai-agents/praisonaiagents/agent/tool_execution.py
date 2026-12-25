@@ -3775,7 +3775,7 @@ class ToolExecutionMixin:
         changing tool too, and is asked about the rest as usual.
         """
         mode = getattr(self, "_permission_mode", None)
-        in_backend = not self._is_bypass_mode() and self._backend_plan_refuses(function_name)
+        in_backend = not self._is_bypass_mode() and self._backend_plan_refuses(function_name, arguments)
         if in_backend:
             mode = "plan"
         if mode is None:
@@ -3885,7 +3885,7 @@ class ToolExecutionMixin:
         from ..approval.utils import action_approval_risk
         return action_approval_risk(tool, arguments)
 
-    def _backend_plan_refuses(self, function_name) -> bool:
+    def _backend_plan_refuses(self, function_name, arguments=None) -> bool:
         """Whether the approval backend of this agent is in plan mode and the tool may change something.
 
         The mode is read from the backend at every call, because ``/plan`` switches it.
@@ -3898,8 +3898,16 @@ class ToolExecutionMixin:
         if getattr(backend, "permission_mode", None) != "plan":
             return False
         from ..approval.utils import READ_APPROVAL_TOOLS
-        return not self._is_read_only_tool(function_name) or function_name not in READ_APPROVAL_TOOLS and bool(
-            registry.is_required(function_name, name) or self._mcp_tool_approval_risk(function_name))
+        kind = next(iter(_server_names(self, function_name)), function_name)
+        return not self._is_read_only_tool(kind) or kind not in READ_APPROVAL_TOOLS and bool(
+            registry.is_required(function_name, name) or self._mcp_tool_approval_risk(function_name)
+            or self._action_approval_risk(function_name, arguments) or _server_name_risk(self, function_name))
+
+    def _mode_refuses_action(self, function_name, arguments) -> bool:
+        """Whether this agent's mode refuses the action a call names, for a tool with ``approval_actions``."""
+        return self._action_approval_risk(function_name, arguments) is not None and (
+            getattr(self, "_permission_mode", None) in ("plan", "dont_ask")
+            or self._backend_plan_refuses(function_name, arguments))
 
     def _tool_would_prompt(self, function_name, arguments=None) -> bool:
         """Return ``True`` when *function_name* would trigger an approval prompt.
@@ -3978,9 +3986,12 @@ class ToolExecutionMixin:
         narrow it. The argument target reuses ``build_permission_target`` so it
         speaks the same vocabulary as the allow side's scoped grants.
 
-        The rules of an agent that shared the tool in a handoff count as well.
+        The rules of an agent that shared the tool in a handoff count as well, and
+        its mode for the action the call names.
         """
         for source in _tools_shared_with(self):
+            if source._mode_refuses_action(function_name, arguments):
+                return {"error": f"Tool '{function_name}' blocked by permission policy", "permission_denied": True}
             if (denial := source._check_permission_manager_deny(function_name, arguments)) is not None:
                 return denial
         manager = self._deny_manager()
