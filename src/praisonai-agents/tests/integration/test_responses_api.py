@@ -915,8 +915,7 @@ class TestOpenAIClientResponsesAPI:
         client._sync_client = None
         client._async_client = None
         client._async_client_loop = None
-        client._async_client_owned = False
-        client._async_client_lock = threading.Lock()
+        client._async_client_lock = threading.RLock()
 
         # This test only exercises client/loop bookkeeping — it never sends a
         # request — so stub the model-request guard. Without this it raises
@@ -958,8 +957,7 @@ class TestOpenAIClientResponsesAPI:
         client._sync_client = None
         client._async_client = None
         client._async_client_loop = None
-        client._async_client_owned = False
-        client._async_client_lock = threading.Lock()
+        client._async_client_lock = threading.RLock()
 
         results = []
         errors = []
