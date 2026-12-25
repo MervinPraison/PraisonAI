@@ -195,6 +195,13 @@ def test_exported_variable_wins_over_the_project_env(cli_in_project, monkeypatch
     assert cli_in_project("run", "hi") == ["exported"]
 
 
+def test_a_project_env_that_is_not_utf8_is_skipped(cli_in_project):
+    from pathlib import Path
+
+    Path(".env").write_bytes(f"{_KEY}=caf\xe9\n".encode("latin-1"))
+    assert cli_in_project("run", "hi") == [None]
+
+
 def test_gateway_keeps_its_own_order_of_env_files():
     from praisonai_code.cli.app import _PROJECT_ENV_COMMANDS
 
