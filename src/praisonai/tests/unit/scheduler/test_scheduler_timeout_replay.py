@@ -208,6 +208,31 @@ def test_a_recipe_with_a_restart_safe_tool_can_retry(schedule, world, monkeypatc
     assert scheduler._failure_count == 1
 
 
+@pytest.mark.parametrize("mark, runs", [(None, 1), (False, 1), (True, 3)])
+def test_a_wrapper_does_not_hide_the_tools_of_a_task(schedule, world, monkeypatch, mark, runs):
+    def look():
+        """Look."""
+        return "seen"
+
+    look.restart_safe = True
+    world.tool_hangs = False
+    if mark is not None:
+        world.pay.restart_safe = mark
+    agent = world.agent()
+    agent.tools = [look]
+
+    def fail_after_team(_resolved):
+        AgentTeam(agents=[agent], output="silent", tasks=[
+            Task(description="t", expected_output="o", agent=agent, tools=[world.pay])]).start()
+        raise RuntimeError("the result could not be rendered")
+
+    monkeypatch.setattr(import_module("praisonai.recipe.bridge"), "execute_resolved_recipe", fail_after_team)
+    wrapper = RecipeExecutorAgent if schedule.kind == "sync" else AsyncRecipeExecutorAgent
+    scheduler = schedule(wrapper(SimpleNamespace(name="r")), timeout=None)
+    assert len(world.paid) == runs
+    assert scheduler._failure_count == 1
+
+
 @pytest.mark.parametrize("reason, failed", [
     ("error", True), ("timeout", True), ("interrupted", True),
     ("cancelled", True), ("max_iterations", False),

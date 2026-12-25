@@ -429,6 +429,8 @@ class _BaseAgentScheduler:
             tasks = list(tasks.values())
         if isinstance(tasks, (list, tuple)):
             tool_lists += [getattr(task, "tools", None) for task in tasks]
+        # A wrapper around a team hides its tasks, but not the turns that got their tools.
+        tool_lists += [turn["given"] for turn in self._attempt_turns]
         # Registry-only tools are reachable under ToolConfig(allow_global_tools=True).
         if any(getattr(member, "_allow_global_tools", False) is True for member in agents):
             try:

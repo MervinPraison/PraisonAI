@@ -330,7 +330,8 @@ def _enter_turn(agent, cancel):
     outer = _active_turn_cancel.get()
     deadline = getattr(cancel, "deadline", None)
     limit = _run_deadline.set(deadline) if isinstance(deadline, (int, float)) else None
-    counters = {"tools": 0, "error": None, "timed_out": False, "emptied": False,
+    counters = {"tools": 0, "given": (),  # tools started, and the turn's own ``tools=`` once one did
+                "error": None, "timed_out": False, "emptied": False,
                 "answered": False,  # an answer of the model was approved
                 "notice": None,  # LiteLLM's reply for a stopped turn, once it gave one
                 "agent": agent,
