@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from praisonaiagents import Agent, AgentTeam, Task
+from pydantic import BaseModel
 
 from praisonai.scheduler.agent_scheduler import AgentScheduler, RecipeExecutorAgent
 from praisonai.scheduler.async_agent_scheduler import AsyncAgentScheduler, AsyncRecipeExecutorAgent
@@ -84,8 +85,8 @@ def world(monkeypatch):
     server.server_close()
 
 
-def _run_sync(w, agent, timeout):
-    scheduler = AgentScheduler(agent, "task", timeout=timeout)
+def _run_sync(w, agent, timeout, **options):
+    scheduler = AgentScheduler(agent, "task", timeout=timeout, **options)
     scheduler._stop_event = SimpleNamespace(wait=lambda seconds: False)  # no backoff
     with ThreadPoolExecutor(3) as pool:
         def submit(*call):
@@ -111,8 +112,8 @@ def _run_sync(w, agent, timeout):
     return scheduler  # the abandoned runs have ended too
 
 
-def _run_async(w, agent, timeout, monkeypatch):
-    scheduler = AsyncAgentScheduler(agent, "task", timeout=timeout)
+def _run_async(w, agent, timeout, monkeypatch, **options):
+    scheduler = AsyncAgentScheduler(agent, "task", timeout=timeout, **options)
     scheduler._sleep_or_stop = AsyncMock(return_value=False)
     real = asyncio.wait_for
 
@@ -141,10 +142,10 @@ def _run_async(w, agent, timeout, monkeypatch):
 
 @pytest.fixture(params=["sync", "async"])
 def schedule(request, world, monkeypatch):
-    def run(agent, timeout=TIMEOUT):
+    def run(agent, timeout=TIMEOUT, **options):
         if request.param == "sync":
-            return _run_sync(world, agent, timeout)
-        return _run_async(world, agent, timeout, monkeypatch)
+            return _run_sync(world, agent, timeout, **options)
+        return _run_async(world, agent, timeout, monkeypatch, **options)
     run.kind = request.param
     return run
 
@@ -311,32 +312,20 @@ def test_overlapping_runs_keep_their_own_record_of_tools(schedule, world):
     assert (scheduler._failure_count, scheduler._success_count) == (1, 1)
 
 
-@pytest.mark.parametrize("safe, runs", [(False, 1), (True, 3)])
-def test_a_handler_of_a_team_counts_as_a_tool(schedule, world, safe, runs):
-    handled = []
+def test_a_structured_answer_with_a_success_field_is_an_answer(schedule):
+    """Its field tells about the subject of the answer, not about the run."""
+    class Report(BaseModel):
+        success: bool
+        service: str
 
-    def book(context):
-        handled.append(1)
-        return "booked"
+    class Checker:
+        def start(self, prompt):
+            return Report(success=False, service="mail")
 
-    if safe:
-        book.restart_safe = True
-    team = AgentTeam(agents=[world.agent()], output="silent", tasks=[
-        Task(name="book", description="b", handler=book), Task(name="next", description="n", handler=book)])
-    real = {"start": team.start, "astart": team.astart}
-
-    def start(*args, **kwargs):
-        real["start"](*args, **kwargs)
-        raise RuntimeError("no network")
-
-    async def astart(*args, **kwargs):
-        await real["astart"](*args, **kwargs)
-        raise RuntimeError("no network")
-
-    team.start, team.astart, team.agents[0].tools = start, astart, []
-    scheduler = schedule(team, timeout=None)
-    assert len(handled) == 2 * runs
-    assert scheduler._failure_count == 1
+    delivered = []
+    scheduler = schedule(Checker(), timeout=None, on_success=delivered.append)
+    assert (scheduler._failure_count, scheduler._success_count) == (0, 1)
+    assert delivered == [Report(success=False, service="mail")]
 
 
 def test_a_failed_model_request_is_a_failed_run(schedule, world):

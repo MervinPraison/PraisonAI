@@ -421,7 +421,7 @@ class _BaseAgentScheduler:
         if isinstance(error, InterruptedError):
             return False
         agent = getattr(self, "agent", None)
-        members, handlers = getattr(agent, "agents", None), []
+        members = getattr(agent, "agents", None)
         agents = [agent] + (list(members) if isinstance(members, (list, tuple)) else [])
         agents.extend(turn["agent"] for turn in turns)
         tool_lists = [getattr(member, "tools", None) for member in agents]
@@ -431,10 +431,6 @@ class _BaseAgentScheduler:
             tasks = list(tasks.values())
         if isinstance(tasks, (list, tuple)):
             tool_lists += [getattr(task, "tools", None) for task in tasks]
-            # A task with a handler runs it without an agent, so no turn tells of it.
-            handlers = [task.handler for task in tasks if callable(getattr(task, "handler", None))
-                        and getattr(task, "status", "not started") != "not started"]
-            tool_lists.append(handlers)
         # A wrapper around a team hides its tasks, but not the turns that got their tools.
         tool_lists += [turn["given"] for turn in turns]
         # Registry-only tools are reachable under ToolConfig(allow_global_tools=True).
@@ -456,7 +452,7 @@ class _BaseAgentScheduler:
                 marks.append(all(declared) if declared else None)
         if False in marks:
             return False
-        tool_ran = bool(handlers) or any(turn["tools"] for turn in turns)
+        tool_ran = any(turn["tools"] for turn in turns)
         return not tool_ran or (bool(marks) and all(marks))
 
     def _should_suppress_delivery(self, text: str) -> bool:

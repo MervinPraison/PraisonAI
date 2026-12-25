@@ -14,9 +14,9 @@ def _finished(agent: Any, result: Any) -> Any:
     """
     if result is None and isinstance(failed := getattr(agent, "_last_error", None), Exception):
         raise failed  # an agent returns None when its model request failed
-    if getattr(result, "success", None) is not False:
-        return result
     reason = getattr(result, "completion_reason", None)
+    if reason is None or getattr(result, "success", None) is not False:
+        return result  # an answer; a structured one can have a field "success" of its own
     output = getattr(result, "output", None)
     if output and reason in ("budget_exhausted", "budget_paused"):
         return result  # what the agent had written when its budget ran out
