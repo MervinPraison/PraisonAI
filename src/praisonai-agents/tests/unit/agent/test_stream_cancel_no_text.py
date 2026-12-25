@@ -377,3 +377,121 @@ def test_closing_a_stream_ends_its_turn_while_the_caller_still_holds_it():
     turn.start()
     turn.join(20)
     assert answers == ["ab"]
+
+
+def test_custom_llm_stream_is_closed_on_the_thread_that_ran_it():
+    threads = []
+
+    def stream(**kwargs):
+        threads.append(threading.current_thread())  # as sqlite3, which refuses any other
+        try:
+            yield "a"
+            yield "b"
+        finally:
+            threads.append(threading.current_thread())
+
+    agent, token = _custom_agent(_ScriptedLLM(stream)), Token()
+    chunks = agent.iter_stream("hi", cancel_token=token)
+    assert next(chunks) == "a"
+    chunks.close()
+    assert len(threads) == 2 and threads[0] is threads[1]
+
+    chunks = agent.iter_stream("hi again", cancel_token=token)
+    assert next(chunks) == "a"
+    token._event.set()
+    assert "Task interrupted" in "".join(chunks)
+    assert len(threads) == 4 and threads[2] is threads[3]
+
+
+def test_agents_whose_custom_streams_ask_each_other_do_not_wait_forever():
+    both, agents, answers = threading.Barrier(2, timeout=20), {}, {}
+    refused = []
+
+    def make(name, other):
+        def ask():
+            """Ask the other agent."""
+            return "".join(agents[other].iter_stream("question"))
+
+        def stream(execute_tool_fn=None, prompt=None, **kwargs):
+            if "question" in str(prompt):
+                yield "answer"
+                return
+            yield "first. "  # the second step has another turn object than the first
+            both.wait()
+            result = str(execute_tool_fn("ask", {}))
+            if "could never finish" in result:
+                refused.append(name)
+            yield result
+
+        agents[name] = _custom_agent(_ScriptedLLM(stream))
+        agents[name].tools = [ask]
+
+    make("a", "b")
+    make("b", "a")
+    token = Token()
+
+    def run(name):
+        answers[name] = "".join(agents[name].iter_stream("go", cancel_token=token))
+
+    turns = [threading.Thread(target=run, args=(n,), daemon=True) for n in agents]
+    for turn in turns:
+        turn.start()
+    for turn in turns:
+        turn.join(20)
+    token._event.set()
+    assert set(answers) == {"a", "b"}
+    assert len(refused) == 1
+
+
+@pytest.mark.parametrize("built_in", [False, True])
+def test_a_stream_cut_by_a_cancel_is_recorded_as_cancelled(monkeypatch, built_in):
+    from praisonaiagents import ExecutionConfig
+    from praisonaiagents.agent import durable
+    from praisonaiagents.llm.llm import LLM
+    from praisonaiagents.trace import context_events as trace
+
+    release, outcomes = threading.Event(), []
+
+    def silent(*args, **kwargs):
+        release.wait(20)
+        yield "late"
+
+    monkeypatch.setattr("litellm.completion", silent)
+    monkeypatch.setattr(
+        "praisonaiagents.llm.llm.check_model_request", lambda *args: None
+    )
+    finalize = durable.DurableRunContext.finalize
+    monkeypatch.setattr(
+        durable.DurableRunContext,
+        "finalize",
+        lambda self, outcome="succeeded": (
+            outcomes.append(outcome),
+            finalize(self, outcome),
+        )[1],
+    )
+    agent = Agent(
+        name="s",
+        instructions="x",
+        llm="gpt-4o-mini",
+        output="silent",
+        execution=ExecutionConfig(durable=True),
+    )
+    agent._using_custom_llm = True
+    agent.llm_instance = (
+        LLM(model="openai/local-model") if built_in else _ScriptedLLM(silent)
+    )
+    token, sink = Token(), trace.ContextListSink()
+    token.cancel_later(0.15)
+    before = trace.set_context_emitter(
+        trace.ContextTraceEmitter(sink=sink, session_id="x", enabled=True)
+    )
+    try:
+        out = "".join(agent.iter_stream("hi", cancel_token=token))
+    finally:
+        trace.reset_context_emitter(before)
+        release.set()
+
+    ends = [e.data for e in sink.get_events() if e.event_type.value == "agent_end"]
+    assert out == "Task interrupted: user"
+    assert outcomes == ["cancelled"]
+    assert [end["status"] for end in ends] == ["cancelled"]
