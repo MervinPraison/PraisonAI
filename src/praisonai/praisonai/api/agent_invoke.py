@@ -651,14 +651,16 @@ if FASTAPI_AVAILABLE and APIRouter is not None:
                 # Invoke agent (handle both sync and async agents)
                 if _supports_async_start(agent):
                     # Async agent
-                    result = await agent.astart(request.message)
+                    from praisonaiagents.agent.chat_mixin import achat_or_raise_if_cut
+                    result = await achat_or_raise_if_cut(agent, request.message, _method="astart")
                 elif _supports_sync_start(agent):
                     # Sync agent - run in a worker thread to avoid blocking the event
                     # loop. ``asyncio.to_thread`` is the correct primitive inside a
                     # running request coroutine (``get_event_loop()`` is deprecated
                     # there since Python 3.10).
                     import asyncio
-                    result = await asyncio.to_thread(agent.start, request.message)
+                    from praisonaiagents.agent.chat_mixin import chat_or_raise_if_cut
+                    result = await asyncio.to_thread(chat_or_raise_if_cut, agent, request.message, _method="start")
                 else:
                     raise AttributeError(f"Agent {agent_id} must provide start() or async astart()")
 
@@ -842,14 +844,16 @@ async def invoke_agent_standalone(
         session_id = session_id or "default"
         
         if _supports_async_start(agent):
-            result = await agent.astart(message)
+            from praisonaiagents.agent.chat_mixin import achat_or_raise_if_cut
+            result = await achat_or_raise_if_cut(agent, message, _method="astart")
         elif _supports_sync_start(agent):
             # Sync agent - run in a worker thread to avoid blocking the event
             # loop. ``asyncio.to_thread`` is the correct primitive inside a
             # running request coroutine (``get_event_loop()`` is deprecated
             # there since Python 3.10).
             import asyncio
-            result = await asyncio.to_thread(agent.start, message)
+            from praisonaiagents.agent.chat_mixin import chat_or_raise_if_cut
+            result = await asyncio.to_thread(chat_or_raise_if_cut, agent, message, _method="start")
         else:
             raise AttributeError(f"Agent {agent_id} must provide start() or async astart()")
         

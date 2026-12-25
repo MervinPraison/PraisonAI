@@ -5620,7 +5620,12 @@ class WebSocketGateway:
         usage-misattribution race for the sync ``chat`` fallback (Greptile/Qodo
         P1). The callback must be non-blocking and must not raise; its return
         value is ignored.
+
+        A turn that a limit or a cancel cut raises ``InterruptedError`` on every
+        model route; LiteLLM alone would return a notice.
         """
+        from praisonaiagents.agent.chat_mixin import raise_if_cut, record_turns
+
         _kw = {"cancel_token": interrupt} if interrupt is not None else {}
 
         def _snapshot() -> None:
@@ -5658,11 +5663,12 @@ class WebSocketGateway:
             return kwargs
 
         async def _call_async(fn: Any) -> Any:
-            result = await fn(content, **_kwargs_for(fn))
+            with record_turns() as turns:
+                result = await fn(content, **_kwargs_for(fn))
             # No ``await`` between the turn completing and the snapshot: the
             # single-threaded loop cannot run another turn in between.
             _snapshot()
-            return result
+            return raise_if_cut(turns, agent, result)
 
         for _name in ("arun", "achat"):
             _fn = getattr(agent, _name, None)
@@ -5672,12 +5678,13 @@ class WebSocketGateway:
         loop = asyncio.get_running_loop()
 
         def _call_sync() -> Any:
-            result = agent.chat(content, **_kwargs_for(agent.chat))
+            with record_turns() as turns:
+                result = agent.chat(content, **_kwargs_for(agent.chat))
             # Snapshot in *this* worker thread, immediately after the turn
             # produced its result, before the thread returns to the pool and a
             # concurrent turn can overwrite the agent's shared metrics.
             _snapshot()
-            return result
+            return raise_if_cut(turns, agent, result)
 
         # Carry the turn's context into the worker so the admission gate's
         # human-wait hook (#5912) reaches a sync agent's approval wait.

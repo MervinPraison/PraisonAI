@@ -2323,6 +2323,8 @@ Example: /handoff code "refactor the auth module" """
             root_logger.addHandler(log_capture)
             
             try:
+                from praisonaiagents.agent.chat_mixin import achat_or_raise_if_cut, chat_or_raise_if_cut
+
                 # Try async execution first for better non-blocking behavior
                 if hasattr(agent, 'astart'):
                     try:
@@ -2337,7 +2339,7 @@ Example: /handoff code "refactor the auth module" """
                             "praisonai._async_bridge"
                         ).run_sync_or_offload
                         response = run_sync_or_offload(
-                            agent.astart(prompt),
+                            achat_or_raise_if_cut(agent, prompt, _method="astart"),
                             thread_name="praisonai-tui-turn",
                         )
                         logger.debug("Used async execution (astart)")
@@ -2346,9 +2348,9 @@ Example: /handoff code "refactor the auth module" """
                     except Exception as e:
                         logger.debug(f"Async execution failed: {e}, falling back to sync")
                         # Fallback to sync
-                        response = agent.start(prompt)
+                        response = chat_or_raise_if_cut(agent, prompt, _method="start")
                 else:
-                    response = agent.start(prompt)
+                    response = chat_or_raise_if_cut(agent, prompt, _method="start")
                     logger.debug("Used sync execution (start)")
             except InterruptedError:
                 if getattr(agent, "last_stop_reason", None) != "cancelled":

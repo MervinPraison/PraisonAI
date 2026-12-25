@@ -794,3 +794,17 @@ def test_a_cut_turn_fails_a_custom_agent_and_a_profiled_run(monkeypatch, capsys,
             run_cmd._run_custom_agent({"name": "a"}, "go", no_save=True)
         assert exc.value.exit_code == 1 and output.errors
     assert "Task interrupted" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("method", ["start", "chat"])
+def test_a_cut_turn_of_the_wrapper_text_path_raises(method, litellm_cut):
+    """Every agent call of the wrapper's ``handle_direct_prompt()`` goes through this method."""
+    from praisonai_code.cli.legacy.praison_ai import PraisonAI
+
+    def turn(answer):
+        agent = SimpleNamespace(last_stop_reason="timeout", **{method: lambda prompt: answer(agent)})
+        return PraisonAI._execute_agent_with_budget_handling(None, agent, method, "go")
+
+    with pytest.raises(InterruptedError, match="timeout$"):
+        turn(lambda agent: litellm_cut(agent, "timeout"))
+    assert turn(lambda agent: "Task interrupted: timeout") == "Task interrupted: timeout"
