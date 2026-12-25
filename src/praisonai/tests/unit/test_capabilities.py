@@ -741,6 +741,30 @@ class TestCapabilitiesModuleImports:
 class TestCLICapabilitiesHandler:
     """Tests for CLI capabilities handler."""
     
+    @pytest.mark.parametrize("command, words, option", [
+        ("videos", ["a cat"], ["--model", "azure/sora-2"]),
+        ("videos", ["a cat"], ["--model=azure/sora-2"]),
+        ("videos", ["a cat"], ["-m", "azure/sora-2"]),
+        ("completions", ["hi"], ["--model", "azure/my-model"]),
+        ("moderate", ["some text"], ["--model", "azure/my-moderation"]),
+    ])
+    def test_named_model_reaches_the_command(self, monkeypatch, command, words, option):
+        """The main parser also has --model and must not keep the value to itself."""
+        from unittest.mock import MagicMock
+        from praisonai.cli.legacy.dispatch import argparse_builder
+        from praisonai_code.cli.features import capabilities
+        from praisonai_code.cli.legacy.praison_ai import PraisonAI
+
+        call = MagicMock()
+        monkeypatch.setattr(capabilities, "_cap", lambda *_: call)
+        monkeypatch.setattr("sys.argv", ["praisonai", command, *words, *option])
+        # Under pytest the parser is given no arguments: let it read sys.argv.
+        build = argparse_builder.build_argument_parser
+        monkeypatch.setattr(argparse_builder, "build_argument_parser", lambda _: build(False))
+        with pytest.raises(SystemExit):
+            PraisonAI().parse_args()
+        assert call.call_args.kwargs["model"] == option[-1].split("=")[-1]
+
     def test_handler_exists(self):
         """Test CapabilitiesHandler can be imported."""
         from praisonai.cli.features import CapabilitiesHandler

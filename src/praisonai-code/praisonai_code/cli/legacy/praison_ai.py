@@ -1613,6 +1613,10 @@ class PraisonAI:
                 
                 handler = cmd_map.get(args.command)
                 if handler:
+                    # The main parser has its own --model and takes the value, so
+                    # the command would silently use its default model.
+                    if args.model and args.command in CapabilitiesHandler.MODEL_COMMANDS:
+                        unknown_args = [*unknown_args, f"--model={args.model}"]
                     try:
                         exit_code = handler(args, unknown_args)
                     except ImportError as e:

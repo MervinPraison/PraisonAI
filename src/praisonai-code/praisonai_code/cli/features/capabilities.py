@@ -31,6 +31,13 @@ def _print_fine_tuning_error(error: Exception) -> None:
 
 class CapabilitiesHandler:
     """Handler for capabilities CLI commands."""
+
+    # Commands that accept --model.
+    MODEL_COMMANDS = frozenset({
+        "audio", "embed", "embedding", "images", "moderate", "rerank", "ocr",
+        "assistants", "fine-tuning", "completions", "messages", "guardrails",
+        "rag", "videos", "responses", "realtime-api",
+    })
     
     @staticmethod
     def handle_audio(args, unknown_args):
