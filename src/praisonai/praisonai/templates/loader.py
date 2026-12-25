@@ -5,6 +5,7 @@ Loads and materializes templates into Agent/Workflow configurations.
 Handles TEMPLATE.yaml parsing, config merging, and skills integration.
 """
 
+import logging
 import os
 import re
 import secrets
@@ -16,6 +17,8 @@ from .resolver import ResolvedTemplate  # noqa: F401 - used by registry
 from .cache import TemplateCache
 from .registry import TemplateRegistry
 from .security import TemplateSecurity
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -318,6 +321,10 @@ class TemplateLoader:
         elif isinstance(template.workflow_file, str):
             # File reference
             workflow_file = template.path / template.workflow_file
+            if not workflow_file.exists() and isinstance(template.agents_file, str):
+                agents_file = template.path / template.agents_file
+                if agents_file.is_file():
+                    workflow_file = agents_file
             
             if not workflow_file.exists():
                 # Check if workflow is in raw config
@@ -334,7 +341,7 @@ class TemplateLoader:
         # Substitute variables from template config
         config = self._substitute_variables(config, template.defaults)
         
-        return config
+        return _as_agents_and_tasks(config, template.defaults)
     
     def load_agents_config(
         self,
@@ -514,6 +521,64 @@ class TemplateLoader:
                 result["missing_env"].append(env_var)
         
         return result
+
+
+def _as_agents_and_tasks(config: Any, variables: Dict[str, Any]) -> Any:
+    """Give the ``agents.yaml`` shape of ``praisonai run`` (``roles:`` or
+    ``agents:``, with the tasks inside each agent) as ``agents`` and ``tasks``
+    lists, the shape a template is run from. Any other config is unchanged.
+    """
+    if not isinstance(config, dict) or "steps" in config:
+        return config
+    agents, roles = config.get("agents") or {}, config.get("roles") or {}
+    if not roles and isinstance(agents, list) and "tasks" in config:
+        return config
+    entries = []
+    for group in (roles, agents):  # as in ``praisonai run``, ``roles`` wins
+        named = group.items() if isinstance(group, dict) else (
+            (a.get("name"), a) for a in group if isinstance(a, dict)
+        ) if isinstance(group, list) else ()
+        known = {key for key, _ in entries if key}
+        entries += [(k, a or {}) for k, a in named
+                    if k not in known and isinstance(a or {}, dict)]
+    if not entries:
+        return config
+
+    from praisonai.agents_generator import safe_format
+
+    topic = next((v for v in (
+        variables.get("input"), variables.get("topic"),
+        config.get("input"), config.get("topic"),
+    ) if v), "")
+    agents, tasks = [], []
+    for i, (key, details) in enumerate(entries):
+        name = details.get("name") or key or f"agent_{i}"
+        role = details.get("role") or str(name).replace("_", " ").title()
+        text = details.get("instructions") or details.get("backstory")
+        backstory = details.get("backstory") or text or f"You are a {role}"
+        agent = {
+            **details, "name": name, "role": role, "backstory": backstory,
+            "goal": details.get("goal") or text or "Complete the assigned task",
+        }
+        nested = agent.pop("tasks", None) or {}
+        agents.append({k: safe_format(v, topic=topic) for k, v in agent.items()})
+        if isinstance(nested, dict):
+            nested = [{"name": k, **(t or {})} for k, t in nested.items()]
+        if not nested and "tasks" not in config:
+            # No task given: the agent works on the input, or on its instructions
+            nested = [{"name": f"{name}_task", "description": topic or backstory,
+                       "expected_output": "Complete the assigned task successfully."}]
+        for task in nested:
+            if task.get("tools"):
+                logger.warning(
+                    "Task %r lists tools, which a template run does not use; "
+                    "list them on agent %r instead.", task.get("name"), name)
+            tasks.append({
+                **{k: safe_format(v, topic=topic) for k, v in task.items()},
+                "agent": name,
+            })
+    rest = {k: v for k, v in config.items() if k != "roles"}
+    return {**rest, "agents": agents, "tasks": [*(config.get("tasks") or []), *tasks]}
 
 
 def load_template(

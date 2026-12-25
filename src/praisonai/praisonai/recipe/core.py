@@ -1132,7 +1132,7 @@ def _execute_praisonai_workflow(
         description = task_cfg.get("description", "")
         try:
             description = description.format(**config)
-        except KeyError:
+        except (KeyError, IndexError, ValueError):  # other braces, such as JSON
             pass
         
         task = Task(
