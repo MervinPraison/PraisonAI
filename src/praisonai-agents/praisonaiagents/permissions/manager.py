@@ -29,6 +29,8 @@ from ..paths import get_permissions_dir
 
 logger = get_logger(__name__)
 
+_strictness = (PermissionAction.ALLOW, PermissionAction.ASK, PermissionAction.DENY).index
+
 # Default storage path (uses centralized paths - DRY)
 DEFAULT_PERMISSIONS_DIR = str(get_permissions_dir())
 
@@ -694,6 +696,9 @@ class PermissionManager:
         "delete:",
         "delete_file:",
     )
+    # The kinds whose rest is the path of a file that a tool changes, moves or copies.
+    _CHANGE_PREFIXES = (*(p for p in _FILE_PREFIXES if p != "apply_patch:"),
+                        "move:", "move_file:", "copy:", "copy_file:")
 
     # Read-tool prefixes whose ``<prefix>:<path>`` target is gated by the
     # secret-file default. A default coding agent can otherwise ``read`` a
@@ -865,14 +870,50 @@ class PermissionManager:
                 ),
             )
 
-        return self._check_flat(target, agent)
+        return self._check_changed_file(target, agent)
 
-    def check_call(self, tool_name: str, target: str, agent_name: Optional[str] = None) -> PermissionResult:
+    def _check_changed_file(self, target: str, agent: Optional[str]) -> PermissionResult:
+        """:meth:`_check_flat`, with a file that a tool changes compared under every spelling.
+
+        As for a read, a symlink's own name and its destination both count: the
+        stricter answer decides. Where nothing applies, the path counts as written.
+        """
+        kind = next((p for p in self._CHANGE_PREFIXES if target.startswith(p)), "")
+        if not kind or len(target) == len(kind) or not (self._user_rules or self._rules or self._approvals):
+            return self._check_flat(target, agent)
+        root = getattr(self._call, "root", None) or os.environ.get("PRAISONAI_WORKSPACE")
+        with self._lock:
+            start = list(self._approvals)
+
+            def judge(*spellings: str) -> "tuple[PermissionResult, list]":
+                result = self._check_flat(target, agent, spellings)
+                used = [a for a in start if not any(a is b for b in self._approvals)]
+                self._approvals[:] = start  # one approval covers every spelling
+                return result, used
+
+            # ``./*`` is about the files below, so ``./../x`` is not a spelling here.
+            judged = [judge(*[kind + f for f in forms if f.split(os.sep)[:2] != [".", ".."]])
+                      for _, forms in self._spell_paths([target[len(kind):]], root)]
+            written = judge()
+            found = [(r, used) for r, used in judged if r.rule or r.approved is not None] or [written]
+            self._approvals[:] = [a for a in start if not any(a is u for _, used in found for u in used)]
+        result = max([r for r, _ in found], key=lambda r: _strictness(r.action))
+        # An allow in another spelling comes before a rule that limits the path as written only
+        # if it is narrower, and never before a saved denial.
+        limit = written[0]
+        if limit.approved is False or limit.rule and result.rule and _strictness(limit.action) > _strictness(
+                result.action) and not fnmatch.fnmatch(result.rule.pattern, limit.rule.pattern):
+            return limit
+        return result
+
+    def check_call(self, tool_name: str, target: str, agent_name: Optional[str] = None,
+                   also: Sequence[str] = ()) -> PermissionResult:
         """:meth:`check` the *target* of a call (``bash:<command>``) next to the rules on the tool's name.
 
         The action for the name covers what no rule on the arguments matches: an
         allow each part of a command, but no secret file and no path outside the
-        workspace.
+        workspace. Of the targets in *also* (see ``patch_targets``), only a rule
+        that denies or asks counts.
         """
         from ..approval.utils import target_prefixes
 
@@ -903,6 +944,8 @@ class PermissionManager:
             aside = ()
         with view._set_aside(aside):
             result = view.check(target, agent)
+            others = [r for r in [view.check(t, agent) for t in also] if r.rule and r.action != PermissionAction.ALLOW]
+            result = max([result, *others], key=lambda r: (_strictness(r.action), bool(r.rule)))
         if named == PermissionAction.DENY and result.needs_approval and (
                 result.rule is None or result.rule.matches(tool_name)):
             result.action, result.reason = named, f"Denied by a rule for {tool_name}"
@@ -923,7 +966,7 @@ class PermissionManager:
         if ext is None:
             return None
 
-        file_res = self._check_flat(original_target, agent)
+        file_res = self._check_changed_file(original_target, agent)
         ext_res = self._check_flat(ext, agent)
 
         # Deny wins (either an explicit file-target deny or an external_dir deny).
@@ -954,7 +997,6 @@ class PermissionManager:
         The first applicable one, unless a later one is stricter and not just a
         broader pattern around it (``bash:git *`` allow, then ``bash:*`` deny).
         """
-        strictness = (PermissionAction.ALLOW, PermissionAction.ASK, PermissionAction.DENY).index
         found, aside = None, getattr(self._call, "aside", None) or ()
         for rule in self._user_rules:
             if found and found.action == PermissionAction.DENY:
@@ -964,7 +1006,7 @@ class PermissionManager:
             if rule.agent_name and agent and rule.agent_name != agent or rule.id in aside or not applies(rule):
                 continue
             if found is None or rule.priority == found.priority and not rule.is_regex \
-                    and strictness(rule.action) > strictness(found.action) \
+                    and _strictness(rule.action) > _strictness(found.action) \
                     and not fnmatch.fnmatch(found.pattern, rule.pattern):
                 found = rule
         return found
@@ -1006,14 +1048,21 @@ class PermissionManager:
             return user
         return own
 
-    def _check_flat(self, target: str, agent: Optional[str]) -> PermissionResult:
-        """Legacy flat matching against approvals and rules for a target."""
+    def _check_flat(self, target: str, agent: Optional[str], spellings: Sequence[str] = ()) -> PermissionResult:
+        """Legacy flat matching against approvals and rules for a target.
+
+        With *spellings*, the other targets that name the same file match too.
+        """
         with self._lock:
             applies = methodcaller("matches", target)
+            if spellings:
+                def applies(rule: PermissionRule) -> bool:
+                    return self._names_file(rule, rule.action == PermissionAction.ALLOW, spellings, [target])
             # Check persistent approvals first
             user_denies = self._approvals and self._user_denies(agent, applies)
             for approval in [] if user_denies else list(self._approvals):
-                if approval.matches(target, agent):
+                if self._names_file(approval, approval.approved, spellings, [target], agent) if spellings \
+                        else approval.matches(target, agent):
                     result = PermissionResult(
                         action=PermissionAction.ALLOW if approval.approved else PermissionAction.DENY,
                         target=target,
@@ -1458,6 +1507,7 @@ class PermissionManager:
         cwd: Optional[str] = None,
         env: Optional[Dict[str, str]] = None,
         consume: bool = True,
+        root: Optional[str] = None,
     ) -> bool:
         """Return ``True`` if any target of one tool call is denied.
 
@@ -1467,7 +1517,8 @@ class PermissionManager:
         the call instead of being used up by the first check, and is gone after.
         Without *consume* the grants of a call that is not denied are kept. The
         first target is the tool's name; the paths of a read are judged by
-        :meth:`resolve_read_action`.
+        :meth:`resolve_read_action`. *root* is where the tool's relative paths
+        start, when that is not the current directory.
         """
         from ..approval.utils import read_tool_paths, target_prefixes
 
@@ -1498,7 +1549,7 @@ class PermissionManager:
             start = list(self._approvals)
             used: List[PersistentApproval] = []
             denied = False
-            self._call.run = (cwd, env or {})
+            self._call.run, self._call.root = (cwd, env or {}), root
             try:
                 for target in dict.fromkeys(t for t in also if t not in targets):
                     denied = denies(target)
@@ -1508,7 +1559,7 @@ class PermissionManager:
                         break
                 denied = denied or any(denies(t) for t in targets)
             finally:
-                del self._call.run
+                del self._call.run, self._call.root
             self._approvals = start if not (consume or denied) else [
                 a for a in self._approvals if not any(a is u for u in used)
             ]
@@ -1585,7 +1636,7 @@ class PermissionManager:
 
     def resolve_tool_action(
         self, tool_name: str, agent_name: Optional[str] = None, *, consume: bool = True,
-        call_target: str = "",
+        call_target: str = "", also: Sequence[str] = (), root: Optional[str] = None,
     ) -> Optional[PermissionAction]:
         """Return the effective action for *tool_name* from an explicit rule.
 
@@ -1602,8 +1653,9 @@ class PermissionManager:
         ``DENY`` wins over ``ASK`` which wins over ``ALLOW`` when the two forms
         disagree. With ``consume=False`` a one-time approval is not used up.
         *call_target* (``bash:<command>``, ``read:``) lets a rule on the arguments
-        come before a catch-all; the paths of a read are left to the caller.
-        A target that cannot be checked counts as ``ASK``.
+        come before a catch-all; the paths of a read are left to the caller. A rule
+        that restricts a target in *also* counts as well (see ``patch_targets``),
+        with relative paths from *root*. A target that cannot be checked counts as ``ASK``.
         """
         if not tool_name:
             return None
@@ -1614,16 +1666,20 @@ class PermissionManager:
         by_args = bool(call_target) and call_target.startswith(target_prefixes(tool_name) or "\0")
         aside = self._defaults(tool_name, agent, by_args)
         best = self._name_action(tool_name, agent_name, aside, consume)
-        if best in (None, PermissionAction.ALLOW) and by_args and not call_target.startswith("read:") and any(
+        judged = [*([call_target] if by_args and not call_target.startswith("read:") else []), *also]
+        if best in (None, PermissionAction.ALLOW) and judged and any(
                 r.action != PermissionAction.ALLOW for r in [*self._user_rules, *self._rules]):
             # Approvals are left alone: ``is_call_denied`` uses them up.
-            with self.preview(), self._set_aside(self._defaults(tool_name, agent, False)):
-                result = self.check(call_target, agent_name)
+            self._call.root = root
+            try:
+                with self.preview(), self._set_aside(self._defaults(tool_name, agent, False)):
+                    results = [self.check(target, agent_name) for target in judged]
+            finally:
+                del self._call.root
             # A rule that matches the name too was weighed above, unless it was set aside there.
-            if result.rule and result.action != PermissionAction.ALLOW and (
-                    result.rule.id in aside
-                    or not any(result.rule.matches(n) for n in (tool_name, f"tool:{tool_name}"))):
-                best = result.action
+            restricting = [r.action for r in results if r.rule and r.action != PermissionAction.ALLOW and (
+                r.rule.id in aside or not any(r.rule.matches(n) for n in (tool_name, f"tool:{tool_name}")))]
+            best = max(restricting, key=_strictness, default=best)
         # Only an approval backend reads rules on ``<tool>:<first argument>``. The catch-all
         # that brings it such calls was set aside, and there is no default approval either.
         if best == PermissionAction.ALLOW and call_target and aside and tool_name not in DEFAULT_DANGEROUS_TOOLS \
@@ -1659,14 +1715,14 @@ class PermissionManager:
                 best = action
         return best
 
-    def host_rule_asks(self, tool_name: str, agent_name: Optional[str] = None, call_target: str = "") -> bool:
-        """Whether an ``ask`` rule of the user or a YAML file gates *tool_name* or *call_target*.
+    def host_rule_asks(self, tool_name: str, agent_name: Optional[str] = None, *call_targets: str) -> bool:
+        """Whether an ``ask`` rule of the user or a YAML file gates *tool_name* or a target of the call.
 
         Such a prompt does not wait on a silent stdin; one from a rule set in
         Python code does.
         """
         rules = [self._preview(target, agent_name).rule
-                 for target in (tool_name, f"tool:{tool_name}", call_target) if target]
+                 for target in (tool_name, f"tool:{tool_name}", *call_targets) if target]
         asks = [r.id in self._host_ids for r in rules if r and r.action == PermissionAction.ASK]
         return bool(asks) and all(asks)
 
@@ -1862,15 +1918,6 @@ class PermissionManager:
         search passes *settled*, the ask rules that were answered already: they
         allow, and one-time approvals are kept for a call that names the file.
         """
-        def _hit(item, allows, *args):
-            # The unresolved text may contain ``..``, so a glob over it can only
-            # restrict; an allow needs the resolved form or the literal text.
-            if any(item.matches(t, *args) for t in targets) or any(
-                    item.matches(t, *args) for t in raw if not allows or item.pattern == t):
-                return True
-            resolved = item if allows else self._resolve_rule_directory(item)
-            return resolved is not item and any(resolved.matches(t, *args) for t in targets)
-
         asks: list = []
 
         def _applies(rule):
@@ -1881,7 +1928,7 @@ class PermissionManager:
                 return False
             if secret and allows and not self._is_specific_secret_allow(rule):
                 return False
-            hit = _hit(rule, allows)
+            hit = self._names_file(rule, allows, targets, raw)
             if hit and rule.action == PermissionAction.ASK:
                 asks.append(rule)
             return hit
@@ -1889,7 +1936,7 @@ class PermissionManager:
         for approval in [] if self._approvals and self._user_denies(agent, _applies) else self._approvals:
             if settled is not None and approval.approved and approval.scope == "once":
                 continue
-            if _hit(approval, approval.approved, agent):
+            if self._names_file(approval, approval.approved, targets, raw, agent):
                 if approval.scope == "once":
                     used.append(approval)
                 return PermissionAction.ALLOW if approval.approved else PermissionAction.DENY
@@ -1903,6 +1950,16 @@ class PermissionManager:
                 used.extend(asks)
             return rule.action
         return PermissionAction.ASK if secret and ask_secrets else None
+
+    def _names_file(self, item, allows, targets, raw, *args) -> bool:
+        """Whether a rule or approval matches a file: its spellings in *targets*, or its path as sent in *raw*."""
+        # The unresolved text may contain ``..``, so a glob over it can only
+        # restrict; an allow needs the resolved form or the literal text.
+        if any(item.matches(t, *args) for t in targets) or any(
+                item.matches(t, *args) for t in raw if not allows or item.pattern == t):
+            return True
+        resolved = item if allows else self._resolve_rule_directory(item)
+        return resolved is not item and any(resolved.matches(t, *args) for t in targets)
 
     @staticmethod
     def _resolve_rule_directory(item):

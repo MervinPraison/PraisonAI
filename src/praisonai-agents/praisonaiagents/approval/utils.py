@@ -75,7 +75,8 @@ _SHELL_TOOLS = frozenset({
 # NOTE: ``apply_patch`` is deliberately absent. It takes ``patch`` (multi-file
 # patch text), not a single path, so there is no stable path to pin a scoped
 # grant to — it falls through to ``tool:apply_patch:<args-hash>`` rather than a misleading
-# ``edit:<...>`` target that could silently cover unrelated files on reuse.
+# ``edit:<...>`` target that could silently cover unrelated files on reuse. Rules that
+# deny or ask about one of its files count through :func:`patch_targets`.
 _FILE_TOOL_PREFIXES: Dict[str, str] = {
     "edit_file": "edit",
     "acp_edit_file": "edit",
@@ -227,6 +228,34 @@ def target_prefixes(tool_name: str) -> tuple:
 def build_call_target(tool_name: str, arguments: Optional[Dict[str, Any]] = None) -> str:
     """Target for one exact call: ``tool:<name>:<args-hash>`` (bare without arguments)."""
     return f"tool:{tool_name}:{hash_tool_args(arguments)}" if arguments else f"tool:{tool_name}"
+
+
+def patch_targets(tool_name: str, arguments: Optional[Dict[str, Any]] = None) -> List[str]:
+    """Targets of the files an ``apply_patch`` call names: ``edit:a.py``, ``write:new.py``.
+
+    Empty for other tools and for a text that is not a patch, which the tool refuses.
+    """
+    if tool_name != "apply_patch":
+        return []
+    from ..tools.edit_tools import EditTools
+
+    targets: Dict[str, None] = {}
+    for name, patch in (arguments or {}).items():
+        if not isinstance(patch, str) or str(name).strip().rstrip("=").strip().lower() != "patch":
+            continue
+        try:
+            ops = EditTools._parse_patch(patch)
+        except ValueError:
+            continue
+        for op in ops:
+            if op["op"] == "move":
+                targets[f"move:{op['src']}"] = targets[f"write:{op['dst']}"] = None
+                if op["hunks"]:
+                    targets[f"edit:{op['src']}"] = None
+            else:
+                kind = {"add": "write", "update": "edit"}.get(op["op"], op["op"])
+                targets[f"{kind}:{op['path']}"] = None
+    return list(targets)
 
 
 def build_diff_preview(

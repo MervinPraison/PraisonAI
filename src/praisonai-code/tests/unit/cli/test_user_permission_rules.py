@@ -1038,3 +1038,11 @@ def test_a_pattern_of_user_and_file_keeps_its_place_in_the_file(tmp_path, other)
     agent = Agent(name="a", instructions="i", approval=ApprovalConfig(backend=backend, permissions=user))
     attach_file_permissions(agent, {}, {"permissions": {"bash:echo *": "ask", **other}})
     assert _decide(backend, ECHO[0], **ECHO[1]).approved
+
+
+@pytest.mark.parametrize("rules, approved", [
+    ({"apply_patch": "allow"}, True), ({"apply_patch": "allow", "edit:a.md": "ask"}, False),
+    ({"apply_patch": "allow", "edit:a.md": "deny"}, False), ({"apply_patch": "allow", "edit:b.md": "deny"}, True)])
+def test_a_rule_on_a_file_that_a_patch_names_counts(tmp_path, rules, approved):
+    patch = "*** Update File: ./a.md\n@@\n" + "a" * 100 + "\n===\nb"
+    assert _decide(_backend(tmp_path, rules), "apply_patch", patch=patch).approved is approved

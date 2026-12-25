@@ -400,7 +400,7 @@ class InteractiveCLIApprovalBackend:
         tool. The narrowest one that matches decides, and ``*`` only if no other does.
         A call that only these forms allow must stay inside the project.
         """
-        from praisonaiagents.approval.utils import build_permission_target, read_tool_paths
+        from praisonaiagents.approval.utils import build_permission_target, patch_targets, read_tool_paths
 
         name, agent = request.tool_name, request.agent_name
         # Spelled as dispatch reads them.
@@ -408,13 +408,14 @@ class InteractiveCLIApprovalBackend:
         target = build_permission_target(name, args)
         if target.startswith("tool:"):  # holds a hash of the arguments as they were sent
             target = build_permission_target(name, request.arguments)
+        also = patch_targets(name, args)
         allowed = first.action == PermissionAction.ALLOW
         if not first.needs_approval if first.rule is None else not (
                 first.rule.matches(target) or allowed and first.rule.matches(name)):
             if allowed and first.rule and first.rule.id in self.permission_manager._declared_ids:
                 own = self.permission_manager.user_rules_only()  # a file does not lift the user's ``ask``
                 rule = own.check(first.target, agent).rule is None and (
-                    own.check_call(name, target, agent).rule
+                    own.check_call(name, target, agent, also).rule
                     or own._user_rule(agent, lambda r: r.matches(name) or r.matches(f"tool:{name}")))
                 if rule and rule.action == PermissionAction.ASK:
                     return PermissionResult(
@@ -435,7 +436,7 @@ class InteractiveCLIApprovalBackend:
                 manager._call = SimpleNamespace(run=(cwd, {}))  # where relative paths start
 
         # For a read, the rules on its paths count and not those on its name.
-        result = (manager.check_call(name, target, agent) if read_tool_paths(name) is None
+        result = (manager.check_call(name, target, agent, also) if read_tool_paths(name) is None
                   else manager.check(target, agent_name=agent))
         if allowed:
             if result.rule is None and not first.rule.matches(target) and self.permission_manager.resolve_tool_action(
