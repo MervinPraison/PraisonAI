@@ -18,6 +18,7 @@ _ROWS = (
     ("not_run", "📝", "Not Run"),
     ("xfail", "⚠️", "XFail"),
 )
+STATUS_ICONS = {key: icon for key, icon, _ in _ROWS}
 
 
 def summary_lines(totals: Dict[str, int], ci: bool = False) -> List[str]:
