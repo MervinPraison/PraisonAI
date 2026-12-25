@@ -124,6 +124,19 @@ async def test_a_claude_that_does_not_read_its_prompt_times_out(child, limit_whe
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("exit_code", [0, 3])
+async def test_a_claude_with_a_long_error_output_does_not_hang(child, exit_code):
+    code = f"import sys; sys.stderr.write('x' * 1_000_000 + 'why'); print('ok'); sys.exit({exit_code})"
+    child.cli = [sys.executable, "-c", code]
+    backend = _backend(ClaudeCodeBackend, child)
+    backend.config.input = "arg"
+    backend.config.timeout_ms = 30_000
+    deltas = [delta async for delta in backend.stream("hi")]
+    assert deltas[0].content == "ok"
+    assert [delta.content[-4:] for delta in deltas[1:]] == (["xwhy"] if exit_code else [])
+
+
+@pytest.mark.asyncio
 async def test_a_failed_claude_stream_does_not_wait_for_a_child(child, limit_when_up):
     """The CLI has ended, but its child holds stderr."""
     child.cli = child.failed_cli

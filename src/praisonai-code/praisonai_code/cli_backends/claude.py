@@ -198,7 +198,7 @@ class ClaudeCodeBackend:
     async def stream(self, prompt: str, **kwargs) -> AsyncIterator[CliBackendDelta]:
         """Stream response deltas from Claude CLI."""
         cmd = self._build_command(prompt, output_format="stream-json", **kwargs)
-        process = None
+        process = errors = None
         guard = contextlib.ExitStack()
         finished = False
         
@@ -213,6 +213,8 @@ class ClaudeCodeBackend:
             )
             running.add(process)
             guard.enter_context(ends_with_program(process))
+            # Read from the start: the CLI stops once the pipe is full.
+            errors = asyncio.ensure_future(process.stderr.read())
             loop = asyncio.get_running_loop()
             deadline = loop.time() + self.config.timeout_ms / 1000
             
@@ -250,7 +252,7 @@ class ClaudeCodeBackend:
                 
             if process.returncode != 0:
                 # A child that is still running may hold it
-                stderr = await asyncio.wait_for(process.stderr.read(), deadline - loop.time())
+                stderr = await asyncio.wait_for(errors, deadline - loop.time())
                 error_msg = stderr.decode() if stderr else f"Process exited {process.returncode}"
                 yield CliBackendDelta(
                     type="error",
@@ -279,6 +281,8 @@ class ClaudeCodeBackend:
             # An error, a cancellation, or a caller that stopped reading. The CLI may
             # have ended by itself, with a child that still holds its output.
             guard.close()
+            if errors:
+                errors.cancel()
             if process and not finished:
                 await end_async_process(process)
     
