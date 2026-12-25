@@ -184,7 +184,12 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
 
         async def _new(msg):
             user_id = msg.sender.user_id if msg.sender else "unknown"
-            self._session.reset(user_id)
+            # The route chat() gets, so a shared per_chat group session resets.
+            self._session.reset(
+                user_id,
+                account=getattr(self.config, "account", "default"),
+                chat_id=msg.channel.channel_id if msg.channel else "",
+            )
             return "Session reset. Send a message to start a new conversation."
 
         async def _help(msg):
