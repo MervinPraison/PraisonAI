@@ -110,6 +110,15 @@ class AsyncSQLiteConversationStore(AsyncConversationStore):
             ON {messages_table}(session_id)
         """)
         
+        # Same names as the sync SQLite store, which may open the same file.
+        for index, target in (
+            (f"idx_{sessions_table}_user", f"{sessions_table}(user_id)"),
+            (f"idx_{sessions_table}_agent", f"{sessions_table}(agent_id)"),
+            (f"idx_{sessions_table}_updated", f"{sessions_table}(updated_at DESC)"),
+            (f"idx_{messages_table}_created", f"{messages_table}(session_id, created_at)"),
+        ):
+            await self._conn.execute(f"CREATE INDEX IF NOT EXISTS {index} ON {target}")
+        
         await self._conn.commit()
     
     async def create_session(self, session: ConversationSession) -> ConversationSession:

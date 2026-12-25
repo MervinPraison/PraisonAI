@@ -91,6 +91,10 @@ class _SQLiteConversationStoreBase(ConversationStore):
             CREATE INDEX IF NOT EXISTS idx_{self.table_prefix}sessions_agent
             ON {self.sessions_table}(agent_id)
         """)
+        cur.execute(f"""
+            CREATE INDEX IF NOT EXISTS idx_{self.table_prefix}sessions_updated
+            ON {self.sessions_table}(updated_at DESC)
+        """)
 
         cur.execute(f"""
             CREATE TABLE IF NOT EXISTS {self.messages_table} (
