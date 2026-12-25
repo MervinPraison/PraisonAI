@@ -668,6 +668,12 @@ def _normalize_multimodal_result(result: Any) -> Optional[List[Dict[str, Any]]]:
     return None
 
 
+def _tool_error(result):
+    """The error text of a failed tool's result for the AFTER_TOOL hook, else ``None``."""
+    error = isinstance(result, dict) and result.get("error")
+    return str(error or "") or None
+
+
 def _with_additional_context(result: Any, context: str) -> Any:
     """Add an AFTER_TOOL hook's ``additional_context`` to a tool result.
 
@@ -2428,7 +2434,7 @@ class ToolExecutionMixin:
             from ..hooks import HookEvent, AfterToolInput
             
             # Extract error information from normalized result if available
-            tool_error = None
+            tool_error = _tool_error(result)
             if hasattr(self, '_last_normalized_result') and self._last_normalized_result:
                 if not self._last_normalized_result.success and self._last_normalized_result.error_message:
                     tool_error = self._last_normalized_result.error_message
