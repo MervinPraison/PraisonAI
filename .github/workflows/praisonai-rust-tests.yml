@@ -23,6 +23,11 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  # Backtraces keep their file and line numbers. Full debug info, which only a
+  # debugger reads, costs about a quarter of the compile time and half the disk.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
 jobs:
   tests:
     name: cargo test (${{ matrix.os }})
@@ -41,6 +46,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src/praisonai-rust
+          # Pull requests read main's cache. One saved by a pull request is seen by
+          # nobody else, takes up to 20 s to upload and pushes other caches out.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Tests
         run: cargo test --workspace --no-fail-fast
 
@@ -60,5 +68,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src/praisonai-rust
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Clippy
         run: cargo clippy -p praisonai-cli -p praisonai-derive --all-targets --no-deps -- -D warnings
