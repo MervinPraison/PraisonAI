@@ -18,20 +18,20 @@ function withCamelCase(options: Record<string, unknown>): Record<string, unknown
 export async function unknownOption({ command, subcommand, options }: ParsedArgs): Promise<string | undefined> {
   // An option may have swallowed the command (`--quiet chat hi`): then it is the option that is wrong.
   const commands = validateCommand(command) ? [command] : Object.keys(COMMANDS);
-  const known = new Set(commands.flatMap((name) => {
+  const known = new Map(commands.flatMap((name) => {
     const { subcommands = {} } = COMMANDS[name];
     const chosen = subcommand ? [subcommands[subcommand]] : Object.values(subcommands);
-    return [...getAllFlags(name), ...chosen.flatMap(({ flags = [] }) => flags)].map((flag) => flag.name);
+    return [...getAllFlags(name), ...chosen.flatMap(({ flags = [] }) => flags)].map((flag) => [flag.name, flag.type] as const);
   }));
   const wrong = Object.keys(options).find((name) => !known.has(name) && name !== 'help' && name !== 'h');
   if (wrong === undefined) return undefined;
 
   const [name] = wrong.split('=');
   const { suggest_similar } = await import('../../config');
-  const near = known.has(name) ? [`${name} <value>`] : name.length === 1 ? [] : suggest_similar(name.replace(/^no-/, ''), [...known]);
+  const near = known.has(name) ? [known.get(name) === 'boolean' ? name : `${name} <value>`] : name.length === 1 ? [] : suggest_similar(name.replace(/^no-/, ''), [...known.keys()]);
   const written = `${wrong.length === 1 ? '-' : '--'}${wrong}`;
   if (near.length === 0 && commands.length > 1) return `Unknown option: ${written}. "praisonai-ts help" shows the commands and options`;
-  const names = (near.length > 0 ? near : [...known]).map((option) => `--${option}`).join(', ');
+  const names = (near.length > 0 ? near : [...known.keys()]).map((option) => `--${option}`).join(', ');
   return `Unknown option: ${written}. ${near.length > 0 ? 'The nearest is' : 'The options are'} ${names}. Text that starts with a dash goes after "--".`;
 }
 

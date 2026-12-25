@@ -16,7 +16,27 @@ it('a flag without a value does not take the next word', async () => {
   expect(out).not.toContain('Validate');
 });
 
+it('an on/off option takes true or false, with = or as the next word', async () => {
+  const { parseArgs } = await import('../../../src/cli');
+  const read = (...argv: string[]) => {
+    const { args, options } = parseArgs(argv);
+    return { args, options };
+  };
+  for (const written of [['--json=true'], ['--json', 'true'], ['--json']]) {
+    expect(read('chat', 'hi', ...written)).toEqual({ args: ['hi'], options: { json: true, output: 'json' } });
+  }
+  for (const written of [['--stream=false'], ['--stream', 'false'], ['-s', 'false']]) {
+    expect(read('chat', ...written, 'hi')).toEqual({ args: ['hi'], options: { stream: false } });
+  }
+  expect(read('chat', 'hi', '--json=false')).toEqual({ args: ['hi'], options: { json: false } });
+  // The only word that is left is the argument: `true` is a program too.
+  expect(read('sandbox', 'check', '--json', 'true').args).toEqual(['true']);
+  expect(read('chat', '--stream', '--', 'false', 'hi').args).toEqual(['false', 'hi']);
+  expect(read('mcp', 'add', 'x', 'server', '--verbose', 'true').args).toEqual(['x', 'server', 'true']);
+});
+
 it.each([
+  [['chat', 'hi', '--json=yes'], '--json=yes. The nearest is --json. '],
   [['chat', 'hi', '--no-stream'], '--no-stream. The nearest is --stream'],
   [['chat', 'hi', '--quiet'], '--quiet. The options are --verbose, --config'],
   [['chat', 'hi', '--agent-id', 'a'], '--agent-id. The options are'],

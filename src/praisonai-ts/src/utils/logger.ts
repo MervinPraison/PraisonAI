@@ -257,6 +257,8 @@ export class Logger {
     private static verbose: boolean = true;
     private static pretty: boolean = false;
     private static formatter: LogFormatter | null = null;
+    /** Every line goes to stderr: stdout is for the JSON of a command. @internal */
+    static offStdout = false;
     /** Agent runs in progress (see {@link Logger.duringRun}). */
     private static runs: Record<RunLogs, number> = { all: 0, warnings: 0, none: 0 };
     /** What the runs let through that `runVerbosity` does not know about, and how many there are. */
@@ -418,6 +420,8 @@ export class Logger {
             console.error(line);
         } else if (level === LogLevel.WARN) {
             console.warn(line);
+        } else if (this.offStdout) {
+            console.error(line);
         } else {
             console.log(line);
         }
