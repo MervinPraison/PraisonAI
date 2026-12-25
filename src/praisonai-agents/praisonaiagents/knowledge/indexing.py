@@ -513,6 +513,18 @@ class FileTracker:
                 pass
 
 
+def _content_hash(path: str) -> str:
+    """Digest of the whole file, read in blocks: about 4 ms per MB, far less than embedding it.
+
+    ``FileTracker`` only looks at the time and size of a large file.
+    """
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        while block := f.read(1024 * 1024):
+            digest.update(block)
+    return digest.hexdigest()
+
+
 def _source_id(source: Any) -> str:
     """Identity of a source that survives edits: its path, or a digest of raw text."""
     source = str(source)
@@ -588,7 +600,7 @@ def _index_one(knowledge: Any, source: str, scope: Dict[str, Any], stored: Dict[
     config = getattr(knowledge, "config", None) or {}
     embedder = config.get("embedder") or {}
     source_hash = hashlib.sha256(json.dumps([
-        FileTracker().get_file_info(source)["hash"] if is_file else source_id,
+        _content_hash(source) if is_file else source_id,
         config.get("chunker"),
         embedder.get("provider"), (embedder.get("config") or {}).get("model")
         or os.environ.get("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small"),  # as Chroma does

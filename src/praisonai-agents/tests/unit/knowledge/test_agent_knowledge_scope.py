@@ -1,6 +1,7 @@
 """Regression tests for Agent knowledge scoping and restart deduplication (#7816 Gap 1)."""
 
 import itertools
+import os
 import sqlite3
 from types import SimpleNamespace
 
@@ -511,6 +512,26 @@ def test_folder_restart_only_touches_the_files_that_changed(db_path, tmp_path, m
     assert "nine" in _context(agent, "office")
     assert _context(agent, "canteen soup") == ""
     assert stored == ["The refund window is 14 days."]
+
+
+def test_large_file_is_compared_by_its_content(db_path, tmp_path, monkeypatch):
+    doc = tmp_path / "guide.md"
+    padding = " " * (1024 * 1024)  # From 1 MB on, FileTracker compares only time and size
+    doc.write_text("The refund window is 30 days." + padding)
+    before = doc.stat()
+    _agent(db_path, [doc])._ensure_knowledge_processed()
+
+    doc.write_text("The refund window is 14 days." + padding)
+    os.utime(doc, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert (doc.stat().st_size, doc.stat().st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+    ctx = _context(_agent(db_path, [doc]), "refund window")
+    assert "14 days" in ctx and "30 days" not in ctx
+
+    os.utime(doc, (1, 1))  # A copy or checkout with another time is still the same text
+    stored = []
+    monkeypatch.setattr(Knowledge, "store", lambda self, text, **kwargs: stored.append(text))
+    assert "14 days" in _context(_agent(db_path, [doc]), "refund window")
+    assert stored == []
 
 
 def test_a_native_backend_crash_on_a_file_does_not_end_the_process(db_path, tmp_path, monkeypatch):
