@@ -437,6 +437,50 @@ def test_doctor_json_single_document_with_turn(monkeypatch, tmp_path):
     assert payload["turn"]["response"] == "turn-ok"
 
 
+@pytest.mark.parametrize("command", ["doctor", "test"])
+@pytest.mark.parametrize("probe_ok, turn_result, response, text", [
+    (True, (True, "pong"), "pong", "Turn test (slack): OK\npong\n"),
+    (True, (False, "no key"), "no key", "Turn test (slack): FAIL\nError: no key\n"),
+    (False, (True, "never asked"), "channel 'slack' probe failed — cannot run --turn",
+     "Error: channel 'slack' probe failed — cannot run --turn\n"),
+])
+def test_turn_reports_the_same_way_in_doctor_and_test(
+    monkeypatch, tmp_path, command, probe_ok, turn_result, response, text
+):
+    """A passed turn, a failed turn and a failed probe, as JSON and as text."""
+    typer_testing = pytest.importorskip("typer.testing")
+    import json
+    from types import SimpleNamespace
+
+    from praisonai_bot.cli.commands import gateway
+
+    async def probe(self):
+        return ProbeResult(ok=probe_ok, platform=self._platform)
+
+    async def fake_turn(config_path, channel_name, prompt):
+        return turn_result
+
+    monkeypatch.setattr(Bot, "probe", probe)
+    monkeypatch.setattr(gateway, "_run_gateway_turn_test", fake_turn)
+    monkeypatch.setattr(
+        gateway, "_run_shell_readiness_check",
+        lambda _cfg: SimpleNamespace(ok=True, message="ok", issues=[]),
+    )
+    cfg = tmp_path / "gateway.yaml"
+    cfg.write_text("channels:\n  slack:\n    platform: slack\n    token: s\n")
+
+    ok = probe_ok and turn_result[0]
+    args = [command, "--config", str(cfg), "--turn", "hi"]
+    result = typer_testing.CliRunner().invoke(gateway.app, args + ["--json"])
+    assert json.loads(result.stdout)["turn"] == {
+        "channel": "slack", "ok": ok, "response": response,
+    }
+    assert result.exit_code == (0 if ok else 1)
+    result = typer_testing.CliRunner().invoke(gateway.app, args)
+    assert result.stdout.endswith(text)
+    assert result.exit_code == (0 if ok else 1)
+
+
 def test_doctor_turn_runs_when_other_channel_fails(monkeypatch, tmp_path):
     """--channel slack --turn runs when slack ok even if telegram fails."""
     typer_testing = pytest.importorskip("typer.testing")
