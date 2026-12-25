@@ -7,7 +7,7 @@ import { AgentFlow, Task, TaskConfig, type WorkflowContext } from './index';
 import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
 import * as fs from 'fs';
 import * as path from 'path';
-import { chatInScope, noteStepAgent } from './loop-scope';
+import { chatInScope, noteNamesake, noteStepAgent } from './loop-scope';
 import { actionPrompt, fillTask, flowCondition, flowVariables, inputPrompt } from './step-prompt';
 import { Logger } from '../utils/logger';
 import { functionTool } from '../tools/agent-tools';
@@ -1105,8 +1105,14 @@ export class YAMLWorkflowParser {
   parseSteps(stepsData: any[]): FlowStep[] {
     const steps: FlowStep[] = [];
     const names = new Set<string>(stepsData.map((step) => step?.name).filter(Boolean));
+    const given = new Set(names);
     for (const stepData of stepsData) {
-      const step = this.parseSingleStep(this.withOwnName(stepData, names, steps.length + 1));
+      const named = this.withOwnName(stepData, names, steps.length + 1);
+      const step = this.parseSingleStep(named);
+      if (step && named !== stepData) {
+        const agent = this._agents[stepData.agent]?.name ?? stepData.agent;
+        if (!given.has(agent)) noteNamesake(step, agent);
+      }
       if (step !== null && step !== undefined) steps.push(step);
     }
     return steps;

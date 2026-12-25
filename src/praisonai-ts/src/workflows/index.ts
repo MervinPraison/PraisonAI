@@ -7,7 +7,7 @@ import { timerDelay } from '../utils/timers';
 import { ranOutOfTime } from '../agent/features/turn-end';
 import { Loop, type LoopConfig } from './loop';
 import {
-  agentOfStep, chatInScope, effectiveWorkers, forkContext, isTeamTask, mergeForks, mergeIncluded, noteRetry, noteStepAgent, noteWrite,
+  agentOfStep, chatInScope, effectiveWorkers, forkContext, isTeamTask, keepResult, mergeForks, mergeIncluded, noteRetry, noteStepAgent, noteWrite,
   runPool, setWatch, shareFork, sharedAgents, valueOf, watchOf, watchedStep, withStepSignal,
 } from './loop-scope';
 import { throwIfCancelled, untilAborted } from '../agent/cancelled';
@@ -70,7 +70,7 @@ export interface WorkflowContext {
   input?: any;
   /** Aborts when the run is cancelled. Pass it to what a step waits for, such as `fetch`. */
   signal?: AbortSignal;
-  /** The output of the step with that name, else the variable with that name. */
+  /** The output of the step with that name, else the variable with that name. In a YAML file, the name of an agent gives its last answer. */
   get<T = any>(name: string): T | undefined;
   set(key: string, value: any): void;
 }
@@ -907,7 +907,7 @@ export class AgentFlow<TInput = any, TOutput = any> {
     const result = await watchedStep(context, place, task.name, agentOfStep(step), () => task.run(input, context));
     // What a cancelled agent said so far is not the output of the step.
     throwIfCancelled(context.signal);
-    context.stepResults.set(task.name, result);
+    keepResult(context, task, result);
 
     if (result.status === 'failed') {
       return {

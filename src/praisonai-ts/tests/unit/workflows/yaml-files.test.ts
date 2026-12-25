@@ -73,6 +73,41 @@ steps:
   expect(sent(3, 'user')).toBe('Find milk');
 });
 
+it('gives the last answer of an agent under its name, and the answer of each step under the name of the step', async () => {
+  const parse = (steps: string) => new YAMLWorkflowParser().parseString(`
+agents: { w: { role: W }, r: { role: R } }
+steps:
+${steps}`);
+  const flow = parse(`
+  - { agent: w, action: Draft }
+  - { agent: r, action: "Review {{w}}" }
+  - { agent: w, action: Final }
+  - { agent: w, action: Never, condition: "1 > 2" }
+  - { agent: r, action: "{{w}} {{w_output}} {{w_3}}", condition: "w contains 3" }
+`);
+  const { results, context } = await flow.run('x');
+  expect(results.map((step) => step.stepName)).toEqual(['w', 'r', 'w_3', 'w_4', 'r_5']);
+  expect([sent(1, 'user'), sent(3, 'user')]).toEqual([expect.stringMatching(/^Review answer 1/), expect.stringMatching(/^answer 3 answer 1 answer 3/)]);
+  expect(['w', 'w_3', 'r', 'r_5'].map((name) => context.get(name))).toEqual(['answer 3', 'answer 3', 'answer 4', 'answer 4']);
+
+  // In a loop, that is the answer of this round.
+  await parse(`
+  - loop: { over: items }
+    steps:
+      - { agent: w, action: Draft }
+      - { agent: r, action: "Review {{w}}" }
+      - { agent: w, action: Final }
+`).run('x', { variables: { items: ['a', 'b'] } });
+  expect([sent(5, 'user'), sent(8, 'user')]).toEqual([expect.stringMatching(/^Review answer 5/), expect.stringMatching(/^Review answer 8/)]);
+
+  // A step that was given the name keeps it.
+  const named = await parse(`
+  - { name: w, agent: r, action: Named }
+  - { agent: w, action: Other }
+`).run('x');
+  expect(named.context.get('w')).toBe('answer 11');
+});
+
 it.each([['continue', ['skipped', 'completed']], ['stop', ['failed']], ['sometimes', ['failed']]])('on_error: %s', async (policy, statuses) => {
   const fail = jest.fn(() => { throw new Error('no'); });
   const parser = new YAMLWorkflowParser({ fail });
