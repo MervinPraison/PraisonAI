@@ -79,3 +79,18 @@ def test_broken_praisonai_tools_is_still_reported_as_not_found(
     with caplog.at_level(logging.WARNING):
         assert resolver.resolve("probe_nothing") is None
     assert "Tool 'probe_nothing' not found in any source" in caplog.text
+
+
+
+@pytest.mark.parametrize("name", ["probe-wiki-page", "PROBE_WIKI_PAGE"])
+def test_alias_uses_the_missing_dependency_reason(resolver, tools_package, caplog, name):
+    config = {"roles": {"a": {"role": "r", "tools": [name]}}}
+    with caplog.at_level(logging.WARNING):
+        assert resolver.resolve_all_from_yaml(config) == {}
+    assert MISSING in caplog.text
+    assert "not found" not in caplog.text
+    assert MISSING in resolver.describe_unresolved(name)
+
+    tools_package.installed = True
+    assert resolver.resolve_all_from_yaml(config) == {name: weather}
+    assert MISSING not in resolver.describe_unresolved(name)
