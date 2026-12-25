@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, NoReturn, Optional
 
 from praisonai_bot.bots._channel_access import (
-    ACCESS_KEYS, channel_access_kwargs, split_ids, whatsapp_filter,
+    ACCESS_KEYS, channel_access_kwargs, denies_unknown, split_ids, whatsapp_filter,
 )
 from praisonai_bot.bots._streaming import StreamingConfig
 
@@ -852,7 +852,7 @@ class BotHandler:
                 if groups:
                     parts.append(f"groups: {', '.join(groups)}")
                 print(f"Filtering: self + {' + '.join(parts)}")
-            elif (bot.config.metadata.get("deny_unknown_users")
+            elif (denies_unknown(bot.config)
                   or bot.config.unknown_user_policy == "pair"):
                 print("Filtering: self + the owner and paired users")
             elif chats:

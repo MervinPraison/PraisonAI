@@ -101,7 +101,7 @@ def channel_access_kwargs(cfg: Mapping[str, Any]) -> Dict[str, Any]:
     for key in ("admin_users", "user_allowed_commands"):
         if cfg.get(key) is not None:  # empty = no admins, no extra commands
             metadata[key] = split_ids(cfg[key])
-    if policy == "deny":  # BotConfig cannot tell a written deny from its default
+    if policy == "deny":  # kept apart from the default of BotConfig, see ``denies_unknown``
         metadata["deny_unknown_users"] = True
     if metadata:
         kwargs["metadata"] = metadata
@@ -176,6 +176,17 @@ def access_setting(config: Any, key: str) -> Any:
     if value is None and isinstance(metadata, dict):
         value = metadata.get(key)
     return value
+
+
+def denies_unknown(config: Any) -> bool:
+    """Whether ``unknown_user_policy: deny`` was written, in a channel block or in Python.
+
+    ``BotConfig`` gives its default a type of its own (older core releases do not).
+    """
+    if access_setting(config, "deny_unknown_users"):
+        return True
+    default, policy = (getattr(c, "unknown_user_policy", None) for c in (type(config), config))
+    return isinstance(default, str) and type(default) is not str and type(policy) is str and policy == "deny"
 
 
 def bare_id(entry: Any, platform: str) -> str:
