@@ -15,6 +15,7 @@ from typing import Any, Callable, Dict, List, Optional, Set
 from praisonaiagents.bots import ChatCommandInfo
 
 logger = logging.getLogger(__name__)
+_MAX_SENT_MESSAGES = 1_024
 
 
 class ChatCommandMixin:
@@ -675,6 +676,27 @@ class MessageHookMixin:
         except Exception as e:
             logger.debug(f"MESSAGE_RECEIVED hook error (non-fatal): {e}")
         return result
+
+    def _record_sent(self, chat_id: Any, message_id: Any, text: str) -> None:
+        """Remember a message, for platforms whose replies carry only its id (Issue #7164)."""
+        if not message_id or not text:
+            return
+        messages = self.__dict__.setdefault("_sent_messages", {})
+        key = (str(chat_id), str(message_id))
+        messages.pop(key, None)
+        messages[key] = text
+        if len(messages) > _MAX_SENT_MESSAGES:
+            del messages[next(iter(messages))]
+
+    @staticmethod
+    def _with_quote(message: Any, text: str) -> str:
+        """``text`` with the message it replies to, if any, quoted above it."""
+        quoted = getattr(message, "quoted", None)
+        if quoted is None or not quoted.text.strip():
+            return text
+        from praisonaiagents.bots import BotMessage
+
+        return BotMessage(content=text or "", quoted=quoted).prompt_text
 
     def _is_narrated_silence(self, content: str) -> bool:
         if not getattr(self, "_allow_silence", False):
