@@ -6,6 +6,7 @@ non-transient error (card declined, bad arguments) runs once and reaches the
 model as the tool result; a timeout or connection error is retried and then
 reported the same way. Same behaviour on the OpenAI and litellm routes.
 """
+import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -141,3 +142,25 @@ def test_a_constructor_error_is_not_blamed_on_an_argument_that_is_dropped():
     agent = Agent(name="a", instructions="x", llm="gpt-4o-mini", tools=[Unavailable])
     result = agent.execute_tool("Unavailable", {"query": "x", "unknown": 1})
     assert result["error"] == "card declined"
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_a_constructor_error_is_not_blamed_on_arguments_that_do_not_fit(mode):
+    """The name of a parameter is no reason to construct the tool again."""
+    built = []
+
+    class Broken:
+        """Look something up."""
+        def __init__(self):
+            built.append(1)
+            raise RuntimeError("card declined")
+
+        def run(self, timeout: int) -> str:
+            return "ok"
+
+    agent = Agent(name="a", instructions="x", llm="gpt-4o-mini", tools=[Broken])
+    if mode == "chat":
+        result = agent.execute_tool("Broken", {"query": "x"})
+    else:
+        result = asyncio.run(agent.execute_tool_async("Broken", {"query": "x"}))
+    assert (result, len(built)) == ({"error": "card declined"}, 1)

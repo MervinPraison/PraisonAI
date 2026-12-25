@@ -4990,8 +4990,7 @@ class ToolExecutionMixin:
         except (TypeError, ValueError):
             return False
         try:
-            # A tool class gives its plain method: only the call itself fills ``self``.
-            sig.bind(**{**({"self": None} if "self" in sig.parameters else {}), **(arguments or {})})
+            sig.bind(**(arguments or {}))
         except TypeError:
             return True
         return False
