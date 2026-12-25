@@ -326,8 +326,8 @@ class PermissionAllowlist:
         permission = self._tools[tool_name]
         if not permission.allowed_paths:
             return True
-        if path is None:
-            return True
+        if path is None:  # the tool is limited to paths, and this call names none
+            return False
         from ..tools.path_safety import is_within_root
         return any(is_within_root(path, allowed) for allowed in permission.allowed_paths)
 

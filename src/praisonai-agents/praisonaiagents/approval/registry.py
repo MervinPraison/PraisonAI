@@ -195,13 +195,13 @@ _CALL_CONTEXT_ARGS = frozenset({
 
 def _session_target(tool_name: str, arguments: Optional[Dict]) -> str:
     """What a "this session" answer covers: the reusable target, with where and how the call runs."""
-    from .utils import build_permission_target, fold_argument_names, hash_tool_args
+    from .utils import approval_key, build_permission_target, fold_argument_names
 
     target = build_permission_target(tool_name, arguments)
     # An edited call comes as the approver wrote it, so its names may still end in ``=``.
     given = fold_argument_names({k: v for k, v in (arguments or {}).items() if v})
     rest = {k: v for k, v in given.items() if k in _CALL_CONTEXT_ARGS}
-    return f"{hash_tool_args(rest)} {target}" if rest and not target.startswith("tool:") else target
+    return f"{approval_key(rest)} {target}" if rest and not target.startswith("tool:") else target
 
 
 def _answered_all_uses(backend, decision, tool_name, agent_name) -> bool:
@@ -493,9 +493,9 @@ class ApprovalRegistry:
         # session lookup runs. Falls back to ``agent_name`` for backward compat.
         # ``*`` is the sentinel for calls made outside any Agent (e.g. bare
         # module-level tool calls).
-        from .utils import hash_tool_args
+        from .utils import approval_key
         scope = scope_id or agent_name or '*'
-        return f"{scope}:{tool_name}:{hash_tool_args(arguments)}"
+        return f"{scope}:{tool_name}:{approval_key(arguments)}"
 
     def mark_approved(
         self,
@@ -699,6 +699,8 @@ class ApprovalRegistry:
             from .utils import build_permission_target
 
             target = build_permission_target(tool_name, arguments)
+            if target.startswith(f"tool:{tool_name}:unhashable-"):
+                return  # no later call can match it
             manager = PermissionManager(agent_name=agent_name)
             manager.approve(
                 target,

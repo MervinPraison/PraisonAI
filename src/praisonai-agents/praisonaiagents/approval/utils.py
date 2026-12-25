@@ -54,13 +54,27 @@ def hash_tool_args(arguments: Optional[Dict[str, Any]]) -> str:
     de-duplication (``ApprovalRegistry``) and doom-loop detection, so the two
     safety subsystems cannot silently diverge.
 
-    Falls back to ``"unhashable"`` if the arguments cannot be serialised.
+    Falls back to ``"unhashable"`` if the arguments cannot be serialised. That word
+    does not identify a call; approvals use :func:`approval_key`.
     """
     try:
         payload = json.dumps(arguments or {}, sort_keys=True, default=str)
         return hashlib.sha256(payload.encode()).hexdigest()[:16]
     except (TypeError, ValueError):
         return "unhashable"
+
+
+def approval_key(arguments: Optional[Dict[str, Any]]) -> str:
+    """The key under which an answer for these arguments is kept and found again.
+
+    Arguments that cannot be compared get a new key every time, so an answer
+    about one such call never covers another.
+    """
+    key = hash_tool_args(arguments)
+    if key != "unhashable":
+        return key
+    from uuid import uuid4
+    return f"unhashable-{uuid4().hex}"
 
 
 # Tool names that map to a shell-command permission target (``bash:<command>``)
@@ -246,7 +260,7 @@ def target_prefixes(tool_name: str) -> tuple:
 
 def build_call_target(tool_name: str, arguments: Optional[Dict[str, Any]] = None) -> str:
     """Target for one exact call: ``tool:<name>:<args-hash>`` (bare without arguments)."""
-    return f"tool:{tool_name}:{hash_tool_args(arguments)}" if arguments else f"tool:{tool_name}"
+    return f"tool:{tool_name}:{approval_key(arguments)}" if arguments else f"tool:{tool_name}"
 
 
 def patch_targets(tool_name: str, arguments: Optional[Dict[str, Any]] = None) -> List[str]:
