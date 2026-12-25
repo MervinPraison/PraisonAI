@@ -251,6 +251,7 @@ class TestRetryPolicyFromDict:
         """The policy that ``place`` keeps when it is given ``policy``."""
         from praisonaiagents import Agent, tool
         from praisonaiagents.config.feature_configs import ToolConfig
+        from praisonaiagents.tools.registry import get_registry
 
         if place == "ToolConfig":
             return ToolConfig(retry_policy=policy).retry_policy
@@ -263,6 +264,7 @@ class TestRetryPolicyFromDict:
             def look_up(topic: str) -> str:
                 """Look up."""
                 return topic
+            get_registry().unregister("look_up")  # the agent is given the tool itself
             agent = Agent(name="a", tools=[look_up])
         try:
             return agent._effective_tool_retry_policy("look_up")

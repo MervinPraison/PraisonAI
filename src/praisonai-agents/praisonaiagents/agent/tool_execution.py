@@ -4935,6 +4935,8 @@ class ToolExecutionMixin:
         for tool in tools if isinstance(tools, (list, tuple)) else [tools]:
             if isinstance(tool, str):
                 names.add(tool)
+            elif isinstance(tool, (list, tuple)):  # e.g. the definitions of a whole MCP server
+                names |= self._turn_tool_names(tool)
             elif isinstance(tool, dict):
                 fn = tool.get('function') if isinstance(tool.get('function'), dict) else tool
                 if isinstance(fn.get('name'), str):

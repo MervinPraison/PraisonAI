@@ -1455,14 +1455,15 @@ class MCP:
         Returns:
             dict or list: OpenAI-compatible tool definition(s)
         """
-        if self.is_sse and hasattr(self, 'sse_client') and self.sse_client.tools:
-            # Return all tools from SSE client
-            return self._apply_prefix_to_openai_tools(self._permitted_openai_tools(self.sse_client.to_openai_tools()))
-        
-        if self.is_http_stream and hasattr(self, 'http_stream_client') and self.http_stream_client.tools:
-            # Return all tools from HTTP Stream client
-            return self._apply_prefix_to_openai_tools(self._permitted_openai_tools(self.http_stream_client.to_openai_tools()))
-            
+        for remote, name in (
+            (self.is_sse, "sse_client"),
+            (self.is_http_stream, "http_stream_client"),
+            (getattr(self, "is_websocket", False), "websocket_client"),
+        ):
+            client = getattr(self, name, None) if remote else None
+            if client is not None and client.tools:
+                return self._apply_prefix_to_openai_tools(self._permitted_openai_tools(client.to_openai_tools()))
+
         # Synthetic resource/prompt tools (if the server advertises them) are
         # captured up front so resource-only servers still expose something.
         synthetic_tools = self._synthetic_resource_openai_tools()

@@ -33,6 +33,35 @@ def local_tool():
     return "local"
 
 
+def _websocket_server(call, *names):
+    """A server on ``wss://``: its tools are callables of the client, there is no runner."""
+    from praisonaiagents.mcp.mcp_websocket import WebSocketMCPTool
+
+    class Tool(WebSocketMCPTool):
+        def __call__(self, **arguments):
+            return call(self.name, arguments)
+
+    server = _server()
+    del server.runner
+    server.is_websocket = True
+    tools = [Tool(name, name, None, SCHEMA) for name in names]
+    server.websocket_client = SimpleNamespace(
+        tools=tools, to_openai_tools=lambda: [tool.to_openai_tool() for tool in tools])
+    server._tools = tools
+    return server
+
+
+@pytest.fixture(autouse=True)
+def isolated(monkeypatch, tmp_path):
+    from praisonaiagents.tools import trust
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    before = set(trust.EXTERNAL_TOOL_NAMES)
+    yield
+    trust.EXTERNAL_TOOL_NAMES.intersection_update(before)  # tools of a server are added when they run
+
+
 @pytest.fixture
 def agent():
     agent = Agent(name="mcp-list", instructions="x", llm="openai/gpt-4o-mini",
@@ -91,6 +120,19 @@ async def test_server_in_list_is_offered_and_called(monkeypatch, agent, path):
     assert all(set(definition) == {"type", "function"} for definition in agent.sent_tools)
 
 
+@pytest.mark.parametrize("disabled, offered", [(None, ["read_notes", "drop_notes"]), (["drop_notes"], ["read_notes"])])
+def test_a_websocket_server_is_offered_and_called(monkeypatch, agent, disabled, offered):
+    call = MagicMock(return_value="three notes")
+    server = _websocket_server(call, "read_notes", "drop_notes")
+    server.disabled_tools = disabled
+    agent.tools = [server, local_tool]
+    seen = _stub_model(monkeypatch, agent)
+
+    assert agent.chat("read", stream=False) == "done"
+    assert seen[0] == [*offered, "local_tool"]
+    call.assert_called_once_with("read_notes", {"topic": "tea"})
+
+
 def test_private_markers_are_not_sent_and_stay_on_the_definition(agent):
     marked = {"type": "function", "function": {"name": "f", "parameters": SCHEMA},
               "__praisonai_deferrable__": True, "__praisonai_other__": 1}
@@ -129,3 +171,8 @@ def test_stream_dispatches_mcp_from_the_turn_tools(monkeypatch, agent, also_conf
     assert turn_server.runner.call_tool.call_args.args[:2] == ("read_notes", {"topic": "tea"})
     configured_server.runner.call_tool.assert_not_called()
     assert agent._turn_scope_tools() == ()
+
+
+def test_definitions_in_a_nested_list_may_be_called(agent):
+    definition = {"type": "function", "function": {"name": "read_notes", "parameters": SCHEMA}}
+    assert agent._turn_tool_names([[definition], local_tool]) == {"read_notes", "local_tool"}
