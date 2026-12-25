@@ -2,6 +2,10 @@
 
 For the crates `praisonai`, `praisonai-derive` and `praisonai-cli`.
 
+## Unreleased
+
+- Formatting options such as the width in `{:>12}` work for the enums that print the name they have in JSON, such as `Role` and `HookEvent`. Before, they were ignored.
+
 ## 0.5.1
 
 Fixed:

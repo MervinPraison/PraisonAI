@@ -73,7 +73,7 @@ Console script: `praisonai-mcp = praisonai_mcp.__main__:main`
 
 ## Regression gates
 
-- `scripts/check_c12_mcp_imports.sh`
+- `scripts/check_c10_c14_imports.sh mcp`
 - `src/praisonai/tests/unit/test_c12_mcp_backward_compat.py`
 
 ## Deferred (C13+)

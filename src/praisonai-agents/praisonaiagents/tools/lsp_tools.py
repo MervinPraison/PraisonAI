@@ -42,7 +42,7 @@ from __future__ import annotations
 import os
 import re
 import logging
-from typing import List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 
 from .path_safety import resolve_within_root
 
@@ -287,6 +287,27 @@ def _prepare(file_path: str) -> Tuple[Optional[str], Optional[str], Optional[str
     return safe_path, language, None
 
 
+def _query_at(file_path: str, line: Optional[int], character: Optional[int],
+              symbol: Optional[str], ask) -> Tuple[Any, Optional[str]]:
+    """Run ``ask(client, path, line, character)`` at a position or *symbol*.
+
+    Returns ``(result, None)`` on success or ``(None, message)`` on failure.
+    """
+    safe_path, language, err = _prepare(file_path)
+    if err:
+        return None, err
+
+    resolved_line, resolved_char, err = _resolve_position(
+        safe_path, line, character, symbol)
+    if err:
+        return None, err
+
+    return _run_lsp(
+        language,
+        lambda client: ask(client, safe_path, resolved_line, resolved_char),
+        open_path=safe_path)
+
+
 def lsp_definition(file_path: str, line: Optional[int] = None,
                    character: Optional[int] = None,
                    symbol: Optional[str] = None) -> str:
@@ -304,21 +325,10 @@ def lsp_definition(file_path: str, line: Optional[int] = None,
         ``file:line:col  snippet`` for each definition, or a clear message when
         no language server is installed / nothing is found.
     """
-    safe_path, language, err = _prepare(file_path)
+    result, err = _query_at(file_path, line, character, symbol,
+                            lambda client, *at: client.get_definition(*at))
     if err:
         return err
-
-    resolved_line, resolved_char, perr = _resolve_position(
-        safe_path, line, character, symbol)
-    if perr:
-        return perr
-
-    async def _query(client):
-        return await client.get_definition(safe_path, resolved_line, resolved_char)
-
-    result, rerr = _run_lsp(language, _query, open_path=safe_path)
-    if rerr:
-        return rerr
     return _format_locations(result or [], "Definition")
 
 
@@ -339,23 +349,12 @@ def lsp_references(file_path: str, line: Optional[int] = None,
         ``file:line:col  snippet`` for each reference, or a clear message when
         no language server is installed / nothing is found.
     """
-    safe_path, language, err = _prepare(file_path)
+    result, err = _query_at(
+        file_path, line, character, symbol,
+        lambda client, *at: client.get_references(
+            *at, include_declaration=include_declaration))
     if err:
         return err
-
-    resolved_line, resolved_char, perr = _resolve_position(
-        safe_path, line, character, symbol)
-    if perr:
-        return perr
-
-    async def _query(client):
-        return await client.get_references(
-            safe_path, resolved_line, resolved_char,
-            include_declaration=include_declaration)
-
-    result, rerr = _run_lsp(language, _query, open_path=safe_path)
-    if rerr:
-        return rerr
     return _format_locations(result or [], "References")
 
 
@@ -532,22 +531,10 @@ def lsp_implementations(file_path: str, line: Optional[int] = None,
         ``file:line:col  snippet`` for each implementation, or a clear message
         when no language server is installed / nothing is found.
     """
-    safe_path, language, err = _prepare(file_path)
+    result, err = _query_at(file_path, line, character, symbol,
+                            lambda client, *at: client.get_implementations(*at))
     if err:
         return err
-
-    resolved_line, resolved_char, perr = _resolve_position(
-        safe_path, line, character, symbol)
-    if perr:
-        return perr
-
-    async def _query(client):
-        return await client.get_implementations(
-            safe_path, resolved_line, resolved_char)
-
-    result, rerr = _run_lsp(language, _query, open_path=safe_path)
-    if rerr:
-        return rerr
     return _format_locations(result or [], "Implementations")
 
 
@@ -589,20 +576,10 @@ def _format_calls(calls: List, header: str, side_key: str) -> str:
 def _call_hierarchy(file_path: str, line: Optional[int], character: Optional[int],
                     symbol: Optional[str], direction: str) -> str:
     """Shared driver for incoming/outgoing call-hierarchy queries."""
-    safe_path, language, err = _prepare(file_path)
-    if err:
-        return err
-
-    resolved_line, resolved_char, perr = _resolve_position(
-        safe_path, line, character, symbol)
-    if perr:
-        return perr
-
     incoming = direction == "incoming"
 
-    async def _query(client):
-        items = await client.prepare_call_hierarchy(
-            safe_path, resolved_line, resolved_char)
+    async def _query(client, *at):
+        items = await client.prepare_call_hierarchy(*at)
         if not items:
             return None
         side_key = "from" if incoming else "to"
@@ -627,9 +604,9 @@ def _call_hierarchy(file_path: str, line: Optional[int], character: Optional[int
                 combined.append(call)
         return combined
 
-    result, rerr = _run_lsp(language, _query, open_path=safe_path)
-    if rerr:
-        return rerr
+    result, err = _query_at(file_path, line, character, symbol, _query)
+    if err:
+        return err
     if result is None:
         header = "Incoming calls" if incoming else "Outgoing calls"
         return f"{header}: no call-hierarchy symbol at this position"

@@ -49,7 +49,7 @@ class AgentTrainer:
        This requires interactive input from the user.
     
     Example:
-        from praisonai.train.agents import AgentTrainer, TrainingScenario
+        from praisonai_train.train.agents import AgentTrainer, TrainingScenario
         from praisonaiagents import Agent
         
         agent = Agent(instructions="You are a helpful assistant")
