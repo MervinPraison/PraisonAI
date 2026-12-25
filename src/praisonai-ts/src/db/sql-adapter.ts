@@ -97,8 +97,8 @@ export interface SqlDialect {
    * database has itself (`rowid`), or one to add (`seq`) with its definition.
    */
   order: { column: string; definition?: string };
-  /** Turns an INSERT into one that replaces a row with the same id. */
-  upsert(insert: string, updated: string[]): string;
+  /** Turns an INSERT into one that replaces a row with the same `key` (default `id`). */
+  upsert(insert: string, updated: string[], key?: string): string;
   /** Index definitions belong in CREATE TABLE (MySQL has no CREATE INDEX IF NOT EXISTS). */
   inlineIndexes?: boolean;
   /** After the closing bracket of CREATE TABLE. */
@@ -111,8 +111,8 @@ export interface SqlDialect {
 }
 
 /** `ON CONFLICT`, as SQLite, Turso and Postgres write it. */
-export function onConflictUpdate(insert: string, updated: string[]): string {
-  return `${insert} ON CONFLICT (id) DO UPDATE SET ${updated.map((c) => `${c} = excluded.${c}`).join(', ')}`;
+export function onConflictUpdate(insert: string, updated: string[], key = 'id'): string {
+  return `${insert} ON CONFLICT (${key}) DO UPDATE SET ${updated.map((c) => `${c} = excluded.${c}`).join(', ')}`;
 }
 
 function toColumn(value: unknown, column: Column): SqlValue {
@@ -250,8 +250,11 @@ export abstract class SqlDbAdapter implements DbAdapter {
         await connection.run(statement);
       }
     }
-    await connection.run(`DELETE FROM praisonai_meta WHERE ${key} = ?`, ['schema_version']);
-    await connection.run(`INSERT INTO praisonai_meta (${key}, value) VALUES (?, ?)`, ['schema_version', SQL_SCHEMA_VERSION]);
+    // One statement, for the same reason.
+    await connection.run(
+      this.dialect.upsert(`INSERT INTO praisonai_meta (${key}, value) VALUES (?, ?)`, ['value'], key),
+      ['schema_version', SQL_SCHEMA_VERSION],
+    );
   }
 
   // -- Statements -----------------------------------------------------------

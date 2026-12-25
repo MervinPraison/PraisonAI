@@ -16,7 +16,8 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { db } from '../../../src/db';
-import { openWithAnyDriver } from '../../../src/db/sqlite-adapter';
+import { SqlDbAdapter, type SqlConnection } from '../../../src/db/sql-adapter';
+import { openWithAnyDriver, sqliteDialect } from '../../../src/db/sqlite-adapter';
 import type { DbAdapter, DbMessage } from '../../../src/db/types';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'praisonai-contract-'));
@@ -157,6 +158,49 @@ describe.each(databases)('%s keeps what an agent saves', (_name, urlOf) => {
 
 it('sends the Turso token as a header, to the server only', () => {
   expect(seen[0]).toEqual({ url: '/v2/pipeline', authorization: 'Bearer secret' });
+});
+
+it('makes the tables once for programs that start together on an empty database', async () => {
+  // A connection that gives way after each statement, as one to a server does.
+  class Together extends SqlDbAdapter {
+    constructor(private readonly shared: SqlConnection) { super(sqliteDialect('test')); }
+    protected async open(): Promise<SqlConnection> {
+      return { all: async (sql, params) => this.shared.all(sql, params), run: async (sql, params) => this.shared.run(sql, params), close: () => undefined };
+    }
+  }
+  const { connection } = await openWithAnyDriver(':memory:');
+  const shared: SqlConnection = {
+    all: (sql, params = []) => connection.prepare(sql).all(...params),
+    run: (sql, params = []) => connection.prepare(sql).run(...params),
+    close: () => connection.close(),
+  };
+  const programs = [1, 2, 3, 4].map(() => new Together(shared));
+  await Promise.all(programs.map((one, i) => one.saveMessage({ id: `m${i}`, sessionId: 's', role: 'user', content: 'x', createdAt: i })));
+  expect(await programs[0].getMessages('s')).toHaveLength(4);
+  expect(await programs[0].getSchemaVersion()).toBe('1.0');
+  shared.close();
+});
+
+it('Redis: the connection keeps the program running until it is closed', async () => {
+  // `redis` is not among the packages of the tests. An unref()ed connection keeps nothing alive, so an answer
+  // that is awaited over it never comes when nothing else runs.
+  let held = true;
+  const heldAt: Record<string, boolean> = {};
+  jest.doMock('redis', () => ({
+    createClient: () => ({
+      isOpen: true, on() {}, ref() { held = true; }, unref() { held = false; }, connect: async () => undefined,
+      sendCommand: async () => { heldAt.command = held; }, quit: async () => { heldAt.quit = held; },
+    }),
+  }), { virtual: true });
+  try {
+    const adapter = db('redis://localhost:1');
+    await adapter.saveMessage({ id: '1', sessionId: 's', role: 'user', content: 'x', createdAt: 1 });
+    expect(held).toBe(false);
+    await adapter.disconnect();
+    expect(heldAt).toEqual({ command: true, quit: true });
+  } finally {
+    jest.dontMock('redis');
+  }
 });
 
 describe('a database URL', () => {

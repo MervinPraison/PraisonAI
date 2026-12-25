@@ -70,7 +70,10 @@ export class RedisDbAdapter implements DbAdapter {
     await this.connecting?.catch(() => undefined);
     const { client } = this;
     this.client = null;
-    if (client?.isOpen) await client.quit();
+    if (!client?.isOpen) return;
+    // Nothing else may keep the program running until the server has answered.
+    client.ref();
+    await client.quit();
   }
 
   isConnected(): boolean {
