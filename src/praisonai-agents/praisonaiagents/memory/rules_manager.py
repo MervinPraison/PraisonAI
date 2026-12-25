@@ -710,17 +710,35 @@ class RulesManager:
                 rule.priority -= offset
                 self._rules[f"{scope}:{rule.name}"] = rule
         
+        # A project folder can be the workspace, the Git root and an ancestor of
+        # the current directory at once: read each of its rules folders one time.
+        seen_rules_dirs = set()
+
+        def discover(directory, rules_dir_name):
+            rules_dir = os.path.join(directory, rules_dir_name.replace("/", os.sep))
+            if _is_missing(rules_dir):
+                return []
+            source = os.path.normcase(os.path.realpath(rules_dir))
+            if source in seen_rules_dirs:
+                return []
+            seen_rules_dirs.add(source)
+            return self._discover_rules_in_dir(rules_dir)
+
+        # Step 6 walks up from cwd to the workspace/git root, and may pass the
+        # workspace. It then loads the workspace's folders in their place on the way.
+        stop_at = git_root if git_root else workspace
+        cwd = _resolve(Path.cwd())
+        on_walk = workspace != stop_at and workspace.is_relative_to(stop_at) and cwd.is_relative_to(workspace)
+
         # 4. Load workspace rules from .praisonai/rules/
-        workspace_rules_dir = os.path.join(self.workspace_path, self.RULES_DIR_NAME.replace("/", os.sep))
-        workspace_rules = self._discover_rules_in_dir(workspace_rules_dir)
+        workspace_rules = [] if on_walk else discover(self.workspace_path, self.RULES_DIR_NAME)
         for rule in workspace_rules:
             self._rules[f"workspace:{rule.name}"] = rule
         
         # 5. Load additional rules directories (.claude/rules, .windsurf/rules, .cursor/rules)
         for rules_dir_name in self.ADDITIONAL_RULES_DIRS:
             # Check workspace
-            rules_dir = os.path.join(self.workspace_path, rules_dir_name.replace("/", os.sep))
-            additional_rules = self._discover_rules_in_dir(rules_dir)
+            additional_rules = [] if on_walk else discover(self.workspace_path, rules_dir_name)
             for rule in additional_rules:
                 rule.priority = rule.priority + 50  # Slightly higher priority
                 dir_prefix = rules_dir_name.split("/")[0].strip(".")
@@ -728,8 +746,7 @@ class RulesManager:
             
             # Check git root if different
             if git_root and git_root != self.workspace_path:
-                rules_dir = os.path.join(git_root, rules_dir_name.replace("/", os.sep))
-                additional_rules = self._discover_rules_in_dir(rules_dir)
+                additional_rules = discover(git_root, rules_dir_name)
                 for rule in additional_rules:
                     dir_prefix = rules_dir_name.split("/")[0].strip(".")
                     self._rules[f"gitroot_{dir_prefix}:{rule.name}"] = rule
@@ -737,26 +754,24 @@ class RulesManager:
         # 6. Load subdirectory rules (walk up from cwd to workspace/git root).
         # Skipped when cwd is outside that tree, so ancestors such as the
         # user's home directory are never scanned.
-        stop_at = git_root if git_root else workspace
-        current = _resolve(Path.cwd())
+        current = cwd
         if not current.is_relative_to(stop_at):
             current = stop_at
         while current != stop_at and current != current.parent:
+            is_workspace = current == workspace
             # Check .praisonai/rules/
-            subdir_rules_dir = os.path.join(current, self.RULES_DIR_NAME.replace("/", os.sep))
-            subdir_rules = self._discover_rules_in_dir(subdir_rules_dir)
+            subdir_rules = discover(current, self.RULES_DIR_NAME)
             for rule in subdir_rules:
                 rule.priority = rule.priority + 100  # Higher priority for closer dirs
-                self._rules[f"subdir:{rule.name}"] = rule
+                self._rules[f"{'workspace' if is_workspace else 'subdir'}:{rule.name}"] = rule
             
             # Check additional rules directories in subdirs
             for rules_dir_name in self.ADDITIONAL_RULES_DIRS:
-                subdir_rules_dir = os.path.join(current, rules_dir_name.replace("/", os.sep))
-                subdir_rules = self._discover_rules_in_dir(subdir_rules_dir)
+                subdir_rules = discover(current, rules_dir_name)
                 for rule in subdir_rules:
                     rule.priority = rule.priority + 150  # Even higher for subdir additional
                     dir_prefix = rules_dir_name.split("/")[0].strip(".")
-                    self._rules[f"subdir_{dir_prefix}:{rule.name}"] = rule
+                    self._rules[f"{'' if is_workspace else 'subdir_'}{dir_prefix}:{rule.name}"] = rule
             
             current = current.parent
         
