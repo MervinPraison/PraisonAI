@@ -194,7 +194,10 @@ Examples:
         # Check if URL
         if source.startswith(("http://", "https://")):
             try:
-                knowledge.add(source)
+                result = knowledge.add(source)
+                if isinstance(result, dict) and result.get("failed_chunks"):
+                    self.print_status(f"{result['failed_chunks']} of {result['attempted_chunks']} parts of "
+                                      f"{source} could not be stored", "warning")
                 self.print_status(f"✅ Added URL: {source}", "success")
                 return True
             except Exception as e:

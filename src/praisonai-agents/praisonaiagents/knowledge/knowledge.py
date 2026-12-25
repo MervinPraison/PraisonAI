@@ -584,14 +584,21 @@ class Knowledge:
             results = []
             errors = []
             failed_chunks = 0
+            first_error = None
             for path in file_path:
-                result = self._process_single_input(path, user_id, agent_id, run_id, metadata)
+                try:
+                    result = self._process_single_input(path, user_id, agent_id, run_id, metadata)
+                except Exception as e:  # logged; one bad source does not cost the ones after it
+                    first_error = first_error or e
+                    continue
                 results.extend(result.get('results', []))
                 # Per-path failures (e.g. a directory whose files all failed to
                 # embed) must survive aggregation; otherwise a list input hides
                 # them behind the old success-shaped response.
                 errors.extend(result.get('errors', []))
                 failed_chunks += result.get('failed_chunks', 0)
+            if first_error is not None:
+                raise first_error
             return {'results': results, 'relations': [], 'errors': errors,
                     'failed_chunks': failed_chunks}
         
