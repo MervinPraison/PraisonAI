@@ -5,10 +5,9 @@
 import { openExtras, type AgentExtras, type ExtrasOptions } from '../runtime/agent-extras';
 import { openConversation, type Turn } from '../runtime/conversation';
 import { resolveConfig } from '../config/resolve';
-import { printSuccess, printError, outputJson, formatSuccess, formatError } from '../output/json';
+import { printSuccess, outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
-import { EXIT_CODES } from '../spec/cli-spec';
-import { ERROR_CODES, normalizeError } from '../output/errors';
+import { exitMissingArg, exitWithNormalizedError } from '../output/errors';
 
 export interface ChatOptions extends ExtrasOptions {
   model?: string;
@@ -37,14 +36,10 @@ async function ask(extras: AgentExtras | undefined, prompt: string, history: Tur
 
 export async function execute(args: string[], options: ChatOptions): Promise<void> {
   const prompt = args.join(' ');
+  const outputFormat = options.json ? 'json' : (options.output || 'pretty');
   
   if (!prompt) {
-    if (options.json || options.output === 'json') {
-      printError(ERROR_CODES.MISSING_ARG, 'Please provide a prompt');
-    } else {
-      await pretty.error('Please provide a prompt');
-    }
-    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
+    return exitMissingArg(outputFormat, 'Please provide a prompt');
   }
 
   // Resolve config with precedence
@@ -57,7 +52,6 @@ export async function execute(args: string[], options: ChatOptions): Promise<voi
   });
 
   const startTime = Date.now();
-  const outputFormat = options.json ? 'json' : (options.output || 'pretty');
 
   // A script that reads the answer wants plain text.
   const markdown = outputFormat === 'pretty' && Boolean(process.stdout.isTTY);
@@ -107,17 +101,6 @@ export async function execute(args: string[], options: ChatOptions): Promise<voi
     await extras?.close();
   } catch (error) {
     await extras?.close();
-    const cliError = normalizeError(error);
-    
-    if (outputFormat === 'json') {
-      outputJson(formatError(cliError.code, cliError.message, cliError.details));
-    } else {
-      await pretty.error(cliError.message);
-      if (config.verbose && error instanceof Error && error.stack) {
-        await pretty.dim(error.stack);
-      }
-    }
-    
-    process.exit(cliError.exitCode);
+    await exitWithNormalizedError(outputFormat, error, { verbose: config.verbose });
   }
 }

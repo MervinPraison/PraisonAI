@@ -4,8 +4,8 @@ Guardrail chain implementation for composable validation.
 This module provides concrete implementation of guardrail chaining,
 separated from the protocol definitions for clean architecture.
 """
-from typing import List, Dict, Any, Tuple
-from .protocols import GuardrailProtocol
+from typing import List, Dict, Any, Optional, Tuple
+from .protocols import GuardrailProtocol, is_guardrail_object
 from .retry import GuardrailRetry
 
 
@@ -119,3 +119,18 @@ class GuardrailChain:
                         return False, f"Guardrail error: {str(e)}"  # Fail closed on error
                         
         return True, content
+
+
+def chain_guardrail_objects(value: Any) -> Optional[GuardrailChain]:
+    """The callable chain for a guardrail object or a list of them; None for any other value."""
+    if is_guardrail_object(value):
+        return GuardrailChain([value])
+    if not isinstance(value, (list, tuple)) or not any(is_guardrail_object(g) for g in value):
+        return None
+    bad = [type(g).__name__ for g in value if not is_guardrail_object(g)]
+    if bad:
+        raise TypeError(
+            f"guardrails=[...] may not mix guardrail objects with {bad}. Every item must implement "
+            "validate_input/validate_output/validate_tool_call."
+        )
+    return GuardrailChain(list(value))

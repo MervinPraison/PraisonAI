@@ -4,7 +4,7 @@ import asyncio
 import atexit
 import weakref
 
-from praisonaiagents.utils.process import end_async_process, kill_tree
+from praisonaiagents.utils.process import end_async_process, ends_with_program, kill_tree
 
 # Started CLIs. Each has a session of its own, so Ctrl-C in the terminal does not reach it.
 running: "weakref.WeakSet" = weakref.WeakSet()
@@ -22,7 +22,8 @@ async def communicate(process, input=None, *, timeout):
     """``process.communicate()``; after a timeout or a cancellation nothing is left running."""
     running.add(process)
     try:
-        return await asyncio.wait_for(process.communicate(input), timeout)
+        with ends_with_program(process):
+            return await asyncio.wait_for(process.communicate(input), timeout)
     except BaseException:
         await end_async_process(process)
         raise

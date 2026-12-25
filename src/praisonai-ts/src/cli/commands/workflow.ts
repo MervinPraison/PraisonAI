@@ -7,10 +7,9 @@ import * as path from 'path';
 import { evaluateWorkflowCondition, substituteWorkflowVariables } from '../../workflows/patterns';
 import { parseYamlDocument } from '../../workflows/yaml-parser';
 import { resolveConfig } from '../config/resolve';
-import { printSuccess, printError, outputJson, formatSuccess, formatError } from '../output/json';
+import { printSuccess, outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
-import { EXIT_CODES } from '../spec/cli-spec';
-import { createError, ERROR_CODES, normalizeError } from '../output/errors';
+import { createError, ERROR_CODES, exitMissingArg, exitWithNormalizedError } from '../output/errors';
 
 export interface WorkflowOptions {
   parallel?: boolean;
@@ -147,14 +146,10 @@ async function startTrace(): Promise<() => void> {
 
 export async function execute(args: string[], options: WorkflowOptions): Promise<void> {
   const workflowFile = args[0];
+  const outputFormat = options.json ? 'json' : (options.output || 'pretty');
   
   if (!workflowFile) {
-    if (options.json || options.output === 'json') {
-      printError(ERROR_CODES.MISSING_ARG, 'Please provide a workflow file path');
-    } else {
-      await pretty.error('Please provide a workflow file path');
-    }
-    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
+    return exitMissingArg(outputFormat, 'Please provide a workflow file path');
   }
 
   // Resolve config
@@ -166,7 +161,6 @@ export async function execute(args: string[], options: WorkflowOptions): Promise
   });
 
   const startTime = Date.now();
-  const outputFormat = options.json ? 'json' : (options.output || 'pretty');
   const input = args.slice(1).join(' ') || undefined;
   const results: Record<string, any> = {};
   let printTrace: (() => void) | undefined;
@@ -382,20 +376,9 @@ export async function execute(args: string[], options: WorkflowOptions): Promise
     }
 
   } catch (error) {
-    const cliError = normalizeError(error);
     printTrace?.();
-    
-    if (outputFormat === 'json') {
-      // The answers so far, in the form they have under `data` when all went well.
-      const details = Object.keys(results).length > 0 ? { ...cliError.details, results } : cliError.details;
-      outputJson(formatError(cliError.code, cliError.message, details));
-    } else {
-      await pretty.error(cliError.message);
-      if (config.verbose && error instanceof Error && error.stack) {
-        await pretty.dim(error.stack);
-      }
-    }
-    
-    process.exit(cliError.exitCode);
+    // The answers so far, in the form they have under `data` when all went well.
+    const details = Object.keys(results).length > 0 ? { results } : undefined;
+    await exitWithNormalizedError(outputFormat, error, { verbose: config.verbose, details });
   }
 }

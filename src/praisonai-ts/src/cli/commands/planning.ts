@@ -8,6 +8,7 @@ import { outputJson, formatSuccess, formatError } from '../output/json';
 import * as pretty from '../output/pretty';
 import { EXIT_CODES } from '../spec/cli-spec';
 import { ERROR_CODES, exitWithError, handleCommandError } from '../output/errors';
+import { printCommandHelp } from '../output/help';
 
 export interface PlanningOptions {
   verbose?: boolean;
@@ -151,14 +152,5 @@ async function showHelp(outputFormat: string): Promise<void> {
     ]
   };
 
-  if (outputFormat === 'json') {
-    outputJson(formatSuccess(help));
-  } else {
-    await pretty.heading('Planning Command');
-    await pretty.plain('Task planning and todo management\n');
-    await pretty.plain('Subcommands:');
-    for (const cmd of help.subcommands) {
-      await pretty.plain(`  ${cmd.name.padEnd(25)} ${cmd.description}`);
-    }
-  }
+  await printCommandHelp(outputFormat, help, { heading: 'Planning Command', description: 'Task planning and todo management\n' });
 }

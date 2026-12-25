@@ -195,7 +195,7 @@ def reciprocal_rank_fusion(
                 # Without an index, the text tells the chunks apart.
                 doc_key = (result.doc_id, result.text if chunk_index is None else chunk_index)
             else:
-                doc_key = result.text[:100]  # Use text prefix as fallback key
+                doc_key = result.text
             
             # RRF score: 1 / (k + rank)
             rrf_score = 1.0 / (k + rank + 1)
