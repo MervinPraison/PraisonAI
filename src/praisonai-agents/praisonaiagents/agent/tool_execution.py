@@ -309,18 +309,6 @@ class _ToolArgumentError(ValueError, PraisonAIError):
     """A model-typed tool argument failed validation; reported to the LLM as the tool error."""
 
 
-class _GuardedArguments(dict):
-    """Native arguments whose abstract containers have already passed the tool's input check."""
-
-
-def _has_abstract_container(annotation):
-    import collections.abc as cabc
-
-    if typing.get_origin(annotation) in (cabc.Mapping, cabc.MutableMapping, cabc.Sequence, cabc.MutableSequence):
-        return True
-    return any(_has_abstract_container(arg) for arg in typing.get_args(annotation))
-
-
 def _coerce_value(value, annotation, *, strict_model=False):
     """Best-effort cast of an LLM-supplied value to ``annotation``.
 
@@ -399,14 +387,17 @@ def _coerce_value(value, annotation, *, strict_model=False):
                 if not strict_model:
                     return original
                 raise _ToolArgumentError(f"Invalid {container.__name__} argument: {e}") from e
-        if (isinstance(value, dict) and container in (dict, cabc.Mapping, cabc.MutableMapping)
-                and len(args) == 2 and args[0] is str):
+        if isinstance(value, dict) and len(args) == 2 and args[0] is str and container in (
+                dict, cabc.Mapping, cabc.MutableMapping):
             # JSON object keys are already strings. Apply the same recursive
             # conversion and model validation as for list elements.
-            return {
+            items = {
                 key: _coerce_value(item, args[1], strict_model=strict_model)
                 for key, item in value.items()
             }
+            if container is not dict and all(items[key] is value[key] for key in value):
+                return value  # unchanged, so another union member may still convert it
+            return items
         if isinstance(value, dict) and dataclasses.is_dataclass(container):
             hints = typing.get_type_hints(container)
             return container(**{k: _coerce_value(v, hints[k], strict_model=strict_model) if k in hints else v
@@ -420,10 +411,13 @@ def _coerce_value(value, annotation, *, strict_model=False):
                 item_ann = args[0] if args else None
                 items = [_coerce_value(v, item_ann, strict_model=strict_model) for v in value] if item_ann else list(value)
                 return container(items)
-            # Sequence annotations advertise the same item schema as list for JSON arrays.
-            is_sequence = isinstance(value, list) and container in (cabc.Sequence, cabc.MutableSequence)
-            if args and (container is list or is_sequence):
+            if container is list and args:
                 return [_coerce_value(v, args[0], strict_model=strict_model) for v in value]
+            # The tool schema gives these the same item type as ``list``.
+            if args and isinstance(value, list) and container in (
+                    cabc.Sequence, cabc.MutableSequence, cabc.Collection, cabc.Iterable):
+                items = [_coerce_value(v, args[0], strict_model=strict_model) for v in value]
+                return value if all(a is b for a, b in zip(items, value)) else items
         # Keep parsed JSON only if it matches the container (e.g. bare ``list``).
         return value if isinstance(value, container) else original
     except _ToolArgumentError:
@@ -1295,7 +1289,7 @@ class ToolExecutionMixin:
                         current.append(skill)
                 self._skills = current
 
-    def _cast_arguments(self, func, arguments, *, bind_idempotency_key=False, before_guardrail=False):
+    def _cast_arguments(self, func, arguments, *, bind_idempotency_key=False):
         """Normalize argument names, optionally bind a tool key, and cast values."""
         if not callable(func) or (not arguments and not bind_idempotency_key):
             return arguments
@@ -1313,15 +1307,6 @@ class ToolExecutionMixin:
             except Exception:
                 hints = {}
             valid_params = set(sig.parameters.keys()) - {'self'}
-            checked = isinstance(arguments, _GuardedArguments)
-            abstract = ()
-            if before_guardrail or checked:
-                abstract = {
-                    name for name, param in sig.parameters.items()
-                    if _has_abstract_container(hints.get(name, param.annotation))
-                }
-                if before_guardrail and not abstract:
-                    return arguments
             casted_args = {}
             
             # Sanitize argument names: strip trailing '=', whitespace, and
@@ -1346,12 +1331,7 @@ class ToolExecutionMixin:
                 arguments = _with_tool_idempotency_key(func, arguments, get_current_state())
             
             for param_name, arg_value in arguments.items():
-                # Only the new container conversions move ahead of the tool's
-                # own check. Never reinterpret a guardrail's explicit rewrite.
-                if ((before_guardrail and param_name not in abstract)
-                        or (checked and param_name in abstract)):
-                    casted_args[param_name] = arg_value
-                elif param_name in sig.parameters:
+                if param_name in sig.parameters:
                     param = sig.parameters[param_name]
                     if param.annotation != inspect.Parameter.empty:
                         annotation = hints.get(param_name, param.annotation)
@@ -4243,14 +4223,6 @@ class ToolExecutionMixin:
         chain = get_tool_guardrail_chain(tool_obj, INPUT)
         if chain is None:
             return None, arguments
-        from ..tools.base import BaseTool
-        target = tool_obj._signature_target() if isinstance(tool_obj, BaseTool) else tool_obj
-        native = callable(target) and not inspect.isclass(target)
-        if native:
-            try:
-                arguments = self._cast_arguments(target, arguments, before_guardrail=True)
-            except _ToolArgumentError as e:
-                return _raised_error(e, str(e))
         with self._bind_model_middleware():
             is_valid, processed = chain.validate_tool_call(function_name, arguments)
         if not is_valid:
@@ -4271,7 +4243,7 @@ class ToolExecutionMixin:
             }
         if isinstance(processed, dict):
             arguments = processed
-        return None, _GuardedArguments(arguments) if native else arguments
+        return None, arguments
 
     def _apply_per_tool_output_guardrails(self, function_name, result, tools=None):
         """Run the guardrails declared on THIS tool against its raw result.
