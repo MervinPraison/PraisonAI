@@ -42,8 +42,9 @@ class AutoRagConfig:
     retrieval_policy: RetrievalPolicy = RetrievalPolicy.AUTO
     
     top_k: int = 5
-    hybrid: bool = False
-    rerank: Optional[bool] = None  # None: the agent's own retrieval settings decide
+    # None: the agent's own retrieval settings decide
+    hybrid: Optional[bool] = None
+    rerank: Optional[bool] = None
     
     include_citations: bool = True
     citations_mode: str = "append"  # append, hidden, none
@@ -87,7 +88,7 @@ class AutoRagConfig:
         kwargs = {
             "retrieval_policy": policy,
             "top_k": data.get("top_k", 5),
-            "hybrid": data.get("hybrid", False),
+            "hybrid": data.get("hybrid"),
             "rerank": data.get("rerank"),
             "include_citations": data.get("include_citations", True),
             "max_context_tokens": data.get("max_context_tokens", 4000),

@@ -198,7 +198,7 @@ def search_knowledge(
             break
         except TypeError as e:
             # A custom store may lack these; the scope ids are never dropped here.
-            extra = [k for k in ("limit", "rerank") if k in options and f"unexpected keyword argument '{k}'" in str(e)]
+            extra = [k for k in ("limit", "rerank", "hybrid") if k in options and f"unexpected keyword argument '{k}'" in str(e)]
             if not extra:
                 raise
             del options[extra[0]]
