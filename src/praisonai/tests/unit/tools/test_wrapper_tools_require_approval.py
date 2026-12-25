@@ -80,3 +80,27 @@ def test_an_agent_asks_before_multiedit_changes_a_file(tmp_path, monkeypatch, ap
     agent.execute_tool("multiedit", {"filepath": "a.txt", "edits": [{"old": "old", "new": "new"}]})
     assert backend.asked == ["multiedit"]
     assert (tmp_path / "a.txt").read_text() == ("new" if approved else "old")
+
+
+@pytest.mark.parametrize("rule, call, changed", [
+    ("edit:a.txt", {}, False),
+    ("edit:*", {}, False),
+    ("edit:b.txt", {}, True),
+    ("edit:sub/a.txt", {"workspace_root": "sub"}, False),
+    ("edit:a.txt", {"workspace_root": "sub"}, True),
+])
+def test_rules_on_edited_files_cover_multiedit(tmp_path, monkeypatch, rule, call, changed):
+    from praisonai.tools import multiedit
+    from praisonaiagents import Agent
+    from praisonaiagents.approval import AutoApproveBackend
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    path = tmp_path / call.get("workspace_root", "") / "a.txt"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text("old\n")
+    agent = Agent(name="a", instructions="i", tools=[multiedit],
+                  approval={"backend": AutoApproveBackend(), "permissions": {rule: "deny"}})
+    result = agent.execute_tool("multiedit", {"filepath": "a.txt", "edits": [{"old": "old", "new": "new"}], **call})
+    assert (path.read_text() == "new\n") is changed, result
+    assert bool(result.get("permission_denied")) is not changed

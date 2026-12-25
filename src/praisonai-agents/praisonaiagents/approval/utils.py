@@ -95,6 +95,7 @@ _SHELL_TOOLS = frozenset({
 _FILE_TOOL_PREFIXES: Dict[str, str] = {
     "edit_file": "edit",
     "acp_edit_file": "edit",
+    "multiedit": "edit",
     "write_file": "write",
     "acp_create_file": "write",
     "delete_file": "delete",
@@ -106,7 +107,7 @@ _FILE_TOOL_PREFIXES: Dict[str, str] = {
 # Tools that only write or edit files or create folders: what "accept edits" accepts.
 FILE_EDIT_TOOLS = frozenset({
     *(name for name, prefix in _FILE_TOOL_PREFIXES.items() if prefix in ("edit", "write")),
-    "edit", "write", "apply_patch", "multiedit", "multi_edit", "ast_grep_rewrite",
+    "edit", "write", "apply_patch", "multi_edit", "ast_grep_rewrite",
     "code_write_file", "code_apply_diff", "code_search_replace",
     "create_file", "save_file", "append_file", "append_to_file", "mkdir", "create_directory",
 })
@@ -209,7 +210,10 @@ def named_targets(tool_name: str, arguments: Optional[Dict[str, Any]] = None) ->
     if tool_name in _SHELL_TOOLS:
         return [f"bash:{text}" for text in _texts(arguments, _COMMAND_KEYS)]
     prefix = _FILE_TOOL_PREFIXES.get(tool_name)
-    return [f"{prefix}:{text}" for text in _texts(arguments, _PATH_KEYS)] if prefix else []
+    paths = _texts(arguments, _PATH_KEYS) if prefix else []
+    if tool_name == "multiedit":  # its path starts from the folder that the call names, if it does
+        paths = [os.path.join(*_texts(arguments, ("workspace_root",))[:1], path) for path in paths]
+    return [f"{prefix}:{path}" for path in paths]
 
 
 def build_permission_target(
