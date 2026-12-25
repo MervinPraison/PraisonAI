@@ -11,7 +11,7 @@ agent:
   instructions: |
     You are a helpful assistant with access to filesystem and time tools.
     Use the MCP tools when needed to help users with file operations or time queries.
-  llm: gpt-4o-mini
+  llm: gpt-6-luna
 
 # MCP server configuration
 mcp:

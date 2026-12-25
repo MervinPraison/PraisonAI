@@ -34,7 +34,7 @@ def get_structured_analysis(query: str, verbose: bool = True) -> AnalysisReport:
         goal="Analyze topics and provide structured reports",
         backstory="Expert at gathering information and providing structured analysis",
         reflection=True,  # Enable self-reflection for better quality
-        model="gpt-4o-mini"
+        model="gpt-6-luna"
     )
     
     # Create the analysis prompt

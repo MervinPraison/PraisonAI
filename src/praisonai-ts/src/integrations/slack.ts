@@ -6,6 +6,7 @@
 
 import * as crypto from 'crypto';
 import { optionalImport } from '../utils/optional-import';
+import { setHidden } from '../utils/hidden';
 
 export interface SlackConfig {
   /** Slack Bot Token (xoxb-...) */
@@ -99,14 +100,14 @@ export function createSlackBot(config: SlackConfig): SlackBot {
 }
 
 export class SlackBot {
-  private config: SlackConfig;
+  private config!: SlackConfig;
   private messageHandler?: (message: SlackMessage) => Promise<SlackResponse | null>;
   private mentionHandler?: (message: SlackMessage) => Promise<SlackResponse | null>;
   private reactionHandler?: (event: any) => Promise<void>;
   private boltApp: any = null;
 
   constructor(config: SlackConfig) {
-    this.config = config;
+    setHidden(this, { config });
   }
 
   /**

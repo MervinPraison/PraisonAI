@@ -3,6 +3,7 @@
  */
 
 import { BaseVectorStore, CreateIndexParams, UpsertParams, QueryParams, DeleteParams, QueryResult, IndexStats } from './base';
+import { setHidden } from '../../utils/hidden';
 
 export interface PineconeConfig {
   apiKey: string;
@@ -14,13 +15,13 @@ export interface PineconeConfig {
 const CONTENT_KEY = '_praisonai_content';
 
 export class PineconeVectorStore extends BaseVectorStore {
-  private apiKey: string;
+  private apiKey!: string;
   private baseUrl: string;
   private indexHosts: Map<string, string> = new Map();
 
   constructor(config: PineconeConfig & { id?: string }) {
     super({ id: config.id || 'pinecone', name: 'PineconeVectorStore' });
-    this.apiKey = config.apiKey;
+    setHidden(this, { apiKey: config.apiKey });
     this.baseUrl = 'https://api.pinecone.io';
   }
 

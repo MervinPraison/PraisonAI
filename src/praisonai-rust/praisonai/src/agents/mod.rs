@@ -52,8 +52,8 @@ fn needs_await<T>(method: &str) -> Result<T> {
 /// The LLM settings of an agent that wants one short answer.
 ///
 /// `chosen` is the temperature that the user set, if any, and `usual` that of the
-/// agent. Claude takes none, and its provider refuses one rather than drop it, so
-/// there the usual one is left out. A temperature also keeps `gpt-6-luna` from
+/// agent. Claude and most reasoning models take none, so there the usual one is
+/// left out. A temperature also keeps `gpt-6-luna` from
 /// reasoning, which could use up the small token limits of these agents.
 pub(crate) fn short_answer(model: &str, chosen: Option<f32>, usual: f32) -> LlmConfig {
     let config = LlmConfig::new(model);
@@ -509,13 +509,13 @@ impl AudioAgentBuilder {
         self
     }
 
-    /// Set verbose mode
+    /// Set verbose mode. Has no effect.
     pub fn verbose(mut self, verbose: bool) -> Self {
         self.verbose = verbose;
         self
     }
 
-    /// Set the config
+    /// Set the config. It replaces what `voice`, `speed` and the like set before.
     pub fn config(mut self, config: AudioConfig) -> Self {
         self.config = config;
         self
@@ -743,7 +743,7 @@ impl ImageAgentBuilder {
         self
     }
 
-    /// Set verbose mode
+    /// Set verbose mode. Has no effect.
     pub fn verbose(mut self, verbose: bool) -> Self {
         self.verbose = verbose;
         self
@@ -1175,6 +1175,9 @@ impl OCRAgentBuilder {
 // =============================================================================
 
 /// Configuration for code execution settings.
+///
+/// [`CodeAgent`] runs no code itself. It tells the model the `allowed_languages`;
+/// the other settings are for a sandbox of your own.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct CodeConfig {
     /// Enable sandboxed execution
@@ -1493,7 +1496,7 @@ impl VisionConfig {
 pub struct VisionAgent {
     /// Agent name
     pub name: String,
-    /// LLM model (e.g., "gpt-6-luna", "claude-3-5-sonnet")
+    /// LLM model (e.g., "gpt-6-luna", "gpt-4o")
     pub model: String,
     /// Vision configuration
     pub config: VisionConfig,
@@ -1981,7 +1984,7 @@ impl RealtimeAgentBuilder {
         self
     }
 
-    /// Set config
+    /// Set config. It replaces the voice that was set before.
     pub fn config(mut self, config: RealtimeConfig) -> Self {
         self.config = config;
         self

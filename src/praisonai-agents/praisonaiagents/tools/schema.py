@@ -20,6 +20,7 @@ import dataclasses
 import enum
 import inspect
 import logging
+import re
 import types
 import weakref
 from typing import Any, Union, Literal, get_origin, get_args, get_type_hints, Callable, Dict, Optional, Set, Tuple
@@ -473,6 +474,18 @@ def _parse_docstring_args(docstring: Optional[str]) -> Dict[str, str]:
     return param_descriptions
 
 
+def _refused_by_openai(function: Any) -> Optional[str]:
+    """Why OpenAI would refuse the whole request over this declared tool, or None."""
+    if not isinstance(function, dict):
+        return None
+    name, parameters = function.get("name"), function.get("parameters")
+    if not (isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name)):
+        return "its name may only have letters, digits, '_' and '-', up to 64 of them"
+    if parameters and not (isinstance(parameters, dict) and parameters.get("type") == "object"):
+        return 'its parameters must be a JSON schema with "type": "object"'
+    return None
+
+
 def build_tool_definition(
     func: Callable,
     function_name: Optional[str] = None,
@@ -496,6 +509,27 @@ def build_tool_definition(
     Returns:
         dict: The tool definition, or None if ``func`` is not callable.
     """
+    # Use the declared schema when the tool supplies a distinct name or computes
+    # its schema at runtime instead of exposing the wrapped function signature.
+    if (
+        not inspect.isclass(func)
+        and hasattr(func, "get_schema")
+        and (
+            getattr(func, "name", None) != getattr(func, "__name__", None)
+            or _has_dynamic_tool_schema((func,))
+        )
+    ):
+        tool_def = func.get_schema()
+        function = tool_def.get("function") if isinstance(tool_def, dict) else None
+        problem = _refused_by_openai(function)
+        if problem:
+            logger.warning("Tool %r is not offered to the model: %s.", getattr(func, "name", None), problem)
+            return None
+        if fix_array_items and isinstance(function, dict):
+            parameters = fix_array_schemas(function.get("parameters"))
+            tool_def = {**tool_def, "function": {**function, "parameters": parameters}}
+        return tool_def
+
     # Unwrap Langchain and CrewAI tool classes
     if inspect.isclass(func) and hasattr(func, 'run') and not hasattr(func, '_run'):
         original_func = func
@@ -621,7 +655,14 @@ def _callable_fingerprint(tool: Any) -> str:
         sig = ""
     name = getattr(tool, "__qualname__", None) or type(tool).__qualname__
     doc = inspect.getdoc(tool) or ""
+    if hasattr(tool, "get_schema"):  # instances of one tool class can differ
+        doc += repr([getattr(tool, a, None) for a in ("name", "description", "parameters")])
     return f"c:{getattr(tool, '__module__', '')}.{name}:{id(tool)}:{sig}:{hash(doc)}"
+
+
+def _has_dynamic_tool_schema(tools: _cabc.Iterable[Any]) -> bool:
+    """Whether a tool derives its advertised schema from live state."""
+    return any(callable(getattr(tool, "_schema_override", None)) for tool in tools)
 
 
 def tools_cache_key(tools: Any) -> str:

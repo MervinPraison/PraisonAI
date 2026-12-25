@@ -220,7 +220,8 @@ pub enum HandoffFilter {
     DenyList,
 }
 
-/// Handoff filter configuration
+/// Handoff filter configuration. Nothing in this crate applies it. To limit
+/// handoffs, give an agent only the handoffs that it may make.
 #[derive(Debug, Clone, Default)]
 pub struct HandoffFilters {
     /// Filter type

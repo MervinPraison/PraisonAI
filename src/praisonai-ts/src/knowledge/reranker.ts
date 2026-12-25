@@ -5,6 +5,7 @@
 
 import { cosineSimilarity } from '../search/entries';
 import { createKeywordSearch } from '../search/keyword';
+import { setHidden } from '../utils/hidden';
 
 export interface RerankResult {
   id: string;
@@ -42,12 +43,12 @@ export abstract class BaseReranker {
  * Cohere Reranker - Uses Cohere's rerank API
  */
 export class CohereReranker extends BaseReranker {
-  private apiKey: string;
+  private apiKey!: string;
   private model: string;
 
   constructor(config: { apiKey?: string; model?: string } = {}) {
     super('CohereReranker');
-    this.apiKey = config.apiKey || process.env.COHERE_API_KEY || '';
+    setHidden(this, { apiKey: config.apiKey || process.env.COHERE_API_KEY || '' });
     this.model = config.model || 'rerank-english-v3.0';
   }
 

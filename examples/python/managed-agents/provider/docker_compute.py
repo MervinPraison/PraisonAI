@@ -11,7 +11,7 @@ managed = ManagedAgent(
     provider="local",
     compute="docker",
     config=LocalManagedConfig(
-        model="gpt-4o-mini",
+        model="gpt-6-luna",
         system="You are a helpful coding assistant. Be concise.",
         name="DockerAgent",
     ),

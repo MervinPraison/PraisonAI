@@ -7,6 +7,8 @@ Provides content guardrails and safety checks functionality.
 from dataclasses import dataclass, field
 from typing import Optional, Any, Dict, List, Literal
 
+from ._openai_params import prepare_chat_options
+
 
 @dataclass
 class GuardrailResult:
@@ -105,7 +107,7 @@ def apply_guardrail(
     content: str,
     guardrail_name: str = "default",
     rules: Optional[List[str]] = None,
-    model: str = "gpt-4o-mini",
+    model: str = "gpt-6-luna",
     timeout: float = 60.0,
     api_key: Optional[str] = None,
     api_base: Optional[str] = None,
@@ -140,7 +142,7 @@ def apply_guardrail(
     import litellm
 
     try:
-        response = litellm.completion(
+        response = litellm.completion(**prepare_chat_options(dict(
             model=model,
             messages=[{"role": "user", "content": _build_check_prompt(content, rules)}],
             timeout=timeout,
@@ -148,7 +150,7 @@ def apply_guardrail(
             api_base=api_base,
             response_format={"type": "json_object"},
             **kwargs
-        )
+        )))
         return _parse_guardrail_response(
             response, content, guardrail_name, on_error, metadata
         )
@@ -160,7 +162,7 @@ async def aapply_guardrail(
     content: str,
     guardrail_name: str = "default",
     rules: Optional[List[str]] = None,
-    model: str = "gpt-4o-mini",
+    model: str = "gpt-6-luna",
     timeout: float = 60.0,
     api_key: Optional[str] = None,
     api_base: Optional[str] = None,
@@ -176,7 +178,7 @@ async def aapply_guardrail(
     import litellm
 
     try:
-        response = await litellm.acompletion(
+        response = await litellm.acompletion(**prepare_chat_options(dict(
             model=model,
             messages=[{"role": "user", "content": _build_check_prompt(content, rules)}],
             timeout=timeout,
@@ -184,7 +186,7 @@ async def aapply_guardrail(
             api_base=api_base,
             response_format={"type": "json_object"},
             **kwargs
-        )
+        )))
         return _parse_guardrail_response(
             response, content, guardrail_name, on_error, metadata
         )

@@ -18,13 +18,12 @@ import threading
 import logging
 import warnings
 from praisonaiagents._logging import get_logger
-from ..errors import BudgetExceededError, ToolExecutionError
+from ..errors import BudgetExceededError, ToolExecutionError, is_hook_failure, mark_hook_failure
 from ..llm._helpers import (
     inject_steering, notify_tool_call, split_at_tool_limit, tool_limit_message, usage_value,
     _DeferredResults, _RequestLimitCancelled, _StreamToolCalls, _capture_tool_turns,
     _tool_turns_for_response,
 )
-from ..llm.error_classifier import is_hook_failure, mark_hook_failure
 from ..llm.model_providers import DEFAULT_MODEL
 from ..utils.turn_limit import (
     LimitedStream, acall as arun_limited, call as run_limited, request_timeout, run_deadline as _run_deadline, time_left,
@@ -1872,11 +1871,15 @@ class ChatMixin:
         if not tools:
             return []
         
-        # Check cache first - include tool_search config in cache key for safety
-        tools_key = self._get_tools_cache_key(tools)
-        tool_search_enabled = getattr(self, '_tool_search_config', None) is not None
-        cache_key = f"{tools_key}:tool_search={tool_search_enabled}"
-        cached_entry = self._cache_get(self._formatted_tools_cache, cache_key)
+        # A schema override can change the tool definition between requests.
+        from ..tools.schema import _has_dynamic_tool_schema
+
+        cache_key = cached_entry = None
+        if not _has_dynamic_tool_schema(tools):
+            tools_key = self._get_tools_cache_key(tools)
+            tool_search_enabled = getattr(self, '_tool_search_config', None) is not None
+            cache_key = f"{tools_key}:tool_search={tool_search_enabled}"
+            cached_entry = self._cache_get(self._formatted_tools_cache, cache_key)
         if cached_entry is not None:
             cached_tools, cached_metadata = cached_entry
             self._tool_search_metadata = cached_metadata
@@ -1927,8 +1930,8 @@ class ChatMixin:
                     formatted_tools.extend(openai_tools)
                 elif openai_tools is not None:
                     formatted_tools.append(openai_tools)
-            # Handle BaseTool-style instances (ClarifyTool, etc.)
-            elif getattr(tool, "name", None) and hasattr(tool, "run"):
+            # Handle foreign tool objects; a BaseTool describes itself (callable branch below)
+            elif getattr(tool, "name", None) and hasattr(tool, "run") and not hasattr(tool, "get_schema"):
                 tool_def = self._generate_tool_definition(tool.name)
                 if tool_def:
                     formatted_tools.append(tool_def)
@@ -2007,11 +2010,12 @@ class ChatMixin:
 
         # Cache the unpruned tools with LRU eviction, including tool search
         # metadata, so a later change to the deny/allow sets takes effect.
-        self._cache_put(
-            self._formatted_tools_cache,
-            cache_key,
-            (cleaned_tools, getattr(self, "_tool_search_metadata", None)),
-        )
+        if cache_key is not None:
+            self._cache_put(
+                self._formatted_tools_cache,
+                cache_key,
+                (cleaned_tools, getattr(self, "_tool_search_metadata", None)),
+            )
         # Prune permission-denied tools from the advertised set so the model is
         # only ever offered tools it can actually call. Mirrors the execution-time
         # enforcement in tool_execution.py (_perm_deny / _perm_allow). No-op when
@@ -7795,9 +7799,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     active_stream = {"text": "", "after_tools": False}
                     
                     _stream_usage = None
-                    _chunks = []
+                    # Only what check_stream_end needs: keeping every chunk of a long
+                    # answer costs memory and garbage collections.
+                    _finish = _last = None
                     for chunk in provider_stream:
-                        _chunks.append(chunk)
+                        _last = chunk
                         if getattr(chunk, "usage", None):
                             _stream_usage = chunk
                         # Azure opens with a content-filter chunk and usage
@@ -7805,6 +7811,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         # loop below does (F-10).
                         if not chunk.choices:
                             continue
+                        if getattr(chunk.choices[0], "finish_reason", None):
+                            _finish = chunk
                         delta = chunk.choices[0].delta
                         reasoning = getattr(delta, "reasoning_content", None)
                         if isinstance(reasoning, str) and reasoning:
@@ -7852,7 +7860,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             for tool_call_delta in delta.tool_calls:
                                 stream_tool_calls.add(tool_call_delta)
                     
-                    check_stream_end(_chunks, self._openai_client)
+                    check_stream_end([c for c in (_finish, _last) if c is not None], self._openai_client)
                     _stream_prompt_tokens = _stream_completion_tokens = 0
                     _stream_cost = None
                     _stream_budget_error = None
@@ -8212,13 +8220,15 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     attempt += 1
                             if _model_middleware is not None:
                                 provider_stream = _model_middleware.tee(provider_stream)
-                            _chunks = []
+                            _finish = _last = None
                             for followup_chunk in provider_stream:
-                                _chunks.append(followup_chunk)
+                                _last = followup_chunk
                                 if getattr(followup_chunk, "usage", None):
                                     _followup_usage = followup_chunk
                                 if not followup_chunk.choices:
                                     continue
+                                if getattr(followup_chunk.choices[0], "finish_reason", None):
+                                    _finish = followup_chunk
                                 _fdelta = followup_chunk.choices[0].delta
                                 reasoning = getattr(_fdelta, "reasoning_content", None)
                                 if isinstance(reasoning, str) and reasoning:
@@ -8253,7 +8263,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     self._persist_assistant_delta(followup_text)
                                     _yielded_text = True
                                     yield piece
-                            check_stream_end(_chunks, self._openai_client)
+                            check_stream_end([c for c in (_finish, _last) if c is not None], self._openai_client)
                             _followup_prompt_tokens = _followup_completion_tokens = 0
                             _followup_cost = None
                             _followup_budget_error = None

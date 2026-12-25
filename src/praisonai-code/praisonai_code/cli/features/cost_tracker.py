@@ -96,6 +96,7 @@ def _data_file_entry(name: str) -> Any:
 def _imported_entry(name: str) -> Any:
     """``name``'s entry in the price map of the imported litellm."""
     try:
+        import praisonaiagents.agent  # noqa: F401  (applies the project .env rule before litellm loads a .env)
         import litellm
 
         return litellm.model_cost.get(name)

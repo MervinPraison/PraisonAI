@@ -24,6 +24,7 @@ import type {
   ObservabilityToolConfig
 } from '../../types';
 import { MemoryObservabilityAdapter } from '../memory';
+import { setHidden } from '../../../utils/hidden';
 
 /** Emitted on construction and on flush() so the deception is visible at runtime. */
 export const UNDELIVERED_WARNING_PREFIX = '[OBSERVABILITY]';
@@ -43,12 +44,12 @@ export abstract class UndeliveredObservabilityAdapter implements ObservabilityAd
   readonly delivers: boolean = false;
 
   protected memory = new MemoryObservabilityAdapter();
-  protected config: ObservabilityToolConfig;
+  protected config!: ObservabilityToolConfig;
   private warned = false;
 
   constructor(vendor: string, config?: ObservabilityToolConfig) {
     this.name = vendor;
-    this.config = config || { name: vendor };
+    setHidden(this, { config: config || { name: vendor } });
     this.warnNotDelivered();
   }
 

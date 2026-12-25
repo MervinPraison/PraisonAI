@@ -8,6 +8,7 @@ LAZY IMPORT: pymongo is only imported when this adapter is instantiated.
 """
 
 import os
+from praisonaiagents import _litellm_env  # noqa: F401  (before litellm loads a .env)
 from praisonaiagents._logging import get_logger
 from datetime import datetime
 from typing import Any, Dict, List, Optional

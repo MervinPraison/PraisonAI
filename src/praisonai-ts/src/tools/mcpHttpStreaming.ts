@@ -6,6 +6,7 @@ import type { Transport, TransportSendOptions } from '@modelcontextprotocol/sdk/
 import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
 import { MCPTool, MCPToolInfo } from './mcpSse';
 import { createMcpLifecycle, createToolDiscoveryClient, discoverMcpTools } from '../utils/mcp-pagination';
+import { setHidden } from '../utils/hidden';
 
 interface ToolDefinition {
   name: string;
@@ -32,14 +33,16 @@ export class HTTPStreamingTransport implements Transport {
 
   private closed = false;
   private opening: Promise<StreamableHTTPClientTransport> | null = null;
-  private inner: StreamableHTTPClientTransport | null = null;
+  private inner!: StreamableHTTPClientTransport | null;
   private messageQueue: JSONRPCMessage[] = [];
 
   constructor(
     private url: URL,
     private headers: Record<string, string> = {},
     private authProvider?: OAuthClientProvider,
-  ) {}
+  ) {
+    setHidden(this, { headers, authProvider, inner: null });
+  }
 
   private open(): Promise<StreamableHTTPClientTransport> {
     return this.opening ??= (async () => {
@@ -118,9 +121,10 @@ export class HTTPStreamingTransport implements Transport {
 
 export class MCPHttpStreaming implements Iterable<MCPTool> {
   tools: MCPTool[] = [];
-  private client: Client | null = null;
+  private client!: Client | null;
 
   constructor(private url: string, private debug = false, private options: MCPConnectionOptions = {}) {
+    setHidden(this, { client: null, options });
     if (debug) {
       console.log(`MCP HTTP-Streaming client initialized for URL: ${url}`);
     }

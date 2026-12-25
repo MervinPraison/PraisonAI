@@ -3,6 +3,7 @@ import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { MCPTool, MCPToolInfo, MCP as SSEMCP } from './mcpSse';
 import { HTTPStreamingTransport, type MCPConnectionOptions } from './mcpHttpStreaming';
 import { createMcpLifecycle, createToolDiscoveryClient, discoverMcpTools } from '../utils/mcp-pagination';
+import { setHidden } from '../utils/hidden';
 
 export type TransportType = 'auto' | 'sse' | 'http-streaming';
 
@@ -32,6 +33,7 @@ export class MCP implements Iterable<MCPTool> {
     private debug = false,
     private options: MCPConnectionOptions = {}
   ) {
+    setHidden(this, { options });
     this.transport = transport;
     
     // Auto-detect transport type based on URL
