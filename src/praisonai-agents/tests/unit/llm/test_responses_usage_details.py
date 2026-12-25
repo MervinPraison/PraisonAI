@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from praisonaiagents.llm.openai_client import OpenAIClient
+from praisonaiagents.telemetry import token_collector
 
 
 def _usage(as_dict):
@@ -44,7 +45,9 @@ def _response(as_dict):
 
 
 @pytest.mark.parametrize("as_dict", [False, True])
-def test_responses_usage_keeps_cached_and_reasoning_tokens(as_dict):
+def test_responses_usage_keeps_cached_and_reasoning_tokens(monkeypatch, as_dict):
+    collector = token_collector.TokenCollector()
+    monkeypatch.setattr(token_collector, "_token_collector", collector)
     client = OpenAIClient(api_key="test-key")
     completion = client._responses_to_chat_completion(_response(as_dict))
 
@@ -57,6 +60,7 @@ def test_responses_usage_keeps_cached_and_reasoning_tokens(as_dict):
     metrics = client.last_token_metrics
     assert metrics.cached_tokens == 64
     assert metrics.reasoning_tokens == 32
+    assert collector.get_session_summary()["total_tokens"] == 140
 
 
 def test_responses_usage_without_details():
