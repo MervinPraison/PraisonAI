@@ -1053,8 +1053,9 @@ class Knowledge:
                 failed_chunks = 0
                 if add_result and isinstance(add_result, dict):
                     results_list = add_result.get('results', [])
-                    chunks = len(results_list)
-                    total_chunks += chunks
+                    # Not the entries: mem0 can make or change several for one chunk.
+                    stored = add_result.get('attempted_chunks', 0) - add_result.get('failed_chunks', 0)
+                    total_chunks += stored or len(results_list)
                     for entry in results_list:
                         if isinstance(entry, dict) and entry.get('id') is not None:
                             # mem0 also names entries it only changed: maybe another file's.

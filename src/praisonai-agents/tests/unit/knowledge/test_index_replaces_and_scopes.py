@@ -273,5 +273,6 @@ def test_mem0_entries_are_replaced(knowledge, docs):
     adapter._memory = Memory()
     knowledge.__dict__["memory"] = adapter
     for _ in range(3):
-        assert knowledge.index(str(docs), user_id="u1", force=True).success
+        result = knowledge.index(str(docs), user_id="u1", force=True)
+        assert result.success and result.chunks_created == 2
         assert sorted(Memory.rows.values()) == ["alpha", "alpha", "of another file", "one", "two"]
