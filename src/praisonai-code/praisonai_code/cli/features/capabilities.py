@@ -1319,3 +1319,51 @@ class CapabilitiesHandler:
         except Exception as e:
             print(f"Error: {e}")
             return 1
+
+
+# Verb -> CapabilitiesHandler method. Each method parses its own options.
+CAPABILITY_HANDLERS = {
+    'audio': 'handle_audio',
+    'embed': 'handle_embed',
+    'embedding': 'handle_embed',  # Alias for embed
+    'images': 'handle_images',
+    'moderate': 'handle_moderate',
+    'files': 'handle_files',
+    'batches': 'handle_batches',
+    'vector-stores': 'handle_vector_stores',
+    'rerank': 'handle_rerank',
+    'ocr': 'handle_ocr',
+    'assistants': 'handle_assistants',
+    'fine-tuning': 'handle_fine_tuning',
+    'completions': 'handle_completions',
+    'messages': 'handle_messages',
+    'guardrails': 'handle_guardrails',
+    'rag': 'handle_rag',
+    'videos': 'handle_videos',
+    'a2a': 'handle_a2a',
+    'containers': 'handle_containers',
+    'passthrough': 'handle_passthrough',
+    'responses': 'handle_responses',
+    'search': 'handle_search',
+    'realtime-api': 'handle_realtime',
+}
+
+# Verbs that take a subcommand and print their usage when called without one.
+_SUBCOMMAND_VERBS = frozenset({
+    'audio', 'images', 'files', 'batches', 'vector-stores', 'assistants',
+    'fine-tuning', 'messages', 'containers',
+})
+
+
+def run_capability(command: str, argv: List[str]) -> int:
+    """Run a capability verb with everything that followed it on the command line.
+
+    ``argv`` must not have been through the shared legacy parser: that parser
+    owns options with the same names (``--model``, ``--output``, ``--help``) and
+    takes them away from the verb.
+    """
+    wants_help = "--help" in argv or "-h" in argv
+    if command in _SUBCOMMAND_VERBS and argv[:1] in (["--help"], ["-h"]):
+        argv = []
+    code = getattr(CapabilitiesHandler, CAPABILITY_HANDLERS[command])(None, argv)
+    return 0 if wants_help else (code or 0)

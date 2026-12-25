@@ -285,6 +285,15 @@ def _is_implemented_legacy_verb(first_cmd):
     return first_cmd in _get_legacy_verbs()
 
 
+def _is_capability_verb(first_cmd):
+    """True for a legacy verb that prints its own help and has no Typer command."""
+    if not _is_implemented_legacy_verb(first_cmd):
+        return False
+    from praisonai_code.cli.features.capabilities import CAPABILITY_HANDLERS
+
+    return first_cmd in CAPABILITY_HANDLERS and first_cmd not in _get_typer_commands()
+
+
 def _iter_argv_tokens(argv, value_opts=None):
     """Classify each ``argv`` token, yielding ``(arg, name, kind)``.
 
@@ -619,8 +628,13 @@ def main():
         return
 
     # 2. Help flags → always Typer (global help or command help)
+    #    Capability verbs (``videos``, ``audio`` ...) are not Typer commands and
+    #    print their own help.
     if "--help" in argv or "-h" in argv:
-        _run_typer(argv)
+        if _is_capability_verb(argv[0]):
+            _run_legacy(argv)
+        else:
+            _run_typer(argv)
         return
 
     # 3. No arguments → Typer (interactive TUI)

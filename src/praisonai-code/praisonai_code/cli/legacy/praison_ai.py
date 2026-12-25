@@ -20,6 +20,7 @@ from functools import cached_property
 from praisonai_code._version import get_package_version
 from praisonai_code._framework_availability import is_available
 from praisonai_code._logging import configure_cli_logging
+from ..features.capabilities import CAPABILITY_HANDLERS, run_capability
 from .env_security import (
     _BLOCKED_ENV_KEYS,
     _BLOCKED_ENV_KEYS_UPPER,
@@ -381,6 +382,15 @@ class PraisonAI:
         """
         # Load environment variables from .env file
         _load_env_once()
+
+        # These verbs own --model, --output and the like. The parser below has
+        # options with the same names and would take them.
+        if sys.argv[1:2] and sys.argv[1] in CAPABILITY_HANDLERS:
+            try:
+                sys.exit(run_capability(sys.argv[1], sys.argv[2:]))
+            except ImportError as e:
+                print(f"ERROR: {e}")
+                sys.exit(1)
 
         # Bind optional-dependency availability flags into module globals so the
         # bare-name references used throughout command handling resolve. This is
@@ -1578,47 +1588,12 @@ class PraisonAI:
                 sys.exit(0)
             
             # Capabilities CLI commands
-            elif args.command in ['audio', 'embed', 'embedding', 'images', 'moderate', 'files', 'batches', 
-                                  'vector-stores', 'rerank', 'ocr', 'assistants', 'fine-tuning',
-                                  'completions', 'messages', 'guardrails', 'rag', 'videos',
-                                  'a2a', 'containers', 'passthrough', 'responses', 'search',
-                                  'realtime-api']:
-                from ..features.capabilities import CapabilitiesHandler
-                
-                cmd_map = {
-                    'audio': CapabilitiesHandler.handle_audio,
-                    'embed': CapabilitiesHandler.handle_embed,
-                    'embedding': CapabilitiesHandler.handle_embed,  # Alias for embed
-                    'images': CapabilitiesHandler.handle_images,
-                    'moderate': CapabilitiesHandler.handle_moderate,
-                    'files': CapabilitiesHandler.handle_files,
-                    'batches': CapabilitiesHandler.handle_batches,
-                    'vector-stores': CapabilitiesHandler.handle_vector_stores,
-                    'rerank': CapabilitiesHandler.handle_rerank,
-                    'ocr': CapabilitiesHandler.handle_ocr,
-                    'assistants': CapabilitiesHandler.handle_assistants,
-                    'fine-tuning': CapabilitiesHandler.handle_fine_tuning,
-                    'completions': CapabilitiesHandler.handle_completions,
-                    'messages': CapabilitiesHandler.handle_messages,
-                    'guardrails': CapabilitiesHandler.handle_guardrails,
-                    'rag': CapabilitiesHandler.handle_rag,
-                    'videos': CapabilitiesHandler.handle_videos,
-                    'a2a': CapabilitiesHandler.handle_a2a,
-                    'containers': CapabilitiesHandler.handle_containers,
-                    'passthrough': CapabilitiesHandler.handle_passthrough,
-                    'responses': CapabilitiesHandler.handle_responses,
-                    'search': CapabilitiesHandler.handle_search,
-                    'realtime-api': CapabilitiesHandler.handle_realtime,
-                }
-                
-                handler = cmd_map.get(args.command)
-                if handler:
-                    try:
-                        exit_code = handler(args, unknown_args)
-                    except ImportError as e:
-                        print(f"ERROR: {e}")
-                        sys.exit(1)
-                    sys.exit(exit_code if exit_code else 0)
+            elif args.command in CAPABILITY_HANDLERS:
+                try:
+                    sys.exit(run_capability(args.command, unknown_args))
+                except ImportError as e:
+                    print(f"ERROR: {e}")
+                    sys.exit(1)
             
             elif args.command == 'doctor':
                 # Doctor command - comprehensive health checks and diagnostics
