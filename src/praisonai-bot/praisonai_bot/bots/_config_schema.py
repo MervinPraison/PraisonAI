@@ -1053,6 +1053,15 @@ class GatewayServerSchema(BaseModel):
     control: Optional[Dict[str, Any]] = None
     # Crash/shutdown forensics (#2436)
     forensics: Optional[Dict[str, Any]] = None
+    # Blocks that the gateway runtime reads from this section. One missing here
+    # makes ``gateway start`` refuse a documented setting (``extra="forbid"``).
+    session: Optional[Dict[str, Any]] = None
+    watchdog: Optional[Union[bool, str, Dict[str, Any]]] = None
+    lifecycle: Optional[Dict[str, Any]] = None
+    logging: Optional[Dict[str, Any]] = None
+    hooks_idempotency: Optional[Union[str, Dict[str, Any]]] = None
+    max_concurrent_runs_per_scope: Optional[int] = Field(None, ge=0)
+    revoke_on_secret_rotation: Optional[bool] = None
     # Hooks may be nested under ``gateway:`` for grouping
     hooks: Optional[List["HookSchema"]] = None
     # Outbound lifecycle sinks (#6140): shell commands run on core hook events

@@ -13289,6 +13289,7 @@ class WebSocketGateway:
                 ):
                     level = (gw_cfg.get("logging") or {}).get("level")
                     if level is not None:
+                        level = level.upper() if isinstance(level, str) else level
                         logging.getLogger("praisonai_bot").setLevel(level)
                         logger.info("Hot-applied logging level: %s", level)
 
@@ -14321,6 +14322,31 @@ class WebSocketGateway:
         """
         return self._channel_supervisor.get_health_status()
 
+    def _apply_gateway_section(self, gw_cfg: Dict[str, Any]) -> None:
+        """Stamp settings that the server reads off ``self.config`` (#6810).
+
+        ``self.config`` is built before the YAML loads, so a setting that is
+        validated but not copied here silently keeps its default. An invalid
+        value raises ``ValueError``, which stops the start with a config error.
+        """
+        from praisonaiagents.gateway import config as core_config
+
+        if gw_cfg.get("turn_lock") is not None:
+            self.config.turn_lock = core_config.TurnLockConfig.from_dict(gw_cfg["turn_lock"])
+        if gw_cfg.get("liveness") is not None:
+            self.config.liveness = core_config.LivenessConfig.from_dict(gw_cfg["liveness"])
+        for key in (
+            "heartbeat_interval",
+            "preauth_max_connections_per_ip",
+            "max_unauthorized_frames",
+        ):
+            if gw_cfg.get(key) is not None:
+                setattr(self.config, key, int(gw_cfg[key]))
+        # Empty means unset, so GATEWAY_ALLOWED_ORIGINS still applies.
+        if gw_cfg.get("allowed_origins"):
+            self.config.allowed_origins = list(gw_cfg["allowed_origins"])
+        self.apply_hot_reload({"gateway.logging.level"}, {"gateway": gw_cfg})
+
     async def start_with_config(
         self, config_path: Union[str, Mapping[str, Any]]
     ) -> None:
@@ -14425,7 +14451,7 @@ class WebSocketGateway:
         # store so a documented ``session.persist: false`` opt-out (or a custom
         # store/path) actually takes effect. A store passed to the constructor
         # is explicit and always wins.
-        session_yaml = gw_cfg.get("session")
+        session_yaml = gw_cfg.get("session", gw_cfg.get("session_config"))
         if isinstance(session_yaml, dict) and not self._session_store_explicit:
             try:
                 new_session_config = SessionConfig(
@@ -14451,6 +14477,7 @@ class WebSocketGateway:
             self.config.max_buffered_bytes = int(gw_cfg["max_buffered_bytes"])
         if "max_queued_frames" in gw_cfg:
             self.config.max_queued_frames = int(gw_cfg["max_queued_frames"])
+        self._apply_gateway_section(gw_cfg)
         # Issue #3467: per-turn wall-clock ceiling. ``self.config`` is built in
         # ``__init__`` with defaults, so stamp the validated ``gateway:`` value
         # here (as the other per-key overrides above do) or the documented
