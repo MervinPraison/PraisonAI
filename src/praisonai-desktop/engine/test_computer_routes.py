@@ -6138,14 +6138,9 @@ class ComputerRoutesTests(unittest.TestCase):
             self.assertIsNotNone(act_calc)
             self.assertEqual(act_calc.app_name, "Calculator")
 
-            # Compat fallback when InstantCommandGrammar is unavailable
+            # Without the praisonai grammar the goal goes to the planner
             with mock.patch.dict(sys.modules, {"praisonai.computer.engine.latency": None}):
-                act_fb = computer_mod._try_instant_tier0_action("Open my terminal.")
-                self.assertIsNotNone(act_fb)
-                self.assertEqual(act_fb.verb, "launch")
-                self.assertEqual(act_fb.app_name, "Terminal")
-                self.assertIsNone(computer_mod._try_instant_tier0_action("open Downloads"))
-                self.assertIsNone(computer_mod._try_instant_tier0_action("open my email"))
+                self.assertIsNone(computer_mod._try_instant_tier0_action("Open my terminal."))
 
             for rejected in (
                 "Open Chrome and go to github.com",
