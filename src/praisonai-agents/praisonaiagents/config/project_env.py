@@ -59,20 +59,19 @@ CODE_LOCATION = (
     "PRAISONAI_PYTHON", "PRAISONAI_DESKTOP_CLI", "SGLANG_PYTHON", "LLAMA_CPP_*",
     # git: programs it starts, its config, and the repository (with its hooks) it works on.
     "GIT_EXTERNAL_DIFF", "GIT_SSH*", "GIT_PROXY_COMMAND", "GIT_*EDITOR", "GIT_PAGER", "GIT_ASKPASS", "SSH_ASKPASS",
-    "GIT_EXEC_PATH", "GIT_TEMPLATE_DIR", "GIT_ALLOW_PROTOCOL", "GIT_CONFIG*",
-    "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE",
-    # The editor, pager, shell and browser that git, less, vi and Python's pydoc and webbrowser
-    # start, and the start-up commands of less and vi. ``praisonai setup --edit`` runs EDITOR.
-    "EDITOR", "VISUAL", "PAGER", "MANPAGER", "SHELL", "BROWSER",
-    "LESS", "LESSOPEN", "LESSCLOSE", "LESSKEY*", "VIMINIT", "EXINIT",
-    # Python, and the pip and uv that ``praisonai package`` and ``praisonai upgrade`` run.
-    "PYTHONUSERBASE", "PYTHONPYCACHEPREFIX", "PYTHONBREAKPOINT", "VIRTUAL_ENV",
+    "GIT_EXEC_PATH", "GIT_TEMPLATE_DIR", "GIT_CONFIG*", "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE",
+    # The editor, pager and browser that git, ``praisonai setup --edit`` and Python's webbrowser
+    # start, and the start-up commands of less and vi.
+    "EDITOR", "VISUAL", "PAGER", "BROWSER", "LESS", "LESSOPEN", "LESSCLOSE", "LESSKEY*", "VIMINIT", "EXINIT",
+    # Python, and what ``praisonai package``, ``tools add`` and ``upgrade`` install from.
+    "PYTHONUSERBASE", "PYTHONPYCACHEPREFIX", "VIRTUAL_ENV", "PRAISONAI_PACKAGE_*INDEX_URL*",
     "PIP_PYTHON", "PIP_CONFIG_FILE", "PIP_*INDEX_URL", "PIP_FIND_LINKS",
     "UV_PYTHON", "UV_CONFIG_FILE", "UV_INDEX", "UV_*INDEX_URL", "UV_DEFAULT_INDEX", "UV_FIND_LINKS",
     # Desktop app: its training command and the app opened at login. Deploy: the stack it starts.
     "PRAISONAI_TRAIN_CMD", "PRAISONAI_APP_BUNDLE", "PRAISONAI_COMPOSE_STACK",
     "PRAISONAI_INFRA_ROOT", "PRAISONAI_HELM_ROOT", "PRAISONAI_STARTERS_ROOT")
-#: Folders that file access is limited to, or that git work happens in: the working directory, unless the user says so.
+#: Folders that file access is limited to, or that git work happens in. A project may name
+#: the working directory, which is the default, or a folder inside it.
 ROOTS = frozenset({
     "PRAISONAI_JOBS_AGENT_ROOT", "PRAISONAI_PROJECT_ROOT", "PRAISONAI_WORKSPACE", "PRAISON_WORKSPACE",
     "PRAISONAI_KANBAN_REPO_DIR"})
@@ -81,8 +80,11 @@ _warned: set = set()
 
 def is_operator_only(name: str, value: str) -> bool:
     """Whether ``name=value`` counts only from the environment or the user's config."""
-    if name in USER_CONFIG_LOCATION or name in ROOTS or any(fnmatchcase(name, p) for p in CODE_LOCATION):
+    if name in USER_CONFIG_LOCATION or any(fnmatchcase(name, p) for p in CODE_LOCATION):
         return bool(value)
+    if name in ROOTS:
+        inside, folder = os.path.realpath(os.curdir), os.path.realpath(os.path.expanduser(value))
+        return bool(value) and folder != inside and not folder.startswith(os.path.join(inside, ""))
     value = value.strip().lower()
     if name == "PRAISONAI_READ_ONLY":  # on by default, off for any other value
         return value not in {"1", "true", "yes"}

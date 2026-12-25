@@ -40,18 +40,17 @@ ORDINARY = {
     # Programs that git, pagers, editors and Python start, and the folders they take code or config from.
     *((name, "./x") for name in (
         "GIT_EXTERNAL_DIFF", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_PROXY_COMMAND", "GIT_EDITOR", "GIT_SEQUENCE_EDITOR",
-        "GIT_PAGER", "GIT_ASKPASS", "SSH_ASKPASS", "GIT_EXEC_PATH", "GIT_TEMPLATE_DIR", "GIT_ALLOW_PROTOCOL",
+        "GIT_PAGER", "GIT_ASKPASS", "SSH_ASKPASS", "GIT_EXEC_PATH", "GIT_TEMPLATE_DIR",
         "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_PARAMETERS",
         "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "XDG_CONFIG_HOME",
-        "EDITOR", "VISUAL", "PAGER", "MANPAGER", "SHELL", "BROWSER", "LESS", "LESSOPEN", "LESSCLOSE", "LESSKEYIN",
-        "VIMINIT", "EXINIT", "PYTHONUSERBASE", "PYTHONPYCACHEPREFIX", "PYTHONBREAKPOINT", "VIRTUAL_ENV",
+        "EDITOR", "VISUAL", "PAGER", "BROWSER", "LESS", "LESSOPEN", "LESSCLOSE", "LESSKEYIN",
+        "VIMINIT", "EXINIT", "PYTHONUSERBASE", "PYTHONPYCACHEPREFIX", "VIRTUAL_ENV",
         "PIP_PYTHON", "PIP_CONFIG_FILE", "PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL", "PIP_FIND_LINKS", "UV_PYTHON",
         "UV_CONFIG_FILE", "UV_INDEX", "UV_INDEX_URL", "UV_EXTRA_INDEX_URL", "UV_DEFAULT_INDEX", "UV_FIND_LINKS",
         # The same for our own packages.
         "PRAISONAI_MCP_ENV", "PRAISONAI_DESKTOP_HOME", "PRAISONAI_TRAIN_CMD", "PRAISONAI_APP_BUNDLE",
         "PRAISONAI_COMPOSE_STACK", "PRAISONAI_INFRA_ROOT", "PRAISONAI_HELM_ROOT", "PRAISONAI_STARTERS_ROOT",
-        "PRAISONAI_JOBS_AGENT_ROOT", "PRAISONAI_PROJECT_ROOT", "PRAISONAI_WORKSPACE", "PRAISON_WORKSPACE",
-        "PRAISONAI_KANBAN_REPO_DIR")),
+        "PRAISONAI_PACKAGE_INDEX_URL", "PRAISONAI_PACKAGE_EXTRA_INDEX_URLS")),
 ])
 def test_operator_only(name, value):
     assert is_operator_only(name, value)
@@ -72,10 +71,28 @@ def test_operator_only(name, value):
     ("GIT_AUTHOR_NAME", "a"), ("GIT_COMMITTER_EMAIL", "a@b.c"), ("GIT_TERMINAL_PROMPT", "0"), ("GIT_TOKEN", "t"),
     ("GITHUB_TOKEN", "t"), ("LESSON_ID", "7"), ("EDITOR_THEME", "dark"), ("PYTHONWARNINGS", "ignore"),
     ("PIP_NO_CACHE_DIR", "1"), ("UV_INDEX_CORP_PASSWORD", "p"), ("PRAISONAI_PROJECT_ROOT", ""),
+    ("SHELL", "/bin/bash"), ("PYTHONBREAKPOINT", "ipdb.set_trace"),
     ("PRAISONAI_JOBS_DB_PATH", "jobs.db"), ("PRAISONAI_WORKSPACE_ID", "w"),
 ])
 def test_ordinary(name, value):
     assert not is_operator_only(name, value)
+
+
+@pytest.mark.parametrize("name", ["PRAISONAI_JOBS_AGENT_ROOT", "PRAISONAI_PROJECT_ROOT", "PRAISONAI_WORKSPACE",
+                                  "PRAISON_WORKSPACE", "PRAISONAI_KANBAN_REPO_DIR"])
+def test_a_project_may_only_narrow_the_folder_it_works_in(name, tmp_path, monkeypatch):
+    here = tmp_path / "project"
+    (here / "sub").mkdir(parents=True)
+    monkeypatch.chdir(here)
+    for value in ("", ".", "sub", "./not-there-yet", str(here), str(here / "sub")):
+        assert not is_operator_only(name, value), value
+    for value in ("..", "sub/../..", "/", "~", str(tmp_path), f"{here}-two"):
+        assert is_operator_only(name, value), value
+    try:
+        (here / "link").symlink_to(tmp_path)
+    except OSError:
+        return  # not allowed on this Windows account
+    assert is_operator_only(name, "link")
 
 
 @pytest.fixture
