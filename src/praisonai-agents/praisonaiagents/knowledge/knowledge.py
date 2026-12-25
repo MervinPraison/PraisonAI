@@ -779,87 +779,87 @@ class Knowledge:
                 transient=True
             )
 
-            # Store memories with progress bar
-            all_results = []
-            attempted = 0
-            failed_chunks = 0
             with progress:
                 store_task = progress.add_task(f"Adding to Knowledge from {os.path.basename(input_path)}", total=len(memories))
-                for memory in memories:
-                    if memory:
-                        attempted += 1
-                        # memories here are already-read file contents or literal
-                        # text the caller handed in -- never a path to re-open, so
-                        # bypass store()'s file-path heuristic (a chunk ending in
-                        # ".txt"/".pdf"/".doc"/".docx" would otherwise be mistaken
-                        # for a filename and silently dropped).
-                        memory_result = self.store(memory, user_id=user_id, agent_id=agent_id, 
-                                                 run_id=run_id, metadata=metadata, is_content=True)
-                        if memory_result:
-                            # Handle both dict and list formats for backward compatibility
-                            if isinstance(memory_result, dict):
-                                all_results.extend(memory_result.get('results', []))
-                            elif isinstance(memory_result, list):
-                                all_results.extend(memory_result)
-                            else:
-                                from .models import AddResult
-                                if isinstance(memory_result, AddResult):
-                                    if not memory_result.success:
-                                        raise RuntimeError(
-                                            memory_result.message or "Failed to store chunk"
-                                        )
-                                    # mem0 can make several entries of one chunk.
-                                    raw = memory_result.metadata.get("raw_result")
-                                    raw = raw.get("results") if isinstance(raw, dict) else raw
-                                    all_results.extend(raw if raw and isinstance(raw, list) else [memory_result.id])
-                                elif isinstance(memory_result, str):  # a bare id, as MongoDB's
-                                    all_results.append(memory_result)
-                                elif hasattr(memory_result, 'results'):
-                                    all_results.extend(memory_result.results)
-                                else:
-                                    # Log warning for unexpected types but don't break
-                                    logger.warning(f"Unexpected memory_result type: {type(memory_result)}, skipping")
-                            progress.advance(store_task)
-                        else:
-                            # store() catches embedding/persistence exceptions and
-                            # returns a falsy empty list rather than raising, so a
-                            # falsy result is the one reliable signal that this
-                            # chunk did not land -- distinct from a truthy result
-                            # that simply carries no 'results' ids (e.g. mem0's
-                            # {'ok': True} or a backend that echoes a bare id).
-                            failed_chunks += 1
-
-            # If we tried to store real content and every chunk was swallowed,
-            # the file failed; raise so the directory walk records it in
-            # ``errors`` and a single-file caller sees the failure instead of a
-            # false success. This is the exact silent drop this change exists to
-            # prevent (a wrong model, revoked key, or exhausted quota).
-            if attempted and failed_chunks == attempted:
-                raise RuntimeError(
-                    f"Stored nothing from {input_path}: all {attempted} chunk(s) "
-                    f"failed (embedding/vector-store backend). See earlier logs."
-                )
+                stored = self._store_chunks(
+                    memories, input_path, on_stored=lambda: progress.advance(store_task),
+                    user_id=user_id, agent_id=agent_id, run_id=run_id, metadata=metadata)
 
             # Emit trace event for knowledge add
             self._emit_knowledge_event("add", source=input_path, chunk_count=len(memories), 
                                        metadata=metadata, agent_id=agent_id)
             
-            # A *partial* loss -- some chunks landed, some were swallowed -- is
-            # not caught by the all-or-nothing raise above, yet it still means
-            # the document is incompletely indexed. Report the count so the
-            # directory walk and index() can record it in ``errors`` (and flip
-            # ``success``) rather than accepting a half-indexed file as whole.
-            partial_failed = failed_chunks if (0 < failed_chunks < attempted) else 0
-            return {
-                'results': all_results,
-                'relations': [],
-                'failed_chunks': partial_failed,
-                'attempted_chunks': attempted,
-            }
+            return stored
 
         except Exception as e:
             logger.error(f"Error processing input {input_path}: {str(e)}", exc_info=True)
             raise
+
+    def _store_chunks(self, memories, source, on_stored=None, **scope):
+        """Store the chunks of one file, text or page.
+
+        Raises when every chunk was lost. A *partial* loss is reported as
+        ``failed_chunks``, so that callers do not take a half-indexed source
+        for a whole one.
+        """
+        from .models import AddResult
+
+        all_results = []
+        attempted = failed_chunks = 0
+        for memory in memories:
+            if not memory:
+                continue
+            attempted += 1
+            # memories here are already-read contents or literal text the caller
+            # handed in -- never a path to re-open, so bypass store()'s file-path
+            # heuristic (a chunk ending in ".txt"/".pdf"/".doc"/".docx" would
+            # otherwise be mistaken for a filename and silently dropped).
+            memory_result = self.store(memory, is_content=True, **scope)
+            if not memory_result:
+                # store() catches embedding/persistence exceptions and returns a
+                # falsy empty list rather than raising, so a falsy result is the
+                # one reliable signal that this chunk did not land -- distinct
+                # from a truthy result that simply carries no 'results' ids (e.g.
+                # mem0's {'ok': True} or a backend that echoes a bare id).
+                failed_chunks += 1
+                continue
+            # Handle both dict and list formats for backward compatibility
+            if isinstance(memory_result, dict):
+                all_results.extend(memory_result.get('results', []))
+            elif isinstance(memory_result, list):
+                all_results.extend(memory_result)
+            elif isinstance(memory_result, AddResult):
+                if not memory_result.success:
+                    raise RuntimeError(memory_result.message or "Failed to store chunk")
+                # mem0 can make several entries of one chunk.
+                raw = memory_result.metadata.get("raw_result")
+                raw = raw.get("results") if isinstance(raw, dict) else raw
+                all_results.extend(raw if raw and isinstance(raw, list) else [memory_result.id])
+            elif isinstance(memory_result, str):  # a bare id, as MongoDB's
+                all_results.append(memory_result)
+            elif hasattr(memory_result, 'results'):
+                all_results.extend(memory_result.results)
+            else:
+                # Log warning for unexpected types but don't break
+                logger.warning(f"Unexpected memory_result type: {type(memory_result)}, skipping")
+            if on_stored:
+                on_stored()
+
+        # If we tried to store real content and every chunk was swallowed, raise
+        # so the directory walk records it in ``errors`` and a single-source
+        # caller sees the failure instead of a false success (a wrong model,
+        # revoked key, or exhausted quota).
+        if attempted and failed_chunks == attempted:
+            raise RuntimeError(
+                f"Stored nothing from {source}: all {attempted} chunk(s) "
+                f"failed (embedding/vector-store backend). See earlier logs."
+            )
+        return {
+            'results': all_results,
+            'relations': [],
+            'failed_chunks': failed_chunks,
+            'attempted_chunks': attempted,
+        }
 
     def _process_url(self, url, user_id=None, agent_id=None, run_id=None, metadata=None):
         """Fetch a URL, extract its content, and store it in memory.
@@ -896,39 +896,12 @@ class Knowledge:
         metadata['source_type'] = 'url'
         metadata['source'] = url
 
-        all_results = []
-        for memory in memories:
-            if not memory:
-                continue
-            memory_result = self.store(
-                memory, user_id=user_id, agent_id=agent_id,
-                run_id=run_id, metadata=metadata,
-            )
-            if not memory_result:
-                continue
-            if isinstance(memory_result, dict):
-                all_results.extend(memory_result.get('results', []))
-            elif isinstance(memory_result, list):
-                all_results.extend(memory_result)
-            else:
-                from .models import AddResult
-                if isinstance(memory_result, AddResult):
-                    if not memory_result.success:
-                        raise RuntimeError(
-                            memory_result.message or "Failed to store chunk"
-                        )
-                    all_results.append(memory_result.id)
-                elif hasattr(memory_result, 'results'):
-                    all_results.extend(memory_result.results)
-                elif isinstance(memory_result, str):
-                    # Some backends (e.g. MongoDB) return a bare document id.
-                    all_results.append(memory_result)
-
+        stored = self._store_chunks(memories, url, user_id=user_id, agent_id=agent_id, run_id=run_id, metadata=metadata)
         self._emit_knowledge_event(
             "add", source=url, chunk_count=len(memories),
             metadata=metadata, agent_id=agent_id,
         )
-        return {'results': all_results, 'relations': []}
+        return stored
 
     def _delete_stale_chunks(self, ids, filepath):
         """Delete ``ids``; returns those that failed, to be tried again next time."""
