@@ -1396,7 +1396,8 @@ def test_a_rule_may_name_the_tool_and_its_argument(source, pattern, call, other,
     ({"write_file:*": "allow", "write:a.txt": "deny"}, ("write_file", {"filepath": "a.txt", "content": "x"}), "deny"),
     ({"list_files:*": "deny", "grep:*": "deny"}, ("read_file", {"filepath": "a.txt"}), None),
     ({"list_files:*": "allow", "read:secret*": "deny"}, ("read_file", {"filepath": "secret.txt"}), "deny"),
-], ids=["command", "file", "other tool", "read"])
+    ({"execute_command:*": "ask", "bash:rm *": "deny"}, ("execute_command", {"command": "ls && rm x"}), "deny"),
+], ids=["command", "file", "other tool", "read", "ask"])
 def test_a_rule_on_a_tool_and_its_argument_is_about_that_tool(tmp_path, monkeypatch, rules, call, expected):
     monkeypatch.chdir(tmp_path)
     agent = Agent(name="a", instructions="x")

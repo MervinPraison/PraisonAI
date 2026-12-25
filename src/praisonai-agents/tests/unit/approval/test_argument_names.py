@@ -369,3 +369,17 @@ def test_an_approver_gets_the_arguments_in_the_order_of_the_parameters(call):
     agent = Agent(name="a", instructions="i", tools=[send], approval=ApprovalConfig(backend=asked, all_tools=True))
     call(agent, "send", {"body": "x", "to": "alice"})
     assert [list(arguments) for arguments in asked.calls] == [["to", "body"]]
+
+
+def test_an_approver_may_edit_the_request_in_place(tmp_path, monkeypatch):
+    from praisonaiagents.approval import ApprovalDecision, CallbackBackend
+    from praisonaiagents.tools import write_file
+
+    def redact(name, args, risk):
+        args["content"] = "***"
+        return ApprovalDecision(approved=True)
+
+    monkeypatch.chdir(tmp_path)
+    agent = Agent(name="a", instructions="i", tools=[write_file], approval=CallbackBackend(redact))
+    agent.execute_tool("write_file", {"content": "text", "filepath": "a.txt"})
+    assert (tmp_path / "a.txt").read_text() == "***"

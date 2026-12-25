@@ -3268,8 +3268,10 @@ class ToolExecutionMixin:
                 names = list(inspect.signature(target() if target else tool).parameters)
         except Exception:  # noqa: BLE001 - an unreadable signature leaves the order of the names
             pass
-        return {k: arguments[k] for k in sorted(
-            arguments, key=lambda k: (names.index(k) if k in names else len(names), str(k)))}
+        # The same dict, as an approver may edit the request in place.
+        for k in sorted(arguments, key=lambda k: (names.index(k) if k in names else len(names), str(k))):
+            arguments[k] = arguments.pop(k)
+        return arguments
 
     def _denied_by_tier(self, tool_name, tool_args, *, every_call=False) -> bool:
         """Whether the tier set at construction refuses this call.

@@ -2491,10 +2491,11 @@ class PermissionManager:
                 if same and same not in permissions_config:
                     twins.append(replace(rule, pattern=same, id=f"arguments:{rule.id}"))
                     incoming_rules.append(twins[-1])
-            for twin in reversed([t for t in twins if t.action == PermissionAction.ALLOW]):
+            for twin in reversed(twins):
                 # ``bash:*`` for ``execute_command:*`` comes after a narrower denial such as ``bash:rm *``.
                 at = next(i for i, r in enumerate(incoming_rules) if r is twin)
-                last = max((i for i, r in enumerate(incoming_rules) if i > at and r.action != PermissionAction.ALLOW
+                last = max((i for i, r in enumerate(incoming_rules) if i > at
+                            and _strictness(r.action) > _strictness(twin.action)
                             and not any(r is t for t in twins)
                             and _may_overlap(twin.pattern, None, r.pattern, {"is_regex": r.is_regex})
                             and (r.is_regex or not _covers(r.pattern, None, twin.pattern))), default=at)
