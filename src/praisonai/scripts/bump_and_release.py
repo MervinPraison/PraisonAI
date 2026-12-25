@@ -306,17 +306,6 @@ def bump_version(
             root
         )
 
-    # The bot README states the bot's own minimum, which the release workflow may have raised.
-    bot_pyproject = bot_dir / "pyproject.toml"
-    if bot_pyproject.exists():
-        core_floor = re.search(r'"(praisonaiagents>=[0-9.]+)"', bot_pyproject.read_text())
-        if core_floor:
-            update_file(
-                bot_dir / "README.md",
-                [(r'`praisonaiagents>=[0-9.]+`', f'`{core_floor[1]}`')],
-                root,
-            )
-
     if code_version:
         if code_pin_only:
             print(f"\n📦 Pinning praisonai-code dependency to >={code_version}:")
