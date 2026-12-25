@@ -410,6 +410,11 @@ def stream_event_to_agui_events(
         content = event.content if event.content is not None else str(raw_result or "")
         buffer.end_tool_call(tool_call_id)
         buffer.tools_answered = True
+        # Some servers use the same id again in the next turn: that is a new call.
+        buffer.streamed_tool_call_ids.discard(tool_call_id)
+        buffer.streamed_index_to_id = {
+            i: c for i, c in buffer.streamed_index_to_id.items() if c != tool_call_id
+        }
         # The result is a message of its own, so it needs an id of its own.
         events: List[BaseEvent] = [
             *buffer.close_tool_call(tool_call_id),
@@ -445,7 +450,8 @@ def stream_event_to_agui_events(
         delta = tool_call.get("arguments")
         if delta is None:
             delta = event.content or ""
-        if delta:
+        # Without an open call (no id was streamed) the execution event sends the arguments.
+        if delta and tool_call_id in buffer.open_tool_call_ids:
             out.append(ToolCallArgsEvent(
                 tool_call_id=tool_call_id,
                 delta=delta if isinstance(delta, str) else json.dumps(delta),
@@ -602,7 +608,8 @@ async def async_stream_agent_response(
         yield create_run_finished_event(thread_id, run_id)
 
     except Exception as e:
-        yield create_run_error_event(str(e))
+        if not errored:
+            yield create_run_error_event(str(e))
     finally:
         if original_emitter is not None:
             original_emitter.remove_callback(on_stream_event)

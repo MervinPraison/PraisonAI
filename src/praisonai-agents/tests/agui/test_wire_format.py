@@ -30,7 +30,7 @@ def _call(event_type, call_id="c1", **extra):
     return StreamEvent(type=event_type, tool_call=tool_call)
 
 
-def _run(events, answer="done", body=RUN_INPUT):
+def _run(events, answer="done", body=RUN_INPUT, error=None):
     """Run a scripted agent and return the decoded events."""
 
     class Agent:
@@ -43,6 +43,8 @@ def _run(events, answer="done", body=RUN_INPUT):
         async def achat(self, prompt, stream=True):
             for event in events:
                 self.stream_emitter.emit(event)
+            if error:
+                raise error
             return answer
 
     async def collect():
@@ -123,11 +125,30 @@ def test_a_streamed_call_that_never_ran_is_closed_before_the_run_ends():
     ]
 
 
-def test_nothing_follows_run_error():
+def _delta(call_id):
+    tool_call = {"index": 0, "id": call_id, "name": "w", "arguments": "{}"}
+    return StreamEvent(type=T.DELTA_TOOL_CALL, tool_call=tool_call)
+
+
+def test_a_call_streamed_without_an_id_is_opened_by_its_execution():
+    calls = [e for e in _run([_delta(None)] + _one_tool_round()) if "toolCallId" in e]
+    assert _types(calls) == ["TOOL_CALL_START", "TOOL_CALL_ARGS", "TOOL_CALL_END", "TOOL_CALL_RESULT"]
+    assert {e["toolCallId"] for e in calls} == {"c1"}
+
+
+@pytest.mark.parametrize("second_id", ["c1", None])
+def test_a_second_turn_with_the_same_id_or_index_is_a_new_call(second_id):
+    one_round = ["TOOL_CALL_START", "TOOL_CALL_ARGS", "TOOL_CALL_END", "TOOL_CALL_RESULT"]
+    events = _run([_delta("c1")] + _one_tool_round() + [_delta(second_id)] + _one_tool_round())
+    assert _types(e for e in events if "toolCallId" in e) == one_round * 2
+
+
+@pytest.mark.parametrize("error", [None, RuntimeError("boom")])
+def test_nothing_follows_run_error(error):
     events = _run([
         StreamEvent(type=T.ERROR, error="boom"),
         StreamEvent(type=T.DELTA_TEXT, content="late"),
-    ])
+    ], error=error)
     assert _types(events) == ["RUN_STARTED", "RUN_ERROR"]
 
 
