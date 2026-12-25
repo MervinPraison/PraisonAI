@@ -2,7 +2,7 @@
  * Anthropic Provider - Implementation for Anthropic Claude API
  */
 
-import { notYetHonoured } from '../../utils/parity-notice';
+import { hasNoEffect, notYetHonoured } from '../../utils/parity-notice';
 import { BaseProvider, CHAT_SO_FAR } from './base';
 import { convertContent } from './image-parts';
 import { claudeReasoning, claudeVersion } from './reasoning';
@@ -298,8 +298,7 @@ export class AnthropicProvider extends BaseProvider {
     return {
       max_tokens: maxTokens ?? limit ?? 4096,
       messages: this.formatMessages(messages, thinks),
-      // A model that thinks takes no sampling parameters.
-      ...(thinks ? {} : this.samplingParams(options)),
+      ...this.samplingParams(options, thinks),
       ...(thinking ? { thinking } : {}),
       ...(effort ? { output_config: { effort } } : {}),
     };
@@ -330,15 +329,18 @@ export class AnthropicProvider extends BaseProvider {
     temperature?: number;
     topP?: number;
     topK?: number;
-  }): { temperature?: number; top_p?: number; top_k?: number } {
-    if (anthropicRejectsSamplingParams(this.modelId)) {
-      return {};
+  }, thinks: boolean): { temperature?: number; top_p?: number; top_k?: number } {
+    const refuses = anthropicRejectsSamplingParams(this.modelId);
+    if (options.topP !== undefined && (refuses || thinks || options.temperature !== undefined)) {
+      hasNoEffect('Agent', 'llm.topP', refuses || thinks
+        ? `${this.modelId} takes no topP${refuses ? '' : ' when it reasons'}, so it is not sent.`
+        : `${this.modelId} takes a temperature or a topP, so only the temperature is sent.`);
     }
-    // Claude takes temperature or top_p, so a given top_p replaces the default temperature.
+    if (refuses || thinks) return {};
+    // A given top_p replaces the default temperature.
     const temperature = options.temperature ?? (options.topP === undefined ? 0.7 : undefined);
     return {
-      ...(temperature !== undefined ? { temperature } : {}),
-      ...(options.topP !== undefined ? { top_p: options.topP } : {}),
+      ...(temperature !== undefined ? { temperature } : { top_p: options.topP }),
       ...(options.topK !== undefined ? { top_k: options.topK } : {}),
     };
   }

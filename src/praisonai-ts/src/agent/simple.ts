@@ -956,7 +956,9 @@ function wrapFetchWithBodyExtras(
         const url = String(input?.url ?? input);
         // The Responses API has other names for the same fields.
         const toResponses = /\/responses(?:\?|$)/.test(url);
-        if (parsed && (toResponses || Array.isArray(parsed.messages))) {
+        // A body that AWS has signed must stay as it is.
+        const signed = /^AWS4-/.test(new Headers(init.headers).get('authorization') ?? '');
+        if (parsed && !signed && (toResponses || Array.isArray(parsed.messages))) {
           const fields = extras(parsed.model);
           const isOpenAI = isOpenAIHost(url);
           const body = toResponses
@@ -1607,6 +1609,10 @@ export class Agent {
       hasNoEffect('Agent', 'attribution', 'This model object makes its own requests, so it has to send the headers itself.');
     }
 
+    if (this._modelObject && this._baseURL && !config.runtime) {
+      hasNoEffect('Agent', 'baseURL', "The model object asks its own server. Give it the address: openai('gpt-6-luna', { baseURL }).");
+    }
+
     // Where does this run? Resolved before anything else is built so a
     // contradiction fails at the call site, with the parameter name the caller
     // actually wanted, instead of surfacing later as tools mysteriously
@@ -1706,23 +1712,20 @@ export class Agent {
 
   /** Extra JSON body fields for OpenAI-compatible requests (see wrapFetchWithBodyExtras). */
   private requestExtras(model = this.llm): Record<string, unknown> {
-    // Anthropic's own API rejects a request that carries OpenAI's field names;
-    // of these fields it only knows max_tokens.
-    if (this._useAISDKBackend && parseModelString(this.llm).providerId === 'anthropic') {
-      return this.defaultMaxTokens === undefined ? {} : { max_tokens: this.defaultMaxTokens };
-    }
+    // These refuse OpenAI's field names, and Bedrock signs the body as it is.
+    if (this._useAISDKBackend && /^(anthropic|claude|amazon-bedrock|bedrock|aws)$/.test(parseModelString(this.llm).providerId)) return {};
     const extras: Record<string, unknown> = {};
     // Most agents set none of it, and this is asked for each request.
     if (!this._llmConfig && !this._toolConfig && this.reasoningEffort === undefined && this.defaultMaxTokens === undefined
       && currentTurnSeed(this) === undefined) return extras;
     const bare = model.split('/').pop() ?? model;
     const nimReasoning = nvidiaNimReasoningKwargs(this.llm, this.reasoningEffort);
-    const { seed, reasoningEffort, ...sampling } = this.modelSettings();
+    const { reasoningEffort, ...sampling } = this.modelSettings();
     if (nimReasoning) extras.chat_template_kwargs = nimReasoning;
-    // The AI SDK writes the sampling settings into the request itself.
+    // The other clients write the sampling settings, the seed and the token limit themselves, in the vendor's words.
     const more = this._useAISDKBackend ? {} : { ...this._llmConfig, ...sampling };
-    Object.assign(extras, openaiSettings(model, { ...more, seed, reasoningEffort }));
-    if (this.defaultMaxTokens !== undefined) {
+    Object.assign(extras, openaiSettings(model, { ...more, reasoningEffort }));
+    if (this.defaultMaxTokens !== undefined && !this._useAISDKBackend) {
       if (/^(gpt-5|gpt-6|o1|o3|o4)(?:$|[.-])/i.test(bare)) {
         extras.max_completion_tokens = this.defaultMaxTokens;
       } else {
