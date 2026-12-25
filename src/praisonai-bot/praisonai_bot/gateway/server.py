@@ -9759,7 +9759,13 @@ class WebSocketGateway:
                 _delivery_source=payload.get("source"),
             )
 
-        await outbox.drain(_send, _checkpoint=True, _accept=accept)
+        from praisonai_bot.bots._delivery import _annotate_recovered_payload
+
+        # A send that a crash cut off may have arrived, so its repeat says so.
+        await outbox.drain(
+            _send, recovery_annotator=_annotate_recovered_payload,
+            _checkpoint=True, _accept=accept,
+        )
 
     async def _drain_scheduled_outbox(self) -> None:
         """Send results left by other processes and retry earlier failures.

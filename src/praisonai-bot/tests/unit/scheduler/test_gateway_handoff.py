@@ -413,6 +413,34 @@ def test_a_delivery_and_the_background_drain_never_send_the_same_row():
     assert sorted(bot.sent) == sorted(("1", str(n)) for n in range(20))
 
 
+@pytest.mark.parametrize("text", ["report", "report " * 40], ids=["short", "split"])
+def test_a_send_cut_off_by_a_crash_says_it_may_be_a_duplicate(text):
+    async def cut_off(self, channel_id, text, thread_id=None):
+        raise asyncio.CancelledError
+
+    # The first gateway dies while the platform has the message.
+    bot = _Bot("whatsapp")
+    bot.platform_capabilities = SimpleNamespace(max_message_length=200, length_unit="codepoints")
+    bot.send_message = cut_off.__get__(bot)
+    gw = _gateway(whatsapp=bot)
+    payload = {"text": text, "idempotency_key": "k1"}
+    asyncio.run(gw._scheduled_outbox.enqueue("k1", "whatsapp:1", payload))
+    asyncio.run(gw._scheduled_outbox.enqueue("k2", "whatsapp:1", {**payload, "text": "new", "idempotency_key": "k2"}))
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(gw._drain_outbox(gw._scheduled_outbox, gw.delivery_router, lambda row: True))
+
+    bot = _Bot("whatsapp", fail_times=1)
+    bot.platform_capabilities = SimpleNamespace(max_message_length=200, length_unit="codepoints")
+    gw = _gateway(whatsapp=bot)
+    asyncio.run(gw._drain_scheduled_outbox())
+    asyncio.run(gw._drain_scheduled_outbox())
+
+    sent = [text for _, text in bot.sent]
+    assert sum("may be a duplicate" in part for part in sent) == (1 if text == "report" else 0)
+    assert "new" in sent
+    assert "".join(sent).count("report") == text.count("report")
+
+
 def test_failed_send_is_logged_and_retried(live, caplog):
     bot = _Bot("whatsapp", fail_times=1)
     gw = live(_gateway(whatsapp=bot))
