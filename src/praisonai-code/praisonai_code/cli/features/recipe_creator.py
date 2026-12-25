@@ -8,6 +8,7 @@ DRY: Reuses AutoGenerator patterns and SDK knowledge prompt.
      Imports TOOL_CATEGORIES and TASK_KEYWORD_TO_TOOLS from auto.py to avoid duplication.
 """
 
+import json
 import os
 import re
 import logging
@@ -630,10 +631,12 @@ NOW GENERATE THE RECIPE FOR: "{goal}"
             # Fix variable format: convert single braces to double braces
             yaml_content = self._fix_variable_format(yaml_content)
             
-            # Validate YAML
+            # Validate YAML: a refusal is valid YAML too, but not a recipe
             import yaml
-            yaml.safe_load(yaml_content)
-            
+            data = yaml.safe_load(yaml_content)
+            if not isinstance(data, dict) or not data.get("agents") or not isinstance(data["agents"], (dict, list)):
+                raise ValueError("the answer is not a recipe")
+
             return yaml_content
             
         except Exception as e:
@@ -827,8 +830,9 @@ NOW GENERATE THE RECIPE FOR: "{goal}"
     def _get_fallback_yaml(self, goal: str, tools: List[str]) -> str:
         """Generate fallback YAML if LLM fails."""
         tools_yaml = '\n      - '.join(tools[:5]) if tools else 'read_file'
+        goal = json.dumps(goal, ensure_ascii=False)  # a quoted YAML string, whatever the goal holds
         return f'''framework: praisonai
-topic: "{goal}"
+topic: {goal}
 
 process: hierarchical
 manager_llm: gpt-6-luna
@@ -845,7 +849,7 @@ agents:
 
 steps:
   - agent: assistant
-    action: "{goal}"
+    action: {goal}
     expected_output: "Completed task output"
 '''
     

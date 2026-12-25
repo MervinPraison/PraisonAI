@@ -11,12 +11,15 @@ DRY: Reuses ContextEffectivenessJudge from replay module.
 
 import os
 import re
+import shutil
 import logging
+from collections import Counter
 from pathlib import Path
-from typing import Optional, List, Tuple, Any, Dict
+from typing import Optional, List, Tuple, Any, Dict, Iterator
 
 from praisonaiagents.utils.text_file import read_text
 
+from praisonai.code.utils.file_utils import atomic_write
 # DRY: Reuse image reading and URL crawling from the canonical judge module
 # instead of maintaining verbatim copies here.
 from praisonai.replay.judge import (
@@ -32,6 +35,50 @@ from praisonai_code.cli.features.recipe_prompts import (
 from praisonai_code.cli.features.yaml_utils import validate_yaml_structure
 
 logger = logging.getLogger(__name__)
+
+
+def _work_in(steps: Any, owner: Any = None) -> Iterator[Tuple[str, Any]]:
+    """Every step in ``steps`` at any depth and what it holds, alone and with its agent.
+
+    Looks where ``YAMLWorkflowParser`` looks. A mapping is a route or the tasks of ``owner``.
+    """
+    for step in steps.values() if isinstance(steps, dict) else steps if isinstance(steps, list) else ():
+        if isinstance(step, list):  # a route to several agents
+            yield from _work_in(step)
+            continue
+        if not isinstance(step, dict):  # only the agent's name
+            step = {"agent": step}
+        name = step.get("agent")  # a job step defines its agent here, as a mapping
+        for agent in dict.fromkeys((None, name if isinstance(name, str) else owner)):
+            yield "step", agent
+            if step.get("action") or step.get("description"):
+                yield "action", agent
+            for part in ("expected_output", "include"):
+                if step.get(part):
+                    yield part, agent
+        yield from _work_in(step.get("route"))
+        for key in ("parallel", "steps", "step", "loop", "repeat", "if", "then", "else"):
+            inner = step.get(key)
+            alone = isinstance(inner, dict) or (key == "step" and isinstance(inner, str))
+            yield from _work_in([inner] if alone else inner)
+
+
+def _work_of(recipe: Dict[str, Any]) -> Counter:
+    """Count the work of a recipe: its steps, its tasks and the tasks inside its roles."""
+    work = Counter([*_work_in(recipe.get("steps")), *_work_in(recipe.get("tasks"))])
+    for key in ("agents", "roles"):
+        for name, config in recipe[key].items() if isinstance(recipe.get(key), dict) else ():
+            if isinstance(config, dict):
+                work.update(_work_in(config.get("tasks"), name))
+    return work
+
+
+def _undefined(recipe: Dict[str, Any], work: Counter) -> List[Any]:
+    """The agents that ``work`` names and the workflow parser would not find."""
+    names = recipe.get("agents") or recipe.get("roles")  # 'roles' count only without 'agents'
+    if not isinstance(names, dict):
+        return []
+    return [agent for part, agent in work if part == "step" and agent and agent not in names]
 
 
 class RecipeOptimizer:
@@ -88,7 +135,9 @@ class RecipeOptimizer:
         self.custom_judge = judge
         self.custom_rules = rules or []
         self.custom_criteria = criteria
-    
+        # Recipes whose original is already in agents.yaml.bak in this run
+        self._backed_up = set()
+
     def _complete(self, prompt: str, temperature: float, max_tokens: int) -> str:
         """Generate text through the core LLM client (routing, retry, error mapping)."""
         from praisonaiagents.llm import LLM
@@ -652,7 +701,54 @@ IMPORTANT: The AFTER value must be the EXACT text to use in the YAML file.
             Tuple of (is_valid, list_of_errors)
         """
         return validate_yaml_structure(yaml_content)
-    
+
+    def _problems_in_answer(self, current_yaml: str, new_yaml: str) -> List[str]:
+        """Why the model's answer must not replace the recipe; empty when it may."""
+        import yaml
+
+        try:
+            new = yaml.safe_load(new_yaml)
+        except yaml.YAMLError as e:
+            return [f"the answer is not valid YAML: {str(e)[:200]}"]
+        if not isinstance(new, dict):  # sentence, list, empty
+            return ["the answer is not a recipe"]
+        try:
+            old = yaml.safe_load(current_yaml)
+        except yaml.YAMLError:
+            old = None
+        old = old if isinstance(old, dict) else {}
+
+        # A recipe may already miss something the checklist wants; only a new fault counts.
+        # Steps may move, so a fault is known by its text without the step number.
+        number = re.compile(r"^Step \d+( parallel branch \d+)?")
+        known = Counter(number.sub("", e) for e in self._validate_yaml_structure(current_yaml)[1] if old)
+        problems = []
+        for error in self._validate_yaml_structure(new_yaml)[1]:
+            text = number.sub("", error)
+            if not known[text]:
+                problems.append(error)
+            known[text] -= 1
+        for key, before in old.items():
+            after = new.get(key)
+            if not before or key in ("process", "manager_llm"):  # apply_improvements restores these two
+                continue
+            if key not in new or (isinstance(before, (dict, list)) and type(after) is not type(before)):
+                problems.append(f"'{key}' is missing or has another shape")
+            elif isinstance(before, dict):
+                lost = [str(name) for name in before if name not in after]
+                if lost:
+                    problems.append(f"'{key}' lost {', '.join(lost)}")
+            elif isinstance(before, list) and key not in ("steps", "tasks") and len(after) < len(before):
+                problems.append(f"'{key}' has {len(after)} entries, it had {len(before)}")
+        # Steps may be grouped or moved, so they are counted at any depth, with what they hold.
+        had, has = _work_of(old), _work_of(new)
+        ghosts = _undefined(old, had)  # their steps cannot run: giving them to a defined agent is a repair
+        problems += [f"lost {n} {part}(s)" + (f" of '{agent}'" if agent else "")
+                     for (part, agent), n in (had - has).items() if agent not in ghosts]
+        problems += [f"'{agent}' is not a defined agent"
+                     for agent in _undefined(new, has) if agent not in ghosts]
+        return problems
+
     def apply_improvements(
         self,
         recipe_path: Path,
@@ -739,25 +835,23 @@ Output the complete, updated agents.yaml file now:
             # Fix common YAML issues: quote strings with colons
             new_yaml = self._fix_yaml_string_quoting(new_yaml)
             
-            # Validate YAML structure
-            is_valid, errors = self._validate_yaml_structure(new_yaml)
-            
-            if not is_valid:
-                logger.warning(f"Generated YAML has validation errors: {errors}")
-                # Try to fix common issues
-                if "Invalid YAML syntax" in str(errors):
-                    logger.warning("YAML syntax error, keeping original file")
-                    return False
-            
+            # A refusal or a cut-off answer must not replace the recipe
+            problems = self._problems_in_answer(current_yaml, new_yaml)
+            if problems:
+                logger.warning(f"{agents_yaml_path} was not changed: {'; '.join(problems)}")
+                return False
+
             # Ensure hierarchical process is preserved
             new_yaml = self._ensure_hierarchical_preserved(current_yaml, new_yaml)
             
-            # Create backup before writing
+            # Back up once per run, so later rounds keep the user's original
             backup_path = agents_yaml_path.with_suffix('.yaml.bak')
-            backup_path.write_text(current_yaml, encoding="utf-8")
-            
+            if agents_yaml_path not in self._backed_up:
+                shutil.copy2(agents_yaml_path, backup_path)
+                self._backed_up.add(agents_yaml_path)
+
             # Write updated YAML
-            agents_yaml_path.write_text(new_yaml, encoding="utf-8")
+            atomic_write(str(agents_yaml_path), new_yaml)
             logger.info(f"Applied improvements to {agents_yaml_path}")
             logger.info(f"Backup saved to {backup_path}")
             
@@ -906,7 +1000,8 @@ Output the complete, updated agents.yaml file now:
             raise ValueError(f"Recipe path does not exist: {recipe_path}")
         
         final_report = None
-        
+        self._backed_up.clear()
+
         for iteration in range(1, self.max_iterations + 1):
             logger.info(f"Optimization iteration {iteration}/{self.max_iterations}")
             

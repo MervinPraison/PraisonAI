@@ -135,6 +135,28 @@ def validate_yaml_structure(yaml_content: str) -> Tuple[bool, List[str]]:
                 if not isinstance(step, dict):
                     errors.append(f"Step {i+1} must be a dictionary")
                     continue
+                if 'parallel' in step and 'route' not in step:
+                    label = f"Step {i+1}"
+                    branches = step['parallel']
+                    # The workflow parser reads 'roles' only without 'agents'
+                    agents = data.get('agents') or data.get('roles')
+                    if not isinstance(branches, list) or not branches:
+                        errors.append(f"{label} 'parallel' must be a nonempty list")
+                    else:
+                        for number, branch in enumerate(branches, 1):
+                            agent = branch.get('agent') if isinstance(branch, dict) else None
+                            if not isinstance(agent, str) or not isinstance(agents, dict) or agent not in agents:
+                                errors.append(f"{label} parallel branch {number} must name a defined agent")
+                            elif {'route', 'parallel', 'loop', 'repeat', 'include', 'if'} & {*branch}:
+                                errors.append(f"{label} parallel branch {number} must be a plain step")
+                    if step.get('context', 'full') not in ('full', 'truncate', 'summarize'):
+                        errors.append(f"{label} has an invalid parallel 'context'")
+                    if step.get('on_failure', 'partial_ok') not in ('partial_ok', 'fail_fast', 'fail_all'):
+                        errors.append(f"{label} has an invalid parallel 'on_failure'")
+                    continue
+                loop = step['loop'] if isinstance(step.get('loop'), dict) else {}
+                if any(k in step for k in ('route', 'include', 'if')) or (loop and {'step', 'steps'} & {*step, *loop}):
+                    continue  # holds its steps, or names its agents, inside
                 if 'agent' not in step:
                     errors.append(f"Step {i+1} missing 'agent' field")
                 if 'action' not in step:
