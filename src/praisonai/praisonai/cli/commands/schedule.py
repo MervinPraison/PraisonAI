@@ -249,12 +249,14 @@ def schedule_start(
     timeout: Optional[int] = typer.Option(None, "--timeout", min=1, help="Max seconds per run (default 300)"),
     max_cost: Optional[float] = typer.Option(None, "--max-cost", min=0, help="Total budget in USD (default 1.00)"),
     max_retries: Optional[int] = typer.Option(None, "--max-retries", min=1, help="Attempts per run (default 3)"),
+    deliver: Optional[str] = typer.Option(None, "--deliver", "-d", help="Send each result to a chat: 'telegram' or 'platform:chat_id[:thread_id]'"),
 ):
     """Start scheduled agent execution.
 
     Examples:
         praisonai schedule start news-checker "Check AI news" --interval hourly
         praisonai schedule start news-checker --recipe news-monitor --interval hourly
+        praisonai schedule start news-checker "Check AI news" --interval hourly --deliver telegram:123456
     """
     if (task or recipe) and (name or not daemon or not agents_file or (task and recipe)):
         get_output_controller().print_error(
@@ -274,6 +276,7 @@ def schedule_start(
         schedule_max_retries=max_retries,
         timeout=timeout,
         max_cost=max_cost,
+        schedule_deliver=deliver,
     ))
 
 

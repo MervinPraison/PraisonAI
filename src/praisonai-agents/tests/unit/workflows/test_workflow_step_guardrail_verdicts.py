@@ -271,6 +271,17 @@ def test_emptied_output_replaces_the_output_file(wrap, tmp_path, monkeypatch):
     assert target.read_text() == ""
 
 
+@pytest.mark.parametrize("wrap", [lambda s: s, lambda s: parallel([s])], ids=["top", "nested"])
+def test_rejected_empty_output_keeps_the_output_file(wrap, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    target = tmp_path / "out.txt"
+    target.write_text("old")
+    step = Task(name="s", handler=lambda ctx: "", guardrails=lambda r: (False, "empty"),
+                output_file=str(target), max_retries=0, on_error="continue")
+    assert AgentFlow(steps=[wrap(step)]).run("go")["status"] == "failed"
+    assert target.read_text() == "old"
+
+
 def test_output_that_is_not_json_can_be_guarded():
     output = {(1, 2): "x"}
     step = Task(name="s", handler=lambda ctx: StepResult(output=output), guardrails=lambda r: (True, None))

@@ -2734,8 +2734,8 @@ class AgentFlow:
                 variables=step_variable_updates,
             )
             
-            # Handle output_file - save output to file
-            if getattr(step, 'output_file', None) and _saves_output(step, output):
+            # Handle output_file - save output to file. A failed step does not empty it.
+            if getattr(step, 'output_file', None) and (output or not step_failed) and _saves_output(step, output):
                 try:
                     from ..utils.output_file import write_output_file
                     output_path = step.output_file
