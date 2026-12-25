@@ -221,6 +221,26 @@ def test_discord_sticker_only_message(monkeypatch, name, prompt):
     assert _discord_prompts(monkeypatch, message) == [prompt]
 
 
+@pytest.mark.parametrize("content, prompt", [
+    ("look at this", "look at this\n[sticker: wave] [sticker: cat]"),
+    ("", "[sticker: wave] [sticker: cat]"),
+    ("/unknown thing", "/unknown thing"),
+])
+def test_discord_text_with_stickers(monkeypatch, content, prompt):
+    stickers = [SimpleNamespace(name="wave"), SimpleNamespace(name="cat")]
+    message = _discord_message(content=content, stickers=stickers)
+    assert _discord_prompts(monkeypatch, message) == [prompt]
+
+
+def test_discord_voice_note_with_a_sticker_is_transcribed(monkeypatch):
+    from praisonai_bot.bots.discord import DiscordBot
+
+    monkeypatch.setattr(DiscordBot, "_transcribe_audio", AsyncMock(return_value="spoken"))
+    message = _discord_message(content="", stickers=[SimpleNamespace(name="wave")])
+    message.attachments = [SimpleNamespace(content_type="audio/ogg")]
+    assert _discord_prompts(monkeypatch, message) == ["spoken\n[sticker: wave]"]
+
+
 def test_signal_sticker_only_message():
     from praisonai_bot.bots.signal import SignalBot
 

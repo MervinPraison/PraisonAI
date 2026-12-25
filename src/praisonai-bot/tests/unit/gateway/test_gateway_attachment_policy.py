@@ -123,3 +123,41 @@ async def test_message_with_attachments_is_refused_instead_of_losing_the_files()
             break
         await asyncio.sleep(0.02)
     assert agent.seen == ["plain text"]
+
+
+def test_refused_attachments_do_not_close_the_connection(monkeypatch):
+    """Over the real /ws loop: more refused messages than the flood guard allows."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from starlette.testclient import TestClient
+
+    lock = SimpleNamespace(acquire_lock=Mock(return_value=True), release_lock=Mock())
+    monkeypatch.setattr("praisonai_bot.gateway.port_utils.GatewayPIDLock", lambda **kw: lock)
+    monkeypatch.setattr("praisonai_bot.gateway.port_utils.check_port_available", lambda *a: (True, None))
+    server = SimpleNamespace(serve=AsyncMock(), should_exit=False)
+
+    def capture(config):
+        server.app = config.app
+        return server
+
+    monkeypatch.setattr("uvicorn.Server", capture)
+    token = "test-attachment-policy-token"
+    config = GatewayConfig(
+        auth_token=token, max_unauthorized_frames=3, session_config=SessionConfig(persist=False))
+    gw = WebSocketGateway(config=config)
+    agent = _RecordingAgent()
+    gw._agents["a1"] = agent
+    asyncio.run(gw.start())
+
+    with TestClient(server.app, base_url="http://127.0.0.1:8765") as client:
+        with client.websocket_connect("/ws", headers={"Authorization": f"Bearer {token}"}) as ws:
+            ws.send_json({"type": "hello", "agent_id": "a1"})
+            assert ws.receive_json()["type"] == "hello_ok"
+            for _ in range(5):
+                ws.send_json({"type": "message", "content": "x", "attachments": [{"filename": "a"}]})
+                assert ws.receive_json()["code"] == "attachments_unsupported"
+            ws.send_json({"type": "message", "content": "plain text"})
+            while ws.receive_json().get("content") != "answer":
+                pass
+    assert agent.seen == ["plain text"]

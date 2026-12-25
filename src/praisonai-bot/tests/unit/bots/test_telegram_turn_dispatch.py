@@ -104,7 +104,7 @@ def start(request, monkeypatch, tmp_path):
     monkeypatch.setattr(Application, "builder", staticmethod(
         lambda: builder().request(api).get_updates_request(api)))
 
-    async def _start(scope="per_user", **config):
+    async def _start(scope="per_user", profile=None, **config):
         agent = SlowAgent()
         bot = module.TelegramBot(token="1:x", agent=agent, config=BotConfig(
             token="1:x", allowed_users=["5", "6"], polling_interval=0.01,
@@ -117,7 +117,7 @@ def start(request, monkeypatch, tmp_path):
                 _build_route_facts=lambda *a, **k: None,
                 _resolve_agent_for_message=lambda *a, **k: None,
                 _resolve_tool_policy_for_message=lambda *a, **k: None,
-                _resolve_profile_for_message=lambda *a, **k: None,
+                _resolve_profile_for_message=lambda *a, **k: profile,
             )
             task = asyncio.create_task(
                 WebSocketGateway._start_telegram_bot_polling(gateway, "telegram", bot))
@@ -147,6 +147,24 @@ async def test_stop_and_status_answer_during_a_turn(start, scope, chat):
         await api.until(lambda: agent.cancelled)
         await api.until(lambda: any("task cancelled" in text for text in api.sent))
         assert api.sent[0].startswith("Bot Status")
+    finally:
+        await stop()
+
+
+@pytest.mark.parametrize("start", ["gateway"], indirect=True)
+@pytest.mark.asyncio
+async def test_stop_finds_the_turn_of_a_route_with_a_profile(start):
+    api, agent, stop = await start(profile="tenant")
+    try:
+        api.say("long task")
+        await api.until(lambda: agent.calls)
+        assert api.bot._session.get_active_runs() == ["profile:tenant:5"]
+        api.say("/stop", user=6, chat=6)  # someone else has nothing to stop
+        await api.until(lambda: any("No active task" in text for text in api.sent))
+        assert not agent.cancelled
+        api.say("/stop")
+        await api.until(lambda: agent.cancelled)
+        await api.until(lambda: any("task cancelled" in text for text in api.sent))
     finally:
         await stop()
 
@@ -245,6 +263,33 @@ async def test_handlers_and_turn_of_a_message_are_one_step(start):
 
 @standalone
 @pytest.mark.asyncio
+async def test_burst_with_a_handler_runs_as_one_turn(start):
+    api, agent, stop = await start(debounce_ms=100)
+    seen = []
+
+    async def log(message):
+        seen.append((message.content, list(agent.calls)))
+        if message.content == "one":
+            message.content = "ONE"
+
+    api.bot.on_message(log)
+    try:
+        api.say("one", "two", "three")
+        await api.until(lambda: agent.calls)
+        api.say("four", "five")
+        await asyncio.sleep(0.2)
+        assert len(seen) == 3  # the next burst waits for the turn
+        agent.release.set()
+        await api.until(lambda: len(api.sent) == 2)
+        assert agent.calls == ["ONE\ntwo\nthree", "four\nfive"]
+        assert seen == [("one", []), ("two", []), ("three", []),
+                        ("four", agent.calls[:1]), ("five", agent.calls[:1])]
+    finally:
+        await stop()
+
+
+@standalone
+@pytest.mark.asyncio
 async def test_observed_group_message_survives_a_running_turn(start):
     api, agent, stop = await start("per_chat", group_policy="observe")
     try:
@@ -285,3 +330,17 @@ async def test_leaving_early_does_not_open_the_way_for_later_ones():
     release.set()
     await asyncio.wait_for(asyncio.gather(waiting, last), 1)
     assert ran == ["first", "last"]
+
+
+def test_cancel_run_prefers_the_run_of_the_chat():
+    from praisonai_bot.bots._session import BotSessionManager
+
+    session, stopped = BotSessionManager(), []
+    for name, sender, chat in (("a", "5", "A"), ("b", "5", "B"), ("other", "6", "A")):
+        run = SimpleNamespace(request=lambda reason, name=name: stopped.append(name))
+        session._active_runs[f"profile:{name}:{sender}"] = run
+        session._run_origins[id(run)] = (run, sender, chat)
+    assert session.cancel_run("5", chat_id="A")
+    assert session.cancel_run("5", chat_id="elsewhere") and session.cancel_run("5")
+    assert not session.cancel_run("7", chat_id="A")
+    assert stopped == ["a", "b", "b"]

@@ -351,7 +351,7 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         if audio is None:
             return None
 
-        from ._media import resolve_max_inbound_media_bytes
+        from ._media import read_body, resolve_max_inbound_media_bytes
         from ._stt import DEFAULT_VOICE_PLACEHOLDER, resolve_stt_config, transcribe_audio_bytes
 
         if not resolve_stt_config(self.config).enabled:
@@ -366,13 +366,7 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 if resp.status != 200:
                     logger.warning("Signal attachment download failed: HTTP %s", resp.status)
                     return DEFAULT_VOICE_PLACEHOLDER
-                # read(n) may return a partial chunk; loop to EOF or the cap.
-                data = b""
-                while len(data) <= max_bytes:
-                    chunk = await resp.content.read(max_bytes + 1 - len(data))
-                    if not chunk:
-                        break
-                    data += chunk
+                data = await read_body(resp.content, max_bytes)
         except Exception as e:  # noqa: BLE001
             logger.warning("Signal attachment download failed: %s", e)
             return DEFAULT_VOICE_PLACEHOLDER

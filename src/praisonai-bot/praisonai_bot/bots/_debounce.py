@@ -18,7 +18,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass
-from typing import Dict, Hashable, List, Optional
+from typing import Any, Dict, Hashable, List, Optional, Tuple
 from .._lockmap import LockMap
 
 logger = logging.getLogger(__name__)
@@ -52,10 +52,12 @@ class DebouncedBatch:
     """One dispatchable turn coalesced from a debounce burst.
 
     ``final`` is the separator-joined burst text to hand the agent (the same
-    input the debouncer always produced).
+    input the debouncer always produced). ``items`` is what each caller of the
+    burst passed as ``item``, in the same order.
     """
 
     final: str
+    items: Tuple[Any, ...] = ()
 
 
 class InboundDebouncer:
@@ -84,6 +86,7 @@ class InboundDebouncer:
         self._first_enqueued: Dict[Hashable, float] = {}
         self._separator = separator
         self._buffers: Dict[Hashable, List[str]] = {}
+        self._items: Dict[Hashable, List[Any]] = {}
         self._timers: Dict[Hashable, asyncio.TimerHandle] = {}
         self._futures: Dict[Hashable, List[asyncio.Future]] = {}
         self._locks = LockMap()
@@ -91,7 +94,9 @@ class InboundDebouncer:
     def _get_lock(self, user_id: Hashable) -> asyncio.Lock:
         return self._locks.get(user_id)
 
-    async def debounce(self, user_id: Hashable, text: str) -> Optional[DebouncedBatch]:
+    async def debounce(
+        self, user_id: Hashable, text: str, item: Any = None
+    ) -> Optional[DebouncedBatch]:
         """Buffer *text* for *user_id* and return the burst's single batch.
 
         Use a key that includes the sender and conversation route.
@@ -106,7 +111,7 @@ class InboundDebouncer:
         the agent with the same coalesced string.
         """
         if self._debounce_s <= 0:
-            return DebouncedBatch(final=text)
+            return DebouncedBatch(final=text, items=(item,))
 
         lock = self._get_lock(user_id)
         async with lock:
@@ -116,9 +121,11 @@ class InboundDebouncer:
             # Add to buffer
             if user_id not in self._buffers:
                 self._buffers[user_id] = []
+                self._items[user_id] = []
                 self._futures[user_id] = []
 
             self._buffers[user_id].append(text)
+            self._items[user_id].append(item)
             self._futures[user_id].append(future)
 
             # Cancel existing timer and reschedule, bounded by max-wait
@@ -150,6 +157,7 @@ class InboundDebouncer:
         with ``None`` (see :meth:`debounce`).
         """
         messages = self._buffers.pop(user_id, [])
+        items = self._items.pop(user_id, [])
         futures = self._futures.pop(user_id, [])
         self._timers.pop(user_id, None)
         self._first_enqueued.pop(user_id, None)
@@ -157,7 +165,9 @@ class InboundDebouncer:
         if not messages:
             return
 
-        batch = DebouncedBatch(final=self._separator.join(messages))
+        batch = DebouncedBatch(
+            final=self._separator.join(messages), items=tuple(items)
+        )
         # The last *unfinished* caller owns the batch: a cancelled caller's
         # future is already done, and resolving by position would then hand
         # ``None`` to every survivor and drop the burst on the floor.

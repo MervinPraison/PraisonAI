@@ -1330,7 +1330,9 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 return await resp.read()
             # Bounded read: stop one byte past the cap so an oversized stream
             # is rejected without buffering the whole payload.
-            data = await resp.content.read(max_bytes + 1)
+            from ._media import read_body
+
+            data = await read_body(resp.content, max_bytes)
             if len(data) > max_bytes:
                 logger.warning(
                     "WhatsApp media %s exceeds %s bytes", media_id, max_bytes

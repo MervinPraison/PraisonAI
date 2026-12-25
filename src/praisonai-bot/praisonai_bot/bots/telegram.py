@@ -793,17 +793,36 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                     _record_passive_group_message(self, passive[0])
                 return
 
+            grouped = None
             if self._message_handlers:
-                # Handlers and turn of one message stay one step, as before.
+                # Handlers and turn stay one step, as before. A burst is one
+                # turn, so its last message runs the handlers of all of them.
+                grouped = [message]
+                if (
+                    self._agent
+                    and not message.is_command
+                    and should_debounce_inbound(
+                        message.content, has_media=not update.message.text
+                    )
+                ):
+                    batch = await self._debouncer.debounce(
+                        (message.sender.user_id if message.sender else "unknown",
+                         update.message.chat_id, message.thread_id, burst),
+                        message.content, item=message,
+                    )
+                    if batch is None:
+                        return
+                    grouped = list(batch.items)
                 await place.reached()
-            for handler in self._message_handlers:
-                try:
-                    if asyncio.iscoroutinefunction(handler):
-                        await handler(message)
-                    else:
-                        handler(message)
-                except Exception as e:
-                    logger.error(f"Message handler error: {e}")
+            for handled in grouped or ():
+                for handler in self._message_handlers:
+                    try:
+                        if asyncio.iscoroutinefunction(handler):
+                            await handler(handled)
+                        else:
+                            handler(handled)
+                    except Exception as e:
+                        logger.error(f"Message handler error: {e}")
             
             if self._agent and not message.is_command:
                 # Ack reaction (scope-gated: quiet on ambient group chatter)
@@ -877,9 +896,11 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                     # Render any resolved reply/quote context (Issue #5223) as a
                     # compact quoted block above the text, before a burst is
                     # merged, so each message keeps its referent.
-                    message_text = message.prompt_text
+                    message_text = "\n".join(
+                        m.prompt_text for m in grouped or (message,)
+                    )
                     chat_id = update.message.chat_id
-                    if chat_id is not None and should_debounce_inbound(
+                    if grouped is None and chat_id is not None and should_debounce_inbound(
                         message.content,
                         has_media=bool(attachments) or _native_media,
                     ):
@@ -1261,7 +1282,9 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
             if not self._command_policy.can_run(user_id, "stop"):
                 await update.message.reply_text("⛔ You are not permitted to run /stop")
                 return
-            response = handle_stop_command(self._session, user_id)
+            response = handle_stop_command(
+                self._session, user_id, str(update.message.chat_id)
+            )
             await update.message.reply_text(response)
         
         async def handle_whoami(update: Update, context: ContextTypes.DEFAULT_TYPE):

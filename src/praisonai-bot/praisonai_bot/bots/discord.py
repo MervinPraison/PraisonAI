@@ -335,10 +335,11 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             # the agent (placeholder on disable/failure, never dropped). Runs
             # after the access gates so rejected senders trigger no STT work.
             inbound_was_voice = self._first_audio_attachment(message) is not None
-            if inbound_was_voice and not (bot_message.content or "").strip():
+            stickers = self._sticker_labels(message)
+            if inbound_was_voice and (bot_message.content or "").strip() == stickers:
                 transcript = await self._transcribe_audio(message)
                 if transcript:
-                    bot_message.content = transcript
+                    bot_message.content = f"{transcript}\n{stickers}".strip()
             
             if bot_message.is_command:
                 command = bot_message.command
@@ -371,7 +372,9 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                     return
                 elif command == "stop":
                     user_id = str(message.author.id)
-                    response = handle_stop_command(self._session, user_id)
+                    response = handle_stop_command(
+                        self._session, user_id, str(message.channel.id)
+                    )
                     await message.reply(response)
                     return
                 elif command == "model":
@@ -1166,6 +1169,14 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         )
 
     @staticmethod
+    def _sticker_labels(message) -> str:
+        """The message's stickers as text, ``""`` without any."""
+        return " ".join(
+            f"[sticker: {sticker_label_part(sticker.name) or 'unknown'}]"
+            for sticker in getattr(message, "stickers", None) or ()
+        )
+
+    @staticmethod
     def _first_audio_attachment(message):
         return next(
             (
@@ -1218,9 +1229,9 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         if self._client and self._client.user:
             content = content.replace(f"<@{self._client.user.id}>", "").strip()
             content = content.replace(f"<@!{self._client.user.id}>", "").strip()
-        if not content and (stickers := getattr(message, "stickers", None)):
-            # Often the whole message (Issue #7786).
-            content = f"[sticker: {sticker_label_part(stickers[0].name) or 'unknown'}]"
+        if not content.startswith(self.config.command_prefix):
+            # Often the whole message (Issue #7786). Not an argument of a command.
+            content = f"{content}\n{self._sticker_labels(message)}".strip()
         
         msg_type = MessageType.COMMAND if content.startswith(self.config.command_prefix) else MessageType.TEXT
         

@@ -5239,7 +5239,7 @@ class WebSocketGateway:
                             "session_id": session_id,
                             **({"request_id": request_id} if isinstance(request_id, str) else {}),
                         })
-                        return True
+                        return False  # not an unauthorized frame
                     # Issue #5193: optional client-supplied request idempotency
                     # key. A client that queues a request while reconnecting and
                     # flushes it on reconnect resends the SAME ``request_id``; the
@@ -12857,7 +12857,9 @@ class WebSocketGateway:
             from praisonai_bot.bots._commands import handle_stop_command
 
             user_id = message.sender.user_id if message.sender else "unknown"
-            await update.message.reply_text(handle_stop_command(bot._session, user_id))
+            await update.message.reply_text(handle_stop_command(
+                bot._session, user_id, str(update.message.chat_id)
+            ))
 
         async def handle_new(update: Update, context: Any):
             if not update.message:
