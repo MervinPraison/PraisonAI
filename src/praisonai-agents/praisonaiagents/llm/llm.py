@@ -8703,7 +8703,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     responses_tools.append(tool)
             params["tools"] = responses_tools
             if "tool_choice" not in kwargs:
-                params["tool_choice"] = self.extra_settings.get("tool_choice") or "auto"
+                params["tool_choice"] = extra_settings.get("tool_choice") or "auto"
 
         # ── Scalar params ───────────────────────────────────────────────
         if temperature is None:
