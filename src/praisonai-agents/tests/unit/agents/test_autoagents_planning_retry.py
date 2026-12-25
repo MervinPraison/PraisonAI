@@ -90,13 +90,18 @@ KEY, URL, ENV_URL = "provider-key", "https://own.example/v1", "https://compatibl
 @pytest.mark.parametrize("model,own,env_url,route,sent_model", [
     # Another provider's model goes to that provider with its key.
     ("anthropic/claude-sonnet-4-5", {"api_key": KEY}, None, "llm", None),
-    ("claude-sonnet-4-5", {"api_key": KEY}, None, "llm", None),
+    ("claude-sonnet-4-5", {"api_key": KEY}, None, "llm", "anthropic/claude-sonnet-4-5"),
     ("gemini/gemini-2.5-flash", {"api_key": KEY}, None, "llm", None),
     ("gemini-2.5-flash", {"api_key": KEY}, None, "llm", "gemini/gemini-2.5-flash"),
+    ("gemini-2.5-flash", {}, None, "llm", None),
+    ("us.anthropic.claude-sonnet-4-5-v1:0", {"api_key": KEY}, None, "llm", None),
     ("azure/gpt-4o", {"api_key": KEY, "base_url": URL}, None, "llm", None),
     ("openrouter/anthropic/claude-sonnet-4.5", {"api_key": KEY}, ENV_URL, "llm", None),
     ("claude-sonnet-4-5", {"base_url": URL}, None, "llm", None),
     ("anthropic/claude-sonnet-4-5", {}, None, "llm", None),
+    # LiteLLM takes the openai/ prefix off.
+    ("openai/gpt-4o", {"api_key": KEY, "base_url": URL}, None, "llm", None),
+    ("openai/gpt-4o", {}, ENV_URL, "llm", None),
     # OpenAI's own names, and bare names on a compatible server from the environment.
     ("gpt-4o", {"api_key": KEY}, None, "private", None),
     ("my-model", {"api_key": KEY, "base_url": URL}, None, "private", None),
@@ -107,6 +112,8 @@ KEY, URL, ENV_URL = "provider-key", "https://own.example/v1", "https://compatibl
 def test_planning_request_goes_to_the_provider_of_the_model(monkeypatch, model, own, env_url, route, sent_model):
     monkeypatch.delenv("OPENAI_API_BASE", raising=False)
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
     if env_url:
         monkeypatch.setenv("OPENAI_BASE_URL", env_url)
     client = MagicMock()
@@ -125,3 +132,26 @@ def test_planning_request_goes_to_the_provider_of_the_model(monkeypatch, model, 
         llm.assert_called_once_with(model=sent_model or model, **settings)
     elif route == "private":
         private.assert_called_once_with(**settings)
+
+
+@pytest.mark.parametrize("model,settings,env,sent_to", [
+    ("claude-sonnet-4-5", {"api_key": KEY}, {}, "anthropic/claude-sonnet-4-5"),
+    ("claude-sonnet-4-5", {}, {"ANTHROPIC_API_KEY": KEY}, "anthropic/claude-sonnet-4-5"),
+    ("gemini-2.5-flash", {"api_key": KEY}, {}, "gemini/gemini-2.5-flash"),
+    ("gemini-2.5-flash", {}, {"GEMINI_API_KEY": KEY}, "gemini/gemini-2.5-flash"),
+    ("gemini-2.5-flash", {"api_key": KEY, "base_url": URL}, {}, "gemini-2.5-flash"),
+    ("claude-compatible", {"api_key": KEY}, {"OPENAI_BASE_URL": ENV_URL}, None),
+])
+def test_the_agents_go_where_the_plan_went(monkeypatch, model, settings, env, sent_to):
+    for name in ("OPENAI_API_BASE", "OPENAI_BASE_URL", "GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    planned = AutoAgentsConfig(**VALID)
+    with patch.object(AutoAgents, "_generate_config", return_value=planned):
+        team = AutoAgents(instructions="Write about AI", max_agents=1, llm=model, **settings)
+    params = team.agents[0]._llm_init_params
+    if sent_to is None:  # the agent's own client serves it
+        assert (team.agents[0].llm, params) == (model, None)
+    else:
+        assert (params["model"], params.get("api_key")) == (sent_to, settings.get("api_key"))

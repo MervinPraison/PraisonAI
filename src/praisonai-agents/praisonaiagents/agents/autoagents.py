@@ -139,6 +139,7 @@ class AutoAgents(AgentManager):
         self.reflect_llm = reflect_llm
         self.base_url = base_url
         self.api_key = api_key
+        self.llm = self._with_provider(self.llm)
         self.autonomy = autonomy  # Store autonomy config for agents
         
         # Store consolidated params (new SDK contract - take precedence over legacy)
@@ -289,27 +290,36 @@ Tools: {', '.join(agent_tools)}"""
         
         return True, ""
 
+    def _with_provider(self, model: str) -> str:
+        """Name the provider of a bare Claude or Gemini model.
+
+        An agent sends a bare name to its OpenAI client, and LiteLLM sends a bare Gemini name to
+        Vertex AI, which takes no key. With a ``base_url`` or a compatible server the name stays.
+        """
+        if self.base_url or not isinstance(model, str) or not model.lower().startswith(("claude-", "gemini-", "gemma-")):
+            return model
+        from ..llm.openai_client import _env_base_url, _is_openai_url
+        if not _is_openai_url(_env_base_url()):
+            return model
+        if model.lower().startswith("claude-"):
+            return f"anthropic/{model}"
+        has_key = self.api_key or os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+        return f"gemini/{model}" if has_key else model
+
     def _plans_on_openai_client(self) -> bool:
         """Whether the built-in OpenAI client sends the planning request; ``LLM`` sends the rest."""
         from ..llm import supports_structured_outputs
         if not self.llm or not supports_structured_outputs(self.llm):
             return False
         routed = "/" in self.llm
-        if not routed and resolve_provider(self.llm) in (None, "openai"):
-            return True
+        if resolve_provider(self.llm) in (None, "openai"):
+            return not routed  # LiteLLM takes the prefix of ``openai/<name>`` off, the client does not
         # Another provider's model, with the key or URL of that provider.
         if self.base_url or (routed and self.api_key):
             return False
         # Else only an OpenAI-compatible server set in the environment takes such a name.
         from ..llm.openai_client import _env_base_url, _is_openai_url
         return not _is_openai_url(_env_base_url())
-
-    def _planning_llm(self):
-        """The ``LLM`` for a planning request that the built-in client does not send."""
-        model = self.llm
-        if self.api_key and "/" not in model and resolve_provider(model) == "google":
-            model = f"gemini/{model}"  # LiteLLM sends a bare Gemini name to Vertex AI, which takes no key
-        return sys.modules[__name__].LLM(model=model, base_url=self.base_url, api_key=self.api_key)
 
     def _generate_config(self) -> AutoAgentsConfig:
         """Generate the configuration for agents and tasks with retry logic"""
@@ -426,7 +436,7 @@ DO NOT use strings for tasks. Each task MUST be a complete object with all four 
                     last_response = json.dumps(config.model_dump(), indent=2)
                 else:
                     # Use LLM class for all other providers (Gemini, Anthropic, etc.)
-                    llm_instance = self._planning_llm()
+                    llm_instance = _module.LLM(model=self.llm, base_url=self.base_url, api_key=self.api_key)
 
                     response_text = llm_instance.get_response(
                         prompt=prompt,
