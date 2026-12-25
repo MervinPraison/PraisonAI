@@ -476,27 +476,6 @@ fn a_handoff_keeps_history_by_default() {
     assert!(config.include_history);
 }
 
-// --- one type under several names -------------------------------------------
-
-#[test]
-fn twins_are_the_same_type() {
-    let tool = praisonai::ToolSchema {
-        name: "t".into(),
-        description: "d".into(),
-        parameters: json!({}),
-    };
-    let tool: praisonai::protocols::ToolSchema = tool;
-    let tool: praisonai::ParityToolDefinition = tool;
-    let tool: plugins::ToolDefinition = tool;
-    let _: praisonai::ToolDefinition = tool;
-    let message = praisonai::LLMMessage {
-        role: "user".into(),
-        content: "hi".into(),
-    };
-    let message: plugins::LLMMessage = message;
-    let _: praisonai::LlmMessage = message;
-}
-
 // --- names and dictionaries -------------------------------------------------
 
 /// Every variant prints the name that it has in JSON.

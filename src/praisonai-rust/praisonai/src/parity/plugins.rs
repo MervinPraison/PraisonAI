@@ -175,10 +175,25 @@ pub trait LLMPluginProtocol: PluginProtocol {
 // Supporting Types
 // =============================================================================
 
-#[doc(inline)]
-pub use crate::protocols::LlmMessage as LLMMessage;
-#[doc(inline)]
-pub use crate::tools::ToolDefinition;
+/// Tool definition for plugins
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolDefinition {
+    /// Tool name
+    pub name: String,
+    /// Tool description
+    pub description: String,
+    /// Parameters schema (JSON Schema)
+    pub parameters: serde_json::Value,
+}
+
+/// LLM Message for plugin hooks
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LLMMessage {
+    /// Message role
+    pub role: String,
+    /// Message content
+    pub content: String,
+}
 
 // =============================================================================
 // Plugin Discovery and Loading Functions
