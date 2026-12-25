@@ -3451,12 +3451,17 @@ class ChatMixin:
                 "user_message": classification.user_message,
             },
         )
+        self._call_on_error(failure, error)
+        raise failure from error
+
+    def _call_on_error(self, error, cause):
+        """Pass a failed turn's error to ``on_error``, if set. A fault in the callback is only logged."""
+        error.__cause__ = cause  # the callback can read the provider's status and headers
         if getattr(self, "on_error", None):
             try:
-                self.on_error(failure)
+                self.on_error(error)
             except Exception as hook_error:
                 logger.debug(f"Error in on_error hook: {hook_error}")
-        raise failure from error
 
     def _reply_counter(self, model):
         """Record one paid reply of ``model`` on the native route."""
@@ -4395,13 +4400,7 @@ class ChatMixin:
                 },
             )
             
-            # Call error hook if available for error interception
-            if hasattr(self, 'on_error') and self.on_error:
-                try:
-                    self.on_error(error)
-                except Exception as hook_error:
-                    logger.debug(f"Error in on_error hook: {hook_error}")
-            
+            self._call_on_error(error, e)
             raise error from e
 
     async def _handle_async_llm_error(
@@ -4578,14 +4577,10 @@ class ChatMixin:
             _resume.update(messages=messages, _retry_depth=_retry_depth + 1,
                            _fallback_index=_fallback_index, _dispatcher=_dispatcher)
 
-        # Call error hook if available for error interception
-        if hasattr(self, 'on_error') and self.on_error:
-            try:
-                # Note: calling sync hook from async context - this is intentional
-                # for backward compatibility with existing hook implementations
-                self.on_error(error)
-            except Exception as hook_error:
-                logger.debug(f"Error in on_error hook: {hook_error}")
+        # Once the turn has failed, as on sync, not before the retry loop asks again (ON_RETRY says that).
+        asks_again = _resume is not None and error.is_retryable and _retry_depth < self._retry_config.max_retries
+        if not asks_again:
+            self._call_on_error(error, exc)  # a sync callback, also from async code: existing ones rely on it
         
         # Raise the enriched error, keeping the provider error as its cause
         raise error from exc
