@@ -4,6 +4,7 @@ import os from 'os';
 import path from 'path';
 import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
 import { runCli } from '../../helpers/run-cli';
+import { removeFolder } from '../../helpers/remove-folder';
 
 const saved = { ...process.env };
 let home: string;
@@ -19,7 +20,7 @@ beforeEach(() => {
 afterEach(() => {
   process.chdir(cwd);
   process.env = { ...saved };
-  fs.rmSync(home, { recursive: true, force: true });
+  removeFolder(home);
 });
 
 const json = async (...argv: string[]) => {

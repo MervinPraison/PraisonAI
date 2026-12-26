@@ -102,6 +102,45 @@ jobs:
           PRAISONAI_TEST_POSTGRES_URL: postgres://postgres:test@localhost:5432/postgres
           PRAISONAI_TEST_REDIS_URL: redis://localhost:6379
 
+  # The SDK starts programs, ends process trees and checks paths, and all of this
+  # differs between systems. The webview check and the size limits do not, so they
+  # stay in the job below.
+  other-systems:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    defaults:
+      run:
+        shell: bash
+        working-directory: src/praisonai-ts
+    steps:
+      # Tests compare texts of the repository, which must not get Windows line ends.
+      - name: Keep line ends
+        run: git config --global core.autocrlf false
+        working-directory: .
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.18'
+          cache: npm
+          cache-dependency-path: src/praisonai-ts/package-lock.json
+      - name: Install
+        run: |
+          npm ci --no-audit --no-fund --legacy-peer-deps --ignore-scripts
+          npm rebuild better-sqlite3 esbuild
+      - name: Pack, install and run
+        run: node scripts/check-package.mjs --app "$RUNNER_TEMP/app" --no-limits
+      - name: Tests
+        if: ${{ !cancelled() }}
+        continue-on-error: ${{ matrix.os == 'windows-latest' }}
+        run: npm test
+        env:
+          PRAISONAI_PARITY_SILENT: '1'
+
   # The tarball, not the repository: a missing file, a wrong `exports` entry or
   # a heavier install shows only here. One job, because it needs one build. The
   # typecheck is here because the unit tests take longer.
