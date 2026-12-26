@@ -2,6 +2,11 @@
 
 What changed in each release of the `praisonai` npm package.
 
+## 1.15.0 (unreleased)
+
+- New entry `praisonai/kanban`: `SQLiteKanbanStore` is a task board in a SQLite file, the same
+  one that Python's `praisonai kanban` uses. Both languages can work on it at the same time.
+
 ## 1.14.0 (December 2026)
 
 One loop runs every agent, and an answer can be a checked, typed value. Read

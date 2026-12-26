@@ -193,7 +193,7 @@ src/
 │   └── output/, runtime/, config/
 │
 ├── (Python-parity modules) approval/, bots/, gateway/, runtime/, skills/,
-│   escalation/, goal/, planning/, plugins/, process/, rag/, db/, compute/,
+│   escalation/, goal/, planning/, kanban/, plugins/, process/, rag/, db/, compute/,
 │   managed/, model-harness/, os/, frameworks/, trace/, task/, utils/, …
 │
 └── index.ts            # Main exports
