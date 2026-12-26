@@ -26,6 +26,8 @@ export interface MinimalWsConnection {
   close(code?: number): void;
   /** True once the socket has gone away. */
   closed: boolean;
+  /** The code the client closed with, once it did. */
+  closeCode?: number;
 }
 
 export interface MinimalWsServerOptions {
@@ -184,6 +186,7 @@ export async function startMinimalWsServer(
       buffered = drainFrames(Buffer.concat([buffered, chunk]), (opcode, payload) => {
         if (opcode === 0x8) {
           connection.closed = true;
+          if (payload.length >= 2) connection.closeCode = payload.readUInt16BE(0);
           if (!socket.destroyed) {
             socket.write(encodeCloseFrame(1000));
             socket.end();
