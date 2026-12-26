@@ -84,6 +84,14 @@ describe('goes on from each point of', () => {
     'a team with shared memory and a task that is skipped': (said) => ({
       agents: [member(said, 'Ann')], memory: true, tasks: [task('alpha', { description: 'alpha beta', shouldRun: () => false }), task('gamma'), task('alpha beta gamma')],
     }),
+    'a team that deletes from its state': (said) => {
+      let team: AgentTeam;
+      const forget = task('forget', { handler: () => { team.deleteState('given'); team.setState('found', 1); return 'x'; } });
+      return {
+        agents: [member(said, 'Ann')], setUp: (made) => { team = made; team.setState('given', true); },
+        tasks: [forget, task('look', { handler: () => { team.deleteState('found'); return String(team.hasState('given')); } }), task('last')],
+      };
+    },
     'a manager whose task fails and is given to another': (said) => ({
       agents: [member(said, 'Ann'), member(said, 'Bob')], process: 'hierarchical', managerLlm: manager(said), context: true,
       tasks: [task('x', { maxRetries: 1, guardrails: ({ agent, raw }: any) => [agent === 'Ann', agent === 'Ann' ? raw : `not by ${agent}`] }), task('y')],
