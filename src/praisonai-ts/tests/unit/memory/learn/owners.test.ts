@@ -161,8 +161,19 @@ describe('what an earlier release saved', () => {
     const file = path.join(home, 'learn', 'private', id, 'persona.json');
     write(file, 'old');
     for (const owner of [[id], [null, id]] as Owner[]) expect(open({}, owner).getPersonaContext()).toEqual(['old']);
+    open({}, [id, 'Helper']).capturePersona('of an agent'); // makes a place of its own, and this one stays in use
     open({}, [id]).capturePersona('new');
     expect(fs.readFileSync(file, 'utf8')).toContain('"new"');
+  });
+
+  it.each(PLACES.slice(1))('in %s: a named agent says that it gets its own place, once', (_name, place) => {
+    const warn = jest.spyOn(Logger, 'warnAlways').mockResolvedValue(undefined as never);
+    writeCommon(place() as { storePath?: string; dbUrl?: string }, 'old');
+    const name = `Helper of ${_name}`;
+    for (let turn = 0; turn < 2; turn += 1) open(place(), [null, name]);
+    expect(warn.mock.calls).toEqual([[expect.stringMatching(new RegExp(`^Agent ${name} gets its own place.*scope: 'shared'`))]]);
+    open({ ...place(), scope: 'shared' }, [null, 'Other']);
+    expect(warn).toHaveBeenCalledTimes(1);
   });
 
   it('in a storePath is read for an agent without a user, until it has saved its own', () => {

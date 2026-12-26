@@ -398,13 +398,18 @@ class JSONStore {
     this._backend = backend;
   }
 
+  /** Whether nothing is saved in its own place yet, and it has another one to read. */
+  readsOld(): boolean {
+    return Boolean(this._old) && !(this._backend ? this._backend.exists(this._key) : fs.existsSync(this.storagePath));
+  }
+
   /** `null` for a damaged file, which the next save keeps under another name. Throws when there is a file that cannot be read. */
   load(): Record<string, any> | null {
     this._damaged = false;
     if (this._backend) {
-      return this._backend.load(this._old && !this._backend.exists(this._key) ? this._old.key : this._key) ?? {};
+      return this._backend.load(this.readsOld() ? this._old!.key : this._key) ?? {};
     }
-    const file = this._old?.file && !fs.existsSync(this.storagePath) ? this._old.file : this.storagePath;
+    const file = this._old?.file && this.readsOld() ? this._old.file : this.storagePath;
     let text: string;
     try {
       text = fs.readFileSync(file, 'utf-8');
@@ -513,7 +518,7 @@ export abstract class BaseStore implements LearnProtocol {
   private _store: JSONStore;
   /** A user, an agent, or a user and then the agent. */
   private readonly _owners: string[];
-  /** Their names in a file path or a key. No user has the name of an agent. */
+  /** Their names in a file path or a key. In a `storeDir` or a database, no user has the name of an agent. */
   private readonly _ownerNames: string[];
   private readonly _storeDir?: string;
   /** Each entry as it was last read or written, to tell what another program changed since. */
@@ -559,6 +564,10 @@ export abstract class BaseStore implements LearnProtocol {
       void Logger.warnAlways(`What was learned could not be read from ${this.storePath}: ${(err as Error)?.message ?? err}`);
     }
     if (owned && userId != null && this._entries.size === 0) this._sayUnowned();
+    if (this._entries.size > 0 && this._store.readsOld()) {
+      sayOnce(`Agent ${agentName} gets its own place for what it learns, with its first change. ` +
+        "Set `scope: 'shared'` in `learn` to go on sharing it with the other agents.");
+    }
   }
 
   /** Where entries are that have no owner, or that all share: right in the `storeDir`, or under the name of the store. */
@@ -603,8 +612,12 @@ export abstract class BaseStore implements LearnProtocol {
   /** stores.py:121-126 - `<learn dir>/<scope>/<owner>/<storeName>.json`. */
   protected _defaultPath(): string {
     const scope = resolveInside(this._storeDir ?? getLearnDir(), this.scope);
-    const base = this._owners.length > 1 || this._storeDir
-      ? path.join(scope, ...this._ownerNames) : folderOfId(scope, this._owners[0] ?? 'default');
+    const [first, agent] = this._ownerNames;
+    let base: string;
+    if (this._storeDir) base = path.join(scope, ...this._ownerNames);
+    // Not the folder with the digest of the user alone: `folderOfId` would then no longer use the folder `Ann`.
+    else if (agent) base = path.join(scope, first === this._owners[0] ? first : digestName(`${this._owners[0]}\0agents`), agent);
+    else base = folderOfId(scope, this._owners[0] ?? 'default');
     return path.join(base, `${this.storeName}.json`);
   }
 
