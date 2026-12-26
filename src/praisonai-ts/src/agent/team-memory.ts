@@ -132,7 +132,9 @@ export class TeamMemory {
     if (!this.store) return;
     try {
       const store = await this.opened();
-      if (again && (!(store instanceof Memory) || store.getAll().some(({ content, metadata }) => content === prompt && metadata?.task === taskName))) return;
+      // Both: a task that has several turns may be asked the same in each.
+      const has = (text: string) => !(store instanceof Memory) || store.getAll().some(({ content, metadata }) => content === text && metadata?.task === taskName);
+      if (again && has(prompt) && has(result)) return;
       await store.add(prompt, 'user', { task: taskName, userId: this.userId });
       if (result) await store.add(result, 'assistant', { task: taskName, userId: this.userId });
     } catch (error) {

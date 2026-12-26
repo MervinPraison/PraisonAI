@@ -1255,7 +1255,8 @@ export class AgentTeam extends TeamState {
       Object.assign(this.runVariables, ended.variables);
       if (ended.stop) this.stopRequested = true;
       if (ended.failedStop) this.failedStop = entry;
-      if (saved.status === 'completed') await this.sharedMemory?.remember(step.prompt, saved.result ?? '', entry.name, true);
+      // A task that `shouldRun` skipped has no result, and was not remembered.
+      if (saved.status === 'completed' && saved.result) await this.sharedMemory?.remember(step.prompt, saved.result, entry.name, true);
       return saved.result ?? '';
     }
     entry.published = undefined;
