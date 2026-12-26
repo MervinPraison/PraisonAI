@@ -7,6 +7,7 @@ import { gatewayFromConfig, readGatewayConfig } from '../../../src/gateway/confi
 import type { WebSocketGateway } from '../../../src/gateway/server';
 import { startPlatformApi, type PlatformApi } from '../../helpers/platform-api';
 import { runCli, runMain } from '../../helpers/run-cli';
+import { until } from '../../helpers/wait';
 
 const FIXTURES = path.join(__dirname, '../../fixtures/gateway');
 const env = { ...process.env };
@@ -243,9 +244,10 @@ hooks:
 
   it('praisonai-ts gateway start runs until it is stopped', async () => {
     write('bot.yaml', yaml()); // Found without --config, in PRAISONAI_HOME.
+    const listeners = process.listenerCount('SIGTERM');
     const running = runCli('gateway', 'start', '--port', '0', '--json');
     await api.waitFor('getUpdates');
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await until(() => process.listenerCount('SIGTERM') > listeners);
     process.emit('SIGTERM');
     const { code, json } = await running;
     expect(code).toBe(0);
@@ -254,8 +256,10 @@ hooks:
   });
 
   it('praisonai-ts gateway start says why a bot did not start', async () => {
+    const listeners = process.listenerCount('SIGTERM');
     const running = runMain('gateway', 'start', '--port', '0', '--config', write('gateway.yaml', yaml().replace(api.url, `${model.url}/none`)));
-    await new Promise((resolve) => setTimeout(resolve, 1500));
+    // It listens before it starts the bots, says how that went, and only then looks whether the signal came.
+    await until(() => process.listenerCount('SIGTERM') > listeners);
     process.emit('SIGTERM');
     const { out, err } = await running;
     expect(out).toContain('✗ ours did not start');

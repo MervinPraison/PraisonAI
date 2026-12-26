@@ -7,6 +7,7 @@ import {
 } from '../../../src/scheduler';
 import { Agent } from '../../../src/agent/simple';
 import { startModelServer } from '../../helpers/http-model-server';
+import { until } from '../../helpers/wait';
 
 const NY = 'America/New_York';
 let dir: string;
@@ -21,10 +22,6 @@ afterEach(() => {
   setDefaultStore(undefined);
   fs.rmSync(dir, { recursive: true, force: true });
 });
-
-const until = async (done: () => unknown) => {
-  for (let i = 0; i < 200 && !(await done()); i++) await new Promise((resolve) => setTimeout(resolve, 10));
-};
 
 describe('parseSchedule', () => {
   // What praisonaiagents.scheduler.parser.parse_schedule gives for the same text.

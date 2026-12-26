@@ -606,7 +606,8 @@ describe('Task skipOnFailure', () => {
 describe('Task retryDelay', () => {
   const neverSatisfied = { completionChecker: () => false };
 
-  const elapsedFor = async (retryDelay: number): Promise<number> => {
+  /** The waits that the team asked for, in ms. */
+  const waitsFor = async (retryDelay: number): Promise<number[]> => {
     const team = new AgentTeam({
       agents: [member()],
       tasks: [new Task({ name: 'flaky', description: 'flaky', retryDelay })],
@@ -614,22 +615,25 @@ describe('Task retryDelay', () => {
       execution: { maxRetries: 3 },
       ...quiet,
     });
+    const timers = jest.spyOn(globalThis, 'setTimeout');
     const started = Date.now();
     await team.start();
-    return Date.now() - started;
+    const waits = timers.mock.calls.map(([, ms]) => ms ?? 0).filter((ms) => ms > 0);
+    timers.mockRestore();
+    // Waited for, and not only asked for. A timer may be a little early.
+    expect(Date.now() - started).toBeGreaterThanOrEqual(waits.reduce((sum, ms) => sum + ms, 0) * 0.8);
+    return waits;
   };
 
   it('waits between attempts, doubling the delay each time', async () => {
-    const elapsed = await elapsedFor(0.05);
-    // Three attempts means two waits: 0.05s then 0.10s.
+    // Three attempts means two waits.
+    expect(await waitsFor(0.05)).toEqual([50, 100]);
     expect(mockLlm.calls).toHaveLength(3);
-    expect(elapsed).toBeGreaterThanOrEqual(120);
   });
 
   it('control: the default of 0 retries without waiting', async () => {
-    const elapsed = await elapsedFor(0);
+    expect(await waitsFor(0)).toEqual([]);
     expect(mockLlm.calls).toHaveLength(3);
-    expect(elapsed).toBeLessThan(100);
   });
 });
 

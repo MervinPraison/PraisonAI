@@ -1,16 +1,13 @@
 /** RealtimeAgent settings and callbacks over a real local WebSocket. */
 import { RealtimeAgent, type RealtimeAgentConfig } from '../../../src/agent/realtime';
 import { startMinimalWsServer, type MinimalWsServer } from '../../helpers/minimal-ws-server';
+import { until } from '../../helpers/wait';
 
 let server: MinimalWsServer;
 let agent: RealtimeAgent | undefined;
 beforeEach(async () => { server = await startMinimalWsServer(); });
 afterEach(async () => { await agent?.disconnect(); await server.close(); jest.restoreAllMocks(); });
 
-const until = async (done: () => boolean) => {
-  for (let i = 0; i < 200 && !done(); i++) await new Promise((resolve) => setTimeout(resolve, 10));
-  expect(done()).toBe(true);
-};
 async function connect(config: RealtimeAgentConfig) {
   agent = new RealtimeAgent({ verbose: false, apiKey: 'k', url: server.url, ...config });
   await agent.connect();
