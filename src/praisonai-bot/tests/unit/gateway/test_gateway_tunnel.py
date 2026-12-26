@@ -169,8 +169,8 @@ async def test_tunnel_opens_only_after_listener_started(monkeypatch):
     opened = []
 
     class _FakeTunnel:
-        def __init__(self, provider, port):
-            opened.append((provider, port))
+        def __init__(self, provider, port, host="127.0.0.1"):
+            opened.append((provider, port, host))
 
         async def start(self):
             return "https://example.trycloudflare.com"
@@ -194,5 +194,72 @@ async def test_tunnel_opens_only_after_listener_started(monkeypatch):
     assert opened == []  # listener not up yet: no tunnel, no public URL
     gateway._server.started = True
     await asyncio.wait_for(task, timeout=5)
-    assert opened == [("cloudflared", gateway._port)]
+    assert opened == [("cloudflared", gateway._port, "127.0.0.1")]
     assert "https://example.trycloudflare.com" in gateway.config.allowed_origins
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "host,expected",
+    [("127.0.0.2", "http://127.0.0.2:8765"), ("::1", "http://[::1]:8765")],
+)
+async def test_tunnel_forwards_to_bound_loopback(monkeypatch, host, expected):
+    _, calls = _install_fake(
+        monkeypatch, [b"https://calm-lake-42.trycloudflare.com\n"]
+    )
+    tunnel = GatewayTunnel("cloudflared", 8765, host=host)
+    await tunnel.start()
+    assert expected in calls["argv"]
+    await tunnel.close()
+
+
+@pytest.mark.asyncio
+async def test_close_keeps_draining_until_process_exits(monkeypatch):
+    process, _ = _install_fake(
+        monkeypatch, [b"https://calm-lake-42.trycloudflare.com\n"]
+    )
+    tunnel = GatewayTunnel("cloudflared", 8765)
+    await tunnel.start()
+    drain_task = tunnel._drain_task
+    assert drain_task is not None
+    seen = {}
+
+    async def wait():
+        seen["drain_done_during_wait"] = drain_task.done()
+        return process.returncode
+
+    process.wait = wait
+    await tunnel.close()
+    # Drain was still running while waiting for the process to exit,
+    # and is cleaned up afterwards.
+    assert seen["drain_done_during_wait"] is False
+    assert tunnel._drain_task is None
+
+
+@pytest.mark.asyncio
+async def test_failed_start_closes_spawned_process(monkeypatch):
+    process, _ = _install_fake(monkeypatch, [b"boom\n", b""])
+    with pytest.raises(GatewayStartupError, match="exited before"):
+        await GatewayTunnel("ngrok", 8765).start()
+    assert process.terminated
+
+
+def test_cli_rejects_invalid_tunnel_before_saving_flags(monkeypatch):
+    from praisonaiagents.gateway import GATEWAY_FATAL_CONFIG_EXIT_CODE
+
+    from praisonai_bot.cli.features import gateway as gateway_feature
+
+    saved = []
+    monkeypatch.setattr(
+        gateway_feature, "_persist_start_flags",
+        lambda *a, **k: saved.append(a),
+    )
+    handler = gateway_feature.GatewayHandler()
+    for bad in ("", "tailscale"):
+        assert handler.start(tunnel=bad) == GATEWAY_FATAL_CONFIG_EXIT_CODE
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    assert (
+        handler.start(tunnel="ngrok")
+        == GATEWAY_FATAL_CONFIG_EXIT_CODE
+    )
+    assert saved == []

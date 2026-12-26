@@ -2039,8 +2039,15 @@ class WebSocketGateway:
         # Import origin checking functionality
         from .origin_check import check_origin, is_loopback, GatewayStartupError
 
-        # Validate allowed_origins configuration for external binds
-        if not is_loopback(self._host) and not self.config.allowed_origins:
+        # Validate allowed_origins configuration for external binds. A
+        # tunnel adds its public address to allowed_origins once open, so
+        # a tunnelled wildcard bind needs no preconfigured origin; request
+        # time origin checks still enforce the list.
+        if (
+            not is_loopback(self._host)
+            and not self.config.allowed_origins
+            and not _tunnel_provider
+        ):
             logger.error("Gateway startup failed due to configuration error")
             raise GatewayStartupError(
                 f"Gateway is binding to external interface '{self._host}' but no allowed_origins configured. "
@@ -2517,7 +2524,13 @@ class WebSocketGateway:
             _direct_local = is_loopback(peer_ip) and not _has_forwarding_headers(
                 websocket.headers
             )
-            if not _direct_local and not is_loopback(self._host):
+            # A tunnel makes a loopback bind public: relayed clients get
+            # the same limits as external ones (keyed on the raw peer,
+            # never on unverified forwarding headers).
+            _tunnel_exposed = bool(getattr(self, "_tunnel_provider", None))
+            if not _direct_local and (
+                not is_loopback(self._host) or _tunnel_exposed
+            ):
                 if not _ws_upgrade_rate.allow("ws_upgrade", client_ip):
                     retry = _ws_upgrade_rate.time_until_allowed("ws_upgrade", client_ip)
                     await _reject_connection(
@@ -2538,7 +2551,9 @@ class WebSocketGateway:
             # once so a hostile client cannot park many half-open connections up
             # to max_connections. Loopback is exempt so local CLIs are never
             # locked out. The slot is released on auth-success or on close.
-            _ip_is_loopback = _direct_local or is_loopback(self._host)
+            _ip_is_loopback = _direct_local or (
+                is_loopback(self._host) and not _tunnel_exposed
+            )
             _released = {"done": False}
 
             def _release_budget():
@@ -3487,6 +3502,10 @@ class WebSocketGateway:
 
         async def announce_and_shutdown(sockets: Any = None) -> None:
             # SIGTERM and SIGINT end here without ``stop()`` (Issue #8066).
+            # Close the public tunnel first: shutdown has begun, so the
+            # public address must stop reaching the gateway now, not
+            # after serve() returns.
+            await self._close_tunnel()
             await self._announce_drain()
             await uvicorn.Server.shutdown(server, sockets)
 
@@ -3600,9 +3619,7 @@ class WebSocketGateway:
                     except asyncio.CancelledError:
                         pass
         finally:
-            if getattr(self, "_tunnel", None) is not None:
-                await self._tunnel.close()
-                self._tunnel = None
+            await self._close_tunnel()
             self._disarm_watchdog()
             if self._hook_coalescer is not None:
                 # SIGTERM can unwind serve() without ever calling stop().
@@ -3657,8 +3674,21 @@ class WebSocketGateway:
                     "serving locally only"
                 )
                 return
-            self._tunnel = GatewayTunnel(self._tunnel_provider, self._port)
+            # Forward to the address actually bound: 127.0.0.2 or ::1
+            # listeners are unreachable via 127.0.0.1. A wildcard bind
+            # listens on loopback too.
+            _bind = self._host
+            _target = (
+                "127.0.0.1" if _bind in ("0.0.0.0", "::", "*") else _bind
+            )
+            self._tunnel = GatewayTunnel(
+                self._tunnel_provider, self._port, host=_target
+            )
             public_url = await self._tunnel.start()
+            if getattr(self, "_draining", False):
+                # Shutdown began while the tunnel was opening.
+                await self._close_tunnel()
+                return
             if public_url not in self.config.allowed_origins:
                 self.config.allowed_origins = [
                     *self.config.allowed_origins,
@@ -3666,13 +3696,20 @@ class WebSocketGateway:
                 ]
             print(f"Public URL: {public_url}")
         except asyncio.CancelledError:
-            if getattr(self, "_tunnel", None) is not None:
-                await self._tunnel.close()
-                self._tunnel = None
+            await self._close_tunnel()
             raise
         except Exception as exc:
+            # Close before dropping the handle: a failure after the
+            # process spawned (or printing the URL) must not leave a
+            # public tunnel running behind a local-only gateway.
+            await self._close_tunnel()
             logger.error("Tunnel failed to open (%s); serving locally only", exc)
-            self._tunnel = None
+
+    async def _close_tunnel(self) -> None:
+        """Close the public tunnel if open. Safe to call twice."""
+        tunnel, self._tunnel = getattr(self, "_tunnel", None), None
+        if tunnel is not None:
+            await tunnel.close()
 
     async def _cancel_liveness_task(self) -> None:
         """Stop the connection-liveness heartbeat/reaper task (idempotent)."""
@@ -4825,6 +4862,8 @@ class WebSocketGateway:
         # routing new traffic while in-flight sessions finish. Keep _is_running
         # True so liveness (/live) still reports the process as alive during drain.
         self._draining = True
+        # Public tunnel closes as shutdown begins, before draining.
+        await self._close_tunnel()
         if self._hook_coalescer is not None:
             self._hook_coalescer.begin_close()
         # Issue #6123: tell systemd this is a clean drain, not a hang/crash.

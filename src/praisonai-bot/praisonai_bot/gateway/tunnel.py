@@ -26,8 +26,10 @@ _PATTERNS = {
 }
 
 
-def _argv(provider: str, program: str, port: int):
-    local = f"http://127.0.0.1:{port}"
+def _argv(provider: str, program: str, port: int, host: str = "127.0.0.1"):
+    # IPv6 literals need brackets in a URL (bind ::1 must not forward to
+    # 127.0.0.1, where nothing is listening).
+    local = f"http://[{host}]:{port}" if ":" in host else f"http://{host}:{port}"
     if provider == "cloudflared":
         return [program, "tunnel", "--no-autoupdate", "--url", local]
     return [program, "http", local, "--log", "stdout", "--log-format", "logfmt"]
@@ -36,7 +38,7 @@ def _argv(provider: str, program: str, port: int):
 class GatewayTunnel:
     """One tunnel subprocess; ``start()`` returns its public address."""
 
-    def __init__(self, provider: str, port: int):
+    def __init__(self, provider: str, port: int, host: str = "127.0.0.1"):
         if provider not in PROVIDERS:
             raise GatewayStartupError(
                 f"Unknown tunnel provider {provider!r}; "
@@ -44,6 +46,7 @@ class GatewayTunnel:
             )
         self.provider = provider
         self.port = port
+        self.host = host
         self._process: Optional[asyncio.subprocess.Process] = None
         self._drain_task: Optional[asyncio.Task] = None
 
@@ -56,7 +59,7 @@ class GatewayTunnel:
                 f"--tunnel {self.provider}"
             )
         self._process = await asyncio.create_subprocess_exec(
-            *_argv(self.provider, program, self.port),
+            *_argv(self.provider, program, self.port, self.host),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
         )
@@ -71,6 +74,11 @@ class GatewayTunnel:
                 f"{self.provider} did not print a public address within "
                 f"{timeout:g} seconds; tunnel stopped"
             ) from None
+        except Exception:
+            # Spawned but failed (e.g. exited early): never leave the
+            # process running behind a failed start.
+            await self.close()
+            raise
         # Keep draining so a chatty tunnel program cannot fill the pipe
         # and block (or die) while the gateway is serving.
         self._drain_task = asyncio.create_task(self._drain())
@@ -99,20 +107,33 @@ class GatewayTunnel:
             logger.debug("Tunnel output drain ended", exc_info=True)
 
     async def close(self) -> None:
-        """End the tunnel process. Safe to call twice."""
-        if self._drain_task is not None:
-            self._drain_task.cancel()
-            try:
-                await self._drain_task
-            except asyncio.CancelledError:
-                pass
-            self._drain_task = None
-        process, self._process = self._process, None
-        if process is None or process.returncode is not None:
+        """End the tunnel process. Safe to call twice.
+
+        Stdout keeps draining until the process is gone: a child that
+        ignores SIGTERM and keeps writing would otherwise fill the pipe
+        and block the post-kill wait.
+        """
+        process = self._process
+        if process is None:
             return
-        process.terminate()
+        if self._drain_task is None and process.stdout is not None:
+            # Startup-timeout cleanup runs before start() created the
+            # drain task; provide one for the termination below.
+            self._drain_task = asyncio.create_task(self._drain())
         try:
-            await asyncio.wait_for(process.wait(), timeout=5.0)
-        except (asyncio.TimeoutError, TimeoutError):
-            process.kill()
-            await process.wait()
+            if process.returncode is None:
+                process.terminate()
+                try:
+                    await asyncio.wait_for(process.wait(), timeout=5.0)
+                except (asyncio.TimeoutError, TimeoutError):
+                    process.kill()
+                    await process.wait()
+        finally:
+            self._process = None
+            if self._drain_task is not None:
+                self._drain_task.cancel()
+                try:
+                    await self._drain_task
+                except asyncio.CancelledError:
+                    pass
+                self._drain_task = None

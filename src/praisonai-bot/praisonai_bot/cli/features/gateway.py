@@ -392,6 +392,28 @@ class GatewayHandler:
         # substitution — daemons don't inherit shell env.
         _load_praisonai_env_file()
 
+        # Validate --tunnel before anything is saved (#8519): an invalid
+        # or unavailable provider must not overwrite a running gateway's
+        # restart flags, or its next restart would fail to relaunch.
+        # An empty value is an error, not a silent YAML fallback.
+        if tunnel is not None:
+            import shutil
+
+            from praisonai_bot.gateway.tunnel import PROVIDERS
+
+            if tunnel not in PROVIDERS:
+                print(
+                    f"Error: Unknown tunnel provider {tunnel!r}; "
+                    f"use one of: {', '.join(PROVIDERS)}"
+                )
+                return GATEWAY_FATAL_CONFIG_EXIT_CODE
+            if shutil.which(tunnel) is None:
+                print(
+                    f"Error: Tunnel program {tunnel!r} is not installed "
+                    f"or not on PATH; install {tunnel} first"
+                )
+                return GATEWAY_FATAL_CONFIG_EXIT_CODE
+
         # --pure / --no-plugins / --safe-mode: the gateway is one long-lived
         # process, so set PRAISONAI_NO_PLUGINS for its lifetime. The core
         # PluginManager and the gateway's inbound-hook loader both honour it.
