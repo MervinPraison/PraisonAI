@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Pick a working Claude Code OAuth token (primary / secondary / tertiary failover).
+# Pick a working Claude Code OAuth token: the preferred one, or the next one
+# when it is at its usage limit or revoked. Needs the `claude` command.
 # Env: CLAUDE_CODE_OAUTH_TOKEN, CLAUDE_CODE_OAUTH_TOKEN_B, CLAUDE_CODE_OAUTH_TOKEN_C, CLAUDE_OAUTH_ACTIVE
 # Out: GITHUB_OUTPUT token, slot
 set -euo pipefail
@@ -7,98 +8,74 @@ set -euo pipefail
 PRIMARY="${CLAUDE_CODE_OAUTH_TOKEN:-}"
 SECONDARY="${CLAUDE_CODE_OAUTH_TOKEN_B:-}"
 TERTIARY="${CLAUDE_CODE_OAUTH_TOKEN_C:-}"
-ACTIVE="${CLAUDE_OAUTH_ACTIVE:-primary}"
 
-ACTIVE_LC=$(echo "$ACTIVE" | tr '[:upper:]' '[:lower:]')
-case "$ACTIVE_LC" in
-  tertiary|c|3) PREFERRED=tertiary ;;
-  secondary|b|2) PREFERRED=secondary ;;
-  *) PREFERRED=primary ;;
+case "$(tr '[:upper:]' '[:lower:]' <<< "${CLAUDE_OAUTH_ACTIVE:-primary}")" in
+  tertiary|c|3) ORDER=(tertiary secondary primary) ;;
+  secondary|b|2) ORDER=(secondary primary tertiary) ;;
+  *) ORDER=(primary secondary tertiary) ;;
 esac
 
+# Print ok, auth (rejected), limit or error. Asks through Claude Code with the
+# model the jobs use, because the API answers a direct call with HTTP 429 for
+# every OAuth token. An empty directory keeps repository settings out. Some
+# Claude Code versions exit 0 on an API error, so read the answer too. Retries
+# ride out a short API error, so that it does not move the run to another login;
+# a usage limit is not retried.
 probe_token() {
-  local token=$1
-  [[ -z "$token" ]] && return 1
-
-  local body='{"model":"claude-3-5-haiku-latest","max_tokens":1,"messages":[{"role":"user","content":"."}]}'
-  local tmp http_code body_resp
-
-  tmp=$(mktemp)
-  http_code=$(curl -sS -o "$tmp" -w "%{http_code}" \
-    -X POST "https://api.anthropic.com/v1/messages" \
-    -H "Authorization: Bearer ${token}" \
-    -H "anthropic-version: 2023-06-01" \
-    -H "content-type: application/json" \
-    -d "$body" 2>/dev/null || echo "000")
-
-  body_resp=$(cat "$tmp")
-  rm -f "$tmp"
-
-  if [[ "$http_code" == "200" ]] || [[ "$http_code" == "400" ]]; then
-    return 0
+  local dir
+  dir=$(mktemp -d)
+  if (
+    cd "$dir"
+    unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN_B CLAUDE_CODE_OAUTH_TOKEN_C
+    export CLAUDE_CODE_OAUTH_TOKEN="$1" CLAUDE_CONFIG_DIR="$dir/config" CLAUDE_CODE_MAX_RETRIES=5
+    timeout -k 5 60 claude -p --model claude-opus-5-6 --effort low --tools "" \
+      --system-prompt "Reply with OK." --setting-sources "" --strict-mcp-config \
+      --no-session-persistence --disable-slash-commands OK < /dev/null
+  ) > "$dir/out" 2>&1 && ! grep -qiE 'api error|hit your .*limit' "$dir/out"; then
+    echo ok
+  elif grep -qiE '\b401\b|authentication|oauth token|revoked|expired|/login|not logged in|subscription' "$dir/out"; then
+    echo auth
+  elif grep -qi 'hit your .*limit' "$dir/out"; then
+    echo limit
+  else
+    echo error
   fi
-
-  if [[ "$http_code" == "401" ]] || [[ "$http_code" == "429" ]]; then
-    echo "::warning::OAuth probe failed (HTTP ${http_code})"
-    return 1
-  fi
-
-  if echo "$body_resp" | grep -qiE 'revoked|invalid.*token|authentication|weekly limit|rate_limit|overloaded|billing'; then
-    echo "::warning::OAuth probe rejected (HTTP ${http_code})"
-    return 1
-  fi
-
-  return 0
+  rm -rf "$dir" || true
 }
 
-try_token() {
-  local slot=$1 token=$2
-  [[ -z "$token" ]] && return 1
-  if probe_token "$token"; then
+SELECTED_SLOT="" SELECTED_TOKEN=""
+FALLBACK_SLOT="" FALLBACK_TOKEN="" FALLBACK_RANK=0
+for slot in "${ORDER[@]}"; do
+  case "$slot" in
+    primary) token=$PRIMARY ;;
+    secondary) token=$SECONDARY ;;
+    tertiary) token=$TERTIARY ;;
+  esac
+  [[ -n "$token" ]] || continue
+  state=$(probe_token "$token")
+  if [[ "$state" == ok ]]; then
     SELECTED_SLOT=$slot
     SELECTED_TOKEN=$token
-    return 0
+    break
   fi
-  return 1
-}
-
-SELECTED_SLOT=""
-SELECTED_TOKEN=""
-
-case "$PREFERRED" in
-  tertiary)
-    try_token tertiary "$TERTIARY" || try_token secondary "$SECONDARY" || try_token primary "$PRIMARY" || true
-    ;;
-  secondary)
-    try_token secondary "$SECONDARY" || try_token primary "$PRIMARY" || try_token tertiary "$TERTIARY" || true
-    ;;
-  *)
-    try_token primary "$PRIMARY" || try_token secondary "$SECONDARY" || try_token tertiary "$TERTIARY" || true
-    ;;
-esac
+  echo "::warning::Claude OAuth token $slot did not pass its check ($state)"
+  # If none passes, a brief error is the likeliest to clear, then a usage limit.
+  case "$state" in error) rank=3 ;; limit) rank=2 ;; *) rank=1 ;; esac
+  if (( rank > FALLBACK_RANK )); then
+    FALLBACK_SLOT=$slot
+    FALLBACK_TOKEN=$token
+    FALLBACK_RANK=$rank
+  fi
+done
 
 if [[ -z "$SELECTED_TOKEN" ]]; then
-  # Honor the operator-selected preference first, then fall back in
-  # preference order across the remaining configured tokens.
-  case "$PREFERRED" in
-    tertiary) FALLBACK_ORDER=("tertiary:$TERTIARY" "secondary:$SECONDARY" "primary:$PRIMARY") ;;
-    secondary) FALLBACK_ORDER=("secondary:$SECONDARY" "primary:$PRIMARY" "tertiary:$TERTIARY") ;;
-    *) FALLBACK_ORDER=("primary:$PRIMARY" "secondary:$SECONDARY" "tertiary:$TERTIARY") ;;
-  esac
-  for entry in "${FALLBACK_ORDER[@]}"; do
-    slot="${entry%%:*}"
-    token="${entry#*:}"
-    if [[ -n "$token" ]]; then
-      SELECTED_TOKEN="$token"
-      SELECTED_SLOT="${slot}-unprobed"
-      break
-    fi
-  done
-  if [[ -z "$SELECTED_TOKEN" ]]; then
+  if [[ -z "$FALLBACK_TOKEN" ]]; then
     echo "::error::No Claude OAuth token configured"
     exit 1
   fi
-  echo "::warning::OAuth probe failed for all tokens; using ${SELECTED_SLOT}"
+  SELECTED_TOKEN=$FALLBACK_TOKEN
+  SELECTED_SLOT="${FALLBACK_SLOT}-unprobed"
+  echo "::warning::No Claude OAuth token passed its check; using ${SELECTED_SLOT}"
 fi
 
 echo "::notice::Claude OAuth slot: ${SELECTED_SLOT}"

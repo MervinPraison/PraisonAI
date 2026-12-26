@@ -1,0 +1,338 @@
+[
+  {
+    "name": "a tool, then the answer",
+    "agent": {"tools": ["weather"]},
+    "ask": ["weather in Paris?"],
+    "server": [{"tools": [{"name": "weather", "args": {"city": "Paris"}}]}, {"text": "Sunny."}],
+    "expect": {
+      "results": ["Sunny."],
+      "stopReasons": ["completed"],
+      "order": ["request", "weather Paris", "request"],
+      "requests": [
+        {"messages": ["user: weather in Paris?"], "tools": ["weather"]},
+        {"messages": ["user: weather in Paris?", "calls weather {\"city\":\"Paris\"}", "tool: sunny in Paris"], "tools": ["weather"]}
+      ]
+    }
+  },
+  {
+    "name": "words beside a tool call stay in the conversation",
+    "agent": {"tools": ["weather"]},
+    "ask": ["weather in Paris?"],
+    "server": [{"text": "Let me look.", "tools": [{"name": "weather", "args": {"city": "Paris"}}]}, {"text": "Sunny."}],
+    "expect": {
+      "results": ["Sunny."],
+      "stopReasons": ["completed"],
+      "order": ["request", "weather Paris", "request"],
+      "requests": [
+        {"messages": ["user: weather in Paris?"], "tools": ["weather"]},
+        {
+          "messages": ["user: weather in Paris?", "assistant: Let me look.", "calls weather {\"city\":\"Paris\"}", "tool: sunny in Paris"],
+          "tools": ["weather"]
+        }
+      ]
+    }
+  },
+  {
+    "name": "tools that are not used",
+    "agent": {"tools": ["add", "weather"]},
+    "ask": ["hi"],
+    "server": [{"text": "Hello."}],
+    "expect": {"results": ["Hello."], "stopReasons": ["completed"], "order": ["request"], "requests": [{"messages": ["user: hi"], "tools": ["add", "weather"]}]}
+  },
+  {
+    "name": "a tool that gives a number",
+    "agent": {"tools": ["add"]},
+    "ask": ["1 + 2?"],
+    "server": [{"tools": [{"name": "add", "args": {"a": 1, "b": 2}}]}, {"text": "3"}],
+    "expect": {
+      "results": ["3"],
+      "stopReasons": ["completed"],
+      "order": ["request", "add 1 2", "request"],
+      "requests": [{"messages": ["user: 1 + 2?"], "tools": ["add"]}, {"messages": ["user: 1 + 2?", "calls add {\"a\":1,\"b\":2}", "tool: 3"], "tools": ["add"]}]
+    }
+  },
+  {
+    "name": "a tool that gives an object",
+    "agent": {"tools": ["person"]},
+    "ask": ["who is Ann?"],
+    "server": [{"tools": [{"name": "person", "args": {"name": "Ann"}}]}, {"text": "Ann is 30."}],
+    "expect": {
+      "results": ["Ann is 30."],
+      "stopReasons": ["completed"],
+      "order": ["request", "person Ann", "request"],
+      "requests": [
+        {"messages": ["user: who is Ann?"], "tools": ["person"]},
+        {"messages": ["user: who is Ann?", "calls person {\"name\":\"Ann\"}", "tool: {\"name\":\"Ann\",\"age\":30}"], "tools": ["person"]}
+      ]
+    }
+  },
+  {
+    "name": "a tool that gives nothing",
+    "agent": {"tools": ["nothing"]},
+    "ask": ["go"],
+    "server": [{"tools": [{"name": "nothing", "args": {"city": "Rome"}}]}, {"text": "Done."}],
+    "expect": {
+      "results": ["Done."],
+      "stopReasons": ["completed"],
+      "order": ["request", "nothing Rome", "request"],
+      "requests": [
+        {"messages": ["user: go"], "tools": ["nothing"]},
+        {"messages": ["user: go", "calls nothing {\"city\":\"Rome\"}", "tool: null"], "tools": ["nothing"]}
+      ]
+    },
+    "differs": {
+      "python": {
+        "why": "Python tells the model in words that a tool gave nothing.",
+        "expect": {
+          "requests": [
+            {"messages": ["user: go"], "tools": ["nothing"]},
+            {"messages": ["user: go", "calls nothing {\"city\":\"Rome\"}", "tool: Function returned an empty output"], "tools": ["nothing"]}
+          ]
+        }
+      }
+    }
+  },
+  {
+    "name": "a tool that fails",
+    "agent": {"tools": ["broken"]},
+    "ask": ["go"],
+    "server": [{"tools": [{"name": "broken", "args": {"city": "Atlantis"}}]}, {"text": "It failed."}],
+    "expect": {
+      "results": ["It failed."],
+      "stopReasons": ["completed"],
+      "order": ["request", "broken Atlantis", "request"],
+      "requests": [
+        {"messages": ["user: go"], "tools": ["broken"]},
+        {"messages": ["user: go", "calls broken {\"city\":\"Atlantis\"}", "tool: …no such city…"], "tools": ["broken"]}
+      ]
+    },
+    "wording": "Python wraps the failure in JSON, JavaScript starts it with \"Error: \"."
+  },
+  {
+    "name": "a tool nobody has",
+    "agent": {"tools": ["weather"]},
+    "ask": ["go"],
+    "server": [{"tools": [{"name": "rocket", "args": {}}]}, {"text": "Sorry."}],
+    "expect": {
+      "results": ["Sorry."],
+      "stopReasons": ["completed"],
+      "order": ["request", "request"],
+      "requests": [{"messages": ["user: go"], "tools": ["weather"]}, {"messages": ["user: go", "calls rocket {}", "tool: …rocket…"], "tools": ["weather"]}]
+    },
+    "wording": "Each language words this message in its own way."
+  },
+  {
+    "name": "two calls in one reply",
+    "agent": {"tools": ["weather"]},
+    "ask": ["Paris and Rome?"],
+    "server": [{"tools": [{"name": "weather", "args": {"city": "Paris"}}, {"name": "weather", "args": {"city": "Rome"}}]}, {"text": "Sunny in both."}],
+    "expect": {
+      "results": ["Sunny in both."],
+      "stopReasons": ["completed"],
+      "order": ["request", "weather Paris", "weather Rome", "request"],
+      "requests": [
+        {"messages": ["user: Paris and Rome?"], "tools": ["weather"]},
+        {
+          "messages": [
+            "user: Paris and Rome?",
+            "calls weather {\"city\":\"Paris\"}",
+            "calls weather {\"city\":\"Rome\"}",
+            "tool: sunny in Paris",
+            "tool: sunny in Rome"
+          ],
+          "tools": ["weather"]
+        }
+      ]
+    }
+  },
+  {
+    "name": "two calls in one reply, one after the other",
+    "agent": {"tools": ["weather"], "parallelTools": false},
+    "ask": ["Paris and Rome?"],
+    "server": [{"tools": [{"name": "weather", "args": {"city": "Paris"}}, {"name": "weather", "args": {"city": "Rome"}}]}, {"text": "Sunny in both."}],
+    "expect": {
+      "results": ["Sunny in both."],
+      "stopReasons": ["completed"],
+      "order": ["request", "weather Paris", "weather Rome", "request"],
+      "requests": [
+        {"messages": ["user: Paris and Rome?"], "tools": ["weather"], "parallel_tool_calls": false},
+        {
+          "messages": [
+            "user: Paris and Rome?",
+            "calls weather {\"city\":\"Paris\"}",
+            "calls weather {\"city\":\"Rome\"}",
+            "tool: sunny in Paris",
+            "tool: sunny in Rome"
+          ],
+          "tools": ["weather"],
+          "parallel_tool_calls": false
+        }
+      ]
+    },
+    "differs": {
+      "python": {
+        "why": "JavaScript also asks the model for one call at a time; Python only runs them one at a time.",
+        "expect": {
+          "requests": [
+            {"messages": ["user: Paris and Rome?"], "tools": ["weather"]},
+            {
+              "messages": [
+                "user: Paris and Rome?",
+                "calls weather {\"city\":\"Paris\"}",
+                "calls weather {\"city\":\"Rome\"}",
+                "tool: sunny in Paris",
+                "tool: sunny in Rome"
+              ],
+              "tools": ["weather"]
+            }
+          ]
+        }
+      }
+    }
+  },
+  {
+    "name": "one of two calls fails",
+    "agent": {"tools": ["broken", "weather"]},
+    "ask": ["go"],
+    "server": [{"tools": [{"name": "broken", "args": {"city": "Atlantis"}}, {"name": "weather", "args": {"city": "Rome"}}]}, {"text": "Sunny in Rome."}],
+    "expect": {
+      "results": ["Sunny in Rome."],
+      "stopReasons": ["completed"],
+      "order": ["request", "broken Atlantis", "weather Rome", "request"],
+      "requests": [
+        {"messages": ["user: go"], "tools": ["broken", "weather"]},
+        {
+          "messages": ["user: go", "calls broken {\"city\":\"Atlantis\"}", "calls weather {\"city\":\"Rome\"}", "tool: …no such city…", "tool: sunny in Rome"],
+          "tools": ["broken", "weather"]
+        }
+      ]
+    },
+    "wording": "Python wraps the failure in JSON, JavaScript starts it with \"Error: \"."
+  },
+  {
+    "name": "the order of the tools",
+    "agent": {"tools": ["weather", "add"]},
+    "ask": ["hi"],
+    "server": [{"text": "Hello."}],
+    "expect": {"results": ["Hello."], "stopReasons": ["completed"], "order": ["request"], "requests": [{"messages": ["user: hi"], "tools": ["weather", "add"]}]},
+    "differs": {
+      "python": {
+        "why": "Python sends the tools sorted by name, so that a provider can reuse its cached prompt whatever the order they were given in.",
+        "expect": {"requests": [{"messages": ["user: hi"], "tools": ["add", "weather"]}]}
+      }
+    }
+  },
+  {
+    "name": "two rounds of tools",
+    "agent": {"tools": ["add", "weather"]},
+    "ask": ["go"],
+    "server": [{"tools": [{"name": "weather", "args": {"city": "Paris"}}]}, {"tools": [{"name": "add", "args": {"a": 2, "b": 2}}]}, {"text": "Sunny, and 4."}],
+    "expect": {
+      "results": ["Sunny, and 4."],
+      "stopReasons": ["completed"],
+      "order": ["request", "weather Paris", "request", "add 2 2", "request"],
+      "requests": [
+        {"messages": ["user: go"], "tools": ["add", "weather"]},
+        {"messages": ["user: go", "calls weather {\"city\":\"Paris\"}", "tool: sunny in Paris"], "tools": ["add", "weather"]},
+        {
+          "messages": ["user: go", "calls weather {\"city\":\"Paris\"}", "tool: sunny in Paris", "calls add {\"a\":2,\"b\":2}", "tool: 4"],
+          "tools": ["add", "weather"]
+        }
+      ]
+    }
+  },
+  {
+    "name": "arguments that are not JSON",
+    "agent": {"tools": ["weather"]},
+    "ask": ["go"],
+    "server": [{"tools": [{"name": "weather", "args": "{\"city\": \"Par"}]}, {"text": "Sorry."}],
+    "expect": {
+      "results": ["Sorry."],
+      "stopReasons": ["completed"],
+      "order": ["request", "request"],
+      "requests": [
+        {"messages": ["user: go"], "tools": ["weather"]},
+        {"messages": ["user: go", "calls weather {\"city\": \"Par", "tool: …JSON…"], "tools": ["weather"]}
+      ]
+    },
+    "wording": "The rest is what the language's own JSON reader says."
+  },
+  {
+    "name": "a call without its argument",
+    "agent": {"tools": ["weather"]},
+    "ask": ["go"],
+    "server": [{"tools": [{"name": "weather", "args": {}}]}, {"text": "Sorry."}],
+    "expect": {
+      "results": ["Sorry."],
+      "stopReasons": ["completed"],
+      "order": ["request", "request"],
+      "requests": [{"messages": ["user: go"], "tools": ["weather"]}, {"messages": ["user: go", "calls weather {}", "tool: …weather…city…"], "tools": ["weather"]}]
+    },
+    "wording": "Each language words this message in its own way."
+  },
+  {
+    "name": "a number sent as text",
+    "agent": {"tools": ["add"]},
+    "ask": ["1 + 2?"],
+    "server": [{"tools": [{"name": "add", "args": {"a": "1", "b": "2"}}]}, {"text": "3"}],
+    "expect": {
+      "results": ["3"],
+      "stopReasons": ["completed"],
+      "order": ["request", "add 1 2", "request"],
+      "requests": [
+        {"messages": ["user: 1 + 2?"], "tools": ["add"]},
+        {"messages": ["user: 1 + 2?", "calls add {\"a\":\"1\",\"b\":\"2\"}", "tool: 3"], "tools": ["add"]}
+      ]
+    }
+  },
+  {
+    "name": "the next question after one with a tool",
+    "agent": {"tools": ["weather"]},
+    "ask": ["weather in Paris?", "and now?"],
+    "server": [{"tools": [{"name": "weather", "args": {"city": "Paris"}}]}, {"text": "Sunny."}, {"text": "Still sunny."}],
+    "expect": {
+      "results": ["Sunny.", "Still sunny."],
+      "stopReasons": ["completed", "completed"],
+      "order": ["request", "weather Paris", "request", "request"],
+      "requests": [
+        {"messages": ["user: weather in Paris?"], "tools": ["weather"]},
+        {"messages": ["user: weather in Paris?", "calls weather {\"city\":\"Paris\"}", "tool: sunny in Paris"], "tools": ["weather"]},
+        {
+          "messages": ["user: weather in Paris?", "calls weather {\"city\":\"Paris\"}", "tool: sunny in Paris", "assistant: Sunny.", "user: and now?"],
+          "tools": ["weather"]
+        }
+      ]
+    }
+  },
+  {
+    "name": "a question that must use a tool",
+    "agent": {"tools": ["weather"]},
+    "ask": [{"prompt": "weather in Paris?", "toolChoice": "required"}],
+    "server": [{"tools": [{"name": "weather", "args": {"city": "Paris"}}]}, {"text": "Sunny."}],
+    "expect": {
+      "results": ["Sunny."],
+      "stopReasons": ["completed"],
+      "order": ["request", "weather Paris", "request"],
+      "requests": [
+        {"messages": ["user: weather in Paris?"], "tools": ["weather"], "tool_choice": "required"},
+        {
+          "messages": ["user: weather in Paris?", "calls weather {\"city\":\"Paris\"}", "tool: sunny in Paris"],
+          "tools": ["weather"],
+          "tool_choice": "auto"
+        }
+      ]
+    }
+  },
+  {
+    "name": "a question that may not use a tool",
+    "agent": {"tools": ["weather"]},
+    "ask": [{"prompt": "hi", "toolChoice": "none"}],
+    "server": [{"text": "Hello."}],
+    "expect": {
+      "results": ["Hello."],
+      "stopReasons": ["completed"],
+      "order": ["request"],
+      "requests": [{"messages": ["user: hi"], "tools": ["weather"], "tool_choice": "none"}]
+    }
+  }
+]

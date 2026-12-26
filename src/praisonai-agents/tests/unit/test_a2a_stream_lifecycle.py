@@ -76,14 +76,17 @@ def test_stream_updates_task_store_and_supports_team():
     assert task.id not in store._pinned
 
 
-def test_stream_failure_reports_reason():
+def test_stream_failure_keeps_the_cause_in_the_log(caplog):
     store = TaskStore()
     task = _new_task(store)
     events = asyncio.run(_consume(stream_agent_response(
         _Boom(), "x", task.id, task_store=store)))
     final = [e for e in events if '"failed"' in e]
-    assert final and "kaboom" in final[0]
-    assert store.get_task(task.id).status.state == TaskState.FAILED
+    assert final and "could not finish this task" in final[0]
+    status = store.get_task(task.id).status
+    assert status.state == TaskState.FAILED
+    assert "kaboom" not in "".join(events) + str(status)
+    assert "kaboom" in caplog.text
 
 
 def test_stream_cancel_via_running_handle():

@@ -54,11 +54,10 @@ export interface Reader {
     parse(content: string, source?: string): ParsedDocument;
 }
 
-/**
- * TextReader - Plain text files
- */
-export class TextReader implements Reader {
-    extensions = ['txt', 'text'];
+/** A reader of files that hold text. */
+abstract class TextFileReader implements Reader {
+    abstract extensions: string[];
+    abstract parse(content: string, source?: string): ParsedDocument;
 
     async read(path: string): Promise<ParsedDocument> {
         // Lazy load fs
@@ -68,6 +67,13 @@ export class TextReader implements Reader {
         const content = await fs.readFile(path, 'utf-8');
         return this.parse(content, path);
     }
+}
+
+/**
+ * TextReader - Plain text files
+ */
+export class TextReader extends TextFileReader {
+    extensions = ['txt', 'text'];
 
     parse(content: string, source?: string): ParsedDocument {
         const lines = content.split('\n');
@@ -174,16 +180,8 @@ function withoutLinks(content: string): string {
 /**
  * MarkdownReader - Markdown files
  */
-export class MarkdownReader implements Reader {
+export class MarkdownReader extends TextFileReader {
     extensions = ['md', 'markdown', 'mdx'];
-
-    async read(path: string): Promise<ParsedDocument> {
-        const fs = await import('fs').then(m => m.promises).catch(() => null);
-        if (!fs) throw new Error('File system not available');
-
-        const content = await fs.readFile(path, 'utf-8');
-        return this.parse(content, path);
-    }
 
     parse(content: string, source?: string): ParsedDocument {
         content = content.replace(/^\uFEFF/, ''); // A byte order mark would hide a first-line fence or title
@@ -292,16 +290,8 @@ export class MarkdownReader implements Reader {
 /**
  * HTMLReader - HTML files
  */
-export class HTMLReader implements Reader {
+export class HTMLReader extends TextFileReader {
     extensions = ['html', 'htm'];
-
-    async read(path: string): Promise<ParsedDocument> {
-        const fs = await import('fs').then(m => m.promises).catch(() => null);
-        if (!fs) throw new Error('File system not available');
-
-        const content = await fs.readFile(path, 'utf-8');
-        return this.parse(content, path);
-    }
 
     parse(content: string, source?: string): ParsedDocument {
         const title = this.extractTitle(content) ?? source?.split('/').pop() ?? 'Untitled';
@@ -392,16 +382,8 @@ function decodeEntities(text: string): string {
 /**
  * CodeReader - Source code files
  */
-export class CodeReader implements Reader {
+export class CodeReader extends TextFileReader {
     extensions = ['ts', 'js', 'py', 'go', 'rs', 'java', 'cpp', 'c', 'rb', 'php'];
-
-    async read(path: string): Promise<ParsedDocument> {
-        const fs = await import('fs').then(m => m.promises).catch(() => null);
-        if (!fs) throw new Error('File system not available');
-
-        const content = await fs.readFile(path, 'utf-8');
-        return this.parse(content, path);
-    }
 
     parse(content: string, source?: string): ParsedDocument {
         const title = source?.split('/').pop() ?? 'Untitled';

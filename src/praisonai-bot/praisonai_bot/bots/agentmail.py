@@ -19,7 +19,7 @@ from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING, Union
 if TYPE_CHECKING:
     from praisonaiagents import Agent
 
-from praisonai_bot.bots._protocol_mixin import ChatCommandMixin, MessageHookMixin
+from praisonai_bot.bots._protocol_mixin import ChatAdapterMixin, ChatCommandMixin, MessageHookMixin
 from praisonaiagents.bots import (
     BotConfig,
     BotMessage,
@@ -37,7 +37,7 @@ from ._unknown_user import is_sender_allowed
 logger = logging.getLogger(__name__)
 
 
-class AgentMailBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
+class AgentMailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
     """Agent-native email bot using AgentMail API.
     
     Zero-config email for agents — no IMAP/SMTP setup required.
@@ -104,6 +104,7 @@ class AgentMailBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         self._poll_task: Optional[asyncio.Task] = None
         self._ws_task: Optional[asyncio.Task] = None
         self._stop_event = asyncio.Event()
+        self._background_tasks: set = set()  # Webhook messages being processed
         
         # AgentMail clients (lazy loaded)
         self._client: Any = None
@@ -151,27 +152,9 @@ class AgentMailBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         return "agentmail"
     
     @property
-    def is_running(self) -> bool:
-        """Whether the bot is currently running."""
-        return self._is_running
-    
-    @property
-    def bot_user(self) -> Optional[BotUser]:
-        """The bot's user identity."""
-        return self._bot_user
-    
-    @property
     def email_address(self) -> Optional[str]:
         """The bot's email address."""
         return self._email_address
-    
-    def get_agent(self) -> Optional["Agent"]:
-        """Get the associated agent."""
-        return self._agent
-    
-    def set_agent(self, agent: "Agent") -> None:
-        """Set the associated agent."""
-        self._agent = agent
     
     def _get_client(self) -> Any:
         """Lazy load sync AgentMail client."""
@@ -297,6 +280,12 @@ class AgentMailBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         if self._webhook_runner:
             await self._webhook_runner.cleanup()
             self._webhook_runner = None
+        
+        # Cancel messages the webhook accepted and is still processing
+        tasks = list(self._background_tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         
         logger.info("AgentMailBot stopped")
     
@@ -534,7 +523,9 @@ class AgentMailBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             return web.Response(status=200, text="OK")
         
         # Process asynchronously — return 200 immediately
-        asyncio.create_task(self._process_webhook_payload(body))
+        task = asyncio.create_task(self._process_webhook_payload(body))
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
         return web.Response(status=200, text="OK")
     
     async def _process_webhook_payload(self, body: Dict[str, Any]) -> None:
@@ -872,18 +863,6 @@ class AgentMailBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         """Delete a message (not supported for email)."""
         logger.warning("Email does not support message deletion.")
         return False
-    
-    def on_message(self, handler: Callable) -> Callable:
-        """Register a message handler.
-        
-        Args:
-            handler: Function to call for each message
-            
-        Returns:
-            The handler function
-        """
-        self._message_handlers.append(handler)
-        return handler
     
     def on_command(self, command: str) -> Callable:
         """Register a command handler.

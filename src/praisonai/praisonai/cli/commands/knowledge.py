@@ -31,14 +31,38 @@ def knowledge_profiler(enabled: bool, profile_out: Optional[Path], profile_top: 
         yield profile_data
 
 
+def _backend_config(backend: str, collection: str) -> dict:
+    """Knowledge config of a ``--backend`` value."""
+    if backend == "mem0":
+        return {"vector_store": {"provider": "qdrant", "config": {"collection_name": collection}}}
+    if backend not in ("chroma", "internal"):
+        raise ValueError(f"Unknown backend '{backend}'. Use chroma, internal or mem0; --config takes any other store.")
+    from .rag import _chroma_store_config
+
+    return {"vector_store": _chroma_store_config(collection)}
+
+
+def _warn_without_chroma(console, knowledge_config: dict) -> None:
+    """Say what to install when the core is about to use its SQLite store instead."""
+    from importlib.util import find_spec
+
+    if (knowledge_config.get("vector_store") or {}).get("provider") != "chroma":
+        return
+    missing = [name for name in ("chromadb", "markitdown") if find_spec(name) is None]
+    if missing:
+        console.print(f"[yellow]Warning:[/yellow] Chroma needs {' and '.join(missing)}. Until installed, "
+                      "a keyword store (.praisonai/knowledge/knowledge.db) is used, which Chroma does not read later.")
+        console.print("Install with: pip install 'praisonaiagents\\[knowledge]'")
+
+
 @app.command("index")
 def knowledge_index(
     sources: List[str] = typer.Argument(..., help="Source files, directories, or URLs to index"),
     collection: str = typer.Option("default", "--collection", "-c", help="Collection/knowledge base name"),
-    user_id: Optional[str] = typer.Option(None, "--user-id", "-u", help="User ID for scoping (required for mem0 backend)"),
+    user_id: Optional[str] = typer.Option(None, "--user-id", "-u", help="User ID for scoping"),
     agent_id: Optional[str] = typer.Option(None, "--agent-id", "-a", help="Agent ID for scoping"),
     run_id: Optional[str] = typer.Option(None, "--run-id", "-r", help="Run ID for scoping"),
-    backend: str = typer.Option("mem0", "--backend", "-b", help="Knowledge backend: mem0, chroma, internal"),
+    backend: str = typer.Option("chroma", "--backend", "-b", help="Knowledge backend: chroma (default; shared with `praisonai rag`), internal, mem0"),
     config: Optional[Path] = typer.Option(None, "--config", "-f", help="Config file path"),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Verbose output"),
     profile: bool = typer.Option(False, "--profile", help="Enable performance profiling"),
@@ -57,7 +81,7 @@ def knowledge_index(
         praisonai knowledge index ./data --backend chroma --profile
     """
     from rich.console import Console
-    from rich.progress import Progress, SpinnerColumn, TextColumn
+    from rich.markup import escape
     
     console = Console()
     
@@ -65,36 +89,16 @@ def knowledge_index(
         try:
             # Lazy import to avoid startup cost
             from praisonaiagents.knowledge import Knowledge
+            from .rag import _index_sources
             
-            # Validate scope for mem0 backend
-            if backend == "mem0" and not any([user_id, agent_id, run_id]):
-                console.print("[yellow]Warning:[/yellow] mem0 backend requires at least one scope identifier.")
+            # Every backend refuses a call without a scope
+            if not any([user_id, agent_id, run_id]):
+                console.print("[yellow]Warning:[/yellow] A knowledge base requires at least one scope identifier.")
                 console.print("Use --user-id, --agent-id, or --run-id to scope your knowledge.")
                 console.print("Defaulting to user_id='default_user'")
                 user_id = "default_user"
             
-            # Build config based on backend
-            if backend == "chroma":
-                from praisonai_code.cli.configuration.paths import get_knowledge_store_path
-                knowledge_config = {
-                    "vector_store": {
-                        "provider": "chroma",
-                        "config": {
-                            "collection_name": collection,
-                            "path": get_knowledge_store_path(collection),
-                        }
-                    }
-                }
-            else:
-                # mem0 or internal backend
-                knowledge_config = {
-                    "vector_store": {
-                        "provider": "qdrant",
-                        "config": {
-                            "collection_name": collection,
-                        }
-                    }
-                }
+            knowledge_config = _backend_config(backend, collection)
             
             # Load config file if provided
             if config and config.exists():
@@ -105,30 +109,11 @@ def knowledge_index(
                         knowledge_config.update(file_config["knowledge"])
             
             # Initialize Knowledge
+            _warn_without_chroma(console, knowledge_config)
             knowledge = Knowledge(config=knowledge_config, verbose=verbose)
             
-            # Index sources with scope identifiers
-            with Progress(
-                SpinnerColumn(),
-                TextColumn("[progress.description]{task.description}"),
-                console=console,
-                transient=True,
-            ) as progress:
-                for source in sources:
-                    task = progress.add_task(f"Indexing {source}...", total=None)
-                    try:
-                        result = knowledge.add(
-                            source,
-                            user_id=user_id,
-                            agent_id=agent_id,
-                            run_id=run_id,
-                        )
-                        count = len(result.get("results", [])) if isinstance(result, dict) else 0
-                        console.print(f"[green]✓[/green] Indexed {source}: {count} chunks")
-                    except Exception as e:
-                        console.print(f"[red]✗[/red] Failed to index {source}: {e}")
-                    progress.remove_task(task)
-            
+            _index_sources(console, knowledge, sources, collection,
+                           {"user_id": user_id, "agent_id": agent_id, "run_id": run_id})
             console.print(f"\n[bold green]Indexing complete![/bold green] Collection: {collection}")
             if profile_data:
                 profile_data["command"] = "knowledge index"
@@ -139,8 +124,10 @@ def knowledge_index(
             console.print(f"[red]Error:[/red] Missing dependency: {e}")
             console.print("Install with: pip install 'praisonaiagents\\[knowledge]'")
             raise typer.Exit(1)
+        except typer.Exit:  # sources failed, and the summary is printed
+            raise
         except Exception as e:
-            console.print(f"[red]Error:[/red] {e}")
+            console.print(f"[red]Error:[/red] {escape(str(e))}")
             raise typer.Exit(1)
 
 
@@ -148,10 +135,10 @@ def knowledge_index(
 def knowledge_search(
     query: str = typer.Argument(..., help="Search query"),
     collection: str = typer.Option("default", "--collection", "-c", help="Collection to search"),
-    user_id: Optional[str] = typer.Option(None, "--user-id", "-u", help="User ID for scoping (required for mem0 backend)"),
+    user_id: Optional[str] = typer.Option(None, "--user-id", "-u", help="User ID for scoping"),
     agent_id: Optional[str] = typer.Option(None, "--agent-id", "-a", help="Agent ID for scoping"),
     run_id: Optional[str] = typer.Option(None, "--run-id", "-r", help="Run ID for scoping"),
-    backend: str = typer.Option("mem0", "--backend", "-b", help="Knowledge backend: mem0, chroma, internal"),
+    backend: str = typer.Option("chroma", "--backend", "-b", help="Knowledge backend: chroma (default; shared with `praisonai rag`), internal, mem0"),
     top_k: int = typer.Option(5, "--top-k", "-k", help="Number of results to retrieve"),
     hybrid: bool = typer.Option(False, "--hybrid", help="Use hybrid retrieval (dense + BM25)"),
     config: Optional[Path] = typer.Option(None, "--config", "-f", help="Config file path"),
@@ -172,6 +159,7 @@ def knowledge_search(
         praisonai knowledge search "Python tutorial" --hybrid --backend chroma
     """
     from rich.console import Console
+    from rich.markup import escape
     from rich.table import Table
     
     console = Console()
@@ -180,35 +168,14 @@ def knowledge_search(
         try:
             from praisonaiagents.knowledge import Knowledge
             
-            # Validate scope for mem0 backend
-            if backend == "mem0" and not any([user_id, agent_id, run_id]):
-                console.print("[yellow]Warning:[/yellow] mem0 backend requires at least one scope identifier.")
+            # Every backend refuses a call without a scope
+            if not any([user_id, agent_id, run_id]):
+                console.print("[yellow]Warning:[/yellow] A knowledge base requires at least one scope identifier.")
                 console.print("Use --user-id, --agent-id, or --run-id to scope your search.")
                 console.print("Defaulting to user_id='default_user'")
                 user_id = "default_user"
             
-            # Build config based on backend
-            if backend == "chroma":
-                from praisonai_code.cli.configuration.paths import get_knowledge_store_path
-                knowledge_config = {
-                    "vector_store": {
-                        "provider": "chroma",
-                        "config": {
-                            "collection_name": collection,
-                            "path": get_knowledge_store_path(collection),
-                        }
-                    }
-                }
-            else:
-                # mem0 or internal backend
-                knowledge_config = {
-                    "vector_store": {
-                        "provider": "qdrant",
-                        "config": {
-                            "collection_name": collection,
-                        }
-                    }
-                }
+            knowledge_config = _backend_config(backend, collection)
             
             # Add hybrid retrieval config if enabled
             if hybrid:
@@ -225,6 +192,7 @@ def knowledge_search(
                         knowledge_config.update(file_config["knowledge"])
             
             # Initialize and search
+            _warn_without_chroma(console, knowledge_config)
             knowledge = Knowledge(config=knowledge_config, verbose=verbose)
             
             # Use hybrid search if enabled, pass scope identifiers
@@ -291,7 +259,7 @@ def knowledge_search(
             console.print("Install with: pip install 'praisonaiagents\\[knowledge]'")
             raise typer.Exit(1)
         except Exception as e:
-            console.print(f"[red]Error:[/red] {e}")
+            console.print(f"[red]Error:[/red] {escape(str(e))}")
             if verbose:
                 import traceback
                 console.print(traceback.format_exc())
@@ -302,6 +270,10 @@ def knowledge_search(
 def knowledge_add(
     sources: List[str] = typer.Argument(..., help="Source files, directories, or URLs to index"),
     collection: str = typer.Option("default", "--collection", "-c", help="Collection/knowledge base name"),
+    user_id: Optional[str] = typer.Option(None, "--user-id", "-u", help="User ID for scoping"),
+    agent_id: Optional[str] = typer.Option(None, "--agent-id", "-a", help="Agent ID for scoping"),
+    run_id: Optional[str] = typer.Option(None, "--run-id", "-r", help="Run ID for scoping"),
+    backend: str = typer.Option("chroma", "--backend", "-b", help="Knowledge backend: chroma (default; shared with `praisonai rag`), internal, mem0"),
     config: Optional[Path] = typer.Option(None, "--config", "-f", help="Config file path"),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Verbose output"),
     profile: bool = typer.Option(False, "--profile", help="Enable performance profiling"),
@@ -321,6 +293,10 @@ def knowledge_add(
     knowledge_index(
         sources=sources,
         collection=collection,
+        user_id=user_id,
+        agent_id=agent_id,
+        run_id=run_id,
+        backend=backend,
         config=config,
         verbose=verbose,
         profile=profile,

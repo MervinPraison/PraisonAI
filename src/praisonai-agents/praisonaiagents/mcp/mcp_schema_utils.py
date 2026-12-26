@@ -300,3 +300,78 @@ def tool_result_output(tool_name: str, result: Any) -> Any:
     if getattr(result, "isError", False):
         return {"error": text.strip() or f"MCP tool '{tool_name}' reported an error (isError=True)", "mcp_error": True}
     return text
+
+
+class RemoteMCPTool:
+    """
+    Callable wrapper for one tool of a remote MCP server.
+
+    Base of the SSE, HTTP-stream and WebSocket wrappers. Each subclass names
+    its transport's logger in ``_logger`` and, in ``_fallback_loop``, the loop
+    to use for a wrapper that was not created on the session's loop.
+    """
+
+    def __init__(self, name: str, description: str, session: Any, input_schema: Optional[Dict[str, Any]] = None, timeout: int = 60):
+        """Store the tool metadata, build its call signature, and remember the session's event loop."""
+        self.name = name
+        self.__name__ = name  # Required for Agent to recognize it as a tool
+        self.__qualname__ = name  # Required for Agent to recognize it as a tool
+        self.__doc__ = description  # Required for Agent to recognize it as a tool
+        self.description = description
+        self.session = session
+        self.input_schema = input_schema or {}
+        self.timeout = timeout
+        self.__signature__ = build_tool_signature(input_schema)
+        # The client creates this wrapper on the loop that owns ``session``
+        self._loop = get_running_loop_or_none()
+
+    @classmethod
+    def from_listed(cls, tool: Any, session: Any, timeout: int, **extra: Any):
+        """Wrap one entry of the server's tool list, with the hints the server gave for it."""
+        wrapped = cls(
+            name=tool.name,
+            description=tool.description if hasattr(tool, 'description') else f"Call the {tool.name} tool",
+            session=session,
+            input_schema=getattr(tool, 'inputSchema', None),
+            timeout=timeout,
+            **extra,
+        )
+        wrapped.annotations = getattr(tool, 'annotations', None)
+        return wrapped
+
+    def __call__(self, **kwargs):
+        """Synchronous wrapper for the async call."""
+        import asyncio
+
+        self._logger.debug(f"Tool {self.name} called with args: {kwargs}")
+
+        # Run on the session's loop; the caller's thread-local loop is not running
+        loop = self._loop or self._fallback_loop()
+        future = asyncio.run_coroutine_threadsafe(self._async_call(**kwargs), loop)
+        try:
+            return future.result(timeout=self.timeout)
+        except Exception as e:
+            future.cancel()
+            self._logger.error(f"Error calling tool {self.name}: {e!r}")
+            return remote_tool_error(self.name, e, self.timeout)
+
+    async def _async_call(self, **kwargs):
+        """Call the tool with the provided arguments."""
+        self._logger.debug(f"Async calling tool {self.name} with args: {kwargs}")
+        try:
+            from ..streaming.events import mcp_progress_callback
+            progress_callback = mcp_progress_callback(self.name)
+            if progress_callback is None:
+                result = await self.session.call_tool(self.name, kwargs)
+            else:
+                result = await self.session.call_tool(
+                    self.name, kwargs, progress_callback=progress_callback
+                )
+            return tool_result_output(self.name, result)
+        except Exception as e:
+            self._logger.error(f"Error in _async_call for {self.name}: {e}")
+            raise
+
+    def to_openai_tool(self) -> Dict[str, Any]:
+        """Convert the tool to OpenAI format."""
+        return build_openai_tool_dict(self.name, self.description, self.input_schema)

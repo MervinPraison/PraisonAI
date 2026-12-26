@@ -27,6 +27,37 @@ def _run_to_dict(record: Any) -> Dict[str, Any]:
     return {"run": str(record)}
 
 
+def _failure_text(what: str, error: BaseException) -> str:
+    """The client's text for a failed ``what``. The cause can name files, hosts
+    or keys, so it goes to the log, under the id that the text holds."""
+    import logging
+    import uuid
+
+    if isinstance(error, InterruptedError):  # a limit or a cancel cut the turn: the text is our own
+        return str(error)
+    error_id = uuid.uuid4().hex
+    logging.getLogger(__name__).error(
+        "AgentOS %s failed [%s]", what, error_id, exc_info=(type(error), error, error.__traceback__),
+    )
+    return f"The {what} failed (error id {error_id})"
+
+
+def _local_requests_only(app: Any, host: str, cors_origins: Optional[List[str]]) -> Any:
+    """The shared check of keyless loopback servers: ``Host`` and any ``Origin``
+    must name this machine. An origin listed in ``cors_origins`` is let in."""
+    from praisonaiagents.agent.origin_guard import guard_loopback_requests
+
+    guarded = guard_loopback_requests(app, host)
+    listed = set(cors_origins or ())
+
+    async def served(scope, receive, send):
+        origin = dict(scope.get("headers") or ()).get(b"origin")
+        allowed = origin is not None and ("*" in listed or origin.decode("latin-1") in listed)
+        await (app if allowed else guarded)(scope, receive, send)
+
+    return served
+
+
 class AgentOS:
     """
     Production platform for deploying AI agents as web services.
@@ -389,27 +420,33 @@ class AgentOS:
             except Exception as e:
                 raise HTTPException(
                     status_code=500,
-                    detail=f"Failed to isolate agent for session: {e}",
+                    detail=_failure_text("start of the chat session", e),
                 )
+
+        async def _ask(agent: Any, message: str) -> Any:
+            """One chat turn off the event loop: the async twin, else the sync call in a worker thread.
+
+            A turn that a limit or a cancel cut raises on every model route.
+            """
+            from praisonaiagents.agent.chat_mixin import achat_or_raise_if_cut, chat_or_raise_if_cut
+
+            if callable(getattr(agent, "achat", None)):
+                return await achat_or_raise_if_cut(agent, message)
+            return await asyncio.to_thread(chat_or_raise_if_cut, agent, message)
 
         @app.post(f"{self.config.api_prefix}/chat", response_model=ChatResponse)
         async def chat(request: ChatRequest):
             agent = _resolve_chat_agent(request)
 
-            # Call the agent without blocking the event loop: prefer the async
-            # twin, otherwise offload the sync call to a worker thread.
             try:
-                if hasattr(agent, "achat") and callable(getattr(agent, "achat")):
-                    response = await agent.achat(request.message)
-                else:
-                    response = await asyncio.to_thread(agent.chat, request.message)
+                response = await _ask(agent, request.message)
                 return ChatResponse(
                     response=str(response),
                     agent_name=getattr(agent, 'name', 'unknown'),
                     session_id=request.session_id,
                 )
             except Exception as e:
-                raise HTTPException(status_code=500, detail=str(e))
+                raise HTTPException(status_code=500, detail=_failure_text("chat turn", e))
 
         # ── Teams & flows ─────────────────────────────────────────────────
         # The constructor accepts teams/flows and `/` reports their counts, so
@@ -429,7 +466,7 @@ class AgentOS:
             except HTTPException:
                 raise
             except Exception as e:
-                raise HTTPException(status_code=500, detail=str(e))
+                raise HTTPException(status_code=500, detail=_failure_text("team run", e))
             return {"team": team_name, "result": str(result), "session_id": request.session_id}
 
         @app.post(f"{self.config.api_prefix}/flows/{{flow_name}}/run")
@@ -445,7 +482,7 @@ class AgentOS:
             except HTTPException:
                 raise
             except Exception as e:
-                raise HTTPException(status_code=500, detail=str(e))
+                raise HTTPException(status_code=500, detail=_failure_text("flow run", e))
             return {"flow": flow_name, "result": str(result), "session_id": request.session_id}
 
         # ── WebSocket chat ────────────────────────────────────────────────
@@ -502,11 +539,7 @@ class AgentOS:
                 finally:
                     await chunks.aclose()
             else:
-                if hasattr(agent, "achat") and callable(getattr(agent, "achat")):
-                    response = await agent.achat(message)
-                else:
-                    response = await asyncio.to_thread(agent.chat, message)
-                yield {"response": str(response)}
+                yield {"response": str(await _ask(agent, message))}
             yield {"done": True}
 
         async def _iter_chunks(iter_stream: Any, message: str):
@@ -585,7 +618,7 @@ class AgentOS:
                     async for frame in frames:
                         yield f"data: {json.dumps(frame)}\n\n"
                 except Exception as e:
-                    yield f"data: {json.dumps({'error': str(e)})}\n\n"
+                    yield f"data: {json.dumps({'error': _failure_text('chat turn', e)})}\n\n"
                 finally:
                     await frames.aclose()
 
@@ -627,7 +660,7 @@ class AgentOS:
                         async for frame in frames:
                             await ws.send_json(frame)
                     except Exception as e:
-                        await ws.send_json({"error": str(e)})
+                        await ws.send_json({"error": _failure_text("chat turn", e)})
                     finally:
                         # Close now (not at GC) so a gone client stops the worker.
                         await frames.aclose()
@@ -718,8 +751,11 @@ class AgentOS:
                 stacklevel=2,
             )
 
+        from praisonai_code.cli.features._approval_bridge import mark_served_to_others
+
+        mark_served_to_others()
         uvicorn.run(
-            app,
+            app if self._app_token else _local_requests_only(app, resolved_host, self.config.cors_origins),
             host=resolved_host,
             port=resolved_port,
             log_level=self.config.log_level,

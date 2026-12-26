@@ -4,25 +4,12 @@ GCP provider for cloud deployment (Cloud Run).
 import subprocess
 import json
 from typing import Dict, Any
-from .base import BaseProvider
+
+import yaml
+
+from .base import BaseProvider, private_files
 from ..models import DeployResult, DeployStatus, DestroyResult, ServiceState
 from ..doctor import DoctorReport, DoctorCheckResult, check_gcp_cli
-
-
-
-def _env_vars_arg(env_vars: dict) -> str:
-    """``--set-env-vars`` value that keeps each value whole.
-
-    gcloud splits on ``,``, so a value with a comma would add a variable. Then
-    switch to gcloud's ``^DELIM^`` form with a delimiter no pair contains.
-    """
-    pairs = [f"{k}={v}" for k, v in env_vars.items()]
-    if not any("," in p for p in pairs):
-        return ",".join(pairs)
-    delim = next((d for d in "@|;#~" if not any(d in p for p in pairs)), None)
-    if delim is None:
-        raise ValueError("env_vars values use every --set-env-vars delimiter; set them another way")
-    return f"^{delim}^" + delim.join(pairs)
 
 
 class GCPProvider(BaseProvider):
@@ -132,16 +119,18 @@ class GCPProvider(BaseProvider):
                 '--allow-unauthenticated'
             ]
             
-            # Add environment variables
-            if self.config.env_vars:
-                cmd.extend(['--set-env-vars', _env_vars_arg(self.config.env_vars)])
-            
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=180
-            )
+            # Environment variables: every value quoted, so all stay strings.
+            env_yaml = yaml.safe_dump(self.config.env_vars or {}, default_style='"')
+            with private_files(env_yaml) as (env_file,):
+                if self.config.env_vars:
+                    cmd.extend(['--env-vars-file', env_file])
+                
+                result = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=180
+                )
             
             if result.returncode == 0:
                 # Extract URL from output

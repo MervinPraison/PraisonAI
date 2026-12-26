@@ -39,6 +39,24 @@ def _default_chroma_path() -> str:
         return str(os.path.join(os.getcwd(), ".praisonai", "knowledge", "chroma"))
 
 
+def _default_sqlite_path() -> str:
+    """Absolute default database file for the SQLite knowledge store.
+
+    Earlier versions wrote ``knowledge.db`` to the current folder. Such a file
+    stays in use until the project has one under ``.praisonai/knowledge``.
+    """
+    from ...paths import get_project_knowledge_dir
+
+    path = get_project_knowledge_dir() / "knowledge.db"
+    if path.is_file():
+        return str(path)
+    legacy = os.path.abspath("knowledge.db")
+    if os.path.isfile(legacy):
+        return legacy
+    path.parent.mkdir(parents=True, exist_ok=True)  # sqlite3 does not create folders
+    return str(path)
+
+
 def create_mem0_knowledge_adapter(**kwargs) -> KnowledgeStoreProtocol:
     """
     Factory function to create Mem0 knowledge adapter.
@@ -511,7 +529,9 @@ class SQLiteKnowledgeAdapter:
         configured_path = None
         if vector_store.get("provider") == "sqlite":
             configured_path = (vector_store.get("config") or {}).get("db_path")
-        self.db_path = kwargs.get("db_path", configured_path or "knowledge.db")
+        self.db_path = kwargs.get("db_path")
+        if self.db_path is None:
+            self.db_path = configured_path or _default_sqlite_path()
         self._local = threading.local()
         self._lock = threading.Lock()
         
@@ -674,7 +694,7 @@ class SQLiteKnowledgeAdapter:
         conn = self._get_conn()
         
         # Build query with filters
-        sql = "SELECT id, content, metadata FROM knowledge WHERE 1=1"
+        sql = "SELECT id, content, metadata, user_id, agent_id, run_id FROM knowledge WHERE 1=1"
         params = []
         
         if user_id:
@@ -696,6 +716,8 @@ class SQLiteKnowledgeAdapter:
         items = []
         for row in rows:
             metadata = json.loads(row[2] or "{}")
+            owner = zip(("user_id", "agent_id", "run_id"), row[3:])
+            metadata.update({key: value for key, value in owner if value})  # as Chroma does
             items.append(SearchResultItem(
                 id=row[0],
                 text=row[1],

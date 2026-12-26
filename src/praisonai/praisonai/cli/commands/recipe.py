@@ -210,6 +210,7 @@ def recipe_info(
     from rich.panel import Panel
     from rich.syntax import Syntax
     import yaml
+    from praisonaiagents.utils.text_file import open_text, read_text
     
     console = Console()
     
@@ -253,7 +254,7 @@ def recipe_info(
     # Load agents.yaml
     yaml_path = recipe_path / "agents.yaml"
     try:
-        with open(yaml_path) as f:
+        with open_text(yaml_path) as f:
             config = yaml.safe_load(f)
     except Exception as e:
         console.print(f"[red]❌ Error loading recipe: {e}[/red]")
@@ -333,9 +334,7 @@ def recipe_info(
     # Full YAML if verbose
     if verbose:
         console.print("\n[bold]Full YAML:[/bold]")
-        with open(yaml_path) as f:
-            yaml_content = f.read()
-        syntax = Syntax(yaml_content, "yaml", theme="monokai", line_numbers=True)
+        syntax = Syntax(read_text(yaml_path), "yaml", theme="monokai", line_numbers=True)
         console.print(syntax)
     
     # Path

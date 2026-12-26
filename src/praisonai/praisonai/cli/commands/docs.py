@@ -436,8 +436,8 @@ def docs_stats(
         praisonai docs stats
         praisonai docs stats --group models --group tools
     """
-    from collections import Counter
     from praisonai.suite_runner import DocsSource
+    from praisonai.suite_runner.summary import print_stats
     
     docs = docs_path or _get_default_docs_path()
     
@@ -455,38 +455,7 @@ def docs_stats(
     
     items = source.discover()
     
-    # Calculate stats
-    group_counts = Counter(item.group for item in items)
-    runnable_by_group = Counter(item.group for item in items if item.runnable)
-    
-    # Agent-centric stats
-    agent_count = sum(1 for item in items if item.uses_agent)
-    agents_count = sum(1 for item in items if item.uses_agents)
-    workflow_count = sum(1 for item in items if item.uses_workflow)
-    
-    agent_by_group = Counter(item.group for item in items if item.uses_agent)
-    agents_by_group = Counter(item.group for item in items if item.uses_agents)
-    workflow_by_group = Counter(item.group for item in items if item.uses_workflow)
-    
-    typer.echo("\n📊 Documentation Code Block Statistics")
-    typer.echo(f"Path: {docs}")
-    typer.echo("=" * 80)
-    
-    typer.echo(f"\n{'Group':<20} {'Total':>8} {'Runnable':>10} {'Agent':>8} {'Agents':>8} {'Workflow':>10}")
-    typer.echo("-" * 80)
-    
-    for g in sorted(group_counts.keys()):
-        typer.echo(
-            f"{g:<20} {group_counts[g]:>8} {runnable_by_group[g]:>10} "
-            f"{agent_by_group[g]:>8} {agents_by_group[g]:>8} {workflow_by_group[g]:>10}"
-        )
-    
-    typer.echo("-" * 80)
-    typer.echo(
-        f"{'TOTAL':<20} {len(items):>8} {sum(1 for i in items if i.runnable):>10} "
-        f"{agent_count:>8} {agents_count:>8} {workflow_count:>10}"
-    )
-    typer.echo()
+    print_stats("Documentation Code Block Statistics", docs, items)
 
 
 @app.command("run-all")
@@ -538,9 +507,8 @@ def docs_run_all(
         praisonai docs run-all --sequential
         praisonai docs run-all --workers 8 --timeout 120
     """
-    import json
-    from concurrent.futures import ThreadPoolExecutor, as_completed
-    from praisonai.suite_runner import DocsSource, SuiteExecutor, RunResult
+    from praisonai.suite_runner import DocsSource
+    from praisonai.suite_runner.run_all import run_all_groups
     
     docs = docs_path or _get_default_docs_path()
     output_dir = report_dir or _get_default_report_dir()
@@ -549,280 +517,11 @@ def docs_run_all(
         typer.echo(f"❌ Docs path not found: {docs}")
         raise typer.Exit(2)
     
-    # Get all groups
-    source = DocsSource(root=docs)
-    all_groups = sorted(source.get_groups())
-    
-    if ci:
-        print(f"Found {len(all_groups)} groups to process")
-        print(f"Mode: {'parallel' if parallel else 'sequential'}")
-        print(f"Workers: {max_workers}")
-        print(f"Timeout: {timeout}s")
-        print("=" * 60)
-    else:
-        typer.echo(f"Found {len(all_groups)} groups to process")
-        typer.echo(f"Mode: {'parallel' if parallel else 'sequential'}")
-        typer.echo("=" * 60)
-    
-    # Track overall results
-    overall_results = {
-        'passed': 0, 'failed': 0, 'skipped': 0,
-        'timeout': 0, 'not_run': 0, 'total': 0, 'xfail': 0,
-    }
-    group_summaries = []
-    
-    def run_group(group_name: str) -> dict:
-        """Run a single group and return summary."""
-        group_source = DocsSource(root=docs, groups=[group_name])
-        items = group_source.discover()
-        
-        if not items:
-            return {
-                'group': group_name,
-                'total': 0, 'passed': 0, 'failed': 0,
-                'skipped': 0, 'timeout': 0, 'not_run': 0, 'xfail': 0,
-            }
-        
-        group_report_dir = output_dir / group_name
-        group_report_dir.mkdir(parents=True, exist_ok=True)
-        
-        executor = SuiteExecutor(
-            suite='docs',
-            source_path=docs,
-            report_dir=group_report_dir,
-            timeout=timeout,
-            stream_output=False,
-            generate_json=True,
-            generate_md=True,
-            generate_csv=True,
-            groups=[group_name],
-        )
-        
-        report = executor.run(items=items)
-        totals = report.totals
-        
-        return {
-            'group': group_name,
-            **totals,
-        }
-    
-    if parallel and len(all_groups) > 1:
-        # Parallel execution using ThreadPoolExecutor (ProcessPoolExecutor cannot pickle nested functions)
-        with ThreadPoolExecutor(max_workers=min(max_workers, len(all_groups))) as pool:
-            futures = {pool.submit(run_group, g): g for g in all_groups}
-            
-            for future in as_completed(futures):
-                group_name = futures[future]
-                try:
-                    summary = future.result()
-                    group_summaries.append(summary)
-                    
-                    # Update overall
-                    for key in overall_results:
-                        if key in summary:
-                            overall_results[key] += summary[key]
-                    
-                    if not quiet:
-                        if ci:
-                            print(
-                                f"PASS {group_name}: "
-                                f"PASS:{summary.get('passed', 0)} FAIL:{summary.get('failed', 0)} "
-                                f"SKIP:{summary.get('skipped', 0)} TIMEOUT:{summary.get('timeout', 0)} XFAIL:{summary.get('xfail', 0)}"
-                            )
-                        else:
-                            typer.echo(
-                                f"✅ {group_name}: "
-                                f"✅{summary.get('passed', 0)} ❌{summary.get('failed', 0)} "
-                                f"⏭️{summary.get('skipped', 0)} ⏱️{summary.get('timeout', 0)} ⚠️{summary.get('xfail', 0)}"
-                            )
-                except Exception as e:
-                    if ci:
-                        print(f"FAIL {group_name}: Error - {e}")
-                    else:
-                        typer.echo(f"❌ {group_name}: Error - {e}")
-    else:
-        # Sequential execution with real-time output
-        for group_name in all_groups:
-            if not quiet:
-                typer.echo(f"\n{'='*60}")
-                typer.echo(f"GROUP: {group_name}")
-                typer.echo(f"{'='*60}")
-            
-            group_source = DocsSource(root=docs, groups=[group_name])
-            items = group_source.discover()
-            
-            if not items:
-                if not quiet:
-                    typer.echo("  No items found, skipping")
-                group_summaries.append({
-                    'group': group_name,
-                    'total': 0, 'passed': 0, 'failed': 0,
-                    'skipped': 0, 'timeout': 0, 'not_run': 0,
-                })
-                continue
-            
-            group_report_dir = output_dir / group_name
-            group_report_dir.mkdir(parents=True, exist_ok=True)
-            
-            executor = SuiteExecutor(
-                suite='docs',
-                source_path=docs,
-                report_dir=group_report_dir,
-                timeout=timeout,
-                stream_output=False,
-                generate_json=True,
-                generate_md=True,
-                generate_csv=True,
-                groups=[group_name],
-            )
-            
-            icons = {'passed': '✅', 'failed': '❌', 'skipped': '⏭️', 'timeout': '⏱️', 'not_run': '📝'}
-            
-            def on_start(item, idx, total):
-                if not quiet:
-                    typer.echo(f"  [{idx}/{total}] {item.display_name} ", nl=False)
-            
-            def on_end(result: RunResult, idx, total):
-                if not quiet:
-                    icon = icons.get(result.status, '❓')
-                    typer.echo(f"{icon}")
-            
-            report = executor.run(items=items, on_item_start=on_start, on_item_end=on_end)
-            totals = report.totals
-            
-            group_summaries.append({'group': group_name, **totals})
-            
-            for key in overall_results:
-                if key in totals:
-                    overall_results[key] += totals[key]
-            
-            if not quiet:
-                typer.echo(
-                    f"\n  Summary: ✅{totals['passed']} ❌{totals['failed']} "
-                    f"⏭️{totals['skipped']} ⏱️{totals['timeout']} 📝{totals['not_run']}"
-                )
-    
-    # Final report
-    if ci:
-        print("")
-        print("=" * 80)
-        print("FINAL REPORT - ALL GROUPS")
-        print("=" * 80)
-        print(f"{'Group':<20} {'Total':>8} {'Passed':>8} {'Failed':>8} {'Skip':>8} {'Timeout':>8} {'XFail':>8}")
-        print("-" * 80)
-        for gs in sorted(group_summaries, key=lambda x: x['group']):
-            print(
-                f"{gs['group']:<20} {gs.get('total', 0):>8} {gs.get('passed', 0):>8} {gs.get('failed', 0):>8} "
-                f"{gs.get('skipped', 0):>8} {gs.get('timeout', 0):>8} {gs.get('xfail', 0):>8}"
-            )
-        print("-" * 80)
-        print(
-            f"{'TOTAL':<20} {overall_results.get('total', 0):>8} {overall_results.get('passed', 0):>8} "
-            f"{overall_results.get('failed', 0):>8} {overall_results.get('skipped', 0):>8} "
-            f"{overall_results.get('timeout', 0):>8} {overall_results.get('xfail', 0):>8}"
-        )
-    else:
-        typer.echo("\n" + "=" * 80)
-        typer.echo("FINAL REPORT - ALL GROUPS")
-        typer.echo("=" * 80)
-        typer.echo(f"\n{'Group':<20} {'Total':>8} {'Passed':>8} {'Failed':>8} {'Skip':>8} {'Timeout':>8} {'XFail':>8}")
-        typer.echo("-" * 80)
-        for gs in sorted(group_summaries, key=lambda x: x['group']):
-            typer.echo(
-                f"{gs['group']:<20} {gs.get('total', 0):>8} {gs.get('passed', 0):>8} {gs.get('failed', 0):>8} "
-                f"{gs.get('skipped', 0):>8} {gs.get('timeout', 0):>8} {gs.get('xfail', 0):>8}"
-            )
-        typer.echo("-" * 80)
-        typer.echo(
-            f"{'TOTAL':<20} {overall_results.get('total', 0):>8} {overall_results.get('passed', 0):>8} "
-            f"{overall_results.get('failed', 0):>8} {overall_results.get('skipped', 0):>8} "
-            f"{overall_results.get('timeout', 0):>8} {overall_results.get('xfail', 0):>8}"
-        )
-    
-    # Save final summary
-    output_dir.mkdir(parents=True, exist_ok=True)
-    summary_path = output_dir / 'final_summary.json'
-    with open(summary_path, 'w') as f:
-        json.dump({
-            'timestamp': datetime.now().isoformat(),
-            'overall': overall_results,
-            'groups': group_summaries,
-        }, f, indent=2)
-    
-    # Generate consolidated reports (report.md, report.csv, report.json at root level)
-    from praisonai.suite_runner import RunReport, RunResult, SuiteReporter
-    
-    all_results = []
-    for group_name in all_groups:
-        group_report_path = output_dir / group_name / 'report.json'
-        if group_report_path.exists():
-            try:
-                with open(group_report_path, 'r') as f:
-                    group_data = json.load(f)
-                
-                # Parse results from group report
-                for r in group_data.get('results', []):
-                    result = RunResult(
-                        item_id=r.get('item_id', ''),
-                        suite=r.get('suite', 'docs'),
-                        group=r.get('group', group_name),
-                        source_path=Path(r.get('source_path', '')),
-                        status=r.get('status', 'not_run'),
-                        exit_code=r.get('exit_code'),
-                        duration_seconds=r.get('duration_seconds'),
-                        start_time=r.get('start_time'),
-                        end_time=r.get('end_time'),
-                        error_message=r.get('error_message'),
-                        error_type=r.get('error_type'),
-                        skip_reason=r.get('skip_reason'),
-                        runnable_decision=r.get('runnable_decision'),
-                        code_hash=r.get('code_hash'),
-                        block_index=r.get('block_index'),
-                        line_start=r.get('line_start'),
-                        line_end=r.get('line_end'),
-                        language=r.get('language'),
-                    )
-                    all_results.append(result)
-            except (json.JSONDecodeError, KeyError) as e:
-                if not quiet:
-                    if ci:
-                        print(f"Warning: Could not parse {group_report_path}: {e}")
-                    else:
-                        typer.echo(f"⚠️ Could not parse {group_report_path}: {e}")
-    
-    # Create consolidated report
-    if all_results:
-        consolidated_report = RunReport(
-            results=all_results,
-            suite='docs',
-            source_path=docs,
-            groups_run=all_groups,
-        )
-        
-        # Generate consolidated reports at root level
-        reporter = SuiteReporter(output_dir)
-        reporter.generate_all(consolidated_report)
-        
-        if ci:
-            print(f"Consolidated report.json: {output_dir / 'report.json'}")
-            print(f"Consolidated report.md: {output_dir / 'report.md'}")
-            print(f"Consolidated report.csv: {output_dir / 'report.csv'}")
-        else:
-            typer.echo(f"📄 Consolidated report.json: {output_dir / 'report.json'}")
-            typer.echo(f"📄 Consolidated report.md: {output_dir / 'report.md'}")
-            typer.echo(f"📄 Consolidated report.csv: {output_dir / 'report.csv'}")
-    
-    if ci:
-        print(f"Final summary: {summary_path}")
-        print(f"Group reports: {output_dir}")
-    else:
-        typer.echo(f"\n📁 Final summary saved to: {summary_path}")
-        typer.echo(f"📁 Individual group reports in: {output_dir}")
-    
-    # Exit code
-    if overall_results['failed'] > 0 or overall_results['timeout'] > 0:
-        raise typer.Exit(1)
-    raise typer.Exit(0)
+    run_all_groups(
+        "docs", DocsSource, docs, output_dir,
+        timeout=timeout, parallel=parallel, max_workers=max_workers, quiet=quiet, ci=ci,
+        combined_report=True,
+    )
 
 
 @app.command("generate")

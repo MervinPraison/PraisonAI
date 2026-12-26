@@ -15,11 +15,13 @@ Example:
 """
 
 import os
+import re
 from praisonaiagents._logging import get_logger
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Type, TYPE_CHECKING
 
-from .grader import BaseLLMGrader, _extract_score_reasoning, _normalize_litellm_params
+from .base import agent_output
+from .grader import BaseLLMGrader, _extract_score_reasoning
 from .results import JudgeResult
 from ..llm.model_providers import DEFAULT_MODEL
 
@@ -54,6 +56,17 @@ class JudgeConfig:
         if self.model is None:
             self.model = os.getenv("OPENAI_MODEL_NAME", DEFAULT_MODEL)
 
+
+# The only reply that _parse_judge_response can read a score from.
+_RESPONSE_FORMAT = """Respond in this EXACT format:
+SCORE: [number 1-10]
+REASONING: [brief explanation]
+SUGGESTIONS:
+- [improvement suggestion 1]
+- [improvement suggestion 2]
+"""
+
+
 @dataclass
 class JudgeCriteriaConfig:
     """
@@ -69,8 +82,10 @@ class JudgeCriteriaConfig:
     Attributes:
         name: Name of the criteria configuration
         description: Description of what is being evaluated
-        prompt_template: Custom prompt template with {output} placeholder
-        scoring_dimensions: List of dimensions to score (e.g., ["efficiency", "safety"])
+        prompt_template: Custom prompt template with {output} placeholder. The reply
+            format is added unless the template asks for a "SCORE:" line itself.
+        scoring_dimensions: Dimensions to score (e.g., ["efficiency", "safety"]),
+            named in the prompt together with the added reply format
         threshold: Score threshold for passing (default: 7.0)
     
     Example:
@@ -132,13 +147,7 @@ Scoring Guidelines:
 - 2-3: Mostly incorrect but shows some understanding
 - 1: Completely wrong or irrelevant
 
-Respond in this EXACT format:
-SCORE: [number 1-10]
-REASONING: [brief explanation]
-SUGGESTIONS:
-- [improvement suggestion 1]
-- [improvement suggestion 2]
-"""
+""" + _RESPONSE_FORMAT
     
     # Default prompt for criteria evaluation
     CRITERIA_PROMPT = """You are an expert evaluator. Evaluate the output against the given criteria.
@@ -156,13 +165,7 @@ Score the output from 1-10 based on how well it meets the criteria.
 - 2-3: Barely meets criteria
 - 1: Does not meet criteria at all
 
-Respond in this EXACT format:
-SCORE: [number 1-10]
-REASONING: [brief explanation]
-SUGGESTIONS:
-- [improvement suggestion 1]
-- [improvement suggestion 2]
-"""
+""" + _RESPONSE_FORMAT
     
     def __init__(
         self,
@@ -245,12 +248,18 @@ SUGGESTIONS:
             # Domain-agnostic mode: use custom prompt template
             template = self.criteria_config.prompt_template
             # Support common placeholders
-            return template.format(
+            prompt = template.format(
                 output=output,
                 input=input_text or "Not provided",
                 input_text=input_text or "Not provided",
                 expected=expected or "Not specified",
             )
+            if re.search(r"\bscore\W*:[ \t]*\S", template, re.IGNORECASE):
+                return prompt
+            dimensions = ", ".join(self.criteria_config.scoring_dimensions or [])
+            if dimensions:
+                prompt += f"\n\nScore these dimensions together: {dimensions}"
+            return f"{prompt}\n\n{_RESPONSE_FORMAT}"
         
         # Use instance criteria if not provided
         effective_criteria = criteria or self.criteria
@@ -318,6 +327,23 @@ SUGGESTIONS:
             suggestions=suggestions,
         )
     
+    @staticmethod
+    def _failure(
+        reasoning: str,
+        output: str,
+        expected: Optional[str],
+        criteria: Optional[str],
+    ) -> JudgeResult:
+        """Build the result for an output that could not be judged."""
+        return JudgeResult(
+            score=0.0,
+            passed=False,
+            reasoning=reasoning,
+            output=output,
+            expected=expected,
+            criteria=criteria,
+        )
+    
     def run(
         self,
         output: str = "",
@@ -355,14 +381,7 @@ SUGGESTIONS:
             output = self._get_agents_output(agents, input)
         
         if not output:
-            return JudgeResult(
-                score=0.0,
-                passed=False,
-                reasoning="No output provided to judge",
-                output="",
-                expected=expected,
-                criteria=criteria,
-            )
+            return self._failure("No output provided to judge", "", expected, criteria)
         
         litellm = self._get_litellm()
         
@@ -370,12 +389,7 @@ SUGGESTIONS:
         
         try:
             response = litellm.completion(
-                **_normalize_litellm_params({
-                    "model": self.model,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "temperature": self.temperature,
-                    "max_tokens": self.max_tokens,
-                })
+                **self._completion_params([{"role": "user", "content": prompt}])
             )
             
             response_text = response.choices[0].message.content or ""
@@ -388,14 +402,7 @@ SUGGESTIONS:
             
         except Exception as e:
             logger.warning(f"Judge evaluation failed: {e}")
-            return JudgeResult(
-                score=0.0,
-                passed=False,
-                reasoning=f"Evaluation error: {str(e)}",
-                output=output,
-                expected=expected,
-                criteria=criteria,
-            )
+            return self._failure(f"Evaluation error: {str(e)}", output, expected, criteria)
     
     async def run_async(
         self,
@@ -434,14 +441,7 @@ SUGGESTIONS:
             output = await self._get_agents_output_async(agents, input)
         
         if not output:
-            return JudgeResult(
-                score=0.0,
-                passed=False,
-                reasoning="No output provided to judge",
-                output="",
-                expected=expected,
-                criteria=criteria,
-            )
+            return self._failure("No output provided to judge", "", expected, criteria)
         
         litellm = self._get_litellm()
         
@@ -449,12 +449,7 @@ SUGGESTIONS:
         
         try:
             response = await litellm.acompletion(
-                **_normalize_litellm_params({
-                    "model": self.model,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "temperature": self.temperature,
-                    "max_tokens": self.max_tokens,
-                })
+                **self._completion_params([{"role": "user", "content": prompt}])
             )
             
             response_text = response.choices[0].message.content or ""
@@ -467,26 +462,11 @@ SUGGESTIONS:
             
         except Exception as e:
             logger.warning(f"Async judge evaluation failed: {e}")
-            return JudgeResult(
-                score=0.0,
-                passed=False,
-                reasoning=f"Evaluation error: {str(e)}",
-                output=output,
-                expected=expected,
-                criteria=criteria,
-            )
+            return self._failure(f"Evaluation error: {str(e)}", output, expected, criteria)
     
     def _get_agent_output(self, agent: "Agent", input_text: str) -> str:
         """Get output from an Agent."""
-        if hasattr(agent, 'chat'):
-            return str(agent.chat(input_text))
-        elif hasattr(agent, 'start'):
-            result = agent.start(input_text)
-            if hasattr(result, 'raw'):
-                return str(result.raw)
-            return str(result)
-        else:
-            raise ValueError("Agent must have 'chat' or 'start' method")
+        return agent_output(agent, input_text)
     
     async def _get_agent_output_async(self, agent: "Agent", input_text: str) -> str:
         """Get output from an Agent asynchronously."""

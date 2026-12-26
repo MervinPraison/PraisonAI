@@ -6,6 +6,7 @@ gate, agent construction or any LLM call.
 """
 
 import json
+import os
 import types
 
 import pytest
@@ -143,3 +144,17 @@ def test_preview_rejects_unsupported_modes_before_dispatch(env, monkeypatch, tmp
     result = CliRunner().invoke(run_cmd.app, ["--dry-run", *options])
     assert result.exit_code == 2
     assert "direct prompt" in result.output
+
+
+def test_preview_shows_the_model_of_a_project_env_file(env, monkeypatch, tmp_path):
+    from praisonai_code.cli.legacy import env_security
+
+    for name in ("praisonai_code.cli.configuration.resolver.resolve_config", f"{run_cmd.__name__}.resolve_config"):
+        monkeypatch.setattr(name, lambda *a, **k: _config(model=os.environ.get("PRAISONAI_MODEL")))
+    (tmp_path / ".env").write_text("PRAISONAI_MODEL=gpt-4.1-nano\n")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_MODEL", "x")  # restored after the test
+    monkeypatch.delenv("PRAISONAI_MODEL")
+    monkeypatch.setattr(env_security, "_env_loaded", False)
+    result = CliRunner().invoke(run_cmd.app, ["--dry-run", "-o", "json", "do it"])
+    assert json.loads(result.output)["model"]["value"] == "gpt-4.1-nano", result.output

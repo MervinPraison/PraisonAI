@@ -72,6 +72,26 @@ def isolated_config_env(monkeypatch):
 
 
 @pytest.fixture
+def project(tmp_path, monkeypatch):
+    """Isolated project dir + sessions home under the test sandbox."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / ".praison_home"))
+    import praisonaiagents.paths as _paths
+
+    sessions_dir = tmp_path / "sessions"
+
+    def _fake_get_sessions_dir():
+        sessions_dir.mkdir(parents=True, exist_ok=True)
+        return sessions_dir
+
+    monkeypatch.setattr(_paths, "get_sessions_dir", _fake_get_sessions_dir)
+    monkeypatch.setattr(
+        "praisonaiagents.session.store.get_sessions_dir", _fake_get_sessions_dir
+    )
+    return tmp_path
+
+
+@pytest.fixture
 def no_memory_models(monkeypatch):
     """Fail the memory layer's own model calls at once.
 
@@ -104,3 +124,23 @@ def _keep_registered_secrets_per_test():
     before = set(registry())
     yield
     registry().intersection_update(before)
+
+
+@pytest.fixture
+def litellm_cut():
+    """``litellm_cut(agent, reason)``: a turn of a fake ``agent`` as the LiteLLM route ends a cut one.
+
+    It replies with a notice and records it, where the OpenAI-native route raises.
+    """
+    from types import SimpleNamespace
+
+    from praisonaiagents.agent import chat_mixin
+    from praisonaiagents.agent.tool_execution import _active_turn_cancel
+
+    def cut(agent, reason):
+        turn = chat_mixin._enter_turn(agent, SimpleNamespace(timed_out=reason == "timeout"))
+        notice = _active_turn_cancel.get()[2]["notice"] = f"Task interrupted: {reason}"
+        chat_mixin._exit_turn(agent, turn)
+        return notice
+
+    return cut

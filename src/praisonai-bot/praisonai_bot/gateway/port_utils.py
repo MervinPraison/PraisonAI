@@ -6,7 +6,9 @@ Provides utilities to check if ports are in use and manage single-instance locks
 
 from __future__ import annotations
 
+import base64
 import os
+import re
 import socket
 import sys
 import time
@@ -146,6 +148,7 @@ class GatewayPIDLock:
             lock_name: Override the lock file name (used by the state lock)
         """
         self.lock_dir = lock_dir or Path.home() / ".praisonai"
+        self.ssl_cert = ""  # certificate file; set before ``acquire_lock`` to serve HTTPS
         # Make lock file specific to host and port to allow multiple instances
         safe_host = host.replace(":", "_").replace(".", "_")
         self.lock_file = self.lock_dir / (lock_name or f"gateway-{safe_host}-{port}.pid")
@@ -220,6 +223,11 @@ class GatewayPIDLock:
         create_time = _process_create_time(current_pid)
         create_time_line = "" if create_time is None else repr(create_time)
         lock_content = f"{current_pid}\n{host}\n{port}\n{int(time.time())}\n{create_time_line}\n"
+        if self.ssl_cert:
+            # The certificate itself: its file may be renewed while this process
+            # still serves the one it started with.
+            found = re.search(rb"-----BEGIN CERTIFICATE-----([^-]+)", Path(self.ssl_cert).read_bytes())
+            lock_content += (b"".join(found[1].split()).decode() if found else "?") + "\n"
         # Exclusive claim: write a private temp file, then hard-link it into
         # place. ``link`` fails if the lock already exists, so a racing claimant
         # can never overwrite a live holder (unlike rename/replace).
@@ -287,6 +295,7 @@ class GatewayPIDLock:
                 'port': port,
                 'timestamp': timestamp,
                 'create_time': create_time,
+                'ssl_cert': lines[5] if len(lines) >= 6 else "",
                 # Alive AND still the process we recorded: a recycled PID is not
                 # the original gateway even though the number is running.
                 'is_running': (self._is_process_running(pid)
@@ -350,6 +359,68 @@ def state_lock(state_dir: Optional[Path] = None, host: str = "127.0.0.1",
     """
     return GatewayPIDLock(lock_dir=state_dir or resolve_state_dir(), host=host,
                           port=port, lock_name="gateway.state.pid")
+
+
+def tls_files(config) -> Tuple[Optional[str], Optional[str]]:
+    """The certificate and key files the gateway serves HTTPS with, or two ``None``.
+
+    Raises ``ValueError`` when only one is set or the pair cannot be loaded.
+    """
+    cert, key = (os.path.abspath(os.path.expanduser(str(path))) if path else None
+                 for path in (getattr(config, "ssl_cert", None), getattr(config, "ssl_key", None)))
+    if not cert and not key:
+        return None, None
+    if not (cert and key):
+        raise ValueError(
+            "gateway: ssl_cert and ssl_key must both be set to serve HTTPS; "
+            f"{'ssl_key' if cert else 'ssl_cert'} is missing or empty.")
+    import ssl
+
+    try:
+        # The password callback keeps OpenSSL from prompting on the terminal.
+        ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(cert, key, password=lambda: "")
+    except (OSError, ValueError) as exc:
+        raise ValueError(
+            f"gateway: cannot serve HTTPS with ssl_cert {cert} and ssl_key {key}: {exc}") from exc
+    return cert, key
+
+
+def _on_this_machine(host: str) -> bool:
+    """Whether *host* is an address of this machine: only those can be bound."""
+    try:
+        family, *_, address = socket.getaddrinfo(host, 0, type=socket.SOCK_STREAM)[0]
+        with socket.socket(family, socket.SOCK_STREAM) as sock:
+            sock.bind(address)
+    except (OSError, UnicodeError):
+        return False
+    return True
+
+
+def local_endpoint(host: str, port: int) -> tuple:
+    """Scheme and extra ``urlopen`` arguments to reach the gateway running here on *port*.
+
+    A gateway that serves HTTPS keeps its certificate in its lock. The TLS
+    context trusts that one certificate, whatever host name it was issued for, so a
+    local request also works with a self-signed one.
+    """
+    cert = ""
+    if resolve_state_dir().is_dir():
+        for lock in (GatewayPIDLock(host=host, port=port), state_lock()):
+            info = lock.get_lock_info() or {}
+            if info.get("is_running") and info.get("port") == port:
+                cert = cert or info.get("ssl_cert", "")
+    if not cert or not _on_this_machine(host):
+        return "http", {}
+    import ssl
+
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
+    try:
+        context.load_verify_locations(cadata=base64.b64decode(cert))
+    except (OSError, ValueError):
+        pass  # not readable: the request then fails with a certificate error
+    return "https", {"context": context}
 
 
 def format_state_collision_error(state_dir: Path, lock_info: Optional[dict] = None) -> str:

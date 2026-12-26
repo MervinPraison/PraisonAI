@@ -11,37 +11,13 @@
  * toolset; the review cannot trigger another review; any failure is
  * swallowed so the main task is never broken.
  */
+import { Logger } from '../../utils/logger';
+import { throwIfCancelled, untilAborted } from '../cancelled';
+import { createAsyncStore, type AsyncStore } from '../run-scope';
+import { resolveSelfImprove as resolveOption } from './self-improve-option';
+import type { SelfImproveConfig as ReviewConfig, SelfImproveMode, SkillProposal, SkillReviewPolicy, SkillReviewTrajectory } from './self-improve-option';
 
-export type SelfImproveMode = 'inline' | 'background';
-
-/** What a review turn knows about the task (Python's `trajectory` dict). */
-export interface SkillReviewTrajectory {
-  prompt: string;
-  response: string;
-  toolsUsed: string[];
-}
-
-/** A skill the review turn proposed via `skill_manage`. */
-export interface SkillProposal {
-  action: 'create' | 'patch';
-  name: string;
-  description: string;
-  instructions: string;
-}
-
-/** Python `SkillReviewProtocol`. */
-export interface SkillReviewPolicy {
-  shouldReview(trajectory: SkillReviewTrajectory): boolean;
-  reviewPrompt(trajectory: SkillReviewTrajectory): string;
-  /** Called with each proposal the review turn makes (TypeScript-only hook). */
-  onProposal?(proposal: SkillProposal): void | Promise<void>;
-}
-
-export interface SelfImproveConfig {
-  enabled: boolean;
-  mode: SelfImproveMode;
-  policy: SkillReviewPolicy;
-}
+export type { SelfImproveMode, SkillProposal, SkillReviewPolicy, SkillReviewTrajectory } from './self-improve-option'; // for 1.13.0's deep imports
 
 /**
  * Python `DefaultSkillReviewPolicy`: review only when the session did real
@@ -103,39 +79,6 @@ export const SKILL_MANAGE_TOOL = {
   },
 } as const;
 
-function isPolicy(value: unknown): value is SkillReviewPolicy {
-  return (
-    typeof value === 'object' && value !== null &&
-    typeof (value as SkillReviewPolicy).shouldReview === 'function' &&
-    typeof (value as SkillReviewPolicy).reviewPrompt === 'function'
-  );
-}
-
-/**
- * Resolve the constructor option. `true`/`'inline'` review after the turn
- * before returning; `'background'` reviews without blocking the caller; a
- * policy object customises when/what to review. An unknown mode string
- * disables the feature (as Python does, with a warning).
- */
-export function resolveSelfImprove(
-  input: boolean | string | Record<string, unknown> | undefined | null,
-  warn: (message: string) => void = () => {}
-): SelfImproveConfig {
-  const disabled: SelfImproveConfig = { enabled: false, mode: 'inline', policy: new DefaultSkillReviewPolicy() };
-  if (input === undefined || input === null || input === false) return disabled;
-  if (input === true) return { enabled: true, mode: 'inline', policy: new DefaultSkillReviewPolicy() };
-  if (typeof input === 'string') {
-    const mode = input.trim().toLowerCase();
-    if (mode === 'inline' || mode === 'background') {
-      return { enabled: true, mode, policy: new DefaultSkillReviewPolicy() };
-    }
-    warn(`Unknown self_improve mode "${input}"; disabling self-improvement. Use 'inline', 'background', or a bool.`);
-    return disabled;
-  }
-  if (isPolicy(input)) return { enabled: true, mode: 'inline', policy: input };
-  throw new Error('selfImprove must be a boolean, "inline", "background", or an object with shouldReview()/reviewPrompt()');
-}
-
 /** Read a `skill_manage` tool call's arguments into a proposal (null for `skip`/invalid). */
 export function proposalFromToolArgs(args: Record<string, unknown>): SkillProposal | null {
   const action = args.action;
@@ -161,27 +104,24 @@ export interface RawSkillToolCall {
   args?: unknown;
 }
 
+type AskForSkill = (prompt: string, tool: typeof SKILL_MANAGE_TOOL, signal?: AbortSignal) => Promise<RawSkillToolCall[]>;
+
 /**
- * Run one review turn and return what it proposed (Python
- * `agent/skill_review.py` `SkillReviewMixin`).
- *
- * `askModel` performs the isolated call: it is given the review prompt and the
- * single tool the turn may use, and returns the tool calls the model made.
- * Keeping the transport outside means the Agent decides how to reach the
- * model and this stays testable without one.
+ * One review turn (Python `agent/skill_review.py` `SkillReviewMixin`): what it
+ * proposed, which its policy has been told.
  *
  * Nothing here throws: a review is bookkeeping, and it must never break the
  * task that produced it. Failures are reported through `onError`.
  */
-export async function runSkillReviewTurn(
-  config: SelfImproveConfig,
-  trajectory: SkillReviewTrajectory,
-  askModel: (prompt: string, tool: typeof SKILL_MANAGE_TOOL) => Promise<RawSkillToolCall[]>,
-  onError: (error: unknown) => void = () => {}
+async function reviewOnce(
+  agent: object, config: ReviewConfig, trajectory: SkillReviewTrajectory, ask: AskForSkill, onError: (error: unknown) => void,
+  signal?: AbortSignal,
 ): Promise<SkillProposal[]> {
-  if (!config.enabled || !config.policy.shouldReview(trajectory)) return [];
+  const policy: SkillReviewPolicy = config.policy ?? new DefaultSkillReviewPolicy();
   try {
-    const calls = await askModel(config.policy.reviewPrompt(trajectory), SKILL_MANAGE_TOOL);
+    if (!policy.shouldReview(trajectory)) return [];
+    throwIfCancelled(signal);
+    const calls = await untilAborted(ask(policy.reviewPrompt(trajectory), SKILL_MANAGE_TOOL, signal), signal);
     const proposals: SkillProposal[] = [];
     for (const call of calls ?? []) {
       const name = call.function?.name ?? call.toolName;
@@ -197,11 +137,66 @@ export async function runSkillReviewTurn(
       const proposal = proposalFromToolArgs(args);
       if (!proposal) continue;
       proposals.push(proposal);
-      await config.policy.onProposal?.(proposal);
+      if (policy.onProposal) await withinReview(agent, async () => policy.onProposal!(proposal));
     }
     return proposals;
   } catch (error) {
     onError(error);
     return [];
   }
+}
+
+/**
+ * The agents whose policy is busy with a proposal, as the runs that it starts see
+ * them. Those are not reviewed; a run that only happens at the same time is.
+ */
+let reviewed: AsyncStore<readonly object[]> | null | undefined;
+/** The same where the runtime cannot tell the two apart. */
+const reviewedNow = new Set<object>();
+
+async function withinReview(agent: object, work: () => Promise<void>): Promise<void> {
+  if (reviewed === undefined) reviewed = createAsyncStore();
+  if (reviewed) return reviewed.run([...(reviewed.getStore() ?? []), agent], work);
+  reviewedNow.add(agent);
+  try {
+    await work();
+  } finally {
+    reviewedNow.delete(agent);
+  }
+}
+
+/** Review a finished run: before its answer is given, unless `signal` aborts, or beside what comes next (`background`). */
+export async function reviewRun(
+  agent: { name: string },
+  config: ReviewConfig,
+  trajectory: SkillReviewTrajectory,
+  ask: AskForSkill,
+  done: (proposals: SkillProposal[]) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (reviewed ? reviewed.getStore()?.includes(agent) : reviewedNow.has(agent)) return;
+  const review = reviewOnce(agent, config, trajectory, ask, (error) => {
+    void Logger.debug(`Agent ${agent.name}: skill review failed`, error);
+  }, signal).then(done);
+  if (config.mode !== 'background') await review;
+}
+
+/** 1.13.0's type, for its deep imports. */
+export interface SelfImproveConfig {
+  enabled: boolean;
+  mode: SelfImproveMode;
+  policy: SkillReviewPolicy;
+}
+
+/** 1.13.0's `resolveSelfImprove`, for its deep imports: always an object, with a policy. */
+export function resolveSelfImprove(...option: Parameters<typeof resolveOption>): SelfImproveConfig {
+  const config = resolveOption(...option);
+  return { enabled: config !== undefined, mode: config?.mode ?? 'inline', policy: config?.policy ?? new DefaultSkillReviewPolicy() };
+}
+
+/** 1.13.0's `runSkillReviewTurn`, for its deep imports. */
+export async function runSkillReviewTurn(
+  config: SelfImproveConfig, trajectory: SkillReviewTrajectory, askModel: AskForSkill, onError: (error: unknown) => void = () => {},
+): Promise<SkillProposal[]> {
+  return config.enabled ? reviewOnce({}, config, trajectory, askModel, onError) : [];
 }

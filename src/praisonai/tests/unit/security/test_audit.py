@@ -102,6 +102,24 @@ class TestAuditLogHook:
         assert "status" in logged
         assert len(logged) == 55
 
+    def test_the_error_of_a_tool_is_redacted_like_its_output(self, tmp_path):
+        from praisonai.security.audit import AuditLogHook
+        from praisonaiagents.hooks import AfterToolInput
+
+        key = "sk-proj-" + "a1B2" * 10
+        log_path = tmp_path / "audit.jsonl"
+        hook = AuditLogHook(log_path=str(log_path))
+        for error in (f"401 for key {key}", "login failed password=fixture-private-value", None):
+            hook.create_after_tool_hook()(AfterToolInput(
+                session_id="s", cwd=str(tmp_path), event_name="after_tool", timestamp="0",
+                agent_name="a", tool_name="tool", tool_input={}, execution_time_ms=1.0, tool_error=error))
+        hook.close()
+
+        first, second, third = (json.loads(line)["error"] for line in log_path.read_text().splitlines())
+        assert key not in first and first.startswith("401 for key ")
+        assert "fixture-private-value" not in second and second.startswith("login failed password=")
+        assert third is None
+
     @pytest.mark.parametrize("encoded", [False, True])
     def test_audit_formats_custom_redactor_result(self, tmp_path, encoded):
         from praisonai.security.audit import AuditLogHook
@@ -243,3 +261,45 @@ def test_filtered_mapping_keys_preserve_entries_with_bounded_lookups():
     assert result["filtered_2"] == "also reserved"
     assert list(result.values())[2:] == list(range(100))
     assert records.lookups <= 4 * len(records)
+
+
+def _logged(tmp_path, **fields):
+    from praisonai.security.audit import AuditLogHook
+    from praisonaiagents.hooks import AfterToolInput
+
+    options = {name: fields.pop(name) for name in ("redactor", "sensitive_keys") if name in fields}
+    hook = AuditLogHook(str(tmp_path / "audit.jsonl"), **options)
+    hook.create_after_tool_hook()(AfterToolInput(**{
+        "session_id": "s", "cwd": "/tmp", "event_name": "after_tool", "timestamp": "0", "agent_name": "a",
+        "tool_name": "tool", "tool_input": {}, "tool_output": None, "execution_time_ms": 1.0, **fields}))
+    hook.close()
+    return json.loads((tmp_path / "audit.jsonl").read_text())
+
+
+ERROR = 'login failed: password=hunter2hunter {"tokens": ["tok-abcdef123456"]} for https://bob:pw12345678@db.example/x'
+
+
+def test_tool_error_is_redacted(tmp_path):
+    error = _logged(tmp_path, tool_error=ERROR)["error"]
+    assert error.startswith("login failed: password=") and "db.example/x" in error
+    assert not any(text in error for text in ("hunter2hunter", "tok-abcdef123456", "pw12345678"))
+
+
+def test_tool_error_without_a_secret_or_a_redactor_is_kept(tmp_path):
+    for fields in ({"tool_error": None}, {"tool_error": "file not found: a.py"}, {"tool_error": ERROR, "redactor": None}):
+        assert _logged(tmp_path, **fields)["error"] == fields["tool_error"]
+        (tmp_path / "audit.jsonl").unlink()
+
+
+def test_plural_names_are_redacted_in_the_tool_input(tmp_path):
+    held = {"tokens": ["a"], "passwords": {"x": "b"}, "api_keys": "c", "max_tokens": 5}
+    assert _logged(tmp_path, tool_input=held)["tool_input"] == {
+        "tokens": "***REDACTED***", "passwords": "***REDACTED***", "api_keys": "***REDACTED***", "max_tokens": 5}
+
+
+def test_a_number_of_tokens_is_kept(tmp_path):
+    held = {"tokens": 5, "usage": {"tokens": 1.5}, "password": 5}
+    assert _logged(tmp_path, tool_input=held)["tool_input"] == {
+        "tokens": 5, "usage": {"tokens": 1.5}, "password": "***REDACTED***"}
+    own = _logged(tmp_path / "own", tool_input={"tokens": 5}, sensitive_keys=frozenset({"tokens"}))
+    assert own["tool_input"] == {"tokens": "***REDACTED***"}

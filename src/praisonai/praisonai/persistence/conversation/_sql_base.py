@@ -13,6 +13,7 @@ from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import urlparse
 
 from .base import ConversationStore, ConversationSession, ConversationMessage, validate_identifier
+from ._rows import message_from_row, session_from_row
 
 logger = logging.getLogger(__name__)
 
@@ -136,10 +137,6 @@ class _SQLConversationStoreBase(ConversationStore):
             f"ON {self.messages_table}(created_at DESC)",
         ]
     
-    def _decode_json_value(self, value: Any) -> Any:
-        """Decode a JSON column: text, bytes (some drivers) or an already-decoded object."""
-        return json.loads(value) if isinstance(value, (str, bytes, bytearray)) else value
-
     # =========================================================================
     # Initialization
     # =========================================================================
@@ -299,16 +296,7 @@ class _SQLConversationStoreBase(ConversationStore):
         
         row = self._execute_with_retry(self._run_with_conn, fetch_session)
         if row:
-            return ConversationSession(
-                session_id=row['session_id'],
-                user_id=row['user_id'],
-                agent_id=row['agent_id'],
-                name=row['name'],
-                state=self._decode_json_value(row['state']),
-                metadata=self._decode_json_value(row['metadata']),
-                created_at=row['created_at'],
-                updated_at=row['updated_at']
-            )
+            return session_from_row(row)
         return None
     
     def update_session(self, session: ConversationSession) -> ConversationSession:
@@ -381,19 +369,7 @@ class _SQLConversationStoreBase(ConversationStore):
             return self._fetchall(conn, sql, tuple(params + [safe_limit, safe_offset]))
         
         rows = self._execute_with_retry(self._run_with_conn, fetch_sessions)
-        return [
-            ConversationSession(
-                session_id=row['session_id'],
-                user_id=row['user_id'],
-                agent_id=row['agent_id'],
-                name=row['name'],
-                state=self._decode_json_value(row['state']),
-                metadata=self._decode_json_value(row['metadata']),
-                created_at=row['created_at'],
-                updated_at=row['updated_at']
-            )
-            for row in rows
-        ]
+        return [session_from_row(row) for row in rows]
     
     # =========================================================================
     # Message Operations
@@ -462,19 +438,7 @@ class _SQLConversationStoreBase(ConversationStore):
             return self._fetchall(conn, sql, tuple(params))
         
         rows = self._execute_with_retry(self._run_with_conn, fetch_messages)
-        return [
-            ConversationMessage(
-                id=row['id'],
-                session_id=row['session_id'],
-                role=row['role'],
-                content=row['content'],
-                tool_calls=self._decode_json_value(row['tool_calls']),
-                tool_call_id=row['tool_call_id'],
-                metadata=self._decode_json_value(row['metadata']),
-                created_at=row['created_at']
-            )
-            for row in rows
-        ]
+        return [message_from_row(row) for row in rows]
     
     def delete_messages(self, session_id: str, message_ids: Optional[List[str]] = None) -> int:
         """Delete messages. If message_ids is None, delete all messages in session."""
@@ -496,3 +460,36 @@ class _SQLConversationStoreBase(ConversationStore):
         
         result = self._execute_with_retry(self._run_with_conn, delete_message_rows)
         return result if isinstance(result, int) else 0
+
+
+class _MySQLConversationStoreBase(_SQLConversationStoreBase):
+    """What the MySQL and SingleStore dialects share. Subclasses set ``_driver``, the database module."""
+
+    _json_type = "JSON"
+    _float_type = "DOUBLE"
+    _auto_touch_updated_at = False
+
+    # Indexes are declared inline in the CREATE TABLE DDL.
+    _session_indexes: List[str] = []
+    _message_indexes: List[str] = []
+
+    @property
+    def _transient_errors(self) -> tuple:
+        """Connection errors of the driver that should trigger retry."""
+        errors = []
+        for attr in ("OperationalError", "InterfaceError"):
+            err = getattr(self._driver, attr, None)
+            if isinstance(err, type) and issubclass(err, Exception):
+                errors.append(err)
+        return tuple(errors)
+
+    def _execute(self, conn: Any, sql: str, params: tuple = ()) -> Any:
+        """Execute SQL statement."""
+        cur = conn.cursor()
+        try:
+            cur.execute(sql, params)
+            if sql.strip().upper().startswith(("INSERT", "UPDATE", "DELETE")):
+                return cur.rowcount
+            return None
+        finally:
+            cur.close()

@@ -5,6 +5,7 @@ start and its end. No test measures time: the limit is applied when the child ha
 reported, and a child that is not ended runs for a minute.
 """
 
+import asyncio
 import os
 import select
 import shlex
@@ -15,7 +16,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from praisonai_code.cli.features import custom_definitions, shell_exec
+from praisonai_code.cli.features import action_orchestrator, custom_definitions, shell_exec
+from praisonai_code.cli_backends._process import running
 
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="POSIX process groups")
 
@@ -105,6 +107,19 @@ def test_shell_exec_reports_the_timeout_of_a_command_with_binary_output(child, w
     assert child.is_gone()
 
 
+@pytest.mark.parametrize("step", [{"run": "sh step.sh"}, {"python": "step.py"}, {"action": "own"}])
+def test_job_workflow_step_that_times_out_ends_its_children(child, when_up, tmp_path, monkeypatch, step):
+    from praisonai_code.cli.features.job_workflow import JobWorkflowExecutor
+    (tmp_path / "step.sh").write_text(child.command())
+    (tmp_path / "step.py").write_text(f"import subprocess; subprocess.run({child.command()!r}, shell=True)")
+    workflow = {"actions": {"own": {"run": "sh step.sh"}}, "steps": [{**step, "timeout": 1234}]}
+    monkeypatch.setenv("PRAISONAI_ALLOW_JOB_WORKFLOWS", "true")
+    when_up(interrupt=False)
+    result = JobWorkflowExecutor(workflow, str(tmp_path / "job.yaml")).run([])
+    assert not result["ok"] and "timed out" in result["results"][0]["error"]
+    assert child.is_gone()
+
+
 @pytest.mark.parametrize("interrupt", [False, True])
 def test_template_command_ends_its_children(child, monkeypatch, interrupt):
     def sleep(_seconds):
@@ -138,3 +153,64 @@ def test_only_the_shell_escape_keeps_the_terminal(monkeypatch):
     escape = custom_definitions.run_shell_escape(command)
     template = custom_definitions.TemplateInterpolator._run_shell_command(command, None)
     assert int(escape.output) == os.getsid(0) != int(template)
+
+
+@pytest.mark.parametrize("exit_code", [0, 3])
+def test_template_command_with_a_long_error_output_does_not_hang(exit_code):
+    code = f"import sys; sys.stderr.write('x' * 300_000 + 'why'); print('ok'); sys.exit({exit_code})"
+    command = f"{shlex.quote(sys.executable)} -c {shlex.quote(code)}"
+    run = custom_definitions.TemplateInterpolator._run_shell_command
+    if exit_code == 0:
+        assert run(command, None) == "ok"
+    else:
+        with pytest.raises(custom_definitions.ShellSubstitutionError, match="exited with 3: x+why$"):
+            run(command, None)
+
+
+def _plan_step(folder, script):
+    """Run ``script`` as a shell step of an approved plan."""
+    (folder / "step.sh").write_text(script)
+    runtime = SimpleNamespace(config=SimpleNamespace(workspace=str(folder)))
+    step = action_orchestrator.ActionStep(
+        id="s", action_type=action_orchestrator.ActionType.SHELL_COMMAND,
+        description="run", target="sh step.sh")
+    return action_orchestrator.ActionOrchestrator(runtime)._apply_step(step)
+
+
+@pytest.fixture(autouse=True)
+def _default_shell(monkeypatch):
+    monkeypatch.delenv(shell_exec.MODE_ENV_VAR, raising=False)
+
+
+def test_plan_step_timeout_ends_the_children(child, tmp_path, monkeypatch):
+    real = asyncio.wait_for
+
+    async def wait_for(awaitable, timeout):
+        assert timeout == 30
+        await asyncio.to_thread(child.is_up)
+        return await real(awaitable, 0.1)
+
+    monkeypatch.setattr(asyncio, "wait_for", wait_for)
+    with pytest.raises(subprocess.TimeoutExpired, match="timed out after 30 seconds"):
+        asyncio.run(_plan_step(tmp_path, child.command()))
+    assert child.is_gone()
+
+
+def test_plan_step_cancellation_ends_the_children(child, tmp_path):
+    async def cancel():
+        known = set(running)
+        task = asyncio.create_task(_plan_step(tmp_path, child.command()))
+        assert await asyncio.to_thread(child.is_up)
+        while not set(running) - known:  # asyncio may still be connecting the pipes
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(asyncio.wait_for(cancel(), 60))
+    assert child.is_gone()
+
+
+def test_plan_step_with_binary_output_does_not_fail(tmp_path):
+    result = asyncio.run(_plan_step(tmp_path, r"printf '\377\r\n'; exit 3"))
+    assert (result["stdout"], result["stderr"], result["returncode"]) == ("\ufffd\n", "", 3)

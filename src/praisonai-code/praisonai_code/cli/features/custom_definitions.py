@@ -21,6 +21,7 @@ Discovery order (later wins on name collision):
    imported ones on a name collision.
 """
 
+import contextlib
 import inspect
 import os
 import re
@@ -170,6 +171,13 @@ BUILTIN_PRESETS: Dict[str, Dict[str, Any]] = {
         ),
     },
 }
+
+
+def _permission_block(data: Dict[str, Any]) -> Any:
+    """Return the ``permission`` block of a definition, which other files call ``permissions``."""
+    if data.get("permissions") is not None:
+        raise ValueError("an agent definition takes its rules under 'permission', not 'permissions'")
+    return data.get("permission")
 
 
 def resolve_permission_config(
@@ -423,7 +431,7 @@ class CustomDefinitionsDiscovery:
                     goal=data.get("goal"),
                     instructions=data.get("instructions") or data.get("system_prompt"),
                     system_prompt=data.get("system_prompt") or data.get("instructions"),
-                    permission=data.get("permission"),
+                    permission=_permission_block(data),
                     mode=data.get("mode"),
                     source=source
                 )
@@ -441,7 +449,7 @@ class CustomDefinitionsDiscovery:
                     goal=frontmatter.get("goal"),
                     instructions=frontmatter.get("instructions") or body,
                     system_prompt=body or frontmatter.get("instructions"),
-                    permission=frontmatter.get("permission"),
+                    permission=_permission_block(frontmatter),
                     mode=frontmatter.get("mode"),
                     source=source
                 )
@@ -807,6 +815,8 @@ class TemplateInterpolator:
         ``keep_terminal`` is for a command that may ask the user for a password:
         it stays in this program's session, so only the shell itself is killed.
         """
+        from praisonaiagents.utils.process import ends_with_program
+
         try:
             process = subprocess.Popen(
                 command,
@@ -823,9 +833,13 @@ class TemplateInterpolator:
 
         deadline = time.monotonic() + SHELL_SUBSTITUTION_TIMEOUT
         collected = bytearray()
+        errors = bytearray()  # the end of stderr
         capped = ended = False
         assert process.stdout is not None
+        guard = contextlib.ExitStack()
         try:
+            if not keep_terminal:
+                guard.enter_context(ends_with_program(process))
             os.set_blocking(process.stdout.fileno(), False)
             os.set_blocking(process.stderr.fileno(), False)  # a child may keep it open
             while True:
@@ -834,6 +848,12 @@ class TemplateInterpolator:
                         f"Shell substitution timed out after "
                         f"{SHELL_SUBSTITUTION_TIMEOUT}s: {command!r}"
                     )
+
+                # Read stderr as well: the command stops once its pipe is full.
+                error_chunk = process.stderr.read(65536)
+                if error_chunk:
+                    errors.extend(error_chunk)
+                    del errors[:-SHELL_SUBSTITUTION_MAX_BYTES]
 
                 chunk = process.stdout.read(8192)
                 if chunk:
@@ -855,11 +875,12 @@ class TemplateInterpolator:
                         if len(collected) >= SHELL_SUBSTITUTION_MAX_BYTES:
                             capped = True
                     break
-                else:
+                elif not error_chunk:
                     time.sleep(0.01)
         finally:
             if not ended:  # timeout, cap or Ctrl-C
                 TemplateInterpolator._kill_process(process, tree=not keep_terminal)
+            guard.close()
             try:
                 process.stdout.close()
             except OSError:
@@ -868,14 +889,13 @@ class TemplateInterpolator:
         returncode = process.wait()
         if returncode != 0 and not capped:
             try:
-                stderr = (process.stderr.read() or b"").decode(
-                    "utf-8", errors="replace"
-                ).strip()
+                errors.extend(process.stderr.read(65536) or b"")
             except (OSError, AttributeError):
-                stderr = ""
+                pass
             finally:
                 if process.stderr is not None:
                     process.stderr.close()
+            stderr = errors[-SHELL_SUBSTITUTION_MAX_BYTES:].decode("utf-8", errors="replace").strip()
             raise ShellSubstitutionError(
                 f"Shell substitution {command!r} exited with "
                 f"{returncode}: {stderr}"
@@ -1122,6 +1142,7 @@ def list_delegatable_agents(
 
 def build_subagent_resolver(
     allow_list: Optional[List[str]] = None,
+    plan: bool = False,
 ) -> Tuple[Optional[Any], Dict[str, str]]:
     """Build a named-agent resolver for ``create_subagent_tool``.
 
@@ -1134,6 +1155,7 @@ def build_subagent_resolver(
     Args:
         allow_list: Optional explicit list of delegatable agent names. When
             omitted, agents marked ``mode: subagent`` are used.
+        plan: The run is in plan mode, so the agents it delegates to are too.
 
     Returns:
         A ``(resolver, descriptions)`` tuple. ``resolver`` is ``None`` when
@@ -1164,7 +1186,7 @@ def build_subagent_resolver(
         # restrictions instead of failing at construction.
         agent_config = dict(config)
         agent_permissions = agent_config.pop("permissions", None) or {}
-        if agent_permissions:
+        if agent_permissions or plan:
             from praisonai_code.cli.features._approval_bridge import (
                 resolve_approval_config,
             )
@@ -1174,9 +1196,10 @@ def build_subagent_resolver(
                 for action in agent_permissions.values()
             )
             agent_config["approval"] = resolve_approval_config(
-                "console",
+                "plan" if plan else "console",
                 non_interactive=not has_ask_rules,
                 permissions_config=agent_permissions,
+                ready_answers_only=True,
             )
 
         return Agent(**agent_config)

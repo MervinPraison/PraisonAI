@@ -1,5 +1,5 @@
 /**
- * The registry copies must match the block the app actually ships.
+ * The registry copy must match the block the app actually ships.
  *
  * frontend/src/settings-registry.js had drifted three whole sections behind
  * ui/index.html -- missing Data, About and Integrations, with a different
@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url';
 const TOOL = fileURLToPath(new URL('../../tools/sync-registry.mjs', import.meta.url));
 const HTML = fileURLToPath(new URL('../../ui/index.html', import.meta.url));
 
-test('the registry copies are in sync with ui/index.html', () => {
+test('the registry copy is in sync with ui/index.html', () => {
   execFileSync(process.execPath, [TOOL, '--check'], { stdio: 'pipe' });
 });
 

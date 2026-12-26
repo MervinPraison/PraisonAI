@@ -47,6 +47,9 @@ def test_sync_task_guardrail_exhausted_preserves_attempt_budget(max_retries, exp
     else:
         result = team.start()
         assert list(result["task_status"].values()) == ["failed"]
+        assert list(result["task_errors"]) == list(result["task_status"])
+        assert "rejected" in result["task_errors"][task.id]
+        assert "BAD-OUTPUT" not in result["task_errors"][task.id]
 
     assert task.status == "failed"
     assert len(model.requests) == expected_attempts
@@ -72,9 +75,65 @@ async def test_async_task_guardrail_exhausted_preserves_attempt_budget(max_retri
     else:
         result = await team.astart()
         assert list(result["task_status"].values()) == ["failed"]
+        assert list(result["task_errors"]) == list(result["task_status"])
+        assert "rejected" in result["task_errors"][task.id]
+        assert "BAD-OUTPUT" not in result["task_errors"][task.id]
 
     assert task.status == "failed"
     assert len(model.requests) == expected_attempts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["start", "astart"])
+async def test_task_that_passes_after_a_rejection_has_no_task_error(entry):
+    model = ScriptedModel(["bad", "good"])
+    agent = Agent(name="A", instructions="test", llm=model, output="silent")
+    task = Task(
+        description="produce output",
+        agent=agent,
+        max_retries=2,
+        async_execution=entry == "astart",
+        guardrail=lambda out: (True, out) if out.raw == "good" else (False, "rejected"),
+    )
+    team = AgentTeam(agents=[agent], tasks=[task], output="silent")
+
+    if entry == "astart":
+        result = await team.astart(return_dict=True)
+    else:
+        result = team.start(return_dict=True)
+
+    assert len(model.requests) == 2
+    assert result["task_status"] == {task.id: "completed"}
+    assert result["task_errors"] == {}
+    assert task._last_error is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["start", "astart"])
+async def test_guardrail_that_always_raises_is_named_in_task_errors(entry):
+    model = ScriptedModel(["one", "two"])
+    agent = Agent(name="A", instructions="test", llm=model, output="silent")
+    calls = []
+
+    def broken(output):
+        calls.append(output.raw)
+        raise ValueError(f"checker broke on call {len(calls)}")
+
+    task = Task(
+        description="produce output",
+        agent=agent,
+        max_retries=2,
+        async_execution=entry == "astart",
+        guardrail=broken,
+    )
+    team = AgentTeam(agents=[agent], tasks=[task], output="silent")
+
+    result = await team.astart() if entry == "astart" else team.start()
+
+    assert calls == ["one", "two"]
+    assert result["task_status"] == {task.id: "failed"}
+    # The reason is the one of the last attempt.
+    assert "checker broke on call 2" in result["task_errors"][task.id]
 
 
 def test_sync_passing_guardrail_str_preserves_and_reparses_structured_output():

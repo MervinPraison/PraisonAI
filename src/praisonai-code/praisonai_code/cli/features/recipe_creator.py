@@ -588,20 +588,10 @@ NOW GENERATE THE RECIPE FOR: "{goal}"
 """
         
         try:
-            try:
-                from praisonaiagents.llm.model_capabilities import (
-                    is_gpt6_luna_model,
-                    is_reasoning_model,
-                )
-            except ImportError:
-                def is_gpt6_luna_model(model_name: str) -> bool:
-                    return isinstance(model_name, str) and "gpt-6-luna" in model_name.lower()
-
-                def is_reasoning_model(model_name: str) -> bool:
-                    if not model_name or not isinstance(model_name, str):
-                        return False
-                    base = model_name.split("/")[-1].lower()
-                    return base.startswith(("o1", "o3", "o4", "gpt-5", "gpt-6"))
+            from praisonaiagents.llm.model_capabilities import (
+                is_gpt6_luna_model,
+                is_reasoning_model,
+            )
 
             completion_kwargs: Dict[str, Any] = {
                 "model": self.model,
@@ -640,10 +630,19 @@ NOW GENERATE THE RECIPE FOR: "{goal}"
             # Fix variable format: convert single braces to double braces
             yaml_content = self._fix_variable_format(yaml_content)
             
-            # Validate YAML
+            # Validate YAML: a refusal is valid YAML too, but not a recipe
             import yaml
-            yaml.safe_load(yaml_content)
-            
+            data = yaml.safe_load(yaml_content)
+            agents = (data.get("agents") or data.get("roles")) if isinstance(data, dict) else None
+            if isinstance(agents, dict):
+                agents = list(agents.values())
+            elif isinstance(data, dict) and "steps" in data:
+                agents = None  # 'recipe run' finds the agent of a step only in a mapping of names
+            if isinstance(data, dict) and "steps" not in data and isinstance(data.get("tasks"), dict):
+                agents = None  # and it reads the tasks of the recipe only as a list
+            if not agents or not isinstance(agents, list) or not all(isinstance(a, dict) for a in agents):
+                raise ValueError("the answer is not a recipe")
+
             return yaml_content
             
         except Exception as e:
@@ -837,8 +836,11 @@ NOW GENERATE THE RECIPE FOR: "{goal}"
     def _get_fallback_yaml(self, goal: str, tools: List[str]) -> str:
         """Generate fallback YAML if LLM fails."""
         tools_yaml = '\n      - '.join(tools[:5]) if tools else 'read_file'
+        import yaml
+        # a quoted YAML string, whatever the goal holds
+        goal = yaml.safe_dump(goal, default_style='"', allow_unicode=True, width=float("inf")).strip()
         return f'''framework: praisonai
-topic: "{goal}"
+topic: {goal}
 
 process: hierarchical
 manager_llm: gpt-6-luna
@@ -855,7 +857,7 @@ agents:
 
 steps:
   - agent: assistant
-    action: "{goal}"
+    action: {goal}
     expected_output: "Completed task output"
 '''
     
@@ -1018,11 +1020,11 @@ safety:
             tools=tools,
             agent_types=agent_types,
         )
-        (recipe_path / "agents.yaml").write_text(agents_yaml)
+        (recipe_path / "agents.yaml").write_text(agents_yaml, encoding="utf-8")
         
         # Generate and write tools.py
         tools_py = self.generate_tools_py(task_tools)
-        (recipe_path / "tools.py").write_text(tools_py)
+        (recipe_path / "tools.py").write_text(tools_py, encoding="utf-8")
         
         # Note: TEMPLATE.yaml is no longer generated (simplified 2-file structure)
         # Metadata is now embedded in agents.yaml via the 'metadata' block

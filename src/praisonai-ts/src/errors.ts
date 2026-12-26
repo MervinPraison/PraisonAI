@@ -24,10 +24,10 @@
 
 export {
   AGENT_ERROR_KINDS, LEGACY_ERROR_CATEGORY_MAP, isAgentErrorKind, resolveErrorCategory,
-  isErrorContext, PraisonAIError,
+  isErrorContext, PraisonAIError, LLMError,
 } from './errors-base';
 export type {
-  AgentErrorKind, LegacyErrorCategory, ErrorContextProtocol, PraisonAIErrorOptions,
+  AgentErrorKind, LegacyErrorCategory, ErrorContextProtocol, PraisonAIErrorOptions, LLMErrorOptions,
 } from './errors-base';
 
 import {
@@ -135,44 +135,6 @@ export class ToolExecutionError extends PraisonAIError {
     });
     this.name = 'ToolExecutionError';
     this.toolName = toolName;
-  }
-}
-
-/**
- * Keyword options of `LLMError`.
- * Python parity: praisonaiagents/errors.py:163-172
- */
-export interface LLMErrorOptions {
-  /** Model that produced the failure. Default `"unknown"`. */
-  modelName?: string;
-  agentId?: string;
-  runId?: string;
-  errorCategory?: AgentErrorKind | LegacyErrorCategory | string;
-  /** Non-retryable unless specified. Default `false`. */
-  isRetryable?: boolean;
-  context?: Record<string, any>;
-}
-
-/**
- * LLM interaction failed.
- *
- * Distinguishes between rate limits (retryable) and model errors (fatal).
- * Python parity: praisonaiagents/errors.py:155-183 (`LLMError`)
- */
-export class LLMError extends PraisonAIError {
-  readonly modelName: string;
-
-  constructor(message: string, options: LLMErrorOptions = {}) {
-    const modelName = options.modelName ?? 'unknown';
-    super(message, {
-      agentId: options.agentId,
-      runId: options.runId,
-      errorCategory: options.errorCategory ?? 'unknown',
-      isRetryable: options.isRetryable ?? false,
-      context: { ...(options.context ?? {}), model_name: modelName },
-    });
-    this.name = 'LLMError';
-    this.modelName = modelName;
   }
 }
 

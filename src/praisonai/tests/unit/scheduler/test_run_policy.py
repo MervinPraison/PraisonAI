@@ -161,6 +161,48 @@ class TestExecutorEnforcement:
         # tools restored after the run
         assert len(agent.tools) == 2
 
+    @pytest.mark.parametrize("lone", [True, False])
+    @pytest.mark.parametrize("policy, offered", [
+        (RunPolicy(), ["srv_run_shell", "srv_search"]),
+        (RunPolicy(denied_toolsets={"srv_run_shell"}), ["srv_search"]),
+        (RunPolicy(denied_toolsets={"run_shell"}), ["srv_search"]),
+        (RunPolicy(allowed_toolsets={"srv_search"}), ["srv_search"]),
+        (RunPolicy(allowed_toolsets={"other"}), []),
+    ])
+    def test_tools_of_an_mcp_server_are_scoped(self, policy, offered, lone):
+        from praisonaiagents.mcp.mcp import MCP
+
+        server = MCP.__new__(MCP)
+        server._tools = [_named_tool("run_shell"), _named_tool("search")]
+        server.with_tool_prefix("srv")
+        seen = []
+
+        class Agent(FakeAgent):
+            def chat(self, message, **kwargs):
+                servers = [self.tools] if isinstance(self.tools, MCP) else self.tools
+                seen.extend(tool.__name__ for entry in servers for tool in entry)
+                return "ok"
+
+        agent = Agent()
+        agent.tools = tools = server if lone else [server]
+        executor = ScheduledAgentExecutor(
+            runner=FakeRunner(), agent_resolver=lambda _id: agent, run_policy=policy,
+        )
+        assert _run(executor._execute_one(FakeJob())).status == "succeeded"
+        assert seen == offered
+        assert agent.tools is tools
+        server.shutdown()
+
+    def test_a_tool_that_a_server_adds_later_is_not_part_of_the_run(self):
+        from praisonaiagents.mcp.mcp import MCP
+
+        server = MCP.__new__(MCP)
+        server._tools = [_named_tool("search")]
+        (kept,) = RunPolicy(allowed_toolsets={"search"}).filter_tools([server])
+        assert kept._tool_permitted("search") and not kept._tool_permitted("run_shell")
+        assert [tool.__name__ for tool in kept] == ["search"]
+        server.shutdown()
+
     def test_prompt_injection_blocks_run(self):
         # Injection arrives via the *untrusted* job message, not the agent's
         # trusted system prompt.

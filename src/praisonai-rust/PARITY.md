@@ -1,6 +1,6 @@
 # Rust Feature Parity Tracker
 
-> **Python Features:** 433 | **Rust Features:** 732 | **Parity:** 66.3%
+> **Python Features:** 435 | **Rust Features:** 732 | **Parity:** 66.0%
 
 > [!IMPORTANT]
 > **What this measures:** whether a matching *exported symbol name* exists in the
@@ -14,11 +14,11 @@
 
 | Metric | Count |
 |--------|-------|
-| Python Core Features | 433 |
+| Python Core Features | 435 |
 | Rust Features | 732 |
-| **Actual Gap Count** | **146** |
+| **Actual Gap Count** | **148** |
 | Language Limitations (N/A) | 4 |
-| **Parity** | **66.3%** |
+| **Parity** | **66.0%** |
 
 ## Implemented Features
 
@@ -853,6 +853,7 @@ These Python features cannot be directly implemented in Rust due to reserved key
 - ❌ `SuccessCriterion`
 - ❌ `SystemOneResult`
 - ❌ `TerminationReason`
+- ❌ `ToolConfig`
 - ❌ `ToolExecutionError`
 - ❌ `ToolSearchConfig`
 - ❌ `ToolUseEvent`
@@ -898,6 +899,7 @@ These Python features cannot be directly implemented in Rust due to reserved key
 - ❌ `register_runtime`
 - ❌ `register_tool`
 - ❌ `register_toolset`
+- ❌ `require_approval`
 - ❌ `resolve_harness`
 - ❌ `resolve_runtime`
 - ❌ `resolve_toolset`

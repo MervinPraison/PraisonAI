@@ -359,6 +359,7 @@ describe('toAISDKToolChoice', () => {
   it('should pass through tool object', () => {
     const choice = { type: 'tool' as const, toolName: 'test' };
     expect(toAISDKToolChoice(choice)).toEqual(choice);
+    expect(toAISDKToolChoice({ type: 'function', function: { name: 'search' } })).toEqual({ type: 'tool', toolName: 'search' });
   });
 
   it('should return undefined for undefined', () => {

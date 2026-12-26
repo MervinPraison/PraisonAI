@@ -7,10 +7,10 @@ NO heavy imports - only stdlib and typing.
 Implementations are provided by praisonai-tools or wrapper layer.
 """
 
-import threading
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Protocol, runtime_checkable
+from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
 from praisonaiagents._logging import get_logger
+from ._factory_registry import SingletonFactoryRegistry
 
 logger = get_logger(__name__)
 
@@ -76,58 +76,17 @@ class RerankerProtocol(Protocol):
         """Async version of rerank."""
         ...
 
-class RerankerRegistry:
+class RerankerRegistry(SingletonFactoryRegistry[RerankerProtocol]):
     """
     Registry for rerankers.
     """
     
-    _instance: Optional["RerankerRegistry"] = None
-    _lock = threading.Lock()
-    
-    def __new__(cls) -> "RerankerRegistry":
-        if cls._instance is None:
-            with cls._lock:
-                # Double-checked locking for multi-agent safety
-                if cls._instance is None:
-                    instance = super().__new__(cls)
-                    instance._rerankers: Dict[str, Callable[..., RerankerProtocol]] = {}
-                    cls._instance = instance
-        return cls._instance
-    
-    def register(
-        self, 
-        name: str, 
-        factory: Callable[..., RerankerProtocol]
-    ) -> None:
-        """Register a reranker factory. Thread-safe."""
-        with self._lock:
-            self._rerankers[name] = factory
-    
-    def get(
-        self, 
-        name: str, 
-        **kwargs
-    ) -> Optional[RerankerProtocol]:
-        """Get a reranker by name. Thread-safe."""
-        with self._lock:
-            factory = self._rerankers.get(name)
-        if factory is None:
-            return None
-        try:
-            return factory(**kwargs)
-        except Exception as e:
-            logger.warning(f"Failed to initialize reranker '{name}': {e}")
-            return None
+    _kind = "reranker"
+    _logger = logger
     
     def list_rerankers(self) -> List[str]:
         """List all registered reranker names. Thread-safe."""
-        with self._lock:
-            return list(self._rerankers.keys())
-    
-    def clear(self) -> None:
-        """Clear all registered rerankers. Thread-safe."""
-        with self._lock:
-            self._rerankers.clear()
+        return self._names()
 
 def get_reranker_registry() -> RerankerRegistry:
     """Get the global reranker registry instance."""

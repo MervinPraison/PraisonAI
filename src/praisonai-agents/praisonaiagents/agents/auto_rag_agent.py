@@ -43,8 +43,9 @@ class AutoRagConfig:
     retrieval_policy: RetrievalPolicy = RetrievalPolicy.AUTO
     
     top_k: int = 5
-    hybrid: bool = False
-    rerank: Optional[bool] = None  # None: the agent's own retrieval settings decide
+    # None: the agent's own retrieval settings decide
+    hybrid: Optional[bool] = None
+    rerank: Optional[bool] = None
     
     include_citations: bool = True
     citations_mode: str = "append"  # append, hidden, none
@@ -88,7 +89,7 @@ class AutoRagConfig:
         kwargs = {
             "retrieval_policy": policy,
             "top_k": data.get("top_k", 5),
-            "hybrid": data.get("hybrid", False),
+            "hybrid": data.get("hybrid"),
             "rerank": data.get("rerank"),
             "include_citations": data.get("include_citations", True),
             "max_context_tokens": data.get("max_context_tokens", 4000),
@@ -158,7 +159,7 @@ class AutoRagAgent:
         """
         self.agent = agent
         self._rag = rag
-        self._rag_provided = rag is not None
+        self._agents_own_rag = rag is None
         
         # Build config from kwargs, or overlay explicit shorthands onto provided config
         overrides: Dict[str, Any] = {}
@@ -268,7 +269,7 @@ class AutoRagAgent:
     
     def _uses_agent_retrieve(self) -> bool:
         """Whether retrieval should go through the wrapped Agent's own retrieve()."""
-        if self._rag_provided:
+        if not self._agents_own_rag:
             return False
         from praisonaiagents.agent import Agent
         return isinstance(self.agent, Agent) and callable(getattr(self.agent, "retrieve", None))
@@ -283,20 +284,46 @@ class AutoRagAgent:
         user_id: Optional[str],
     ) -> "ContextPack":
         """Retrieve context, honouring Agent scope, config overrides and context budget."""
-        kwargs: Dict[str, Any] = {
+        options: Dict[str, Any] = {
             "top_k": self.config.top_k if top_k is None else top_k,
             "hybrid": self.config.hybrid if hybrid is None else hybrid,
             "rerank": self.config.rerank if rerank is None else rerank,
         }
         if self._uses_agent_retrieve():
+            kwargs = dict(options)
             if user_id is not None:
                 kwargs["user_id"] = user_id
-            context_pack = self.agent.retrieve(message, **kwargs)
+            try:
+                context_pack = self.agent.retrieve(message, **kwargs)
+            except TypeError as e:
+                if "unexpected keyword argument 'agent_id'" not in str(e):
+                    raise
+                context_pack = self._retrieve(query=message, user_id=user_id, **options)
         else:
-            effective_user_id = user_id or getattr(self.agent, "user_id", None)
-            kwargs["user_id"] = effective_user_id
-            context_pack = self.rag.retrieve(query=message, **kwargs)
+            context_pack = self._retrieve(query=message, user_id=user_id, **options)
         return self._fit_context_budget(context_pack)
+
+    def _retrieve(self, *, user_id: Optional[str] = None, **options) -> "ContextPack":
+        """Search within the scope of the agent, as ``agent.retrieve()`` does.
+
+        A ``rag`` that the caller gave is searched by user only: what it holds is
+        the caller's choice.
+        """
+        from ..agent.agent import Agent, _knowledge_scope
+
+        scope = {"user_id": user_id or getattr(self.agent, 'user_id', None)}
+        if not self._agents_own_rag or not isinstance(self.agent, Agent):
+            return self.rag.retrieve(**options, **scope)
+        agent_scope = _knowledge_scope(self.agent)
+        if user_id:
+            agent_scope["user_id"] = user_id
+        try:
+            return self.rag.retrieve(**options, **agent_scope)
+        except TypeError as e:
+            # A custom store that knows no agents has no entries of other agents.
+            if "unexpected keyword argument 'agent_id'" not in str(e):
+                raise
+            return self.rag.retrieve(**options, **scope)
 
     @staticmethod
     def _context_labels(context: str) -> set:
@@ -322,11 +349,17 @@ class AutoRagAgent:
             return []
         kept = []
         for index, citation in enumerate(citations):
-            candidates = {getattr(citation, "source", None), f"Source {index + 1}"}
+            candidates = {f"Source {index + 1}"}
+            source = getattr(citation, "source", None)
+            if isinstance(source, str):
+                candidates.add(source)
             metadata = getattr(citation, "metadata", None)
             if isinstance(metadata, dict):
-                candidates.update(metadata.get(key) for key in ("filename", "source"))
-            if any(isinstance(c, str) and c in labels for c in candidates):
+                for key in ("filename", "source"):
+                    value = metadata.get(key)
+                    if isinstance(value, str):
+                        candidates.add(value)
+            if candidates & labels:
                 kept.append(citation)
         return kept
 
@@ -351,6 +384,7 @@ class AutoRagAgent:
             for key, value in updates.items():
                 setattr(copied, key, value)
             return copied
+
 
     def _format_response_with_citations(
         self,

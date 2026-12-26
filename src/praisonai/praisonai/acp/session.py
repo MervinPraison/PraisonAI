@@ -53,12 +53,15 @@ class ACPSession:
     mode: str = "manual"  # manual, auto, full_auto
     model: Optional[str] = None
     
-    # Conversation history (for resume)
+    # Conversation history (for resume): the texts that the client is shown again
     messages: List[Dict[str, Any]] = field(default_factory=list)
     tool_calls: List[Dict[str, Any]] = field(default_factory=list)
     
     # MCP servers
     mcp_servers: List[Dict[str, Any]] = field(default_factory=list)
+    
+    # What the agent remembers: the messages with their tool calls and results
+    history: List[Dict[str, Any]] = field(default_factory=list)
     
     @classmethod
     def create(cls, workspace: Path, agent_id: Optional[str] = None) -> "ACPSession":
@@ -111,6 +114,7 @@ class ACPSession:
             "messages": self.messages,
             "tool_calls": self.tool_calls,
             "mcp_servers": self.mcp_servers,
+            "history": self.history,
         }
     
     @classmethod
@@ -129,6 +133,7 @@ class ACPSession:
             messages=data.get("messages", []),
             tool_calls=data.get("tool_calls", []),
             mcp_servers=data.get("mcp_servers", []),
+            history=data.get("history", []),
         )
 
 
@@ -176,7 +181,7 @@ class SessionStore:
         """Save session to disk atomically."""
         try:
             path = self._session_path(session.session_id)
-            self._atomic_write(path, json.dumps(session.to_dict(), indent=2))
+            self._atomic_write(path, json.dumps(session.to_dict(), indent=2, default=str))
 
             # Update last session pointer ONLY after the payload is durable.
             self._atomic_write(self._last_session_file, session.session_id)

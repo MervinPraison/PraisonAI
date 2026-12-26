@@ -278,7 +278,8 @@ class MemoryConfig:
     # Continuous learning configuration
     learn: Optional[Union[bool, LearnConfig]] = None
     
-    # History injection (auto-inject session history into context)
+    # History injection (auto-inject session history into context).
+    # history_limit counts user and assistant messages, not their tool calls.
     history: bool = False
     history_limit: int = 10
 
@@ -426,13 +427,13 @@ class KnowledgeConfig:
     # Supports: {"provider": "qdrant", "url": "...", ...}
     vector_store: Optional[Dict[str, Any]] = None
     
+    # Full config dict (for advanced use)
+    config: Optional[Dict[str, Any]] = None
+    
     # Name of the partition ``sources`` are stored in, next to the user_id.
     # None (default) keeps them with the agent, under a key that is stable
     # across restarts. Give several agents the same value to share sources.
     agent_id: Optional[str] = None
-    
-    # Full config dict (for advanced use)
-    config: Optional[Dict[str, Any]] = None
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary."""
@@ -604,8 +605,8 @@ class GuardrailConfig:
         # With a preset (sets max_retries only) plus a validator
         Agent(guardrails=["strict", {"validator": my_validator_fn}])
 
-        # For tool policy enforcement, use the dedicated `policy` param instead:
-        Agent(policy=PolicyEngine(...))  # policy strings on guardrails are NOT enforced
+        # For tool policy enforcement, set the agent's `policy` instead:
+        agent.policy = PolicyEngine(...)  # policy strings on guardrails are NOT enforced
 
         # With config
         Agent(guardrails=GuardrailConfig(

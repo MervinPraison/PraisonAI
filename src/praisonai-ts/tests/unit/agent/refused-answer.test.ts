@@ -38,9 +38,16 @@ it('says so when a filter withheld the answer', async () => {
   }
 });
 
+it('an OpenAI refusal in words is no answer to a schema', async () => {
+  message = { role: 'assistant', content: null, refusal: 'I cannot help with that.' };
+  finish = 'stop';
+  const asked = new Agent({ instructions: 'x', verbose: false, llm: 'gpt-6-luna' }).chat('hi', { output: { type: 'object' } });
+  await expect(asked).rejects.toMatchObject({ code: 'REFUSED', partialText: 'I cannot help with that.' });
+});
+
 it('a refusal is not an empty object', async () => {
   message = { role: 'assistant', content: null, refusal: 'No.' };
   finish = 'stop';
   const asked = new OpenAIProvider('gpt-6-luna').generateObject({ messages: [{ role: 'user', content: 'hi' }], schema: { type: 'object' } });
-  await expect(asked).rejects.toMatchObject({ code: 'INVALID_OUTPUT', partialText: 'No.' });
+  await expect(asked).rejects.toMatchObject({ code: 'REFUSED', partialText: 'No.' });
 });

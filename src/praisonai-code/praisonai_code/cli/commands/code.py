@@ -133,7 +133,7 @@ def _clear_bypass_approval_backend() -> None:
         pass
 
 
-@app.callback(invoke_without_command=True)
+@app.callback(invoke_without_command=True, context_settings={"allow_interspersed_args": True})
 @scopes_no_plugins
 def code_main(
     ctx: typer.Context,
@@ -503,6 +503,7 @@ def code_main(
                 "console",
                 non_interactive=not has_ask_rules,
                 permissions_config=permission_config,
+                ready_answers_only=True,
             )
         # Apply the profile's model unless the user overrode it with --model.
         if not model and agent_profile.get("llm"):
@@ -778,6 +779,8 @@ def _run_print_code(
     error_message = None
     agent = None
     try:
+        from praisonai_code.cli.commands.run import _start_agent
+
         workspace = os.environ.get("PRAISONAI_WORKSPACE") or os.getcwd()
         merged_tools = _get_headless_code_tools(
             groups=["acp", "edit", "search", "lsp", "mcp"],
@@ -822,7 +825,7 @@ def _run_print_code(
                 )
             except Exception:
                 pass
-        result = agent.start(prompt)
+        result = _start_agent(agent, prompt)
     except Exception as exc:  # noqa: BLE001 - surface any failure via exit code
         status = "error"
         error_message = str(exc)
@@ -907,6 +910,7 @@ def _run_profiled_code(
     max_steps: Optional[int] = None,
 ):
     """Run code assistant with profiling enabled."""
+    from praisonai_code.cli.commands.run import _start_agent
     from praisonai_code.cli.features.cli_profiler import (
         CLIProfileConfig,
         CLIProfiler,
@@ -957,9 +961,15 @@ def _run_profiled_code(
     profiler.mark_init_end()
     
     # Execution phase
+    response, failed = None, False
     profiler.mark_exec_start()
-    response = agent.start(prompt)
-    profiler.mark_exec_end()
+    try:
+        response = _start_agent(agent, prompt)
+    except Exception as exc:  # noqa: BLE001 - surface any failure via exit code
+        typer.echo(f"Error: {exc}", err=True)
+        failed = True
+    finally:
+        profiler.mark_exec_end()
     
     profiler.stop()
     
@@ -967,8 +977,10 @@ def _run_profiled_code(
     if response:
         print(response)
     
-    # Print profiling report
+    # Print profiling report (always, even on failure)
     profiler.print_report()
+    if failed:
+        raise typer.Exit(1)
 
 
 def _revert_workspace(ref: str, workspace: str, verbose: bool = False) -> None:

@@ -23,6 +23,10 @@
 
 import { pictureOf } from '../../llm/providers/image-parts';
 import { nodeBuiltin } from '../../utils/node-builtin';
+import type { AgentChatCallOptions } from '../options';
+import type { TypedOutput } from '../loop/typed-output';
+import type { TemplateConfig } from './templates';
+import { runStepOf } from '../run-scope';
 
 /** A text part of a multimodal prompt (OpenAI `content` array). */
 export interface PromptTextPart {
@@ -78,20 +82,56 @@ export function readPromptParts<T extends object>(
   return [texts.join('\n'), { ...options, attachments } as unknown as T];
 }
 
+/** What a call reads. A new option of `RunOptions` does not compile until it is here. */
+export const RUN_OPTIONS: ReadonlySet<string> = new Set(Object.keys({
+  temperature: 1, tools: 1, signal: 1, output: 1, stream: 1, attachments: 1, toolChoice: 1, seed: 1, outputJson: 1, outputPydantic: 1,
+  previousResult: 1, skipRetrieval: 1, forceRetrieval: 1, reasoningSteps: 1, taskName: 1, taskDescription: 1, taskId: 1, config: 1,
+  returnOutcome: 1, errorsAsNull: 1,
+} satisfies Record<keyof AgentChatCallOptions, 1>));
+
+/** Options that only some of the methods read. */
+export type OnlySomeRead = ReadonlyArray<'errorsAsNull' | 'returnOutcome'>;
+
+/** Warn once about each option of a call that nothing reads, those in `notHere` included. What it says is only loaded then. */
+export function checkRunOptions(options: unknown, notHere: OnlySomeRead = []): void {
+  let wrong = typeof options === 'function' || notHere.some((name) => (options as Record<string, unknown> | undefined)?.[name]);
+  if (typeof options === 'object') for (const key in options) wrong ||= !RUN_OPTIONS.has(key) && (options as Record<string, unknown>)[key] !== undefined;
+  if (wrong) void import('./unknown-options').then(({ reportUnknownRunOptions }) => reportUnknownRunOptions(options as object, notHere), () => undefined);
+}
+
 /**
  * Options right after the prompt, `agent.chat('Hi', { seed: 7, signal })`, or in
  * their own places. `signal` and `previousResult` are taken out of them, so that
  * the cache does not see them as options.
  */
-export function readRunOptions<T extends object>(
-  given: string | (T & { previousResult?: string; signal?: AbortSignal }) | undefined,
+export function readRunOptions<T extends { previousResult?: string; signal?: AbortSignal }>(
+  given: string | T | undefined,
   signal: AbortSignal | undefined,
-  options: T | undefined
+  options: T | undefined,
+  notHere?: OnlySomeRead
 ): [previousResult: string | undefined, signal: AbortSignal | undefined, options: T | undefined] {
-  if (typeof given !== 'object' || given === null) return [given, signal, options];
-  if (given.signal === undefined && given.previousResult === undefined) return [undefined, signal, given];
-  const { previousResult, signal: own, ...rest } = given;
-  return [previousResult, own ?? signal, rest as unknown as T];
+  const placed = typeof given !== 'object' || given === null;
+  const all = placed ? options : given;
+  checkRunOptions(typeof given === 'function' ? given : all, notHere);
+  if (all?.signal === undefined && all?.previousResult === undefined) return [placed ? given : undefined, signal, all];
+  const { previousResult, signal: own, ...rest } = all;
+  return [placed ? given ?? previousResult : previousResult, own ?? signal, rest as unknown as T];
+}
+
+/** Whether `output` of a call is a schema, or an object that the caller takes for one. Any other `output` says what is printed. */
+export function givesSchema(options: { output?: unknown } | undefined): boolean {
+  const output = options?.output;
+  return (typeof output === 'object' && output !== null) || typeof output === 'function';
+}
+
+/** `options` with a {@link TypedOutput} in the place of the schema in `output`. */
+export async function readOutputSchema<T extends object>(options: T, templates?: TemplateConfig): Promise<T> {
+  return (await import('../loop/typed-output')).withTypedOutput(options, templates);
+}
+
+/** What {@link readOutputSchema} made of `output`, unless this turn is only a step on the way to the answer. */
+export function typedOutputOf(options: { output?: unknown } | undefined): TypedOutput | undefined {
+  return givesSchema(options) && !runStepOf(options)?.draft ? options!.output as TypedOutput : undefined;
 }
 
 /**

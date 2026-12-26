@@ -19,7 +19,7 @@ app = typer.Typer(
 )
 
 
-@app.callback(invoke_without_command=True)
+@app.callback(invoke_without_command=True, context_settings={"allow_interspersed_args": True})
 def loop_main(
     ctx: typer.Context,
     prompt: Optional[str] = typer.Argument(None, help="Task prompt for the agent"),

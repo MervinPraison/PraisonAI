@@ -24,6 +24,9 @@ logger = logging.getLogger(__name__)
 
 _INSTALL_HINT = "pip install praisonai-sandbox[novita]"
 
+# Seconds without a command after which Novita switches the sandbox off.
+_IDLE_LIFETIME = 300
+
 
 class NovitaSandbox:
     """Novita cloud sandbox for isolated code execution.
@@ -85,9 +88,7 @@ class NovitaSandbox:
                 "Install with: pip install novita-sandbox"
             )
 
-        self._sandbox = await AsyncSandbox.create(
-            timeout=self.config.resource_limits.timeout_seconds,
-        )
+        self._sandbox = await AsyncSandbox.create(timeout=_IDLE_LIFETIME)
         self._is_running = True
         logger.info("Novita sandbox initialized")
 
@@ -173,6 +174,14 @@ class NovitaSandbox:
         started_at: float,
     ) -> SandboxResult:
         try:
+            # Novita counts the lifetime from the start of the sandbox, not from
+            # its last use. Start it again, long enough for this command.
+            await self._sandbox.set_timeout(
+                max(_IDLE_LIFETIME, limits.timeout_seconds + 60)
+            )
+        except Exception as e:
+            logger.warning(f"Could not extend the lifetime of the Novita sandbox: {e}")
+        try:
             result = await self._sandbox.commands.run(
                 command,
                 envs=env,
@@ -192,6 +201,22 @@ class NovitaSandbox:
                 completed_at=time.time(),
             )
         except Exception as exc:
+            # Novita raises for every command that ends with an error code. The
+            # exception carries the result. Check this before the text: what the
+            # command printed may contain the word "timeout".
+            exit_code = getattr(exc, "exit_code", None)
+            if isinstance(exit_code, int):
+                return SandboxResult(
+                    execution_id=execution_id,
+                    status=SandboxStatus.FAILED,
+                    exit_code=exit_code,
+                    stdout=getattr(exc, "stdout", None) or "",
+                    stderr=getattr(exc, "stderr", None) or "",
+                    error=str(exc) or f"Command failed with exit code {exit_code}",
+                    duration_seconds=time.time() - started_at,
+                    started_at=started_at,
+                    completed_at=time.time(),
+                )
             error = str(exc)
             status = SandboxStatus.TIMEOUT if "timeout" in error.lower() else SandboxStatus.FAILED
             return SandboxResult(
@@ -246,8 +271,6 @@ class NovitaSandbox:
             await self.start()
 
         try:
-            if isinstance(content, bytes):
-                content = content.decode("utf-8")
             await self._sandbox.files.write(path, content)
             return True
         except Exception as e:
@@ -263,8 +286,11 @@ class NovitaSandbox:
             await self.start()
 
         try:
-            content = await self._sandbox.files.read(path)
-            return content
+            data = bytes(await self._sandbox.files.read(path, format="bytes"))
+            try:
+                return data.decode("utf-8")
+            except UnicodeDecodeError:
+                return data
         except Exception as e:
             logger.warning(f"Failed to read file {path}: {e}")
             return None

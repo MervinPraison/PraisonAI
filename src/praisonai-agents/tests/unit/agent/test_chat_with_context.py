@@ -457,3 +457,91 @@ def test_guardrail_removing_context_does_not_reinject_it(stub):
     assert [m["content"] for m in agent2.chat_history if m["role"] == "user"] == [
         "question"
     ]
+
+
+def test_reentrant_before_agent_chat_does_not_see_outer_context(stub):
+    from praisonaiagents.hooks import HookEvent, HookRegistry, HookResult
+    from tests.unit.contract.test_chat_path_contract import REQUESTS, _agent
+
+    registry = HookRegistry()
+    flag = {"nested": False}
+    agent = _agent("openai_client", stub, hooks=registry)
+
+    def hook(_data):
+        if not flag["nested"]:
+            flag["nested"] = True
+            try:
+                agent.chat("auxiliary")
+            finally:
+                flag["nested"] = False
+        return HookResult.allow()
+
+    registry.register_function(HookEvent.BEFORE_AGENT, hook)
+    agent.chat_with_context("outer question", _pack("OUTER-OWNED-CONTEXT"))
+
+    aux = [
+        str(req)
+        for _, req in REQUESTS
+        if req["messages"][-1].get("content") == "auxiliary"
+    ]
+    outer = [
+        str(req)
+        for _, req in REQUESTS
+        if str(req["messages"][-1].get("content", "")).startswith("outer question")
+    ]
+    assert aux and all("OUTER-OWNED-CONTEXT" not in req for req in aux)
+    assert outer and any("OUTER-OWNED-CONTEXT" in req for req in outer)
+
+
+def test_guardrail_question_extension_is_kept_and_blocks_sources(stub):
+    from tests.unit.contract.test_chat_path_contract import REQUESTS, _agent
+
+    class Guardrail:
+        def validate_input(self, content, **kwargs):
+            if "RETRIEVED-CTX" in content:
+                return True, "question?"
+            return True, content
+
+    agent = _agent("openai_client", stub, guardrails=Guardrail())
+    result = agent.chat_with_context("question", _pack("RETRIEVED-CTX", citation=True))
+
+    sent = [m.get("content") for _, req in REQUESTS for m in req.get("messages", [])]
+    assert any("question?" in str(c) for c in sent)
+    assert all("RETRIEVED-CTX" not in str(req) for _, req in REQUESTS)
+    assert [m["content"] for m in agent.chat_history if m["role"] == "user"] == [
+        "question?"
+    ]
+    assert "Sources:" not in result
+
+
+def test_auto_rag_budget_ignores_unhashable_citation_metadata():
+    from praisonaiagents import AutoRagAgent
+    from praisonaiagents.agents.auto_rag_agent import AutoRagConfig
+    from praisonaiagents.rag.budget import estimate_tokens
+    from praisonaiagents.rag.models import Citation, ContextPack
+
+    first = "[doc.pdf]\n" + "A" * 120
+    second = "[b.pdf]\n" + "B" * 120
+    pack = ContextPack(
+        context=first + "\n\n---\n\n" + second,
+        citations=[
+            Citation(
+                id="1",
+                source="doc.pdf",
+                text="a",
+                metadata={"filename": ["archive"], "source": {"x": 1}},
+            ),
+            Citation(
+                id="2", source="b.pdf", text="b", metadata={"source": ["archive"]}
+            ),
+        ],
+        query="q",
+    )
+    budget = estimate_tokens(first) + 1
+    auto_rag = AutoRagAgent(
+        Mock(rag=None), config=AutoRagConfig(max_context_tokens=budget)
+    )
+    trimmed = auto_rag._fit_context_budget(pack)
+
+    assert "[doc.pdf]" in trimmed.context and "[b.pdf]" not in trimmed.context
+    assert [c.source for c in trimmed.citations] == ["doc.pdf"]

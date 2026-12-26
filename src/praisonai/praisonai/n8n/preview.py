@@ -46,7 +46,8 @@ def preview_workflow(
     # Load and parse YAML
     try:
         import yaml as yaml_lib
-        with open(yaml_file, 'r') as f:
+        from praisonaiagents.utils.text_file import open_text
+        with open_text(yaml_file) as f:
             yaml_content = yaml_lib.safe_load(f)
         if not isinstance(yaml_content, dict):
             raise ValueError("Workflow YAML must deserialize to a mapping")
@@ -175,7 +176,8 @@ def sync_workflow(
     # Load and parse YAML
     try:
         import yaml as yaml_lib
-        with open(yaml_file, 'r') as f:
+        from praisonaiagents.utils.text_file import open_text
+        with open_text(yaml_file) as f:
             yaml_content = yaml_lib.safe_load(f)
         if not isinstance(yaml_content, dict):
             raise ValueError("Workflow YAML must deserialize to a mapping")

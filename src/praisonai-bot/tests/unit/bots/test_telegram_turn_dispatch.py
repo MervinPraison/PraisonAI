@@ -1,0 +1,346 @@
+"""Telegram commands and bursts while an agent turn runs (#6828).
+
+Real ``python-telegram-bot`` dispatch over a fake request, no network, for the
+standalone adapter and the gateway channel.
+"""
+import asyncio
+import itertools
+import json
+import threading
+import time
+from types import SimpleNamespace
+
+import pytest
+
+pytest.importorskip("telegram")
+
+from telegram.ext import Application
+from telegram.request import BaseRequest
+
+from praisonaiagents.bots import BotConfig
+from praisonai_bot.bots import telegram as module
+from praisonai_bot.bots._debounce import ArrivalOrder
+from praisonai_bot.gateway.pairing import PairingStore
+from praisonai_bot.gateway.server import WebSocketGateway
+
+
+class FakeTelegram(BaseRequest):
+    read_timeout = 5
+    ids = itertools.count(1)  # unique across tests: redelivered ids are deduplicated
+
+    def __init__(self):
+        self.updates, self.sent = [], []
+
+    async def initialize(self):
+        pass
+
+    async def shutdown(self):
+        pass
+
+    async def do_request(self, url, method, request_data=None, **kwargs):
+        name = url.rsplit("/", 1)[1]
+        params = request_data.parameters if request_data else {}
+        result = True
+        if name == "getMe":
+            result = {"id": 1, "is_bot": True, "first_name": "B", "username": "b_bot"}
+        elif name == "getUpdates":
+            await asyncio.sleep(0.01)
+            result, self.updates = self.updates, []
+        elif name == "sendMessage":
+            self.sent.append(params["text"])
+            result = {"message_id": 999, "date": 1, "chat": {"id": 5, "type": "private"}}
+        return 200, json.dumps({"ok": True, "result": result}).encode()
+
+    def say(self, *texts, user=5, chat=5, **fields):
+        for text in texts:
+            number = next(self.ids)
+            message = {
+                "message_id": number, "date": int(time.time()), "text": text,
+                "chat": {"id": chat, "type": "private" if chat > 0 else "group"},
+                "from": {"id": user, "is_bot": False, "first_name": "A"},
+            }
+            if text.startswith("/"):
+                message["entities"] = [{"type": "bot_command", "offset": 0, "length": len(text)}]
+            message.update(fields)
+            self.updates.append({"update_id": number, "message": message})
+
+    async def until(self, check):
+        for _ in range(500):
+            if check():
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError(f"timed out, sent={self.sent}")
+
+
+class SlowAgent:
+    """Its first turn works until it is released or cancelled."""
+
+    name, llm, instructions = "slow", "test", ""
+
+    def __init__(self):
+        self.chat_history, self.calls = [], []
+        self.release = threading.Event()
+        self.cancelled = False
+
+    def chat(self, prompt, cancel_token=None):
+        self.calls.append(prompt)
+        deadline = time.monotonic() + 5
+        while not self.release.is_set() and time.monotonic() < deadline:
+            if cancel_token is not None and cancel_token.is_set():
+                self.cancelled = True
+                break
+            time.sleep(0.005)
+        return f"answer to {prompt}"
+
+
+@pytest.fixture(params=["standalone", "gateway"])
+def start(request, monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setattr(module, "PairingStore", lambda: PairingStore(
+        store_dir=str(tmp_path / "pairing"), secret="synthetic-test-secret"))
+    api, builder = FakeTelegram(), Application.builder
+    monkeypatch.setattr(Application, "builder", staticmethod(
+        lambda: builder().request(api).get_updates_request(api)))
+
+    async def _start(scope="per_user", profile=None, **config):
+        agent = SlowAgent()
+        bot = module.TelegramBot(token="1:x", agent=agent, config=BotConfig(
+            token="1:x", allowed_users=["5", "6"], polling_interval=0.01,
+            **{"typing_indicator": False, **config}))
+        bot._session._session_scope = scope
+        if request.param == "gateway":
+            gateway = SimpleNamespace(
+                _record_channel_inbound=lambda name: None,
+                _determine_routing_context=lambda *a, **k: "dm",
+                _build_route_facts=lambda *a, **k: None,
+                _resolve_agent_for_message=lambda *a, **k: None,
+                _resolve_tool_policy_for_message=lambda *a, **k: None,
+                _resolve_profile_for_message=lambda *a, **k: profile,
+            )
+            task = asyncio.create_task(
+                WebSocketGateway._start_telegram_bot_polling(gateway, "telegram", bot))
+        else:
+            task = asyncio.create_task(bot.start())
+        await api.until(lambda: bot.is_running and bot._application.running)
+        api.bot = bot
+
+        async def stop():
+            agent.release.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        return api, agent, stop
+
+    return _start
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope,chat", [("per_user", 5), ("per_chat", -77)])
+async def test_stop_and_status_answer_during_a_turn(start, scope, chat):
+    api, agent, stop = await start(scope, group_policy="respond_all")
+    try:
+        api.say("long task", chat=chat)
+        await api.until(lambda: agent.calls)
+        api.say("/status", "/stop", chat=chat)
+        await api.until(lambda: agent.cancelled)
+        await api.until(lambda: any("task cancelled" in text for text in api.sent))
+        assert api.sent[0].startswith("Bot Status")
+    finally:
+        await stop()
+
+
+@pytest.mark.parametrize("start", ["gateway"], indirect=True)
+@pytest.mark.asyncio
+async def test_stop_finds_the_turn_of_a_route_with_a_profile(start):
+    api, agent, stop = await start(profile="tenant")
+    try:
+        api.say("long task")
+        await api.until(lambda: agent.calls)
+        assert api.bot._session.get_active_runs() == ["profile:tenant:5"]
+        api.say("/stop", user=6, chat=6)  # someone else has nothing to stop
+        await api.until(lambda: any("No active task" in text for text in api.sent))
+        assert not agent.cancelled
+        api.say("/stop")
+        await api.until(lambda: agent.cancelled)
+        await api.until(lambda: any("task cancelled" in text for text in api.sent))
+    finally:
+        await stop()
+
+
+@pytest.mark.asyncio
+async def test_burst_runs_as_one_turn(start):
+    api, agent, stop = await start(debounce_ms=100)
+    agent.release.set()
+    try:
+        api.say("one", "two", "three")
+        await api.until(lambda: api.sent)
+        assert agent.calls == ["one\ntwo\nthree"]
+    finally:
+        await stop()
+
+
+@pytest.mark.asyncio
+async def test_each_message_of_a_burst_keeps_its_quote(start):
+    api, agent, stop = await start(debounce_ms=100)
+    agent.release.set()
+    chat = {"id": 5, "type": "private"}
+    try:
+        api.say("the second", reply_to_message={
+            "message_id": 900, "date": 1, "text": "red or blue", "chat": chat})
+        api.say("thanks")
+        await api.until(lambda: api.sent)
+        assert agent.calls == ['[In reply to: "red or blue"]\nthe second\nthanks']
+    finally:
+        await stop()
+
+
+@pytest.mark.asyncio
+async def test_messages_keep_their_side_of_new(start):
+    """Text sent after /new is answered, even when the reset waited for a turn."""
+    api, agent, stop = await start(debounce_ms=100)
+    try:
+        api.say("first")
+        await api.until(lambda: agent.calls)
+        api.say("before", "/new", "after")
+        await asyncio.sleep(0.3)  # both windows closed, the turn still runs
+        agent.release.set()
+        await api.until(lambda: "answer to after" in api.sent)
+        # The gateway resets ahead of text still in its window, and drops it.
+        assert agent.calls in (["first", "after"], ["first", "before", "after"])
+    finally:
+        await stop()
+
+
+standalone = pytest.mark.parametrize("start", ["standalone"], indirect=True)
+
+
+@standalone
+@pytest.mark.asyncio
+async def test_turns_run_in_the_order_the_messages_arrived(start, monkeypatch):
+    async def transcribe(self, update):
+        await asyncio.sleep(0.2)
+        return "spoken"
+
+    monkeypatch.setattr(module.TelegramBot, "_transcribe_audio", transcribe)
+    api, agent, stop = await start(debounce_ms=50)
+    agent.release.set()
+    try:
+        voice = {"file_id": "v", "file_unique_id": "v", "duration": 1}
+        api.say("one")
+        api.say("", voice=voice)
+        api.say("two", "three", "/whatever", "four")
+        await api.until(lambda: "answer to four" in api.sent)
+        assert agent.calls == ["one", "spoken", "two\nthree", "/whatever", "four"]
+    finally:
+        await stop()
+
+
+@standalone
+@pytest.mark.asyncio
+async def test_handlers_and_turn_of_a_message_are_one_step(start):
+    api, first, stop = await start(typing_indicator=True)
+    second = SlowAgent()
+    first.release.set()
+    second.release.set()
+
+    async def route(message):
+        api.bot.set_agent(first if message.sender.user_id == "5" else second)
+        await asyncio.sleep(0.02)
+
+    api.bot.on_message(route)
+    try:
+        for number in range(3):
+            api.say(f"a{number}", user=5, chat=5)
+            api.say(f"b{number}", user=6, chat=6)
+        await api.until(lambda: len(api.sent) == 6)
+        assert first.calls == ["a0", "a1", "a2"]
+        assert second.calls == ["b0", "b1", "b2"]
+    finally:
+        await stop()
+
+
+@standalone
+@pytest.mark.asyncio
+async def test_burst_with_a_handler_runs_as_one_turn(start):
+    api, agent, stop = await start(debounce_ms=100)
+    seen = []
+
+    async def log(message):
+        seen.append((message.content, list(agent.calls)))
+        if message.content == "one":
+            message.content = "ONE"
+
+    api.bot.on_message(log)
+    try:
+        api.say("one", "two", "three")
+        await api.until(lambda: agent.calls)
+        api.say("four", "five")
+        await asyncio.sleep(0.2)
+        assert len(seen) == 3  # the next burst waits for the turn
+        agent.release.set()
+        await api.until(lambda: len(api.sent) == 2)
+        assert agent.calls == ["ONE\ntwo\nthree", "four\nfive"]
+        assert seen == [("one", []), ("two", []), ("three", []),
+                        ("four", agent.calls[:1]), ("five", agent.calls[:1])]
+    finally:
+        await stop()
+
+
+@standalone
+@pytest.mark.asyncio
+async def test_observed_group_message_survives_a_running_turn(start):
+    api, agent, stop = await start("per_chat", group_policy="observe")
+    try:
+        api.say("@b_bot first", chat=-77)
+        await api.until(lambda: agent.calls)
+        api.say("just saying", chat=-77, user=6)
+        await asyncio.sleep(0.1)
+        agent.release.set()
+        history = api.bot._session._histories
+        await api.until(lambda: any(
+            "just saying" in str(row.get("content")) for rows in history.values() for row in rows))
+        await asyncio.sleep(0.1)
+        assert "just saying" in str(list(history.values()))
+    finally:
+        await stop()
+
+
+@pytest.mark.asyncio
+async def test_leaving_early_does_not_open_the_way_for_later_ones():
+    order, ran = ArrivalOrder(), []
+    release = asyncio.Event()
+
+    async def handler(name, runs=True):
+        with order.join() as place:
+            if runs:
+                await place.reached()
+                if name == "first":
+                    await release.wait()
+                ran.append(name)
+
+    waiting = asyncio.ensure_future(handler("first"))
+    cancelled = asyncio.ensure_future(handler("cancelled"))
+    last = asyncio.gather(handler("dropped", runs=False), handler("last"))
+    await asyncio.sleep(0.01)
+    cancelled.cancel()
+    await asyncio.sleep(0.01)
+    assert ran == []
+    release.set()
+    await asyncio.wait_for(asyncio.gather(waiting, last), 1)
+    assert ran == ["first", "last"]
+
+
+def test_cancel_run_prefers_the_run_of_the_chat():
+    from praisonai_bot.bots._session import BotSessionManager
+
+    session, stopped = BotSessionManager(), []
+    for name, sender, chat in (("a", "5", "A"), ("b", "5", "B"), ("other", "6", "A")):
+        run = SimpleNamespace(request=lambda reason, name=name: stopped.append(name))
+        session._active_runs[f"profile:{name}:{sender}"] = run
+        session._run_origins[id(run)] = (run, sender, chat)
+    assert session.cancel_run("5", chat_id="A")
+    assert session.cancel_run("5", chat_id="elsewhere") and session.cancel_run("5")
+    assert not session.cancel_run("7", chat_id="A")
+    assert stopped == ["a", "b", "b"]

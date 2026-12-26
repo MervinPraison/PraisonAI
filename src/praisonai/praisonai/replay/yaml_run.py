@@ -49,7 +49,8 @@ def yaml_wants_replay(yaml_path: Optional[Union[str, Path]] = None, yaml_text: O
         if yaml_text is None:
             if not yaml_path or not Path(yaml_path).is_file():
                 return False
-            yaml_text = Path(yaml_path).read_text(encoding="utf-8")
+            from praisonaiagents.utils.text_file import read_text
+            yaml_text = read_text(yaml_path)
         data = yaml.safe_load(yaml_text)
     except Exception:
         return False
@@ -62,8 +63,9 @@ def yaml_kind(yaml_path: Union[str, Path]) -> str:
     Same rule as ``AgentsGenerator._is_workflow_yaml``.
     """
     import yaml
+    from praisonaiagents.utils.text_file import read_text
 
-    data = yaml.safe_load(Path(yaml_path).expanduser().read_text(encoding="utf-8")) or {}
+    data = yaml.safe_load(read_text(Path(yaml_path).expanduser())) or {}
     if not isinstance(data, dict):
         return "team"
     is_flow = (
@@ -159,7 +161,8 @@ def _build_team_from_yaml(yaml_path: Union[str, Path]) -> Any:
     except Exception:
         return None
     try:
-        config = yaml.safe_load(Path(yaml_path).expanduser().read_text(encoding="utf-8")) or {}
+        from praisonaiagents.utils.text_file import read_text
+        config = yaml.safe_load(read_text(Path(yaml_path).expanduser())) or {}
         adapter = PraisonAIAdapter()
         model = adapter._pick_model(build_config_list())
         agents, tasks = adapter._build_agents_and_tasks(

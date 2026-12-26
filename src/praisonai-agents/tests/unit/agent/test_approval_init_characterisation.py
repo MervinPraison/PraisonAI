@@ -167,6 +167,18 @@ def test_approval_config_fields_are_copied():
     assert a._permission_manager is None
 
 
+@pytest.mark.parametrize("make", [lambda **kw: ApprovalConfig(**kw), dict])
+@pytest.mark.parametrize("value, mode", [
+    ("bypass", PermissionMode.BYPASS), ("yolo", PermissionMode.BYPASS),
+    ("bypass_permissions", PermissionMode.BYPASS), ("PLAN", PermissionMode.PLAN),
+    ("dont-ask", PermissionMode.DONT_ASK), ("unknown", None), (None, None),
+])
+def test_permission_mode_field_takes_the_same_names_as_approval(make, value, mode):
+    a = _agent(approval=make(permission_mode=value))
+    assert a._permission_mode is mode
+    assert a._is_bypass_mode() is (mode is PermissionMode.BYPASS)
+
+
 def test_dict_is_read_as_approval_config():
     b = object()
     a = _agent(approval={"backend": b, "all_tools": True, "timeout": 5})
@@ -251,6 +263,22 @@ def test_permissions_list_keeps_only_rule_objects():
     rule = PermissionRule(pattern="lookup", action=PermissionAction.DENY)
     mgr = _agent(approval={"permissions": [rule, "junk"]})._permission_manager
     assert mgr.get_rules() == [rule]
+
+
+def test_rules_and_session_approvals_end_with_their_agent():
+    saved = PermissionManager()
+    kept = PermissionRule(pattern="read:*", action=PermissionAction.ALLOW)
+    saved.add_rule(kept)
+    rules = [kept, PermissionRule(pattern="send_email", action=PermissionAction.ALLOW, priority=9),
+             PermissionRule(pattern="lookup", action=PermissionAction.DENY)]
+    mgr = _agent(approval={"permissions": rules})._permission_manager
+    assert [r.pattern for r in mgr.get_rules()] == ["send_email", "read:*", "read:*", "lookup"]
+    mgr.approve("bash:ls", True, scope="session")
+    mgr.approve("bash:pwd", True, scope="always")
+    mgr.add_rule(PermissionRule(pattern="web:*", action=PermissionAction.ASK))  # saves the store
+    later = PermissionManager()
+    assert [r.pattern for r in later.get_rules()] == ["read:*", "web:*"]
+    assert not later.check("bash:ls", "a").approved and later.check("bash:pwd", "a").approved
 
 
 @pytest.mark.parametrize("permissions, has_manager", [({}, False), ([], False), ("junk", True)])

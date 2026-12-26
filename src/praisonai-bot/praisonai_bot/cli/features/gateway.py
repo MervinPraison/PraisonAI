@@ -13,50 +13,15 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
+from praisonaiagents.gateway import (
+    GATEWAY_FATAL_CONFIG_EXIT_CODE,
+    GATEWAY_OK_EXIT_CODE,
+    GATEWAY_RESTART_EXIT_CODE,  # noqa: F401
+    FatalConfigError,
+    classify_exit_reason,
+)
+
 logger = logging.getLogger(__name__)
-
-# Restart-intent exit-code protocol (Issue #2437). Source of truth lives in
-# core; fall back to the sysexits.h values only when running against an older
-# core that predates the protocol. We import the gateway package first and read
-# the symbols off it, so a genuinely broken core install (an ImportError raised
-# *while importing* praisonaiagents.gateway) still surfaces instead of being
-# silently masked by the fallback — only the absence of the new symbols
-# (AttributeError) triggers the compatibility shims.
-
-
-def _gateway_exit_protocol_fallbacks():
-    """Build the (constants, FatalConfigError, classifier) fallback tuple."""
-    ok, restart, fatal = 0, 75, 78
-
-    class FatalConfigError(Exception):
-        """Fallback fatal-config error when core lacks the protocol."""
-
-    def classify_exit_reason(exc):
-        if exc is None or isinstance(exc, KeyboardInterrupt):
-            return ok
-        if isinstance(exc, FatalConfigError):
-            return fatal
-        return restart
-
-    return ok, restart, fatal, FatalConfigError, classify_exit_reason
-
-
-try:
-    import praisonaiagents.gateway as _gw
-
-    GATEWAY_OK_EXIT_CODE = _gw.GATEWAY_OK_EXIT_CODE
-    GATEWAY_RESTART_EXIT_CODE = _gw.GATEWAY_RESTART_EXIT_CODE
-    GATEWAY_FATAL_CONFIG_EXIT_CODE = _gw.GATEWAY_FATAL_CONFIG_EXIT_CODE
-    FatalConfigError = _gw.FatalConfigError
-    classify_exit_reason = _gw.classify_exit_reason
-except (ModuleNotFoundError, AttributeError):  # pragma: no cover - old/absent core
-    (
-        GATEWAY_OK_EXIT_CODE,
-        GATEWAY_RESTART_EXIT_CODE,
-        GATEWAY_FATAL_CONFIG_EXIT_CODE,
-        FatalConfigError,
-        classify_exit_reason,
-    ) = _gateway_exit_protocol_fallbacks()
 
 
 def _load_praisonai_env_file() -> Dict[str, str]:
@@ -1051,10 +1016,11 @@ class GatewayHandler:
                 from ...scheduler.config_loader import schedule_job_from_config
 
                 if session_id:
-                    if not channel:
-                        print("Error: --session-id requires --channel")
+                    if channel:
+                        deliver["session_id"] = session_id
+                    elif session_target != "main":
+                        print("Error: --session-id requires --channel or --session-target main")
                         return 1
-                    deliver["session_id"] = session_id
                     if session_target == "main":
                         entry["session_id"] = session_id
                 if session_target:
@@ -1122,12 +1088,15 @@ class GatewayHandler:
             print(f"PID lock status: Unavailable ({e})")
         
         # Try to connect to health endpoint
-        url = f"http://{host}:{port}/health"
+        from praisonai_bot.gateway.port_utils import local_endpoint
+
+        scheme, tls = local_endpoint(host, port)
+        url = f"{scheme}://{host}:{port}/health"
         
         try:
             import time as _time
 
-            with urllib.request.urlopen(url, timeout=5) as response:
+            with urllib.request.urlopen(url, timeout=5, **tls) as response:
                 data = json.loads(response.read().decode())
                 print(f"Gateway Status: {data.get('status', 'unknown')}")
                 print(f"  Uptime: {data.get('uptime', 0):.1f}s")
@@ -1198,7 +1167,10 @@ class GatewayHandler:
         except Exception:
             return
 
-        url = f"http://{host}:{port}/info"
+        from praisonai_bot.gateway.port_utils import local_endpoint
+
+        scheme, tls = local_endpoint(host, port)
+        url = f"{scheme}://{host}:{port}/info"
         try:
             req = urllib.request.Request(url)
             token = __import__("os").environ.get("GATEWAY_AUTH_TOKEN", "").strip()
@@ -1207,7 +1179,7 @@ class GatewayHandler:
             # HTTP probe deliberately omits it rather than expose the credential.
             if token and host in ("127.0.0.1", "localhost", "::1"):
                 req.add_header("Authorization", f"Bearer {token}")
-            with urllib.request.urlopen(req, timeout=3) as response:
+            with urllib.request.urlopen(req, timeout=3, **tls) as response:
                 data = json.loads(response.read().decode())
         except Exception:
             return

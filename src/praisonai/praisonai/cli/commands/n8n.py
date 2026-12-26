@@ -6,6 +6,7 @@ CLI commands for n8n workflow integration.
 
 import typer
 import logging
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Optional
 
@@ -17,6 +18,22 @@ app = typer.Typer(
     no_args_is_help=True,
     rich_markup_mode="rich"
 )
+
+@contextmanager
+def _n8n_errors(hint: str = "Make sure n8n is running and accessible"):
+    """Print an error of the block and exit with code 1; ``hint`` follows a refused connection."""
+    try:
+        yield
+    except ImportError:
+        typer.echo("Error: n8n dependencies not installed. Run: pip install 'praisonai[n8n]'", err=True)
+        raise typer.Exit(1)
+    except ConnectionError as e:
+        typer.echo(f"Connection Error: {e}", err=True)
+        typer.echo(f"💡 {hint}")
+        raise typer.Exit(1)
+    except Exception as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(1)
 
 @app.command()
 def export(
@@ -39,7 +56,8 @@ def export(
         import json
         
         # Load YAML workflow
-        with open(yaml_path, 'r') as f:
+        from praisonaiagents.utils.text_file import open_text
+        with open_text(yaml_path) as f:
             yaml_workflow = yaml_lib.safe_load(f)
         
         # Convert to n8n format
@@ -126,7 +144,7 @@ def preview(
         praisonai n8n preview my-workflow.yaml
         praisonai n8n preview my-workflow.yaml --n8n-url http://n8n.example.com
     """
-    try:
+    with _n8n_errors("Make sure n8n is running. Start with: npx n8n start"):
         from praisonai.n8n import preview_workflow
         
         # Preview workflow in n8n
@@ -144,20 +162,6 @@ def preview(
             typer.echo(f"💡 Open the URL above to view/edit your workflow visually")
         else:
             typer.echo(f"💡 Browser should open automatically. If not, visit the URL above")
-            
-    except ImportError:
-        typer.echo("Error: n8n dependencies not installed. Run: pip install 'praisonai[n8n]'", err=True)
-        raise typer.Exit(1)
-    except FileNotFoundError as e:
-        typer.echo(f"Error: {e}", err=True)
-        raise typer.Exit(1)
-    except ConnectionError as e:
-        typer.echo(f"Connection Error: {e}", err=True)
-        typer.echo("💡 Make sure n8n is running. Start with: npx n8n start")
-        raise typer.Exit(1)
-    except Exception as e:
-        typer.echo(f"Error: {e}", err=True)
-        raise typer.Exit(1)
 
 @app.command()
 def pull(
@@ -171,7 +175,7 @@ def pull(
     Example:
         praisonai n8n pull abc123 my-workflow.yaml
     """
-    try:
+    with _n8n_errors():
         from praisonai.n8n import export_from_n8n
         
         # Export from n8n to YAML
@@ -184,17 +188,6 @@ def pull(
         
         typer.echo(f"✅ Pulled workflow {workflow_id} to: {output_path}")
         typer.echo(f"💡 Run 'praisonai run {output_path}' to execute the workflow")
-        
-    except ImportError:
-        typer.echo("Error: n8n dependencies not installed. Run: pip install 'praisonai[n8n]'", err=True)
-        raise typer.Exit(1)
-    except ConnectionError as e:
-        typer.echo(f"Connection Error: {e}", err=True)
-        typer.echo("💡 Make sure n8n is running and accessible")
-        raise typer.Exit(1)
-    except Exception as e:
-        typer.echo(f"Error: {e}", err=True)
-        raise typer.Exit(1)
 
 @app.command()
 def push(
@@ -208,7 +201,7 @@ def push(
     Example:
         praisonai n8n push my-workflow.yaml abc123
     """
-    try:
+    with _n8n_errors():
         from praisonai.n8n import sync_workflow
         
         # Sync workflow with n8n
@@ -221,20 +214,6 @@ def push(
         
         typer.echo(f"✅ Synced workflow {workflow_id}")
         typer.echo(f"🌐 Editor URL: {editor_url}")
-        
-    except ImportError:
-        typer.echo("Error: n8n dependencies not installed. Run: pip install 'praisonai[n8n]'", err=True)
-        raise typer.Exit(1)
-    except FileNotFoundError as e:
-        typer.echo(f"Error: {e}", err=True)
-        raise typer.Exit(1)
-    except ConnectionError as e:
-        typer.echo(f"Connection Error: {e}", err=True)
-        typer.echo("💡 Make sure n8n is running and accessible")
-        raise typer.Exit(1)
-    except Exception as e:
-        typer.echo(f"Error: {e}", err=True)
-        raise typer.Exit(1)
 
 @app.command(name="test")
 def test_connection(
@@ -291,36 +270,26 @@ def list_workflows(
     """
     client = None
     try:
-        from praisonai.n8n import N8nClient
+        with _n8n_errors():
+            from praisonai.n8n import N8nClient
         
-        client = N8nClient(base_url=n8n_url, api_key=api_key)
+            client = N8nClient(base_url=n8n_url, api_key=api_key)
         
-        workflows = client.list_workflows()
+            workflows = client.list_workflows()
         
-        if not workflows:
-            typer.echo("No workflows found in n8n")
-        else:
-            typer.echo(f"Found {len(workflows)} workflows:")
-            typer.echo()
+            if not workflows:
+                typer.echo("No workflows found in n8n")
+            else:
+                typer.echo(f"Found {len(workflows)} workflows:")
+                typer.echo()
             
-            for workflow in workflows:
-                workflow_id = workflow.get('id', 'Unknown')
-                name = workflow.get('name', 'Untitled')
-                active = workflow.get('active', False)
-                status = "✅ Active" if active else "⏸️  Inactive"
+                for workflow in workflows:
+                    workflow_id = workflow.get('id', 'Unknown')
+                    name = workflow.get('name', 'Untitled')
+                    active = workflow.get('active', False)
+                    status = "✅ Active" if active else "⏸️  Inactive"
                 
-                typer.echo(f"  {workflow_id}: {name} ({status})")
-        
-    except ImportError:
-        typer.echo("Error: n8n dependencies not installed. Run: pip install 'praisonai[n8n]'", err=True)
-        raise typer.Exit(1)
-    except ConnectionError as e:
-        typer.echo(f"Connection Error: {e}", err=True)
-        typer.echo("💡 Make sure n8n is running and accessible")
-        raise typer.Exit(1)
-    except Exception as e:
-        typer.echo(f"Error: {e}", err=True)
-        raise typer.Exit(1)
+                    typer.echo(f"  {workflow_id}: {name} ({status})")
     finally:
         if client is not None:
             client.close()

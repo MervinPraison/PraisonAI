@@ -18,6 +18,7 @@ from praisonaiagents.ui.agui.conversion import (
     extract_user_input,
 )
 from praisonaiagents.ui.agui.streaming import (
+    _run_failed_event,
     create_run_error_event,
     async_stream_agent_response,
     async_stream_agents_response,
@@ -47,6 +48,12 @@ class AGUI:
         
         app = FastAPI()
         app.include_router(agui.get_router())
+    
+    The router has no authentication of its own: add it to the app or in front
+    of it. For an app that only this machine uses, refuse the pages of other
+    sites when you serve it:
+        from praisonaiagents.agent.origin_guard import guard_loopback_requests
+        uvicorn.run(guard_loopback_requests(app, "127.0.0.1"), host="127.0.0.1")
     
     Args:
         agent: Single PraisonAI Agent instance
@@ -198,5 +205,4 @@ class AGUI:
                 yield create_run_error_event("No agent or agents configured")
         
         except Exception as e:
-            logger.error(f"Error running agent: {e}", exc_info=True)
-            yield create_run_error_event(str(e))
+            yield _run_failed_event(e, run_id)

@@ -66,6 +66,20 @@ def test_register_approval_backend_wires_sender_and_target():
     assert backend._channel_send_func == bot.render_presentation
 
 
+def test_register_binds_a_backend_that_was_made_before_the_loop():
+    """A turn in a worker thread asks on the channel's loop, so a backend made
+    together with the agent has to learn that loop when it is registered."""
+    bot = _make_bot()
+    backend = PresentationApprovalBackend(allowed_actors={"owner"})
+    assert backend._loop is None
+
+    async def run():
+        bot.register_approval_backend(backend, target="chat-1")
+        return backend._loop is asyncio.get_running_loop()
+
+    assert asyncio.run(run())
+
+
 def test_register_preserves_existing_sender_and_couples_target():
     """A backend that already carries its own sender belongs to a different
     transport: registering must not split it (redirect only the target) — both

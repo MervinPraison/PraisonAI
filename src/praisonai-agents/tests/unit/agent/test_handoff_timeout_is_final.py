@@ -337,8 +337,18 @@ def test_a_sync_target_that_waits_for_a_free_worker_has_not_begun(release):
     asyncio.run(main())
 
 
-def test_a_sync_target_that_queues_for_its_turn_is_not_run_again(release):
-    """Its thread cannot be called off: the abandoned attempt runs as soon as the agent is free."""
+def _edge(target, typed, limit=LIMIT):
+    config = HandoffConfig(timeout_seconds=limit)
+    return TypedHandoff(target, Payload, config=config) if typed else Handoff(target, config=config)
+
+
+def _ask(edge, source, text="go"):
+    return edge.execute_async(source, Payload(task=text) if isinstance(edge, TypedHandoff) else text)
+
+
+@pytest.mark.parametrize("typed", [True, False])
+def test_a_sync_target_that_queues_for_its_turn_does_not_begin_later(release, typed):
+    """The abandoned attempt gets the agent after the time limit: it stops, so trying again is safe."""
     busy, charged = threading.Event(), []
 
     def own_turn(request):
@@ -353,7 +363,6 @@ def test_a_sync_target_that_queues_for_its_turn_is_not_run_again(release):
     target = Agent(name="target", instructions="x", llm=ScriptedModel([own_turn, charge, charge]))
     target.achat = None
     source = Agent(name="source", instructions="x", llm=ScriptedModel(["unused"]))
-    edge = Handoff(target, config=HandoffConfig(timeout_seconds=LIMIT))
 
     async def main():
         own = asyncio.get_running_loop().run_in_executor(None, target.chat, "own")
@@ -361,14 +370,151 @@ def test_a_sync_target_that_queues_for_its_turn_is_not_run_again(release):
             await asyncio.sleep(0.01)
         try:
             with pytest.raises(HandoffTimeoutError) as error:
-                await edge.execute_async(source, "go")
-            assert not charged and error.value.target_started
+                await _ask(_edge(target, typed), source)
+            assert not error.value.target_started
         finally:
             release.set()
         assert await own == "own"
 
     asyncio.run(main())  # waits for the abandoned thread
-    assert charged == [1]
+    assert not charged
+
+
+@pytest.mark.parametrize("sync", [True, False])
+def test_a_target_that_queues_for_another_agent_has_begun(release, sync):
+    """A target that is not an agent itself, only wraps one, may have done anything before that wait."""
+    busy, charged = threading.Event(), []
+
+    def own_turn(request):
+        busy.set()
+        release.wait(10)
+        return "own"
+
+    inner = Agent(name="inner", instructions="x", llm=ScriptedModel([own_turn, "late"]))
+
+    def chat(prompt, **kwargs):
+        charged.append(1)
+        return inner.chat(prompt)
+
+    target = SimpleNamespace(name="target", chat=chat, chat_history=[], tools=[])
+    source = Agent(name="source", instructions="x", llm=ScriptedModel(["unused"]))
+    holder = threading.Thread(target=inner.chat, args=("own",), daemon=True)
+    holder.start()
+    assert busy.wait(5)
+
+    async def main():
+        try:
+            await _ask(_edge(target, False), source)
+        finally:
+            release.set()
+
+    with pytest.raises(HandoffTimeoutError) as error:
+        _edge(target, False).execute_programmatic(source, "go") if sync else asyncio.run(main())
+    release.set()
+    holder.join(5)
+    assert charged == [1] and error.value.target_started
+
+
+@pytest.mark.parametrize("typed", [True, False])
+@pytest.mark.parametrize("second", ["same loop", "other loop", "thread"])
+def test_an_abandoned_sync_target_keeps_its_history_until_it_ends(release, typed, second):
+    own = {"role": "user", "content": "own"}
+    source, target = (Agent(name=n, instructions="x", llm=ScriptedModel(["unused"])) for n in ("source", "target"))
+    target.chat_history = [own]
+    turns, begun = [], threading.Event()
+
+    def chat(prompt, **kwargs):
+        name = "first" if "first" in prompt else "second"
+        target.chat_history.append(f"{name} begins")
+        if name == "second":
+            begun.set()
+        else:
+            release.wait(20)
+        target.chat_history.append(f"{name} ends")
+        turns.append(list(target.chat_history))
+        return name
+
+    target.achat, target.chat = None, chat
+
+    def ask_again():
+        edge = _edge(target, typed, 30)
+        if second == "thread":
+            return edge.execute_programmatic(source, Payload(task="second") if typed else "second")
+        return asyncio.run(_ask(edge, source, "second"))
+
+    async def main():
+        with pytest.raises(HandoffTimeoutError):
+            await _ask(_edge(target, typed), source, "first")
+        again = asyncio.ensure_future(
+            _ask(_edge(target, typed, 30), source, "second") if second == "same loop"
+            else asyncio.to_thread(ask_again))
+        try:
+            assert not await asyncio.to_thread(begun.wait, 0.3)
+        finally:
+            release.set()
+        assert (await again).response == "second"
+
+    asyncio.run(main())
+    assert turns == [[own, "first begins", "first ends"], [own, "second begins", "second ends"]]
+    assert target.chat_history == [own]
+
+
+@pytest.mark.parametrize("typed", [True, False])
+def test_a_handoff_that_waits_for_an_abandoned_one_does_not_begin_later(release, typed):
+    source, target = (Agent(name=n, instructions="x", llm=ScriptedModel(["unused"])) for n in ("source", "target"))
+    ran = []
+    target.achat, target.chat = None, lambda prompt, **kwargs: ran.append(prompt) or release.wait(20) or "late"
+
+    async def main():
+        try:
+            for started in (True, False):
+                with pytest.raises(HandoffTimeoutError) as error:
+                    await _ask(_edge(target, typed), source)
+                assert error.value.target_started is started
+        finally:
+            release.set()
+
+    asyncio.run(main())
+    assert len(ran) == 1
+
+
+@pytest.mark.parametrize("typed", [True, False])
+@pytest.mark.parametrize("ended_by", ["limit", "cancel"])
+def test_an_abandoned_sync_target_starts_no_tool(release, typed, ended_by):
+    """It is still in its model request when nobody waits for it any more."""
+    from praisonaiagents.agent.chat_mixin import record_turns
+
+    asked, charged = threading.Event(), []
+
+    def charge():
+        """Charge the card."""
+        charged.append(1)
+        return "charged"
+
+    def model(request):
+        asked.set()
+        release.wait(20)
+        return ScriptedModel.tool_call("charge", {})
+
+    target = Agent(name="target", instructions="x", tools=[charge], llm=ScriptedModel([model, "late"]))
+    source = Agent(name="source", instructions="x", tools=[charge], llm=ScriptedModel(["unused"]))
+    target.achat = None
+
+    async def main():
+        call = asyncio.ensure_future(_ask(_edge(target, typed, LIMIT if ended_by == "limit" else 0), source))
+        try:
+            if ended_by == "cancel":
+                await asyncio.to_thread(asked.wait, 10)
+                call.cancel()
+            with pytest.raises((HandoffTimeoutError, asyncio.CancelledError)):
+                await call
+        finally:
+            release.set()
+
+    with record_turns() as turns:
+        asyncio.run(main())
+    assert asked.is_set() and not charged
+    assert [turn["agent"] for turn in turns] == [target]  # the caller's record has the target's turn
 
 
 def test_a_second_cancel_does_not_reach_the_targets_cleanup(monkeypatch):

@@ -299,6 +299,44 @@ class WorkflowStepError(Exception):
         self.cause = cause
         self.errors = errors or []
 
+def _stopped() -> bool:
+    """Whether the caller of this run has gone, e.g. a cancelled ``astart()``."""
+    from ..agent.chat_mixin import _run_stops
+    return any(stop.is_set() for stop in _run_stops.get())
+
+
+def _raise_if_stopped() -> None:
+    """Called before each step: a worker thread cannot be ended from outside."""
+    if _stopped():
+        raise InterruptedError("Workflow cancelled")
+
+
+def _names_a_file(value: Any) -> bool:
+    """Whether ``value`` is an existing file, a URL or a content part."""
+    if isinstance(value, dict):
+        return "type" in value
+    if not isinstance(value, (str, os.PathLike)):
+        return False
+    path = os.fspath(value)
+    return path.startswith(("http://", "https://", "data:")) or os.path.isfile(path)
+
+
+def _variable_images(variables: Dict[str, Any]) -> Optional[list]:
+    """The images that a workflow variable names for a step without images of its own.
+
+    Such a variable can also be a word of the task: a container image, a record,
+    or a file that a later step writes. Such a value stays text for the prompt.
+    """
+    for name in ("image_path", "image_url", "image"):
+        value = variables.get(name)
+        if value:
+            images = list(value) if isinstance(value, (list, tuple)) else [value]
+            if all(_names_a_file(image) for image in images):
+                return images
+            logger.warning("Workflow variable %r names no existing file or URL; no image is attached", name)
+    return None
+
+
 def _step_chat(agent: Any, action: Any, **kwargs: Any) -> Any:
     """``agent.chat(...)`` for a step; a turn cut by the agent's time limit fails the step."""
     from ..agent.chat_mixin import _chat_or_raise_if_cut
@@ -1974,11 +2012,11 @@ class AgentFlow:
                             result = self._run_impl(input, llm, verbose, stream)
                         finally:
                             self._active_shared_compute = None
-                if _run is not None and isinstance(result, dict) and result.get("status") == "failed":
+                if _run is not None and isinstance(result, dict) and result.get("status") in ("failed", "cancelled"):
                     _run["status"] = "failed"
                 return result
         except Exception:
-            self.status = "failed"
+            self.status = "cancelled" if _stopped() else "failed"
             raise
         finally:
             # Restore the generation the caller's context carried before this
@@ -2252,6 +2290,7 @@ class AgentFlow:
         # Process steps (may include Route, Parallel, Loop, Repeat)
         i = 0
         while i < len(self.steps):
+            _raise_if_stopped()
             step = self.steps[i]
             
             # Handle special pattern types
@@ -2544,38 +2583,14 @@ class AgentFlow:
                         if validation_feedback:
                             action = f"{action}\n\nPrevious attempt feedback: {validation_feedback}"
                         
-                        # Check if this is a specialized agent (AudioAgent, VideoAgent, ImageAgent, OCRAgent)
                         agent_class_name = agent.__class__.__name__
-                        if agent_class_name in ('AudioAgent', 'VideoAgent', 'ImageAgent', 'OCRAgent', 'DeepResearchAgent'):
-                            # Use specialized agent dispatch
-                            output = self._execute_specialized_agent(
-                                agent, agent_class_name, action, step, all_variables, stream,
-                                previous_output=previous_output, task_input=input,
-                            )
-                        else:
-                            # Standard Agent with chat() method
-                            # Handle images/attachments if present - check step.images first, then variables
-                            step_attachments = getattr(step, 'images', None)
-                            if not step_attachments:
-                                # Check for image_path, image_url, or image in variables
-                                image_var = all_variables.get('image_path') or all_variables.get('image_url') or all_variables.get('image')
-                                if image_var:
-                                    step_attachments = [image_var] if isinstance(image_var, str) else image_var
-                                    logger.debug(f"Passing image attachment to agent: {image_var}")
-                            chat_kwargs = {"stream": stream, **self._step_output_kwargs(step)}
-                            if step_attachments:
-                                chat_kwargs["attachments"] = step_attachments
-                            
-                            # Pass tool_choice from YAML if specified (auto, required, none)
-                            # This forces the LLM to use tools when tool_choice='required'
-                            yaml_tool_choice = getattr(agent, '_yaml_tool_choice', None)
-                            if yaml_tool_choice:
-                                chat_kwargs["tool_choice"] = yaml_tool_choice
-                            
-                            output = _step_chat(agent, action, **chat_kwargs)
-                            
+                        output = self._execute_specialized_agent(
+                            agent, agent_class_name, action, step, all_variables, stream,
+                            previous_output=previous_output, task_input=input,
+                        )
+                        if agent_class_name not in ('AudioAgent', 'VideoAgent', 'ImageAgent', 'OCRAgent', 'DeepResearchAgent'):
                             # Parse JSON output if output_json was requested and output is a string
-                            if chat_kwargs.get("output_json") and output and isinstance(output, str):
+                            if _step_output_schema(step)[0] and output and isinstance(output, str):
                                 output = _parse_json_output(output, step.name)
                             
                             # Handle output_pydantic if present
@@ -2591,36 +2606,7 @@ class AgentFlow:
                             
                     elif step.action:
                         # Action with agent_config - create temporary agent
-                        from ..agent.agent import Agent
-                        config = step.agent_config or self.default_agent_config or {}
-                        
-                        # Get tools from step or config
-                        step_tools = step.tools or config.get("tools", [])
-                        
-                        temp_agent = Agent(
-                            name=config.get("name", step.name),
-                            role=config.get("role", "Assistant"),
-                            goal=config.get("goal", "Complete the task"),
-                            llm=config.get("llm", model),
-                            tools=step_tools if step_tools else None,
-                            output=self.output,  # Propagate output config
-                            context=self.context,  # Propagate context management
-                            memory=self.memory,  # Propagate memory config
-                            knowledge=self.knowledge,  # Propagate knowledge/RAG
-                            guardrails=self.guardrails,  # Propagate guardrails
-                            web=self.web,  # Propagate web search/fetch
-                            reflection=self.reflection,  # Propagate self-reflection
-                            autonomy=self.autonomy,  # Propagate autonomy settings
-                            caching=self.caching,  # Propagate caching config
-                            hooks=self.hooks,  # Propagate hooks/callbacks
-                        )
-                        # An action-only step builds its agent here, after the
-                        # run's initial attach(). Bind it to the shared sandbox
-                        # too, so its shell/file tools land in the same instance
-                        # as every other step instead of running locally.
-                        shared = getattr(self, "_active_shared_compute", None)
-                        if shared is not None:
-                            shared.attach([temp_agent])
+                        temp_agent = self._action_agent(step, model)
                         # Substitute variables in action
                         action = self._render_template(step.action, all_variables, previous_output, input)
                         
@@ -2640,16 +2626,15 @@ class AgentFlow:
                         
                 except Exception as e:
                     step_error = e
-                    output = f"Error: {e}"
-                    
+                    output = None  # the error text is no output for the next step
+
                     # Gap 3b fix: Check if error is retryable and implement exponential backoff
                     is_retryable = getattr(e, 'is_retryable', not isinstance(e, InterruptedError))  # Default to retryable
                     if not is_retryable:
                         # Non-retryable error - break out of retry loop immediately
                         if verbose:
                             print(f"❌ {step.name} failed with non-retryable error: {redact_outbound(str(e))}")
-                        if isinstance(e, InterruptedError):
-                            self._notify_step_error(step, e)
+                        self._notify_step_error(step, e)
                         break
                     
                     retry_count += 1
@@ -2703,8 +2688,8 @@ class AgentFlow:
             # Honor the step's on_error flow-control setting. When a step
             # exhausts its retries (error or unresolved guardrail) and
             # on_error == "stop" (the Task default), abort the workflow and mark
-            # it failed instead of feeding the error string forward into the next
-            # step and falsely reporting overall success.
+            # it failed instead of running the next step without this one's output
+            # and falsely reporting overall success.
             if step_failed and getattr(step, 'on_error', 'stop') == 'stop':
                 self.status = "failed"
                 results.append({
@@ -2787,8 +2772,10 @@ class AgentFlow:
                     logger.warning("Could not cache workflow step '%s'", step.name)
             
             if verbose:
-                shown = redact_outbound(str(output)) if step_failed else str(output)
-                print(f"✅ {step.name}: {shown}")
+                if step_failed:
+                    print(f"⚠️ {step.name} failed: {redact_outbound(str(failure_reason))}")
+                else:
+                    print(f"✅ {step.name}: {output}")
             
             # Handle early stop
             if stop:
@@ -2801,7 +2788,9 @@ class AgentFlow:
             all_variables[var_name] = output
             
             # Validate output and warn about issues
-            if output is None:
+            if step_error:
+                pass  # reported above; there is no output to look at
+            elif output is None:
                 logger.warning(f"⚠️  Step '{step.name}': Output is None. Agent may not have returned expected format.")
                 if verbose:
                     print(f"⚠️  WARNING: Step '{step.name}' output is None!")
@@ -2826,7 +2815,9 @@ class AgentFlow:
         # step with on_error="continue" that still failed) instead of always
         # reporting "completed". A prior on_error="stop" break already set
         # self.status = "failed".
-        if self.status != "failed" and any(
+        if _stopped():  # also when the step that ran at the cancel was the last one
+            self.status = "cancelled"
+        elif self.status != "failed" and any(
             r.get("status") == "failed" for r in results
         ):
             self.status = "failed"
@@ -2839,7 +2830,7 @@ class AgentFlow:
         final_result = {
             # A failed run must not expose an earlier step's value as its
             # output; partial results stay available under "steps".
-            "output": None if self.status == "failed" else previous_output,
+            "output": previous_output if self.status == "completed" else None,
             "steps": results,
             "variables": all_variables,
             "status": self.status
@@ -2847,7 +2838,7 @@ class AgentFlow:
         # Surface *why* a failed run failed. Callers (the CLI included) read
         # result["error"]; without it a genuine failure printed
         # "Workflow failed: Unknown error".
-        if self.status == "failed":
+        if self.status != "completed":
             reasons = [
                 f"{r.get('step')}: {r.get('error')}"
                 for r in results
@@ -2862,7 +2853,7 @@ class AgentFlow:
                 ]
                 final_result["error"] = (
                     "step(s) failed: " + ", ".join(failed_names)
-                    if failed_names else "workflow failed"
+                    if failed_names else f"workflow {self.status}"
                 )
         
         # Call on_workflow_complete callback
@@ -2894,13 +2885,15 @@ class AgentFlow:
         
         # Run the synchronous version in a thread pool
         # Use copy_context_to_callable to propagate contextvars (needed for trace emission)
+        from ..agent.chat_mixin import _stop_scope
         from ..trace.context_events import copy_context_to_callable
         loop = asyncio.get_event_loop()
-        result = await loop.run_in_executor(
-            None,
-            copy_context_to_callable(lambda: self.run(input, llm, verbose))
-        )
-        return result
+        # The thread outlives a cancelled await; the stop scope tells it to end.
+        with _stop_scope():
+            return await loop.run_in_executor(
+                None,
+                copy_context_to_callable(lambda: self.run(input, llm, verbose))
+            )
     
     async def arun(
         self,
@@ -3050,6 +3043,7 @@ class AgentFlow:
                         print(f"🛑 Workflow stopped at: {step_name}")
                     break
                 
+                _raise_if_stopped()  # before the manager's own model call
                 # Check if step has tools assigned
                 step_has_tools = bool(getattr(step, 'tools', None) or (hasattr(step, 'agent') and getattr(step.agent, 'tools', None)))
                 
@@ -3173,8 +3167,9 @@ Respond with JSON: {{"approved": true/false, "reason": "Brief explanation"}}
                 
                 step_result = {
                     "step": step_name,
-                    "output": f"Error: {error_msg}",
-                    "status": "failed"
+                    "output": None,
+                    "status": "failed",
+                    "error": error_msg,
                 }
                 results.append(step_result)
                 
@@ -3198,14 +3193,16 @@ Respond with JSON: {{"approved": true/false, "reason": "Brief explanation"}}
                         status = replay.get("status", status)
                     _replay_step_end(replay, status, output, replay.get("variables"))
         
-        if failure_reason is None:
+        if _stopped():
+            self.status, failure_reason = "cancelled", failure_reason or "workflow cancelled"
+        elif failure_reason is None:
             self.status = "completed"
         
         self._reset_approval_token()
         
         final_result = {
             # Same contract as the sequential path: no stale output on failure.
-            "output": None if self.status == "failed" else previous_output,
+            "output": previous_output if self.status == "completed" else None,
             "steps": results,
             "variables": all_variables,
             "status": self.status
@@ -3291,6 +3288,13 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
             logger.error(f"Planning failed: {e}")
             return None
     
+    def _attach_file_permissions(self, agent: Any) -> None:
+        """Apply the ``permissions`` of the workflow's YAML file to ``agent``."""
+        from ..permissions.manager import attach_file_permissions
+        attach_file_permissions(agent, {}, {"permissions": getattr(self, "_file_permissions", None)})
+        if getattr(self, "_prepare_step_agent", None):  # set by the host, for its approval backend
+            self._prepare_step_agent(agent)
+
     def _step_output_kwargs(self, step: 'Task') -> Dict[str, Any]:
         output_json, output_pydantic = _step_output_schema(step)
         if isinstance(output_pydantic, str):
@@ -3440,7 +3444,45 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
         
         # Default: standard Agent with chat() method
         else:
-            return _step_chat(agent, action, stream=stream, **self._step_output_kwargs(step))
+            chat_kwargs = {"stream": stream, **self._step_output_kwargs(step)}
+            attachments = getattr(step, 'images', None) or _variable_images(variables)
+            if attachments:
+                chat_kwargs["attachments"] = [attachments] if isinstance(attachments, str) else attachments
+            # tool_choice from YAML (auto, required, none): 'required' forces a tool call
+            yaml_tool_choice = getattr(agent, '_yaml_tool_choice', None)
+            if yaml_tool_choice:
+                chat_kwargs["tool_choice"] = yaml_tool_choice
+            return _step_chat(agent, action, **chat_kwargs)
+
+    def _action_agent(self, step: 'Task', model: str) -> Any:
+        """The temporary agent of a step that has an action but no agent."""
+        from ..agent.agent import Agent
+        config = step.agent_config or self.default_agent_config or {}
+        agent = Agent(
+            name=config.get("name", step.name),
+            role=config.get("role", "Assistant"),
+            goal=config.get("goal", "Complete the task"),
+            llm=config.get("llm", model),
+            tools=step.tools or config.get("tools") or None,
+            output=self.output,  # Propagate output config
+            context=self.context,  # Propagate context management
+            memory=self.memory,  # Propagate memory config
+            knowledge=self.knowledge,  # Propagate knowledge/RAG
+            guardrails=self.guardrails,  # Propagate guardrails
+            web=self.web,  # Propagate web search/fetch
+            reflection=self.reflection,  # Propagate self-reflection
+            autonomy=self.autonomy,  # Propagate autonomy settings
+            caching=self.caching,  # Propagate caching config
+            hooks=self.hooks,  # Propagate hooks/callbacks
+        )
+        self._attach_file_permissions(agent)
+        # Built after the run's initial attach(). Bind it to the shared sandbox
+        # too, so its shell/file tools land in the same instance as every other
+        # step instead of running locally.
+        shared = getattr(self, "_active_shared_compute", None)
+        if shared is not None:
+            shared.attach([agent])
+        return agent
     
     def _normalize_single_step(self, step: Any, index: int, position: Optional[int] = None) -> 'Task':
         """Normalize a single step to Task.
@@ -3554,6 +3596,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
 
         ``position``: see :meth:`_normalize_single_step`.
         """
+        _raise_if_stopped()
         # Patterns are control flow, not deterministic leaf results. Re-enter
         # them on every run so their conditions and nested Task gates execute;
         # their individual leaves can still reuse cached results.
@@ -3800,6 +3843,8 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                             agent._context_manager._session_cache = self._session_dedup_cache
 
                 action = self._render_template(normalized.action, all_variables, previous_output, input)
+                if self.reasoning:
+                    action = f"Think step by step and reason through this task:\n\n{action}"
                 if validation_feedback:
                     action = f"{action}\n\nPrevious attempt feedback: {validation_feedback}"
 
@@ -3815,25 +3860,10 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                     out = _parse_json_output(out, normalized.name)
                 return out
             elif normalized.action:
-                from ..agent.agent import Agent
-                config = normalized.agent_config or self.default_agent_config or {}
-                temp_agent = Agent(
-                    name=config.get("name", normalized.name),
-                    role=config.get("role", "Assistant"),
-                    goal=config.get("goal", "Complete the task"),
-                    llm=config.get("llm", model),
-                    output=self.output,  # Propagate output config
-                    context=self.context,  # Propagate context management
-                    memory=self.memory,  # Propagate memory config
-                    knowledge=self.knowledge,  # Propagate knowledge/RAG
-                    guardrails=self.guardrails,  # Propagate guardrails
-                    web=self.web,  # Propagate web search/fetch
-                    reflection=self.reflection,  # Propagate self-reflection
-                    autonomy=self.autonomy,  # Propagate autonomy settings
-                    caching=self.caching,  # Propagate caching config
-                    hooks=self.hooks,  # Propagate hooks/callbacks
-                )
+                temp_agent = self._action_agent(normalized, model)
                 action = self._render_template(normalized.action, all_variables, previous_output, input)
+                if self.reasoning:
+                    action = f"Think step by step and reason through this task:\n\n{action}"
                 if validation_feedback:
                     action = f"{action}\n\nPrevious attempt feedback: {validation_feedback}"
 
@@ -3866,7 +3896,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
             if isinstance(all_variables, _WriteTrackingDict):
                 all_variables.failed = True
             error_text = str(step_error) or type(step_error).__name__
-            if produced_nothing:
+            if produced_nothing or (output is None and var_name in all_variables):
                 # As at the top level; an earlier item's value must not remain.
                 all_variables[var_name] = None
             if hasattr(normalized, 'status'):
@@ -3933,6 +3963,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
         if verbose:
             print(f"🔄 {step.name} failed (attempt {retry_count}/{max_retries}), retrying in {backoff_seconds}s: {redact_outbound(str(error))}")
         time.sleep(backoff_seconds)
+        _raise_if_stopped()
 
     def _notify_step_error(self, step, error):
         """Call the ``on_step_error`` hook; a failing hook is logged."""
@@ -3976,6 +4007,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                 output = run_body(validation_feedback)
             except Exception as e:
                 step_error = e
+                output = None  # not the answer that a guardrail refused earlier
                 is_retryable = getattr(e, 'is_retryable', not isinstance(e, InterruptedError))
                 if not is_retryable:
                     break
@@ -4237,6 +4269,22 @@ CONCISE SUMMARY:"""
             return [n for i, child in enumerate(children) for n in self._output_names(child, i)]
         task = self._normalize_single_step(step, index)
         return [task.output_variable or f"{task.name}_output"]
+
+    def _failed_outputs(self) -> List[str]:
+        """Output variables of failed steps, those of an including flow too."""
+        return getattr(self, "_parent_failed_outputs", []) + self._failed_output_names(self.steps)
+
+    def _failed_output_names(self, step: Any, index: int = 0) -> List[str]:
+        """Output variables whose own step failed, so they hold no value."""
+        if isinstance(step, (Include, Discussion)):
+            return []
+        children = _child_steps(step)
+        if children is not None:
+            return [n for i, child in enumerate(children) for n in self._failed_output_names(child, i)]
+        names = self._output_names(step, index)
+        if names and self.step_statuses.get(self._normalize_single_step(step, index).name) != "failed":
+            return []
+        return names
 
     @staticmethod
     def _branch_variable_delta(
@@ -4721,14 +4769,27 @@ CONCISE SUMMARY:"""
         
         # Get items from variable, CSV, or file
         if loop_step.over:
-            if loop_step.over not in all_variables:
+            failed_writer = all_variables.get(loop_step.over) is None and (
+                loop_step.over in self._failed_outputs()
+                # Parallel siblings share the step statuses, so one that succeeded
+                # may have replaced the failure of this branch.
+                or isinstance(all_variables, _WriteTrackingDict) and all_variables.failed
+                and loop_step.over in self._output_names(self.steps)
+            )
+            if loop_step.over not in all_variables and not failed_writer:
                 # A typo in over= used to run zero iterations and report success.
                 raise WorkflowStepError(
                     f"loop(over={loop_step.over!r}): no such workflow variable; "
                     f"known: {sorted(all_variables)}"
                 )
-            items = all_variables[loop_step.over]
-            if isinstance(items, str):
+            items = all_variables.get(loop_step.over)
+            if failed_writer:
+                items = []  # the step that should have filled it failed
+            elif items is None:
+                raise WorkflowStepError(
+                    f"loop(over={loop_step.over!r}): the variable is None, expected a list"
+                )
+            elif isinstance(items, str):
                 # Try to parse as JSON list first (handles agent output like '["a", "b", "c"]')
                 items = self._parse_list_from_string(items)
         elif loop_step.from_csv:
@@ -4937,16 +4998,11 @@ CONCISE SUMMARY:"""
             prev_control_keys: set = set()
             # This scope isolates the in-memory transcript. Keep
             # explicit session and database histories on their existing path.
-            loop_agents = [
-                agent for agent in _step_agents(steps_to_run, include_composed=True)
-                if getattr(agent, "_session_id", None) is None
-                and getattr(agent, "_db", None) is None
-                and not getattr(agent, "auto_save", False)
-            ]
+            loop_agents = _step_agents(steps_to_run, include_composed=True)
             if loop_agents:
-                from ..agent.agent import Agent, _isolate_agent_histories
+                from ..agent.agent import _agents_with_private_history, _isolate_agent_histories
 
-                loop_agents = [agent for agent in loop_agents if isinstance(agent, Agent)]
+                loop_agents = _agents_with_private_history(loop_agents)
             try:
                 for idx, item in enumerate(items):
                     # Add current item (and loop_index / item.<key>) to variables
@@ -5561,13 +5617,17 @@ CONCISE SUMMARY:"""
             recipe_input = self._include_input(include_step, previous_output, input, all_variables)
             
             # Parse and execute the included workflow
+            from ..utils.text_file import read_text
             from .yaml_parser import YAMLWorkflowParser
             parser = YAMLWorkflowParser(tool_registry=tool_registry)
+            parser._including_permissions = getattr(self, "_file_permissions", None)
             # Match parse_file's decoding policy, but read only once: the cache
             # namespace must describe the same snapshot that the parser saw.
-            with open(recipe_yaml, 'r') as recipe_file:
-                recipe_content = recipe_file.read()
+            recipe_content = read_text(recipe_yaml)
             included_workflow = parser.parse_string(recipe_content)
+            host_setup = getattr(self, "_host_setup", None)
+            if host_setup is not None:
+                host_setup(included_workflow)
             parent_cache = getattr(self, "_step_cache", None)
             if parent_cache is not None:
                 from .step_cache import _ScopedStepCache
@@ -5580,6 +5640,7 @@ CONCISE SUMMARY:"""
             included_workflow.variables.update(all_variables)
             included_workflow.variables["previous_output"] = previous_output
             included_workflow._parent_missing_outputs = self._missing_outputs(all_variables)
+            included_workflow._parent_failed_outputs = self._failed_outputs()
             
             # Execute the included workflow
             result = included_workflow.run(
@@ -5633,7 +5694,8 @@ CONCISE SUMMARY:"""
             return fail(f"Included {recipe_name} returned no result")
         if result.get("status") == "failed":
             steps = result.get("steps") or [{}]
-            detail = result.get("output") or (steps[-1] or {}).get("output") or result.get("error", "")
+            last = steps[-1] or {}
+            detail = result.get("error") or result.get("output") or last.get("error") or last.get("output") or ""
             return fail(f"Included {recipe_name} failed: {detail}")
         if verbose:
             print(f"✅ Included recipe {recipe_name} completed")
@@ -5662,6 +5724,7 @@ CONCISE SUMMARY:"""
             **all_variables, "previous_output": previous_output,
         }
         run_copy._parent_missing_outputs = self._missing_outputs(all_variables)
+        run_copy._parent_failed_outputs = self._failed_outputs()
         result = run_copy.run(
             input=recipe_input or "", llm=model, verbose=verbose, stream=stream
         )

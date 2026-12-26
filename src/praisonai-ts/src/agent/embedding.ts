@@ -5,7 +5,7 @@
  * Generates embeddings for text using embedding models.
  */
 
-import { getEmbeddingConfig, mergeSettings } from '../embeddings';
+import { cosineSimilarity, getEmbeddingConfig, mergeSettings } from '../embeddings';
 import { connectionOf, getEnv } from '../llm/openaiClientOptions';
 import type { EmbeddingOptions } from '../llm/embeddings';
 import { setHidden } from '../utils/hidden';
@@ -262,18 +262,7 @@ export class EmbeddingAgent {
     if (a.length !== b.length) {
       throw new Error('Embeddings must have the same dimensions');
     }
-
-    let dotProduct = 0;
-    let normA = 0;
-    let normB = 0;
-
-    for (let i = 0; i < a.length; i++) {
-      dotProduct += a[i] * b[i];
-      normA += a[i] * a[i];
-      normB += b[i] * b[i];
-    }
-
-    return normA === 0 || normB === 0 ? 0 : dotProduct / (Math.sqrt(normA) * Math.sqrt(normB));
+    return cosineSimilarity(a, b);
   }
 
   /**

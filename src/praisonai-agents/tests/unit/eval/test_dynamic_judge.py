@@ -9,6 +9,8 @@ TDD: These tests define the expected behavior for:
 
 from typing import Dict, Any
 
+import pytest
+
 
 class TestOptimizationRuleProtocol:
     """Tests for OptimizationRuleProtocol - pluggable optimization rules."""
@@ -133,6 +135,51 @@ class TestDynamicJudge:
         # The judge should use the custom prompt template
         prompt = judge._build_judge_prompt(output="Flow rate: 100L/min")
         assert "water flow" in prompt.lower() or "flow rate" in prompt.lower()
+
+    @pytest.mark.parametrize("call", ["run", "run_async"])
+    def test_custom_template_gets_a_score_that_can_be_read(self, monkeypatch, call):
+        """A template that names no reply format still yields a parsed verdict (#7949)."""
+        import asyncio
+        from types import SimpleNamespace
+        import litellm
+        from praisonaiagents.eval import Judge, JudgeCriteriaConfig
+
+        prompts = []
+
+        def reply(**kwargs):
+            prompt = kwargs["messages"][0]["content"]
+            prompts.append(prompt)
+            text = "SCORE: 9\nREASONING: steady" if "SCORE: [" in prompt else "Yes, it is optimal."
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=text))])
+
+        async def areply(**kwargs):
+            return reply(**kwargs)
+
+        monkeypatch.setattr(litellm, "completion", reply)
+        monkeypatch.setattr(litellm, "acompletion", areply)
+        judge = Judge(criteria_config=JudgeCriteriaConfig(
+            name="water",
+            description="Water flow evaluation",
+            prompt_template="Is the water flow optimal? Output: {output}",
+            scoring_dimensions=["flow_rate", "pressure"],
+        ))
+
+        result = getattr(judge, call)(output="50 l/min, credit score: 3")
+        if call == "run_async":
+            result = asyncio.run(result)
+
+        assert (result.score, result.passed, result.reasoning) == (9.0, True, "steady")
+        assert "flow_rate, pressure" in prompts[0]
+
+    @pytest.mark.parametrize("reply_format", ["SCORE: [1-10]", "**Score**: <number>"])
+    def test_template_with_its_own_score_format_is_sent_as_written(self, reply_format):
+        from praisonaiagents.eval import Judge, JudgeCriteriaConfig
+
+        judge = Judge(criteria_config=JudgeCriteriaConfig(
+            name="own", description="Own format", scoring_dimensions=["quality"],
+            prompt_template="Rate {output}\n" + reply_format,
+        ))
+        assert judge._build_judge_prompt(output="x") == "Rate x\n" + reply_format
 
 
 class TestOptimizationRuleRegistry:

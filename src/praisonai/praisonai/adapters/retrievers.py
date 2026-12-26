@@ -15,7 +15,42 @@ from typing import Any, Callable, Dict, List, Optional
 logger = logging.getLogger(__name__)
 
 
-class BasicRetriever:
+def _to_result(hit: Any, **fields: Any) -> Any:
+    """Convert a vector store hit to a RetrievalResult; ``fields`` are set on top."""
+    from praisonaiagents.knowledge.retrieval import RetrievalResult
+    
+    return RetrievalResult(**{
+        "text": hit.text if hasattr(hit, 'text') else str(hit),
+        "score": hit.score if hasattr(hit, 'score') else 1.0,
+        "metadata": hit.metadata if hasattr(hit, 'metadata') else {},
+        "doc_id": hit.id if hasattr(hit, 'id') else None,
+        **fields,
+    })
+
+
+class _ThreadedRetriever:
+    """Async retrieval for retrievers that have a blocking ``retrieve``."""
+    
+    async def aretrieve(
+        self,
+        query: str,
+        top_k: Optional[int] = None,
+        filter: Optional[Dict[str, Any]] = None,
+        **kwargs
+    ) -> List[Any]:
+        """Async retrieval — never blocks the caller's event loop.
+
+        The underlying retrieve() makes synchronous blocking calls
+        (embedding + vector-store query), so it is handed to
+        asyncio.to_thread rather than run on the loop thread. Providers
+        with a native async API should override this to await it directly.
+        """
+        return await asyncio.to_thread(
+            self.retrieve, query, top_k, filter, **kwargs
+        )
+
+
+class BasicRetriever(_ThreadedRetriever):
     """
     Basic vector similarity retriever.
     
@@ -43,8 +78,6 @@ class BasicRetriever:
         **kwargs
     ) -> List[Any]:
         """Retrieve documents by vector similarity."""
-        from praisonaiagents.knowledge.retrieval import RetrievalResult
-        
         k = top_k or self.top_k
         
         # Get query embedding
@@ -60,39 +93,13 @@ class BasicRetriever:
             filter=filter
         )
         
-        # Convert to RetrievalResult
-        retrieval_results = []
-        for r in results:
-            retrieval_results.append(RetrievalResult(
-                text=r.text if hasattr(r, 'text') else str(r),
-                score=r.score if hasattr(r, 'score') else 1.0,
-                metadata=r.metadata if hasattr(r, 'metadata') else {},
-                doc_id=r.id if hasattr(r, 'id') else None,
-                chunk_index=r.metadata.get('chunk_index') if hasattr(r, 'metadata') else None
-            ))
-        
-        return retrieval_results
-    
-    async def aretrieve(
-        self,
-        query: str,
-        top_k: Optional[int] = None,
-        filter: Optional[Dict[str, Any]] = None,
-        **kwargs
-    ) -> List[Any]:
-        """Async retrieval — never blocks the caller's event loop.
-
-        The underlying retrieve() makes synchronous blocking calls
-        (embedding + vector-store query), so it is handed to
-        asyncio.to_thread rather than run on the loop thread. Providers
-        with a native async API should override this to await it directly.
-        """
-        return await asyncio.to_thread(
-            self.retrieve, query, top_k, filter, **kwargs
-        )
+        return [
+            _to_result(r, chunk_index=r.metadata.get('chunk_index') if hasattr(r, 'metadata') else None)
+            for r in results
+        ]
 
 
-class FusionRetriever:
+class FusionRetriever(_ThreadedRetriever):
     """
     Fusion retriever using Reciprocal Rank Fusion.
     
@@ -126,7 +133,7 @@ class FusionRetriever:
         **kwargs
     ) -> List[Any]:
         """Retrieve with query fusion."""
-        from praisonaiagents.knowledge.retrieval import RetrievalResult, reciprocal_rank_fusion
+        from praisonaiagents.knowledge.retrieval import reciprocal_rank_fusion
         
         k = top_k or self.top_k
         
@@ -143,40 +150,12 @@ class FusionRetriever:
                     top_k=k,
                     filter=filter
                 )
-                
-                # Convert to RetrievalResult
-                query_results = []
-                for r in results:
-                    query_results.append(RetrievalResult(
-                        text=r.text if hasattr(r, 'text') else str(r),
-                        score=r.score if hasattr(r, 'score') else 1.0,
-                        metadata=r.metadata if hasattr(r, 'metadata') else {},
-                        doc_id=r.id if hasattr(r, 'id') else None
-                    ))
-                all_results.append(query_results)
+                all_results.append([_to_result(r) for r in results])
         
         # Fuse results using RRF
         fused = reciprocal_rank_fusion(all_results, k=self.rrf_k)
         
         return fused[:k]
-    
-    async def aretrieve(
-        self,
-        query: str,
-        top_k: Optional[int] = None,
-        filter: Optional[Dict[str, Any]] = None,
-        **kwargs
-    ) -> List[Any]:
-        """Async retrieval — never blocks the caller's event loop.
-
-        The underlying retrieve() makes synchronous blocking calls
-        (embedding + vector-store query), so it is handed to
-        asyncio.to_thread rather than run on the loop thread. Providers
-        with a native async API should override this to await it directly.
-        """
-        return await asyncio.to_thread(
-            self.retrieve, query, top_k, filter, **kwargs
-        )
     
     def _generate_query_variations(self, query: str) -> List[str]:
         """Generate query variations."""
@@ -213,7 +192,7 @@ Original query: {query}"""
         return queries[:self.num_queries]
 
 
-class RecursiveRetriever:
+class RecursiveRetriever(_ThreadedRetriever):
     """
     Recursive retriever with depth-limited sub-retrieval.
     
@@ -245,8 +224,6 @@ class RecursiveRetriever:
         **kwargs
     ) -> List[Any]:
         """Retrieve with recursive expansion."""
-        from praisonaiagents.knowledge.retrieval import RetrievalResult
-        
         k = top_k or self.top_k
         seen_ids = set()
         all_results = []
@@ -269,12 +246,7 @@ class RecursiveRetriever:
                         r_id = r.id if hasattr(r, 'id') else r.text[:50]
                         if r_id not in seen_ids:
                             seen_ids.add(r_id)
-                            all_results.append(RetrievalResult(
-                                text=r.text if hasattr(r, 'text') else str(r),
-                                score=r.score if hasattr(r, 'score') else 1.0,
-                                metadata=r.metadata if hasattr(r, 'metadata') else {},
-                                doc_id=r.id if hasattr(r, 'id') else None
-                            ))
+                            all_results.append(_to_result(r))
                             
                             # Generate follow-up query from result
                             if depth < self.max_depth - 1 and self.llm:
@@ -289,24 +261,6 @@ class RecursiveRetriever:
         # Sort by score
         all_results.sort(key=lambda x: x.score, reverse=True)
         return all_results[:k]
-    
-    async def aretrieve(
-        self,
-        query: str,
-        top_k: Optional[int] = None,
-        filter: Optional[Dict[str, Any]] = None,
-        **kwargs
-    ) -> List[Any]:
-        """Async retrieval — never blocks the caller's event loop.
-
-        The underlying retrieve() makes synchronous blocking calls
-        (embedding + vector-store query), so it is handed to
-        asyncio.to_thread rather than run on the loop thread. Providers
-        with a native async API should override this to await it directly.
-        """
-        return await asyncio.to_thread(
-            self.retrieve, query, top_k, filter, **kwargs
-        )
     
     def _generate_follow_up(self, original_query: str, context: str) -> Optional[str]:
         """Generate a follow-up query based on retrieved context."""
@@ -328,7 +282,7 @@ Search result: {context[:500]}"""
         return None
 
 
-class AutoMergeRetriever:
+class AutoMergeRetriever(_ThreadedRetriever):
     """
     Auto-merge retriever that combines adjacent chunks.
     
@@ -358,7 +312,7 @@ class AutoMergeRetriever:
         **kwargs
     ) -> List[Any]:
         """Retrieve and merge adjacent chunks."""
-        from praisonaiagents.knowledge.retrieval import RetrievalResult, merge_adjacent_chunks
+        from praisonaiagents.knowledge.retrieval import merge_adjacent_chunks
         
         k = top_k or self.top_k
         
@@ -373,43 +327,23 @@ class AutoMergeRetriever:
                 filter=filter
             )
             
-            # Convert to RetrievalResult
-            retrieval_results = []
-            for r in results:
-                retrieval_results.append(RetrievalResult(
-                    text=r.text if hasattr(r, 'text') else str(r),
-                    score=r.score if hasattr(r, 'score') else 1.0,
-                    metadata=r.metadata if hasattr(r, 'metadata') else {},
+            retrieval_results = [
+                _to_result(
+                    r,
                     doc_id=r.metadata.get('doc_id') if hasattr(r, 'metadata') else None,
-                    chunk_index=r.metadata.get('chunk_index') if hasattr(r, 'metadata') else None
-                ))
+                    chunk_index=r.metadata.get('chunk_index') if hasattr(r, 'metadata') else None,
+                )
+                for r in results
+            ]
             
             # Merge adjacent chunks
             merged = merge_adjacent_chunks(retrieval_results, max_gap=self.max_gap)
             return merged[:k]
         
         return []
-    
-    async def aretrieve(
-        self,
-        query: str,
-        top_k: Optional[int] = None,
-        filter: Optional[Dict[str, Any]] = None,
-        **kwargs
-    ) -> List[Any]:
-        """Async retrieval — never blocks the caller's event loop.
-
-        The underlying retrieve() makes synchronous blocking calls
-        (embedding + vector-store query), so it is handed to
-        asyncio.to_thread rather than run on the loop thread. Providers
-        with a native async API should override this to await it directly.
-        """
-        return await asyncio.to_thread(
-            self.retrieve, query, top_k, filter, **kwargs
-        )
 
 
-class HybridRetriever:
+class HybridRetriever(_ThreadedRetriever):
     """
     Hybrid retriever combining dense vector retrieval with BM25 keyword retrieval.
     
@@ -521,12 +455,7 @@ class HybridRetriever:
                 )
                 
                 for r in raw_results:
-                    dense_results.append(RetrievalResult(
-                        text=r.text if hasattr(r, 'text') else str(r),
-                        score=r.score if hasattr(r, 'score') else 1.0,
-                        metadata=r.metadata if hasattr(r, 'metadata') else {},
-                        doc_id=r.id if hasattr(r, 'id') else None,
-                    ))
+                    dense_results.append(_to_result(r))
             except Exception as e:
                 logger.warning(f"Dense retrieval failed: {e}")
         
@@ -570,24 +499,6 @@ class HybridRetriever:
             return sparse_results[:k]
         else:
             return []
-    
-    async def aretrieve(
-        self,
-        query: str,
-        top_k: Optional[int] = None,
-        filter: Optional[Dict[str, Any]] = None,
-        **kwargs
-    ) -> List[Any]:
-        """Async retrieval — never blocks the caller's event loop.
-
-        The underlying retrieve() makes synchronous blocking calls
-        (embedding + vector-store query), so it is handed to
-        asyncio.to_thread rather than run on the loop thread. Providers
-        with a native async API should override this to await it directly.
-        """
-        return await asyncio.to_thread(
-            self.retrieve, query, top_k, filter, **kwargs
-        )
 
 
 def register_default_retrievers():

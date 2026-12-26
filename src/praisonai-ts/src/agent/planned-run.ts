@@ -67,7 +67,8 @@ export async function runPlanned(
     }
     step.complete();
   }
-  throwIfCancelled(signal);
+  // The answer of a single step is the whole answer. It counts, also when the run was ended after it.
+  if (steps.length > 1) throwIfCancelled(signal);
   const answer = steps.length === 1 ? results[0].result : await host.turn(reportPrompt(task, results), true, signal);
   plan.complete();
   return answer;

@@ -7,6 +7,9 @@ Provides vector store file management functionality via LiteLLM.
 from dataclasses import dataclass, field
 from typing import Optional, Any, Dict, List
 
+from ._request import call_kwargs, list_items
+from ._response import as_object
+
 
 @dataclass
 class VectorStoreFileResult:
@@ -17,6 +20,20 @@ class VectorStoreFileResult:
     status: Optional[str] = None
     created_at: Optional[int] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
+
+
+def _to_result(
+    response: Any, vector_store_id: str, metadata: Optional[Dict[str, Any]] = None
+) -> VectorStoreFileResult:
+    response = as_object(response)
+    return VectorStoreFileResult(
+        id=getattr(response, 'id', ''),
+        object=getattr(response, 'object', 'vector_store.file'),
+        vector_store_id=getattr(response, 'vector_store_id', vector_store_id),
+        status=getattr(response, 'status', None),
+        created_at=getattr(response, 'created_at', None),
+        metadata=metadata or {},
+    )
 
 
 def vector_store_file_create(
@@ -51,33 +68,18 @@ def vector_store_file_create(
         >>> print(result.id)
     """
     import litellm
-    
-    call_kwargs = {
-        'vector_store_id': vector_store_id,
-        'file_id': file_id,
-        'custom_llm_provider': custom_llm_provider,
-        'timeout': timeout,
-    }
-    
-    if chunking_strategy:
-        call_kwargs['chunking_strategy'] = chunking_strategy
-    if api_key:
-        call_kwargs['api_key'] = api_key
-    if api_base:
-        call_kwargs['api_base'] = api_base
-    
-    call_kwargs.update(kwargs)
-    
-    response = litellm.vector_store_file_create(**call_kwargs)
-    
-    return VectorStoreFileResult(
-        id=getattr(response, 'id', ''),
-        object=getattr(response, 'object', 'vector_store.file'),
-        vector_store_id=getattr(response, 'vector_store_id', vector_store_id),
-        status=getattr(response, 'status', None),
-        created_at=getattr(response, 'created_at', None),
-        metadata=metadata or {},
-    )
+
+    response = litellm.vector_store_file_create(**call_kwargs(
+        {
+            'vector_store_id': vector_store_id,
+            'file_id': file_id,
+            'custom_llm_provider': custom_llm_provider,
+            'timeout': timeout,
+        },
+        {'chunking_strategy': chunking_strategy, 'api_key': api_key, 'api_base': api_base},
+        kwargs,
+    ))
+    return _to_result(response, vector_store_id, metadata)
 
 
 async def avector_store_file_create(
@@ -97,33 +99,18 @@ async def avector_store_file_create(
     See vector_store_file_create() for full documentation.
     """
     import litellm
-    
-    call_kwargs = {
-        'vector_store_id': vector_store_id,
-        'file_id': file_id,
-        'custom_llm_provider': custom_llm_provider,
-        'timeout': timeout,
-    }
-    
-    if chunking_strategy:
-        call_kwargs['chunking_strategy'] = chunking_strategy
-    if api_key:
-        call_kwargs['api_key'] = api_key
-    if api_base:
-        call_kwargs['api_base'] = api_base
-    
-    call_kwargs.update(kwargs)
-    
-    response = await litellm.avector_store_file_create(**call_kwargs)
-    
-    return VectorStoreFileResult(
-        id=getattr(response, 'id', ''),
-        object=getattr(response, 'object', 'vector_store.file'),
-        vector_store_id=getattr(response, 'vector_store_id', vector_store_id),
-        status=getattr(response, 'status', None),
-        created_at=getattr(response, 'created_at', None),
-        metadata=metadata or {},
-    )
+
+    response = await litellm.avector_store_file_create(**call_kwargs(
+        {
+            'vector_store_id': vector_store_id,
+            'file_id': file_id,
+            'custom_llm_provider': custom_llm_provider,
+            'timeout': timeout,
+        },
+        {'chunking_strategy': chunking_strategy, 'api_key': api_key, 'api_base': api_base},
+        kwargs,
+    ))
+    return _to_result(response, vector_store_id, metadata)
 
 
 def vector_store_file_list(
@@ -150,37 +137,17 @@ def vector_store_file_list(
         List of VectorStoreFileResult objects
     """
     import litellm
-    
-    call_kwargs = {
-        'vector_store_id': vector_store_id,
-        'custom_llm_provider': custom_llm_provider,
-        'limit': limit,
-    }
-    
-    if after:
-        call_kwargs['after'] = after
-    if api_key:
-        call_kwargs['api_key'] = api_key
-    if api_base:
-        call_kwargs['api_base'] = api_base
-    
-    call_kwargs.update(kwargs)
-    
-    response = litellm.vector_store_file_list(**call_kwargs)
-    
-    results = []
-    data = getattr(response, 'data', response) if hasattr(response, 'data') else response
-    if isinstance(data, list):
-        for item in data:
-            results.append(VectorStoreFileResult(
-                id=getattr(item, 'id', ''),
-                object=getattr(item, 'object', 'vector_store.file'),
-                vector_store_id=getattr(item, 'vector_store_id', vector_store_id),
-                status=getattr(item, 'status', None),
-                created_at=getattr(item, 'created_at', None),
-            ))
-    
-    return results
+
+    response = litellm.vector_store_file_list(**call_kwargs(
+        {
+            'vector_store_id': vector_store_id,
+            'custom_llm_provider': custom_llm_provider,
+            'limit': limit,
+        },
+        {'after': after, 'api_key': api_key, 'api_base': api_base},
+        kwargs,
+    ))
+    return [_to_result(item, vector_store_id) for item in list_items(as_object(response))]
 
 
 async def avector_store_file_list(
@@ -198,37 +165,17 @@ async def avector_store_file_list(
     See vector_store_file_list() for full documentation.
     """
     import litellm
-    
-    call_kwargs = {
-        'vector_store_id': vector_store_id,
-        'custom_llm_provider': custom_llm_provider,
-        'limit': limit,
-    }
-    
-    if after:
-        call_kwargs['after'] = after
-    if api_key:
-        call_kwargs['api_key'] = api_key
-    if api_base:
-        call_kwargs['api_base'] = api_base
-    
-    call_kwargs.update(kwargs)
-    
-    response = await litellm.avector_store_file_list(**call_kwargs)
-    
-    results = []
-    data = getattr(response, 'data', response) if hasattr(response, 'data') else response
-    if isinstance(data, list):
-        for item in data:
-            results.append(VectorStoreFileResult(
-                id=getattr(item, 'id', ''),
-                object=getattr(item, 'object', 'vector_store.file'),
-                vector_store_id=getattr(item, 'vector_store_id', vector_store_id),
-                status=getattr(item, 'status', None),
-                created_at=getattr(item, 'created_at', None),
-            ))
-    
-    return results
+
+    response = await litellm.avector_store_file_list(**call_kwargs(
+        {
+            'vector_store_id': vector_store_id,
+            'custom_llm_provider': custom_llm_provider,
+            'limit': limit,
+        },
+        {'after': after, 'api_key': api_key, 'api_base': api_base},
+        kwargs,
+    ))
+    return [_to_result(item, vector_store_id) for item in list_items(as_object(response))]
 
 
 def vector_store_file_delete(
@@ -253,22 +200,17 @@ def vector_store_file_delete(
         True if deleted successfully
     """
     import litellm
-    
-    call_kwargs = {
-        'vector_store_id': vector_store_id,
-        'file_id': file_id,
-        'custom_llm_provider': custom_llm_provider,
-    }
-    
-    if api_key:
-        call_kwargs['api_key'] = api_key
-    if api_base:
-        call_kwargs['api_base'] = api_base
-    
-    call_kwargs.update(kwargs)
-    
-    response = litellm.vector_store_file_delete(**call_kwargs)
-    return getattr(response, 'deleted', False)
+
+    response = litellm.vector_store_file_delete(**call_kwargs(
+        {
+            'vector_store_id': vector_store_id,
+            'file_id': file_id,
+            'custom_llm_provider': custom_llm_provider,
+        },
+        {'api_key': api_key, 'api_base': api_base},
+        kwargs,
+    ))
+    return getattr(as_object(response), 'deleted', False)
 
 
 async def avector_store_file_delete(
@@ -285,19 +227,14 @@ async def avector_store_file_delete(
     See vector_store_file_delete() for full documentation.
     """
     import litellm
-    
-    call_kwargs = {
-        'vector_store_id': vector_store_id,
-        'file_id': file_id,
-        'custom_llm_provider': custom_llm_provider,
-    }
-    
-    if api_key:
-        call_kwargs['api_key'] = api_key
-    if api_base:
-        call_kwargs['api_base'] = api_base
-    
-    call_kwargs.update(kwargs)
-    
-    response = await litellm.avector_store_file_delete(**call_kwargs)
-    return getattr(response, 'deleted', False)
+
+    response = await litellm.avector_store_file_delete(**call_kwargs(
+        {
+            'vector_store_id': vector_store_id,
+            'file_id': file_id,
+            'custom_llm_provider': custom_llm_provider,
+        },
+        {'api_key': api_key, 'api_base': api_base},
+        kwargs,
+    ))
+    return getattr(as_object(response), 'deleted', False)

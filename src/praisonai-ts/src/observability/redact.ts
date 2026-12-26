@@ -12,8 +12,9 @@ const REDACT_KEYS = [
 ].sort((a, b) => b.length - a.length);
 const KEYS = REDACT_KEYS.join('|');
 const SENSITIVE_KEY = new RegExp(KEYS);
+const SCHEME = '(?:Bearer|Basic|Token|Digest)\\s+';
 // An auth scheme is taken together with its value, so that the secret goes and not the word `Bearer`.
-const KEY_VALUE = new RegExp(`(["']?)(${KEYS})(["']?\\s*[:=]\\s*["']?)(?:(?:Bearer|Basic|Token|Digest)\\s+)?([^"'\\s,}\\]]+)`, 'gi');
+const KEY_VALUE = new RegExp(`(["']?)(${KEYS})(["']?\\s*[:=]\\s*["']?)(?!(?:${SCHEME})?\\[REDACTED)(?:${SCHEME})?([^"'\\s,}\\]]+)`, 'gi');
 const URL_USER = /([a-z0-9+.-]:\/\/)[^/?#\s]+@/gi;
 /** `?key=`, as Google writes it, and signed links. */
 const URL_KEY = /([?&](?:[\w-]*key|sig|signature)=)[^&\s"'#]+/gi;
@@ -21,7 +22,7 @@ const URL_BOT_TOKEN = /\/bot\d+:[A-Za-z0-9_-]+/g;
 /** Node's words for a header it cannot send, such as a key that was read from a file with its line end. */
 const HEADER_VALUE = /(Headers\.\w+: ")[\s\S]{0,8000}(" is an invalid header value)/g;
 /** `Incorrect API key provided: ...`, and an auth scheme without the name of its header. */
-const NAMED_KEY = /\b(api key(?: provided| supplied| given)?\s*[:=]\s*["']?|(?:Bearer|Basic)\s+(?=[^\s"',]*[\d=]))[^\s"',}\]]{8,}/gi;
+const NAMED_KEY = /\b(api key(?: provided| supplied| given)?\s*[:=]\s*["']?|(?:Bearer|Basic)\s+(?=[^\s"',]*[\d=]))(?!\[REDACTED)[^\s"',}\]]{8,}/gi;
 /** A key on its own, as provider errors quote them: OpenAI, Anthropic, Groq, xAI, Google, GitHub, Slack, AWS. */
 const BARE_KEY = /\b(?:sk-|gsk_|xai-|AIza|gh[oprsu]_|github_pat_|xox[abeoprs]-|AKIA)[A-Za-z0-9_-]{12,}/g;
 

@@ -583,11 +583,13 @@ class TemplatesHandler:
             if tools_files or tools_dirs:
                 print(f"✓ Loaded {len(tool_registry)} tools from overrides")
             
+            # Parse template args into config. They go over the defaults before the
+            # workflow is loaded, as loading fills in its variables.
+            config = self._parse_template_args(template_args, template)
+            template.defaults = {**template.defaults, **config}
+            
             # Load and run workflow
             workflow_config = loader.load_workflow_config(template)
-            
-            # Parse template args into config
-            config = self._parse_template_args(template_args, template)
             
             # Merge config
             if config:
@@ -597,6 +599,8 @@ class TemplatesHandler:
             if "agents" in workflow_config and "tasks" in workflow_config:
                 # Agents format (agents + tasks)
                 from praisonaiagents import Agent, Task, AgentTeam
+                from praisonai._approval_spec import apply_file_approval, attach_file_permissions
+                from praisonai.framework_adapters.praisonai_adapter import PraisonAIAdapter
                 
                 # Build agents
                 agents_config = workflow_config.get("agents", [])
@@ -621,6 +625,8 @@ class TemplatesHandler:
                         llm=agent_cfg.get("llm"),
                         output="verbose" if agent_cfg.get("verbose", True) else "silent"
                     )
+                    attach_file_permissions(agent, agent_cfg, workflow_config)
+                    apply_file_approval(agent, agent_cfg.get("approval"))
                     agents.append(agent)
                     agent_map[agent_cfg.get("name", "Agent")] = agent
                 
@@ -651,10 +657,12 @@ class TemplatesHandler:
                     process=workflow_config.get("process", "sequential"),
                     output=_output_mode
                 )
-                praison_agents.start()
+                output = praison_agents.start()
+                error = PraisonAIAdapter._run_failure(output, tasks, ())
             elif "steps" in workflow_config:
                 # Workflow format (steps) - resolve tools in each step's agent
-                from praisonaiagents import Workflow
+                from praisonai._approval_spec import workflow_with_permissions
+                from praisonai.recipe.core import _workflow_failure
                 
                 # Resolve tools for each step's agent if specified
                 steps = workflow_config.get("steps", [])
@@ -668,11 +676,14 @@ class TemplatesHandler:
                                 template_dir=template_dir
                             )
                 
-                workflow = Workflow(**workflow_config)
-                workflow.run()
+                workflow = workflow_with_permissions(**workflow_config)
+                error = _workflow_failure(workflow.run())
             else:
                 raise ValueError("Invalid workflow config: must have 'agents'+'tasks' or 'steps'")
             
+            if error:
+                print(f"\n✗ Template '{template.name}' failed: {error}")
+                return 1
             print(f"\n✓ Template '{template.name}' completed successfully")
             return 0
             
@@ -1104,11 +1115,12 @@ class TemplatesHandler:
     def _read_metadata(entry: Path) -> Optional[Dict[str, Any]]:
         """What a template folder says about itself, with the loader's defaults; None if it holds no template."""
         import yaml
+        from praisonaiagents.utils.text_file import read_text
 
         if (entry / "TEMPLATE.yaml").exists():
-            return yaml.safe_load((entry / "TEMPLATE.yaml").read_text(encoding="utf-8")) or {}
+            return yaml.safe_load(read_text(entry / "TEMPLATE.yaml")) or {}
         if (entry / "agents.yaml").exists():
-            raw = yaml.safe_load((entry / "agents.yaml").read_text(encoding="utf-8")) or {}
+            raw = yaml.safe_load(read_text(entry / "agents.yaml")) or {}
             return {"name": entry.name, "version": "1.0.0", "workflow": "agents.yaml", **(raw.get("metadata") or {})}
         return None
 

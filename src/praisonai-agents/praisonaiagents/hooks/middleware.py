@@ -42,7 +42,8 @@ They also run around the requests a turn makes for itself: self-reflection, a se
 planner model, an LLM guardrail, learning, the goal judge, panel references. The engine reads those
 replies, so there a hook may change or answer the request, but not edit the reply. A hook
 that answers for the model, such as a cache, should let these through: they have
-``request.context.metadata["internal"]`` set.
+``request.context.metadata["internal"]`` set. ``after_model`` gets its request's context as
+``response.context``.
 
 A reply that stops at the output limit and is continued is made of several requests, so
 ``after_model`` runs for each part. After a tool call, a streamed turn on the LiteLLM route

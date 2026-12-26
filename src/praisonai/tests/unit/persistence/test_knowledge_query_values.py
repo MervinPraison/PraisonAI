@@ -122,3 +122,90 @@ def test_guard_every_store_writing_numbers_into_query_text_is_covered():
     for stem in found:
         path = Path(base.__file__).parent / (stem + ("" if stem == "clickhouse" else "_vector") + ".py")
         assert 'limit = validate_dimension(limit, name="limit")' in path.read_text(), stem
+
+
+# --- ids and filter values: always one literal, never part of the query -------
+
+ODD_VALUES = ["it's", 'say "hi"', "ends with \\", "x') OR ('1'='1", 'x"] or id != "', "日本 \U0001f600\n"]
+
+
+def _lancedb():
+    from praisonai.persistence.knowledge.lancedb import LanceDBKnowledgeStore
+    store = object.__new__(LanceDBKnowledgeStore)
+    table = mock.MagicMock()
+    table.search.return_value.limit.return_value.where.return_value.to_pandas.return_value.iterrows.return_value = []
+    table.search.return_value.where.return_value.to_pandas.return_value.iterrows.return_value = []
+    store._tables = {"docs": table}
+    return store, table
+
+
+def _milvus():
+    from praisonai.persistence.knowledge.milvus import MilvusKnowledgeStore
+    store = object.__new__(MilvusKnowledgeStore)
+    col = mock.MagicMock()
+    col.search.return_value = col.query.return_value = []
+    store._pymilvus = {"Collection": lambda name: col}
+    return store, col
+
+
+def _sql_literals(text):
+    """The values of the single-quoted SQL literals, and the text around them."""
+    import re
+    pattern = r"'((?:[^']|'')*)'"
+    return [m.replace("''", "'") for m in re.findall(pattern, text)], re.sub(pattern, "?", text)
+
+
+def _json_literals(text):
+    import json
+    import re
+    pattern = r'"(?:[^"\\]|\\.)*"'
+    return [json.loads(m) for m in re.findall(pattern, text)], re.sub(pattern, "?", text)
+
+
+@pytest.mark.parametrize("value", ODD_VALUES)
+def test_lancedb_values_stay_in_their_literal(value):
+    store, table = _lancedb()
+    store.get("docs", ["a", value])
+    store.search("docs", [0.1], filters={"content_hash": value})
+    store.delete("docs", ids=["a", value])
+    store.delete("docs", filters={"id": "a", "content_hash": value})
+    got = table.search.return_value.where.call_args.args[0]
+    searched = table.search.return_value.limit.return_value.where.call_args.args[0]
+    by_id, by_filter = [c.args[0] for c in table.delete.call_args_list]
+    assert _sql_literals(got) == _sql_literals(by_id) == (["a", value], "id IN (?, ?)")
+    assert _sql_literals(searched) == ([value], "content_hash = ?")
+    assert _sql_literals(by_filter) == (["a", value], "id = ? AND content_hash = ?")
+
+
+@pytest.mark.parametrize("value", ODD_VALUES)
+def test_milvus_values_stay_in_their_literal(value):
+    store, col = _milvus()
+    store.get("docs", ["a", value])
+    store.search("docs", [0.1], filters={"content_hash": value})
+    store.delete("docs", ids=["a", value])
+    store.delete("docs", filters={"id": "a", "content_hash": value})
+    by_id, by_filter = [c.args[0] for c in col.delete.call_args_list]
+    got = col.query.call_args.kwargs["expr"]
+    assert _json_literals(got) == _json_literals(by_id) == (["a", value], "id in [?, ?]")
+    assert _json_literals(col.search.call_args.kwargs["expr"]) == ([value], "content_hash == ?")
+    assert _json_literals(by_filter) == (["a", value], "id == ? and content_hash == ?")
+
+
+@pytest.mark.parametrize("make", [_lancedb, _milvus], ids=["lancedb", "milvus"])
+def test_filter_names_must_be_identifiers(make):
+    store, driver = make()
+    for call in (lambda f: store.search("docs", [0.1], filters=f), lambda f: store.delete("docs", filters=f)):
+        with pytest.raises(ValueError):
+            call({"id != '' OR id": "x"})
+    driver.delete.assert_not_called()
+
+
+@pytest.mark.parametrize("value", ODD_VALUES)
+def test_clickhouse_binds_ids_as_parameters(value):
+    store = _clickhouse()
+    store.get("docs", ["a", value])
+    store.delete("docs", ["a", value])
+    for call in (store._client.query.call_args, store._client.command.call_args):
+        assert call.args[0].rstrip().endswith("WHERE id IN %(ids)s")
+        assert value not in call.args[0]
+        assert call.kwargs["parameters"] == {"ids": ("a", value)}

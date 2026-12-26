@@ -10,14 +10,21 @@
     // As in tsconfig.jest.json and in tools that compile file by file.
     "isolatedModules": true,
     "noEmit": true,
-    "rootDir": "."
+    "rootDir": ".",
+    // tests/types/samples import the package by its name.
+    "paths": {
+      "praisonai": ["src/index"],
+      "praisonai/core": ["src/core"],
+      "*": ["node_modules/*"]
+    }
   },
   "include": [
     "src/**/*",
     "tests/jest.setup.ts",
     "tests/__mocks__/**/*.ts",
     "tests/**/*.test.ts",
-    "tests/**/*.spec.ts"
+    "tests/**/*.spec.ts",
+    "tests/types/samples/*.ts"
   ],
   "exclude": ["node_modules", "dist", "tests/live"]
 }

@@ -9,7 +9,7 @@
  *   treats 0 as unset).
  * - Lifetime: one budget per Agent instance, accumulated across every
  *   `start`/`chat` call, as in Python (`_total_cost` is never reset).
- * - Cost: provider-reported token usage priced with `CostTracker`
+ * - Cost: provider-reported token usage priced as by `CostTracker`
  *   (`MODEL_PRICING`). A model with no pricing entry is priced at the
  *   `default` entry, so it still counts against the cap. A call whose
  *   provider reports no usage costs nothing.
@@ -19,11 +19,11 @@
  *   for: `BudgetExceededError` is thrown with its text as `partialText`, and every
  *   later model call on the agent is refused before a request is sent.
  *   `'warn'` logs and a callback is invoked on every call at or over the cap.
- * - Not counted: the planner (`planning`) and LLM guardrails run on their own
- *   model connections. Planning is refused once a `'stop'` budget is spent.
+ * - Counted too: what the agent asks outside its main turn, such as a plan, a
+ *   critique, a summary or the verdict of a guardrail given as text.
  */
 import { BudgetExceededError } from '../../tools/registry/types';
-import { CostTracker } from '../../cli/features/cost-tracker';
+import { costOf, pricingOf } from '../../cli/features/model-prices';
 import { estimateTokensHeuristic } from '../../context/token-estimate';
 import { withPartialText } from '../../llm/answer-outcome';
 import { Logger } from '../../utils/logger';
@@ -39,9 +39,6 @@ const METERED = new Set([
 
 /** Python `DEFAULT_OUTPUT_RESERVATION_TOKENS`: what an answer is expected to take when `maxTokens` is unset. */
 const EXPECTED_ANSWER_TOKENS = 1024;
-
-/** Only its price list is used, so all agents share one. */
-const PRICES = new CostTracker();
 
 function tokens(usage: any, ...keys: string[]): number {
   for (const key of keys) {
@@ -86,7 +83,27 @@ export interface AgentUsageDetails {
 
 /** USD for these tokens. */
 export function priceOf(model: string, input: number, output: number): number {
-  return PRICES.calculateCost(model, input, output);
+  return costOf(input, output, pricingOf(model));
+}
+
+type UsageListener = (budget: AgentBudget, tokensIn: number, tokensOut: number, cost: number) => void;
+let usageListener: UsageListener | undefined;
+
+/** `listener` hears of every model call of every agent (`loop/record.ts`, once a run is recorded). */
+export function onModelUsage(listener: UsageListener): void {
+  usageListener = listener;
+}
+
+/**
+ * `input` as it is billed: what came from the provider's cache costs a tenth (a quarter with
+ * GPT-4.1, half with older OpenAI models), and what Claude or a newer GPT put there a quarter more. Checked 25 December 2026.
+ */
+function billedInput(model: string, input: number, usage: any): number {
+  const details = usage?.prompt_tokens_details;
+  const read = Math.min(input, tokens(usage, 'cachedTokens') || tokens(details, 'cached_tokens'));
+  const written = tokens(usage, 'cacheWriteTokens') || tokens(details, 'cache_write_tokens');
+  const saved = /gpt-4\.1/.test(model) ? 0.75 : /gpt-4|(^|\/)o\d/.test(model) ? 0.5 : 0.9;
+  return input - read * saved + written * 0.25;
 }
 
 export class AgentBudget {
@@ -142,7 +159,7 @@ export class AgentBudget {
     const text = messages
       .flatMap(({ content }) => (Array.isArray(content) ? content.map((part) => part?.text) : [content]))
       .filter((part) => typeof part === 'string').join('');
-    const estimate = PRICES.calculateCost(model, estimateTokensHeuristic(text), maxTokens || EXPECTED_ANSWER_TOKENS);
+    const estimate = priceOf(model, estimateTokensHeuristic(text), maxTokens || EXPECTED_ANSWER_TOKENS);
     if (this.totalCost + estimate < this.maxBudget) return;
     this.ensureAvailable();
     throw new BudgetExceededError(
@@ -161,7 +178,9 @@ export class AgentBudget {
     this.tokensIn += input;
     this.tokensOut += output;
     this.llmCalls++;
-    this.totalCost += priceOf(model, input, output);
+    const cost = priceOf(model, billedInput(model, input, usage), output);
+    this.totalCost += cost;
+    usageListener?.(this, input, output, cost);
     const total = ((this.models ??= {})[model] ??= { inputTokens: 0, outputTokens: 0, calls: 0 });
     total.inputTokens += input;
     total.outputTokens += output;

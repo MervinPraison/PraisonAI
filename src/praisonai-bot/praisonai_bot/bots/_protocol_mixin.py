@@ -1,6 +1,7 @@
 """
 Mixins for bot protocol implementations.
 
+ChatAdapterMixin — run state, agent and handler registration of a chat adapter.
 ChatCommandMixin — ``register_command`` / ``list_commands`` (DRY).
 MessageHookMixin — fire MESSAGE_RECEIVED / MESSAGE_SENDING / MESSAGE_SENT hooks (DRY).
 """
@@ -10,11 +11,52 @@ from __future__ import annotations
 import logging
 import os
 import time
-from typing import Any, Callable, Dict, List, Optional, Set
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set
 
 from praisonaiagents.bots import ChatCommandInfo
 
+if TYPE_CHECKING:
+    from praisonaiagents import Agent
+    from praisonaiagents.bots import BotMessage, BotUser
+
 logger = logging.getLogger(__name__)
+_MAX_SENT_MESSAGES = 1_024
+
+
+class ChatAdapterMixin:
+    """Run state, agent and handler registration shared by the chat adapters.
+
+    Expects the host class to set ``_is_running``, ``_bot_user``, ``_agent``,
+    ``_message_handlers`` and ``_command_handlers``.
+    """
+
+    @property
+    def is_running(self) -> bool:
+        return self._is_running
+
+    @property
+    def bot_user(self) -> Optional[BotUser]:
+        return self._bot_user
+
+    def set_agent(self, agent: Agent) -> None:
+        """Set the agent that handles messages."""
+        self._agent = agent
+
+    def get_agent(self) -> Optional[Agent]:
+        """Get the current agent."""
+        return self._agent
+
+    def on_message(self, handler: Callable[[BotMessage], Any]) -> Callable:
+        """Register a message handler."""
+        self._message_handlers.append(handler)
+        return handler
+
+    def on_command(self, command: str) -> Callable:
+        """Decorator to register a command handler."""
+        def decorator(func: Callable) -> Callable:
+            self._command_handlers[command] = func
+            return func
+        return decorator
 
 
 class ChatCommandMixin:
@@ -60,6 +102,58 @@ class ChatCommandMixin:
         )
         if channels:
             self._command_channels[name] = {c.lower() for c in channels}
+
+    def _register_builtins(
+        self,
+        session_attr: str,
+        user_id: Optional[str] = None,
+        with_stop: bool = True,
+        with_route: bool = False,
+    ) -> None:
+        """Register the built-in /status, /new, /help and /stop commands.
+
+        *session_attr* names the attribute that holds the session manager;
+        *user_id* replaces the sender on a single-user channel. *with_route*
+        lets /new reset the session of the chat, as a shared per_chat group has.
+        """
+        from ._commands import format_help, format_status, handle_stop_command
+
+        def _user(msg):
+            return user_id or (msg.sender.user_id if msg.sender else "unknown")
+
+        async def _status(msg):
+            return format_status(self._agent, self.platform, self._started_at, self._is_running)
+
+        async def _new(msg):
+            route = {}
+            if with_route:  # the route chat() gets
+                route = {
+                    "account": getattr(self.config, "account", "default"),
+                    "chat_id": msg.channel.channel_id if msg.channel else "",
+                }
+            getattr(self, session_attr).reset(_user(msg), **route)
+            return "Session reset. Send a message to start a new conversation."
+
+        async def _help(msg):
+            extra = {
+                name: info.description
+                for name, info in self._command_info.items()
+                if name not in builtins
+            }
+            return format_help(self._agent, self.platform, extra or None)
+
+        async def _stop(msg):
+            return handle_stop_command(getattr(self, session_attr), _user(msg))
+
+        builtins = {
+            "status": (_status, "Show bot status and info"),
+            "new": (_new, "Reset conversation session"),
+            "help": (_help, "Show this help message"),
+        }
+        if with_stop:
+            builtins["stop"] = (_stop, "Cancel the current agent run")
+        for name, (handler, description) in builtins.items():
+            self.register_command(name, handler, description=description)
 
     def list_commands(self, platform: Optional[str] = None) -> list:
         """List all registered chat commands (ChatCommandProtocol).
@@ -566,6 +660,16 @@ class MessageHookMixin:
             active_runs=self._active_run_count(),
         )
 
+    async def route_turn(self, message: Any) -> None:
+        """Resolve the gateway route for *message* and nothing else.
+
+        For turns that start before the ``on_message`` handlers run (such as
+        ``/retry``). A no-op for a bot that no gateway routes.
+        """
+        for handler in getattr(self, "_message_handlers", ()):
+            if getattr(handler, "resolves_route", False):
+                await handler(message)
+
     def fire_message_received(self, message: Any) -> Dict[str, Any]:
         """Fire MESSAGE_RECEIVED hook when an incoming message arrives.
 
@@ -594,6 +698,9 @@ class MessageHookMixin:
         # health monitor can detect a deaf-but-reachable channel even when the
         # outbound probe keeps passing.
         self._note_inbound()
+        from ._session import clear_routed_turn
+
+        clear_routed_turn()  # adapters may read many messages in one task
         content = getattr(message, 'content', '')
         if not isinstance(content, str):
             content = str(content)
@@ -675,6 +782,27 @@ class MessageHookMixin:
         except Exception as e:
             logger.debug(f"MESSAGE_RECEIVED hook error (non-fatal): {e}")
         return result
+
+    def _record_sent(self, chat_id: Any, message_id: Any, text: str) -> None:
+        """Remember a message, for platforms whose replies carry only its id (Issue #7164)."""
+        if not message_id or not text:
+            return
+        messages = self.__dict__.setdefault("_sent_messages", {})
+        key = (str(chat_id), str(message_id))
+        messages.pop(key, None)
+        messages[key] = text
+        if len(messages) > _MAX_SENT_MESSAGES:
+            del messages[next(iter(messages))]
+
+    @staticmethod
+    def _with_quote(message: Any, text: str) -> str:
+        """``text`` with the message it replies to, if any, quoted above it."""
+        quoted = getattr(message, "quoted", None)
+        if quoted is None or not quoted.text.strip():
+            return text
+        from praisonaiagents.bots import BotMessage
+
+        return BotMessage(content=text or "", quoted=quoted).prompt_text
 
     def _is_narrated_silence(self, content: str) -> bool:
         if not getattr(self, "_allow_silence", False):

@@ -284,7 +284,7 @@ def _run_real_shell(
     # The model chose this command: it gets the allowlisted environment (plus
     # PRAISONAI_SHELL_ENV_ALLOWLIST names and the caller's env), never the
     # operator's keys -- contained or not.
-    from praisonaiagents.utils.process import end_process
+    from praisonaiagents.utils.process import end_process, ends_with_program
     from praisonaiagents.tools.shell_tools import build_subprocess_env
 
     proc_env = build_subprocess_env(env)
@@ -318,7 +318,8 @@ def _run_real_shell(
             **popen_kwargs,
         )
         try:
-            out, err = _communicate(proc, timeout)
+            with ends_with_program(proc):
+                out, err = _communicate(proc, timeout)
         except _Cancelled:
             out, err = end_process(proc)
             return {
@@ -396,18 +397,26 @@ def _real_shell(
 _real_shell.__name__ = "execute_command"
 
 
-def _approved_real_shell(*args, **kwargs):
+def _approved_real_shell(command, cwd, timeout, env, max_output_size, **settings):
     """Lazily wrap :func:`_real_shell` in ``require_approval`` on first use.
 
     Fails closed: if the approval machinery cannot be imported, the real shell
-    does not run.
+    does not run. *settings* come from the operator, not from the call, so a
+    user who approved the call is not asked a second time because of them.
     """
     global _APPROVED_REAL_SHELL
     if _APPROVED_REAL_SHELL is None:
         from praisonaiagents.approval import require_approval
 
         _APPROVED_REAL_SHELL = require_approval(risk_level="critical")(_real_shell)
-    return _APPROVED_REAL_SHELL(*args, **kwargs)
+
+    from praisonaiagents.approval import get_approval_registry
+
+    registry = get_approval_registry()
+    call = {"command": command, "cwd": cwd, "timeout": timeout, "env": env, "max_output_size": max_output_size}
+    if registry.is_already_approved("execute_command", call):
+        registry.mark_approved("execute_command", {**call, **settings}, scope_id=registry._active_scope.get(None))
+    return _APPROVED_REAL_SHELL(**call, **settings)
 
 
 _APPROVED_REAL_SHELL = None

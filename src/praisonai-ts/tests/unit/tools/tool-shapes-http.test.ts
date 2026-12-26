@@ -77,6 +77,39 @@ describe('plain functions', () => {
     expect(seen).toMatchObject({ schema: { properties: { days: { type: 'number' } }, required: ['city'] }, result: 'x 5' });
   });
 
+  describe('in toolFunctions', () => {
+    const call = async (weather: Function, args: unknown, tools?: any) =>
+      JSON.parse((await run(tools, 'weather', args, { toolFunctions: { weather } })).result);
+
+    it('gets its values one by one when it has a parameter for each', async () => {
+      expect(await call((city: string) => [`Sunny in ${city}`], { city: 'Paris' })).toEqual(['Sunny in Paris']);
+      expect(await call((city: string, days = 5) => [city.trim(), days], { city: 'x' })).toEqual(['x', 5]);
+      expect(await call((city: string, days = 5) => [city, days], { days: 2, city: 'x' })).toEqual(['x', 2]);
+    });
+
+    it.each<[string, Function, unknown, unknown]>([
+      ['destructured', ({ city }: any) => [city], { city: 'x' }, ['x']],
+      ['destructured, with more after it', ({ city }: any, more: any) => [city, typeof more], { city: 'x', more: 1 }, ['x', 'undefined']],
+      ['a name that was not offered', (args: any) => [args.city], { city: 'x' }, ['x']],
+      ['a name that was not offered beside one that was', (args: any) => [args.city], { args: 1, city: 'x' }, ['x']],
+      ['its own name', (query: any) => [query.query], { query: 'x' }, ['x']],
+      ['its own name, optional', (query: any) => [query?.query], { query: 'x' }, ['x']],
+      ['its own name, in brackets', (query: any) => [query['query']], { query: 'x' }, ['x']],
+      ['its own name, taken out', (query: any) => { const { query: text } = query; return [text]; }, { query: 'x' }, ['x']],
+      ['every value', (args: any) => Object.values(args), { args: 'x' }, ['x']],
+      ['all of it as JSON', (args: any) => [JSON.stringify(args)], { args: 'x' }, ['{"args":"x"}']],
+      ['no parameter', function () { return [arguments[0]]; }, { city: 'x' }, [{ city: 'x' }]],
+      ['a required value left out', (city: any) => [city], {}, [{}]],
+    ])('still gets one object when it reads one: %s', async (_kind, weather, args, result) => {
+      expect(await call(weather, args)).toEqual(result);
+    });
+
+    it('still gets one object when it has a definition', async () => {
+      const definition = { type: 'function', function: { name: 'weather', parameters: { type: 'object', properties: { city: { type: 'string' } } } } };
+      expect(await call((city: any) => [city], { city: 'x' }, [definition])).toEqual([{ city: 'x' }]);
+    });
+  });
+
   it('warns once when the names were minified or cannot be read', () => {
     const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
     const make = (tools: any[]) => new Agent({ instructions: 'x', apiKey: 'test', verbose: false, tools });
@@ -209,6 +242,60 @@ describe('tool objects', () => {
   });
 });
 
+describe('an AI SDK tool that yields', () => {
+  const temperature = (execute: any) => ({ weather: aiTool({ inputSchema: z.object({}), execute }) });
+
+  it('answers with the last value', async () => {
+    const seen = await run(temperature(async function* () { yield { status: 'loading' }; yield { status: 'ready', temp: 21 }; }), 'weather', {});
+    expect(JSON.parse(seen.result)).toEqual({ status: 'ready', temp: 21 });
+  });
+
+  it('that fails says so', async () => {
+    const seen = await run(temperature(async function* () { yield 1; throw new Error('no signal'); }), 'weather', {});
+    expect(seen.result).toBe('Error: no signal');
+  });
+
+  it('stops when the run is cancelled', async () => {
+    const cancel = new AbortController();
+    let ended!: () => void;
+    const finished = new Promise<void>(resolve => { ended = resolve; });
+    const tools = temperature(async function* () {
+      try {
+        for (let n = 0; ; n++) {
+          if (n === 2) cancel.abort();
+          yield n;
+        }
+      } finally { ended(); }
+    });
+    model.setScript([{ tools: [{ name: 'weather', args: {} }] }]);
+    const agent = new Agent({ instructions: 'x', llm: 'gpt-4o-mini', apiKey: 'test', baseURL: model.url, stream: false, verbose: false, tools });
+    await expect(agent.chat('go', undefined, cancel.signal)).rejects.toThrow();
+    await finished;
+  });
+});
+
+describe('an Agent in `tools`', () => {
+  it.each([['in a list', (expert: Agent) => [expert], 'invoke_expert'], ['in a named set', (expert: Agent) => ({ helper: expert }), 'helper']])(
+    '%s is used as agent.asTool()', async (_kind, toolsOf, name) => {
+      const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+      const other = await startModelServer([{ text: '4' }]);
+      cleanups.push(() => other.close());
+      const expert = new Agent({ name: 'expert', instructions: 'You do maths.', llm: 'gpt-4o-mini', apiKey: 'test', baseURL: other.url, stream: false, verbose: false });
+      const seen = await run(toolsOf(expert), name, { input: '2+2' });
+      expect(seen).toMatchObject({ schema: { required: ['input'] }, result: '4' });
+      expect(other.requests[0].messages.at(-1)).toEqual({ role: 'user', content: '2+2' });
+      expect(warn).not.toHaveBeenCalled();
+    });
+});
+
+it.each(['toString', 'constructor', '__proto__'])('a tool that nobody gave is unknown, also when it is named %s', async (name) => {
+  expect((await run([() => 1], name, {})).result).toBe(`Error: Function ${name} not registered`);
+  model.setScript([{ tools: [{ name, args: {} }] }, { text: 'done' }]);
+  await new Agent({ instructions: 'x', llm: 'gpt-4o-mini', apiKey: 'test', baseURL: model.url, stream: false, verbose: false })
+    .chat('go', undefined, undefined, { tools: [() => 1] });
+  expect(model.requests.at(-1)!.toolMessages[0].content).toBe(`Error: Function ${name} not registered`);
+});
+
 describe('MCP tools', () => {
   const inputSchema = { type: 'object' as const, properties: { a: { type: 'number' }, b: { type: 'number' } }, required: ['a', 'b'] };
   let url: string;
@@ -234,6 +321,15 @@ describe('MCP tools', () => {
     expect(seen.result).toContain('sum 3');
   };
 
+  /** The tools of a server wait for the search, whatever their names; the others are sent. */
+  const expectSearch = async (tools: any) => {
+    const weather = tool({ name: 'weather', execute: async () => 'x' });
+    const seen = await run([weather, tools], 'tool_call', { tool_name: 'add', tool_args: { a: 1, b: 2 } }, { toolSearch: true });
+    expect(seen.result).toContain('sum 3');
+    expect(model.requests.at(-2)!.toolNames).toEqual(['weather', 'tool_search', 'tool_describe', 'tool_call']);
+    expect(model.requests.at(-1)!.rawBody).not.toContain('__praisonai');
+  };
+
   it('createMCP().tools(), as a set or in a list, and mcpToolsToAITools()', async () => {
     const client = await createMCP({ transport: { type: 'http', url } });
     cleanups.push(() => client.close());
@@ -241,6 +337,7 @@ describe('MCP tools', () => {
     for (const given of [tools, [tools], Object.values(tools), mcpToolsToAITools(tools)]) {
       expectAdd(await run(given, 'add', { a: 1, b: 2 }));
     }
+    await expectSearch(tools);
     expect(() => new Agent({ instructions: 'x', tools: [client] })).toThrow('pass `await client.tools()`');
   });
 
@@ -250,6 +347,8 @@ describe('MCP tools', () => {
     await mcp.initialize();
     cleanups.push(() => mcp.close());
     expectAdd(await run([mcp], 'add', { a: 1, b: 2 }));
+    await expectSearch(mcp);
+    await expectSearch({ add: [...mcp][0] });
   });
 
   it('getToolsAsAISDK()', async () => {
@@ -258,6 +357,7 @@ describe('MCP tools', () => {
     jest.spyOn(client, 'callTool').mockImplementation(async (_name, args: any) => ({ content: [{ type: 'text', text: `sum ${args.a + args.b}` }] }) as any);
     expectAdd(await run(await client.getToolsAsAISDK(), 'add', { a: 1, b: 2 }));
     expect(() => new Agent({ instructions: 'x', tools: [client] })).toThrow('pass `await client.getToolsAsAISDK()`');
+    await expectSearch(await client.getToolsAsAISDK());
     const listed = await client.listTools();
     expect(() => new Agent({ instructions: 'x', tools: listed })).toThrow('pass `await client.getToolsAsAISDK()`');
   });

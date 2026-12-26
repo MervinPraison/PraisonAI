@@ -85,3 +85,20 @@ def test_bare_model_no_subscription_base_url_unchanged():
     llm._cached_subscription_creds = SubscriptionCredentials(api_key="test-token")
     params = llm._build_completion_params()
     assert params["model"] == "gpt-4o"
+
+
+@pytest.mark.parametrize("model,routed", [
+    ("llama3.2:3b", "openai/llama3.2:3b"),  # only the local server knows it
+    ("gpt-4o-mini", "gpt-4o-mini"),
+    ("claude-3-5-sonnet-20241022", "claude-3-5-sonnet-20241022"),
+    ("ollama/llama3.2", "ollama/llama3.2"),
+])
+def test_base_url_of_the_environment_serves_names_litellm_does_not_know(monkeypatch, capfd, model, routed):
+    pytest.importorskip("litellm")
+    for name in ("OPENAI_BASE_URL", "OPENAI_API_BASE"):
+        monkeypatch.delenv(name, raising=False)
+    assert LLM(model=model)._resolve_openai_compatible_model() == model
+    for port in (9, 11434):  # 11434: Ollama's OpenAI-compatible address
+        monkeypatch.setenv("OPENAI_BASE_URL", f"http://127.0.0.1:{port}/v1")
+        assert LLM(model=model)._resolve_openai_compatible_model() == routed
+    assert "Provider List" not in capfd.readouterr().out

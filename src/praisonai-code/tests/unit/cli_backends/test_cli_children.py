@@ -6,12 +6,14 @@ reported, and a child that is not ended runs for a minute.
 """
 
 import asyncio
+import contextlib
 import os
 import select
 import shlex
 import signal
 import subprocess
 import sys
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -124,6 +126,89 @@ async def test_a_claude_that_does_not_read_its_prompt_times_out(child, limit_whe
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("exit_code", [0, 3])
+async def test_a_claude_with_a_long_error_output_does_not_hang(child, exit_code):
+    code = f"import sys; sys.stderr.write('x' * 1_000_000 + 'why'); print('ok'); sys.exit({exit_code})"
+    child.cli = [sys.executable, "-c", code]
+    backend = _backend(ClaudeCodeBackend, child)
+    backend.config.input = "arg"
+    backend.config.timeout_ms = 30_000
+    deltas = [delta async for delta in backend.stream("hi")]
+    assert deltas[0].content == "ok"
+    if exit_code:
+        error, = deltas[1:]
+        assert error.type == "error"
+        message = error.content.removeprefix("Claude CLI error: ")
+        assert message.endswith("xwhy")
+        assert len(message) <= 100_000
+    else:
+        assert len(deltas) == 1
+
+
+@pytest.mark.asyncio
+async def test_cancellation_while_joining_claude_stderr_still_ends_the_process(monkeypatch):
+    from praisonai_code.cli_backends import claude
+
+    draining = asyncio.Event()
+    drain_cancelled = asyncio.Event()
+    blocked = asyncio.Event()
+
+    async def read_stderr(_size):
+        draining.set()
+        try:
+            await blocked.wait()
+        except asyncio.CancelledError:
+            drain_cancelled.set()
+            await blocked.wait()
+            raise
+
+    stdout = asyncio.StreamReader()
+    stdout.feed_data(b"ready\n")
+    process = Mock(stdout=stdout, stderr=Mock(read=read_stderr), returncode=None)
+    monkeypatch.setattr(claude, "running", set())
+    monkeypatch.setattr(claude.asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
+    monkeypatch.setattr(claude, "ends_with_program", lambda process: contextlib.nullcontext())
+    end_process = AsyncMock()
+    monkeypatch.setattr(claude, "end_async_process", end_process)
+
+    backend = ClaudeCodeBackend()
+    backend.config.input = "arg"
+    stream = backend.stream("hi")
+    assert (await anext(stream)).content == "ready"
+    await asyncio.wait_for(draining.wait(), 5)
+
+    closing = asyncio.create_task(stream.aclose())
+    await asyncio.wait_for(drain_cancelled.wait(), 5)
+    closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+
+    end_process.assert_awaited_once_with(process)
+
+
+@pytest.mark.asyncio
+async def test_a_claude_stream_reads_a_long_line_in_the_given_folder(child, tmp_path):
+    code = "import json, os; print(json.dumps({'content': 'x' * 1_000_000 + os.getcwd()})); print('end')"
+    child.cli = [sys.executable, "-c", code]
+    backend = _backend(ClaudeCodeBackend, child)
+    backend.config.input = "arg"
+    folder = os.path.realpath(tmp_path)
+    contents = [delta.content async for delta in backend.stream("hi", cwd=folder)]
+    assert [len(contents[0]), contents[0].lstrip("x"), *contents[1:]] == [1_000_000 + len(folder), folder, "end"]
+
+
+@pytest.mark.asyncio
+async def test_a_claude_that_ends_without_reading_its_prompt_says_why(child):
+    child.cli = ["sh", "-c", "exec <&-; echo 'Invalid API key' >&2; exit 1"]
+    backend = _backend(ClaudeCodeBackend, child)
+    backend.config.timeout_ms = 30_000
+    # Longer than a pipe holds, so that sending it always fails.
+    deltas = [delta async for delta in backend.stream("hi" * 1_000_000)]
+    assert [delta.type for delta in deltas] == ["error"]
+    assert "Invalid API key" in deltas[0].content
+
+
+@pytest.mark.asyncio
 async def test_a_failed_claude_stream_does_not_wait_for_a_child(child, limit_when_up):
     """The CLI has ended, but its child holds stderr."""
     child.cli = child.failed_cli
@@ -171,3 +256,58 @@ def test_a_cli_does_not_outlive_the_program(child, tmp_path):
     process.communicate("\n")
     assert process.returncode == 0
     assert child.is_gone()
+
+
+_PROGRAM = """
+import asyncio, sys, threading
+from praisonaiagents import _process
+kind, command, ready = sys.argv[1:]
+_process._GUARD = _process._GUARD.replace("wait $!", f"echo > '{ready}'; wait $!")
+
+def execute():
+    from praisonai_code.cli_backends.codex import CodexBackend
+    asyncio.run(CodexBackend()._execute_subprocess(["sh", "-c", command]))
+
+def stream():
+    from praisonai_code.cli_backends.claude import ClaudeCodeBackend
+    backend = ClaudeCodeBackend()
+    backend._build_command = lambda *args, **kwargs: ["sh", "-c", command]
+    async def read():
+        async for _ in backend.stream("hi"):
+            pass
+    asyncio.run(read())
+
+def template():
+    from praisonai_code.cli.features.custom_definitions import TemplateInterpolator
+    TemplateInterpolator._run_shell_command(command, None)
+
+def tool():
+    from praisonai_code.cli.features.shell_exec import _run_real_shell
+    _run_real_shell(command, None, 60, None, 1000, contained=False)
+
+worker = threading.Thread(target=globals()[kind])  # as in a YAML run: Ctrl-C does not reach it
+worker.start()
+worker.join()
+"""
+
+
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGHUP])
+@pytest.mark.parametrize("kind", ["execute", "stream", "template", "tool"])
+def test_a_command_ends_with_ctrl_c_and_with_the_terminal(kind, signum, child, tmp_path):
+    (tmp_path / "guard").mkdir()
+    guard = Child(tmp_path / "guard")
+    program = subprocess.Popen(
+        [sys.executable, "-c", _PROGRAM, kind, child.cli[-1], str(tmp_path / "guard" / "alive")],
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, sys.path)),
+             "PRAISONAI_HOME": str(tmp_path)},
+        stdout=subprocess.DEVNULL, start_new_session=True)
+    try:
+        child.wait_until_up()
+        assert select.select([guard.fd], [], [], 60)[0], "nothing watches the command"
+        os.killpg(program.pid, signum)  # as the terminal does
+        assert child.is_gone()
+        program.wait(30)
+    finally:
+        program.kill()
+        program.wait()
+        os.close(guard.fd)

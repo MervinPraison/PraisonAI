@@ -676,6 +676,49 @@ class TestVideoDefaultModelParity:
         assert generate.call_args.kwargs["duration"] == duration
 
     @pytest.mark.parametrize("options, seconds", [
+        ([], "4"),
+        (["-m", "azure/sora-2"], None),
+    ])
+    def test_videos_command_output_saves_the_finished_video(self, options, seconds, tmp_path, capsys):
+        """``--output`` was read and never used: the video was billed and lost."""
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from praisonai_code.cli.features.capabilities import CapabilitiesHandler
+        output = tmp_path / "cat.mp4"
+        job = SimpleNamespace(id="video_1", status="queued")
+        done = SimpleNamespace(id="video_1", status="completed")
+        with patch("litellm.videos.video_generation", return_value=job) as generate, \
+             patch("litellm.videos.video_status", return_value=done), \
+             patch("litellm.videos.video_content", return_value=b"mp4"):
+            assert CapabilitiesHandler.handle_videos(None, ["a cat", *options, "-o", str(output)]) == 0
+        assert output.read_bytes() == b"mp4"
+        assert generate.call_args.kwargs.get("seconds") == seconds
+        assert "video_1" in capsys.readouterr().out
+
+    def test_videos_command_checks_the_output_before_the_video_is_billed(self, tmp_path):
+        from unittest.mock import patch
+        from praisonai_code.cli.features.capabilities import CapabilitiesHandler
+        with patch("litellm.videos.video_generation") as generate:
+            assert CapabilitiesHandler.handle_videos(None, ["a cat", "-o", str(tmp_path / "no" / "cat.mp4")]) == 1
+            protected = tmp_path / "cat.mp4"
+            protected.write_bytes(b"old")
+            with patch("os.access", side_effect=lambda path, mode: str(path) != str(protected)):
+                assert CapabilitiesHandler.handle_videos(None, ["a cat", "-o", str(protected)]) == 1
+        generate.assert_not_called()
+
+    def test_videos_command_reports_a_failed_video(self, tmp_path, capsys):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from praisonai_code.cli.features.capabilities import CapabilitiesHandler
+        output = tmp_path / "cat.mp4"
+        failed = SimpleNamespace(id="video_1", status="failed", error="blocked by the provider")
+        with patch("litellm.videos.video_generation", return_value=failed), \
+             patch("litellm.videos.video_status", return_value=failed):
+            assert CapabilitiesHandler.handle_videos(None, ["a cat", "-o", str(output)]) == 1
+        assert "blocked by the provider" in capsys.readouterr().out
+        assert not output.exists()
+
+    @pytest.mark.parametrize("options, seconds", [
         ({}, "4"),
         ({"duration": 6}, "6"),
         ({"seconds": "8"}, "8"),
@@ -741,6 +784,34 @@ class TestCapabilitiesModuleImports:
 class TestCLICapabilitiesHandler:
     """Tests for CLI capabilities handler."""
     
+    @pytest.mark.parametrize("command, model", [
+        (["videos", "a cat", "--model", "azure/sora-2"], "azure/sora-2"),
+        (["videos", "a cat", "--model=azure/sora-2"], "azure/sora-2"),
+        (["videos", "a cat", "-m", "azure/sora-2"], "azure/sora-2"),
+        (["videos", "a cat", "--model", "first", "-m", "second"], "second"),
+        (["completions", "hi", "--model", "azure/my-model"], "azure/my-model"),
+        (["moderate", "--model", "azure/my-moderation", "--", "some text"], "azure/my-moderation"),
+        (["images", "generate", "a cat", "--model", "azure/my-image"], "azure/my-image"),
+        (["images", "edit", "in.png", "make it red", "--model", "azure/my-image"], "azure/my-image"),
+    ])
+    def test_named_model_reaches_the_command(self, monkeypatch, command, model):
+        """The main parser also has --model and must not keep the value to itself."""
+        from unittest.mock import MagicMock
+        from praisonai.cli.legacy.dispatch import argparse_builder
+        from praisonai_code.cli.features import capabilities
+        from praisonai_code.cli.legacy.praison_ai import PraisonAI
+
+        call = MagicMock()
+        monkeypatch.setattr(capabilities, "_cap", lambda *_: call)
+        monkeypatch.setattr("sys.argv", ["praisonai", *command])
+        # Under pytest the parser is given no arguments: let it read sys.argv.
+        build = argparse_builder.build_argument_parser
+        monkeypatch.setattr(argparse_builder, "build_argument_parser", lambda _: build(False))
+        with pytest.raises(SystemExit):
+            PraisonAI().parse_args()
+        assert call.call_args.kwargs["model"] == model
+        assert not any("--model" in str(value) for value in call.call_args.kwargs.values())
+
     def test_handler_exists(self):
         """Test CapabilitiesHandler can be imported."""
         from praisonai.cli.features import CapabilitiesHandler

@@ -3,7 +3,7 @@
  * Persistent storage using SQLite for sessions, messages, and runs
  */
 
-import { openWithAnyDriver } from './sqlite-adapter';
+import { openWithAnyDriver } from './sqlite-driver';
 
 export interface SQLiteConfig {
   filename: string;
