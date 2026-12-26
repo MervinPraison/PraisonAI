@@ -70,7 +70,7 @@ export class ComputeSandboxRunner implements SandboxRunner {
         if (sent.exitCode !== 0) throw new ComputeError(`Could not send the code to the sandbox: ${sent.stderr || sent.stdout}`, this.sandboxType);
       }
       const result = await this.provider.execute(
-        instance.id, `base64 -d ${file}.b64 > ${file}${extension} && ${command} ${file}${extension}`, { timeoutSeconds: config.timeout },
+        instance.id, `base64 -d < ${file}.b64 > ${file}${extension} && ${command} ${file}${extension}`, { timeoutSeconds: config.timeout },
       );
       return {
         success: result.exitCode === 0,

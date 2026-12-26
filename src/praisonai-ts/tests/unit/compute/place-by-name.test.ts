@@ -103,6 +103,8 @@ case "$1" in
   exec) shift 4; cd '${dir}'; IN_BOX=1 exec "$@";;
 esac
 `, { mode: 0o755 });
+    // The `base64` of macOS takes no file name.
+    fs.writeFileSync(path.join(dir, 'base64'), `#!/bin/sh\n[ $# = 1 ] || exit 64\nPATH='${before}'\nexec base64 "$@"\n`, { mode: 0o755 });
     if (process.platform === 'darwin') writeTimeoutCommand(dir);
     process.env.PATH = `${dir}${path.delimiter}${before}`;
   });
@@ -139,7 +141,7 @@ esac
     try {
       expect(JSON.parse(await run({ command: 'echo box=$IN_BOX' }))).toMatchObject({ stdout: 'box=1\n', exit_code: 0, success: true, ran_on: 'docker' });
       fs.mkdirSync(path.join(dir, 'sub dir'));
-      expect(JSON.parse(await run({ command: "pwd; echo 'it''s'; exit 3", cwd: 'sub dir' })))
+      expect(JSON.parse(await run({ command: "pwd -P; echo 'it''s'; exit 3", cwd: 'sub dir' })))
         .toMatchObject({ stdout: `${fs.realpathSync(dir)}/sub dir\nits\n`, exit_code: 3, success: false });
       expect(warn).not.toHaveBeenCalled();
 

@@ -228,7 +228,7 @@ describe('DockerCompute', () => {
   });
 
   it('starts docker without a shell, as the one of Windows knows no single quotes', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'docker-args-'));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'docker args-'));
     const log = path.join(dir, 'log');
     // Node under the name of docker, with a script that writes down the arguments and ends it.
     if (process.platform === 'win32') fs.copyFileSync(process.execPath, path.join(dir, 'docker.exe'));
@@ -240,7 +240,7 @@ describe('DockerCompute', () => {
     const env = { ...process.env };
     const started = jest.spyOn(ChildProcess.prototype as any, 'spawn');
     try {
-      Object.assign(process.env, { PATH: `${dir}${path.delimiter}${env.PATH}`, NODE_OPTIONS: `--require ${script}` });
+      Object.assign(process.env, { PATH: `${dir}${path.delimiter}${env.PATH}`, NODE_OPTIONS: `--require "${script}"` });
       const docker = new DockerCompute();
       expect(await docker.isAvailable()).toBe(true);
       const { id } = await docker.provision({ image: 'my/image:1', env: { WHO: 'you & me' } });
