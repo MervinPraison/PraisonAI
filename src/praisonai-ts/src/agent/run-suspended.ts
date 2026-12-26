@@ -46,5 +46,8 @@ export class RunSuspendedError extends Error {
   }
 }
 
+/** Aborts a run that somebody else goes on with, so that it is not noted as cancelled. */
+export const goesOnLater = () => Object.assign(new Error('The program ends. The run goes on later.'), { name: 'AbortError', code: 'RUN_GOES_ON_LATER' });
+
 /** By its code: `instanceof` fails across two copies of the package. */
 export const isSuspended = (error: unknown): error is RunSuspendedError => (error as { code?: unknown } | null | undefined)?.code === 'RUN_SUSPENDED';

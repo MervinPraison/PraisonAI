@@ -69,7 +69,7 @@ export type ApprovalAnswered = boolean | { orphaned?: true; allow_always: false;
 type Frame = Record<string, unknown>;
 type Tell = (frame: Frame, to: (operator: Operator) => boolean) => void;
 /** What the gateway does for turns that wait. */
-interface Turns { agent(id: string): Agent | undefined; goOn(turn: SuspendedTurn): void }
+interface Turns { agents(): Agent[]; agent(id: string): Agent | undefined; goOn(turn: SuspendedTurn): void }
 
 /** A question of a run that can go on waits as long as it takes. A store wants a time. */
 const NO_LIMIT_MS = 100 * 365 * 86_400_000;
@@ -110,7 +110,26 @@ export class GatewayApprovals implements ApprovalBackend {
     if (!this.store) return;
     const { store } = this;
     this.saved = import('./saved-approvals').then(({ SavedApprovals }) => (this.loaded = new SavedApprovals(store)));
-    void this.refresh();
+    void this.refresh().then(() => this.takeUp());
+  }
+
+  /** Go on with the turns that had their answers when their gateway ended. */
+  private async takeUp(): Promise<void> {
+    const { tell, waiting, loaded } = this;
+    const agents = waiting?.agents().filter(({ onApproval }) => onApproval === 'suspend');
+    if (!tell || !loaded || !agents?.length) return;
+    try {
+      const { cutOffTurns } = await import('./cut-off-runs');
+      for (const turn of await cutOffTurns(agents, loaded)) if (this.tell === tell && waiting!.agent(turn.agentId)) this.start(turn);
+    } catch (error) {
+      void Logger.error('Gateway: it could not be read which turns were cut off after an approval:', redactError(error));
+    }
+  }
+
+  private start(run: SuspendedTurn): void {
+    if (this.goingOn.has(run.runId)) return;
+    this.goingOn.add(run.runId);
+    this.waiting?.goOn(run);
   }
 
   /** @internal The gateway stops: whatever is still open is refused. Resolves when that is recorded. */
@@ -313,10 +332,7 @@ export class GatewayApprovals implements ApprovalBackend {
       message: one.orphaned ?? (waits ? 'The run goes on when its other questions are answered.' : 'The run goes on.'),
     };
     this.drop(one, recorded ? { status: 'resolved', ...told } : undefined);
-    if (recorded && run && !waits && !this.goingOn.has(run.runId)) {
-      this.goingOn.add(run.runId);
-      this.waiting?.goOn(run);
-    }
+    if (recorded && run && !waits) this.start(run);
     return recorded && { ...told, allow_always: false };
   }
 

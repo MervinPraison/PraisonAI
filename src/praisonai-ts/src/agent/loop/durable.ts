@@ -147,7 +147,7 @@ export class DurableRun {
     const check = async () => {
       const meta = await read(() => journal.runMeta(runId));
       if (!meta) throw new Error(`Cannot resume unknown durable run '${runId}'`);
-      if (meta.status !== 'running') throw new Error(`Cannot resume terminal durable run '${runId}' (status='${meta.status}')`);
+      if (meta.status !== 'running') throw Object.assign(new Error(`Cannot resume terminal durable run '${runId}' (status='${meta.status}')`), { code: 'RUN_ENDED' });
       if (meta.task !== this.task) {
         throw new Error(`Resume prompt does not match the prompt recorded for durable run '${runId}'; resume with (await journal.runMeta('${runId}')).task`);
       }
@@ -323,7 +323,7 @@ export class DurableRun {
   /** How a run that threw `error` ended. Undefined: it did not, and can go on later, when a server is back for example. */
   outcomeOf(error: unknown): 'cancelled' | 'failed' | undefined {
     if (isSuspended(error)) return undefined;
-    if (this.signal?.aborted) return 'cancelled';
+    if (this.signal?.aborted) return this.signal.reason?.code === 'RUN_GOES_ON_LATER' ? undefined : 'cancelled';
     const { name, isRetryable } = (error ?? {}) as { name?: string; isRetryable?: boolean };
     return name === 'ToolExecutionError' && isRetryable === false ? 'failed' : undefined;
   }
