@@ -503,6 +503,11 @@ class PresentationApprovalHandler:
             "rehydrated", False
         )
 
+        both = set(modified_args or ()) & set(removed_args or ())
+        if both:
+            logger.warning("Approval %s stays open: %s both changed and removed", approval_id, sorted(both))
+            return False
+
         # Create result
         result = {
             "approved": decision in ("allow", "always"),

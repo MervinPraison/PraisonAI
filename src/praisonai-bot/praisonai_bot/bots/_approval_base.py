@@ -186,7 +186,9 @@ async def classify_with_llm(
         "include them in modified_args using the EXACT original argument key names.\n"
         "- modified_args should be empty {} if no modifications were mentioned.\n"
         "- Only include arguments that were actually changed, not unchanged ones.\n"
-        "- If the reply asks to leave out or drop an argument, name it in removed_args.\n"
+        "- If the reply asks to switch something off, set it to false in modified_args.\n"
+        "- If the reply asks to leave out or drop an argument, so that the tool uses its own "
+        "default, name it in removed_args and not in modified_args.\n"
     )
 
     user_prompt = (
@@ -233,11 +235,16 @@ async def classify_with_llm(
         if raw.startswith("```"):
             raw = raw.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
         result = _json.loads(raw)
+        modified = result.get("modified_args") or {}
+        removed = result.get("removed_args") or []
+        removed = [removed] if isinstance(removed, str) else list(removed)
+        # "without recursive" means off, also for a tool where on is the default.
+        modified.update({name: False for name in removed if arguments.get(name) is True})
         return {
             "approved": explicit_approval(result.get("approved", False)),
             "reason": str(result.get("reason", text)),
-            "modified_args": result.get("modified_args", {}),
-            "removed_args": result.get("removed_args") or [],
+            "modified_args": modified,
+            "removed_args": [name for name in removed if arguments.get(name) is not True],
         }
     except Exception as e:
         logger.warning(f"LLM approval classification failed: {e}")

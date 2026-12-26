@@ -61,6 +61,11 @@ def test_changed_and_removed_arguments_reach_the_decision_and_the_store(tmp_path
 
         async def approve_later():
             await asyncio.sleep(0.05)
+            both = await backend.handle_callback(
+                request.approval_id, "allow", actor="owner",
+                modified_args={"path": "/tmp/a"}, removed_args=["path"],
+            )
+            assert both is False  # a change and a removal of one argument: the approval stays open
             return await backend.handle_callback(
                 request.approval_id, "allow", actor="owner",
                 modified_args={"path": "/tmp/a"}, removed_args=["recursive"],
