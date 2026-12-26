@@ -391,6 +391,7 @@ export class PraisonAIRuntime implements AgentRuntimeProtocol {
         content: '',
         metadata: { runtime: this.runtimeId },
         error: err instanceof Error ? err.message : String(err),
+        cause: err,
       });
     }
   }

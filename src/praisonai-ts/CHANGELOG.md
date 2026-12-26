@@ -37,9 +37,9 @@ What changed in each release of the `praisonai` npm package.
 - With `maxBudget`, a blocking guardrail of an agent or a task that cannot be judged because the budget is
   spent ends the run with the `BudgetExceededError`, no longer with a rejected answer.
 - `maxBudget`, `agent.costSummary` and the `usage` of a run now also count an answer of Claude, Gemini or the
-  AI SDK that does not fit its schema, and the judge of an `LLMGuardrail` with a model of its own (in the run
-  that it judges for). An agent of a `RouterAgent` counts at the price of the model that answered, not of the
-  first one in its list.
+  AI SDK that does not fit its schema. The `usage` of a run and the `maxBudget` of a team also count the judge
+  of an `LLMGuardrail` with a model of its own; the `maxBudget` of the agent that it judges does not. An agent
+  of a `RouterAgent` counts at the price of the model that answered, not of the first one in its list.
 
 ### Behaviour changes in 1.15.0
 
