@@ -1127,83 +1127,90 @@ class DuplicateToolNameError(ValueError, PraisonAIError):
     """Raised when distinct Python callables share an advertised tool name."""
 
 
-def _same_tool(first, second):
-    """Whether two tools with one name are one function, or come from two loads of one file.
-
-    The CLI loads a file twice: ``--agent`` or ``--tools`` names a tool of ``.praisonai/tools/``,
-    and the discovery of that folder loads its files again. Two tools of a single load, or of two
-    files, are different tools. A tool comes from the load that made it and from the one that
-    has its code: a tool file can also use a function or a class that it imports.
-    """
+def _tool_code(tool):
+    """The code object that *tool* runs, also behind ``tool()``, a partial or a callable object."""
     from functools import partial
-    from inspect import isfunction, ismethod, unwrap
-    from os.path import realpath
+    from inspect import unwrap
 
-    from ..tools.base import _module_load
-
-    def loads(tool):
-        code = unwrap(getattr(tool, "_func", None) or getattr(type(tool), "run", None) or tool)
-        while isinstance(code, partial):
-            code = unwrap(code.func)
-        if not (isfunction(code) or ismethod(code)):
-            code = type(code).__call__
-        found = [getattr(tool, "_made_in", None), _module_load(getattr(unwrap(code), "__globals__", {}))]
-        return [(realpath(load[0]), load) for load in found if load and load[0]]
-
-    if (getattr(first, "_func", None) or first) == (getattr(second, "_func", None) or second):
-        return True  # search and tool(search)
-    return any(file == other_file and load != other
-               for file, load in loads(first) for other_file, other in loads(second))
+    run = unwrap(getattr(tool, "_func", None) or getattr(type(tool), "run", None) or tool)
+    while isinstance(run, partial):
+        run = unwrap(run.func)
+    if not hasattr(run, "__code__"):
+        run = unwrap(type(run).__call__)
+    return getattr(run, "__code__", None)
 
 
-def _warn_if_settings_differ(kept, dropped, name, agent_name):
-    """Say so when ``tool(f)`` and ``tool(f, input_guardrails=...)`` are one tool: only the first runs."""
+def _same_tool(first, second):
+    """Whether two tools with one name do the same: dropping one of them needs no warning.
+
+    ``f`` and ``tool(f)`` with equal settings do, and so does a tool of a file that the command
+    line loads twice: its code is equal then, but not the same object.
+    """
     from ..tools.schema import _TOOL_SETTINGS
 
-    if (getattr(kept, "_func", None) or kept) != (getattr(dropped, "_func", None) or dropped):
-        return  # another load of the file: its settings are copies
-    settings = (*_TOOL_SETTINGS, "_availability", "_to_model_output", "_schema_override", "risk_level")
-    different = [key.strip("_") for key in settings if vars(kept).get(key) != vars(dropped).get(key)]
-    if different:
-        logger.warning(
-            "Tool %r is listed more than once for agent %r with different settings (%s). Only the first one is used.",
-            name, agent_name, ", ".join(different))
+    if (getattr(first, "_func", None) or first) == (getattr(second, "_func", None) or second):
+        settings = (*_TOOL_SETTINGS, "_availability", "_to_model_output", "_schema_override", "risk_level")
+        one, other = (getattr(tool, "__dict__", {}) for tool in (first, second))
+        return all(one.get(key) == other.get(key) for key in settings)
+    one, other = _tool_code(first), _tool_code(second)
+    return one is not other and one == other and one.co_filename == other.co_filename
 
 
 def _deduplicate_python_tools(tools, agent_name):
-    """Name nameless callables, and check names that both the native and LiteLLM formatters advertise."""
+    """Name nameless callables, and keep one tool for each name that the formatters advertise.
+
+    Two plain functions with one name are refused. For other tools a later release will do that;
+    until then the one that ran before is kept: the first one that has the name itself.
+    """
+    if not tools or len(tools) == 1 and getattr(tools[0], "__name__", None) not in (None, "", "<lambda>"):
+        return tools
     from inspect import isfunction, ismethod
 
-    from ..tools import BaseTool  # the package first: see _lazy._import_module
-    from ..tools.schema import _named_function
-
-    names = {}
+    functions = {}
+    names = {}  # name -> (index in unique, the caller's object, whether it had that name)
+    clashes = set()
     unique = []
     for given in tools:
-        tool = _named_function(given)
-        name = None
-        if isfunction(tool) or ismethod(tool):
-            if getattr(tool, "name", None) in (None, "", tool.__name__):
-                name = tool.__name__
-        elif isinstance(tool, BaseTool) and isinstance(tool.name, str):
-            name = tool.name
-        if name:
-            # The caller's object: a nameless callable listed twice gets a new function each time.
-            identity = (id(given.__func__), id(given.__self__)) if ismethod(given) else (id(given),)
-            previous = names.setdefault(name, {})
-            if previous and identity not in previous and not all(
-                    _same_tool(other, tool) for other in previous.values()):
-                raise DuplicateToolNameError(
-                    f"Duplicate tool name {name!r} for agent {agent_name!r}. "
-                    "Rename one of the tools before registering both, for example with tool(func, name=...)."
-                )
-            if previous:
-                if identity not in previous:
-                    _warn_if_settings_differ(next(iter(previous.values())), tool, name, agent_name)
-                previous[identity] = tool
-                continue
-            previous[identity] = tool
-        unique.append(tool)
+        tool, name = given, None
+        if isfunction(given) or ismethod(given):
+            if getattr(given, "name", None) in (None, "", given.__name__):
+                name = given.__name__
+                identity = (id(given.__func__), id(given.__self__)) if ismethod(given) else (id(given),)
+                if functions.setdefault(name, identity) != identity:
+                    raise DuplicateToolNameError(
+                        f"Duplicate tool name {name!r} for agent {agent_name!r}. "
+                        "Rename one of the tools before registering both, for example with tool(func, name=...)."
+                    )
+        if name in (None, "<lambda>"):
+            own_name = getattr(given, "name", None)
+            if own_name and isinstance(own_name, str):
+                from ..tools import BaseTool  # the package first: see _lazy._import_module
+                if isinstance(given, BaseTool):
+                    name = own_name
+            elif getattr(given, "__name__", None) in (None, "", "<lambda>"):
+                from ..tools.schema import _named_function
+                tool = _named_function(given)
+                if tool is not given:
+                    name = tool.__name__
+        if not name:
+            unique.append(tool)
+        elif name not in names:
+            names[name] = len(unique), given, tool is given
+            unique.append(tool)
+        else:
+            index, kept, had_name = names[name]
+            if not _same_tool(kept, given):
+                clashes.add(name)
+            if tool is given and not had_name:  # a tool that has the name itself goes before a partial of it
+                names[name] = index, given, True
+                unique[index] = tool
+    for name in sorted(clashes):
+        kept = names[name][1]
+        code = _tool_code(kept)
+        logger.warning(
+            "Agent %r has more than one tool named %r. Only one of them runs: the %s%s. Rename the others, for "
+            "example with tool(func, name=...): a later release will refuse two tools with one name.",
+            agent_name, name, type(kept).__name__, f" at {code.co_filename}:{code.co_firstlineno}" if code else "")
     return unique
 
 
@@ -1215,8 +1222,8 @@ def resolve_agent_tools(
 
     A callable is wrapped in a list; a name string, or the name strings inside a
     list/tuple (per element), resolve through *resolve_names* / *resolve_list*.
-    A nameless callable gets a name; two different tools with one name raise
-    ``DuplicateToolNameError``.
+    A nameless callable gets a name. Two plain functions with one name raise
+    ``DuplicateToolNameError``; of other tools with one name one is kept.
     Named ``toolsets`` (ordered for the model family of *llm*) add the tools not
     already present. A ``ToolResolutionError`` propagates unchanged; other
     resolution or import failures are re-raised naming *agent_name*.

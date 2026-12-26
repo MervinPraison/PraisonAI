@@ -568,6 +568,7 @@ def _named_function(tool: Any) -> Any:
     call.__annotations__ = {
         p.name: p.annotation for p in signature.parameters.values() if p.annotation is not p.empty}
     call.__wrapped__ = tool  # approval reads the tool behind a function from here
+    call._names_a_callable = True  # see _tool_fingerprint()
     for setting in _TOOL_SETTINGS:
         value = getattr(tool, setting, None)
         if value is None:
@@ -717,7 +718,7 @@ def _tool_fingerprint(tool: Any) -> str:
         return "d:" + hashlib.sha1(blob.encode()).hexdigest()
     if isinstance(tool, str):
         return f"s:{tool}"
-    if isinstance(tool, types.FunctionType) and not {"__signature__", "__wrapped__"} <= vars(tool).keys():
+    if isinstance(tool, types.FunctionType) and not hasattr(tool, "_names_a_callable"):
         # Called every turn for every tool: reuse the fingerprint until the
         # function's code, docstring, defaults or annotations are replaced.
         # Not for a function of _named_function(): the stamp would keep the object

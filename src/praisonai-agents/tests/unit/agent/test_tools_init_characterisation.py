@@ -94,12 +94,33 @@ def _plain_search():
     return search
 
 
+def _clashes(caplog):
+    """The warnings about tools with one name, which a later release will refuse."""
+    found = [record.getMessage() for record in caplog.records if "has more than one tool named" in record.getMessage()]
+    caplog.clear()
+    return found
+
+
 @pytest.mark.parametrize("wrap_first, wrap_second", [(tool, None), (None, tool), (tool, tool)])
-def test_decorated_tools_with_the_same_name_are_refused(tool_registry, wrap_first, wrap_second):
-    first, second = _plain_search(), _plain_search()
-    tools = [wrap_first(first) if wrap_first else first, wrap_second(second) if wrap_second else second]
-    with pytest.raises(DuplicateToolNameError, match="Duplicate tool name 'search'"):
-        make(tools=tools)
+def test_first_of_the_decorated_tools_with_one_name_runs_and_is_logged(tool_registry, caplog, wrap_first, wrap_second):
+    first, second, third = (_says(answer, "query") for answer in ("first", "second", "third"))
+    tools = [wrap_first(first) if wrap_first else first, wrap_second(second) if wrap_second else second, tool(third)]
+    agent = make(name="helper", tools=tools)
+    (warning,) = _clashes(caplog)  # one for three tools
+    for part in ("'helper'", "'search'", "<string>:1", "tool(func, name=...)", "a later release will refuse"):
+        assert part in warning
+    assert agent.tools == tools[:1]
+    assert agent.execute_tool("search", {"query": "x"}) == "first"
+    assert asyncio.run(agent.execute_tool_async("search", {"query": "x"})) == "first"
+    agent.clone_for_channel()
+    assert not _clashes(caplog)
+
+
+@pytest.mark.parametrize("build", [lambda: _plain_search(), lambda: lambda query="a": query], ids=["def", "lambda"])
+def test_two_plain_functions_with_one_name_are_still_refused(tool_registry, build):
+    for tools in ([build(), build()], [tool(_plain_search()), build(), build()]):
+        with pytest.raises(DuplicateToolNameError, match="Duplicate tool name"):
+            make(tools=tools)
 
 
 def test_the_same_tool_object_twice_is_kept_once(tool_registry):
@@ -109,23 +130,19 @@ def test_the_same_tool_object_twice_is_kept_once(tool_registry):
     assert names(agent.tools) == ["search", "add"]
 
 
-def test_dropped_tool_with_other_settings_is_logged(tool_registry, caplog):
+def test_function_and_its_own_tool_are_kept_once_and_logged_if_settings_differ(tool_registry, caplog):
     def guard(*_args, **_kwargs):
         return True
 
     search = _plain_search()
     guarded = tool(search, input_guardrails=[guard])
     for tools in ([search, guarded], [guarded, search], [tool(search, restart_safe=True), guarded]):
-        caplog.clear()
-        with caplog.at_level(logging.WARNING):
-            assert make(tools=tools).tools == tools[:1]
-        assert "'search' is listed more than once" in caplog.text and "input_guardrails" in caplog.text
+        assert make(tools=tools).tools == tools[:1]
+        assert len(_clashes(caplog)) == 1
 
-    caplog.clear()
-    with caplog.at_level(logging.WARNING):
-        make(tools=[search, tool(search), tool(search), search])
-        make(tools=[guarded, guarded])
-    assert "more than once" not in caplog.text
+    for tools in ([search, tool(search), tool(search), search], [tool(search), search], [guarded, guarded]):
+        assert make(tools=tools).tools == tools[:1]
+        assert not _clashes(caplog)
 
 
 TOOL_FILE = """
@@ -147,6 +164,7 @@ class Notes(BaseTool):
         return query
 
 notes = Notes()
+upper = tool(lambda query: query.upper(), name="upper")
 """
 
 
@@ -157,129 +175,26 @@ def _load(path, name="local_tools"):
     return module
 
 
-def test_tools_of_a_file_loaded_twice_are_kept_once(tool_registry, tmp_path):
+def test_tools_of_a_file_loaded_twice_are_kept_once(tool_registry, tmp_path, caplog):
     # `praisonai run --agent X` does this for a tool of .praisonai/tools/ that X lists by name.
     path = tmp_path / "local_tools.py"
     path.write_text(TOOL_FILE)
-    first, second = _load(path), _load(path)
-    agent = make(tools=["search", first.plain, first.notes, second.search, second.plain, second.notes])
-    assert agent.tools == [first.search, first.plain, first.notes]
+    first, second = _load(path, "userload::1"), _load(path, "userload::2")
+    agent = make(tools=["search", first.notes, first.upper, second.search, second.notes, second.upper])
+    assert agent.tools == [first.search, first.notes, first.upper]
+    assert not _clashes(caplog)
 
 
-SHARED_CODE = """
-from praisonaiagents import tool
-from praisonaiagents.tools import BaseTool
-
-def find(query: str) -> str:
-    return query
-
-def make(prefix):
-    def made(query: str) -> str:
-        return prefix + query
-    return made
-
-class Finder:
-    def find(self, query: str) -> str:
-        return query
-
-class Shelf(BaseTool):
-    name = "shelf"
-    description = "Shelf"
-
-    def __init__(self):
-        super().__init__()
-        self.client = object()
-
-    def run(self, query: str) -> str:
-        return query
-"""
-
-# A tool file loaded twice makes two objects of each of these, some from code that is imported once.
-TOOL_KINDS = {
-    "lambda": 'tool(lambda query: query, name="x")',
-    "plain lambda": "lambda query: query",
-    "closure": "tool(own_make('a'))",
-    "imported closure": "tool(shared_code.make('a'))",
-    "imported function": "tool(shared_code.find)",
-    "partial": 'tool(functools.partial(own_make, "a"), name="x")',
-    "imported partial": 'tool(functools.partial(shared_code.find), name="x")',
-    "bound method": "tool(Own().find)",
-    "imported bound method": "tool(shared_code.Finder().find)",
-    "callable object": "Own()",
-    "tool of a callable object": 'tool(Own(), name="x")',
-    "imported class": "shared_code.Shelf()",
-}
-KIND_FILE = """
-import functools
-import shared_code
-from praisonaiagents import tool
-
-def own_make(prefix):
-    def made(query: str) -> str:
-        return prefix + query
-    return made
-
-class Own:
-    def find(self, query: str) -> str:
-        return query
-
-    def __call__(self, query: str) -> str:
-        return query
-
-first = {kind}
-second = {kind}
-"""
-
-
-@pytest.fixture(params=TOOL_KINDS.values(), ids=TOOL_KINDS)
-def kind_file(request, tool_registry, tmp_path, monkeypatch):
-    (tmp_path / "shared_code.py").write_text(SHARED_CODE)
-    monkeypatch.syspath_prepend(str(tmp_path))
-    path = tmp_path / "tools.py"
-    path.write_text(KIND_FILE.format(kind=request.param))
-    yield path
-    sys.modules.pop("shared_code", None)
-
-
-def test_every_kind_of_tool_of_a_file_loaded_twice_is_kept_once(kind_file):
-    # The CLI gives each load its own module name; ``import tools`` is a third way to load ./tools.py.
-    loads = [_load(kind_file, name) for name in ("userload::1", "userload::2", "tools")]
-    assert len(make(tools=[module.first for module in loads]).tools) == 1
-
-
-def test_two_tools_of_one_load_are_refused_also_after_another_load(kind_file, request):
-    if "imported function" in request.node.callspec.id:
-        pytest.skip("both are the same function")
-    once, twice = _load(kind_file, "userload::1"), _load(kind_file, "userload::2")
-    for tools in ([once.first, once.second], [once.first, twice.first, twice.second]):
-        with pytest.raises(DuplicateToolNameError):
-            make(tools=tools)
-
-
-def test_edited_tool_file_still_starts(tool_registry, tmp_path):
-    # A long-running process keeps the first version in the registry.
-    path = tmp_path / "tools.py"
-    path.write_text('from praisonaiagents import tool\necho = tool(lambda text: text, name="echo")\n')
-    first = _load(path)
-    path.write_text('from praisonaiagents import tool\n\n@tool\ndef echo(text: str) -> str:\n    return text + "!"\n')
-    assert make(tools=["echo", _load(path).echo]).tools == [first.echo]
-
-
-def test_function_and_its_own_tool_are_kept_once(tool_registry):
-    plain = _plain_search()
-    decorated = tool(plain)
-    assert make(tools=[plain, decorated]).tools == [plain]
-    assert make(tools=[decorated, plain]).tools == [decorated]
-
-
-@pytest.mark.parametrize("name", ["search", "plain", "notes"])
-def test_same_named_tools_of_two_files_are_refused(tool_registry, tmp_path, name):
+@pytest.mark.parametrize("name", ["search", "notes", "upper"])
+def test_same_named_tools_of_two_files_are_logged(tool_registry, tmp_path, caplog, name):
+    # For example ~/.praisonai/tools/ and the project's .praisonai/tools/.
     for folder in ("a", "b"):
         (tmp_path / folder).mkdir()
         (tmp_path / folder / "local_tools.py").write_text(TOOL_FILE)
     tools = [getattr(_load(tmp_path / folder / "local_tools.py"), name) for folder in ("a", "b")]
-    with pytest.raises(DuplicateToolNameError, match=f"Duplicate tool name {name!r}"):
-        make(tools=tools)
+    assert make(tools=tools).tools == tools[:1]
+    (warning,) = _clashes(caplog)
+    assert str(tmp_path / "a" / "local_tools.py") in warning
 
 
 def add(a: int, b: int) -> int:
@@ -296,6 +211,14 @@ class Doubler:
 
     def __call__(self, b: "int") -> int:
         return b * 2
+
+
+class Adder:
+    def __init__(self, number: int):
+        self.number = number
+
+    def __call__(self, b: int) -> int:
+        return b + self.number
 
 
 class AsyncDoubler:
@@ -383,13 +306,26 @@ def test_bound_argument_is_hidden_and_fixed(name, bound, mode, spelling):
     assert "tenant" in call(**{"path": "a", spelling: "other"})["error"].lower()
 
 
-@pytest.mark.parametrize("tools", [
-    [functools.partial(add, 1), functools.partial(add, 2)],
-    [lambda b=1: b, lambda b=2: b],
-], ids=["partials", "lambdas"])
-def test_distinct_nameless_callables_with_one_name_are_refused(tools):
-    with pytest.raises(DuplicateToolNameError):
-        make(tools=tools)
+@pytest.mark.parametrize("build, name", [
+    (lambda number: functools.partial(add, number), "add"),
+    (lambda number: Adder(number), "Adder"),
+], ids=["partials", "instances"])
+def test_first_of_the_nameless_callables_with_one_name_runs_and_is_logged(caplog, build, name):
+    agent, offered = _both_formats([build(1), build(2)])
+    assert list(offered) == [name]
+    assert agent.execute_tool(name, {"b": 5}) == 6
+    assert len(_clashes(caplog)) == 1
+
+
+@pytest.mark.parametrize("partial_first", [True, False])
+def test_function_goes_before_a_partial_of_it(caplog, partial_first):
+    """An unnamed partial was not offered before: it must not replace the function that was."""
+    tools = [my_tool, functools.partial(add, 1), add] if partial_first else [my_tool, add, functools.partial(add, 1)]
+    agent = make(tools=tools)
+    assert agent.tools == [my_tool, add]
+    assert agent.execute_tool("add", {"a": 5, "b": 3}) == 8
+    (warning,) = _clashes(caplog)
+    assert "the function at" in warning
 
 
 class Item(dict):
@@ -435,7 +371,7 @@ def _says(answer, parameter):
 @pytest.mark.parametrize("mode", ["sync", "async", "turn", "async override"])
 @pytest.mark.parametrize("wrap_second", [False, True])
 def test_renamed_tool_does_not_take_the_calls_of_another_one(tool_registry, mode, wrap_second):
-    """What the duplicate error recommends: ``tool(func, name=...)`` for one of two ``search``."""
+    """What the duplicate warning recommends: ``tool(func, name=...)`` for one of two ``search``."""
     guard = [lambda *_args, **_kwargs: True]
     renamed = tool(_says("first", "a"), name="search_a", input_guardrails=guard)
     other = _says("second", "b")
@@ -466,6 +402,8 @@ def test_renamed_tool_does_not_take_the_calls_of_another_one(tool_registry, mode
         assert agent._declared_tool("search") is other
     llm = LLM(model="ollama/llama3")
     assert llm._validate_and_filter_ollama_arguments("search", {"a": "1", "b": "2"}, tools) == {"b": "2"}
+    definition = {"function": {"name": "search", "parameters": {"properties": {"c": {}}}}}  # a hook rewrote it
+    assert llm._validate_and_filter_ollama_arguments("search", {"b": "2", "c": "3"}, [definition, *tools]) == {"c": "3"}
 
 
 def test_function_name_still_finds_a_renamed_tool(tool_registry):
@@ -531,18 +469,24 @@ def test_nameless_callable_does_not_keep_its_owner_alive():
     assert alive() is None
 
 
-def test_disabled_plugin_revokes_its_lambda_from_a_clone(monkeypatch):
-    echo = lambda text="a": text  # noqa: E731 - the point is a tool without a name
+@pytest.mark.parametrize("build, name", [
+    (lambda: lambda b=1: b, "lambda_tool"),
+    (lambda: functools.partial(add, 1), "add"),
+    (Doubler, "Doubler"),
+], ids=["lambda", "partial", "object"])
+def test_nameless_plugin_tool_is_offered_and_revoked_from_a_clone(monkeypatch, build, name):
+    given = build()
 
-    class LambdaPlugin(_ToolPlugin):
+    class NamelessPlugin(_ToolPlugin):
         def get_tools(self):
-            return [echo]
+            return [given]
 
     manager = PluginManager()
     monkeypatch.setattr(manager_mod, "_default_manager", manager)
-    assert manager.register(LambdaPlugin())
+    assert manager.register(NamelessPlugin())
     clone = make().clone_for_channel()
-    assert names(clone.tools) == ["lambda_tool"]
+    assert [schema["function"]["name"] for schema in clone._format_tools_for_completion()] == [name]
+    assert clone.execute_tool(name, {"b": 3}) == given(b=3)
     manager.disable("char_tools")
     assert clone._format_tools_for_completion() == []
 

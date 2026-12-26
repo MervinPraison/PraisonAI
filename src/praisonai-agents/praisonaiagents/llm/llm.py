@@ -3288,7 +3288,8 @@ Respond with ONLY a valid JSON tool call in this format:
         target_function = None
         # The tool offered as function_name first: a renamed one keeps the ``__name__`` of its function.
         for tool in sorted(available_tools, key=lambda t: (
-                getattr(t, 'name', None) or getattr(t, '__name__', None)) != function_name):
+                (t.get("function") or {}).get("name") if isinstance(t, dict)
+                else getattr(t, 'name', None) or getattr(t, '__name__', None)) != function_name):
             if isinstance(tool, dict):  # definitions that a hook rewrote
                 definition = tool.get("function") or {}
                 accepted = (definition.get("parameters") or {}).get("properties")

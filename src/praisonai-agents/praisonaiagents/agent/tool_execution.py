@@ -1159,6 +1159,10 @@ class ToolExecutionMixin:
         except Exception:
             return False
 
+    def _active_named_tools_for(self, name):
+        """:meth:`_iter_active_named_tools`, with the tools offered as *name* in front (see ``_offered_first``)."""
+        return sorted(self._iter_active_named_tools(), key=lambda named: named[0] != name)
+
     def _is_plugin_tool_active(self, tool):
         """Return whether the plugin owning ``tool`` is still enabled."""
         owners = getattr(self, "_plugin_tool_owners", None)
@@ -1243,9 +1247,9 @@ class ToolExecutionMixin:
             for tool in current_tools
             if (name := self._tool_name_for_plugin_merge(tool))
         } | {name for name, _tool in self._iter_active_named_tools()}
-        named = {}  # one function for a lambda that several plugins share
+        named = {}  # one function for a nameless callable that several plugins share
         for owner, tool in plugin_entries:
-            if self._tool_name_for_plugin_merge(tool) == "<lambda>":
+            if callable(tool) and self._tool_name_for_plugin_merge(tool) in (None, "", "<lambda>"):
                 # Named here and not when the agent is cloned: the owner is recorded by id.
                 from ..tools.schema import _named_function
                 if id(tool) not in named:
@@ -3454,7 +3458,7 @@ class ToolExecutionMixin:
         try:
             agent, tools = _checked_tools.get() or (None, None)  # the tools of this call, if it has its own
             tool = self._find_declared_tool(tool_name, tools) if agent is self and tools is not None else next(
-                (t for n, t in sorted(self._iter_active_named_tools(), key=lambda named: named[0] != tool_name)
+                (t for n, t in self._active_named_tools_for(tool_name)
                  if tool_name in (n, getattr(t, "__name__", None))), None)
             target = getattr(tool, "_signature_target", None)
             if tool is not None:
@@ -3961,7 +3965,7 @@ class ToolExecutionMixin:
         """Return annotation/override-derived risk level for an active MCP tool, or None."""
         if not hasattr(self, "tools") and not self._turn_scope_tools():
             return None
-        for name, tool in sorted(self._iter_active_named_tools(), key=lambda named: named[0] != tool_name):
+        for name, tool in self._active_named_tools_for(tool_name):
             if name == tool_name or getattr(tool, "__name__", None) == tool_name:
                 risk = getattr(tool, "_approval_risk_level", None)
                 if risk is not None:
@@ -5427,7 +5431,7 @@ class ToolExecutionMixin:
             return function_name
         # Dispatch also accepts a tool's ``__name__`` (e.g. ``@tool(name="delete_file")``
         # on ``def remove_file``); map that alias to the declared name so gates see it.
-        for name, tool in sorted(self._iter_active_named_tools(), key=lambda named: named[0] != function_name):
+        for name, tool in self._active_named_tools_for(function_name):
             if name == function_name or getattr(tool, '__name__', None) == function_name:
                 return name
         for name, tool in self._iter_active_named_tools():  # an MCP server's own name for its tool
