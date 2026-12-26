@@ -206,6 +206,72 @@ def test_group_bits_dropped_if_group_cannot_be_kept(tools, tmp_path, monkeypatch
     assert _mode(target) == 0o604
 
 
+def test_old_acl_not_installed_if_group_cannot_be_kept(tools, tmp_path, monkeypatch):
+    other = [g for g in os.getgroups() if g != os.getegid()]
+    if not other or not hasattr(os, "fchown"):
+        pytest.skip("needs a second group")
+    any_id = 0xFFFFFFFF
+    target = tmp_path / "shared.txt"
+    target.write_text("old")
+    try:
+        os.setxattr(str(target), "system.posix_acl_access", _acl_xattr(
+            [(0x01, 6, any_id), (0x02, 4, 12345), (0x04, 6, any_id),
+             (0x10, 6, any_id), (0x20, 0, any_id)]))
+    except (AttributeError, OSError):
+        pytest.skip("POSIX ACLs not supported here")
+    os.chown(target, -1, other[0])
+    os.chmod(target, 0o660)
+
+    def fchown(fd, uid, gid):
+        raise PermissionError(errno.EPERM, "not allowed")
+
+    # The old ACL's mask would give our group rw on the staging file.
+    installed = []
+    real_setxattr = os.setxattr
+    monkeypatch.setattr(os, "fchown", fchown)
+    monkeypatch.setattr(os, "setxattr", lambda p, n, *a, **kw: (
+        installed.append(n), real_setxattr(p, n, *a, **kw)))
+    result = tools.download_file("https://example.com/shared.txt", "shared.txt")
+    assert result["success"], result
+    assert installed == []
+    assert _access_acl(target) is None
+    assert _mode(target) == 0o600
+
+
+def test_replacing_reads_acl_from_the_opened_file(tools, tmp_path, monkeypatch):
+    if not hasattr(os, "getxattr"):
+        pytest.skip("no xattr support")
+    target = tmp_path / "f.txt"
+    target.write_text("old")
+    os.chmod(target, 0o640)
+    sources = []
+    real_getxattr = os.getxattr
+
+    def getxattr(p, n, *a, **kw):
+        sources.append(p)
+        return real_getxattr(p, n, *a, **kw)
+
+    monkeypatch.setattr(os, "getxattr", getxattr)
+    result = tools.download_file("https://example.com/f.txt", "f.txt")
+    assert result["success"], result
+    assert sources and all(isinstance(p, int) for p in sources), sources
+    assert _mode(target) == 0o640
+
+
+def test_symlinked_destination_is_treated_as_new(tools, tmp_path, umask_022):
+    real = tmp_path / "real.sh"
+    real.write_text("old")
+    os.chmod(real, 0o755)
+    os.symlink(real, tmp_path / "link.sh")
+    result = tools.download_file("https://example.com/link.sh", "link.sh")
+    assert result["success"], result
+    link = tmp_path / "link.sh"
+    assert not link.is_symlink()
+    assert link.read_bytes() == b"hello"
+    assert _mode(link) == 0o644
+    assert real.read_text() == "old"
+
+
 def test_new_download_honours_default_acl(tools, tmp_path, umask_022):
     # Default ACL user::rw-,group::---,other::--- (binary xattr format v2).
     entry = struct.Struct("<HHI")
@@ -233,6 +299,23 @@ def test_data_is_flushed_before_mode_is_widened(tools, tmp_path, monkeypatch, um
 
     monkeypatch.setattr(os, "fchmod", fchmod)
     result = tools.download_file("https://example.com/f.txt", "f.txt")
+    assert result["success"], result
+    assert sizes == [5]
+
+
+def test_data_is_flushed_before_old_acl_is_copied(tools, tmp_path, monkeypatch):
+    from praisonaiagents.tools import file_tools
+    target = tmp_path / "g.txt"
+    target.write_text("old")
+    sizes = []
+    real_match = file_tools._match_existing_file
+
+    def match(fd, *args):
+        sizes.append(os.fstat(fd).st_size)
+        return real_match(fd, *args)
+
+    monkeypatch.setattr(file_tools, "_match_existing_file", match)
+    result = tools.download_file("https://example.com/g.txt", "g.txt")
     assert result["success"], result
     assert sizes == [5]
 
