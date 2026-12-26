@@ -11,7 +11,9 @@ from datetime import datetime
 from typing import Optional, Dict, Any, Callable, Union
 from abc import ABC, abstractmethod
 
-from .shared import ScheduleParser, ScheduleTicker, backoff_delay, safe_call, safe_call_async
+from .shared import (  # noqa: F401 - backoff_delay stays importable here
+    ScheduleParser, ScheduleTicker, backoff_delay, safe_call, safe_call_async,
+)
 from ._base_scheduler import (
     _BaseAgentScheduler,
     _BlueprintCost,
@@ -495,36 +497,18 @@ class AsyncAgentScheduler(_BaseAgentScheduler):
                 await asyncio.to_thread(self._update_state_if_daemon)
                 return
                 
-            except asyncio.TimeoutError as e:
-                last_exc = e
-                logger.error(f"Async execution timeout on attempt {attempt + 1}: {e}")
-                attempts_made = attempt + 1
-                if attempt < max_retries - 1 and not self._rerun_is_replay_safe(e, turns):
-                    logger.error(
-                        "Not retrying: the agent was stopped, or a tool or handler that is not "
-                        "marked restart_safe=True may already have run"
-                    )
-                    break
-                if attempt < max_retries - 1:
-                    wait_time = backoff_delay(attempt)
-                    logger.info(f"Waiting {wait_time}s before async retry after timeout...")
-                    if await self._sleep_or_stop(wait_time):
-                        return
             except Exception as e:
                 last_exc = e
-                logger.error(f"Async agent execution failed on attempt {attempt + 1}: {e}")
+                # A timeout has no text of its own, so the log line has to name it.
+                what = "execution timeout" if isinstance(e, asyncio.TimeoutError) else "agent execution failed"
+                logger.error(f"Async {what} on attempt {attempt + 1}: {e}")
                 attempts_made = attempt + 1
-                if attempt < max_retries - 1 and not self._rerun_is_replay_safe(e, turns):
-                    logger.error(
-                        "Not retrying: the agent was stopped, or a tool or handler that is not "
-                        "marked restart_safe=True may already have run"
-                    )
+                wait_time = self._retry_delay(attempt, max_retries, e, turns)
+                if wait_time is None:
                     break
-                if attempt < max_retries - 1:
-                    wait_time = backoff_delay(attempt)
-                    logger.info(f"Waiting {wait_time}s before async retry...")
-                    if await self._sleep_or_stop(wait_time):
-                        return
+                logger.info(f"Waiting {wait_time}s before async retry...")
+                if await self._sleep_or_stop(wait_time):
+                    return
         
         async with self._stats_lock:
             self._failure_count += 1

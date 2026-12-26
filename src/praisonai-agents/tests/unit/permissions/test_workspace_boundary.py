@@ -152,6 +152,75 @@ class TestShellBoundary:
         assert result.is_allowed
 
 
+class TestOutsideWorkspace:
+    """``outside_workspace`` names the folders for a person and decides nothing."""
+
+    ETC = os.path.join(os.path.realpath("/etc"), "*")
+    OPT = os.path.join(os.path.realpath("/opt"), "*")
+
+    @pytest.fixture(autouse=True)
+    def _no_cdpath(self, monkeypatch):
+        monkeypatch.delenv("CDPATH", raising=False)
+
+    def test_folders_in_order_without_duplicates(self, manager):
+        assert manager.outside_workspace("cp a /etc/x") == [self.ETC]
+        assert manager.outside_workspace("cp /etc/a /etc/b") == [self.ETC]
+        assert manager.outside_workspace("echo x > /opt/a; rm /etc/y") == [self.OPT, self.ETC]
+
+    def test_nothing_outside(self, manager, workspace):
+        for command in ("", "ls", "cat ./sub/file.txt", f"rm {workspace}/sub/a", "cd sub && cat a"):
+            assert manager.outside_workspace(command) == []
+
+    def test_command_that_moves_outside(self, manager, tmp_path):
+        folder = os.path.realpath(tmp_path)
+        assert manager.outside_workspace(f"cd {folder} && rm a") == [
+            os.path.join(os.path.dirname(folder), "*"), os.path.join(folder, "*")]
+
+    def test_folder_directly_under_the_root(self, manager):
+        assert manager.outside_workspace("rm -rf /no-such-folder") == ["/*"]
+
+    def test_quotes_around_the_whole_command(self, manager):
+        # ``execute_command`` drops them before it runs the command.
+        assert manager.outside_workspace('"cp a /etc/x"') == [self.ETC]
+
+    def test_unreadable_command(self, manager):
+        assert manager.outside_workspace("rm 'a /etc/x") is None
+        assert manager.outside_workspace("rm $TARGET") is None
+
+    def test_cwd(self, manager, workspace, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)  # a relative one starts from the workspace, not from here
+        assert manager.outside_workspace("cat ../a", cwd=os.path.join(workspace, "sub")) == []
+        assert manager.outside_workspace("cat ../a", cwd="sub") == []
+        assert manager.outside_workspace("rm a", cwd="..") == [
+            os.path.join(os.path.dirname(workspace), "*")]
+        assert manager.outside_workspace("rm a", cwd=str(tmp_path)) == [
+            os.path.join(os.path.realpath(tmp_path), "*")]
+
+    def test_variables_of_the_call(self, manager, tmp_path):
+        folder = os.path.realpath(tmp_path)
+        expected = [os.path.join(folder, "*")]
+        assert manager.outside_workspace("rm a", cwd="$T", env={"T": folder}) == expected
+        assert manager.outside_workspace("rm a", cwd="$HOME/", env={"HOME": folder}) == expected
+        assert manager.outside_workspace("ls", env="not a mapping") == []
+
+    def test_no_workspace_root(self, tmp_path):
+        manager = PermissionManager(storage_dir=str(tmp_path))
+        assert manager.outside_workspace("cp a /etc/x") == []
+        assert manager.outside_workspace("rm 'a") == []
+
+    def test_rules_and_approvals_are_kept(self, manager):
+        manager.approve("bash:cp a /etc/x", True, scope="once")
+        manager.approve(f"external_dir:{self.ETC}", True, scope="once")
+        manager.add_rule(PermissionRule(pattern="external_dir:*", action=PermissionAction.DENY, priority=9))
+        rules, approvals = list(manager._rules), list(manager._approvals)
+        assert len(approvals) == 2
+
+        assert manager.outside_workspace("cp a /etc/x") == [self.ETC]
+
+        assert manager._rules == rules
+        assert manager._approvals == approvals
+
+
 class TestFileToolBoundary:
     def test_external_path_asks(self, manager):
         res = manager.check_path_boundary("/etc/hosts")

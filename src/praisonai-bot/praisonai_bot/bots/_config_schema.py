@@ -632,7 +632,7 @@ class ChannelConfigSchema(BaseModel):
     # approval unless the operator acknowledges the exposure here.
     auto_approve_shell_acknowledge_exposed: bool = False
     approval_channel: Optional[str] = None
-    approval_users: Optional[Union[str, List[str]]] = None
+    approval_users: _IdList = None
     # channel (default) | gateway | http | webhook
     approval_mode: Optional[str] = None
     approval_webhook_url: Optional[str] = None
@@ -689,7 +689,7 @@ class ChannelConfigSchema(BaseModel):
             return [item.strip() for item in v.split(",") if item.strip()]
         return v
 
-    @field_validator("admin_users", "user_allowed_commands", mode="before")
+    @field_validator("admin_users", "user_allowed_commands", "approval_users", mode="before")
     @classmethod
     def join_list(cls, v):
         """Accept a YAML list or an unquoted number, not just a comma string."""
@@ -1283,7 +1283,8 @@ class GatewayConfigSchema(BaseModel):
     # (``agents:``/``roster:``, ``max_rounds``, ``max_messages``, ``lead``) is
     # parsed by core ``RoomConfig.from_dict`` and bound like an agent via
     # ``room:<name>``. ``voices: {member: channel}`` posts each member's turn
-    # through that channel's bot.
+    # through that channel's bot. ``max_steps`` and ``permission_mode``
+    # (``dont_ask`` or ``plan``) limit every member turn and only tighten.
     rooms: Optional[Dict[str, Dict[str, Any]]] = None
 
     # Downstream MCP tool servers (Issue #6004). Each ``mcp_servers.<name>``
@@ -1311,12 +1312,11 @@ class GatewayConfigSchema(BaseModel):
     ) -> Optional[Dict[str, Dict[str, Any]]]:
         """Reject an unbuildable room at load time, naming it (Issue #5768)."""
         if v:
-            from praisonaiagents.rooms import RoomConfig
-            from ._room import _validate_routing, _validate_voices
+            from ._room import _room_config, _validate_routing, _validate_voices
 
             for name, data in v.items():
                 try:
-                    config = RoomConfig.from_dict(str(name), data or {})
+                    config = _room_config(name, data)
                     _validate_routing((data or {}).get("routing", "mentions"))
                     _validate_voices(config.name, (data or {}).get("voices"), config.roster)
                 except (TypeError, ValueError) as e:

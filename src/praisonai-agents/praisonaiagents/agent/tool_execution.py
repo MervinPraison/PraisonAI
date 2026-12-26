@@ -246,9 +246,10 @@ _CALLER_ERROR_TYPES = (
 
 def leave_turn():
     """For work that outlives the turn that started it: drop its limit and stops, keep its agent."""
-    from .chat_mixin import _run_stops, _turn_counters
+    from .chat_mixin import _run_loop_window, _run_stops, _turn_counters
     run_deadline.set(None)
     _turn_counters.set(())  # its turns are not a result of whoever started it
+    _run_loop_window.set(None)  # nor iterations of the autonomous run that started it
     # A team or parallel step sets its stop when it returns. The runner's own stop stays.
     _run_stops.set(tuple(s for s in _run_stops.get() if not getattr(s, "ends_with_scope", False)))
     turn = _active_turn_cancel.get()
@@ -279,11 +280,17 @@ def _raised_retry_verdict(exc):
     return False if isinstance(exc, _CALLER_ERROR_TYPES) else None
 
 
+class _ToolUnavailable(dict):
+    """The error of a call refused by the tool's own availability check: never retried, whatever its text says."""
+
+
 def _raised_error(exc):
     """The error dict for a tool body that raised ``exc``, named by its type if it has no message."""
     error = {"error": str(exc) or type(exc).__name__, "_praison_retryable": _raised_retry_verdict(exc)}
     if _stopped_inside(exc):
         error["interrupted"] = True
+    if getattr(exc, "policy_denied", False) is True:  # final, although its text says "network"
+        error["policy_denied"] = True
     return error
 
 
@@ -2364,6 +2371,7 @@ class ToolExecutionMixin:
                             # Approval/permission/policy/guardrail denials are
                             # legitimate non-retryable outcomes: stop immediately.
                             if result.get("approval_denied") or result.get("permission_denied") or result.get("approval_error") or result.get("policy_denied") or result.get("guardrail_denied"):
+                                result.pop("_praison_retryable", None)  # private, see below
                                 break
                             # ONE budget: the inner loop
                             # (_execute_tool_with_circuit_breaker) already retries
@@ -3100,6 +3108,7 @@ class ToolExecutionMixin:
         from ..approval import get_approval_registry
         from ..approval.protocols import ApprovalRequest, ApprovalDecision
         from ..approval.registry import DEFAULT_DANGEROUS_TOOLS
+        from ..approval.utils import approved_arguments
         from ..permissions.rules import PermissionAction, PermissionMode
         from ..tools import get_registry as get_tool_registry
 
@@ -3285,7 +3294,7 @@ class ToolExecutionMixin:
                             )
                     try:
                         if sticky and getattr(decision, "approved", False) is True:
-                            if not getattr(decision, "modified_args", None):
+                            if approved_arguments(decision, tool_args) is tool_args:
                                 approval_registry.mark_approved(
                                     tool_name, tool_args, agent_name_for_registry, scope_id
                                 )
@@ -4308,9 +4317,11 @@ class ToolExecutionMixin:
                 )
             return {"error": error_msg, "approval_denied": True}
         
-        edited = bool(decision.modified_args) or not _is_same(shown, arguments or {})
+        from ..approval.utils import approved_arguments
+        final_args = approved_arguments(decision, shown, function_name)
+        edited = final_args is not shown or not _is_same(shown, arguments or {})
         if edited:
-            arguments = self._clean_tool_arguments(function_name, decision.modified_args or shown)
+            arguments = self._clean_tool_arguments(function_name, final_args)
             logger.info(f"Using modified arguments: {arguments}")
             # Re-authorize: an approval backend may have rewritten the arguments
             # into a command that an argument-scoped deny rule prohibits. The
@@ -4361,9 +4372,11 @@ class ToolExecutionMixin:
                 )
             return {"error": error_msg, "approval_denied": True}
         
-        edited = bool(decision.modified_args) or not _is_same(shown, arguments or {})
+        from ..approval.utils import approved_arguments
+        final_args = approved_arguments(decision, shown, function_name)
+        edited = final_args is not shown or not _is_same(shown, arguments or {})
         if edited:
-            arguments = self._clean_tool_arguments(function_name, decision.modified_args or shown)
+            arguments = self._clean_tool_arguments(function_name, final_args)
             logger.info(f"Using modified arguments: {arguments}")
             # Re-authorize modified args against the deny gate — see the sync
             # path for rationale.
@@ -4411,7 +4424,8 @@ class ToolExecutionMixin:
                         result.get("approval_error") or
                         result.get("policy_denied") or
                         result.get("guardrail_denied") or
-                        result.get("circuit_open")):
+                        result.get("circuit_open") or
+                        isinstance(result, _ToolUnavailable)):
                         return result
 
                     # The body already ran and may have completed its side effect
@@ -4795,13 +4809,26 @@ class ToolExecutionMixin:
         return processed
 
     def _check_tool_policy_and_guardrails(self, function_name, arguments, tools=None):
-        """Gate a tool call through the attached PolicyEngine and tool guardrails.
+        """Gate a tool call through the tool's availability check, the attached
+        PolicyEngine and tool guardrails.
 
-        Consults ``self._policy`` (a ``PolicyEngine``) via ``check_tool`` and any
-        tool-call guardrails exposing ``validate_tool_call``. Returns an error
-        dict when the call is denied, or ``(None, arguments)`` (arguments possibly
-        rewritten by a guardrail) when allowed. Zero overhead when neither is set.
+        First asks the declared tool's own ``availability`` check again: the model
+        can name a tool from an earlier turn, or one that became unavailable after
+        the request. Its answer does not count when an MCP tool of that name runs instead.
+        Then consults ``self._policy`` (a ``PolicyEngine``) via
+        ``check_tool`` and any tool-call guardrails exposing ``validate_tool_call``.
+        Returns an error dict when the call is refused, or ``(None, arguments)``
+        (arguments possibly rewritten by a guardrail) when allowed. Only a tool
+        lookup is added when none of them is set.
         """
+        from ..tools.schema import _tool_availability
+        available, reason = _tool_availability(self._find_declared_tool(function_name, tools))
+        # Without a list of its own a call goes to an MCP tool of that name first.
+        if not available and (tools is not None or self._find_mcp_tool(function_name) is None):
+            error = f"Tool '{function_name}' is not available" + (f": {reason}" if reason else "")
+            logger.info(error)
+            return _ToolUnavailable(error=error, _praison_retryable=False)
+
         offered, own, remote = function_name, (), ()
         if getattr(self, "_policy", None) is not None or getattr(self, "_tool_call_guardrails", None):
             with _checking_tools(self, tools):
@@ -4987,9 +5014,9 @@ class ToolExecutionMixin:
             logger.error(error_msg)
             return {"error": error_msg, "approval_error": True}
 
-        # Policy/guardrail gate (protocol-driven). Runs after approval so an
-        # explicit PolicyEngine deny or a tool-call guardrail can block a tool
-        # before dispatch (native + MCP, uniform). Zero overhead when unset.
+        # Availability/policy/guardrail gate (protocol-driven). Runs after approval
+        # so an explicit PolicyEngine deny or a tool-call guardrail can block a
+        # tool before dispatch (native + MCP, uniform).
         policy_result = self._check_tool_policy_and_guardrails(function_name, arguments)
         if isinstance(policy_result, dict):
             return policy_result  # Error dict
@@ -5626,6 +5653,7 @@ class ToolExecutionMixin:
         completed since the last check.  Approved tools are auto-executed
         and their results included.
         """
+        from ..approval.utils import approved_arguments
         results = {}
         # Collect completed items under the lock, then execute tools outside the lock
         # to avoid holding it during potentially slow async tool execution.
@@ -5657,7 +5685,8 @@ class ToolExecutionMixin:
             try:
                 # An approver may edit the arguments, as the chat loop already honours
                 tool_result = await self.execute_tool_async(
-                    info["function_name"], decision.modified_args or info["arguments"],
+                    info["function_name"],
+                    approved_arguments(decision, info["arguments"], info["function_name"]),
                 )
                 results[tid] = {
                     "status": "approved_and_executed",

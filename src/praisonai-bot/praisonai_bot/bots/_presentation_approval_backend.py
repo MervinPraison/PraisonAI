@@ -113,6 +113,7 @@ class PresentationApprovalBackend:
         actor: Optional[str] = None,
         approver: Optional[str] = None,
         modified_args: Optional[dict] = None,
+        removed_args: Optional[list] = None,
     ) -> bool:
         """Resolve a pending approval from an inbound button tap.
 
@@ -126,6 +127,7 @@ class PresentationApprovalBackend:
             approval_id,
             decision,
             modified_args=modified_args,
+            removed_args=removed_args,
             actor=actor,
             approver=approver,
         )
@@ -158,6 +160,7 @@ class PresentationApprovalBackend:
             approved=bool(result.get("approved")),
             reason=result.get("reason", ""),
             modified_args=result.get("modified_args", {}),
+            **{k: result[k] for k in ("removed_args",) if k in result},
             metadata={"approval_id": request.approval_id},
         )
 

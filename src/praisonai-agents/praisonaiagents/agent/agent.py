@@ -14,7 +14,7 @@ import inspect
 import uuid
 
 # Decomposed agent functionality - real implementations in mixin files
-from .chat_mixin import ChatMixin, _TurnCancelToken, _deadline_scope
+from .chat_mixin import ChatMixin, _TurnCancelToken, _deadline_scope, _loop_window_scope
 from .execution_mixin import ExecutionMixin
 from .memory_mixin import MemoryMixin, _memory_write_metadata
 from .async_memory_mixin import AsyncMemoryMixin
@@ -557,12 +557,17 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         that name+args+result-hash fingerprinting actually runs in the tool loop.
         A polling tool returning changing output is NOT flagged (streak breaks on
         result-hash change); a genuinely stuck repeat or A->B->A->B oscillation is.
+
+        Inside a chat turn, the history is that turn's own window (the run's in
+        an autonomous run), so repeats across a long conversation do not add up.
         """
         if self._loop_detector_config is None:
             from .loop_detection import LoopDetectionConfig
             self._loop_detector_config = LoopDetectionConfig(enabled=True)
             self._loop_detector_history = []
-        return self._loop_detector_history, self._loop_detector_config
+        from .chat_mixin import _current_turn_loop_window
+        window = _current_turn_loop_window(self)
+        return (window if window is not None else self._loop_detector_history), self._loop_detector_config
     
     @classmethod
     def _configure_logging(cls):
@@ -2623,20 +2628,31 @@ Your Role: {self.role}
             if name in fork.__dict__:
                 setattr(self, name, fork.__dict__[name])
 
-    def clone_for_channel(self) -> "Agent":
+    def clone_for_channel(self, *, max_steps: Optional[int] = None, permission_mode: Optional[str] = None) -> "Agent":
         """Return a fully independent copy of this agent for a gateway channel.
-        
+
         This method safely clones an agent for use in multi-channel scenarios
         by avoiding deepcopy issues with tools/handoffs and creating fresh
         instances of mutable objects like interrupt_controller.
-        
+
+        ``max_steps`` and ``permission_mode`` (a ``PermissionMode`` value) are
+        limits for the copy. They only tighten: where this agent is already as
+        strict, its own setting stays. This agent is not changed.
+
         Returns:
             Agent: A new Agent instance with copied configuration but fresh
                   locks, interrupt controller, and shallow-copied tools.
+
+        Raises:
+            ValueError: A limit is not valid or cannot hold for this agent.
         """
         import copy
         from ..tools.base import BaseTool
-        
+
+        # A cli_backend runs its own tool loop and would ignore the limits.
+        if self._cli_backend is not None and (max_steps is not None or permission_mode is not None):
+            raise ValueError("max_steps and permission_mode do not apply to an agent with a cli_backend")
+
         # Build kwargs for new Agent instance, copying core attributes
         clone_kwargs = {
             # Core identity
@@ -2772,7 +2788,12 @@ Your Role: {self.role}
                     elif old_attr == 'auto_save' and clone_kwargs['memory'] is None:
                         from ..config.feature_configs import MemoryConfig
                         clone_kwargs['memory'] = MemoryConfig(auto_save=value)
-        
+
+        if max_steps is not None and max_steps < clone_kwargs['execution'].resolved_max_steps():
+            # A copy: the clone shares its ExecutionConfig with this agent.
+            from dataclasses import replace
+            clone_kwargs['execution'] = replace(clone_kwargs['execution'], max_steps=max_steps)
+
         # Create new Agent instance. Plugin tools are shallow-copied above so
         # callable identity and their ownership metadata can be carried over;
         # otherwise the constructor's name-collision guard would treat a copied
@@ -2800,6 +2821,14 @@ Your Role: {self.role}
             clone._policy = self._policy  # one engine for all channels; else plugin policies stay
         if self._permission_mode is not None:
             clone._permission_mode = self._permission_mode
+        if permission_mode is not None:
+            from ..permissions.rules import PermissionMode
+            from ..tools.subagent_tool import _is_stricter
+            mode = PermissionMode(permission_mode)
+            if _is_stricter(mode, clone._permission_mode):
+                if self._approve_all_tools:  # the mode decides first, so the approver would not be asked
+                    raise ValueError("permission_mode cannot limit an agent with all_tools=True approval")
+                clone._permission_mode = mode
         clone._auto_memory, clone._output_style = self._auto_memory, self._output_style
         if self._reasoning_effort is not None:
             clone.reasoning_effort = self._reasoning_effort
@@ -3637,7 +3666,7 @@ Summary:"""
         policy_hook = None
         if code_tools and code_execution_mode in _tool_capable:
             from ..approval import is_approval_required
-            from ..approval.utils import read_tool_paths
+            from ..approval.utils import approved_arguments, read_tool_paths
             from ..permissions import PermissionAction
             from ..tools.path_safety import read_filter
 
@@ -3657,8 +3686,9 @@ Summary:"""
                     if decision.approved is not True:
                         return (decision.reason or "approval denied") \
                             + self._read_refusal_hint(name, arguments), arguments
-                    if decision.modified_args:
-                        arguments = self._clean_tool_arguments(name, decision.modified_args)
+                    final_args = approved_arguments(decision, arguments, name)
+                    if final_args is not arguments:
+                        arguments = self._clean_tool_arguments(name, final_args)
                         deny = self._check_permission_manager_deny(name, arguments)
                         if isinstance(deny, dict):
                             return deny.get("error"), arguments
@@ -4290,7 +4320,8 @@ Summary:"""
         self._reset_doom_loop()
         # Clear any stale loop-warning latch/nudge from a previous run.
         self._reset_loop_warnings()
-        
+        loop_calls = []  # the tool-loop window all iterations of this run share
+
         # Autonomy callbacks for CLI/UI visibility, as run_autonomous emits them.
         from ..main import execute_callback
 
@@ -4339,7 +4370,8 @@ Summary:"""
                 # Reset the per-turn warning latch and inject any queued nudge.
                 turn_prompt = self._consume_self_correction(prompt)
                 try:
-                    with _deadline_scope(timeout_seconds and timeout_seconds - (time_module.time() - start_time)):
+                    with _deadline_scope(timeout_seconds and timeout_seconds - (time_module.time() - start_time)), \
+                            _loop_window_scope(self, loop_calls):
                         response = await self.achat(turn_prompt)
                 except Exception as e:
                     # The run deadline or max_execution_time cancels an overrunning turn; report
@@ -4620,8 +4652,8 @@ Summary:"""
                 
                 # Clear context between iterations if enabled
                 if effective_clear_context:
-                    # One run, so a tool loop that spans iterations must still
-                    # be caught: keep the loop window clear_history() resets.
+                    # Same run, not a new conversation: keep the agent's own loop
+                    # window, which clear_history() resets. The turns use loop_calls.
                     loop_window = list(self._loop_detector_history or [])
                     self.clear_history()
                     if loop_window and self._loop_detector_history is not None:
