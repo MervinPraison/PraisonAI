@@ -1130,7 +1130,6 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
                         await self.afire_message_sent(
                             str(update.message.chat_id), send_result["content"],
                         )
-                    self._unanswered.pop(id(update), None)
                     # Done reaction
                     if ack_ctx:
                         await self._ack.done(ack_ctx, react_fn=_tg_react, unreact_fn=_tg_unreact)
@@ -2836,7 +2835,14 @@ async def process_inbound_telegram_message(
     message._channel_type = "telegram"
     
     # Fire message received event (inbound gate: may drop or redact)
-    if (await bot.afire_message_received(message)).get("drop"):
+    user, chat = message.sender, message.channel
+    if user and chat.channel_type == "dm" and is_sender_allowed(bot, user.user_id, chat.channel_id, user.username):
+        bot._unanswered[id(update)] = update.message  # told if a shutdown cuts a slow hook
+    try:
+        decision = await bot.afire_message_received(message)
+    finally:
+        bot._unanswered.pop(id(update), None)
+    if decision.get("drop"):
         logger.debug("Message dropped by MESSAGE_RECEIVED hook")
         return None
     

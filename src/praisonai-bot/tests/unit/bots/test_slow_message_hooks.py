@@ -1,12 +1,16 @@
 """A message hook that takes its time holds up no event loop, and no message is lost or reordered."""
 
 import asyncio
+import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+import praisonai_bot
 from praisonai_bot.bots.signal import SignalBot
 from praisonaiagents.bots import BotConfig
 from praisonaiagents.hooks import HookEvent, HookRegistry, HookResult, HookRunner
@@ -23,10 +27,14 @@ class _Session:
         return f"answer to {text}"
 
 
-def _bot(event, hook, timeout=None, cls=SignalBot):
+def _agent(event, hook, **options):
     registry = HookRegistry()
-    registry.register_function(event, hook, name="hook", **({"timeout": timeout} if timeout else {}))
-    agent = SimpleNamespace(_hook_runner=HookRunner(registry))
+    registry.register_function(event, hook, name="hook", **options)
+    return SimpleNamespace(_hook_runner=HookRunner(registry, default_timeout=1))
+
+
+def _bot(event, hook, cls=SignalBot, **options):
+    agent = _agent(event, hook, **options)
     bot = cls(account="+1999", agent=agent, config=BotConfig(allowed_users=[f"+{i}" for i in range(20)]))
     bot._session = _Session()
     bot.sent = []
@@ -64,37 +72,62 @@ def test_the_loop_goes_on_while_a_hook_waits(event):
 
 
 @pytest.mark.parametrize("event", EVENTS)
-def test_many_chats_at_once_lose_nothing(event):
+def test_many_chats_of_two_agents_lose_nothing(event):
     running = []
 
     def hook(data):
         running.append(1)
         assert len(running) == 1  # hooks never ran side by side
-        time.sleep(0.02)
+        time.sleep(0.01)
         running.pop()
 
     async def run():
-        bot = _bot(event, hook, timeout=0.2)
-        await asyncio.gather(*(_receive(bot, "hi", f"+{i}") for i in range(20)))
-        return len(bot.sent)
+        first, second = _bot(event, hook), _bot(event, hook)
+        second._agent._hook_runner = HookRunner(first._agent._hook_runner.registry)  # as the default registry
+        await asyncio.gather(*(_receive(bot, "hi", f"+{i}") for i in range(10) for bot in (first, second)))
+        return len(first.sent), len(second.sent)
 
-    assert asyncio.run(run()) == 20
+    assert asyncio.run(run()) == (10, 10)
 
 
-def test_a_burst_goes_on_together_and_in_order():
+def _whatsapp(hook, debounce_ms):
+    from praisonai_bot.bots.whatsapp import WhatsAppBot
+
+    bot = WhatsAppBot(token="t", phone_number_id="1", agent=_agent(HookEvent.MESSAGE_RECEIVED, hook),
+                      config=BotConfig(debounce_ms=debounce_ms))
+    bot._session_mgr = _Session()
+
+    async def send_message(*args, **kwargs):
+        bot.answered.set()
+
+    bot.send_message, bot.answered = send_message, threading.Event()
+    return bot
+
+
+async def _write(bot, *messages):
+    """Each message comes in a webhook of its own, one right after the other."""
+    await asyncio.gather(*(bot._process_webhook_data({"entry": [{"changes": [{"value": {"messages": [
+        {"type": "text", "from": sender, "id": text, "text": {"body": text}}]}}]}]}) for sender, text in messages))
+
+
+def test_debounce_joins_messages_that_waited_for_their_hooks():
     async def run():
-        bot, times = _bot(HookEvent.MESSAGE_RECEIVED, lambda data: time.sleep(0.1)), []
+        bot = _whatsapp(lambda data: time.sleep(0.1), debounce_ms=50)
+        await _write(bot, ("1", "one"), ("1", "two"), ("1", "three"))
+        return bot
 
-        async def chat(agent, user_id, text, **kwargs):
-            times.append((time.monotonic(), text))
+    bot = asyncio.run(run())
+    assert bot._session_mgr.prompts == ["one\ntwo\nthree"] and not bot._inbound_hooks
 
-        bot._session.chat = chat
-        await asyncio.gather(*(_receive(bot, text) for text in ("one", "two", "three")))
-        return times, bot._inbound_hooks
 
-    times, left = asyncio.run(run())
-    assert [text for _, text in times] == ["one", "two", "three"] and not left
-    assert times[-1][0] - times[0][0] < 0.09
+@pytest.mark.parametrize("debounce_ms, sender", [(0, "1"), (50, "2")])
+def test_an_answer_does_not_wait_for_the_hook_of_a_later_message(debounce_ms, sender):
+    async def run():
+        bot = _whatsapp(lambda data: data.content != "two" or bot.answered.wait(5), debounce_ms)
+        await _write(bot, ("1", "one"), (sender, "two"))
+        return bot._session_mgr.prompts
+
+    assert asyncio.run(run()) == ["one", "two"]
 
 
 def test_a_hook_can_use_the_loop_of_the_bot():
@@ -115,17 +148,73 @@ def test_a_hook_can_use_the_loop_of_the_bot():
     assert asyncio.run(run()) == ["hello"]
 
 
-def test_a_hook_can_send_a_message_itself():
-    async def run():
-        async def hook(data):
-            if data.content != "note":
-                await bot.afire_message_sending("+1", "note")
+def _on_the_loop_of_the_bot(send, loop):
+    asyncio.run_coroutine_threadsafe(send, loop).result(5)
 
-        bot = _bot(HookEvent.MESSAGE_SENDING, hook, timeout=1)
+
+def _on_a_thread_of_its_own(send, loop):
+    with ThreadPoolExecutor(1) as pool:
+        pool.submit(asyncio.run, send).result(5)
+
+
+@pytest.mark.parametrize("deliver", [_on_the_loop_of_the_bot, _on_a_thread_of_its_own])
+def test_a_hook_can_send_a_message_itself(deliver):
+    checked = []
+
+    async def run():
+        loop = asyncio.get_running_loop()
+
+        def hook(data):
+            checked.append(data.content)
+            if data.content != "note":
+                deliver(bot.afire_message_sending("+1", "note"), loop)
+
+        bot = _bot(HookEvent.MESSAGE_SENDING, hook)
         await _receive(bot, "hi")
         return bot.sent
 
     assert asyncio.run(run()) == [("+1", "answer to hi")]
+    assert checked == ["answer to hi", "note"]
+
+
+def test_a_sent_hook_that_never_ends_holds_up_later_hooks_for_its_time_limit():
+    release = threading.Event()
+
+    async def hook(data):
+        release.wait(30)
+
+    async def run():
+        bot = _bot(HookEvent.MESSAGE_SENT, hook, timeout=0.1)
+        await asyncio.wait_for(asyncio.gather(_receive(bot, "one"), _receive(bot, "two", "+2")), 15)
+
+    try:
+        asyncio.run(run())
+    finally:
+        release.set()
+
+
+def test_a_shutdown_waits_for_a_running_hook(monkeypatch):
+    from praisonai_bot.bots import _session
+
+    monkeypatch.setattr(_session, "_REPLY_GRACE_SECONDS", 0)
+    entered, release = threading.Event(), threading.Event()
+
+    def hook(data):
+        entered.set()
+        release.wait(5)
+
+    async def run():
+        bot = _bot(HookEvent.MESSAGE_SENT, hook, timeout=10)
+        chat, bot._session = bot._session.chat, _session.BotSessionManager(platform="signal", ingress_journal=None)
+        bot._session.chat = chat
+        turn = asyncio.create_task(_receive(bot, "hi"))
+        await asyncio.to_thread(entered.wait, 5)
+        assert await bot._session.drain(0.3) == 1
+        release.set()
+        assert await bot._session.drain(5) == 0
+        await turn
+
+    asyncio.run(run())
 
 
 def test_hooks_still_block_and_rewrite():
@@ -145,14 +234,29 @@ def test_hooks_still_block_and_rewrite():
 
 
 def test_an_adapter_with_its_own_gate_keeps_it():
+    loops = []
+
     class Own(SignalBot):
         def fire_message_received(self, message):
+            loops.append(asyncio.get_running_loop())  # it may use the loop
             return {"content": message.content, "drop": message.content == "spam"}
 
     async def run():
         bot = _bot(HookEvent.MESSAGE_RECEIVED, lambda data: None, cls=Own)
         await _receive(bot, "spam")
         await _receive(bot, "hi")
+        assert loops == [asyncio.get_running_loop()] * 2
         return bot._session.prompts
 
     assert asyncio.run(run()) == ["hi"]
+
+
+def test_no_adapter_calls_the_names_that_stop_the_loop():
+    package = Path(praisonai_bot.__file__).parent
+    calls = [
+        f"{file.name}: {line.strip()}"
+        for file in (*package.glob("bots/*.py"), package / "gateway" / "server.py")
+        for line in file.read_text(encoding="utf-8").splitlines()
+        if re.search(r"\b(self|bot)\.fire_message_(received|sending|sent)\(", line)
+    ]
+    assert calls == []

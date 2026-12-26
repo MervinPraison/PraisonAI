@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from praisonaiagents.bots import BotConfig
 from praisonaiagents.gateway import RouteBinding
+from praisonaiagents.hooks import HookEvent, HookRegistry, HookRunner
 
 from praisonai_bot.gateway import WebSocketGateway
 
@@ -241,12 +242,38 @@ async def test_retry_does_not_call_other_message_handlers(monkeypatch, adapter):
     assert seen == ["hi"]
 
 
+def _hook(chat, hook, *events):
+    registry = HookRegistry()
+    for event in events:
+        registry.register_function(event, hook, name=event.value)
+    chat.bot._agent._hook_runner = HookRunner(registry)
+
+
 @ADAPTERS
-async def test_a_route_ends_with_its_message(monkeypatch, adapter):
+async def test_message_hooks_leave_the_loop_free(monkeypatch, adapter):
+    chat, loop, free = adapter(monkeypatch), asyncio.get_running_loop(), []
+    await chat.start()
+    _route(chat.bot, _bindings())
+
+    def hook(data):
+        asyncio.run_coroutine_threadsafe(asyncio.sleep(0), loop).result(5)
+        free.append(data.event_name)
+
+    events = [HookEvent.MESSAGE_RECEIVED, HookEvent.MESSAGE_SENDING, HookEvent.MESSAGE_SENT]
+    _hook(chat, hook, *events)
+    await chat.send(BOB, "hi", 1)
+    assert free == events and len(chat.sent[BOB]) == 1
+
+
+@ADAPTERS
+@pytest.mark.parametrize("hooked", [False, True])
+async def test_a_route_ends_with_its_message(monkeypatch, adapter, hooked):
     """Adapters that read messages in one loop share one context between them."""
     chat = adapter(monkeypatch)
     await chat.start()
     _route(chat.bot, _bindings())
+    if hooked:
+        _hook(chat, lambda data: None, HookEvent.MESSAGE_RECEIVED)
     await chat.send(ALICE, "hi", 1)
     await chat.send(BOB, "hi", 2)
     await chat.send(ALICE, "hi", 3)
