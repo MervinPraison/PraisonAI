@@ -303,10 +303,11 @@ def _extract_tool_calls(agent: Any, response: Any) -> List[str]:
 
 
 def _run_agent_once(agent: Any, input_text: str) -> Any:
+    from ..agent.chat_mixin import _chat_or_raise  # a failed model call is an error, not an output
     if hasattr(agent, "chat"):
-        return agent.chat(input_text)
+        return _chat_or_raise(agent, input_text)
     if hasattr(agent, "start"):
-        return agent.start(input_text)
+        return _chat_or_raise(agent, input_text, _method="start")
     raise ValueError("Agent must have a 'chat' or 'start' method")
 
 

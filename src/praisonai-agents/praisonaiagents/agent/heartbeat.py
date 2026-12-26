@@ -127,9 +127,10 @@ class Heartbeat:
             time.sleep(self._interval_seconds)
 
     def _tick(self) -> str:
-        """Execute one heartbeat tick — run the agent and return result."""
+        """Execute one heartbeat tick — run the agent and return result. A failed model call raises."""
+        from .chat_mixin import _chat_or_raise
         prompt = self.config.prompt or "Run your scheduled check."
-        result = self.agent.start(prompt)
+        result = _chat_or_raise(self.agent, prompt, _method="start")
         return str(result) if result else ""
 
     def _deliver(self, result: str) -> None:

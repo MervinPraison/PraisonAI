@@ -307,8 +307,9 @@ def create_subagent_tool(
         the duration of the execution so nested subagents see the correct
         value even when running off the main thread.
         """
-        from praisonaiagents.agent.chat_mixin import _chat_or_raise_if_cut
+        from praisonaiagents.agent.chat_mixin import _chat_or_raise, _record_turns
 
+        turns = ()
         previous_depth = _get_depth()
         try:
             _depth_state.current_depth = parent_depth + 1
@@ -324,8 +325,8 @@ def create_subagent_tool(
             if agent_resolver and agent_name:
                 resolved = agent_resolver(agent_name)
                 if resolved is not None:
-                    with _in_mode(resolved, effective_permission_mode, named=True) as mode:
-                        result = _chat_or_raise_if_cut(resolved, prompt)
+                    with _in_mode(resolved, effective_permission_mode, named=True) as mode, _record_turns() as turns:
+                        result = _chat_or_raise(resolved, prompt)
                     return {
                         "success": True,
                         "output": _envelope(result, agent_name or "subagent"),
@@ -346,8 +347,8 @@ def create_subagent_tool(
                 )
 
                 # Execute the subagent
-                with _in_mode(subagent, effective_permission_mode, told=bool(told)) as mode:
-                    result = _chat_or_raise_if_cut(subagent, prompt)
+                with _in_mode(subagent, effective_permission_mode, told=bool(told)) as mode, _record_turns() as turns:
+                    result = _chat_or_raise(subagent, prompt)
 
                 return {
                     "success": True,
@@ -369,13 +370,16 @@ def create_subagent_tool(
                     "note": "No agent factory provided - simulation mode",
                 }
         except Exception as e:
+            from praisonaiagents.secrets import redact_outbound
             logger.error(f"Subagent execution failed: {e}")
             return {
                 "success": False,
-                "error": str(e),
+                # For the parent's model and chat users: a provider's 401 echoes part of the key.
+                "error": redact_outbound(str(e)),
                 "output": None,
-                # Out of time: its tools may have run, so it is never retried.
-                **({"interrupted": True} if isinstance(e, InterruptedError) else {}),
+                # Out of time, or failed after a tool started: running it again could
+                # repeat what its tools did, so it is never retried.
+                **({"interrupted": True} if isinstance(e, InterruptedError) or any(t["tools"] for t in turns) else {}),
             }
         finally:
             _depth_state.current_depth = previous_depth
