@@ -55,14 +55,14 @@ function runsUnasked(agent: any, seen = new Set<unknown>()): string | undefined 
   const found = first([...own.handoffs.map((one) => one.targetAgent), ...functions.map(agentBehind)]);
   if (found) return found;
   const asksAlways = own['approvalManager'] && !freeLevel(own);
-  // Without a function here it is a tool that the provider runs.
-  const tool = unasked(functions, own)
-    ?? (asksAlways ? undefined : own['tools']?.map((one) => one.function?.name ?? one.name ?? one.type).find((one) => !(one in own['toolFunctions'])));
+  const elsewhere = own['tools']?.map((one) => one.function?.name ?? one.name ?? one.type ?? 'unnamed').find((one) => !(one in own['toolFunctions']));
+  if (elsewhere) return `${name} has the tool '${elsewhere}', which the model provider runs without asking. Take it away`;
+  const tool = unasked(functions, own);
   if (tool) return `${name} runs the tool '${tool}' without asking${because(own)}`;
   if (asksAlways) return undefined;
   const skills = own['_skillsPrompt'] === undefined && own['_skillsInput'];
   const later = Object.entries({
-    web: own['_webInput'], toolsets: own['_toolsetToolNames'].length, allowGlobalTools: own['_toolConfig']?.allowGlobalTools,
+    web: (own['_webInput'] as { search?: unknown } | undefined)?.search !== false && own['_webInput'], toolsets: own['_toolsetToolNames'].length, allowGlobalTools: own['_toolConfig']?.allowGlobalTools,
     skills: Array.isArray(skills) ? skills.length : skills,
   }).find(([, given]) => given);
   return later && `${name} gets the tools of \`${later[0]}\` when it runs, and does not ask about them${because(own)}`;
@@ -73,7 +73,7 @@ function teamRunsUnasked(team: AgentTeam, first: (agents: unknown[]) => string |
   const managed = team['process'] === 'hierarchical';
   // The planner and the manager are made when the team runs, without `approval`.
   const lead = normalizeTools([...(enabled || managed ? pluginTools : []), ...(enabled ? [lookups] : [])]);
-  const tasks = team['tasks'].map((entry) => ({ ...entry, tools: normalizeTools(entry.options?.tools ?? []) }));
+  const tasks = team['tasks'].map((entry) => ({ ...entry, agent: (entry.task?.agent as Agent | undefined) ?? entry.agent, tools: normalizeTools(entry.options?.tools ?? []) }));
   const members = [...team['agents'], ...tasks.flatMap(({ agent, assignedAgent }) => [agent, assignedAgent])].filter((one): one is Agent => Boolean(one));
   const found = first([...members, ...[...lead, ...tasks.flatMap(({ tools }) => tools)].map(agentBehind)]);
   if (found) return found;

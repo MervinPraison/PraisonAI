@@ -400,10 +400,11 @@ describe('autoApproveTools: false', () => {
     for (const more of [
       { tools: connection }, { toolFunctions: { clock: () => 'noon' } }, { toolsets: ['web'] }, { web: true }, { skills: ['./skills'] },
       { toolConfig: { allowGlobalTools: true } }, { tools: [{ type: 'web_search' }] },
+      { tools: [{ type: 'web_search' }], approval: true }, // the provider runs it, so nothing here can ask
       { backend: { execute: async () => 'x' }, approval: true }, { runtime: { ...runtime, runtimeName: 'elsewhere' }, approval: true },
     ]) expect(make(agent(more))).toThrow(needsApproval);
     expect(make(agent({ web: true }))).toThrow(/gets the tools of `web` when it runs/);
-    for (const more of [{ runtime: true, tools: [clock()], approval: true }, { skills: [] }]) expect(make(agent(more))).not.toThrow();
+    for (const more of [{ runtime: true, tools: [clock()], approval: true }, { skills: [] }, { web: { search: false } }]) expect(make(agent(more))).not.toThrow();
     const late = agent();
     late.registerToolFunction('clock', () => 'noon');
     expect(make(late)).toThrow(needsApproval);
@@ -448,6 +449,10 @@ describe('autoApproveTools: false', () => {
     expect(make(new AgentTeam([plain, helper]))).toThrow(/agent 'Second'/);
     expect(make(new Router({ a: { agent: plain, keywords: ['a'] }, b: { agent: helper } }))).toThrow(/agent 'Second'/);
     expect(make(new AgentTeam({ agents: [plain], tasks: [task({ agent: helper })] }))).toThrow(/agent 'Second'/);
+    const changed = task({ agent: asks });
+    const later = new AgentTeam({ agents: [asks], tasks: [changed] });
+    changed.agent = helper; // the team runs the agent that the task has now
+    expect(make(later)).toThrow(/agent 'Second'/);
     expect(make(new RouterAgent({ routes: [{ agent: plain, condition: () => false }], defaultAgent: helper } as any))).toThrow(/agent 'Second'/);
     const team = (agents: Agent[], given: object, more = {}) => make(new AgentTeam({ agents, tasks: [task(given)], ...more } as any));
     expect(team([asks, plain], { tools: [clock()] })).toThrow(/the task 'time' has the tool 'clock', and agent 'Helper' runs it without asking/);
