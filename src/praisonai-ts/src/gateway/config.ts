@@ -328,7 +328,7 @@ function readChannel(name: string, from: Fields, { agents, groups, anyTools }: A
 
 const GATEWAY_FIELDS = [
   'host', 'port', 'auth_token', 'allowed_origins', 'max_connections', 'heartbeat_interval', 'session', 'session_config', 'hooks',
-  'auth', 'auth_scopes', 'ssl_cert', 'ssl_key',
+  'auth', 'auth_scopes', 'ssl_cert', 'ssl_key', 'approval_store',
 ];
 const HOOK_FIELDS = [
   'path', 'agent', 'action', 'auth', 'message', 'session_key', 'idempotency_key', 'deliver_to', 'deliver_only', 'enabled', 'secret',
@@ -446,6 +446,8 @@ export async function readGatewayConfig(source: string | Record<string, unknown>
   const port = options.port ?? read('port') ?? reader.number(process.env.GATEWAY_PORT, 'GATEWAY_PORT');
   if (port !== undefined && !(Number.isInteger(port) && port <= 65535)) throw new Error(`The port must be a whole number from 0 to 65535, not ${port}.`);
   const timeout = reader.number(session.timeout, 'gateway.session.timeout');
+  const store = gateway.approval_store;
+  if (!isUnset(store) && typeof store !== 'string') throw new Error('gateway.approval_store must be the path of a file.');
   const settings: WebSocketGatewayOptions = {
     host: options.host ?? (gateway.host || undefined),
     port, agents, hooks,
@@ -454,6 +456,7 @@ export async function readGatewayConfig(source: string | Record<string, unknown>
     heartbeatInterval: read('heartbeat_interval') || undefined,
     // 0 is "never" in Python.
     sessionTimeout: timeout === 0 ? Infinity : timeout,
+    approvalStore: store ? new (await import('../approval/sqlite-store')).ApprovalStore(store) : undefined,
   };
   setHidden(settings, { authScopes, authToken: gateway.auth_token == null ? undefined : reader.secret(gateway.auth_token, 'gateway.auth_token') });
   return { options: settings, channels, notes: reader.notes, problems: reader.problems };

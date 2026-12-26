@@ -51,6 +51,8 @@ export interface GatewayApprovalRequest {
   /** `low`, `medium`, `high` or `critical`. */
   riskLevel: string;
   sessionId?: string;
+  /** Asked before the gateway was restarted: the answer is recorded, and starts nothing. */
+  orphaned?: boolean;
   /** All of it in one sentence. */
   prompt: string;
 }
@@ -173,9 +175,9 @@ export class GatewayClient {
   }
 
   private async onApproval(request: Record<string, any>): Promise<void> {
-    const { request_id: requestId, tool_name: toolName = '', agent_name: agentName = '', risk_level: riskLevel = 'medium', session_id: sessionId, prompt } = request;
+    const { request_id: requestId, tool_name: toolName = '', agent_name: agentName = '', risk_level: riskLevel = 'medium', session_id: sessionId, orphaned, prompt } = request;
     try {
-      const allow = await this.options.onApproval?.({ requestId, toolName, agentName, riskLevel, sessionId, prompt, arguments: request.arguments ?? {} });
+      const allow = await this.options.onApproval?.({ requestId, toolName, agentName, riskLevel, sessionId, prompt, arguments: request.arguments ?? {}, ...(orphaned ? { orphaned } : {}) });
       if (typeof allow === 'boolean') this.approve(requestId, allow);
     } catch (error) {
       void Logger.error('Gateway client: onApproval failed, so the request was not answered:', error);
