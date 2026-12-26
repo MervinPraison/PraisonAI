@@ -288,6 +288,11 @@ def _resolve_uncached(spec, per_request, total, transport):
         if found is not None and not found.blocked:
             return _finish(found, spec_model, model_evidence, per_request, transport)
 
+    if engine and all(p.engine != engine for p in PROBES):
+        raise NoLocalEngineError(
+            f"Cannot search for {engine.value!r}: its default port is not known. Set "
+            f"{ENV_BASE_URL} to its address, for example http://127.0.0.1:8080.{skipped}")
+
     include = [engine] if engine else None
     results = discover(include=include, timeout=per_request, budget=total,
                        transport=transport)
