@@ -287,7 +287,7 @@ describe('one payload', () => {
       messaging_product: 'whatsapp',
       messages: [
         { type: 'contacts', contacts: [card] }, { type: 'image', image: { mime_type: 'image/jpeg' } }, { type: 'voice', voice: { mime_type: 'audio/ogg; codecs=opus' } },
-        { type: 'document', document: { mime_type: 'application/x-karlheinz' } }, { type: 'Mum', status: 'Karlheinz', locale: 'Karlheinz', constructor: 'Karlheinz' },
+        { type: 'document', document: { mime_type: 'application/x-karlheinz' } }, { type: 'Mum', status: 'Karlheinz', locale: 'Karlheinz', constructor: 'Karlheinz' } as object,
       ],
     };
     const { object, entry } = await scrubbed('whatsapp', { object: 'whatsapp_business_account', entry: [{ changes: [{ field: 'messages', value }] }] });
