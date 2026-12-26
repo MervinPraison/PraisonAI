@@ -20,6 +20,10 @@ What changed in each release of the `praisonai` npm package.
   `sessionId` or a `db` is not saved twice.
 - `praisonai-ts run --durable`, `run --interrupted` lists the runs that did not end, and `run --resume <id>`
   goes on with one.
+- `praisonai/testing` has three new helpers. `mockAgents(team, { writer: [...] })` gives each agent of a team
+  that your program made a script of its own, and the manager of a hierarchical team too. `crash()`, in a script
+  or in a tool, ends a program as if it were killed, inside `untilCrash(() => …)`, which gives the ids of the
+  durable runs that it cut off. So one test, in one process, shows that an agent does nothing twice after a crash.
 
 ## 1.14.0 (December 2026)
 

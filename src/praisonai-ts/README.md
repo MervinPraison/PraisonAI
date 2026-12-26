@@ -236,6 +236,26 @@ await agent.chat('What is the weather in Paris?');
 expectToolCalled(model, 'getWeather', { city: 'Paris' });
 ```
 
+For a team that your program made, `mockAgents(team, { researcher: 'Three facts.', writer: 'An article.' })` gives
+each agent a script by its name.
+
+`crash()` ends a program as if it were killed, and `untilCrash()` keeps the test runner alive, so you can test that a
+`durable` agent does nothing twice:
+
+```typescript
+import { Agent, tool } from 'praisonai';
+import { mockModel, toolCall, crash, untilCrash, type ScriptEntry } from 'praisonai/testing';
+
+let paid = 0;
+const pay = tool({ name: 'pay', description: 'Pay a bill', execute: () => { paid++; return 'paid'; } });
+const start = (script: ScriptEntry[], options = {}) => new Agent({
+  instructions: 'You pay bills.', llm: mockModel(script), tools: [pay], durable: true, journalPath: './test-journal.db',
+}).start('Pay the bill', options);
+
+const [resumeRunId] = await untilCrash(() => start([toolCall('pay'), crash]));
+await start(['It is paid.'], { resumeRunId });   // paid is still 1
+```
+
 ## Async Jobs API
 
 Use `JobsClient` from TypeScript or JavaScript to call a running PraisonAI Jobs server. The default URL is `http://127.0.0.1:8005`. Set `baseUrl` to the server's public URL, including any reverse proxy path prefix before `/api/v1/runs`. If the server uses `PRAISONAI_JOBS_API_KEY`, pass the same key as `apiKey`.
