@@ -236,6 +236,26 @@ it('an answer that comes in while another one starts does not run the steps afte
   expect(took()).toEqual(['draft', 'draft', 'send']);
 });
 
+it('a run that began before the answer and ends after it does not put the old question back', async () => {
+  const cache = new InMemoryStepCache();
+  let work: Promise<void> | undefined;
+  let atWork = () => {};
+  // Not kept, as it fails, so every run does it.
+  const slow = new Task({ name: 'slow', onError: 'skip', execute: async () => { atWork(); await work; throw new Error('no'); } });
+  const flow = () => flowOf([new Parallel([new If('true', [pause({ name: 'one' }), pause({ name: 'two' })]), slow])], cache);
+  await flow().run('x');
+  let end!: () => void;
+  const started = new Promise<void>((resolve) => { atWork = resolve; });
+  work = new Promise((resolve) => { end = resolve; });
+  const old = flow().run('x');
+  await started;
+  work = undefined;
+  const { paused } = await flow().answer(1, 'x');
+  end();
+  expect((await old).paused!.step).toBe('one');
+  expect((await flow().answer(2, 'x', { pauseId: paused!.id })).paused).toBeUndefined();
+});
+
 it.each([[undefined], [null], [''], [0], ['text'], [[1, { a: null }]]])('without `output` takes %p', async (data) => {
   const seen: unknown[] = [];
   const steps = () => [pause({ name: 'wait' }), step('next', (input) => { seen.push(input); return 'done'; })];
