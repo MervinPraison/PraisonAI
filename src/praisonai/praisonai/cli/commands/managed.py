@@ -462,19 +462,6 @@ def sessions_resume(
     store = _own_store(provider, database_url)
     if store is not None:
         metadata = _require_own_session(store, session_id)
-        sandbox = metadata.get("compute_provider")
-        if sandbox not in (None, "local"):
-            if provider is None:
-                # Do not move the tools to this machine without being told.
-                typer.echo(
-                    f"Error: this session ran its tools on {sandbox}. Add --provider with "
-                    "the sandbox to use, or --provider local to run them on this machine."
-                )
-                raise typer.Exit(2)
-            typer.echo(
-                f"Note: this session ran its tools on {sandbox}. They now run with "
-                f"--provider {provider}, without the files of that sandbox."
-            )
         # A config object fills in defaults, which would win over the saved
         # values in resume_session(), so pass the saved ones on.
         saved = metadata["config"]
@@ -489,6 +476,20 @@ def sessions_resume(
         except (ImportError, ValueError) as e:  # missing sandbox package, unknown provider
             typer.echo(f"Error: {e}")
             raise typer.Exit(1)
+        sandbox = metadata.get("compute_provider")
+        if sandbox not in (None, "local"):
+            if provider != "local" and getattr(managed, "_compute", None) is None:
+                # Do not move the tools to this machine without being told. A
+                # model provider such as openai says nothing about the tools.
+                typer.echo(
+                    f"Error: this session ran its tools on {sandbox}. Add --provider with "
+                    "the sandbox to use, or --provider local to run them on this machine."
+                )
+                raise typer.Exit(2)
+            typer.echo(
+                f"Note: this session ran its tools on {sandbox}. They now run with "
+                f"--provider {provider}, without the files of that sandbox."
+            )
     else:
         cfg_kwargs = {}
         if model:

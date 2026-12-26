@@ -193,10 +193,12 @@ def test_resume_does_not_move_sandboxed_tools_to_this_machine(url, resumed):
         session_id, {"compute_provider": "docker", "compute_instance_id": "docker_old"}
     )
 
-    result = _run("sessions", "resume", session_id, "Go on", "--db", url)
-    assert result.exit_code == 2
-    assert "Error: this session ran its tools on docker" in result.output
-    assert resumed.inner.prompts == []
+    # A model provider does not say where the tools run, so it is refused too.
+    for provider in ([], ["--provider", "openai"], ["--provider", "ollama"]):
+        result = _run("sessions", "resume", session_id, "Go on", "--db", url, *provider)
+        assert result.exit_code == 2, result.output
+        assert "Error: this session ran its tools on docker" in result.output
+        assert resumed.inner.prompts == []
 
     result = _run("sessions", "resume", session_id, "Go on", "--db", url, "--provider", "local")
     assert result.exit_code == 0, result.output
