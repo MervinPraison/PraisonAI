@@ -9256,9 +9256,10 @@ class WebSocketGateway:
         across threads). The sampler owns and advances the baseline, so
         /health and /metrics reads are read-only and the ratio never
         averages over the full uptime. Before the first sampler tick
-        (or when no loop is running to host it) the ratio falls back to
-        CPU/wall since the seeded baseline, without moving it. Never
-        raises.
+        produces a window the ratio is the 0.0 baseline: computing it
+        from the seeded baseline would report a spiky ratio over a
+        near-zero window. Reads only seed the baseline when missing;
+        they never move it. Never raises.
         """
         delay_ms = self._loop_delay_ms()
         self._ensure_cpu_sampler()
@@ -9266,18 +9267,10 @@ class WebSocketGateway:
         if ratio is None:
             ratio = 0.0
             try:
-                now_wall = time.monotonic()
-                now_cpu = time.process_time()
-                prev = getattr(self, "_cpu_sample", None)
-                if prev is None:
-                    self._cpu_sample = (now_wall, now_cpu)
-                else:
-                    wall_delta = now_wall - prev[0]
-                    cpu_delta = now_cpu - prev[1]
-                    if wall_delta > 0 and cpu_delta >= 0:
-                        ratio = cpu_delta / wall_delta
+                if getattr(self, "_cpu_sample", None) is None:
+                    self._cpu_sample = (time.monotonic(), time.process_time())
             except Exception:  # pragma: no cover — defensive
-                ratio = 0.0
+                pass
         return {
             "event_loop": {
                 "delay_ms": delay_ms,

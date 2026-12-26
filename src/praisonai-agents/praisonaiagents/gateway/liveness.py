@@ -215,6 +215,12 @@ class LoopWatchdog:
             self._loop = loop
             self._stop.clear()
             self._wedged = False
+            # A new run starts with no lag measurements: samples from a
+            # previous arm/disarm cycle must not make one slow ack after
+            # restart look like sustained lag (issue #8522 review).
+            self._probe_sent_at = 0.0
+            self._last_lag_ms = 0.0
+            self._lag_samples_ms = []
             now = time.monotonic()
             self._last_ack = now
             self._last_probe = now

@@ -136,24 +136,23 @@ def test_health_includes_channel_reason_and_last_inbound():
 def test_runtime_vitals_report_cpu_and_loop_delay():
     gw = _make_gateway()
     vitals = gw._runtime_vitals()
-    assert vitals["cpu"]["ratio"] >= 0.0
+    assert vitals["cpu"]["ratio"] == 0.0  # baseline until first sampler tick
     assert vitals["event_loop"]["delay_ms"] >= 0.0
     assert vitals["event_loop"]["delay_seconds"] == vitals["event_loop"]["delay_ms"] / 1000.0
 
 
 def test_runtime_vitals_nonzero_watchdog_delay_and_cpu():
     """Controlled nonzero samples: an always-zero sampler must fail here."""
-    import time
     from types import SimpleNamespace
 
     gw = _make_gateway()
     gw._watchdog = SimpleNamespace(last_lag_ms=750.0)
-    # Baseline 2s of wall time and 1s of CPU time in the past -> ratio ~0.5.
-    gw._cpu_sample = (time.monotonic() - 2.0, time.process_time() - 1.0)
+    # Sampler-produced window ratio, read back verbatim by the endpoint.
+    gw._cpu_ratio = 0.5
     vitals = gw._runtime_vitals()
     assert vitals["event_loop"]["delay_ms"] == 750.0
     assert vitals["event_loop"]["delay_seconds"] == 0.75
-    assert 0.4 < vitals["cpu"]["ratio"] < 0.6
+    assert vitals["cpu"]["ratio"] == 0.5
 
 
 def test_loop_delay_measured_without_watchdog():
@@ -246,6 +245,12 @@ def test_cpu_baseline_seeded_by_first_health_read():
     assert seeded is not None
     gw._runtime_vitals()
     assert gw._cpu_sample == seeded  # later reads do not move it
+    # Even with an old baseline, no window exists until the sampler
+    # ticks: reads report the 0.0 baseline, never a spiky ratio
+    # computed over the seeded window, and the baseline is preserved.
+    gw._cpu_sample = (0.0, 0.0)
+    assert gw._runtime_vitals()["cpu"]["ratio"] == 0.0
+    assert gw._cpu_sample == (0.0, 0.0)
 
 
 def test_cpu_reads_never_advance_baseline():
@@ -269,12 +274,14 @@ def test_cpu_sampler_ticks_with_watchdog_and_cancels_on_stop():
     The sampler must advance the baseline on its own cadence, store
     the window ratio for read-only endpoints, and cancel on stop.
     """
-    import time
     from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from praisonai_bot.gateway import server as server_module
 
     gw = _make_gateway()
     gw._watchdog = SimpleNamespace(last_lag_ms=5.0, lag_samples_ms=(5.0,))
-    baseline = (time.monotonic() - 2.0, time.process_time() - 1.0)
+    baseline = (100.0, 10.0)  # (wall, cpu) at seed time
     gw._cpu_sample = baseline
 
     async def scenario():
@@ -284,12 +291,17 @@ def test_cpu_sampler_ticks_with_watchdog_and_cancels_on_stop():
         assert handle is not None
         gw._ensure_cpu_sampler()  # idempotent: no duplicate timers
         assert gw._cpu_handle is handle
-        await asyncio.sleep(1.1)  # let one tick land
-        assert gw._cpu_sample[0] > baseline[0]  # tick advanced baseline
-        # ~1s CPU over ~3s wall for the seeded window.
-        assert 0.2 < gw._cpu_ratio < 0.5
+        assert gw._runtime_vitals()["cpu"]["ratio"] == 0.0  # no window yet
+        # Controlled clocks + direct tick: 1s CPU over 2s wall = 0.5,
+        # independent of runner scheduling or process pauses.
+        with patch.object(
+            server_module.time, "monotonic", lambda: 102.0
+        ), patch.object(server_module.time, "process_time", lambda: 11.0):
+            handle._callback(*handle._args)
+        assert gw._cpu_sample == (102.0, 11.0)  # tick advanced baseline
+        assert gw._cpu_ratio == 0.5
         seeded = gw._cpu_sample
-        assert gw._runtime_vitals()["cpu"]["ratio"] == gw._cpu_ratio
+        assert gw._runtime_vitals()["cpu"]["ratio"] == 0.5
         assert gw._cpu_sample == seeded  # read stayed read-only
         pending = gw._cpu_handle
         gw._is_running = False
@@ -307,9 +319,10 @@ def test_metrics_snapshot_exposes_saturation_gauges():
 
     gw = _make_gateway()
     gw._watchdog = SimpleNamespace(last_lag_ms=250.0)
+    gw._cpu_ratio = 0.37  # controlled nonzero: a pinned-zero gauge fails
     snap = gw.metrics_snapshot()
     gauges = snap["gauges"]
-    assert gauges["gateway_cpu_ratio"] >= 0.0
+    assert gauges["gateway_cpu_ratio"] == 0.37
     assert gauges["gateway_event_loop_delay_seconds"] == 0.25
 
 
@@ -322,8 +335,9 @@ def test_health_includes_runtime_vitals():
         armed=False,
         policy=SimpleNamespace(wedge_after_s=30.0),
     )
+    gw._cpu_ratio = 0.37  # controlled nonzero: a pinned-zero ratio fails
     data = gw.health()
-    assert "cpu" in data["vitals"]
+    assert data["vitals"]["cpu"]["ratio"] == 0.37
     assert data["vitals"]["event_loop"]["delay_ms"] == 125.0
 
 
