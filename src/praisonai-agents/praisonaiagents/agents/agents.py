@@ -5254,10 +5254,15 @@ class AgentTeam(SpawnAnnounceProtocol):
         timeout: Optional[float] = None,
         agent_ids: Optional[List[str]] = None
     ) -> List[SubAgentCompletionEvent]:
-        """Wait for sub-agent completions (optional blocking method)."""
+        """Wait for sub-agent completions (optional blocking method).
+
+        By default this waits for the sub-agents still running and returns every
+        retained completion, also those from before the call and after a timeout.
+        A non-empty ``agent_ids`` limits both the wait and the result to those sub-agents.
+        """
         import time as time_module
         start_time = time_module.time()
-        
+
         # Read target agents inside lock to avoid race condition
         with self._spawn_lock:
             target_agents = agent_ids or list(self._spawned_agents.keys())
@@ -5279,7 +5284,7 @@ class AgentTeam(SpawnAnnounceProtocol):
                 
                 # Return if all target agents are completed
                 if completed_agents >= set(target_agents):
-                    return [e for e in self._completion_events if e.agent_id in target_agents]
+                    return [e for e in self._completion_events if agent_ids is None or e.agent_id in target_agents]
             
             # Check timeout
             if timeout and (time_module.time() - start_time) > timeout:
@@ -5290,7 +5295,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         
         # Return whatever completions we have
         with self._spawn_lock:
-            return [e for e in self._completion_events if e.agent_id in target_agents]
+            return [e for e in self._completion_events if agent_ids is None or e.agent_id in target_agents]
     
     def _handle_sub_agent_completion(self, event: Event) -> None:
         """Internal handler for sub-agent completion events."""
@@ -5548,7 +5553,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         
         # Return completed events
         with self._spawn_lock:
-            return [e for e in self._completion_events if e.agent_id in target_agents]
+            return [e for e in self._completion_events if agent_ids is None or e.agent_id in target_agents]
 
     def __enter__(self):
         """Context manager entry point for resource management."""
