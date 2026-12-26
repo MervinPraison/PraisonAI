@@ -12,6 +12,7 @@ import type { ConnectionOptions } from '../llm/provider-for';
 import { setHidden } from '../utils/hidden';
 import { killTree } from '../utils/kill-tree';
 import { nodeBuiltin } from '../utils/node-builtin';
+import { pythonProgram } from '../utils/python-program';
 import { timerDelay } from '../utils/timers';
 
 // ============================================================================
@@ -406,8 +407,8 @@ export function createCodeAgent(config: CodeAgentConfig = {}): CodeAgent {
 
 /** Interpreter command used for each language by `createSubprocessExecutor`. */
 const subprocessInterpreters = (): Record<string, { command: string; args: string[] }> => ({
-  python: { command: process.env.PRAISONAI_PYTHON ?? 'python3', args: ['-c'] },
-  python3: { command: process.env.PRAISONAI_PYTHON ?? 'python3', args: ['-c'] },
+  python: { command: process.env.PRAISONAI_PYTHON ?? pythonProgram(), args: ['-c'] },
+  python3: { command: process.env.PRAISONAI_PYTHON ?? pythonProgram(), args: ['-c'] },
   javascript: { command: process.execPath, args: ['-e'] },
   node: { command: process.execPath, args: ['-e'] },
   bash: { command: 'bash', args: ['-c'] },
