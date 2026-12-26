@@ -1082,6 +1082,8 @@ class GatewayServerSchema(BaseModel):
     # Outbound lifecycle sinks (#6140): shell commands run on core hook events
     # (event JSON on stdin) — the config-only counterpart to inbound ``hooks``.
     hooks_outbound: Optional[List["OutboundHookSchema"]] = None
+    # Installed program that gives the gateway a public address (#8519)
+    tunnel: Optional[Literal["cloudflared", "ngrok"]] = None
 
     @field_validator("overflow_policy")
     @classmethod
