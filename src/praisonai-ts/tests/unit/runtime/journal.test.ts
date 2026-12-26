@@ -173,6 +173,17 @@ describe.each(drivers)('with the driver %s', (driver) => {
     expect(left).toContain('RESULT-open');
   });
 
+  it('keeps an ended run that is opened again while the ended ones are removed', async () => {
+    const one = new RunJournal(file);
+    await one.openRun('r1', { task: 'x' });
+    await one.closeRun('r1', 'failed');
+    const removed = one.deleteEndedRuns();
+    await one.openRun('r1', { task: 'x' });
+    await removed;
+    expect((await one.runMeta('r1'))?.status).toBe('running');
+    await one.close();
+  });
+
   it('reads a file that Python made', async () => {
     mkdirSync(join(dir, 'runs'));
     const { connection } = await openWithAnyDriver(file);
