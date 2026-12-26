@@ -34,6 +34,7 @@ import { GatewayAccess, scopeFor, type Operator, type OperatorGrant } from './ac
 import { GatewayApprovals } from './approvals';
 import { GatewayHooks, type GatewayHook } from './hooks';
 import { GatewayEventType } from './index';
+import type { Members, Seat } from './members';
 import { GatewayMetrics } from './metrics';
 
 export type { OperatorGrant, OperatorScope } from './access';
@@ -52,8 +53,12 @@ export interface WebSocketGatewayOptions {
    * for a token that reaches some agents only. Then no other token is valid.
    */
   authScopes?: Record<string, OperatorGrant>;
-  /** Whether other clients may watch a session: `'read_only'`, or `'private'` (default). */
-  sessionVisibility?: 'private' | 'read_only';
+  /**
+   * What other clients may do in a session. `'private'` (default): nothing. `'read_only'`: watch.
+   * `'shared'`: watch, or write too when they say `hello` with `role: 'member'` and their token has
+   * `read` and `write`. A member may stop an answer; the session stays with who started it.
+   */
+  sessionVisibility?: 'private' | 'read_only' | 'shared';
   /** Seconds a tool waits for an operator's approval before it is refused. Default: 120. */
   approvalTimeout?: number;
   /** Agents by the id clients ask for, or a list that is known by name. */
@@ -78,7 +83,12 @@ export interface WebSocketGatewayOptions {
 
 type Frame = Record<string, any>;
 type Send = (status: number, body: unknown) => void;
-interface Turn { content: string; requestId?: string }
+interface Turn {
+  content: string;
+  requestId?: string;
+  /** Who asks, in a session that several write in. */
+  sender?: string;
+}
 
 interface Client {
   id: string;
@@ -87,6 +97,8 @@ interface Client {
   session?: Session;
   /** A session this client only watches. */
   watching?: Session;
+  /** Its place in `session`, when it is a member and not the owner. */
+  seat?: Seat<Client>;
   streaming: boolean;
   alive: boolean;
   /** Bytes it was sent at once to catch up, which do not count as reading slowly. */
@@ -100,13 +112,15 @@ interface Session {
   /** The token that started it, when there are several. */
   owner?: string;
   viewers: Set<Client>;
+  /** Who else writes here. Only with `sessionVisibility: 'shared'`. */
+  members?: Members<Client>;
   /** The last frames, for a client that lost its connection. */
   events: Frame[];
   cursor: number;
   queue: Turn[];
   turn?: AbortController;
-  /** The request that the turn answers. */
-  turnRequest?: string;
+  /** The question that the turn answers. */
+  asked?: Turn;
   requests: Map<string, string>;
   leftAt: number;
 }
@@ -136,6 +150,7 @@ export class WebSocketGateway {
   private declare sockets: any;
   private declare beat: ReturnType<typeof setInterval> | undefined;
   private declare store: PairingStore | undefined;
+  private declare Members: typeof Members | undefined;
   private startedAt = 0;
 
   constructor(options: WebSocketGatewayOptions = {}) {
@@ -147,13 +162,13 @@ export class WebSocketGateway {
     if (options.allowedOrigins?.includes('*') && !this.access.needsToken) {
       void Logger.warnAlways("Gateway: allowedOrigins '*' has no effect without a token, or every web page could use the agents.");
     }
-    if (!['private', 'read_only', undefined].includes(options.sessionVisibility)) {
-      throw new Error("sessionVisibility must be 'private' or 'read_only'.");
+    if (!['private', 'read_only', 'shared', undefined].includes(options.sessionVisibility)) {
+      throw new Error("sessionVisibility must be 'private', 'read_only' or 'shared'.");
     }
     this.approvals = new GatewayApprovals(options.approvalTimeout ?? 120);
     setHidden(this, {
       options, server: undefined, sockets: undefined, beat: undefined,
-      store: options.pairingStore,
+      store: options.pairingStore, Members: undefined,
     });
     const { agents = [] } = options;
     if (Array.isArray(agents)) agents.forEach((agent) => this.registerAgent(agent));
@@ -234,6 +249,7 @@ export class WebSocketGateway {
     if (!this.access.needsToken) requireBindToken(this.host, undefined, { server: 'The gateway', hint: 'Pass authToken or set GATEWAY_AUTH_TOKEN' });
     // @ts-ignore - optional dependency
     const ws: any = await optionalImport('ws', () => import('ws'), { neededBy: 'The gateway' });
+    if (this.options.sessionVisibility === 'shared') this.Members = (await import('./members')).Members;
     const { createServer } = await import('http');
     const Sockets = ws.WebSocketServer ?? ws.default.WebSocketServer;
     const sockets = new Sockets({ noServer: true, maxPayload: this.options.maxPayload ?? 1024 * 1024 });
@@ -306,7 +322,7 @@ export class WebSocketGateway {
     }
     const oldest = Date.now() - (this.options.sessionTimeout ?? 3600) * 1000;
     for (const [id, session] of this.sessions) {
-      if (session.client || session.turn || session.leftAt >= oldest) continue;
+      if (session.client || session.turn || session.leftAt >= oldest || session.members?.clients().length) continue;
       this.sessions.delete(id);
       for (const viewer of session.viewers) {
         this.leave(viewer);
@@ -484,10 +500,10 @@ export class WebSocketGateway {
     });
   }
 
-  private send(client: Client | undefined, frame: Frame): void {
+  private send(client: Client | undefined, frame: Frame, text?: string): void {
     if (!client || client.socket.readyState !== 1) return;
     if (client.socket.bufferedAmount > MAX_BUFFERED + (client.caughtUp ?? 0)) return client.socket.terminate();
-    client.socket.send(JSON.stringify(frame));
+    client.socket.send(text ?? JSON.stringify(frame));
   }
 
   private onFrame(client: Client, frame: Frame): void {
@@ -545,34 +561,43 @@ export class WebSocketGateway {
 
     const asked = typeof frame.session_id === 'string' && frame.session_id.length <= 256 ? frame.session_id : '';
     let session = this.sessions.get(asked);
+    const joins = frame.role === 'member';
+    // Who may not join does not learn whether there is such a session.
+    if (joins && !(session?.members && session.agentId === agentId && operator.may('read') && operator.may('write'))) {
+      return refuse('auth_unauthorized', 'There is no session you may join under this id', 'do_not_retry');
+    }
     if (session && session.agentId !== agentId) {
       return refuse('auth_unauthorized', 'Session does not belong to the requested agent', 'reauthenticate');
     }
     const foreign = session !== undefined && session.owner !== operator.principal;
     const watches = frame.role === 'viewer' || (foreign && !operator.may('write'));
-    if (watches && !(session && this.options.sessionVisibility === 'read_only' && operator.may('read'))) {
+    if (watches && !(session && ['read_only', 'shared'].includes(this.options.sessionVisibility!) && operator.may('read'))) {
       return refuse('auth_unauthorized', 'There is no session you may watch under this id', 'do_not_retry');
     }
-    if (foreign && !watches) return refuse('auth_unauthorized', 'Session belongs to another operator', 'reauthenticate');
+    if (foreign && !watches && !joins) return refuse('auth_unauthorized', 'Session belongs to another operator', 'reauthenticate');
+    const seat = joins ? session!.members!.seatFor(client, frame.member_key) : undefined;
+    if (joins && !seat) return refuse('rate_limited', 'This session has too many members.', 'wait_then_retry');
     const resumed = session !== undefined;
     session ??= {
       // The id of a conversation is for those who can take part in it to choose.
       id: (operator.may('write') && asked) || randomUUID(), agentId, owner: operator.principal, viewers: new Set(),
       events: [], cursor: 0, queue: [], requests: new Map(), leftAt: 0,
+      ...(this.Members ? { members: new this.Members<Client>() } : {}),
     };
     this.sessions.set(session.id, session);
-    if (client.session !== session || watches) this.leave(client);
+    if (client.session !== session || watches || joins || client.seat) this.leave(client);
     if (watches) {
       session.viewers.add(client);
       client.watching = session;
     } else {
-      const before = session.client;
+      const before = seat ? seat.client : session.client;
       if (before && before !== client) {
         // A client that comes back after a dropped connection takes its session over.
-        before.session = undefined;
+        before.session = before.seat = undefined;
         before.socket.close(4000, 'session continued elsewhere');
       }
-      session.client = client;
+      (seat ?? session).client = client;
+      client.seat = seat;
       client.session = session;
     }
     const wants = frame.capabilities ?? frame.caps;
@@ -581,8 +606,10 @@ export class WebSocketGateway {
     const since = Number.isInteger(frame.since) ? frame.since : null;
     // Whether frames the client missed are no longer kept.
     const gap = since !== null && since < session.cursor - session.events.length;
+    // Its frames say who asked. With the key, a member that connects again is the same one.
+    const own = session.members && !watches ? { sender: senderIn(session, client), ...(seat ? { role: 'member', member_key: seat.key } : {}) } : {};
     if (old) {
-      this.send(client, { type: 'joined', session_id: session.id, agent_id: agentId, resumed, cursor: session.cursor });
+      this.send(client, { type: 'joined', session_id: session.id, agent_id: agentId, resumed, cursor: session.cursor, ...own });
     } else {
       this.send(client, {
         type: T.HELLO_OK,
@@ -596,7 +623,7 @@ export class WebSocketGateway {
         session_id: session.id,
         resumed,
         cursor: session.cursor,
-        ...(watches ? { role: 'viewer' } : {}),
+        ...(watches ? { role: 'viewer' } : own),
         ...(gap ? { resync_required: true } : {}),
       });
     }
@@ -605,21 +632,22 @@ export class WebSocketGateway {
     // Without this a client that missed much would be dropped, and again each time it comes back.
     client.caughtUp = Infinity;
     for (const event of session.events) {
-      if (event.cursor <= since) continue;
-      const { type, data = event } = event;
-      this.send(client, { type: 'replay', event: { type, data: { ...data, cursor: event.cursor }, source: agentId, target: client.id } });
+      if (event.cursor <= since || (session.members && !wantsFrame(client, event))) continue;
+      const { type, data = event, source = agentId } = event;
+      this.send(client, { type: 'replay', event: { type, data: { ...data, cursor: event.cursor }, source, target: client.id } });
     }
     client.caughtUp = client.socket.bufferedAmount;
   }
 
   private leave(client: Client): void {
-    const { session } = client;
-    client.session = undefined;
+    const { session, seat } = client;
+    client.session = client.seat = undefined;
     client.watching?.viewers.delete(client);
     client.watching = undefined;
-    if (!session || session.client !== client) return;
+    const place = seat ?? session;
+    if (!session || place?.client !== client) return;
     // The turn goes on: its frames are kept for the client's return.
-    session.client = undefined;
+    place.client = undefined;
     session.leftAt = Date.now();
   }
 
@@ -631,6 +659,13 @@ export class WebSocketGateway {
     const sent = { ...frame, cursor, seq: cursor };
     session.events.push(sent);
     if (session.events.length > KEPT_EVENTS) session.events.shift();
+    if (session.members) {
+      const text = JSON.stringify(sent);
+      for (const client of [session.client, ...session.members.clients(), ...session.viewers]) {
+        if (client && wantsFrame(client, sent)) this.send(client, sent, text);
+      }
+      return;
+    }
     this.send(session.client, sent);
     for (const viewer of session.viewers) if (viewer.streaming || frame.type === 'response') this.send(viewer, sent);
   }
@@ -645,9 +680,12 @@ export class WebSocketGateway {
     if (STOP_WORDS.includes(content.trim().toLowerCase())) {
       return this.sendAborted(client, session, ['/stop all', '/cancel'].includes(content.trim().toLowerCase()), id);
     }
+    const sender = senderIn(session, client);
     if ('request_id' in id) {
+      // Two people may count their messages in the same way.
+      const key = sender ? `${sender} ${requestId}` : requestId;
       // A client that is not sure whether its message arrived can send it again.
-      const known = session.requests.get(requestId);
+      const known = session.requests.get(key);
       if (known !== undefined) {
         this.metrics.inc('messages_duplicate_total', 1, { channel: 'websocket' });
         return this.send(client, {
@@ -655,12 +693,12 @@ export class WebSocketGateway {
           ...(known === content ? { status: 'duplicate' } : { status: 'error', reason: 'request-conflict' }),
         });
       }
-      session.requests.set(requestId, content);
+      session.requests.set(key, content);
       if (session.requests.size > KEPT_REQUESTS) session.requests.delete(session.requests.keys().next().value as string);
     }
     this.metrics.inc('messages_inbound_total', 1, { channel: 'websocket' });
     const busy = session.turn !== undefined;
-    session.queue.push({ content, requestId });
+    session.queue.push({ content, requestId, sender });
     this.send(client, {
       type: 'response', status: 'accepted', content: busy ? 'Message queued.' : 'Started processing.', session_id: session.id, ...id,
     });
@@ -670,17 +708,17 @@ export class WebSocketGateway {
   private async runQueue(session: Session): Promise<void> {
     for (let next = session.queue.shift(); next; next = session.queue.shift()) {
       session.turn = new AbortController();
-      session.turnRequest = next.requestId;
+      session.asked = next;
       const startedAt = Date.now();
-      for (const viewer of session.viewers) {
-        this.send(viewer, { type: T.MESSAGE, data: { content: next.content, session_id: session.id }, source: 'user', target: session.agentId });
-      }
+      const question = { type: T.MESSAGE, data: { content: next.content, session_id: session.id, ...(next.sender ? answers(next) : {}) }, source: 'user', target: session.agentId };
+      // In a shared session it is numbered as the answer is, so everybody gets it, also who asked and who comes back.
+      if (session.members) this.deliver(session, question);
+      else for (const viewer of session.viewers) this.send(viewer, question);
       const outcome = await this.runTurn(session, next.content, session.turn.signal);
       this.countTurn('websocket', startedAt, outcome.status);
       this.deliver(session, {
         type: 'response', status: 'final', content: outcome.content, session_id: session.id,
-        outcome: { status: outcome.status },
-        ...(next.requestId === undefined ? {} : { request_id: next.requestId }),
+        outcome: { status: outcome.status }, ...answers(next),
       });
       session.turn = undefined;
     }
@@ -756,17 +794,20 @@ export class WebSocketGateway {
   }
 
   private stream(session: Session, type: GatewayEventType, data: Frame): void {
-    const frame = { type, data: { ...data, session_id: session.id, ...(session.turnRequest ? { request_id: session.turnRequest } : {}) }, source: session.agentId };
-    if (!session.client || session.client.streaming) return this.deliver(session, frame);
+    const frame = { type, data: { ...data, session_id: session.id, ...(session.asked ? answers(session.asked) : {}) }, source: session.agentId };
+    if (session.members || !session.client || session.client.streaming) return this.deliver(session, frame);
     // The owner did not ask for these, so they are not counted or kept: only viewers that did get them.
     for (const viewer of session.viewers) if (viewer.streaming) this.send(viewer, frame);
   }
 
-  private abort(session: Session, all: boolean): { turn_aborted: boolean; pending_cancelled: number } {
-    const cancelled = all ? session.queue.splice(0) : [];
+  /** With `all` also the messages that wait: those of `sender`, or everybody's. */
+  private abort(session: Session, all: boolean, sender?: string): { turn_aborted: boolean; pending_cancelled: number } {
+    const stays = (turn: Turn) => !all || (sender !== undefined && turn.sender !== sender);
+    const cancelled = session.queue.filter((turn) => !stays(turn));
+    session.queue = session.queue.filter(stays);
     // Nobody waits for ever, also not after a dropped connection.
-    for (const { requestId } of cancelled) if (requestId !== undefined) {
-      this.deliver(session, { type: 'response', status: 'final', content: 'Stopped.', session_id: session.id, outcome: { status: 'aborted' }, request_id: requestId });
+    for (const turn of cancelled) if (turn.requestId !== undefined) {
+      this.deliver(session, { type: 'response', status: 'final', content: 'Stopped.', session_id: session.id, outcome: { status: 'aborted' }, ...answers(turn) });
     }
     const running = session.turn !== undefined && !session.turn.signal.aborted;
     session.turn?.abort();
@@ -774,10 +815,26 @@ export class WebSocketGateway {
   }
 
   private sendAborted(client: Client, session: Session, all: boolean, id: { request_id?: string } = {}): void {
-    const result = this.abort(session, all);
+    // What others still want to ask is for the owner to cancel, not for a member.
+    const result = this.abort(session, all, client.seat?.name);
     const type = result.turn_aborted || result.pending_cancelled ? 'aborted' : 'no_active_turn';
     this.send(client, { type, session_id: session.id, scope: all ? 'session' : 'turn', ...result, ...id });
   }
+}
+
+/** The name of a client in a session that several write in. */
+function senderIn({ members }: Session, { seat }: Client): string | undefined {
+  return members && (seat?.name ?? 'owner');
+}
+
+/** Who asked, and which request of theirs it was. */
+function answers({ requestId, sender }: Turn): Frame {
+  return { ...(requestId === undefined ? {} : { request_id: requestId }), ...(sender ? { sender } : {}) };
+}
+
+/** Questions and answers are for everybody, the steps between them for who asked for them. */
+function wantsFrame(client: Client, { type }: Frame): boolean {
+  return client.streaming || type === 'response' || type === T.MESSAGE;
 }
 
 /** A team answers with one text per task; the last one is its result. */

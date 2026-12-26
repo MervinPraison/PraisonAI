@@ -2,6 +2,13 @@
 
 What changed in each release of the `praisonai` npm package.
 
+## 1.15.0 (unreleased)
+
+- Several people can write in one session of the gateway: `sessionVisibility: 'shared'`, and
+  `new GatewayClient({ sessionId, role: 'member' })` for those who join. Their token needs `read`
+  and `write`. Everybody sees each question, with its `sender`, and each answer. Messages are
+  answered in the order they came in.
+
 ## 1.14.0 (December 2026)
 
 One loop runs every agent, and an answer can be a checked, typed value. Read
