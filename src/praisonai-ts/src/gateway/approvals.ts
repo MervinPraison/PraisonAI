@@ -132,6 +132,13 @@ export class GatewayApprovals implements ApprovalBackend {
     this.waiting?.goOn(run);
   }
 
+  /** @internal Whether the turn of this request waits already: a client that was cut off sends it again. */
+  async isWaiting({ sessionId, agentId, owner, requestId }: Omit<SuspendedTurn, 'runId' | 'task'>): Promise<boolean> {
+    await this.refreshing;
+    return requestId !== undefined && [...this.orphans.values(), ...this.answering].some(({ run }) =>
+      run?.requestId === requestId && run.sessionId === sessionId && run.agentId === agentId && run.owner === owner);
+  }
+
   /** @internal The gateway stops: whatever is still open is refused. Resolves when that is recorded. */
   async close(): Promise<void> {
     const { saved } = this;

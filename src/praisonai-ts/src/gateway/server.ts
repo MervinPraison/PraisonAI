@@ -716,7 +716,7 @@ export class WebSocketGateway {
     // Its client has seen frames with small numbers. It is told that some may be lost, and gets the answer.
     const session: Session = isIts ? known : {
       id: sessionId, agentId, owner, viewers: new Set(), events: [], cursor: Date.now(), queue: [],
-      requests: new Map(), leftAt: Date.now(),
+      requests: new Map(requestId === undefined ? [] : [[requestId, task]]), leftAt: Date.now(),
     };
     if (!known) this.sessions.set(sessionId, session);
     session.queue.push({ content: task, requestId, resumeRunId: runId });
@@ -728,6 +728,7 @@ export class WebSocketGateway {
     const agent = this.agents.get(session.agentId);
     if (!agent) return { status: 'error', content: 'Agent not available' };
     const waits = { status: 'suspended', content: 'This waits for an approval. The answer comes when somebody has decided.' };
+    if (!turn.resumeRunId && await this.approvals.isWaiting({ sessionId: session.id, agentId: session.agentId, owner: session.owner, requestId: turn.requestId })) return waits;
     try {
       // With several operators, a conversation belongs to the token that started it, also after its session is gone.
       const conversation = session.owner ? `${session.owner}:${session.id}` : session.id;

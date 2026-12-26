@@ -292,3 +292,27 @@ it.each(['stopped', 'cancelled'])('after the gateway stopped, a turn that went o
   expect(await open(next)).toHaveLength(1);
   expect(paid).toEqual([{ n: 5 }]);
 });
+
+it('does not start a turn again when its client sends the message again after a restart', async () => {
+  const kept = store();
+  const persist = kept.persist.bind(kept);
+  let isWritten = false;
+  let release = () => {};
+  // The gateway ends before it can tell the client.
+  kept.persist = async (...row) => { await persist(...row); isWritten = true; await new Promise<void>((done) => { release = done; }); };
+  const first = await serve({ approvalStore: kept });
+  const { client, answers } = await connect(first, 'mine');
+  const sent = expect(client.send('Order it')).rejects.toThrow(WAITS);
+  await until(() => isWritten);
+  const { port } = first;
+  const stopped = first.stop();
+  const gateway = await until(() => serve({ port }).catch(() => undefined));
+  await sent;
+  release();
+  await stopped;
+  const questions = await open(gateway);
+  expect(questions).toHaveLength(1);
+  await answer(gateway, questions[0].request_id, true);
+  await until(() => answers().length === 2);
+  expect(paid).toEqual([{ n: 5 }]);
+});
