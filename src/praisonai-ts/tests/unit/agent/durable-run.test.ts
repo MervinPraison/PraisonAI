@@ -40,7 +40,10 @@ it('writes each decision, begin and result, with the calls of a round next to ea
   const decision = (callId: string, name: string, args: object, content: string, round: number) => ({
     message: { role: 'assistant', content, tool_calls: [{ id: callId, type: 'function', function: { name, arguments: JSON.stringify(args) } }] }, round,
   });
-  expect(steps(await journal.events(id))).toEqual([
+  const rows = steps(await journal.events(id));
+  const third = (rows[rows.length - 1][2] as any).tool_call_id;
+  expect(third).toMatch(/^call_\w{32}$/);
+  expect(rows).toEqual([
     [0, 'model_decision', decision('c1', 'add', { a: 1, b: 2 }, 'Adding.', 0)],
     [0, 'tool_call', { name: 'add', args: { a: 1, b: 2 }, tool_call_id: 'c1', idempotency_key: `${id}:0:add` }],
     [0, 'tool_result', { tool_call_id: 'c1', result: '3', ok: true }],
@@ -49,10 +52,10 @@ it('writes each decision, begin and result, with the calls of a round next to ea
     [1, 'tool_call', { name: 'add', args: { a: 3, b: 4 }, tool_call_id: 'c2', idempotency_key: `${id}:1:add` }],
     [1, 'tool_result', { tool_call_id: 'c2', result: '7', ok: true }],
     [1, 'iteration', { index: 1 }],
-    // The id again, as servers do that count from zero in every reply.
-    [2, 'model_decision', decision('c1', 'fail', {}, '', 1)],
-    [2, 'tool_call', { name: 'fail', args: {}, tool_call_id: 'c1', idempotency_key: `${id}:2:fail` }],
-    [2, 'tool_result', { tool_call_id: 'c1', result: 'Error: no money', ok: false }],
+    // Asked with the id of the first call, as servers do that count from zero in every reply.
+    [2, 'model_decision', decision(third, 'fail', {}, '', 1)],
+    [2, 'tool_call', { name: 'fail', args: {}, tool_call_id: third, idempotency_key: `${id}:2:fail` }],
+    [2, 'tool_result', { tool_call_id: third, result: 'Error: no money', ok: false }],
   ]);
   expect(await journal.lastIteration(id)).toBe(1);
   expect(readdirSync(`${journalPath}-locks`)).toEqual([]);

@@ -29,6 +29,8 @@ export interface LoopInput extends Pick<ModelRequest, 'tools' | 'toolChoice' | '
   replies?: ModelReply[];
   /** Calls at the end of `messages` that have no result yet. They run before the model is asked. */
   unanswered?: LoopToolCall[];
+  /** The ids of all calls of the run so far, when a call may not have one that an earlier round used. */
+  usedIds?: Set<string>;
 }
 
 /** The answer, and how the run came to it. */
@@ -54,7 +56,7 @@ export async function runLoop(run: LoopInput): Promise<LoopEnd> {
       if (partialText || code === 'TOKEN_LIMIT' || code === 'REFUSED') run.replies?.push({ text: partialText ?? '' });
       throw error;
     }
-    if (reply.toolCalls) reply.toolCalls = withOwnIds(reply.toolCalls);
+    if (reply.toolCalls) reply.toolCalls = withOwnIds(reply.toolCalls, run.usedIds);
     run.replies?.push(reply);
     // A model that does not look at the signal answers too late.
     if (signal?.aborted) throw cancelledOr(undefined, signal, reply.text);
@@ -98,8 +100,7 @@ export async function runLoop(run: LoopInput): Promise<LoopEnd> {
 }
 
 /** Some servers send calls without an id, or all with the same one: neither the model nor a listener could tell their results apart. */
-export function withOwnIds(calls: LoopToolCall[]): LoopToolCall[] {
-  const seen = new Set<string>();
+export function withOwnIds(calls: LoopToolCall[], seen = new Set<string>()): LoopToolCall[] {
   return calls.map((call) => {
     // At most 40 characters: OpenAI refuses a longer id. A call that has its own stays the same object, which providers remember it by.
     const own = call.id && !seen.has(call.id) ? call : { ...call, id: `call_${randomUUID().replace(/-/g, '')}` };
