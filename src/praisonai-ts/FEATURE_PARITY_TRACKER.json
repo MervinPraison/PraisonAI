@@ -1,12 +1,12 @@
 {
   "version": "1.7.6",
-  "lastUpdated": "2026-12-25",
+  "lastUpdated": "2026-12-26",
   "generatedBy": "praisonai._dev.parity.generator",
   "sourceOfTruth": "Python SDK (praisonaiagents)",
   "summary": {
     "pythonCoreFeatures": 435,
     "pythonWrapperFeatures": 21,
-    "typescriptFeatures": 2270,
+    "typescriptFeatures": 2271,
     "gapCount": 4,
     "stubCount": 0,
     "priorityP0": 0,
@@ -3530,6 +3530,7 @@
         "BotProtocol",
         "BotRunStatus",
         "BotStartOptions",
+        "BotStopOptions",
         "BotUser",
         "BotUserProtocol",
         "CACHING_PRESETS",

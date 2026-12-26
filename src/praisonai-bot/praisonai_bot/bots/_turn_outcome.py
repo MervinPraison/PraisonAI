@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 from contextlib import contextmanager, suppress
 from typing import Any, Iterator, Optional
+
+
+class TurnTimeout(asyncio.TimeoutError):
+    """The turn itself timed out. Python before 3.12 copies a plain TimeoutError between threads."""
 
 
 @contextmanager
@@ -21,15 +27,21 @@ def recorded_turn() -> Iterator[Optional[list]]:
         try:
             yield turns
         except Exception as exc:
+            used_tools = any(t["tools"] for t in turns)
+            if type(exc) in (asyncio.TimeoutError, concurrent.futures.TimeoutError):
+                timeout = TurnTimeout(*exc.args)
+                timeout._turn_used_tools = used_tools
+                raise timeout from exc
             with suppress(AttributeError):  # an error that is frozen
-                exc._turn_used_tools = any(t["tools"] for t in turns)
+                exc._turn_used_tools = used_tools
             raise
 
 
 def answer_or_raise(turns: Optional[list], agent: Any, result: Any) -> Any:
     """Return ``result``, or raise if the turn was cut or its model call failed.
 
-    A core agent returns ``None`` for a failed call, and a room of agents ``""``.
+    A core agent returns ``None`` for a failed call, a room of agents ``""``, and an
+    autonomous run a result with the reason "error".
     ``_last_error`` may be that of another run: it is asked only without a record.
     """
     if turns is not None:
@@ -40,7 +52,9 @@ def answer_or_raise(turns: Optional[list], agent: Any, result: Any) -> Any:
         error = turn_error(turns, agent if any(t["agent"] is agent for t in turns) else None)
     else:
         error = getattr(agent, "_last_error", None)
-    if isinstance(error, Exception) and (result is None or (turns is not None and result == "")):
+    failed = result is None or (turns is not None and (
+        result == "" or getattr(result, "completion_reason", None) == "error"))
+    if failed and isinstance(error, Exception):
         raise error
     return result
 
