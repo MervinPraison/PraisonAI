@@ -339,14 +339,20 @@ def load_any_note(path: str, tenant: str = "none", **extra) -> str:
     return f"{tenant}:{path}"
 
 
+def load_note_of(tenant: str, path: str, **extra) -> str:
+    return f"{tenant}:{path}"
+
+
 # Approval reads "Tenant" and "tenant=" as "tenant", so they are refused as well.
 @pytest.mark.parametrize("spelling", ["tenant", "Tenant", "tenant="])
 @pytest.mark.parametrize("mode", ["sync", "async"])
-@pytest.mark.parametrize("function", [load_note, load_any_note])
-def test_argument_bound_by_keyword_is_hidden_and_fixed(function, mode, spelling):
-    bound = functools.partial(functools.partial(function), tenant="mine")
+@pytest.mark.parametrize("name, bound", [
+    ("load_note", functools.partial(functools.partial(load_note), tenant="mine")),
+    ("load_any_note", functools.partial(functools.partial(load_any_note), tenant="mine")),
+    ("load_note_of", functools.partial(functools.partial(load_note_of, "mine"))),
+], ids=["keyword", "keyword, **extra", "position, **extra"])
+def test_bound_argument_is_hidden_and_fixed(name, bound, mode, spelling):
     agent, offered = _both_formats([bound])
-    name = function.__name__
     assert list(offered[name]["parameters"]["properties"]) == ["path"]
 
     def call(**arguments):
@@ -431,6 +437,15 @@ def test_guardrail_of_a_nameless_callable_still_applies():
 def test_setting_given_to_tool_wins_over_the_one_of_the_object(tool_registry):
     strict = tool(Guarded(), input_guardrails=[lambda arguments: (False, "stricter")])
     assert "stricter" in str(make(tools=[strict]).execute_tool("Guarded", {"b": 3}))
+
+
+def test_function_keeps_its_own_settings_unless_tool_is_given_others():
+    def ping() -> str:
+        return "pong"
+
+    ping.restart_safe = ping.idempotent = True
+    assert tool(ping).restart_safe is tool(ping).idempotent is True
+    assert tool(ping, restart_safe=False).restart_safe is False
 
 
 def test_nameless_callable_does_not_keep_its_owner_alive():

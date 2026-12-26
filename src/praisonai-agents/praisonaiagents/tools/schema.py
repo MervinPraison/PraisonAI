@@ -498,7 +498,7 @@ def _named_function(tool: Any) -> Any:
     """*tool* itself, or a named function that calls it when it is a callable without a usable name.
 
     That is a ``functools.partial``, an object with ``__call__`` or a lambda. Arguments that a
-    partial binds by keyword are not in the signature, and a call that passes one is refused.
+    partial binds are not in the signature, and a call that passes one is refused.
     Tool objects, partials of them and callables without a readable signature stay as they are.
     """
     if (not callable(tool) or getattr(tool, "name", None)
@@ -517,6 +517,8 @@ def _named_function(tool: Any) -> Any:
     name = getattr(inner, "__name__", None) or type(inner).__name__
     try:
         signature = inspect.signature(tool)
+        if inner is not tool:  # those bound by position are gone from it already
+            fixed.update(inspect.signature(inner).parameters.keys() - signature.parameters.keys())
     except (TypeError, ValueError) as e:
         logger.debug("Tool %r has no readable signature: %s", name, e)
         return tool
