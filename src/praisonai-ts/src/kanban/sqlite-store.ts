@@ -12,10 +12,20 @@ import { dirname, join, resolve } from 'path';
 import { openWithAnyDriver, type SqliteConnection, type SqliteParam } from '../db/sqlite-driver';
 import { randomUUID } from '../utils/uuid';
 import {
+  KANBAN_RUN_OUTCOMES,
   VALID_KANBAN_STATUSES,
   type KanbanBoard,
+  type KanbanComment,
+  type KanbanCommentingProtocol,
   type KanbanEvent,
+  type KanbanLink,
+  type KanbanLinkingProtocol,
+  type KanbanPromotionProtocol,
   type KanbanReclaimProtocol,
+  type KanbanRun,
+  type KanbanRunOutcome,
+  type KanbanRunResult,
+  type KanbanRunsProtocol,
   type KanbanStatus,
   type KanbanStoreProtocol,
   type KanbanTask,
@@ -51,12 +61,17 @@ function activeBoard(file: string): string | undefined {
   }
 }
 
+/** Failures in a row that block a task without a limit of its own. */
+const DEFAULT_MAX_RETRIES = 3;
 /** How long to try while other processes write. */
 const PATIENCE_MS = 30_000;
 
 const STATUSES: readonly string[] = [...VALID_KANBAN_STATUSES, 'scheduled'];
 const CHANGEABLE = ['title', 'body', 'assignee', 'priority', 'claim_lock', 'metadata', 'branch', 'worktree_path', 'workspace_kind'];
 const NO_CLAIM = 'claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, last_heartbeat_at = NULL';
+/** For a statement on `tasks`: a parent of the task is not finished. */
+const WAITS_FOR_PARENT = `EXISTS (SELECT 1 FROM task_links JOIN tasks AS parent ON parent.id = task_links.parent_id
+  WHERE task_links.child_id = tasks.id AND parent.status NOT IN ('done', 'archived'))`;
 
 const newId = (kind: string) => `${kind}_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
 
@@ -82,6 +97,13 @@ function readTask({ version: _version, idempotency_key: _key, ...row }: any): Ka
     updated_at: readTime(row.updated_at),
   };
 }
+
+const readRun = (row: any): KanbanRun => ({
+  ...row,
+  metadata: readObject(row.metadata),
+  started_at: readTime(row.started_at),
+  ended_at: row.ended_at && readTime(row.ended_at),
+});
 
 /** The value of a field, as it is stored. */
 function fieldValue(name: string, value: unknown): SqliteParam {
@@ -153,12 +175,53 @@ function setStatus(db: SqliteConnection, id: string, status: KanbanStatus, type 
   log(db, id, type, { old_status, new_status: status, ...more });
 }
 
-function move(db: SqliteConnection, id: string, status: KanbanStatus): void {
-  checkStatus(status);
-  setStatus(db, id, status);
+/** Make the tasks `ready` whose parents are all finished: those that wait for `parentId`, or all. */
+function promote(db: SqliteConnection, from: KanbanStatus[], parentId: string | null = null): string[] {
+  const ids = db.prepare(`SELECT id FROM tasks WHERE status IN (${from.map(() => '?').join(', ')}) AND NOT ${WAITS_FOR_PARENT}
+    AND EXISTS (SELECT 1 FROM task_links WHERE child_id = tasks.id AND parent_id = COALESCE(?, parent_id))
+    ORDER BY priority DESC, created_at, rowid`).all(...from, parentId).map(({ id }) => id as string);
+  for (const id of ids) setStatus(db, id, 'ready', 'promoted');
+  return ids;
 }
 
-export class SQLiteKanbanStore implements KanbanStoreProtocol, KanbanReclaimProtocol {
+function move(db: SqliteConnection, id: string, status: KanbanStatus): void {
+  checkStatus(status);
+  if (status === 'ready' && db.prepare(`SELECT 1 FROM tasks WHERE id = ? AND ${WAITS_FOR_PARENT}`).get(id)) {
+    throw new Error('Cannot move to ready: incomplete parent tasks');
+  }
+  setStatus(db, id, status);
+  if (status === 'done' || status === 'archived') promote(db, ['todo'], id);
+}
+
+function insertRun(db: SqliteConnection, taskId: string, profile = ''): number {
+  taskOf(db, taskId);
+  change(db, 'INSERT INTO task_runs (task_id, profile, started_at) VALUES (?, ?, ?)', taskId, profile, timeText());
+  const { id } = db.prepare('SELECT last_insert_rowid() AS id').get();
+  log(db, taskId, 'run_started', { run_id: id, profile });
+  return id;
+}
+
+function finishRun(db: SqliteConnection, id: number, outcome: KanbanRunOutcome, { summary, metadata, error }: KanbanRunResult = {}): KanbanRun | undefined {
+  if (!KANBAN_RUN_OUTCOMES.includes(outcome)) throw new Error(`Unknown outcome "${outcome}". Use one of: ${KANBAN_RUN_OUTCOMES.join(', ')}`);
+  const read = () => db.prepare('SELECT * FROM task_runs WHERE id = ?').get(id);
+  const run = read();
+  if (!run) return undefined;
+  if (run.ended_at) return readRun(run); // the first result stays
+  const now = timeText();
+  change(db, 'UPDATE task_runs SET outcome = ?, summary = ?, metadata = ?, error = ?, ended_at = ? WHERE id = ?',
+    outcome, summary ?? run.summary ?? '', metadata ? JSON.stringify(metadata) : run.metadata ?? '{}', error ?? run.error ?? '', now, id);
+  change(db, 'UPDATE tasks SET current_run_id = NULL, updated_at = ? WHERE id = ? AND current_run_id = ?', now, run.task_id, id);
+  if (outcome === 'completed') {
+    // Failures of later attempts still count.
+    change(db, `UPDATE tasks SET consecutive_failures = MIN(COALESCE(consecutive_failures, 0),
+      (SELECT COUNT(*) FROM task_runs WHERE task_id = tasks.id AND id > ? AND outcome IN ('failed', 'crashed', 'gave_up'))) WHERE id = ?`, id, run.task_id);
+  }
+  log(db, run.task_id, 'run_closed', { run_id: id, outcome });
+  return readRun(read());
+}
+
+export class SQLiteKanbanStore implements KanbanStoreProtocol, KanbanReclaimProtocol, KanbanCommentingProtocol,
+  KanbanLinkingProtocol, KanbanPromotionProtocol, KanbanRunsProtocol {
   readonly path: string;
   readonly board: string;
   private opened?: Promise<SqliteConnection>;
@@ -306,7 +369,8 @@ export class SQLiteKanbanStore implements KanbanStoreProtocol, KanbanReclaimProt
   }
 
   /**
-   * Give a task another status.
+   * Give a task another status. A task whose parents are not finished cannot be `ready`,
+   * and tasks that waited for one that is `done` or `archived` become `ready`.
    *
    * `workerId`: only while this worker has the task. A worker that says so cannot
    * finish a task that went to another one in the meantime.
@@ -382,10 +446,94 @@ export class SQLiteKanbanStore implements KanbanStoreProtocol, KanbanReclaimProt
         if (alive && age(row.last_heartbeat_at) < staleTimeoutSeconds * 1000) continue;
         const reason = alive ? 'stale_heartbeat' : 'dead';
         change(db, `UPDATE tasks SET ${NO_CLAIM}, status = 'ready', current_run_id = NULL, updated_at = ?, version = version + 1 WHERE id = ?`, timeText(now), row.id);
+        if (row.current_run_id !== null) finishRun(db, row.current_run_id, 'crashed', { error: `Worker ${reason}; claim reclaimed` });
         log(db, row.id, 'reclaimed', { worker_id: row.claim_lock, worker_pid: row.worker_pid, reason });
         reclaimed.push(row.id);
       }
       return reclaimed;
+    });
+  }
+
+  // ------------------------------------------------------ links and comments
+
+  addComment(id: string, text: string, author = 'agent'): Promise<KanbanComment> {
+    return this.write((db) => {
+      taskOf(db, id);
+      const comment = { id: newId('comment'), task_id: id, author, text, created_at: timeText() };
+      change(db, 'INSERT INTO task_comments (id, task_id, author, text, created_at) VALUES (?, ?, ?, ?, ?)', ...Object.values(comment));
+      log(db, id, 'commented', { author, text: text.length > 100 ? `${text.slice(0, 100)}...` : text });
+      return comment;
+    });
+  }
+
+  getComments(id: string): Promise<KanbanComment[]> {
+    return this.read((db) => db.prepare('SELECT * FROM task_comments WHERE task_id = ? ORDER BY created_at, rowid').all(id)
+      .map((row) => ({ ...row, created_at: readTime(row.created_at) })));
+  }
+
+  linkTasks(parentId: string, childId: string): Promise<KanbanLink> {
+    return this.write((db) => {
+      const parent = taskOf(db, parentId);
+      const child = taskOf(db, childId);
+      const circle = db.prepare(`WITH RECURSIVE below(id) AS (SELECT ? UNION SELECT child_id FROM task_links JOIN below ON parent_id = below.id)
+        SELECT 1 FROM below WHERE id = ?`).get(childId, parentId);
+      if (circle) throw new Error('Would create dependency cycle');
+      if (change(db, 'INSERT OR IGNORE INTO task_links (parent_id, child_id, created_at) VALUES (?, ?, ?)', parentId, childId, timeText())) {
+        log(db, childId, 'linked', { parent_id: parentId, child_id: childId });
+        // Nobody may take the child before the parent is finished.
+        if (child.status === 'ready' && !['done', 'archived'].includes(parent.status)) setStatus(db, childId, 'todo', 'moved', { reason: 'linked' });
+      }
+      const link = db.prepare('SELECT * FROM task_links WHERE parent_id = ? AND child_id = ?').get(parentId, childId);
+      return { ...link, created_at: readTime(link.created_at) };
+    });
+  }
+
+  unlinkTasks(parentId: string, childId: string): Promise<boolean> {
+    return this.write((db) => {
+      const removed = change(db, 'DELETE FROM task_links WHERE parent_id = ? AND child_id = ?', parentId, childId) > 0;
+      if (removed) log(db, childId, 'unlinked', { parent_id: parentId, child_id: childId });
+      return removed;
+    });
+  }
+
+  recomputeReady(): Promise<string[]> {
+    return this.write((db) => promote(db, ['todo', 'blocked']));
+  }
+
+  // -------------------------------------------------------------------- runs
+
+  startRun(id: string, profile?: string): Promise<number> {
+    return this.write((db) => {
+      const run = insertRun(db, id, profile);
+      change(db, 'UPDATE tasks SET current_run_id = ?, updated_at = ? WHERE id = ?', run, timeText(), id);
+      return run;
+    });
+  }
+
+  closeRun(runId: number, outcome: KanbanRunOutcome, result?: KanbanRunResult): Promise<KanbanRun | undefined> {
+    return this.write((db) => finishRun(db, runId, outcome, result));
+  }
+
+  recordRun(id: string, outcome: KanbanRunOutcome, { profile, ...result }: KanbanRunResult & { profile?: string } = {}): Promise<KanbanRun> {
+    return this.write((db) => finishRun(db, insertRun(db, id, profile), outcome, result)!);
+  }
+
+  getRuns(id: string): Promise<KanbanRun[]> {
+    return this.read((db) => db.prepare('SELECT * FROM task_runs WHERE task_id = ? ORDER BY started_at, id').all(id).map(readRun));
+  }
+
+  /** At `max_retries` failures in a row the task is blocked. One that is finished stays as it is. */
+  recordFailure(id: string, { error = '' }: { error?: string } = {}): Promise<boolean> {
+    return this.write((db) => {
+      const task = taskOf(db, id);
+      if (task.status === 'done' || task.status === 'archived') return false;
+      const consecutive_failures = task.consecutive_failures + 1;
+      const max_retries = task.max_retries && task.max_retries > 0 ? task.max_retries : DEFAULT_MAX_RETRIES;
+      const blocked = consecutive_failures >= max_retries;
+      change(db, `UPDATE tasks SET consecutive_failures = ?, updated_at = ?, version = version + 1${blocked ? `, status = 'blocked', ${NO_CLAIM}` : ''} WHERE id = ?`,
+        consecutive_failures, timeText(), id);
+      log(db, id, blocked ? 'circuit_broken' : 'failure_recorded', { run_id: task.current_run_id, consecutive_failures, max_retries, error: error.slice(0, 500) });
+      return blocked;
     });
   }
 }

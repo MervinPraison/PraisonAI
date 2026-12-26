@@ -116,3 +116,75 @@ export interface KanbanReclaimProtocol {
   /** Give back the tasks of workers that are gone, and name them. */
   reclaimStaleClaims(options?: { staleTimeoutSeconds?: number }): Promise<string[]>;
 }
+
+// --- links, runs and comments
+
+export interface KanbanComment {
+  id: string;
+  task_id: string;
+  author: string;
+  text: string;
+  created_at: string;
+}
+
+export interface KanbanLink {
+  /** Has to be finished before the child. */
+  parent_id: string;
+  child_id: string;
+  created_at: string;
+}
+
+export const KANBAN_RUN_OUTCOMES = ['completed', 'blocked', 'crashed', 'failed', 'gave_up'] as const;
+export type KanbanRunOutcome = typeof KANBAN_RUN_OUTCOMES[number];
+
+/** One attempt at a task. */
+export interface KanbanRun {
+  id: number;
+  task_id: string;
+  /** Who made the attempt. */
+  profile: string;
+  /** Null while it is under way. */
+  outcome: KanbanRunOutcome | null;
+  summary: string;
+  metadata: Record<string, unknown>;
+  error: string;
+  started_at: string;
+  ended_at: string | null;
+}
+
+export interface KanbanRunResult {
+  summary?: string;
+  metadata?: object;
+  error?: string;
+}
+
+export interface KanbanCommentingProtocol {
+  addComment(id: string, text: string, author?: string): Promise<KanbanComment>;
+  /** Oldest first. */
+  getComments(id: string): Promise<KanbanComment[]>;
+}
+
+export interface KanbanLinkingProtocol {
+  /** The child waits for the parent. A link that would close a circle is refused. */
+  linkTasks(parentId: string, childId: string): Promise<KanbanLink>;
+  /** False when there was no such link. */
+  unlinkTasks(parentId: string, childId: string): Promise<boolean>;
+}
+
+export interface KanbanPromotionProtocol {
+  /** Make every linked task `ready` that waits, and whose parents are all `done` or `archived`. Names them. */
+  recomputeReady(): Promise<string[]>;
+}
+
+export interface KanbanRunsProtocol {
+  /** Open an attempt. Gives its id. */
+  startRun(id: string, profile?: string): Promise<number>;
+  /** Close an attempt. One that is closed already stays as it is. */
+  closeRun(runId: number, outcome: KanbanRunOutcome, result?: KanbanRunResult): Promise<KanbanRun | undefined>;
+  /** Write down an attempt that is over. */
+  recordRun(id: string, outcome: KanbanRunOutcome, result?: KanbanRunResult & { profile?: string }): Promise<KanbanRun>;
+  /** Oldest first. */
+  getRuns(id: string): Promise<KanbanRun[]>;
+  /** Count a failed attempt. True when the task is blocked by it. */
+  recordFailure(id: string, options?: { error?: string }): Promise<boolean>;
+}

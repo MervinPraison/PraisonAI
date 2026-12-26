@@ -7,6 +7,8 @@ What changed in each release of the `praisonai` npm package.
 - New entry `praisonai/kanban`: `SQLiteKanbanStore` is a task board in a SQLite file, the same
   one that Python's `praisonai kanban` uses. Workers in several processes and in both languages
   `claimTask()` from it: one gets the task, and when that process dies the task goes back.
+  `linkTasks()` holds a task back until those before it are done, and comments and the history of
+  attempts are kept.
 
 ## 1.14.0 (December 2026)
 
