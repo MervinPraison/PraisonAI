@@ -65,7 +65,7 @@ export const COMMANDS: Record<string, Command> = {
   run: {
     description: 'Run an agent with a task',
     args: [
-      { name: 'task', type: 'string', required: true, position: 0 }
+      { name: 'task', type: 'string', required: false, position: 0, description: 'What the agent should do. Not needed with --resume and --interrupted' }
     ],
     flags: [
       { name: 'agent', short: 'a', type: 'string', description: 'YAML or JSON file that describes the agent: name, instructions, role, goal, backstory, model, tools' },
@@ -75,7 +75,10 @@ export const COMMANDS: Record<string, Command> = {
       { name: 'memory', type: 'boolean', description: 'Use what was saved with "memory add"' },
       { name: 'knowledge', type: 'boolean', description: 'Use what was saved with "knowledge add"' },
       { name: 'mcp', type: 'string', description: 'Use the tools of these MCP servers (comma-separated names from "mcp add", or all)' },
-      { name: 'user-id', type: 'string', description: 'Whose memories to use' }
+      { name: 'user-id', type: 'string', description: 'Whose memories to use' },
+      { name: 'durable', type: 'boolean', description: 'Write down each step, so that the run can go on after a crash' },
+      { name: 'resume', type: 'string', description: 'Go on with the run that has this id. Give the same --agent, --tools and --session as before' },
+      { name: 'interrupted', type: 'boolean', description: 'List the runs that did not end' }
     ]
   },
   workflow: {

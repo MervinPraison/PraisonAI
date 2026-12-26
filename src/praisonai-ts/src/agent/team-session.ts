@@ -11,6 +11,7 @@ import * as path from 'path';
 import { FileSessionStore } from '../session/store';
 import { findDataDir } from '../utils/find-data-dir';
 import { nodeBuiltin } from '../utils/node-builtin';
+import type { AgentCostSummary } from './features/budget';
 import type { TeamTaskStatus } from './team-options';
 
 export interface SavedTask {
@@ -34,6 +35,8 @@ export interface SavedTeam {
   content?: string;
   /** What task handlers have published. */
   variables: Record<string, unknown>;
+  /** What the run has used, when the team has a limit. */
+  usage?: AgentCostSummary;
   /** Of the tasks this was saved for, so that no other task gets their answers. */
   fingerprint: string;
   tasks: SavedTask[];

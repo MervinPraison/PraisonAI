@@ -11,7 +11,7 @@
         "missing": 0,
         "params": 42,
         "ts_only": 19,
-        "ts_total": 65,
+        "ts_total": 68,
         "waived": 7
       },
       "params": [
@@ -691,9 +691,39 @@
               "required": false,
               "type_class": "object",
               "type_text": "BudgetExceededAction"
+            },
+            {
+              "canonical": "outputContinuation",
+              "default": true,
+              "default_kind": "literal",
+              "kind": "property",
+              "name": "outputContinuation",
+              "required": false,
+              "type_class": "union",
+              "type_text": "boolean | number"
+            },
+            {
+              "canonical": "durable",
+              "default": false,
+              "default_kind": "literal",
+              "kind": "property",
+              "name": "durable",
+              "required": false,
+              "type_class": "boolean",
+              "type_text": "boolean"
+            },
+            {
+              "canonical": "journalPath",
+              "default": null,
+              "default_kind": null,
+              "kind": "property",
+              "name": "journalPath",
+              "required": false,
+              "type_class": "string",
+              "type_text": "string"
             }
           ],
-          "ts_name": "maxIterations, maxToolCallsPerTurn, maxBudget, onBudgetExceeded",
+          "ts_name": "maxIterations, maxToolCallsPerTurn, maxBudget, onBudgetExceeded, outputContinuation, durable, journalPath",
           "type_class": "union",
           "type_text": "Optional[Union[bool, str, Dict[str, Any], 'ExecutionConfig']]",
           "waived": null,
@@ -1385,7 +1415,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "ctor_location": "src/praisonai-ts/src/agent/simple.ts:682",
+        "ctor_location": "src/praisonai-ts/src/agent/simple.ts:699",
         "location": "src/praisonai-ts/src/agent/options.ts:39",
         "options_parameters": [
           "config"
@@ -1401,8 +1431,8 @@
         "mismatches": 0,
         "missing": 0,
         "params": 17,
-        "ts_only": 4,
-        "ts_total": 21,
+        "ts_only": 5,
+        "ts_total": 22,
         "waived": 0
       },
       "params": [
@@ -1887,6 +1917,16 @@
           "type_text": "boolean | OutputName | (string & {})"
         },
         {
+          "canonical": "resumeRunId",
+          "default": null,
+          "default_kind": null,
+          "kind": "property",
+          "name": "resumeRunId",
+          "required": false,
+          "type_class": "string",
+          "type_text": "string"
+        },
+        {
           "canonical": "returnOutcome",
           "default": null,
           "default_kind": null,
@@ -1899,7 +1939,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/agent/simple.ts:2684",
+        "location": "src/praisonai-ts/src/agent/simple.ts:2761",
         "options_interfaces": [
           "options: AgentChatOptions"
         ],
@@ -1918,8 +1958,8 @@
         "mismatches": 0,
         "missing": 0,
         "params": 1,
-        "ts_only": 22,
-        "ts_total": 23,
+        "ts_only": 23,
+        "ts_total": 24,
         "waived": 0
       },
       "params": [
@@ -2156,6 +2196,16 @@
           "type_text": "string"
         },
         {
+          "canonical": "resumeRunId",
+          "default": null,
+          "default_kind": null,
+          "kind": "property",
+          "name": "resumeRunId",
+          "required": false,
+          "type_class": "string",
+          "type_text": "string"
+        },
+        {
           "canonical": "config",
           "default": null,
           "default_kind": null,
@@ -2178,7 +2228,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/agent/simple.ts:1779",
+        "location": "src/praisonai-ts/src/agent/simple.ts:1811",
         "options_interfaces": [
           "options: AgentChatOptions"
         ],
@@ -2874,8 +2924,8 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "ctor_location": "src/praisonai-ts/src/agent/team.ts:477",
-        "location": "src/praisonai-ts/src/agent/team.ts:121",
+        "ctor_location": "src/praisonai-ts/src/agent/team.ts:482",
+        "location": "src/praisonai-ts/src/agent/team.ts:123",
         "options_parameters": [
           "configOrAgents"
         ]
@@ -3022,7 +3072,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/agent/team.ts:1542",
+        "location": "src/praisonai-ts/src/agent/team.ts:1548",
         "options_interfaces": [
           "options: AgentTeamStartOptions"
         ],
@@ -7631,7 +7681,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "ctor_location": "src/praisonai-ts/src/tools/decorator.ts:257",
+        "ctor_location": "src/praisonai-ts/src/tools/decorator.ts:262",
         "location": "src/praisonai-ts/src/tools/decorator.ts:63",
         "options_parameters": [
           "config"
@@ -7648,8 +7698,8 @@
     "missing": 1,
     "params": 228,
     "surfaces": 17,
-    "ts_only": 103,
-    "ts_total": 336,
+    "ts_only": 105,
+    "ts_total": 341,
     "waived": 30
   },
   "waivers": [
