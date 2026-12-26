@@ -12,9 +12,16 @@ import os
 import glob as glob_module
 import logging
 import importlib.util
+import threading
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
+
+# Reader plugins are loaded once. ``register_default_readers`` resets the flag
+# when it adds a default, because the registry is then new or was cleared.
+# Re-entrant, because a plugin may itself read a file while it is imported.
+_PLUGIN_LOCK = threading.RLock()
+_plugins_loaded = False
 
 # Lazy import flags
 _MARKITDOWN_AVAILABLE = None
@@ -145,12 +152,54 @@ def _ensure_readers_registered() -> None:
     composite reader actually runs — the wrapper does its heavy wiring at call
     time, not import time. Safe to call repeatedly (registry.register is a
     keyed upsert on the process-wide singleton).
+
+    Reader plugins are added after the defaults. This is the only place that
+    scans for them, so a launch that reads no files does not pay for the scan.
     """
+    global _plugins_loaded
     from praisonaiagents.knowledge.readers import get_reader_registry
 
     registry = get_reader_registry()
-    if registry.get("text") is None:
-        register_default_readers()
+    with _PLUGIN_LOCK:
+        if registry.get("text") is None:
+            register_default_readers()
+        if not _plugins_loaded:
+            # Set first, so that a plugin that reads a file on import does not
+            # start a second scan. Other threads wait for the lock.
+            _plugins_loaded = True
+            _register_reader_plugins(registry)
+
+
+def _register_reader_plugins(registry) -> None:
+    """Add the readers that installed packages declare in ``praisonai.readers``.
+
+    Existing names and file extensions are kept, so a plugin cannot replace a
+    built-in reader or one that the application registered.
+    """
+    from praisonai._registry import PluginRegistry
+
+    # Reserved even when the defaults are absent, which happens when the
+    # application registered only its own "text" reader.
+    built_in = (TextReader, MarkItDownReader, DirectoryReader, GlobReader, URLReader, AutoReader)
+    reserved_names = {reader.name for reader in built_in}
+    # "" would claim every file without an extension.
+    reserved_extensions = {"", *TextReader.supported_extensions, *MarkItDownReader.supported_extensions}
+
+    plugins = PluginRegistry(entry_point_group="praisonai.readers")
+    for name in plugins.list_names():
+        if name in reserved_names or name in registry.list_readers():
+            logger.debug("Reader plugin %r skipped: the name is already in use", name)
+            continue
+        try:
+            reader_class = plugins.resolve(name)
+            declared = getattr(reader_class, "supported_extensions", None) or []
+            if isinstance(declared, str):
+                raise TypeError("supported_extensions must be a list, not a string")
+            taken = reserved_extensions.union(registry.list_extensions())
+            extensions = [ext for ext in declared if ext.lower().lstrip(".") not in taken]
+            registry.register(name, reader_class, extensions)
+        except Exception as e:
+            logger.warning("Reader plugin %r skipped: %s", name, e)
 
 
 class DirectoryReader:
@@ -379,9 +428,24 @@ class AutoReader:
 
 
 def register_default_readers():
-    """Register all default readers with the registry."""
+    """Register all default readers with the registry.
+
+    An installed package can add its own reader through the entry-point group
+    ``praisonai.readers``. In the ``pyproject.toml`` of that package::
+
+        [project.entry-points."praisonai.readers"]
+        epub = "my_package:EpubReader"
+
+    The class follows ``ReaderProtocol`` (``name``, ``supported_extensions``,
+    ``load()``, ``can_handle()``) and is created without arguments. Import heavy
+    libraries inside ``load()``. A name or a file extension that is already
+    registered is kept. This function does not look for plugins;
+    ``AutoReader``, ``DirectoryReader`` and ``GlobReader`` do so when they first
+    load something.
+    """
+    global _plugins_loaded
     from praisonaiagents.knowledge.readers import get_reader_registry
-    
+
     registry = get_reader_registry()
 
     # Preserve any existing entry: an application (or a multi-tenant host) may
@@ -411,6 +475,9 @@ def register_default_readers():
 
     # Register auto reader
     _register("auto", AutoReader)
+
+    if len(registry.list_readers()) > len(existing):
+        _plugins_loaded = False
 
     logger.debug("Registered default readers")
 
