@@ -1,0 +1,106 @@
+/** `autoApproveTools: false`: a bot has no way to ask in the chat, so its agents have to ask by themselves. */
+import { isAutoApprovedByLevel } from '../agent/features/autonomy';
+import { agentsAsTools, handoffTools, toolObjects } from '../agent/loop/tool-objects';
+import type { Agent } from '../agent/simple';
+import type { AgentTeam } from '../agent/team';
+import { normalizeTools, pluginTools, type NormalizedTool } from '../tools/agent-tools';
+import type { BotConfigOptions } from './config';
+
+type Known = Pick<NormalizedTool, 'name' | 'run' | 'tool'>;
+
+/** The autonomy level, when it lets some or all calls through. */
+const freeLevel = (agent?: Agent) => {
+  const autonomy = agent?.['_autonomyConfig'];
+  return autonomy?.enabled && autonomy.level !== 'suggest' ? autonomy.level : undefined;
+};
+const because = (agent: Agent): string => (freeLevel(agent) ? `, because its autonomy is '${freeLevel(agent)}'. Set it to 'suggest'` : '');
+
+/** Whether the tool itself asks before each call. A function as `needsApproval` may let calls through; a tool that describes itself asks in `askFirst`. */
+const asksItself = (tool: Known['tool']): boolean => Boolean(tool?.needsApproval) && typeof tool!.needsApproval !== 'function'
+  && (typeof tool!.toOpenAITool !== 'function' || typeof tool!.askFirst === 'function');
+
+const agentBehind = ({ run, tool }: Known) => agentsAsTools.get((tool ?? run)!);
+
+/** The first of `tools` that `agent`, or an agent without `approval`, runs without a question. Passing work on is not one: the agent behind it is looked at instead. */
+const unasked = (tools: Known[], agent?: Agent): string | undefined => tools.find((one) => {
+  if (agentBehind(one) || handoffTools.has(one.run!)) return false;
+  const level = freeLevel(agent);
+  return level ? isAutoApprovedByLevel(level, one.name) : !agent?.['approvalManager'] && !asksItself(one.tool);
+})?.name;
+
+/** What would run without a question, in words, or nothing when `agent` and those it passes work to ask before their tools. */
+function runsUnasked(agent: any, seen = new Set<unknown>()): string | undefined {
+  if (!agent || seen.has(agent)) return undefined;
+  seen.add(agent);
+  const first = (agents: unknown[]): string | undefined => {
+    for (const one of agents) {
+      const found = runsUnasked(one, seen);
+      if (found) return found;
+    }
+    return undefined;
+  };
+
+  if (agent.routerAgent) return first([agent.routerAgent]); // Router
+  if (Array.isArray(agent.routes)) return first([...agent.routes.map((route: any) => route.agent), agent.defaultAgent]); // RouterAgent
+  if (agent.planningSettings) return teamRunsUnasked(agent, first);
+
+  const name = `agent '${agent.name ?? agent.constructor?.name}'`;
+  if (!agent.toolFunctions) return `the bot cannot see which tools ${name} runs, because it is not an Agent, AgentTeam or Router`;
+  const own = agent as Agent;
+  const runtime = own['_runtime']?.runtime.runtimeName;
+  if (own['_managedBackend'] || (runtime !== undefined && runtime !== 'praisonai')) {
+    return `${name} runs its tools elsewhere, where its \`approval\` does not count. Leave out \`backend\`, \`runOn\` or \`runtime\``;
+  }
+  const functions = Object.entries(own['toolFunctions']).map(([tool, run]): Known => ({ name: tool, run: run as Known['run'], tool: toolObjects.get(run) }));
+  const found = first([...own.handoffs.map((one) => one.targetAgent), ...functions.map(agentBehind)]);
+  if (found) return found;
+  const asksAlways = own['approvalManager'] && !freeLevel(own);
+  // Without a function here it is a tool that the provider runs.
+  const tool = unasked(functions, own)
+    ?? (asksAlways ? undefined : own['tools']?.map((one) => one.function?.name ?? one.name ?? one.type).find((one) => !(one in own['toolFunctions'])));
+  if (tool) return `${name} runs the tool '${tool}' without asking${because(own)}`;
+  if (asksAlways) return undefined;
+  const skills = own['_skillsPrompt'] === undefined && own['_skillsInput'];
+  const later = Object.entries({
+    web: own['_webInput'], toolsets: own['_toolsetToolNames'].length, allowGlobalTools: own['_toolConfig']?.allowGlobalTools,
+    skills: Array.isArray(skills) ? skills.length : skills,
+  }).find(([, given]) => given);
+  return later && `${name} gets the tools of \`${later[0]}\` when it runs, and does not ask about them${because(own)}`;
+}
+
+function teamRunsUnasked(team: AgentTeam, first: (agents: unknown[]) => string | undefined): string | undefined {
+  const { enabled, tools: lookups = [] } = team['planningSettings'];
+  const managed = team['process'] === 'hierarchical';
+  // The planner and the manager are made when the team runs, without `approval`.
+  const lead = normalizeTools([...(enabled || managed ? pluginTools : []), ...(enabled ? [lookups] : [])]);
+  const tasks = team['tasks'].map((entry) => ({ ...entry, tools: normalizeTools(entry.options?.tools ?? []) }));
+  const members = [...team['agents'], ...tasks.flatMap(({ agent, assignedAgent }) => [agent, assignedAgent])].filter((one): one is Agent => Boolean(one));
+  const found = first([...members, ...[...lead, ...tasks.flatMap(({ tools }) => tools)].map(agentBehind)]);
+  if (found) return found;
+  const looked = unasked(lead);
+  if (looked) return `the ${enabled ? 'planner' : 'manager'} of the team runs the tool '${looked}' without asking`;
+  for (const { name, agent, task, tools } of tasks) {
+    if (task?.agentConfig && !agent) return `the agent of the task '${name}' is made only when it runs. Give the task an \`agent\` in place of \`agentConfig\``;
+    // Only a manager gives a task to another member.
+    for (const one of agent && !managed ? [agent] : members) {
+      const tool = unasked(tools, one);
+      if (tool) return `the task '${name}' has the tool '${tool}', and agent '${one.name}' runs it without asking${because(one)}`;
+    }
+  }
+  return undefined;
+}
+
+/** Throws when the settings want a question before each tool and one of `agents` would not ask it. */
+export function requireToolApproval(options: { autoApproveTools?: boolean; config?: BotConfigOptions }, ...agents: unknown[]): void {
+  const { config, autoApproveTools = config?.autoApproveTools } = options;
+  if (autoApproveTools === undefined || autoApproveTools === true) return;
+  for (const agent of agents) {
+    const found = runsUnasked(agent);
+    if (found) {
+      throw new Error(
+        `autoApproveTools: ${JSON.stringify(autoApproveTools)} needs an agent that asks before it runs a tool, because a bot cannot ask in the chat. Here ${found}. `
+        + 'Use an Agent with `approval` (true, answered by the backend of setApprovalBackend() or on the terminal, or an ApprovalManager), take the tools away, or remove autoApproveTools.',
+      );
+    }
+  }
+}
