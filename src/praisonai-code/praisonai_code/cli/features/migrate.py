@@ -14,6 +14,7 @@ Design principles:
 
 from __future__ import annotations
 
+import ast
 import os
 import logging
 import shutil
@@ -96,6 +97,7 @@ class AnalysisResult:
     files_scanned: int = 0
     convertible_count: int = 0
     warnings: List[str] = field(default_factory=list)
+    errors: List[str] = field(default_factory=list)
 
 
 # =============================================================================
@@ -152,16 +154,15 @@ class PatternDetector:
         Returns:
             List of detected patterns
         """
-        import ast
-        
-        patterns = []
-        
         try:
             tree = ast.parse(code)
-        except SyntaxError as e:
-            logger.warning(f"Syntax error parsing code: {e}")
-            return patterns
-        
+        except SyntaxError as exc:
+            logger.warning("Syntax error parsing code: %s", exc)
+            return []
+        return self._detect_tree_patterns(tree, code, file_path)
+
+    def _detect_tree_patterns(self, tree: ast.AST, code: str, file_path: str) -> List[PatternInfo]:
+        patterns = []
         # Analyze classes
         for node in ast.walk(tree):
             if isinstance(node, ast.ClassDef):
@@ -462,18 +463,20 @@ class CodeConverter:
         result = AnalysisResult()
         
         if os.path.isfile(path):
-            patterns = self._analyze_file(path)
-            result.patterns.extend(patterns)
-            result.files_scanned = 1
+            files = [path]
         elif os.path.isdir(path):
             files = self.scan_directory(path)
-            result.files_scanned = len(files)
-            for file_path in files:
-                patterns = self._analyze_file(file_path)
-                result.patterns.extend(patterns)
         else:
             result.warnings.append(f"Path not found: {path}")
-        
+            return result
+
+        result.files_scanned = len(files)
+        for file_path in files:
+            try:
+                result.patterns.extend(self._analyze_file(file_path))
+            except (OSError, UnicodeError, SyntaxError) as exc:
+                result.errors.append(f"Cannot analyze {file_path}: {exc}")
+
         result.convertible_count = len([p for p in result.patterns 
                                         if p.pattern_type in (PatternType.AGENT, PatternType.TASK, PatternType.ORCHESTRATOR)])
         
@@ -481,14 +484,11 @@ class CodeConverter:
     
     def _analyze_file(self, file_path: str) -> List[PatternInfo]:
         """Analyze a single file."""
-        try:
-            with open(file_path, "r", encoding="utf-8") as f:
-                code = f.read()
-            return self.detector.detect_patterns(code, file_path)
-        except Exception as e:
-            logger.warning(f"Error analyzing {file_path}: {e}")
-            return []
-    
+        with open(file_path, "r", encoding="utf-8") as file:
+            code = file.read()
+        tree = ast.parse(code, filename=file_path)
+        return self.detector._detect_tree_patterns(tree, code, file_path)
+
     def scan_directory(self, path: str) -> List[str]:
         """Scan directory for Python files.
         
@@ -1215,6 +1215,7 @@ def _handle_ai_migration(console, source: str, target: Optional[str], dry_run: b
 
 def _handle_code_migration(console, source: str, target: Optional[str], dry_run: bool, backup: bool) -> int:
     """Handle Python code migration."""
+    from rich.markup import escape
     from rich.panel import Panel
     from rich.syntax import Syntax
     from rich.table import Table
@@ -1225,6 +1226,10 @@ def _handle_code_migration(console, source: str, target: Optional[str], dry_run:
     console.print("\n[bold cyan]🔍 Analyzing code patterns...[/bold cyan]\n")
     
     analysis = converter.analyze(source)
+    if analysis.errors:
+        for error in analysis.errors:
+            console.print(escape(error), style="red")
+        return 1
     
     if analysis.files_scanned == 0:
         console.print("[yellow]No Python files found to analyze.[/yellow]")

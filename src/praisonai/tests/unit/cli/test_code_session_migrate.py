@@ -85,6 +85,26 @@ def test_migrate_yaml_dry_run_leaves_output_untouched(tmp_path, monkeypatch, cap
     assert "Converted configuration:" in capsys.readouterr().out
 
 
+
+@pytest.mark.parametrize("mode", ["--apply", "--dry-run"])
+def test_invalid_python_migration_fails_without_writing(tmp_path, monkeypatch, capsys, mode):
+    monkeypatch.chdir(tmp_path)
+    Path("broken.py").write_text("agent = Agent(")
+    output = Path("existing.py")
+    output.write_text("value = 1\n")
+
+    assert _migrate(monkeypatch, "broken.py", "--no-ai", mode, "-o", str(output)) == 1
+    assert "Cannot analyze" in capsys.readouterr().out
+    assert output.read_text() == "value = 1\n"
+
+
+def test_valid_python_without_convertible_patterns_is_a_noop(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    Path("plain.py").write_text("value = 1\n")
+    assert _migrate(monkeypatch, "plain.py", "--no-ai", "--apply") == 0
+    assert not Path("plain_converted.py").exists()
+
+
 def test_migrate_help_and_a_wrong_path(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     assert _migrate(monkeypatch, "--help") == 0
