@@ -504,10 +504,11 @@ def create_a2u_routes(app: Any, event_bus: Optional[A2UEventBus] = None) -> None
         auth_error = _authenticate_request(request)
         if auth_error:
             return auth_error
+        raw = await request.body()
         try:
-            body = await request.json()
-        except Exception:
-            body = {}
+            body = json.loads(raw) if raw else {}
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return JSONResponse({"error": "Invalid JSON"}, status_code=400)
         
         stream_name = body.get("stream", "events") if isinstance(body, dict) else None
         filters = body.get("filters", []) if isinstance(body, dict) else None

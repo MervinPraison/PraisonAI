@@ -38,6 +38,9 @@ def _serve_a2u_app():
 
 @pytest.fixture(params=[_serve_a2u_app, _fastapi_app, _starlette_app])
 def base_url(request, monkeypatch):
+    from praisonai.endpoints import a2u_server
+
+    monkeypatch.setattr(a2u_server, "_event_bus", a2u_server.A2UEventBus())
     monkeypatch.delenv("A2U_AUTH_TOKEN", raising=False)
     monkeypatch.setenv("PRAISONAI_A2U_BIND_HOST", "127.0.0.1")
     config = uvicorn.Config(request.param(), host="127.0.0.1", port=0, log_level="error")
@@ -67,7 +70,12 @@ def test_routes_answer(base_url):
 def test_stream_url_gives_the_events_of_the_subscription(base_url):
     from praisonai.endpoints.a2u_server import emit_agent_response, emit_agent_thinking
 
-    sub = _json(f"{base_url}/a2u/subscribe", {"stream": "events", "filters": ["agent.response"]})
+    from praisonai.endpoints import get_provider
+
+    client = get_provider("a2u", base_url=base_url)
+    result = client.invoke("events", {"filters": ["agent.response"]})
+    assert result.ok
+    sub = result.data
     emit_agent_thinking("a1", "filtered out")
     emit_agent_response("a1", "hello")
 
@@ -83,6 +91,19 @@ def test_client_lists_the_streams(base_url):
 
     names = [e.name for e in get_provider("a2u", base_url=base_url).list_endpoints()]
     assert "events" in names
+
+
+def test_subscribe_accepts_an_empty_body(base_url):
+    request = urllib.request.Request(f"{base_url}/a2u/subscribe", data=b"")
+    with urllib.request.urlopen(request, timeout=5) as response:
+        assert json.load(response)["stream_name"] == "events"
+
+
+def test_subscribe_rejects_malformed_json(base_url):
+    request = urllib.request.Request(f"{base_url}/a2u/subscribe", data=b"{")
+    with pytest.raises(urllib.error.HTTPError) as error:
+        urllib.request.urlopen(request, timeout=5)
+    assert error.value.code == 400
 
 
 @pytest.mark.parametrize("body", [
