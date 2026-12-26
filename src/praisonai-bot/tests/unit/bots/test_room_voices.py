@@ -535,6 +535,24 @@ def test_timed_out_voice_send_keeps_prior_chunks_out_of_fallback(monkeypatch):
     assert "second" in post.rest
 
 
+def test_failed_voice_send_is_not_stored_because_the_primary_reply_carries_it(tmp_path):
+    from praisonai_bot.bots._dlq import OutboundDLQ
+    from praisonai_bot.bots._resilience import deliver_with_retry
+
+    store = OutboundDLQ(path=tmp_path / "outbound.sqlite")
+
+    class StoringBot(_Bot):
+        async def send_message(self, chat_id, content, **kw):
+            async def send():
+                raise ValueError("chat not found")
+
+            await deliver_with_retry(
+                send, parked_store=store, reply_data={"channel_id": chat_id, "reply_text": content})
+
+    assert asyncio.run(_gateway(StoringBot())._post_room_voice("tg", "-100", "", "hi")) == VoicePost(rest="hi")
+    assert store.size() == 0
+
+
 def test_a_task_cancel_after_a_post_keeps_the_posted_turn_and_cancels():
     """A task cancel on the group path keeps posted turns (from the room's
     transcript, opener excluded) and still raises the cancel."""

@@ -269,9 +269,8 @@ def test_restart_default_drain_timeout_when_none_persisted(tmp_path, monkeypatch
     assert "drain_timeout" not in captured["start_kwargs"]
 
 
-@pytest.mark.parametrize("with_config", [True, False])
-def test_tunnel_reaches_the_gateway_and_is_replayed(tmp_path, monkeypatch, with_config):
-    """``--tunnel`` is applied in both start modes, and ``restart`` repeats it (#8519)."""
+def _start_and_restart(tmp_path, monkeypatch, with_config, *flags):
+    """Start with ``flags``, then restart. Return the saved flags and both gateways."""
     from typer.testing import CliRunner
 
     from praisonai_bot.cli.commands import gateway as gw_cmd
@@ -287,15 +286,16 @@ def test_tunnel_reaches_the_gateway_and_is_replayed(tmp_path, monkeypatch, with_
 
     class _FakeGateway:
         _tunnel_override = None
+        _tracing_override = None
 
-        def __init__(self, *a, **k):
-            pass
+        def __init__(self, *a, trace_hook=None, **k):
+            self.trace_hook = trace_hook
 
         async def start(self):
-            started.append(self._tunnel_override)
+            started.append(self)
 
         async def start_with_config(self, _path):
-            started.append(self._tunnel_override)
+            started.append(self)
 
     monkeypatch.setattr("praisonai_bot.gateway.WebSocketGateway", _FakeGateway)
     monkeypatch.setattr(daemon_mod, "get_daemon_status", lambda: {"installed": False})
@@ -308,15 +308,43 @@ def test_tunnel_reaches_the_gateway_and_is_replayed(tmp_path, monkeypatch, with_
     source = "--config" if with_config else "--agents"
 
     result = CliRunner().invoke(
-        gw_cmd.app, ["start", source, "gateway.yaml", "--port", "8765", "--tunnel", "ngrok"]
+        gw_cmd.app, ["start", source, "gateway.yaml", "--port", "8765", *flags]
     )
     assert result.exit_code == 0, result.output
-    assert load_start_flags("127.0.0.1", 8765)["tunnel"] == "ngrok"
+    saved = load_start_flags("127.0.0.1", 8765)
 
     gw_cmd.gateway_restart(
         host="127.0.0.1", port=8765, config=None, agents=None, drain_timeout=1.0
     )
-    assert started == ["ngrok", "ngrok"]
+    assert len(started) == 2
+    return saved, started
+
+
+@pytest.mark.parametrize("with_config", [True, False])
+def test_tunnel_reaches_the_gateway_and_is_replayed(tmp_path, monkeypatch, with_config):
+    """``--tunnel`` is applied in both start modes, and ``restart`` repeats it (#8519)."""
+    saved, started = _start_and_restart(tmp_path, monkeypatch, with_config, "--tunnel", "ngrok")
+    assert saved["tunnel"] == "ngrok"
+    assert [gateway._tunnel_override for gateway in started] == ["ngrok", "ngrok"]
+
+
+@pytest.mark.parametrize("with_config", [True, False])
+@pytest.mark.parametrize("flags, tracing", [
+    (["--tracing"], True), (["--no-tracing"], False), ([], None),
+])
+def test_tracing_reaches_the_gateway_and_is_replayed(
+    tmp_path, monkeypatch, with_config, flags, tracing
+):
+    """``--tracing`` is applied in both start modes, and ``restart`` repeats it (#8577)."""
+    saved, started = _start_and_restart(tmp_path, monkeypatch, with_config, *flags)
+    assert saved.get("tracing") is tracing
+    for gateway in started:
+        if with_config:
+            assert gateway._tracing_override is tracing
+            assert gateway.trace_hook is None
+        else:
+            hook = "EventBusGatewayTraceHook" if tracing else "NoneType"
+            assert type(gateway.trace_hook).__name__ == hook
 
 
 def test_unknown_tunnel_program_is_rejected(tmp_path, monkeypatch):

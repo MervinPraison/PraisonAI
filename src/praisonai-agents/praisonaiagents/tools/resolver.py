@@ -19,6 +19,8 @@ from typing import Any, Callable, Dict, List, Optional
 logger = logging.getLogger(__name__)
 
 _praisonai_tools_available: Optional[bool] = None
+# Tools of praisonai-tools that exist but could not be loaded -> why
+_load_errors: Dict[str, str] = {}
 
 
 class ToolResolutionError(ValueError, PraisonAIError):
@@ -78,14 +80,21 @@ def resolve_tool_name(name: str) -> Optional[Any]:
     if _praisonai_tools_available:
         try:
             import praisonai_tools
-
-            tool = getattr(praisonai_tools, name, None)
-            if tool is not None:
-                return tool
-        except Exception:
+        except Exception as exc:
             # A partially installed / broken praisonai_tools can raise more than
             # ImportError (AttributeError, SyntaxError, ...). Never crash resolution.
             _praisonai_tools_available = False
+            logger.warning("praisonai-tools cannot be loaded: %s", str(exc) or repr(exc))
+            return None
+
+        try:
+            tool = getattr(praisonai_tools, name, None)
+        except Exception as exc:
+            # Only this tool fails, mostly because its optional package is missing.
+            _load_errors[name] = str(exc) or repr(exc)
+            return None
+        _load_errors.pop(name, None)
+        return tool
 
     return None
 
@@ -133,6 +142,10 @@ def _closest_names(name: str, limit: int = 3) -> List[str]:
 def _format_unknown(unknown: List[str], suggestions: Dict[str, List[str]]) -> str:
     parts = []
     for name in unknown:
+        reason = _load_errors.get(name)
+        if reason:
+            parts.append("Tool {!r} cannot be loaded: {}".format(name, reason))
+            continue
         near = suggestions.get(name) or []
         if near:
             hint = " Did you mean {}?".format(" or ".join(repr(s) for s in near))

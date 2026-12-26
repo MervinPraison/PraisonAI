@@ -25,7 +25,7 @@ import re
 import threading
 import time
 import weakref
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from functools import partial
@@ -562,6 +562,9 @@ class BotSessionManager:
         # ``prompt_cache_invalidations_total`` counter is incremented on each
         # prefix drift. ``None`` (default) keeps direct/standalone use unchanged.
         self._metrics: Optional[Any] = None
+        # Optional ``GatewayTraceHook``, set by a gateway that traces its turns
+        # (Issue #8577). ``None`` (default) means no tracing.
+        self._trace: Optional[Any] = None
         # Per-route toolset scope staged by a routing handler that cannot thread
         # ``tool_policy`` through the adapter's own ``chat()`` call (Issue #2298).
         # The gateway's injected on_message handler runs synchronously right
@@ -1422,6 +1425,20 @@ class BotSessionManager:
             )
         except Exception as e:
             logger.debug("SESSION_START emit error (non-fatal): %s", e)
+
+    def _agent_run_stage(
+        self, agent: "Agent", storage_key: str, correlation_id: Optional[str]
+    ) -> Any:
+        """Trace scope for the part of a turn that runs the agent (Issue #8577)."""
+        if self._trace is None:
+            return nullcontext()
+        return self._trace.stage(
+            "agent.run",
+            correlation_id=correlation_id,
+            session=storage_key,
+            agent=getattr(agent, "agent_name", None) or getattr(agent, "name", None),
+            platform=self._platform,
+        )
 
     def _check_prefix_stability(self, agent: "Agent", storage_key: str) -> None:
         """Meter prompt-cache prefix drift for this turn (Issue #3352).
@@ -2523,10 +2540,11 @@ class BotSessionManager:
                                         )
 
                                 try:
-                                    response = await asyncio.wait_for(
-                                        stream_call(),
-                                        timeout=self._run_timeout if self._run_timeout > 0 else None,
-                                    )
+                                    with self._agent_run_stage(agent, storage_key, cid):
+                                        response = await asyncio.wait_for(
+                                            stream_call(),
+                                            timeout=self._run_timeout if self._run_timeout > 0 else None,
+                                        )
                                     if hasattr(response, "output"):
                                         response = response.output
                                 except asyncio.TimeoutError as exc:
@@ -2542,7 +2560,6 @@ class BotSessionManager:
                             else:
                                 # Legacy non-streaming path: use agent.chat() in executor with cancel_token and timeout
                                 import inspect
-                                _ctx = contextvars.copy_context()
 
                                 # In-run progress liveness (Issue #2393): attach a
                                 # progress-only callback to the agent's event
@@ -2594,14 +2611,18 @@ class BotSessionManager:
                                 # cannot orphan it while it still holds this
                                 # turn's messages; restoration waits for worker
                                 # completion in the finally below.
-                                _worker_future = asyncio.ensure_future(
-                                    loop.run_in_executor(None, _ctx.run, chat_call)
-                                )
                                 try:
-                                    response = await asyncio.wait_for(
-                                        asyncio.shield(_worker_future),
-                                        timeout=self._run_timeout if self._run_timeout > 0 else None,
-                                    )
+                                    with self._agent_run_stage(agent, storage_key, cid):
+                                        # Copied inside the stage, so that a stage
+                                        # opened by the worker sees its parent.
+                                        _ctx = contextvars.copy_context()
+                                        _worker_future = asyncio.ensure_future(
+                                            loop.run_in_executor(None, _ctx.run, chat_call)
+                                        )
+                                        response = await asyncio.wait_for(
+                                            asyncio.shield(_worker_future),
+                                            timeout=self._run_timeout if self._run_timeout > 0 else None,
+                                        )
                                 except asyncio.TimeoutError as exc:
                                     if hasattr(exc, "_turn_used_tools"):
                                         raise  # of the turn itself, not this limit
@@ -3584,14 +3605,25 @@ class BotSessionManager:
 
     async def _watch_remote_stop(self, controller: Any, user_id: str) -> None:
         """Apply a /stop that another replica received while this run is active."""
-        take_stop, scope = self._locks.take_stop, self._remote_stop_scope(user_id)
+        locks, scope = self._locks, self._remote_stop_scope(user_id)
         old_dropped = False  # a request from before this run is not for it
+        last_seen, polls = None, 0  # how often in a row the same request was there
         # A cancelled run may take long to end; it must not take a later run's stop.
         while id(controller) in self._run_origins and not controller.is_set():
             try:
-                chat_id = await asyncio.wait_for(take_stop(scope), _REMOTE_STOP_TIMEOUT_SECONDS)
-                if old_dropped and chat_id is not None and id(controller) in self._run_origins:
-                    self.cancel_run(user_id, "user_stop_command", chat_id=chat_id)
+                chat_id = await asyncio.wait_for(locks.peek_stop(scope), _REMOTE_STOP_TIMEOUT_SECONDS)
+                polls = polls + 1 if chat_id == last_seen else 1
+                last_seen = chat_id
+                chats = [c for _, u, c in self._run_origins.values() if u == str(user_id)]
+                # The run in another chat may be on another replica, so that request
+                # stays for two polls. Then no replica runs it, and as with one
+                # gateway the user's other run is meant.
+                if chat_id is not None and (
+                    not old_dropped or chat_id in ("", *chats) or polls > 2
+                ):
+                    chat_id = await asyncio.wait_for(locks.take_stop(scope), _REMOTE_STOP_TIMEOUT_SECONDS)
+                    if old_dropped and chat_id is not None and id(controller) in self._run_origins:
+                        self.cancel_run(user_id, "user_stop_command", chat_id=chat_id)
                 old_dropped = True
             except Exception as e:
                 logger.debug("Failed to read a stop request: %r", e)

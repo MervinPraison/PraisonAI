@@ -626,15 +626,24 @@ def _wrap_with_timeout(tool, timeout_seconds: float, executor_factory, on_leaked
     return wrapped
 
 
+def _cli_backend_name(config):
+    """What a message calls a ``cli_backend`` value: its id, without the overrides."""
+    if isinstance(config, dict):
+        return config.get("id")
+    return config if isinstance(config, str) else type(config).__name__
+
+
 def _resolve_yaml_cli_backend(cli_backend_config, logger):
     """Resolve a YAML ``cli_backend`` field to a CliBackendProtocol instance."""
     if cli_backend_config is None:
         return None
+    from praisonaiagents.config.trust import check_file_cli_backend
+    check_file_cli_backend(cli_backend_config)  # outside the try: its error names the setting
     try:
         from praisonai.cli_backends import resolve_cli_backend_config
         return resolve_cli_backend_config(cli_backend_config)
     except (ImportError, ValueError, TypeError) as exc:
-        logger.warning("Failed to resolve cli_backend %r: %s", cli_backend_config, exc)
+        logger.warning("Failed to resolve cli_backend %r: %s", _cli_backend_name(cli_backend_config), exc)
         return None
 
 
@@ -655,7 +664,7 @@ class AgentsGenerator:
             config_list (list): A list of configurations for the agents.
             log_level (int, optional): The logging level to use. Defaults to logging.INFO.
             agent_callback (callable, optional): A callback function to be executed after each agent step.
-            task_callback (callable, optional): A callback function to be executed after each tool run.
+            task_callback (callable, optional): A callback function to be executed after each task or workflow step.
             agent_yaml (str, optional): The content of the YAML file. Defaults to None.
             tools (dict, optional): A dictionary containing the tools to be used for the agents. Defaults to None.
             cli_config (dict, optional): CLI configuration to override YAML settings. Defaults to None.
@@ -670,7 +679,7 @@ class AgentsGenerator:
             config_list (list): A list of configurations for the agents.
             log_level (int): The logging level to use.
             agent_callback (callable, optional): A callback function to be executed after each agent step.
-            task_callback (callable, optional): A callback function to be executed after each tool run.
+            task_callback (callable, optional): A callback function to be executed after each task or workflow step.
             tools (dict): A dictionary containing the tools to be used for the agents.
         """
         # Wire the built-in readers/retrievers/rerankers into the core-SDK
@@ -1654,6 +1663,8 @@ class AgentsGenerator:
             from praisonaiagents.utils.text_file import open_text
             with open_text(self.agent_file) as f:
                 config = _yaml_safe_load(f)
+        from praisonaiagents.config.trust import check_file_model_addresses
+        check_file_model_addresses(config)  # here for every framework adapter
 
         # Pass the per-run strictness so YAML normalization and the downstream
         # ConfigValidator agree within one run (multi-tenant isolation). See
@@ -2000,7 +2011,7 @@ class AgentsGenerator:
             (
                 name
                 for name, details in workflow_entities.items()
-                if isinstance(details, dict) and details.get('cli_backend')
+                if isinstance(details, dict) and details.get('cli_backend') is not None
             ),
             key=str,
         )
@@ -2056,14 +2067,14 @@ class AgentsGenerator:
                 # Fail closed, as on the sequential path: the native LLM path
                 # would use other tools, credentials, and billing.
                 raise ValueError(
-                    f"Agent {name!r} requests cli_backend={cli_backend_config!r} "
+                    f"Agent {name!r} requests cli_backend={_cli_backend_name(cli_backend_config)!r} "
                     "but it could not be resolved. Install praisonai-code and use "
                     "an id from 'praisonai backends', or remove the cli_backend field."
                 )
             agent = parser._agents.get(name)
             if agent is None:
                 raise ValueError(
-                    f"Agent {name!r} requests cli_backend={cli_backend_config!r} "
+                    f"Agent {name!r} requests cli_backend={_cli_backend_name(cli_backend_config)!r} "
                     "but the workflow does not define it. When a file has both "
                     "'agents' and 'roles', only 'agents' is used."
                 )
@@ -2080,6 +2091,57 @@ class AgentsGenerator:
         input_data = config.get('input', config.get('topic', ''))
 
         return workflow, input_data
+
+    def _attach_workflow_callbacks(self, workflow):
+        """Make ``agent_callback`` / ``task_callback`` fire for a workflow file.
+
+        ``task_callback`` runs after each step that reports ``on_step_complete``
+        (core does not for patterns such as ``parallel``), ``agent_callback``
+        after each model call of the file's own agents, not of included recipes.
+        """
+        task_callback = getattr(self, 'task_callback', None)
+        if task_callback:
+            from praisonaiagents.output.models import TaskOutput
+            from praisonaiagents.workflows.workflow_configs import WorkflowHooksConfig
+
+            hooks = workflow._hooks_config = workflow._hooks_config or WorkflowHooksConfig()
+            earlier = hooks.on_step_complete
+
+            # Exactly two parameters: core gives a hook that takes three the old
+            # hierarchical arguments. Core logs what it raises; the run goes on.
+            def on_step_complete(step_name, result):
+                try:
+                    if earlier:
+                        earlier(step_name, result)
+                finally:
+                    name = str(step_name)  # YAML reads ``name: 1`` as a number
+                    outcome = task_callback(TaskOutput(description=name, raw=result.raw, agent=name))
+                    if inspect.isawaitable(outcome):  # as for Task.callback
+                        from praisonaiagents.utils.async_bridge import run_coroutine_from_any_context
+                        run_coroutine_from_any_context(outcome)
+
+            hooks.on_step_complete = on_step_complete
+
+        agent_callback = getattr(self, 'agent_callback', None)
+        if agent_callback:
+            from praisonaiagents.hooks.middleware import as_step_hook
+
+            step_hook = as_step_hook(agent_callback)
+            prepare = getattr(workflow, '_prepare_step_agent', None)
+
+            def add_step_hook(agent):
+                agent._hooks = [*(getattr(agent, '_hooks', None) or []), step_hook]
+                agent._middleware_manager = None  # built from _hooks on first use
+
+            def prepare_step_agent(agent):
+                if prepare:
+                    prepare(agent)
+                add_step_hook(agent)
+
+            for agent in workflow._collect_agents():
+                add_step_hook(agent)
+            # Agents that action-only steps build while the workflow runs.
+            workflow._prepare_step_agent = prepare_step_agent
 
     @staticmethod
     def _finalise_workflow_result(result):
@@ -2103,6 +2165,7 @@ class AgentsGenerator:
         """
         import asyncio
         workflow, input_data = await asyncio.to_thread(self._build_yaml_workflow, config)
+        self._attach_workflow_callbacks(workflow)
 
         self.logger.info(f"Starting async YAML workflow with topic: {input_data}")
 
@@ -2128,6 +2191,7 @@ class AgentsGenerator:
             str: Result of the workflow execution
         """
         workflow, input_data = self._build_yaml_workflow(config)
+        self._attach_workflow_callbacks(workflow)
 
         self.logger.debug(f"Running workflow: {workflow.name}")
         # Isolate this sync run's sync→async work onto its own loop+thread,
