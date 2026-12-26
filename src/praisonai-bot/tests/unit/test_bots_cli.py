@@ -502,6 +502,7 @@ class TestAgentFile:
         from praisonai_bot.cli.features.bots_cli import BotCapabilities
 
         monkeypatch.setattr("praisonai_bot.bots._config_schema.resolve_model_by_provider", lambda: "claude-m4")
+        monkeypatch.setattr("praisonai_bot._code_bridge.code_available", lambda: True)
         block = {"name": "helper", "instructions": "Help the shop.", **settings}
         data = {
             "mapping": {"agents": {"helper": block}},
