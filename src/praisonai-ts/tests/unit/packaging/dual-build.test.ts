@@ -374,4 +374,15 @@ describe('praisonai/mobile entry', () => {
     expect(out).toContain('OK   dist/esm/mobile.js: bundles for chrome58');
     expect(out).toContain('OK   dist/esm/mobile.js: loadable in a webview');
   }, 120000);
+
+  it('is checked also when the path of the script has backslashes, as on Windows', () => {
+    const gate = pathToFileURL(path.join(PKG_ROOT, 'scripts/webview-gate.mjs')).href;
+    // In a folder without the package, so that it stops at the first entry.
+    const { stdout, status } = spawnSync(process.execPath, ['--input-type=module', '-e', 'await import(process.argv[2])', 'C:\\sdk\\scripts\\webview-gate.mjs', gate], {
+      cwd: os.tmpdir(),
+      encoding: 'utf8',
+    });
+    expect(stdout).toContain('dist/ is not built');
+    expect(status).not.toBe(0);
+  }, 60000);
 });
