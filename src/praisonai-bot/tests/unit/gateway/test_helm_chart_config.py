@@ -117,7 +117,7 @@ def test_default_render_has_no_state_volume(tmp_path, values):
 
 @pytest.mark.skipif(shutil.which("helm") is None, reason="helm is not installed")
 @pytest.mark.parametrize("config", [{}, CONFIG])
-@pytest.mark.parametrize("existing_claim", ["", "my-claim"])
+@pytest.mark.parametrize("existing_claim", ["", "my-claim", "123"])
 def test_persistence_mounts_the_state_claim(tmp_path, config, existing_claim):
     docs = _render(tmp_path, {
         "config": config,

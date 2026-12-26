@@ -125,7 +125,7 @@ spec:
         {{- if $persistence.enabled }}
         - name: state
           persistentVolumeClaim:
-            claimName: {{ include "praisonai-gateway.stateClaimName" . }}
+            claimName: {{ include "praisonai-gateway.stateClaimName" . | quote }}
         {{- end }}
       {{- end }}
       {{- with .Values.nodeSelector }}

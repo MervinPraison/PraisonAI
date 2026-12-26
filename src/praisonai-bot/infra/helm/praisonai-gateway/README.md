@@ -102,7 +102,9 @@ persistence:
 ```
 
 A replacement pod then continues the conversations, resumes interrupted turns
-where it can and sends replies that were not delivered.
+where it can and sends replies that were not delivered. A WebSocket client gets its
+session and transcript back, but the agent does not see the earlier messages of
+that session.
 
 - This gives restart on another node, if the storage can move there. It does not
   give several active replicas: the chart refuses to render with `replicaCount`
@@ -110,7 +112,8 @@ where it can and sends replies that were not delivered.
   starts the new one, so the gateway is away for that time.
 - After `kubectl delete pod` or an eviction, Kubernetes may start the new pod while
   the old one still stops. If your storage supports it, set
-  `persistence.accessModes` to `[ReadWriteOncePod]` so that the new pod waits.
+  `persistence.accessModes` to `[ReadWriteOncePod]` so that the new pod waits. Choose
+  this before you first enable persistence: a claim's access modes cannot change.
 - The official image runs as root. For another user, set `persistence.mountPath`
   to the `.praisonai` folder in that user's home, and `podSecurityContext.fsGroup`
   so that the user can write to the volume.
@@ -120,6 +123,9 @@ where it can and sends replies that were not delivered.
 - Do not set `PRAISONAI_HOME` in `env`: it moves part of the state off the volume.
 - To turn this on for a release of an older chart, use `--reset-then-reuse-values`
   or `-f values.yaml`. `--reuse-values` does not load the new defaults.
+- To turn this on for a release that Helm 4 installed, add `--server-side=false` to
+  that one `helm upgrade`. Without it Kubernetes refuses the change of strategy:
+  `spec.strategy.rollingUpdate: Forbidden`.
 - If `config.gateway.drain_timeout` is a `${NAME}`, or `command` has
   `--drain-timeout`, the chart cannot read it: set `terminationGracePeriodSeconds`.
 
