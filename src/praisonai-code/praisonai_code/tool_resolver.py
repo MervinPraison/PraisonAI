@@ -1223,8 +1223,17 @@ class ToolResolver:
         tool_names = _yaml_tool_names(yaml_config)
         for name in tool_names:
             resolved = self._resolve_with_name_variations(name)
-            if resolved is not None:
+            if resolved is None:
+                continue
+            try:
                 tools_dict[name] = resolved() if inspect.isclass(resolved) else resolved
+            except Exception as e:
+                if any(resolved is tool for tool in self._load_local_tools().values()):
+                    raise  # a mistake in the user's own tools.py
+                # Only this tool cannot be used, for example because its optional
+                # package is missing. The warning below gives the reason.
+                with self._resolve_cache_lock:
+                    self._load_errors[name] = str(e) or repr(e)
 
         # Local class-based tools (path B semantics) are layered on top of the
         # chain result. Surface any name collision so a silent override of a

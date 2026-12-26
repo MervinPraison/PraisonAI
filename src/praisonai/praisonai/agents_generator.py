@@ -1212,6 +1212,11 @@ class AgentsGenerator:
     def _build_tools_and_run_ctx(self, config):
         """Resolve tools and return ``(tools_dict, run_ctx)`` for one run."""
         tools_dict = self.tool_resolver.resolve_all_from_yaml(config)
+        if self._is_strict():
+            # The validator looks the names up. Here a tool can still fail when it is created.
+            from .tool_resolver import _yaml_tool_names
+            if failed := sorted(_yaml_tool_names(config) - tools_dict.keys()):
+                raise ValueError("\n".join(map(self.tool_resolver.describe_unresolved, failed)))
         for tool in self.tools:
             if isinstance(tool, type):
                 try:

@@ -14,7 +14,10 @@ only centralises the thin, previously-triplicated wrapper around it so a change 
 bucketing or to the built-in/external fallback lives in one place.
 """
 
+import logging
 from typing import Any, Dict, List, Optional
+
+logger = logging.getLogger(__name__)
 
 
 def get_resolver() -> Optional[Any]:
@@ -85,14 +88,21 @@ def external_tool_names() -> List[str]:
 
     Returns an empty list when praisonai-tools is unavailable.
     """
-    tools: List[str] = []
     try:
         import praisonai_tools
-        for name in dir(praisonai_tools):
-            if not name.startswith("_"):
-                obj = getattr(praisonai_tools, name, None)
-                if callable(obj):
-                    tools.append(name)
     except ImportError:
-        pass
+        return []
+    except Exception as e:  # a broken install must not stop the caller
+        logger.warning("praisonai-tools cannot be loaded: %s", e)
+        return []
+
+    tools: List[str] = []
+    for name in dir(praisonai_tools):
+        if name.startswith("_"):
+            continue
+        try:
+            if callable(getattr(praisonai_tools, name, None)):
+                tools.append(name)
+        except Exception as e:  # e.g. this tool lacks its optional package
+            logger.debug("Tool %r of praisonai-tools cannot be loaded: %s", name, e)
     return tools
