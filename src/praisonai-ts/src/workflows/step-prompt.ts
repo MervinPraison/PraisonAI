@@ -107,6 +107,9 @@ async function within<T>(key: typeof SUBJECT | typeof CHOICE, value: any, contex
 export const withItem = <T>(item: unknown, context: WorkflowContext, work: () => Promise<T>): Promise<T> => within(SUBJECT, item, context, work);
 export const withChoice = <T>(answer: unknown, context: WorkflowContext, work: () => Promise<T>): Promise<T> => within(CHOICE, textOf(answer), context, work);
 
+/** What the two above say in `context`. */
+export const routedBy = (context: RoutedContext): unknown[] => [context[SUBJECT], context[CHOICE]];
+
 /**
  * The prompt of an agent without a task: what it is given. An agent that a route chose is
  * told the request as well, as the answer that chose it is only a label (Python: `_execute_route`).

@@ -18,6 +18,7 @@ import type { IncomingMessage, Server, ServerResponse } from 'http';
 import type { Socket } from 'net';
 import { isSdkAgent } from '../agent/fork';
 import type { AgentEvent } from '../agent/simple';
+import type { ApprovalStoreProtocol } from '../approval/store';
 import type { Bot } from '../bots/bot';
 import type { BotAgent } from '../bots/chat-bot';
 import { answerNodeRequest, readRawBody } from '../bots/http';
@@ -32,9 +33,11 @@ import { randomUUID } from '../utils/uuid';
 import { requestUrl, toolErrorText } from '../utils/web-server';
 import { GatewayAccess, scopeFor, type Operator, type OperatorGrant } from './access';
 import { GatewayApprovals } from './approvals';
+import type { GatewayConfig } from './config';
 import { GatewayHooks, type GatewayHook } from './hooks';
 import { GatewayEventType } from './index';
 import { GatewayMetrics } from './metrics';
+import type { GatewayReloads, ReloadStatus } from './reload';
 
 export type { OperatorGrant, OperatorScope } from './access';
 
@@ -56,6 +59,14 @@ export interface WebSocketGatewayOptions {
   sessionVisibility?: 'private' | 'read_only';
   /** Seconds a tool waits for an operator's approval before it is refused. Default: 120. */
   approvalTimeout?: number;
+  /**
+   * Keeps open approvals through a restart and records what operators decide, such as `new ApprovalStore()` of
+   * `praisonai/approval/sqlite-store`. Default: they are in memory only.
+   *
+   * Tool names, arguments and context are written as they are, so give the file the protection its contents need.
+   * The first decision about a question stays in the record, also when a later refusal here still stopped the call.
+   */
+  approvalStore?: ApprovalStoreProtocol;
   /** Agents by the id clients ask for, or a list that is known by name. */
   agents?: Record<string, BotAgent> | BotAgent[];
   /** Bots to run here. One without an agent answers with the first agent. */
@@ -137,6 +148,16 @@ export class WebSocketGateway {
   private declare beat: ReturnType<typeof setInterval> | undefined;
   private declare store: PairingStore | undefined;
   private startedAt = 0;
+  /** How the last `reload()` went, also in `health()`. */
+  readonly reloadStatus: ReloadStatus = { watcher: 'disabled', last_result: 'never', last_at: null, changed_paths: [], error: null };
+  private declare starting: Promise<void> | undefined;
+  /** Settles when the port is open, or cannot be opened. */
+  private declare listening: Promise<void> | undefined;
+  /** The configuration it was made from, set by `makeGateway()`. */
+  private declare loaded: GatewayConfig | undefined;
+  private declare reloads: Promise<GatewayReloads> | undefined;
+  /** The bots whose messages are counted, with the name they are counted under. */
+  private declare readonly counted: WeakMap<Bot, string>;
 
   constructor(options: WebSocketGatewayOptions = {}) {
     this.host = options.host ?? '127.0.0.1';
@@ -150,10 +171,10 @@ export class WebSocketGateway {
     if (!['private', 'read_only', undefined].includes(options.sessionVisibility)) {
       throw new Error("sessionVisibility must be 'private' or 'read_only'.");
     }
-    this.approvals = new GatewayApprovals(options.approvalTimeout ?? 120);
+    this.approvals = new GatewayApprovals(options.approvalTimeout ?? 120, options.approvalStore);
     setHidden(this, {
       options, server: undefined, sockets: undefined, beat: undefined,
-      store: options.pairingStore,
+      store: options.pairingStore, starting: undefined, listening: undefined, loaded: undefined, reloads: undefined, counted: new WeakMap(),
     });
     const { agents = [] } = options;
     if (Array.isArray(agents)) agents.forEach((agent) => this.registerAgent(agent));
@@ -197,7 +218,18 @@ export class WebSocketGateway {
     if (agentId !== undefined && !this.agents.has(agentId)) throw new Error(`The gateway has no agent '${agentId}'.`);
     if (agentId !== undefined) bot.setAgent(this.agents.get(agentId)!);
     this.channels.set(name, bot);
-    bot.onMessage(() => this.metrics.inc('messages_inbound_total', 1, { channel: name }));
+    const isNew = !this.counted.has(bot);
+    this.counted.set(bot, name);
+    if (isNew) bot.onMessage(() => this.metrics.inc('messages_inbound_total', 1, { channel: this.counted.get(bot)! }));
+  }
+
+  /** Stop a bot and take it out. False when there is none of this name. */
+  async removeChannel(name: string): Promise<boolean> {
+    const bot = this.channels.get(name);
+    if (!bot) return false;
+    this.channels.delete(name);
+    await bot.stop();
+    return true;
   }
 
   /** Serve `POST /hooks/<path>`. A hook of the same path is replaced. Returns the path. */
@@ -229,8 +261,36 @@ export class WebSocketGateway {
   }
 
   /** Listen, and start the bots. A bot that cannot start is logged; the gateway runs without it. */
-  async start(): Promise<void> {
-    if (this.server) return;
+  start(): Promise<void> {
+    if (this.starting) return this.starting;
+    if (this.server) return Promise.resolve();
+    this.listening = this.listen();
+    const starting = this.starting = this.listening.then(() => this.startChannels()).finally(() => {
+      if (this.starting === starting) this.starting = undefined;
+    });
+    return starting;
+  }
+
+  /**
+   * Use the changed agents, bots and hooks of a configuration, while clients stay connected and
+   * unchanged agents keep their conversations. What is not in use, and why, is in `error`.
+   * Give a function to read the file, so that a file that cannot be read is in the status as well:
+   * `gateway.reload(() => readGatewayConfig('gateway.yaml'))`.
+   */
+  async reload(next: GatewayConfig | (() => Promise<GatewayConfig>)): Promise<ReloadStatus> {
+    this.reloads ??= import('./reload').then(({ GatewayReloads }) => new GatewayReloads({
+      agents: this.agents, channels: this.channels, status: this.reloadStatus,
+      addChannel: (bot, name) => this.addChannel(bot, undefined, name),
+      registerHook: (hook) => this.registerHook(hook),
+      unregisterHook: (path) => this.unregisterHook(path),
+      isRunning: () => this.isRunning,
+      started: () => this.starting,
+    }, this.loaded));
+    this.reloads.catch(() => (this.reloads = undefined)); // Such as a package that is being updated: the next one tries again.
+    return (await this.reloads).reload(next);
+  }
+
+  private async listen(): Promise<void> {
     if (!this.access.needsToken) requireBindToken(this.host, undefined, { server: 'The gateway', hint: 'Pass authToken or set GATEWAY_AUTH_TOKEN' });
     // @ts-ignore - optional dependency
     const ws: any = await optionalImport('ws', () => import('ws'), { neededBy: 'The gateway' });
@@ -253,6 +313,10 @@ export class WebSocketGateway {
       for (const client of this.clients) if ((client.session || client.watching) && may(client.operator)) this.send(client, frame);
     });
     this.beat = setInterval(() => this.onBeat(), this.heartbeatMs);
+  }
+
+  private async startChannels(): Promise<void> {
+    if (!this.server) return;
     await Promise.all([...this.channels].map(async ([name, bot]) => {
       try {
         if (!bot.hasAgent && this.agents.size) bot.setAgent(this.agents.values().next().value as BotAgent);
@@ -265,15 +329,19 @@ export class WebSocketGateway {
 
   /** Cancel running turns, stop the bots and close every connection. */
   async stop(): Promise<void> {
+    // A port that is just being opened is closed again.
+    if (!this.server) await this.listening?.catch(() => undefined);
     const { server } = this;
     if (!server) return;
-    this.server = undefined;
+    // Bots may still be connecting. The next start does not wait for them.
+    this.server = this.starting = undefined;
     clearInterval(this.beat);
-    this.approvals.close();
+    const recorded = this.approvals.close();
     for (const client of this.clients) client.socket.close(1001, 'gateway stopped');
     for (const session of this.sessions.values()) this.abort(session, true);
     this.hooks.stop();
     await Promise.all([...this.channels.values()].map((bot) => bot.stop()));
+    await (await this.reloads?.catch(() => undefined))?.stop();
     this.sockets.close();
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
@@ -281,6 +349,7 @@ export class WebSocketGateway {
       for (const client of this.clients) client.socket.terminate();
     });
     this.sessions.clear();
+    await recorded;
   }
 
   health(): Record<string, unknown> {
@@ -291,6 +360,7 @@ export class WebSocketGateway {
       sessions: this.sessions.size,
       clients: this.clients.size,
       channels: Object.fromEntries([...this.channels].map(([name, bot]) => [name, { running: bot.isRunning }])),
+      reload: { ...this.reloadStatus },
     };
   }
 
@@ -400,6 +470,7 @@ export class WebSocketGateway {
   private renderMetrics(): string {
     this.metrics.setGauge('active_sessions', this.sessions.size);
     this.metrics.setGauge('connected_clients', this.clients.size);
+    this.metrics.clearGauge('channel_running');
     for (const [name, bot] of this.channels) this.metrics.setGauge('channel_running', bot.isRunning ? 1 : 0, { channel: name });
     return this.metrics.render();
   }
@@ -420,16 +491,19 @@ export class WebSocketGateway {
   }
 
   private async onApproval(action: string, operator: Operator, req: IncomingMessage, send: Send): Promise<void> {
-    if (req.method === 'GET' && action === 'pending') return send(200, { pending: this.approvals.list(operator) });
+    if (req.method === 'GET' && action === 'pending') {
+      await this.approvals.refresh();
+      return send(200, { pending: this.approvals.list(operator) });
+    }
     if (req.method !== 'POST' || action !== 'resolve') return send(404, { error: 'not found' });
     const body = await readJson(req, send);
     if (!body) return;
     const approved = body.approved === true;
     // An approval for these arguments only cannot be remembered, so it counts once.
     const always = approved && body.allow_always === true && body.scope_to_args !== true;
-    const found = this.approvals.answer(operator, String(body.request_id ?? ''), { approved, always, reason: String(body.reason ?? '') });
+    const found = await this.approvals.answer(operator, String(body.request_id ?? ''), { approved, always, reason: String(body.reason ?? '') });
     if (!found) return send(404, { error: 'Request not found, already resolved, or not yours to resolve' });
-    send(200, { resolved: true, request_id: body.request_id, approved, allow_always: always });
+    send(200, { resolved: true, request_id: body.request_id, approved, allow_always: always, ...(found === true ? {} : found) });
   }
 
   // ---- WebSocket ------------------------------------------------------------------
