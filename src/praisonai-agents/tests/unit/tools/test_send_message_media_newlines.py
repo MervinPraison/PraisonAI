@@ -43,3 +43,11 @@ def test_blank_lines_away_from_the_directive_are_kept():
 def test_trailing_spaces_on_the_last_line_are_kept():
     text, _ = _parse_media("A\nMEDIA:/x\nB  ")
     assert text == "A\nB  "
+
+
+def test_crlf_text_before_a_trailing_directive_has_no_stray_cr():
+    text, media = _parse_media("Hello\r\nMEDIA:/x")
+    assert text == "Hello"
+    assert media == ["/x"]
+    text, _ = _parse_media("Hello\r\nLog MEDIA:/x\r\n")
+    assert text == "Hello\r\nLog"

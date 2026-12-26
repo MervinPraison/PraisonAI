@@ -216,10 +216,17 @@ def _parse_media(message: str) -> tuple[str, Optional[List[str]]]:
             after_removed = True
 
     # Drop blank lines at the ends; text lines are left as they are.
-    while lines and not lines[-1].strip():
-        lines.pop()
-    while lines and not lines[0].strip():
-        lines.pop(0)
+    end = len(lines)
+    while end and not lines[end - 1].strip():
+        end -= 1
+    start = 0
+    while start < end and not lines[start].strip():
+        start += 1
+    lines = lines[start:end]
+    # With CRLF input the split leaves the "\r" of the dropped line ending on
+    # the last kept line; remove it so the text doesn't end in a bare "\r".
+    if lines and lines[-1].endswith("\r"):
+        lines[-1] = lines[-1][:-1]
     text = "\n".join(lines)
     return text, (media or None)
 
