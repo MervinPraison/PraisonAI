@@ -7,15 +7,9 @@ What changed in each release of the `praisonai` npm package.
 - `retry` asks again when the stream of an answer broke off before the caller saw a part of it.
   Before, the run failed with the code `INCOMPLETE`. A tool that ran does not run again. With
   version 6 of the `ai` package such an error also has this code now, and not `UNKNOWN`.
-- A WhatsApp bot answers users whose phone number Meta does not show. It knows them by their user id, such as
-  `US.13491208655302741918`. `allowedUsers`, `blocklist`, `ownerUserId` and approvals look at both ids of a WhatsApp
-  user, so both can be listed; with a `blocklist`, a sender without a visible number is not answered, unless the user id
-  is the owner's, in `allowedUsers` or approved. A person can appear with the number first and with the user id later. The
-  conversation then does not carry over: the bot starts a new one. A corrected or deleted message gets no answer.
-- A Discord bot whose address for resuming does not answer tries the general address and that one in turn. It tried the
-  same one again and again before, and stayed offline.
-- A Discord or Slack bot tries again at once when a connection is refused. Node 22 up to 22.20 does not say that such a
-  connection has ended, so the bot waited 30 seconds each time.
+- With `PRAISONAI_BACKEND=ai-sdk`, an agent on Claude with tools can give its answer as an
+  object. The request that asked for the object left out the tools of earlier steps, which
+  Claude refuses.
 
 ## 1.14.0 (December 2026)
 
