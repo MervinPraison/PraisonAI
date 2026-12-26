@@ -1076,10 +1076,8 @@ class ToolExecutionMixin:
         try:
             from ..tools import artifact_tools
             
-            # Set the store reference for the tools
-            artifact_tools.set_artifact_store(self._artifact_store)
-            
-            # Add the retrieval tools
+            # Add the retrieval tools. They read the store of the calling agent
+            # from the injected state (_build_agent_state).
             tools_to_add = [
                 artifact_tools.artifact_head,
                 artifact_tools.artifact_tail,
@@ -1693,6 +1691,7 @@ class ToolExecutionMixin:
             learn_manager=getattr(getattr(self, '_memory_instance', None), 'learn', None),
             metadata={'agent_name': self.name, 'idempotency_key': idempotency_key or retry_key or uuid4().hex},
             cancel_event=self._current_cancel_event(),
+            artifact_store=getattr(self, '_artifact_store', None),
         )
 
     def execute_tool(self, function_name: str, arguments: Dict[str, Any], tool_call_id: Optional[str] = None) -> Any:
