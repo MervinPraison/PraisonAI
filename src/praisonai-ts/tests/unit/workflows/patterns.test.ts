@@ -17,13 +17,13 @@ import {
   Loop, Repeat,
 } from '../../../src/workflows';
 import { Task as TeamTask } from '../../../src/agent/types';
+import { processorTime, sleep, together } from '../../helpers/wait';
 
 const step = (name: string, fn: (input: any, ctx: any) => any, extra: Partial<ConstructorParameters<typeof Task>[0]> = {}) =>
   new Task({ name, execute: fn, ...extra });
 
 const echo = (name: string, out?: any) => step(name, async (input) => out === undefined ? input : out);
 
-const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
 describe('pattern constructors mirror the Python dataclasses', () => {
   it('If(condition, thenSteps, elseSteps=null) defaults elseSteps to []', () => {
@@ -149,10 +149,10 @@ describe('evaluateWorkflowCondition (port of conditions/evaluator.py)', () => {
     expect(evaluateWorkflowCondition('{{previous_output.length}} == 4', {}, 'text')).toBe(true);
   });
 
-  it('is quick with a long row of digits', () => {
-    const started = Date.now();
-    expect(evaluateWorkflowCondition('{{text}} == 1', { text: `${'1'.repeat(100_000)}x` })).toBe(false);
-    expect(Date.now() - started).toBeLessThan(1000);
+  it('is quick with a long row of digits', async () => {
+    expect(await processorTime(() => {
+      expect(evaluateWorkflowCondition('{{text}} == 1', { text: `${'1'.repeat(100_000)}x` })).toBe(false);
+    })).toBeLessThan(5000);
   });
 
   it('says that two comparisons in one condition cannot be read', () => {
@@ -389,12 +389,15 @@ describe('AgentFlow.run with Parallel', () => {
   });
 
   it('maxWorkers caps concurrency; null means min(DEFAULT_MAX_PARALLEL_WORKERS, n)', async () => {
-    const measure = async (maxWorkers: number | null, n = 6) => {
+    // The first `expected` branches wait for each other, so a lower peak never ends.
+    const measure = async (maxWorkers: number | null, expected: number, n = 6) => {
       let active = 0;
       let peak = 0;
+      const all = together(expected);
       const branch = (i: number) => step(`b${i}`, async () => {
         active++;
         peak = Math.max(peak, active);
+        await all();
         await sleep(15);
         active--;
         return i;
@@ -403,9 +406,9 @@ describe('AgentFlow.run with Parallel', () => {
       await new AgentFlow({ name: 'cap', steps: [new Parallel(branches, maxWorkers)] }).run('x');
       return peak;
     };
-    expect(await measure(2)).toBe(2);
-    expect(await measure(6)).toBe(6);
-    expect(await measure(null)).toBe(DEFAULT_MAX_PARALLEL_WORKERS);
+    expect(await measure(2, 2)).toBe(2);
+    expect(await measure(6, 6)).toBe(6);
+    expect(await measure(null, DEFAULT_MAX_PARALLEL_WORKERS)).toBe(DEFAULT_MAX_PARALLEL_WORKERS);
   });
 
   it('branches that throw outside a Task (plain functions) count as failures too', async () => {
@@ -554,7 +557,8 @@ describe('AgentFlow.run with Loop and Repeat (nested through the same executor)'
   it('Loop with parallel=true respects maxWorkers', async () => {
     let active = 0;
     let peak = 0;
-    const body = step('slow', async (item: number) => { active++; peak = Math.max(peak, active); await sleep(10); active--; return item; });
+    const both = together(2);
+    const body = step('slow', async (item: number) => { active++; peak = Math.max(peak, active); await both(); await sleep(10); active--; return item; });
     await new AgentFlow({ name: 'ploop', variables: { items: [1, 2, 3, 4] }, steps: [new Loop(body, { over: 'items', parallel: true, maxWorkers: 2 })] }).run('x');
     expect(peak).toBe(2);
     peak = 0;

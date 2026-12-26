@@ -816,10 +816,10 @@
     "build:esm": "tsc -p tsconfig.esm.json && node scripts/esm-shim.js && node scripts/esm-package.js && node scripts/join-esm.js",
     "verify:dist": "node scripts/verify-dist.mjs",
     "test": "jest",
-    "lint": "eslint . --ext .ts",
+    "lint": "eslint .",
     "prepare": "npm run build",
-    "start": "ts-node src/main.ts",
-    "dev": "ts-node-dev --respawn src/main.ts",
+    "start": "ts-node --transpile-only src/cli/index.ts",
+    "dev": "ts-node-dev --respawn --transpile-only src/cli/index.ts",
     "example:arxiv": "ts-node examples/tools/arxiv-tools.ts",
     "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\"",
     "prebuild": "npm run clean",
@@ -896,7 +896,9 @@
     "ora": "^5.4.1",
     "@airweave/sdk": "^0.9.62",
     "@mendable/firecrawl-js": "^4.38.0",
-    "bedrock-agentcore": "^0.4.3"
+    "bedrock-agentcore": "^0.4.3",
+    "pg": "^8.23.1",
+    "redis": "^6.4.0"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.0",

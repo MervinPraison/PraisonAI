@@ -5,9 +5,11 @@ import { Agent, setApprovalBackend, tool } from '../../../src/index';
 import { GatewayClient, type GatewayClientOptions } from '../../../src/gateway/client';
 import { WebSocketGateway, type WebSocketGatewayOptions } from '../../../src/gateway/server';
 import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
+import { alarm, until, type Alarm } from '../../helpers/wait';
 
 let model: ModelServer;
 let gateway: WebSocketGateway;
+let time: Alarm | undefined;
 const clients: GatewayClient[] = [];
 const removed: string[] = [];
 const authScopes: WebSocketGatewayOptions['authScopes'] = {
@@ -37,14 +39,6 @@ const connect = async (token: string | undefined, options: Partial<GatewayClient
   await client.connect();
   return Object.assign(client, { frames });
 };
-const until = async <T>(find: () => T | undefined): Promise<T> => {
-  for (const end = Date.now() + 3000; ;) {
-    const found = find();
-    if (found) return found;
-    if (Date.now() > end) throw new Error('timed out');
-    await new Promise((resolve) => setTimeout(resolve, 5));
-  }
-};
 const http = async (path: string, token: string, body?: unknown, headers: Record<string, string> = {}) => {
   const response = await fetch(`http://127.0.0.1:${gateway.port}${path}`, {
     headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', ...headers }, ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}),
@@ -61,6 +55,8 @@ beforeEach(async () => {
   model = await startModelServer((request) => ({ text: `heard ${request.messages.filter((m) => m.role === 'user').map((m) => m.content).join(' and ')}` }));
 });
 afterEach(async () => {
+  time?.restore();
+  time = undefined;
   setApprovalBackend(null);
   clients.splice(0).forEach((client) => client.close());
   await gateway?.stop();
@@ -193,12 +189,16 @@ it.each([['a tool with approval', { tools: [remove] }], ['an agent with approval
 
 it('refuses the tool on a no, without an answer in time, and when the turn is cancelled', async () => {
   callsTool();
+  // Time runs out when the test says so: a slow machine would use it up before anybody could answer.
+  time = alarm(300);
   await serve({ approvalTimeout: 0.3 }, { tools: [remove] });
   const app = await connect('tok-app');
   const boss = await connect('tok-boss', { onApproval: ({ arguments: args }) => args.path !== '/tmp/x' });
   expect(await app.send('one')).toMatch(/denied/i);
   boss.close();
-  expect(await (await connect('tok-app')).send('two')).toContain('Nobody answered');
+  const nobody = (await connect('tok-app')).send('two');
+  await time.ring();
+  expect(await nobody).toContain('Nobody answered');
 
   const third = await connect('tok-app');
   const watcher = await connect('tok-boss');
@@ -212,10 +212,12 @@ it('refuses the tool on a no, without an answer in time, and when the turn is ca
 
 it('takes no answer for a turn that ran out of time', async () => {
   callsTool();
+  time = alarm(300);
   await serve({}, { tools: [remove], maxExecutionTime: 0.3 });
   const boss = await connect('tok-boss');
   const answer = (await connect('tok-app')).send('go').catch((error) => error.message);
   const { request_id: id } = await asked(boss);
+  await time.ring();
   expect(await answer).toContain('could not answer');
   expect((await http('/api/approval/pending', 'tok-boss')).body).toEqual({ pending: [] });
   expect((await http('/api/approval/resolve', 'tok-boss', { request_id: id, approved: true })).status).toBe(404);

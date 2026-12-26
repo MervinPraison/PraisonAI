@@ -241,6 +241,13 @@ def gateway_start(
         "YAML hooks so only the core agent + channels serve (equivalent to "
         "PRAISONAI_NO_PLUGINS=1); config is not modified (#5747)",
     ),
+    tunnel: Optional[str] = typer.Option(
+        None, "--tunnel",
+        help="Give the gateway a public address with an installed tunnel program: "
+        "cloudflared | ngrok. A free address changes at each start. Every request "
+        "then needs the gateway token (a strong one), local requests too. Add "
+        "--trusted-proxy 127.0.0.1 to rate-limit each visitor separately (#8519)",
+    ),
 ):
     """Start the gateway server.
 
@@ -260,10 +267,16 @@ def gateway_start(
         praisonai gateway start --config gateway.yaml --reliability production
         praisonai gateway start --config gateway.yaml --max-concurrent-runs 8 --queue-depth 32
         praisonai gateway start --config gateway.yaml --safe-mode
+        praisonai gateway start --config gateway.yaml --tunnel cloudflared
         GATEWAY_PORT=9000 praisonai gateway start
     """
     import os
     from ..features.gateway import GatewayHandler
+
+    # A direct Python call that omits the option gets Typer's OptionInfo here.
+    tunnel = tunnel if isinstance(tunnel, str) else None
+    if tunnel not in (None, "cloudflared", "ngrok"):
+        raise typer.BadParameter("Expected cloudflared or ngrok.", param_hint="--tunnel")
 
     # Check for GATEWAY_PORT environment variable if port not specified
     if port is None:
@@ -441,6 +454,7 @@ def gateway_start(
             else None
         ),
         safe_mode=True if pure else None,
+        tunnel=tunnel,
     )
     raise typer.Exit(code if isinstance(code, int) else 0)
 
@@ -1502,6 +1516,11 @@ def gateway_test(
                     probe = getattr(runtime_result, key)
                     mark = "✓" if probe.ok else "✗"
                     print(f"gateway {name:<6} {mark}  HTTP {probe.status_code or '—'}")
+                ready_body = runtime_result.ready.body
+                degraded = ready_body.get("degraded") if isinstance(ready_body, dict) else None
+                if degraded and isinstance(degraded, list):
+                    # ascii(): the body comes from the network, so escape it.
+                    print(f"  - degraded: {', '.join(map(ascii, degraded))}")
         else:
             running_ok, running_msg = _check_gateway_running(config)
             payload["running"] = {"ok": running_ok, "message": running_msg}
@@ -3004,7 +3023,7 @@ Manage the gateway server: praisonai gateway <command>
   --reliability {production,default,off}  --max-concurrent-runs N  --queue-depth N
   --overflow-policy {reject,queue,shed_oldest}  --drain-timeout S
   --scale-to-zero --idle-minutes N  --identity-store PATH  --drain-marker PATH
-  --watchdog [--watchdog-timeout S]
+  --watchdog [--watchdog-timeout S]  --tunnel {cloudflared,ngrok}
 
 [bold]Multi-Bot Mode:[/bold]
   praisonai gateway start --config gateway.yaml
