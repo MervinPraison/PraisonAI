@@ -1,6 +1,6 @@
 /**
  * Ask a person in a chat before a tool runs, with the buttons "Approve" and "Deny":
- * in Telegram or Slack.
+ * in Telegram, Slack or Discord.
  *
  * ```ts
  * import { Agent, TelegramApproval, setApprovalBackend } from 'praisonai';
@@ -12,7 +12,7 @@
  * Only a press of "Approve" by a person who may decide runs the tool. No answer in
  * time, a cancelled run and a message that cannot be sent all count as no.
  *
- * Python parity: praisonai_bot/bots/_{telegram,slack}_approval.py. This file is part of the
+ * Python parity: praisonai_bot/bots/_{telegram,slack,discord}_approval.py. This file is part of the
  * main entry, so it holds only the settings; the rest is loaded with the first question.
  */
 import type { ApprovalBackend, ApprovalBackendDecision, ApprovalBackendRequest } from '../approval/backends';
@@ -22,6 +22,7 @@ import type { Bot } from './bot';
 import type { ApprovalDesk, ApprovalPlatform } from './chat-approval';
 import type { BotApprovalOptions, ChatBot } from './chat-bot';
 import type { BotConfigOptions } from './config';
+import type { DiscordBot } from './discord';
 import type { SlackChatBot } from './slack';
 import type { TelegramBot } from './telegram';
 
@@ -50,7 +51,7 @@ export function isApprover(platform: string, userId: string, ids: readonly strin
 }
 
 /** Platforms whose bots ask in the chat. */
-const ASK_IN_CHAT = ['telegram', 'slack'];
+const ASK_IN_CHAT = ['telegram', 'slack', 'discord'];
 
 /** The id of the one person whose private chat with the bot `chatId` is, when it says so. Python parity: `_OWN_CHAT`. */
 function ownerOfChat(platform: string, chatId = ''): string[] | undefined {
@@ -226,5 +227,46 @@ export class SlackApproval extends ChatApproval {
     if (bot) return new SlackQuestions(await adapterOf<SlackChatBot>(bot));
     const { SlackChatBot: Adapter } = await import('./slack');
     return new SlackQuestions(new Adapter({ token, appToken, apiUrl, mode: 'polling' }), true);
+  }
+}
+
+export interface DiscordApprovalOptions {
+  /** Token of a bot that nothing else runs. Default: `DISCORD_BOT_TOKEN`. Not needed with `bot`. */
+  token?: string;
+  /** The bot that runs already. */
+  bot?: Bot | DiscordBot;
+  /** The channel to ask in. Default: `DISCORD_CHANNEL_ID`. */
+  channelId?: string;
+  /** Seconds until a question without an answer counts as no. Default: 300. */
+  timeout?: number;
+  /** User ids that may decide. Default: `DISCORD_APPROVERS`, separated by commas. One of the two is needed. */
+  allowedApprovers?: string[];
+  /** Default: https://discord.com/api/v10 */
+  apiUrl?: string;
+}
+
+/**
+ * Ask in Discord: `setApprovalBackend(new DiscordApproval({ bot, channelId: '123', allowedApprovers: ['456'] }))`.
+ * Leave the "Interactions Endpoint URL" of the app empty, or a press never arrives.
+ */
+export class DiscordApproval extends ChatApproval {
+  private declare readonly options: DiscordApprovalOptions;
+
+  constructor(options: DiscordApprovalOptions = {}) {
+    const name = 'DiscordApproval';
+    const channelId = need(name, 'channelId', options.channelId, 'DISCORD_CHANNEL_ID');
+    const token = options.bot ? undefined : need(name, 'token or bot', options.token, 'DISCORD_BOT_TOKEN');
+    const approvers = readApprovers(options.allowedApprovers, 'DISCORD_APPROVERS', name);
+    if (!approvers) throw new Error(`${name} needs allowedApprovers: every member of the channel could approve.`);
+    super({ name, platform: 'discord', chatId: channelId, approvers, timeout: options.timeout ?? DEFAULT_TIMEOUT, bot: options.bot as Bot | ChatBot | undefined });
+    setHidden(this, { options: { ...options, token } });
+  }
+
+  protected async connect(): Promise<ApprovalPlatform> {
+    const { bot, token, apiUrl } = this.options;
+    const { DiscordQuestions } = await import('./discord-approval');
+    if (bot) return new DiscordQuestions(await adapterOf<DiscordBot>(bot));
+    const { DiscordBot: Adapter } = await import('./discord');
+    return new DiscordQuestions(new Adapter({ token, apiUrl }), true);
   }
 }

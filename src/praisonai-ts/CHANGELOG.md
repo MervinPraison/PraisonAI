@@ -7,9 +7,10 @@ What changed in each release of the `praisonai` npm package.
 - Approve a tool from your phone: `setApprovalBackend(new TelegramApproval({ bot, chatId: '123456789' }))`
   sends the tool, its risk and all its arguments to Telegram with the buttons "✅ Approve" and
   "❌ Deny". Only the people you name can press them. No answer in time, a cancelled run and
-  arguments that are too long to show all mean that the tool does not run. `SlackApproval` does
-  the same in Slack; turn on "Interactivity" in the settings of your Slack app.
-- `approvals: { chatId, allowedApprovers }` does the same for the agents of one Telegram or Slack bot, and
+  arguments that are too long to show all mean that the tool does not run. `SlackApproval` and
+  `DiscordApproval` do the same in Slack and Discord. For Slack, turn on "Interactivity" in the
+  settings of your app; for Discord, leave its "Interactions Endpoint URL" empty.
+- `approvals: { chatId, allowedApprovers }` does the same for the agents of one Telegram, Slack or Discord bot, and
   `autoApproveTools: false` asks about every tool, in the chat where the message came from. A bot that
   cannot ask, or has nobody who may approve, takes only agents that ask by themselves (`approval`), and
   no bot takes an agent whose tools run elsewhere, such as in a managed backend. In `gateway.yaml`:
