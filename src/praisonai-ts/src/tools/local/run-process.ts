@@ -1,6 +1,7 @@
 /** Run one program for a tool, with a time limit and bounded output. */
 import type { ChildProcess } from 'child_process';
 import { buildChildEnv } from '../../utils/child-env';
+import { killTree } from '../../utils/kill-tree';
 import { nodeBuiltin } from '../../utils/node-builtin';
 import { timerDelay } from '../../utils/timers';
 
@@ -60,16 +61,6 @@ export class Output {
 /** Loaded with the first program: the Agent can reach this file, and it has to load in a web view. */
 let spawn: typeof import('child_process').spawn;
 
-function killTree(child: ChildProcess): void {
-  if (!child.pid) return;
-  try {
-    if (process.platform === 'win32') spawn('taskkill', ['/pid', String(child.pid), '/t', '/f'], { stdio: 'ignore', env: buildChildEnv() }).on('error', () => child.kill());
-    else process.kill(-child.pid, 'SIGKILL'); // The whole group: what the program started ends too.
-  } catch {
-    child.kill('SIGKILL');
-  }
-}
-
 /**
  * A program in its own group does not get the Ctrl+C of the terminal, so it is
  * ended here when this process ends.
@@ -78,7 +69,7 @@ const running = new Set<ChildProcess>();
 const SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
 
 function endAll(): void {
-  for (const child of running) killTree(child);
+  for (const child of running) killTree(child, spawn);
   running.clear();
   process.off('exit', endAll);
   for (const signal of SIGNALS) process.off(signal, onSignal);
@@ -128,7 +119,7 @@ export async function runProcess(command: string, args: readonly string[], optio
 
     const stop = (why: 'timeout' | 'cancelled') => {
       stopped ??= why;
-      killTree(child);
+      killTree(child, spawn);
     };
     const onAbort = () => stop('cancelled');
     const timer = setTimeout(() => stop('timeout'), timerDelay(timeoutMs));
