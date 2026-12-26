@@ -103,31 +103,40 @@ def _bind_turn_call_stream(method):
     def wrapped(self, *args, **kwargs):
         call = object()
         stream = method(self, *args, **kwargs)
-        claimed = False
+        state = {"claimed": False, "started": False, "guard": None}
+
+        def step(advance):
+            caller_guard = _turn_loop_guard.get()
+            guard_token = None
+            if state["started"]:
+                guard_token = _turn_loop_guard.set(state["guard"])
+            call_token = _active_turn_call.set(call)
+            try:
+                if not state["claimed"]:
+                    self._claim_turn_context(call)
+                    state["claimed"] = True
+                return advance()
+            finally:
+                _active_turn_call.reset(call_token)
+                state["guard"] = _turn_loop_guard.get()
+                state["started"] = True
+                if guard_token is not None:
+                    _turn_loop_guard.reset(guard_token)
+                else:
+                    _turn_loop_guard.set(caller_guard)
 
         def bound():
-            nonlocal claimed
             try:
                 while True:
-                    token = _active_turn_call.set(call)
                     try:
-                        if not claimed:
-                            self._claim_turn_context(call)
-                            claimed = True
-                        chunk = next(stream)
+                        chunk = step(lambda: next(stream))
                     except StopIteration:
                         return
-                    finally:
-                        _active_turn_call.reset(token)
                     yield chunk
             finally:
                 close = getattr(stream, "close", None)
                 if callable(close):
-                    token = _active_turn_call.set(call)
-                    try:
-                        close()
-                    finally:
-                        _active_turn_call.reset(token)
+                    step(close)
 
         return bound()
     return wrapped
@@ -5820,13 +5829,34 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             _deferred_skill_grants.reset(token)
         return resolved, grants
 
-    def _commit_skill_grants(self, grants):
-        """Apply allowed-tools grants after input validation accepted the turn."""
+    @staticmethod
+    def _skill_grant_tool_names(tools):
+        if tools is None:
+            return None
+        names = set()
+        for tool in tools:
+            if isinstance(tool, str):
+                names.add(tool)
+                continue
+            if isinstance(tool, dict):
+                spec = tool.get("function") if isinstance(tool.get("function"), dict) else tool
+                name = spec.get("name") or spec.get("type")
+            else:
+                name = getattr(tool, "name", None) or getattr(tool, "__name__", None)
+            if isinstance(name, str):
+                names.add(name)
+        return names
+
+    def _commit_skill_grants(self, grants, tools=None):
+        """Apply allowed-tools grants after admission, limited to this turn's tools."""
         if not grants:
             return
+        allowed = self._skill_grant_tool_names(tools)
         from ..approval import get_approval_registry
         registry = get_approval_registry()
         for tool_name, agent_name in grants:
+            if allowed is not None and tool_name not in allowed:
+                continue
             try:
                 registry.auto_approve_tool(tool_name, agent_name=agent_name)
             except Exception as exc:  # pragma: no cover - approval is optional
@@ -5918,10 +5948,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                 'attachments': attachments,
                 'tool_choice': tool_choice
             }
+            allowed, prompt = self._prepare_before_agent_prompt(prompt, tools)
+            if not allowed:
+                return None
             backend_prompt, history_prompt = self._delegated_prompt(prompt)
             with self._backend_turn(cancel_token) as _cancel:
                 _acquire_slot(self._rate_limiter, _cancel)
-                self._commit_skill_grants(_skill_grants)
+                self._commit_skill_grants(_skill_grants, tools)
                 return self._delegate_to_backend(
                     backend_prompt, history_prompt=history_prompt, **delegation_kwargs
                 )
@@ -6041,7 +6074,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         allowed, prompt = self._prepare_before_agent_prompt(prompt, tools)
         if not allowed:
             return None
-        self._commit_skill_grants(skill_grants)
+        self._commit_skill_grants(skill_grants, tools)
 
         if cli_backend is not None:
             from ..utils.async_bridge import run_coroutine_from_any_context
@@ -6679,10 +6712,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 'attachments': attachments,
                 'tool_choice': tool_choice,
             }
+            allowed, prompt = await self._aprepare_before_agent_prompt(prompt, tools)
+            if not allowed:
+                return None
             backend_prompt, history_prompt = self._delegated_prompt(prompt)
             with self._backend_turn(cancel_token) as _cancel:
                 await _aacquire_slot(self._rate_limiter, _cancel)
-                self._commit_skill_grants(_skill_grants)
+                self._commit_skill_grants(_skill_grants, tools)
                 return await self._adelegate_to_backend(
                     backend_prompt, history_prompt=history_prompt, **delegation_kwargs
                 )
@@ -6884,7 +6920,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         allowed, prompt = await self._aprepare_before_agent_prompt(prompt, tools)
         if not allowed:
             return None
-        self._commit_skill_grants(skill_grants)
+        self._commit_skill_grants(skill_grants, tools)
 
         if cli_backend is not None:
             cli_prompt, history_prompt = self._delegated_prompt(prompt)

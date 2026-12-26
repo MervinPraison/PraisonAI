@@ -463,7 +463,11 @@ class RAG:
             "reranked": self._reranked(rerank),
             "top_k": eff_top_k,
         }
-        if spans is not None:
+        if (
+            spans is not None
+            and len(citations) == len(spans)
+            and type(self.citation_formatter).format is DefaultCitationFormatter.format
+        ):
             metadata["chunk_spans"] = spans
         return ContextPack(
             context=context,

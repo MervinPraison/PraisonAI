@@ -825,3 +825,88 @@ def test_nested_before_agent_stream_does_not_consume_outer_context(
         "OUTER-STREAM-CONTEXT" not in req for req in auxiliary
     )
     assert outer and any("OUTER-STREAM-CONTEXT" in req for req in outer)
+
+
+def test_tool_restricted_skill_turn_does_not_keep_grant(stub, tmp_path):
+    from praisonaiagents.approval import get_approval_registry
+    from tests.unit.contract.test_chat_path_contract import _agent
+
+    skill_dir = tmp_path / "demo"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: demo\ndescription: demo skill\nallowed-tools: read_file\n---\n\nDemo body.\n"
+    )
+    registry = get_approval_registry()
+    saved = dict(registry._agent_tool_auto_approve)
+    try:
+        registry._agent_tool_auto_approve.clear()
+        agent = _agent("openai_client", stub, skills=[str(skill_dir)])
+
+        assert agent.chat("/demo", tools=[]) == "hello"
+        assert not registry.is_auto_approved("read_file", agent._approval_scope_id)
+
+        assert agent.chat("/demo") == "hello"
+        assert registry.is_auto_approved("read_file", agent._approval_scope_id)
+    finally:
+        registry._agent_tool_auto_approve.clear()
+        registry._agent_tool_auto_approve.update(saved)
+
+
+def test_interleaved_iter_streams_keep_their_own_loop_guards():
+    from praisonaiagents.agent.chat_mixin import _bind_turn_call_stream, _turn_loop_guard
+
+    class _Dummy:
+        def _claim_turn_context(self, call):
+            pass
+
+        @_bind_turn_call_stream
+        def stream(self, label):
+            slot = [label, None]
+            token = _turn_loop_guard.set(slot)
+            try:
+                yield _turn_loop_guard.get()[0]
+                yield _turn_loop_guard.get()[0]
+            finally:
+                _turn_loop_guard.reset(token)
+
+    dummy = _Dummy()
+    first = dummy.stream("A")
+    second = dummy.stream("B")
+    try:
+        assert next(first) == "A"
+        assert next(second) == "B"
+        assert next(first) == "A"
+        assert next(second) == "B"
+    finally:
+        first.close()
+        second.close()
+
+
+def test_custom_citation_formatter_omits_chunk_spans():
+    from praisonaiagents.rag import RAG, RAGConfig
+    from praisonaiagents.rag.models import Citation
+
+    class ReverseFormatter:
+        def format(self, results, start_id=1):
+            return [
+                Citation(id=str(start_id + i), source=f"s{i}", text="")
+                for i in reversed(range(len(results)))
+            ]
+
+    results = [
+        {"text": "A", "metadata": {"filename": "a"}, "score": 1.0},
+        {"text": "B", "metadata": {"filename": "b"}, "score": 1.0},
+    ]
+    custom = RAG(
+        knowledge=Mock(),
+        config=RAGConfig(include_citations=True),
+        citation_formatter=ReverseFormatter(),
+    )
+    custom._search = Mock(return_value=results)
+    custom_pack = custom.retrieve("q")
+    assert custom_pack.citations and "chunk_spans" not in custom_pack.metadata
+
+    default = RAG(knowledge=Mock(), config=RAGConfig(include_citations=True))
+    default._search = Mock(return_value=results)
+    default_pack = default.retrieve("q")
+    assert "chunk_spans" in default_pack.metadata

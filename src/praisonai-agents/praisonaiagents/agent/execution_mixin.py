@@ -1029,7 +1029,7 @@ class ExecutionMixin:
         check_cancelled()
         if not allowed:
             return failed(None, "The planning input was blocked by a BEFORE_AGENT hook")
-        self._commit_skill_grants(_skill_grants)
+        self._commit_skill_grants(_skill_grants, kwargs.get("tools"))
         planner = self._get_planning_agent()
         planner_prompt = planner._format_planning_prompt(planning_prompt, [self], None, None)
         with self._track_planned_turn() as turn:
