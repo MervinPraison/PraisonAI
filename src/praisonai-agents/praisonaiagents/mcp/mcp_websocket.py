@@ -196,9 +196,15 @@ class WebSocketTransport:
             async for message in self._ws:
                 try:
                     data = json.loads(message)
+                    if not isinstance(data, dict):
+                        logger.warning("Skipping invalid JSON-RPC message")
+                        continue
                     await self._message_queue.put(data)
                 except json.JSONDecodeError as e:
                     logger.error(f"Failed to parse WebSocket message: {e}")
+            # A normal close ends the loop without raising
+            if not self._closed:
+                await self._message_queue.put({"error": "WebSocket connection closed"})
         except Exception as e:
             if not self._closed:
                 logger.error(f"WebSocket receive error: {e}")
@@ -261,7 +267,12 @@ class _OwnedContext:
                 entered.set_result(value)
                 await self._exit.wait()
         self._task = asyncio.create_task(hold())
-        await asyncio.wait([entered, self._task], return_when=asyncio.FIRST_COMPLETED)
+        try:
+            await asyncio.wait([entered, self._task], return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+            raise
         if not entered.done():
             self._task.result()  # raises what stopped the enter
         return entered.result()
@@ -423,12 +434,19 @@ class WebSocketMCPClient:
 
         async def write():
             async with outgoing:
-                async for item in outgoing:
-                    await self.transport.send(
-                        item.message.model_dump(by_alias=True, mode="json", exclude_none=True)
-                    )
+                try:
+                    async for item in outgoing:
+                        await self.transport.send(
+                            item.message.model_dump(by_alias=True, mode="json", exclude_none=True)
+                        )
+                except Exception as e:
+                    if not self._closed:
+                        logger.error(f"Write error: {e}")
 
         self._pumps = [asyncio.create_task(read()), asyncio.create_task(write())]
+        # One dead direction ends both: pending requests get EOF, later sends fail
+        for pump, other in (self._pumps, self._pumps[::-1]):
+            pump.add_done_callback(lambda _, other=other: other.cancel())
         return read_stream, write_stream
 
     def _cancel_pumps(self):

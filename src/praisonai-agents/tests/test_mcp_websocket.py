@@ -325,8 +325,12 @@ def ws_server():
                     "type": "object", "properties": {"text": {"type": "string"}}}}]}
             else:
                 text = msg["params"]["arguments"]["text"]
+                if text == "bye":
+                    ws.close()  # normal closure with the call still pending
+                    return
                 result = {"content": [{"type": "text", "text": f"echo: {text}"}]}
-            ws.send('{"jsonrpc": "2.0"}')  # invalid frame; the client must skip it
+            ws.send('{"jsonrpc": "2.0"}')  # invalid frames; the client must skip them
+            ws.send('null')
             ws.send(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}))
 
     # recorded before the handshake response, so the client cannot outrun it
@@ -370,6 +374,70 @@ class TestWebSocketLiveConnection:
         finally:
             mcp.shutdown()
         assert "session context exit failed" not in caplog.text
+
+    def test_server_close_fails_calls_without_waiting_for_timeout(self, ws_server):
+        pytest.importorskip("mcp")
+        import time
+        from praisonaiagents import MCP
+
+        url, _ = ws_server
+        mcp = MCP(url, timeout=20)
+        try:
+            tool = list(mcp)[0]
+            start = time.monotonic()
+            pending = str(tool(text="bye"))
+            later = str(tool(text="hi"))
+            assert time.monotonic() - start < 10
+            assert "rror" in pending and "rror" in later
+        finally:
+            mcp.shutdown()
+
+    async def test_failed_write_ends_the_read_stream(self):
+        pytest.importorskip("mcp")
+        import asyncio
+        import anyio
+        from mcp.shared.message import SessionMessage
+        from mcp.types import JSONRPCMessage
+        from praisonaiagents.mcp.mcp_websocket import WebSocketMCPClient
+
+        class BrokenTransport:
+            async def receive(self):
+                await asyncio.Event().wait()
+
+            async def send(self, message):
+                raise OSError("broken pipe")
+
+        client = object.__new__(WebSocketMCPClient)
+        client._closed = False
+        client.transport = BrokenTransport()
+        read_stream, write_stream = client._create_streams()
+        ping = JSONRPCMessage.model_validate({"jsonrpc": "2.0", "id": 1, "method": "ping"})
+        try:
+            await write_stream.send(SessionMessage(ping))
+            with anyio.fail_after(2):
+                with pytest.raises(anyio.EndOfStream):
+                    await read_stream.receive()
+        finally:
+            client._cancel_pumps()
+
+    async def test_cancelled_enter_stops_the_owner_task(self):
+        import asyncio
+        import contextlib
+        from praisonaiagents.mcp.mcp_websocket import _OwnedContext
+
+        @contextlib.asynccontextmanager
+        async def never_enters():
+            await asyncio.Event().wait()
+            yield
+
+        context = _OwnedContext(never_enters())
+        entering = asyncio.create_task(context.__aenter__())
+        await asyncio.sleep(0.01)
+        entering.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await entering
+
+        assert context._task.done()
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
