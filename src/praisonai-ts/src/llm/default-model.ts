@@ -19,8 +19,7 @@ import { getEnv } from './openaiClientOptions';
  * existing OpenAI users keep their default; any other single configured
  * provider yields a matching default instead of a failing OpenAI one.
  *
- * Same order as Python's `Agent._PROVIDER_DEFAULT_MODELS`. Groq and Cohere
- * retired the models that Python names, so those two rows are newer here.
+ * Same rows in the same order as Python's `Agent._PROVIDER_DEFAULT_MODELS`.
  */
 export const PROVIDER_DEFAULT_MODELS: ReadonlyArray<readonly [string, string]> = [
   ['OPENAI_API_KEY', 'gpt-6-luna'],

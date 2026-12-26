@@ -7,7 +7,7 @@ from praisonaiagents import Agent
 # Initialize Agent with DeepSeek
 agent = Agent(
     instructions="You are a helpful assistant",
-    model="deepseek/deepseek-chat",
+    model="deepseek/deepseek-flash",
 )
 
 # Example conversation

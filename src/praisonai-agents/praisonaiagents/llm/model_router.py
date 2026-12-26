@@ -145,13 +145,13 @@ class ModelRouter:
             context_window=200000
         ),
         ModelProfile(
-            name="deepseek-chat",
+            name="deepseek/deepseek-flash",
             provider="deepseek",
             complexity_range=(TaskComplexity.COMPLEX, TaskComplexity.VERY_COMPLEX),
-            cost_per_1k_tokens=0.0014,  # Very cost-effective for capability
+            cost_per_1k_tokens=0.00075,  # Average of $0.0003 input, $0.0012 output ($0.30/$1.20 per 1M)
             strengths=["reasoning", "code-generation", "mathematics"],
             capabilities=["text", "function-calling"],
-            context_window=128000
+            context_window=1000000
         ),
     ]
     
