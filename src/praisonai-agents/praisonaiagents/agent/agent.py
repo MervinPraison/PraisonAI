@@ -2521,8 +2521,8 @@ Your Role: {self.role}
             elif k == "_tool_executor":
                 # Thread pools can't be copied; the clone lazily builds its own.
                 continue
-            elif k in ("_turn_lock", "_turn_loop_locks", "_skill_init_lock"):
-                # Per-agent lazy locks. The clone builds its own if needed.
+            elif k in ("_turn_lock", "_turn_loop_locks", "_skill_init_lock", "_external_events"):
+                # Per-agent lazy locks and turn records. The clone builds its own if needed.
                 continue
             elif k == "_Agent__hook_runner":
                 # Holds locks; rebuilt lazily on first use.
