@@ -335,7 +335,7 @@ class _BusyAgent:
 async def _two_messages(
     tmp_path, agent, mode="interrupt", user="5", chat="A", message_id="10", text="second"
 ):
-    """Send a second message while the first turn works. Returns both outcomes."""
+    """Send a second message while the first turn works. Returns both outcomes and the history."""
     from praisonai_bot.bots._ingress import InboundJournal
     from praisonai_bot.bots._session import BotSessionManager
 
@@ -354,16 +354,19 @@ async def _two_messages(
     outcomes = await asyncio.wait_for(asyncio.gather(*turns, return_exceptions=True), 10)
     assert session._run_origins == {} and session.get_active_runs() == []
     assert agent.interrupt_controller is None  # as before the turns
-    return outcomes
+    return *outcomes, session._load_history("5")
 
 
 @pytest.mark.asyncio
 async def test_interrupt_mode_cancels_the_turn_of_the_same_sender_and_chat(tmp_path):
     agent = _BusyAgent()
-    first, second = await _two_messages(tmp_path, agent)
+    first, second, history = await _two_messages(tmp_path, agent)
     assert agent.cancelled
     assert isinstance(first, InterruptedError)
     assert second == "re: second"
+    # The second message may only make sense with the first one.
+    assert [m["role"] for m in history] == ["user", "assistant"]
+    assert history[0]["content"] == "first" and "Tools may already have run" in history[1]["content"]
 
 
 @pytest.mark.asyncio
@@ -382,9 +385,9 @@ async def test_interrupt_mode_cancels_the_turn_of_the_same_sender_and_chat(tmp_p
 async def test_a_running_turn_is_not_cancelled(tmp_path, case):
     case = dict(case)
     agent = _BusyAgent(protected=case.pop("protected", False))
-    first, second = await _two_messages(tmp_path, agent, **case)
+    first, second, history = await _two_messages(tmp_path, agent, **case)
     assert not agent.cancelled
-    assert first == "re: first"
+    assert first == "re: first" and history == []  # this agent records nothing itself
     assert second == ("" if case.get("message_id") == "9" else f"re: {case.get('text', 'second')}")
 
 

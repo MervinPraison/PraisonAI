@@ -252,6 +252,13 @@ def _is_later_message(message_id: str, than: str) -> bool:
         return message_id != than
 
 
+# Stands for the answer of a turn that ``supersede_run()`` cut.
+_REPLACED_TURN_NOTE = (
+    "[Stopped before an answer, because the user sent another message. "
+    "Tools may already have run, so check before you repeat a step.]"
+)
+
+
 def _run_timed_out(seconds: float, record: list) -> "BotRunTimeout":
     """The error of a run over its limit, which remembers whether a tool had started."""
     error = BotRunTimeout(f"Agent run timed out after {seconds}s")
@@ -2365,6 +2372,7 @@ class BotSessionManager:
                             agent.chat_history, turn_prompt = fold_trailing_user_mirror(
                                 coalesce_mirror_turns(user_history), prompt
                             )
+                            _history_before = list(agent.chat_history)
 
                             # Per-route toolset scope (Issue #2298): swap the
                             # agent's tools to the policy-allowed subset for this
@@ -2768,6 +2776,18 @@ class BotSessionManager:
                                     is controller
                                 ):
                                     self._active_runs.pop(storage_key, None)
+                                if getattr(controller, "superseded", False):
+                                    # The next message is often about this one.
+                                    try:
+                                        await loop.run_in_executor(None, partial(
+                                            contextvars.copy_context().run, self._save_history,
+                                            user_id, _history_before + [
+                                                {"role": "user", "content": turn_prompt},
+                                                {"role": "assistant", "content": _REPLACED_TURN_NOTE},
+                                            ], **route,
+                                        ))
+                                    except Exception as e:  # pragma: no cover — defensive
+                                        logger.warning("Could not keep a replaced message: %s", e)
                     finally:
                         if not _deferred_agent_cleanup:
                             agent_lock.release()
@@ -3604,7 +3624,8 @@ class BotSessionManager:
         """With ``busy_mode: interrupt``, cancel the sender's run in this chat.
 
         For a new message, before it waits for that run. ``chat()`` raises
-        ``InterruptedError`` for the cancelled run, so its answer is not sent. A
+        ``InterruptedError`` for the cancelled run, so its answer is not sent;
+        the history keeps its message, with a note in place of the answer. A
         protected run (a subagent, a compaction) goes on, and the message waits.
         So does the run of the same or a later message, and one whose approval
         request *text* may answer. Returns whether a run was cancelled.
@@ -3626,6 +3647,7 @@ class BotSessionManager:
                 return False
         for key, run in runs:
             self._run_origins.pop(key, None)
+            run.superseded = True
             run.request("user_new_message")
         return bool(runs)
 
