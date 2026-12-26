@@ -6,7 +6,7 @@ What changed in each release of the `praisonai` npm package.
 
 - `RunJournal` keeps what a run decided and did in `~/.praisonai/runs/journal.db`, step by step, so that a
   new process can read how far a run came that was killed. It is the file of Python's `RunJournal`: each
-  language reads what the other wrote.
+  language reads what the other wrote. `deleteEndedRuns()` removes the runs that have ended.
 - `new Agent({ durable: true })` writes each step of a run to that file before it is acted on: what the
   model decided, that a tool begins, what came of it. `agent.lastDurableRunId` is the id of the run, and
   `journalPath` names another file. A tool made with `tool()` is told `context.runId` and
@@ -15,9 +15,9 @@ What changed in each release of the `praisonai` npm package.
 - A run that was cut off goes on: `agent.start(task, { resumeRunId })`, also with `run()`, `chat()`, `stream()`
   and `streamEvents()`. A tool that had finished does not run again, and the model is not asked again for what
   it had decided. A tool that was at work runs again only when it is a `tool({ restartSafe: true })`, or says
-  nothing and its name begins like that of a reader (`get_…`, `read_…`, `list_…`); else the model is told that
-  nobody knows whether it did its work. Of two programs that resume one run, one gets it. A turn with a
-  `sessionId` or a `db` is not saved twice.
+  nothing and its name begins with `get`, `read`, `list` or `search`; else the model is told that it may have
+  done its work. An agent or a handoff is not asked twice, whatever its name. Of two programs that resume one
+  run, one gets it. A turn with a `sessionId` or a `db` is not saved twice.
 - `praisonai-ts run --durable`, `run --interrupted` lists the runs that did not end, and `run --resume <id>`
   goes on with one.
 

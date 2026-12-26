@@ -139,8 +139,10 @@ export interface AgentOptions {
   historyLimit?: number;
   /**
    * Write each step of a run to a file before it is acted on, so that `resumeRunId` can go on with it after a crash.
-   * The file holds the prompt, the tool arguments and the tool results. `agent.lastDurableRunId` is the id of the latest
-   * run. Needs Node.js. Default: `false`.
+   * The file holds the prompt, the tool arguments and the tool results as they are, also keys and passwords, until
+   * `new RunJournal().deleteEndedRuns()` removes them. `agent.lastDurableRunId` is the id of the latest run. Give the agent
+   * a `name`, by which a new process knows its runs. With `planning` or iterative `autonomy` each step is a run of its own,
+   * and `resumeRunId` does not work. Needs Node.js. Default: `false`.
    */
   durable?: boolean;
   /** The file of `durable`, which {@link RunJournal} reads. Default: `~/.praisonai/runs/journal.db`. */
@@ -349,14 +351,15 @@ export interface RunOptions {
   /**
    * Go on with a `durable` run that was cut off, for example by a crash, instead of starting a new one. The prompt has to
    * be the one of that run. A tool that had finished does not run again. One that was at work runs again only when it is
-   * a `tool({ restartSafe: true })`, or says nothing and its name says that it only reads (`get_…`, `read_…`, `list_…`);
-   * else the model is told that nobody knows whether it did its work. Turns `durable` on for this call. Default: none.
+   * a `tool({ restartSafe: true })`, or says nothing and its name begins with `get`, `read`, `list` or `search` and has no
+   * word such as `update`; else the model is told that it may have done its work. The conversation before the run comes from
+   * the `sessionId`; give images again; `maxBudget` counts from zero. Turns `durable` on for this call. Default: none.
    *
    * @example
    * const journal = new RunJournal();
    * for (const id of await journal.interruptedRuns()) {
    *   const { agent: name, task } = (await journal.runMeta(id))!;
-   *   if (name === agent.name) await agent.start(task, { resumeRunId: id });
+   *   if (name === agent.name) await agent.start(task, { resumeRunId: id }).catch(console.error);
    * }
    */
   resumeRunId?: string;

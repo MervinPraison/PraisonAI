@@ -88,7 +88,7 @@ export interface ToolConfig<TParams = any, TResult = any> {
    * the read-only name heuristic ({@link isReadOnlyToolName}). Enforced by
    * `execute()` when the context carries `resumed: true`. An Agent that goes on
    * with a run (`resumeRunId`) runs an undeclared tool again only when its name
-   * also begins like that of a reader: `get_…`, `read_…`, `list_…`, `search_…`.
+   * also begins with `get`, `read`, `list` or `search`, and never an agent or a handoff.
    */
   restartSafe?: boolean;
   /**

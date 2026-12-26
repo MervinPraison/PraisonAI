@@ -2,11 +2,13 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { Handoff } from '../../../src/agent/handoff';
 import { Agent } from '../../../src/agent/simple';
 import { ApprovalManager } from '../../../src/ai/tool-approval';
 import { RunJournal } from '../../../src/runtime';
 import { mockModel, modelError, toolCall, type ScriptEntry } from '../../../src/testing';
 import { tool } from '../../../src/tools/decorator';
+import { SubagentTool } from '../../../src/tools/subagent';
 import { childPrograms } from '../../helpers/child-program';
 
 const programs = childPrograms();
@@ -326,6 +328,33 @@ it('does not hand work to another agent a second time, nor to one that is a tool
   const agent = make(['Ordered.'], { tools: [helper.asTool('Helps', 'helper')], handoffs: [expert] });
   await expect(agent.start('Order it', { resumeRunId: id })).resolves.toBe('Ordered.');
   expect(agent.getHistory().filter(({ role }) => role === 'tool').map(({ content }) => content)).toEqual([REFUSED, REFUSED]);
+});
+
+it('does not take what passes work on, or sends what the model wrote, for a reader by its name', async () => {
+  const id = 'r1';
+  const names = ['get_help', 'search_docs', 'list_orders', 'query_database', 'fetch_url'];
+  await journal.openRun(id, { agent: 'Shop', task: 'Order it' });
+  for (const [seq, name] of names.entries()) {
+    await journal.append([
+      { runId: id, seq, kind: 'model_decision', payload: { message: { role: 'assistant', content: '', tool_calls: [{ id: `c${seq}`, type: 'function', function: { name, arguments: '{"input":"x"}' } }] }, round: 0 } },
+      { runId: id, seq, kind: 'tool_call', payload: { name, args: { input: 'x' }, tool_call_id: `c${seq}` } }]);
+  }
+  // Each of these agents would pay again.
+  const other = () => make([call('c1', 'pay', { n: 1 }), 'x'], { name: 'Other', durable: false });
+  const agent = make([({ messages }) => { asked = messages; return 'Ordered.'; }], {
+    tools: [
+      other().asTool('Helps', 'search_docs'), new SubagentTool(other(), { name: 'list_orders' }),
+      ...['query_database', 'fetch_url'].map((name) => tool({ name, description: 'x', execute: () => { paid.push(name); return 'ok'; } })),
+    ],
+    handoffs: [new Handoff({ agent: other(), name: 'get_help' })],
+  });
+  let asked: any[] = [];
+  await agent.start('Order it', { resumeRunId: id });
+  expect(paid).toEqual([]);
+  const results = asked.filter(({ role }) => role === 'tool').map(({ content }) => content);
+  expect(results).toEqual(names.map(() => REFUSED));
+  // The model must not take it for a tool that did nothing.
+  expect(JSON.parse(results[0]).error).toMatch(/may have done its work.* do not call it again/i);
 });
 
 it('goes on with a run that Python wrote', async () => {

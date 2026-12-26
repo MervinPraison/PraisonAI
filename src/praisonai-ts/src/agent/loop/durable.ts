@@ -21,11 +21,11 @@ import { RunJournal, type JournalEvent, type JournalKind } from '../../runtime/j
 import { Logger } from '../../utils/logger';
 import type { DbAdapter } from '../../db/types';
 import { isReadOnlyToolName, ToolNotRestartSafeError } from '../../tools/decorator';
-import { isReadTool } from '../features/tool-round';
 import type { AgentChatOptions } from '../options';
 import { createAsyncStore, withRunMark } from '../run-scope';
 import type { Agent } from '../simple';
 import { withOwnIds } from './run-loop';
+import { agentsAsTools, handoffTools, toolObjects } from './tool-objects';
 import type { LoopMessage, LoopToolCall, ModelReply, RunToolCall } from './types';
 
 /** What a tool is told about the call that it runs for. */
@@ -53,6 +53,9 @@ interface EarlierRound {
   text: unknown;
   calls: EarlierCall[];
 }
+
+/** Names that begin like that of a reader. Not `query_` or `fetch_`: those can be given an UPDATE or a POST. */
+const READER = /^(get|read|list|search)(?=_|[A-Z]|$)/;
 
 /** The run that a piece of work belongs to. */
 const around = createAsyncStore<DurableRun>(AsyncLocalStorage);
@@ -140,7 +143,7 @@ export class DurableRun {
     this.round = ((await read(() => journal.lastIteration(runId))) ?? -1) + 1;
     this.seq = events.reduce((last, { seq }) => Math.max(last, seq), -1) + 1;
     this.earlier = roundsOf(events);
-    this.runId = runId;
+    this.agent.lastDurableRunId = this.runId = runId;
     await read(() => journal.openRun(runId));
   }
 
@@ -190,16 +193,24 @@ export class DurableRun {
   }
 
   /**
-   * What the model reads when the tool was at work as the run was cut off, and must not run again: it
-   * may have done its work. It runs again when it says that it can, or says nothing and has the name of
-   * one that only reads. (`isReadOnlyToolName` alone, which Python asks here, says yes to `pay`.)
+   * What the model reads when the tool was at work as the run was cut off, and must not run again: it may have
+   * done its work. It runs again when it says that it can, or says nothing and has the name of one that only
+   * reads. (`isReadOnlyToolName` alone, which Python asks here, says yes to `pay`.) An agent behind a tool or a
+   * handoff has tools of its own, so its name says nothing.
+   *
+   * @param run - the function of the tool, when the agent still has it
    */
-  refusal(id: string, name: string, tool: unknown): string | undefined {
+  refusal(id: string, name: string, run: Function | undefined): string | undefined {
     if (!this.cutOff.get(id)?.begun) return undefined;
-    const safe = (tool as { restartSafe?: unknown } | undefined)?.restartSafe ?? (isReadTool(name) && isReadOnlyToolName(name));
+    const tool = run && toolObjects.get(run) as { restartSafe?: unknown } | undefined;
+    const passesOn = run && (handoffTools.has(run) || agentsAsTools.has(tool ?? run));
+    const safe = tool?.restartSafe ?? (!passesOn && READER.test(name) && isReadOnlyToolName(name));
     if (safe === true) return undefined;
     const { message, errorType } = new ToolNotRestartSafeError(name);
-    return JSON.stringify({ error: message, error_type: errorType, not_safely_resumable: true, restart_safe: false });
+    return JSON.stringify({
+      error: `${message} It may have done its work: do not call it again before you know that it did not.`,
+      error_type: errorType, not_safely_resumable: true, restart_safe: false,
+    });
   }
 
   /** The answer, when the run was cut off after its turn was saved in the `db` of the agent. */

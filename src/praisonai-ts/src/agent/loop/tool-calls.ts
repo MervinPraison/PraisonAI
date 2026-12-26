@@ -175,7 +175,7 @@ export async function runToolCalls(
       }
       if (repeated) return answer(call, false, repeated);
       const found = toolFunction(host, name, turn) || await findGlobalTool(host, name);
-      const refusal = durable?.refusal(id, name, hookedCall(host, name, call.args, id, turn).tool);
+      const refusal = durable?.refusal(id, name, toolFunction(host, name, turn));
       if (refusal) return answer(call, false, refusal);
       if (!found) throw new Error(`Function ${name} not registered`);
 
