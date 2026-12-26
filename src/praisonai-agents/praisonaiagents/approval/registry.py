@@ -562,20 +562,27 @@ class ApprovalRegistry:
         """
         if self._dead_scope_ids:
             with self._scope_lock:
-                while self._dead_scope_ids:
-                    self._dead_scopes[self._dead_scope_ids.popleft()] = None
-                overflow = len(self._dead_scopes) - self._dead_scope_ids.maxlen
-                if overflow > 0:
-                    for old in list(self._dead_scopes)[:overflow]:
-                        del self._dead_scopes[old]
+                self._drain_dead_scopes_locked()
         return self._dead_scopes
 
-    def _handoff_released(self, scope) -> bool:
+    def _drain_dead_scopes_locked(self) -> Dict[str, None]:
+        """:meth:`_drain_dead_scopes` for a caller that holds ``_scope_lock``, which is not reentrant."""
+        while self._dead_scope_ids:
+            self._dead_scopes[self._dead_scope_ids.popleft()] = None
+        overflow = len(self._dead_scopes) - self._dead_scope_ids.maxlen
+        if overflow > 0:
+            for old in list(self._dead_scopes)[:overflow]:
+                del self._dead_scopes[old]
+        return self._dead_scopes
+
+    def _handoff_released(self, scope, *, locked: bool = False) -> bool:
         """Whether *scope* is that of a handoff and one of its two agents was closed.
 
         Its answers count for the call that asked, not for later ones.
         """
-        return type(scope) is tuple and _scope_of(scope, self._drain_dead_scopes())
+        if type(scope) is not tuple:
+            return False
+        return _scope_of(scope, self._drain_dead_scopes_locked() if locked else self._drain_dead_scopes())
 
     @contextlib.contextmanager
     def active_scope(self, scope_id: Optional[str]):
@@ -685,7 +692,7 @@ class ApprovalRegistry:
             return  # answered after the agent was closed
         if decision.approved is True and _answered_all_uses(backend, decision, tool_name, agent_name):
             with self._scope_lock:
-                if not self._handoff_released(scope_id):  # closed since the check above
+                if not self._handoff_released(scope_id, locked=True):  # closed since the check above
                     self._session_scoped_targets.add(
                         (scope_id if scope_id is not None else agent_name, f"{tool_name}:*"))
 
@@ -709,7 +716,7 @@ class ApprovalRegistry:
         try:
             target = _session_target(tool_name, arguments)
             with self._scope_lock:
-                if not self._handoff_released(scope_id):
+                if not self._handoff_released(scope_id, locked=True):
                     self._session_scoped_targets.add((session_key, target))
         except Exception as e:  # noqa: BLE001 — best-effort, in-memory only
             logger.debug(

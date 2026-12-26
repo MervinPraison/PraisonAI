@@ -643,5 +643,33 @@ def test_an_approval_after_the_time_limit_of_the_handoff_runs_nothing(mode):
     assert answered.wait(30)
     for thread in set(threading.enumerate()) - before:
         if thread.name.startswith(("handoff-", "tool-")):
-            thread.join(30)  # the turn that got the late answer
+            thread.join(2)  # the turn that got the late answer; an idle worker of a pool stays
     assert not parent.ran and not get_approval_registry()._session_scoped_targets
+
+
+@pytest.mark.parametrize("scope", ["session", "all_uses"])
+def test_an_unrelated_agent_closed_while_an_answer_is_kept_blocks_nothing(monkeypatch, scope):
+    """The garbage collector may close one at any moment, also while the registry holds its lock."""
+    registry = get_approval_registry()
+    lock = registry._scope_lock
+
+    class Lock:
+        """The collector runs right after the lock is taken."""
+        acquire, release = lock.acquire, lock.release
+
+        def __enter__(self):
+            assert lock.acquire(timeout=5), "waits for itself"
+            registry._dead_scope_ids.append("someone:else")
+
+        def __exit__(self, *_):
+            lock.release()
+
+    monkeypatch.setattr(registry, "_scope_lock", Lock())
+    monkeypatch.setattr(registry, "_session_scoped_targets", set())
+    monkeypatch.setattr("praisonaiagents.approval.registry._answered_all_uses", lambda *_: scope == "all_uses")
+    decision = ApprovalDecision(approved=True, scope="session")
+
+    registry._persist_scoped_decision(
+        "child", "write_file", {"filepath": "a"}, decision, scope_id=("child:1", "parent:1"), backend=None)
+
+    assert registry._session_scoped_targets
