@@ -86,6 +86,24 @@ more_random = 4
             assert result.rstrip().endswith("END")
             assert len(result) <= 32 * compressor.config.chars_per_token
 
+    def test_blank_padding_does_not_hide_evidence(self):
+        from praisonaiagents.context.fast.compressor import SmartCompressor
+
+        compressor = SmartCompressor()
+        text = "\n" * 100 + "EVIDENCE" + "x" * 500 + "\n" * 100
+        result = compressor.compress(text, max_tokens=32)
+        assert "EVIDENCE" in result
+        assert compressor.config.truncation_marker in result
+        assert len(result) <= 32 * compressor.config.chars_per_token
+
+    def test_fallback_uses_current_budget_settings(self):
+        from praisonaiagents.context.fast.compressor import SmartCompressor
+
+        compressor = SmartCompressor()
+        compressor.config.chars_per_token = 2
+        text = "\n".join(["x" * 500] * 12)
+        assert 0 < len(compressor.compress(text, max_tokens=32)) <= 64
+
 
 class TestCompressorSelection:
     """Tests for compressor selection."""

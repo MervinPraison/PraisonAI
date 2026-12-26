@@ -138,7 +138,7 @@ class SmartCompressor:
     
     def __init__(self, config: Optional[CompressionConfig] = None):
         self.config = config or CompressionConfig()
-        self._fallback = TruncateCompressor(config)
+        self._fallback = TruncateCompressor(self.config)
     
     def estimate_tokens(self, text: str) -> int:
         """Estimate token count."""
@@ -205,7 +205,11 @@ class SmartCompressor:
         # Long records may leave room only for blank lines. Keep a bounded
         # excerpt instead of returning an empty search result.
         if max_tokens > 0 and not any(lines[i].strip() for i in selected_indices):
-            return self._fallback.compress(text, max_tokens)
+            excerpt = self._fallback.compress(text, max_tokens)
+            if not excerpt.replace(self.config.truncation_marker, "", 1).strip():
+                # Blank padding can consume the entire excerpt.
+                excerpt = self._fallback.compress(text.strip(), max_tokens)
+            return excerpt
 
         # Rebuild text in original order
         result_lines = []
