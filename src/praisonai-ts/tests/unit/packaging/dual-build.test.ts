@@ -20,6 +20,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { pathToFileURL } from 'url';
+import { runNpm } from '../../helpers/run-npm';
 
 const PKG_ROOT = path.resolve(__dirname, '..', '..', '..');
 const ESM_DIR = path.join(PKG_ROOT, 'dist', 'esm');
@@ -28,7 +29,7 @@ const ESM_ENTRY = path.join(ESM_DIR, 'index.js');
 function buildDist(): void {
   // Always rebuild both CJS and ESM so the suite validates the CURRENT sources
   // and shim — never stale artifacts from an earlier revision.
-  execFileSync('npm', ['run', 'build'], {
+  runNpm(['run', 'build'], {
     cwd: PKG_ROOT,
     stdio: 'inherit',
   });
@@ -229,7 +230,7 @@ describe('praisonai dual ESM+CJS packaging', () => {
       const { dependencies } = JSON.parse(fs.readFileSync(path.join(PKG_ROOT, 'package.json'), 'utf8'));
       for (const name of Object.keys(dependencies)) {
         fs.mkdirSync(path.dirname(path.join(modules, name)), { recursive: true });
-        fs.symlinkSync(fs.realpathSync(path.join(PKG_ROOT, 'node_modules', name)), path.join(modules, name));
+        fs.symlinkSync(fs.realpathSync(path.join(PKG_ROOT, 'node_modules', name)), path.join(modules, name), 'junction');
       }
       // One extra that is installed: a bundler must still take it in.
       fs.mkdirSync(path.join(modules, 'pg'));
@@ -272,7 +273,7 @@ describe('praisonai dual ESM+CJS packaging', () => {
     try {
       fs.cpSync(path.join(PKG_ROOT, 'tests', 'runtimes'), app, { recursive: true });
       fs.mkdirSync(path.join(app, 'node_modules'));
-      fs.symlinkSync(PKG_ROOT, path.join(app, 'node_modules', 'praisonai'));
+      fs.symlinkSync(PKG_ROOT, path.join(app, 'node_modules', 'praisonai'), 'junction');
       const { NODE_TEST_CONTEXT: _, ...env } = process.env;
       const { status, stdout } = spawnSync(process.execPath, ['--test', '--test-reporter=tap', 'esm.mjs', 'commonjs.cjs'],
         { cwd: app, encoding: 'utf8', env: { ...env, HOME: app } });
