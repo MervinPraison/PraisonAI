@@ -152,8 +152,10 @@ usual `speaker: text` format.
 ### Run a schedule with conversation context and no notification
 
 In `gateway.yaml`, name the conversation on the job itself and omit
-`deliver` to keep the run silent. The agent must already be configured for
-that session or support selecting it at call time.
+`deliver` to keep the run silent. An agent configured for another session, or
+for none, runs the job on a copy bound to the named session. An agent that
+cannot be copied, for example one with its own `backend` or a `RouterAgent`,
+must already be configured for that session; otherwise the job fails.
 
 ```yaml
 schedules:
