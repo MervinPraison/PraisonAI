@@ -474,7 +474,7 @@ class CodeConverter:
         for file_path in files:
             try:
                 result.patterns.extend(self._analyze_file(file_path))
-            except (OSError, UnicodeError, SyntaxError) as exc:
+            except (OSError, ValueError, SyntaxError) as exc:
                 result.errors.append(f"Cannot analyze {file_path}: {exc}")
 
         result.convertible_count = len([p for p in result.patterns 
@@ -528,8 +528,12 @@ class CodeConverter:
         
         result = ConversionResult(success=True)
         
-        # Detect patterns
-        patterns = self.detector.detect_patterns(code, file_path)
+        try:
+            tree = ast.parse(code, filename=file_path or "<unknown>")
+        except (SyntaxError, ValueError) as exc:
+            return ConversionResult(success=False, errors=[f"Cannot analyze {file_path}: {exc}"])
+
+        patterns = self.detector._detect_tree_patterns(tree, code, file_path)
         result.patterns_found = patterns
         
         converted = code
@@ -861,7 +865,8 @@ class CodeConverter:
             if output:
                 rel_path = os.path.relpath(file_path, source)
                 out_path = os.path.join(output, rel_path)
-                os.makedirs(os.path.dirname(out_path), exist_ok=True)
+                if not dry_run:
+                    os.makedirs(os.path.dirname(out_path), exist_ok=True)
             else:
                 out_path = file_path
             
@@ -1226,7 +1231,7 @@ def _handle_code_migration(console, source: str, target: Optional[str], dry_run:
     console.print("\n[bold cyan]🔍 Analyzing code patterns...[/bold cyan]\n")
     
     analysis = converter.analyze(source)
-    if analysis.errors:
+    if analysis.errors and (os.path.isfile(source) or not analysis.patterns):
         for error in analysis.errors:
             console.print(escape(error), style="red")
         return 1

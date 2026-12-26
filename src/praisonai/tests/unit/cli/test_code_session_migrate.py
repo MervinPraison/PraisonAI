@@ -98,6 +98,25 @@ def test_invalid_python_migration_fails_without_writing(tmp_path, monkeypatch, c
     assert output.read_text() == "value = 1\n"
 
 
+
+@pytest.mark.parametrize("mode", ["--apply", "--dry-run"])
+def test_mixed_directory_reports_invalid_file_and_handles_valid_source(tmp_path, monkeypatch, capsys, mode):
+    monkeypatch.chdir(tmp_path)
+    source = Path("inputs")
+    source.mkdir()
+    (source / "crew.py").write_text(CREW)
+    (source / "broken.py").write_text("agent = Agent(")
+    output = Path("output")
+
+    assert _migrate(monkeypatch, str(source), "--no-ai", mode, "-o", str(output)) == 1
+    assert "1 succeeded, 1 failed" in capsys.readouterr().out
+    if mode == "--apply":
+        assert "from praisonaiagents import Agent" in (output / "crew.py").read_text()
+        assert not (output / "broken.py").exists()
+    else:
+        assert not output.exists()
+
+
 def test_valid_python_without_convertible_patterns_is_a_noop(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     Path("plain.py").write_text("value = 1\n")
