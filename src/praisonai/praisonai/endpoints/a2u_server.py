@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import threading
+import time
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
@@ -47,6 +48,9 @@ def _positive_int_env(name: str, default: int) -> int:
 
 _MAX_SUBS = _positive_int_env("PRAISONAI_A2U_MAX_SUBS", 1024)
 _QUEUE_MAX = _positive_int_env("PRAISONAI_A2U_QUEUE_MAX", 1000)
+# A subscription that nobody reads for this long is removed. Until then a
+# client can connect again and get the events that came in between.
+_IDLE_SECONDS = 3600
 
 
 @dataclass
@@ -78,6 +82,8 @@ class A2USubscription:
     stream_name: str
     filters: List[str] = field(default_factory=list)
     created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    readers: int = 0
+    idle_since: float = field(default_factory=time.monotonic)
     
     def matches_event(self, event: A2UEvent) -> bool:
         """Check if event matches subscription filters."""
@@ -135,6 +141,9 @@ class A2UEventBus:
         )
 
         with self._lock:
+            for old in list(self._subscriptions.values()):
+                if not old.readers and time.monotonic() - old.idle_since > _IDLE_SECONDS:
+                    self.unsubscribe(old.subscription_id)
             if len(self._subscriptions) >= _MAX_SUBS:
                 raise RuntimeError("A2U subscription limit reached")
 
@@ -372,18 +381,25 @@ class A2UEventBus:
         Yields:
             A2UEvent objects
         """
-        if subscription_id not in self._subscriptions:
-            return
+        with self._lock:
+            subscription = self._subscriptions.get(subscription_id)
+            if subscription is None:
+                return
+            subscription.readers += 1
         
-        queue = self._bind_queue(subscription_id, asyncio.get_running_loop())
-        
-        while True:
-            try:
-                event = await asyncio.wait_for(queue.get(), timeout=timeout)
-                yield event
-            except asyncio.TimeoutError:
-                # Send keepalive
-                yield A2UEvent(event_type="keepalive", data={})
+        try:
+            queue = self._bind_queue(subscription_id, asyncio.get_running_loop())
+            while True:
+                try:
+                    event = await asyncio.wait_for(queue.get(), timeout=timeout)
+                    yield event
+                except asyncio.TimeoutError:
+                    # Send keepalive
+                    yield A2UEvent(event_type="keepalive", data={})
+        finally:
+            with self._lock:
+                subscription.readers -= 1
+                subscription.idle_since = time.monotonic()
 
 
 # Global event bus instance
@@ -412,10 +428,12 @@ def create_a2u_routes(app: Any, event_bus: Optional[A2UEventBus] = None) -> None
     bus = event_bus or get_event_bus()
     
     try:
+        from starlette.requests import Request
         from starlette.responses import JSONResponse, StreamingResponse
         from starlette.routing import Route
     except ImportError:
         try:
+            from fastapi import Request
             from fastapi.responses import JSONResponse, StreamingResponse
         except ImportError:
             raise ImportError("Starlette or FastAPI required for A2U routes")
@@ -462,7 +480,7 @@ def create_a2u_routes(app: Any, event_bus: Optional[A2UEventBus] = None) -> None
                 status_code=403,
             )
     
-    async def a2u_info(request):
+    async def a2u_info(request: Request):
         """GET /a2u/info - Get A2U server info."""
         auth_error = _authenticate_request(request)
         if auth_error:
@@ -481,7 +499,7 @@ def create_a2u_routes(app: Any, event_bus: Optional[A2UEventBus] = None) -> None
             ],
         })
     
-    async def a2u_subscribe(request):
+    async def a2u_subscribe(request: Request):
         """POST /a2u/subscribe - Subscribe to an event stream."""
         auth_error = _authenticate_request(request)
         if auth_error:
@@ -491,8 +509,13 @@ def create_a2u_routes(app: Any, event_bus: Optional[A2UEventBus] = None) -> None
         except Exception:
             body = {}
         
-        stream_name = body.get("stream", "events")
-        filters = body.get("filters", [])
+        stream_name = body.get("stream", "events") if isinstance(body, dict) else None
+        filters = isinstance(stream_name, str) and (body.get("filters") or [])
+        if not isinstance(filters, list):
+            return JSONResponse(
+                {"error": "Send a JSON object: 'stream' is text, 'filters' is a list"},
+                status_code=400,
+            )
         
         try:
             subscription = bus.subscribe(stream_name, filters)
@@ -504,11 +527,11 @@ def create_a2u_routes(app: Any, event_bus: Optional[A2UEventBus] = None) -> None
         return JSONResponse({
             "subscription_id": subscription.subscription_id,
             "stream_name": subscription.stream_name,
-            "stream_url": f"{base_url}/events/{subscription.subscription_id}",
+            "stream_url": f"{base_url}/events/sub/{subscription.subscription_id}",
             "created_at": subscription.created_at,
         })
     
-    async def a2u_unsubscribe(request):
+    async def a2u_unsubscribe(request: Request):
         """POST /a2u/unsubscribe - Unsubscribe from an event stream."""
         auth_error = _authenticate_request(request)
         if auth_error:
@@ -527,7 +550,7 @@ def create_a2u_routes(app: Any, event_bus: Optional[A2UEventBus] = None) -> None
         else:
             return JSONResponse({"error": "Subscription not found"}, status_code=404)
     
-    async def a2u_events_stream(request):
+    async def a2u_events_stream(request: Request):
         """GET /a2u/events/{stream_name} - Stream events via SSE."""
         auth_error = _authenticate_request(request)
         if auth_error:
@@ -557,7 +580,7 @@ def create_a2u_routes(app: Any, event_bus: Optional[A2UEventBus] = None) -> None
             },
         )
     
-    async def a2u_events_subscription(request):
+    async def a2u_events_subscription(request: Request):
         """GET /a2u/events/sub/{subscription_id} - Stream events for subscription."""
         auth_error = _authenticate_request(request)
         if auth_error:
@@ -581,7 +604,7 @@ def create_a2u_routes(app: Any, event_bus: Optional[A2UEventBus] = None) -> None
             },
         )
     
-    async def a2u_health(request):
+    async def a2u_health(request: Request):
         """GET /a2u/health - A2U health check."""
         auth_error = _authenticate_request(request)
         if auth_error:
@@ -592,6 +615,8 @@ def create_a2u_routes(app: Any, event_bus: Optional[A2UEventBus] = None) -> None
             "active_streams": len(bus._streams),
         })
     
+    # FastAPI needs the ``Request`` type on each handler; without it, it reads
+    # ``request`` as a required query parameter and answers 422.
     # Add routes based on app type
     if hasattr(app, 'add_api_route'):
         # FastAPI
