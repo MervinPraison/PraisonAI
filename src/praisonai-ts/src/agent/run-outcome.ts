@@ -500,10 +500,11 @@ export class RunOutcome<T = string> {
   }
 }
 
-/** What `returnOutcome` resolves to. Once `succeeded` is checked, `output` is there. */
+/** What `returnOutcome` resolves to. Once `succeeded` is checked, `output` is there; with `'suspended'`, `runId` and `pendingApprovals` are. */
 export type EndedRun<T = string> = RunOutcome<T> & (
-  | { readonly succeeded: true; readonly output: T }
-  | { readonly succeeded: false }
+  | { readonly succeeded: true; readonly reason: 'completed'; readonly output: T }
+  | { readonly succeeded: false; readonly reason: 'suspended'; readonly runId: string; readonly pendingApprovals: readonly PendingApproval[] }
+  | { readonly succeeded: false; readonly reason: Exclude<TerminalReason, 'completed' | 'suspended'> }
 );
 
 /**

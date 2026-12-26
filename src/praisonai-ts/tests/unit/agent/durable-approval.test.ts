@@ -162,6 +162,18 @@ it('throws without returnOutcome, whatever the caller asked for', async () => {
   expect(paid).toEqual([]);
 });
 
+it('has the run and its questions in the outcome, without a check for undefined', async () => {
+  const agent = make([call('c1', 'pay', { n: 1 }), 'Done.']);
+  const run = await agent.start('Go', { returnOutcome: true });
+  if (run.reason !== 'suspended') throw new Error(run.error);
+  const runId: string = run.runId;
+  for (const { id } of run.pendingApprovals) await agent.resolveApproval(runId, id, { approved: true });
+  const next = await agent.start('Go', { returnOutcome: true, resumeRunId: runId });
+  if (next.reason !== 'completed') throw new Error(next.error);
+  expect(next.output.toUpperCase()).toBe('DONE.');
+  expect(paid).toEqual([{ n: 1 }]);
+});
+
 it.each(['stream', 'streamEvents'] as const)('with %s', async (method) => {
   const events: unknown[] = [];
   const read = async (agent: Agent, resumeRunId?: string) => {

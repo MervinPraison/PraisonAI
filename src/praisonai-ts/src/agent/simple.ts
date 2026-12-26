@@ -1755,7 +1755,7 @@ export class Agent {
     if (suspends && !this.durable) throw new TypeError("onApproval: 'suspend' needs durable: true, to go on with the run later.");
     if (suspends && this.journalPath === ':memory:') throw new TypeError("onApproval: 'suspend' does not work with journalPath ':memory:', which ends with the program.");
     if ((resume || suspends) && (this.planning || (this._autonomyConfig?.enabled && this._autonomyConfig.mode === 'iterative'))) {
-      throw new TypeError(`${suspends ? "onApproval: 'suspend'" : 'resumeRunId'} does not work with planning or autonomy`);
+      throw new TypeError(`${suspends ? "onApproval: 'suspend'" : 'resumeRunId'} does not work with planning or autonomy in mode 'iterative', the one of 'full_auto'.`);
     }
     if (!isOnNode()) throw new Error('durable needs Node.js: it writes a file.');
     if (this._managedBackend || this._runtime) throw new TypeError('durable does not work with backend, runOn or runtime, which run the tools themselves.');
