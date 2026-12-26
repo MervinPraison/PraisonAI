@@ -285,6 +285,8 @@ def _raised_error(exc):
     error = {"error": str(exc) or type(exc).__name__, "_praison_retryable": _raised_retry_verdict(exc)}
     if _stopped_inside(exc):
         error["interrupted"] = True
+    if getattr(exc, "policy_denied", False) is True:  # final, although its text says "network"
+        error["policy_denied"] = True
     return error
 
 
@@ -2365,6 +2367,7 @@ class ToolExecutionMixin:
                             # Approval/permission/policy/guardrail denials are
                             # legitimate non-retryable outcomes: stop immediately.
                             if result.get("approval_denied") or result.get("permission_denied") or result.get("approval_error") or result.get("policy_denied") or result.get("guardrail_denied"):
+                                result.pop("_praison_retryable", None)  # private, see below
                                 break
                             # ONE budget: the inner loop
                             # (_execute_tool_with_circuit_breaker) already retries

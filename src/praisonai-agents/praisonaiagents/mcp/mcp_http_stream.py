@@ -649,7 +649,8 @@ class HTTPStreamMCPClient:
         
         return [
             HTTPStreamMCPTool.from_listed(
-                tool, self.session, self.timeout, annotations=getattr(tool, 'annotations', None)
+                tool, self.session, self.timeout, server_url=self.base_url,
+                annotations=getattr(tool, 'annotations', None)
             )
             for tool in tools_data
         ]
