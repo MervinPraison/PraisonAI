@@ -12,6 +12,7 @@ import { PairingStore } from '../../../src/bots/pairing';
 import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
 import { startMinimalWsServer, type MinimalWsServer } from '../../helpers/minimal-ws-server';
 import { reply, startPlatformApi, type PlatformApi } from '../../helpers/platform-api';
+import { reportUnhandledRejections } from '../../helpers/unhandled-rejections';
 
 let model: ModelServer;
 let api: PlatformApi;
@@ -428,4 +429,21 @@ it('BotOS starts the bots that can start and names the one that cannot', async (
   await expect(os.start()).rejects.toThrow(/1 of 2 bots did not start\. discord: Discord sends/);
   expect([os.isRunning, good.isRunning, good.hasAgent, os.listBots()]).toEqual([true, true, true, ['whatsapp', 'discord']]);
   expect(() => new Bot('myspace')).toThrow('Available: discord, slack, telegram, whatsapp');
+});
+
+describe('An address that no connection can be opened to', () => {
+
+  it.each([
+    ['slack', { token: 'xoxb-1', appToken: 'xapp-1' }],
+    ['discord', { token: 'DC-TOKEN' }],
+  ])('makes start() of the %s bot fail, instead of waiting for ever', async (platform, options) => {
+    api = await startPlatformApi(({ path: p }) => (p === '/users/@me' ? { id: '777', username: 'helper' } : { ok: true, user_id: 'UBOT', url: 'no address' }));
+    const bot = keep(new Bot(platform, { ...options, apiUrl: api.url, agent: makeAgent(), pairingStore: pairingStore() } as any));
+    let waiting: ReturnType<typeof setTimeout> | undefined;
+    const forEver = new Promise((_, reject) => { waiting = setTimeout(() => reject(new Error('still waiting')), 2000); });
+    await expect(Promise.race([bot.start(), forEver])).rejects.toThrow(/URL/i);
+    clearTimeout(waiting);
+    await reportUnhandledRejections();
+    expect(bot.isRunning).toBe(false);
+  });
 });

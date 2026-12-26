@@ -98,7 +98,8 @@ export async function runSocket(
 /** Connect again and again until `signal` fires. Resolves with the reason when that cannot help any more. */
 export async function keepConnected(connect: () => Promise<SocketEnd>, signal: AbortSignal): Promise<Error | undefined> {
   for (let attempt = 0; !signal.aborted; attempt++) {
-    const end = await connect();
+    // Such as an address that is none, or `ws` that is not installed: the next attempt would fail as well.
+    const end: SocketEnd = await connect().catch((fatal: Error) => ({ worked: false, fatal }));
     if (end.fatal) return end.fatal;
     if (end.worked) attempt = 0;
     await pause(backoff(attempt), signal);
