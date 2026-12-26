@@ -219,6 +219,10 @@ def _html_to_markdown(html: str, base_url: Optional[str] = None) -> tuple:
             "p", "div", "section", "article", "header", "footer", "main",
             "table", "tr", "blockquote", "ul", "ol",
         }
+        # Cells seen so far in the current <tr>, and where that row's output
+        # starts, so adjacent <td>/<th> can be separated.
+        _cells_in_row = 0
+        _row_start = 0
 
         def _newline(self, count: int = 1) -> None:
             self.parts.append("\n" * count)
@@ -276,6 +280,17 @@ def _html_to_markdown(html: str, base_url: Optional[str] = None) -> tuple:
                 self.parts.append("**")
             elif tag in ("em", "i"):
                 self.parts.append("*")
+            elif tag in ("td", "th"):
+                if self._cells_in_row:
+                    # Separate this cell from the previous one so "<td>Bob</td>
+                    # <td>3</td>" doesn't come out as "Bob3". Whitespace between
+                    # the cells is dropped so the row stays on one line.
+                    i = len(self.parts)
+                    while i > self._row_start and not self.parts[i - 1].strip():
+                        i -= 1
+                        self.parts[i] = ""
+                    self.parts.append(" | ")
+                self._cells_in_row += 1
             elif tag in self._BLOCK_TAGS:
                 # Inside a list item, block children (e.g. <p>) must not split the
                 # bullet from its text; keep them on the same line. Only insert a
@@ -286,6 +301,9 @@ def _html_to_markdown(html: str, base_url: Optional[str] = None) -> tuple:
                         self.parts.append(" ")
                 else:
                     self._newline(2)
+                if tag == "tr":
+                    self._cells_in_row = 0
+                    self._row_start = len(self.parts)
 
         def handle_endtag(self, tag):
             if tag in self._SKIP_TAGS and tag != "head":
