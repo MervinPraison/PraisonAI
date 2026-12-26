@@ -57,8 +57,6 @@ What changed in each release of the `praisonai` npm package.
   code `REFUSED`, as one that is not streamed.
 - When a provider's filter, or the model, refuses and leaves no text, `lastStopReason` is `content_filtered`
   instead of `error`, as in Python. The call still rejects with the code `REFUSED`.
-  enough, or the rest cannot be had, `lastStopReason` is `length_truncated` as before. With
-  `maxBudget`, the rest is asked for only when there is room for it.
 
 ### Behaviour changes in 1.15.0
 
@@ -66,10 +64,6 @@ What changed in each release of the `praisonai` npm package.
   each text before a tool call. Before, the first part came back as the answer. `maxTokens` limits
   each request, not the whole answer. For one request and the first part, use
   `outputContinuation: false`. An answer that has to fit a schema is never continued.
-- **An answer that the token limit cut off costs up to three more requests**, as in Python. Before,
-  the first part came back as the answer. `maxTokens` limits each request, not the whole
-  answer. For one request and the first part, use `outputContinuation: false`. An answer that has
-  to fit a schema is never continued.
 - **`agent.streamEvents()` with a schema as `output` sends a streaming request** to OpenAI and compatible servers,
   and gives `partial` events before `finish`. It asked for the whole answer before, and still does when the
   server cannot stream one or the stream breaks off. For one request without a stream, use `stream: false`.
