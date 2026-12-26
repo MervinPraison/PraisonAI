@@ -4,6 +4,7 @@
  * Provides file, search, and web scraping tools.
  */
 
+import { safeFetchText } from '../utils/url-safety';
 import { randomUUID } from '../utils/uuid';
 
 /**
@@ -164,20 +165,18 @@ export async function grepFiles(
 // ============================================================================
 
 /**
- * Fetch URL content
+ * Fetch URL content. Addresses inside your own machine or network are refused,
+ * also after a redirect, unless ALLOW_LOCAL_CRAWL=true. Works on Node only.
  */
 export async function fetchUrl(url: string, options?: { headers?: Record<string, string> }): Promise<ToolResult<string>> {
     try {
-        const response = await fetch(url, {
-            headers: options?.headers,
-        });
+        const { status, text } = await safeFetchText(String(url).trim(), { headers: options?.headers });
 
-        if (!response.ok) {
-            return { success: false, error: `HTTP ${response.status}` };
+        if (status < 200 || status >= 300) {
+            return { success: false, error: `HTTP ${status}` };
         }
 
-        const content = await response.text();
-        return { success: true, data: content };
+        return { success: true, data: text };
     } catch (error) {
         return { success: false, error: String(error) };
     }
@@ -201,7 +200,7 @@ export function htmlToText(html: string): string {
 }
 
 /**
- * Scrape webpage
+ * Scrape webpage. The same addresses are refused as in {@link fetchUrl}.
  */
 export async function scrapeUrl(url: string): Promise<ToolResult<{ title: string; text: string; links: string[] }>> {
     const result = await fetchUrl(url);
