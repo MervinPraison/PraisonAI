@@ -37,8 +37,8 @@ import os
 from praisonaiagents._logging import get_logger
 import time
 import asyncio
-from contextlib import closing, nullcontext
-from typing import List, Optional, Any, Dict, Literal
+from contextlib import contextmanager
+from typing import List, Optional, Any, Dict, Iterator, Literal
 from dataclasses import dataclass, field
 from enum import Enum
 
@@ -429,7 +429,20 @@ You are a professional research analyst. When conducting research:
         raise LLMError(
             message, agent_id=self.name, run_id=getattr(response, "id", None),
             model_name=getattr(response, "model", None) or self.model,
-        )
+        ) from None
+
+    @contextmanager
+    def _openai_stream(self, stream: Any) -> Iterator[Any]:
+        from openai import APIError
+
+        try:
+            yield stream
+        except APIError as exc:
+            # For a nested error payload the SDK raises before yielding the event.
+            self._raise_openai_failure("error", exc)
+        finally:
+            if hasattr(stream, "close"):
+                stream.close()
 
     def _parse_openai_response(self, response: Any) -> DeepResearchResponse:
         """Parse OpenAI Deep Research API response."""
@@ -471,8 +484,11 @@ You are a professional research analyst. When conducting research:
             elif item_type == "web_search_call":
                 action = getattr(item, 'action', {})
                 query = action.get("query") if isinstance(action, dict) else getattr(action, "query", None)
+                queries = action.get("queries") if isinstance(action, dict) else getattr(action, "queries", None)
                 status = getattr(item, 'status', 'unknown')
-                web_searches.append(WebSearchCall(query=query or "", status=status))
+                if not isinstance(queries, list) or not queries:
+                    queries = [query or ""]
+                web_searches.extend(WebSearchCall(query=q, status=status) for q in queries)
             
             elif item_type == "code_interpreter_call":
                 code_executions.append(CodeExecutionStep(
@@ -682,8 +698,8 @@ You are a professional research analyst. When conducting research:
             tools=tools if tools else None,
             stream=True
         )
-        with closing(stream) if hasattr(stream, "close") else nullcontext():
-            for event in stream:
+        with self._openai_stream(stream) as events:
+            for event in events:
                 # Older OpenAI clients wrap named SSE errors in event/data.
                 event_type = getattr(event, "type", None) or getattr(event, "event", None)
                 

@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from openai import APIError
 from openai.types.responses import (
     Response,
     ResponseError,
@@ -199,3 +200,30 @@ def test_completed_research_keeps_the_search_query(research_agent, action):
 
     assert result.report == "report"
     assert result.web_searches[0].query == "ice cores"
+
+
+@pytest.mark.parametrize("action", [
+    SimpleNamespace(query=None, queries=["ice cores", "glaciers"]),
+    {"queries": ["ice cores", "glaciers"]},
+])
+def test_research_keeps_each_executed_query(research_agent, action):
+    response = _make_reasoning_then_message_response("report")
+    response.output.insert(0, SimpleNamespace(type="web_search_call", status="completed", action=action))
+    research_agent.openai_client.responses.create.return_value = response
+
+    result = research_agent.research("question", stream=False)
+
+    assert [search.query for search in result.web_searches] == ["ice cores", "glaciers"]
+
+
+def test_sdk_error_during_iteration_does_not_log_provider_text(research_agent, caplog):
+    def stream():
+        yield SimpleNamespace(type="response.output_text.delta", delta="partial report")
+        raise APIError("private provider message", request=MagicMock(), body={"code": "server_error"})
+
+    research_agent.openai_client.responses.create.return_value = stream()
+    with pytest.raises(LLMError, match="server_error") as caught:
+        research_agent.research("question")
+
+    assert "private provider message" not in str(caught.value)
+    assert "private provider message" not in caplog.text
