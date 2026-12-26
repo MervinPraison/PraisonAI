@@ -71,7 +71,7 @@ class AutoAgents(AgentManager):
         allow_code_execution: bool = False,
         memory: bool = True,
         markdown: bool = True,
-        self_reflect: bool = False,
+        self_reflect: Optional[bool] = None,
         max_reflect: int = 3,
         min_reflect: int = 1,
         llm: Optional[str] = None,
@@ -87,7 +87,7 @@ class AutoAgents(AgentManager):
         response_template: Optional[str] = None,
         max_rpm: Optional[int] = None,
         max_execution_time: Optional[int] = None,
-        max_iter: int = 20,
+        max_iter: Optional[int] = None,
         reflect_llm: Optional[str] = None,
         base_url: Optional[str] = None,
         api_key: Optional[str] = None,
@@ -502,10 +502,31 @@ DO NOT use strings for tasks. Each task MUST be a complete object with all four 
         # This should never be reached due to the raise statements above
         raise RuntimeError(f"Failed to generate valid configuration after {max_retries} attempts")
 
-    def _legacy_reflection_config(self):
-        # Only an explicit opt-in should trigger extra model calls.
-        if self.self_reflect is not True:
+    def _member_execution(self):
+        if self._execution is not None:
+            return self._execution
+        overrides = {}
+        if self.max_iter is not None:
+            overrides["max_iter"] = self.max_iter
+        if self.max_rpm is not None:
+            overrides["max_rpm"] = self.max_rpm
+        if self.max_execution_time is not None:
+            overrides["max_execution_time"] = self.max_execution_time
+        if self.allow_code_execution or self.code_execution_mode != "safe":
+            overrides.update(code_execution=bool(self.allow_code_execution), code_mode=self.code_execution_mode)
+        if not overrides:
             return None
+
+        # Passing an explicit config bypasses Agent's file defaults, so overlay only supplied limits.
+        from ..config.feature_configs import ExecutionConfig
+        from ..config.loader import apply_config_defaults
+        defaults = apply_config_defaults("execution", None, dict) or {}
+        return ExecutionConfig(**{**defaults, **overrides})
+
+    def _legacy_reflection_config(self):
+        # Omission lets Agent read project defaults. Only True explicitly opts into extra calls.
+        if self.self_reflect is not True:
+            return None if self.self_reflect is None else False
         from ..config.feature_configs import ReflectionConfig
         return ReflectionConfig(
             min_iterations=self.min_reflect,
@@ -527,18 +548,6 @@ DO NOT use strings for tasks. Each task MUST be a complete object with all four 
             # Use consolidated knowledge if provided, else fall back to legacy knowledge_sources
             effective_knowledge = self._knowledge if self._knowledge is not None else self.knowledge_sources
             
-            # Keep legacy execution settings local to each generated member.
-            _effective_execution = self._execution
-            if _effective_execution is None:
-                from ..config.feature_configs import ExecutionConfig
-                _effective_execution = ExecutionConfig(
-                    max_iter=self.max_iter,
-                    max_rpm=self.max_rpm,
-                    max_execution_time=self.max_execution_time,
-                    code_execution=bool(self.allow_code_execution),
-                    code_mode=self.code_execution_mode,
-                )
-            
             agent = Agent(
                 name=agent_config.name,
                 role=agent_config.role,
@@ -554,7 +563,7 @@ DO NOT use strings for tasks. Each task MUST be a complete object with all four 
                 reflection=self._reflection if self._reflection is not None else self._legacy_reflection_config(),
                 caching=self._caching,  # Overrides cache
                 knowledge=effective_knowledge,  # Overrides knowledge_sources/embedder_config
-                execution=_effective_execution,
+                execution=self._member_execution(),
                 guardrails=self._guardrails,
                 web=self._web,
                 hooks=self._hooks,

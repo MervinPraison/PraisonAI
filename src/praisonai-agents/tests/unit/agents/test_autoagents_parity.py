@@ -139,6 +139,27 @@ class TestAutoAgentsAgentCreation:
             assert agent._rate_limiter.requests_per_minute == 5
             assert agent._ensure_loop_guard().config.max_time_per_turn == 9
 
+    @pytest.mark.parametrize("options, expected", [
+        ({}, (3, 5, 9, True)),
+        ({"self_reflect": False}, (3, 5, 9, False)),
+        ({"max_iter": 20}, (20, 5, 9, True)),
+        ({"max_execution_time": 0}, (3, 5, 0, True)),
+        ({"execution": False, "reflection": False}, (20, None, None, False)),
+    ])
+    def test_member_file_defaults(self, build, tmp_path, options, expected):
+        from praisonaiagents.config.loader import clear_config_cache
+
+        (tmp_path / "praisonai.toml").write_text(
+            "[defaults.execution]\nenabled = true\nmax_iter = 3\nmax_rpm = 5\nmax_execution_time = 9\n"
+            "[defaults.reflection]\nenabled = true\n"
+        )
+        clear_config_cache()
+        try:
+            agent = build(**options).agents[0]
+            assert (agent.max_iter, agent.max_rpm, agent.max_execution_time, agent.self_reflect) == expected
+        finally:
+            clear_config_cache()
+
     def test_defaults_are_unchanged(self, build):
         agent = build().agents[0]
         assert (agent.max_iter, agent.max_rpm, agent.max_execution_time) == (20, None, None)
