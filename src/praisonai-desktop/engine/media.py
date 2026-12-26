@@ -32,6 +32,10 @@ YIR_IMAGE_MODELS = ("yir/google/nano-banana-2", "yir/openai/gpt-image-2")
 # Yir image models take an aspect ratio rather than exact pixels.
 YIR_ASPECT_RATIOS = {"1024x1024": "1:1", "1792x1024": "16:9", "1024x1792": "9:16"}
 
+# Vertex AI needs both: the credentials that sign in to Google, and a project.
+VERTEX_ENV = ("GOOGLE_APPLICATION_CREDENTIALS", "VERTEXAI_PROJECT")
+REPLICATE_ENV = ("REPLICATE_API_TOKEN", "REPLICATE_API_KEY")
+
 # Video model catalog. Each entry declares the env key that unlocks it, so the
 # desktop can show a model picker instead of the old hardcoded Replicate path.
 # Replicate stays a preset (not the sole path); SDK providers route through
@@ -41,25 +45,19 @@ VIDEO_MODELS = [
         "id": "replicate/minimax/video-01",
         "display_name": "MiniMax video-01 (Replicate)",
         "provider": "replicate",
-        "env": ("REPLICATE_API_TOKEN", "REPLICATE_API_KEY"),
+        "env": REPLICATE_ENV,
     },
     {
-        "id": "openai/sora-2",
-        "display_name": "OpenAI Sora 2",
-        "provider": "openai",
-        "env": ("OPENAI_API_KEY",),
+        "id": "vertex_ai/veo-3.1-fast-generate-001",
+        "display_name": "Google Veo 3.1 Fast (Vertex AI)",
+        "provider": "vertex_ai",
+        "env": VERTEX_ENV,
     },
     {
-        "id": "gemini/veo-3.1-lite-generate-preview",
-        "display_name": "Google Veo 3.1 Lite",
-        "provider": "gemini",
-        "env": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
-    },
-    {
-        "id": "gemini/veo-3.1-generate-preview",
-        "display_name": "Google Veo 3.1",
-        "provider": "gemini",
-        "env": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+        "id": "vertex_ai/veo-3.1-generate-001",
+        "display_name": "Google Veo 3.1 (Vertex AI)",
+        "provider": "vertex_ai",
+        "env": VERTEX_ENV,
     },
     {
         "id": "yir/bytedance/seedance-2.0-mini",
@@ -85,35 +83,34 @@ class MediaSupervisor:
 
     def list_video_models(self) -> list[dict]:
         """Catalog of video models with `configured` set from available env keys."""
-        import os
-
         models = []
         for m in VIDEO_MODELS:
+            if m["provider"] == "yir":
+                configured = bool(self._yir_key())
+            elif m["provider"] == "vertex_ai":
+                configured = all(map(_first_key, m["env"]))
+            else:
+                configured = bool(_first_key(*m["env"]))
             models.append(
                 {
                     "id": m["id"],
                     "display_name": m["display_name"],
                     "provider": m["provider"],
-                    "configured": (
-                        bool(self._yir_key()) if m["provider"] == "yir"
-                        else any(os.environ.get(k) for k in m["env"])
-                    ),
+                    "configured": configured,
                 }
             )
         return models
 
     def capabilities(self) -> dict:
-        import os
-
         return {
             "image": True,
             "image_models": ["gpt-image-2.5-flare", MINIMAX_IMAGE_MODEL, *MINIMAX_H3_IMAGE_MODELS, *YIR_IMAGE_MODELS],
-            "video": bool(os.environ.get("REPLICATE_API_TOKEN") or os.environ.get("REPLICATE_API_KEY")),
+            "video": bool(_first_key(*REPLICATE_ENV)),
             "video_models": self.list_video_models(),
             "video_hint": (
                 "Set a provider key in ~/.praisonai/.env for video generation "
-                "(REPLICATE_API_TOKEN for MiniMax, OPENAI_API_KEY for Sora, "
-                "GEMINI_API_KEY for Veo, YIR_API_KEY for Seedance)."
+                "(REPLICATE_API_TOKEN for MiniMax, GOOGLE_APPLICATION_CREDENTIALS and "
+                "VERTEXAI_PROJECT for Veo, YIR_API_KEY for Seedance)."
             ),
         }
 
@@ -413,8 +410,8 @@ class MediaSupervisor:
         return self._generate_video_sdk(prompt, model=model)
 
     def _generate_video_sdk(self, prompt: str, *, model: str) -> dict:
-        """Route SDK-capable providers (Sora, Veo) through VideoAgent so the
-        engine never reimplements provider HTTP."""
+        """Route SDK-capable providers (Veo on Vertex AI) through VideoAgent so
+        the engine never reimplements provider HTTP."""
         try:
             from praisonaiagents import VideoAgent
         except ImportError as exc:
@@ -425,24 +422,24 @@ class MediaSupervisor:
 
         file_id = f"vid_{int(time.time())}_{uuid.uuid4().hex[:8]}"
         local_path = self.out / "videos" / f"{file_id}.mp4"
+        sign_in = vertex_sign_in()
         try:
             agent = VideoAgent(llm=model, verbose=False)
-            # On success start() returns the video bytes and writes `output`.
-            # On a failed/incomplete generation it returns the status object
-            # WITHOUT writing the file, so we must inspect the result and the
-            # file before reporting success — otherwise a failed job would show
-            # a "saved" notification pointing at a nonexistent path.
-            result = agent.start(prompt, wait=True, output=str(local_path))
+            # Not start(): it polls and downloads without these options, and a
+            # job can only be read with the sign-in that created it.
+            video_id = agent.generate(prompt, **sign_in).id
+            status = agent.wait_for_completion(video_id, **sign_in).status
+            clip = agent.content(video_id, **sign_in) if status == "completed" else b""
         except Exception as exc:  # noqa: BLE001
             raise RuntimeError(str(exc)) from exc
 
-        if not isinstance(result, (bytes, bytearray)):
-            status = getattr(result, "status", "failed")
+        if status != "completed":
             raise RuntimeError(
                 f"Video generation did not complete (status: {status})"
             )
-        if not local_path.is_file() or local_path.stat().st_size == 0:
-            raise RuntimeError("Video generation reported success but wrote no file")
+        if not clip:
+            raise RuntimeError("Video generation reported success but sent no file")
+        local_path.write_bytes(clip)
 
         # SDK providers return no hosted URL, so the file is the only artifact.
         # Mirror generate_image()'s data_url so the Video tab can preview it in
@@ -451,7 +448,7 @@ class MediaSupervisor:
         # base64 pattern keeps this lightweight: no new route or job store.
         data_url = (
             "data:video/mp4;base64,"
-            + base64.b64encode(local_path.read_bytes()).decode()
+            + base64.b64encode(clip).decode()
         )
 
         return {
@@ -474,9 +471,7 @@ class MediaSupervisor:
                 "model": model, "prompt": prompt, "provider_job_id": job_id}
 
     def _generate_video_replicate(self, prompt: str) -> dict:
-        import os
-
-        token = os.environ.get("REPLICATE_API_TOKEN") or os.environ.get("REPLICATE_API_KEY")
+        token = _first_key(*REPLICATE_ENV)
         if not token:
             raise ValueError(
                 "Video generation needs REPLICATE_API_TOKEN in ~/.praisonai/.env"
@@ -549,6 +544,24 @@ def _dotenv_key(name: str) -> str:
         if sep and k.strip() == name:
             key = value.strip().strip('"').strip("'")
     return key
+
+
+def _first_key(*names: str) -> str:
+    """The first of these keys set in ~/.praisonai/.env, else in the engine
+    environment. The file wins, as it does in bots.load_dotenv_file()."""
+    for read in (_dotenv_key, os.environ.get):
+        for name in names:
+            if value := read(name):
+                return value
+    return ""
+
+
+def vertex_sign_in() -> dict[str, str]:
+    """Vertex AI's variables as LiteLLM's request options, for every call of a
+    job. The process environment would be shared by all running jobs."""
+    credentials, project = map(_first_key, VERTEX_ENV)
+    options = {"vertex_credentials": credentials, "vertex_project": project}
+    return {name: value for name, value in options.items() if value}
 
 
 def _yir_call(

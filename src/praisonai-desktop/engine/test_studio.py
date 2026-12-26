@@ -7,6 +7,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -27,6 +28,9 @@ class BuildImageKwargsTests(unittest.TestCase):
         video_ids = [m["id"] for m in studio.DEFAULT_MODELS]
         self.assertNotIn("openai/sora-2", video_ids)
         self.assertNotIn("openai/sora-2-pro", video_ids)
+        hinted = [m for h in studio.credential_hints().values() for m in h["models"]]
+        for model_id in video_ids + hinted:
+            self.assertFalse(model_id.startswith("gemini/veo-"), model_id)
         openai_hint_models = studio.credential_hints()["openai"]["models"]
         self.assertNotIn("openai/dall-e-3", openai_hint_models)
         self.assertNotIn("openai/sora-2", openai_hint_models)
@@ -34,6 +38,39 @@ class BuildImageKwargsTests(unittest.TestCase):
         # Explicit dall-e-3 backward-compat kwarg mapping remains intact
         kw = studio.build_image_kwargs("openai/dall-e-3", quality="high")
         self.assertEqual(kw["quality"], "hd")
+
+
+class VertexSetupTests(unittest.TestCase):
+    def test_vertex_video_uses_praison_env(self):
+        seen = []
+
+        def call(answer):
+            def run(**params):
+                seen.append([params.get("vertex_credentials"), params.get("vertex_project")])
+                return answer
+            return run
+
+        videos = SimpleNamespace(
+            video_generation=call({"id": "video_1"}),
+            video_status=call({"status": "completed"}),
+            video_content=call(b"mp4"),
+        )
+        fakes = {"litellm": SimpleNamespace(videos=videos), "litellm.videos": videos}
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".praisonai" / ".env"
+            env_file.parent.mkdir()
+            env_file.write_text(
+                "GOOGLE_APPLICATION_CREDENTIALS=/keys/google.json\nVERTEXAI_PROJECT=demo\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(sys.modules, fakes), \
+                    mock.patch.dict(os.environ, {}, clear=True), \
+                    mock.patch("pathlib.Path.home", return_value=Path(tmp)):
+                clip = studio._generate_video_litellm(
+                    "vertex_ai/veo-3.1-generate-001", "a cat", "8"
+                )
+        self.assertEqual(clip, b"mp4")
+        self.assertEqual(seen, [["/keys/google.json", "demo"]] * 3)
 
 
 class StudioProjectTests(unittest.TestCase):

@@ -222,16 +222,15 @@ maps the picker size to an aspect ratio, and the engine waits for the result.
 ## Video generation
 
 The **Video** tab has a model picker. MiniMax video-01 (Replicate) is a preset,
-not the only option — SDK-capable providers (OpenAI Sora, Google Veo 3.1) are
-selectable once their key is set. Add the relevant key to the `.env` file inside
-the data folder above:
+not the only option — SDK-capable providers (Google Veo 3.1 on Vertex AI) are
+selectable once their key is set. Set the relevant key in the engine environment
+or in `~/.praisonai/.env`:
 
 | Key | Unlocks |
 |---|---|
 | `REPLICATE_API_TOKEN` | MiniMax video-01 |
-| `OPENAI_API_KEY` | Sora 2 |
-| `GEMINI_API_KEY` / `GOOGLE_API_KEY` | Veo 3.1 |
-| `YIR_API_KEY` | Seedance 2.0 Mini through Yir. Set it in the engine environment or `~/.praisonai/.env`. |
+| `GOOGLE_APPLICATION_CREDENTIALS` (path of a Google credentials file) and `VERTEXAI_PROJECT` | Veo 3.1 on Vertex AI, in Creative Studio too. Both are needed. |
+| `YIR_API_KEY` | Seedance 2.0 Mini through Yir |
 
 Models without a configured key appear disabled in the dropdown.
 
