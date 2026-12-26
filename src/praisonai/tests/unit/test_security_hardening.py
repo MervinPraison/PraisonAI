@@ -146,6 +146,20 @@ def mcp_handler():
         "node --eval 'console.log(1)'",
         "deno eval 'Deno.exit(0)'",
         "bun -e 'console.log(1)'",
+        # The interpreter's own options come first.
+        "python -W ignore -c 'print(1)'",
+        "python3 -u -c 'print(1)'",
+        "node -r dotenv -p 1",
+        "deno run server.ts --eval 1",
+        "bun run server.ts --eval 1",
+        # "-m" and "--" are the value of -X or -W here, not the end of the options.
+        "python -X -m -c 'print(1)'",
+        "python3 -W -- -c 'print(1)'",
+        # "inspect" is a subcommand of node, not the program.
+        "node inspect -e 1",
+        "node -- inspect -e 1",
+        # Unclear whether server.js is the value of the option before it.
+        "node --enable-source-maps server.js -p 3000",
     ],
 )
 def test_parse_mcp_command_blocks_injection(mcp_handler, command):
@@ -160,6 +174,14 @@ def test_parse_mcp_command_blocks_injection(mcp_handler, command):
         "uvx mcp-server-fetch",
         "python -m mcp_server_fetch",
         "node /opt/mcp/server.js",
+        # Options after the program belong to the server.
+        "python server.py -c conf.yaml",
+        "python -m pkg.server -c conf.yaml",
+        "python3 -u -m pkg.server -c conf.yaml",
+        "python -- server.py -c conf.yaml",
+        "node server.js -p 3000",
+        "node -r dotenv server.js -p 3000",
+        "node --enable-source-maps -- server.js -p 3000",
     ],
 )
 def test_parse_mcp_command_accepts_legitimate(mcp_handler, command):
@@ -167,3 +189,25 @@ def test_parse_mcp_command_accepts_legitimate(mcp_handler, command):
     assert cmd
     assert isinstance(args, list)
     assert isinstance(env, dict)
+
+
+@pytest.mark.parametrize(
+    "args,accepted",
+    [
+        (["server.py", "-c", "conf.yaml"], True),
+        (["-u", "-c", "print(1)"], False),
+    ],
+)
+def test_create_mcp_from_server_reads_interpreter_options(mcp_handler, args, accepted):
+    """Servers in the config get the same answer as the --mcp option."""
+    from unittest.mock import patch
+
+    mcp_handler.check_dependencies = lambda: (True, "")
+    with patch("praisonaiagents.mcp.loader.build_mcp") as build_mcp:
+        result = mcp_handler.create_mcp_from_server({"command": "python", "args": args})
+    if accepted:
+        assert result is build_mcp.return_value
+        assert build_mcp.call_args.args[0]["args"] == args
+    else:
+        assert result is None
+        build_mcp.assert_not_called()
