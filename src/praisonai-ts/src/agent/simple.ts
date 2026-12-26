@@ -115,7 +115,7 @@ import {
   resolveAutonomy,
   type AutonomyConfig,
 } from './features/autonomy';
-import { resolveBudget, type AgentBudget, type AgentCostSummary, type AgentUsageDetails } from './features/budget';
+import { ensureSharedBudget, noteUncounted, resolveBudget, type AgentBudget, type AgentCostSummary, type AgentUsageDetails } from './features/budget';
 // Type-only: the learn stores import fs/os/path at their top level, and a
 // value import would put them on this file's graph, which the webview gate
 // rejects. The manager is constructed on first use instead.
@@ -923,6 +923,8 @@ export class Agent {
       // Each turn reads the finish reason of its own calls (`lastStopReason`).
       onFinish: () => {},
       onUsage: (usage) => budget.add(modelId, usage),
+      beforeRequest: ensureSharedBudget,
+      onUncounted: noteUncounted,
       warnUncounted: budget.capped,
     });
     // Usage arrives through onUsage; the proxy only refuses and settles.

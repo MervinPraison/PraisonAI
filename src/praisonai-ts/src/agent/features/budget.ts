@@ -94,6 +94,29 @@ export function onModelUsage(listener: UsageListener): void {
   usageListener = listener;
 }
 
+/** What watches the model calls of all agents, for a limit that several of them share (`team-budget.ts`). */
+export interface CallWatcher {
+  /** Before a request is sent. Throws to refuse it. */
+  beforeCall(): void;
+  /** After a call. No tokens: its provider did not report them. `model` may also name what else answered. */
+  afterCall(model: string, tokensIn: number, tokensOut: number, cost: number): void;
+}
+let watcher: CallWatcher | undefined;
+
+export function watchModelCalls(one: CallWatcher): void {
+  watcher = one;
+}
+
+/** Refuses a model call once a limit that this agent shares with others is spent. */
+export function ensureSharedBudget(): void {
+  watcher?.beforeCall();
+}
+
+/** `model` has answered, and nobody knows with how many tokens. */
+export function noteUncounted(model: string): void {
+  watcher?.afterCall(model, 0, 0, 0);
+}
+
 /**
  * `input` as it is billed: what came from the provider's cache costs a tenth (a quarter with
  * GPT-4.1, half with older OpenAI models), and what Claude or a newer GPT put there a quarter more. Checked 25 December 2026.
@@ -143,8 +166,9 @@ export class AgentBudget {
     };
   }
 
-  /** Refuse a new model call once a `'stop'` budget is spent. */
+  /** Refuse a new model call once a `'stop'` budget is spent, this agent's own or its team's. */
   ensureAvailable(): void {
+    ensureSharedBudget();
     if (this.onExceeded === 'stop' && this.totalCost >= this.maxBudget) {
       throw new BudgetExceededError(this.agentName, this.totalCost, this.maxBudget);
     }
@@ -173,7 +197,10 @@ export class AgentBudget {
   add(model: string, usage: unknown): void {
     const input = tokens(usage, 'promptTokens', 'prompt_tokens', 'inputTokens', 'input_tokens');
     const output = tokens(usage, 'completionTokens', 'completion_tokens', 'outputTokens', 'output_tokens');
-    if (input === 0 && output === 0) return;
+    if (input === 0 && output === 0) {
+      if (usage) noteUncounted(model);
+      return;
+    }
     this.onUsage?.(model, input, output);
     this.tokensIn += input;
     this.tokensOut += output;
@@ -181,6 +208,7 @@ export class AgentBudget {
     const cost = priceOf(model, billedInput(model, input, usage), output);
     this.totalCost += cost;
     usageListener?.(this, input, output, cost);
+    watcher?.afterCall(model, input, output, cost);
     const total = ((this.models ??= {})[model] ??= { inputTokens: 0, outputTokens: 0, calls: 0 });
     total.inputTokens += input;
     total.outputTokens += output;
@@ -224,7 +252,11 @@ export class AgentBudget {
           if (prop === 'streamText' && result && typeof result[Symbol.asyncIterator] === 'function') {
             return this.meterStream(result, model);
           }
-          if (readUsage) this.add(model, (result as { usage?: unknown } | null)?.usage);
+          if (readUsage) {
+            const usage = (result as { usage?: unknown } | null)?.usage;
+            if (usage) this.add(model, usage);
+            else noteUncounted(model);
+          }
           this.settle(answerText(result));
           return result;
         };
@@ -245,6 +277,7 @@ export class AgentBudget {
     } finally {
       this.add(model, usage);
     }
+    if (!usage) noteUncounted(model);
     this.settle(text);
   }
 }

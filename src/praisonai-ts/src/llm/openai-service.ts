@@ -137,6 +137,10 @@ export interface OpenAIServiceOptions {
      * ask for usage (`stream_options.include_usage`).
      */
     onUsage?: (usage: unknown) => void;
+    /** Called before each request is made. What it throws refuses the request. */
+    beforeRequest?: () => void;
+    /** Called after an answer for which the server did not report its tokens. */
+    onUncounted?: (model: string) => void;
     /** Warn when a server cannot count its streamed answers, as a spending cap then misses them. */
     warnUncounted?: boolean;
     /**
@@ -371,6 +375,7 @@ export class OpenAIService {
      */
     private async request<T>(call: ChatCall, failed: string, read: (answer: LLMResponse) => T): Promise<T> {
         const streaming = Boolean(call.onToken);
+        this.options.beforeRequest?.();
         try {
             // Before the first await: after it, the stack no longer leads to the code that asked, which a blocked request names.
             checkModelRequest(this.model);
@@ -378,6 +383,7 @@ export class OpenAIService {
                 ? Logger.debug('Starting chat stream...', { model: this.model, messageCount: call.messages.length })
                 : Logger.startSpinner(call.onePrompt ? 'Generating text with OpenAI...' : 'Generating chat response...'));
             const answer = await this.ask(call);
+            if (!answer.usage) this.options.onUncounted?.(this.model);
             const result = read(answer);
             if (!streaming) await Logger.stopSpinner(true);
             if (answer.tool_calls) await Logger.debug('Tool calls detected', { tool_calls: answer.tool_calls });

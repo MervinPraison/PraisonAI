@@ -2,6 +2,17 @@
 
 What changed in each release of the `praisonai` npm package.
 
+## 1.15.0 (unreleased)
+
+- `new AgentTeam({ agents, tasks, execution: { maxBudget: 0.5 } })` stops the whole team at half a
+  dollar and keeps what was finished; until now the setting was ignored. All model calls of the run
+  count together, also those of the manager, the planner, guardrail judges, handoffs and teams inside
+  the team. `onBudgetExceeded` is `'stop'` (default), `'warn'` or a function, and `result.usage` says
+  what the run cost. A run that goes on from a checkpoint goes on counting. Fields of `execution` that
+  nothing reads are named in a warning.
+- With `maxBudget`, a blocking guardrail that cannot be judged because the budget is spent ends the run
+  with the `BudgetExceededError`, no longer with a rejected answer.
+
 ## 1.14.0 (December 2026)
 
 One loop runs every agent, and an answer can be a checked, typed value. Read

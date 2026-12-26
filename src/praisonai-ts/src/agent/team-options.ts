@@ -10,7 +10,8 @@
  */
 
 import { ContextManager, type ContextManagerConfig } from '../context/manager';
-import { notYetHonoured } from '../utils/parity-notice';
+import { notYetHonoured, warnUnknownFields } from '../utils/parity-notice';
+import { resolveBudget, type BudgetExceededAction } from './features/budget';
 import type { Task } from './types';
 
 /** Lifecycle status of a task inside a team run (Python parity: Task.status). */
@@ -44,7 +45,27 @@ export interface TeamExecutionSettings {
   maxIter: number;
   /** Maximum attempts per task before it is left failed. */
   maxRetries: number;
+  /**
+   * What one run of the team may cost, in USD. Counted together: every model call that an agent makes for the run,
+   * also the manager, the planner, a judge of a guardrail, agents that a task is handed to, and teams inside this one.
+   *
+   * With `'stop'` the call that crosses the limit is paid for, so its answer counts; the next request is not sent, its
+   * task has failed, and the run ends with a `BudgetExceededError`. Tasks that run at the same time may each finish the
+   * request they have begun. What was finished is kept: see `returnResult` of {@link AgentTeam.start}. `usage` of the
+   * result says what the run cost. A run that goes on from `restoreSessionState()` goes on counting where it stopped.
+   *
+   * A model that is not in the price list counts at the `default` price of `MODEL_PRICING`. A call for which the
+   * provider reports no tokens cannot be counted. Both are said once. Default: no limit; 0 is none either.
+   */
+  maxBudget?: number;
+  /**
+   * What happens at `maxBudget`: `'stop'`, `'warn'` (logs after every call at or over it) or a function, which is given
+   * `(cost, maxBudget)` after every such call; what it throws is logged. Default: `'stop'`.
+   */
+  onBudgetExceeded?: BudgetExceededAction;
 }
+
+const EXECUTION_FIELDS = ['maxIter', 'maxRetries', 'maxBudget', 'onBudgetExceeded'];
 
 /** Python parity: MULTI_AGENT_EXECUTION_PRESETS. */
 export const MULTI_AGENT_EXECUTION_PRESETS: Readonly<Record<string, TeamExecutionSettings>> = {
@@ -71,7 +92,7 @@ function numberField(source: Record<string, unknown>, ...names: string[]): numbe
 }
 
 /**
- * Resolve `execution` into iteration and retry limits.
+ * Resolve `execution` into iteration, retry and cost limits.
  *
  * Python parity: the `MULTI_AGENT_EXECUTION_PRESETS` table, `[preset, overrides]`
  * merging, and a `max_retries` that is used as given (0 still means one try).
@@ -94,6 +115,11 @@ export function resolveTeamExecution(value: unknown): TeamExecutionSettings {
     const maxRetries = numberField(overrides, 'maxRetries', 'max_retries');
     if (maxIter !== undefined) resolved.maxIter = maxIter;
     if (maxRetries !== undefined) resolved.maxRetries = maxRetries;
+    const maxBudget = (overrides.maxBudget ?? overrides.max_budget) as number | undefined;
+    const onBudgetExceeded = (overrides.onBudgetExceeded ?? overrides.on_budget_exceeded ?? 'stop') as BudgetExceededAction;
+    // It checks both, as for an agent.
+    if (resolveBudget('AgentTeam', maxBudget, onBudgetExceeded).capped) Object.assign(resolved, { maxBudget, onBudgetExceeded });
+    warnUnknownFields('AgentTeam.execution', overrides, EXECUTION_FIELDS);
   };
 
   if (typeof value === 'string') {

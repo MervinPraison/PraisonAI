@@ -134,6 +134,8 @@ JSON response:`;
 
       return parsed;
     } catch (error: any) {
+      // No verdict, and there will be none: a spent budget ends the run, not only this answer.
+      if (error?.name === 'BudgetExceededError' && this.config.onError !== 'warn') throw error;
       return this.undecided(`Guardrail check could not be completed: ${error?.message ?? error}`);
     }
   }
