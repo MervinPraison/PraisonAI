@@ -721,11 +721,11 @@ type ToolFn = (...args: any[]) => any;
 
 const PATTERN_KEYS = ['route', 'parallel', 'loop', 'repeat', 'include', 'if'] as const;
 
-/** Keys that Python reads and this parser does not, by where they stand. */
+/** Keys that this parser does not read, but Python does or `new AgentTeam()`, by where they stand. */
 const UNSUPPORTED = {
-  workflow: ['manager_llm', 'approve', 'tools_run_on', 'run_on', 'context', 'mcp_servers', 'mcp'],
-  settings: ['planning', 'planning_llm', 'reasoning', 'memory_config', 'output'],
-  step: ['context', 'output_pydantic', 'guardrail', 'callback', 'async_execution'],
+  workflow: ['manager_llm', 'approve', 'tools_run_on', 'run_on', 'context', 'mcp_servers', 'mcp', 'durable'],
+  settings: ['planning', 'planning_llm', 'reasoning', 'memory_config', 'output', 'durable'],
+  step: ['context', 'output_pydantic', 'guardrail', 'callback', 'async_execution', 'durable'],
 } as const;
 
 /** The keys of an agent that do something. */
