@@ -282,6 +282,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         )
         self._debouncer = InboundDebouncer(debounce_ms=self.config.debounce_ms)
         self._arrivals = itertools.count()  # Order in which messages came in
+        self._held_ids: Dict[str, None] = {}  # Latest messages that entered a burst
 
         # Web mode adapter (lazy initialized)
         self._web_adapter: Any = None
@@ -941,6 +942,17 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
 
         # Route to agent
         if self._agent and (content or attachments):
+            hold = self.config.debounce_ms > 0 and should_debounce_inbound(
+                content, has_media=bool(attachments) or msg_type != "text"
+            )
+            if hold and msg_id:
+                # A turn records only the id of its burst's last message, so a
+                # redelivered one would run again, or take a new text down with it.
+                if msg_id in self._held_ids:
+                    return
+                self._held_ids[msg_id] = None
+                if len(self._held_ids) > 1024:
+                    del self._held_ids[next(iter(self._held_ids))]
             # Ack reaction - show processing indicator
             # (scope-gated: quiet on ambient group chatter)
             ack_ctx = None
@@ -961,9 +973,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
             try:
                 # Quoted before a burst is merged, so each message keeps its referent.
                 prompt = self._with_quote(bot_message, content)
-                if should_debounce_inbound(
-                    content, has_media=bool(attachments) or msg_type != "text"
-                ):
+                if hold:
                     batch = await self._debouncer.debounce(
                         (sender_id,), prompt, item=(arrival, prompt)
                     )

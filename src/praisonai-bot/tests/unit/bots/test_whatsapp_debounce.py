@@ -72,6 +72,31 @@ def test_two_quick_texts_give_one_turn(deliver):
 
 
 @both_deliveries
+def test_a_redelivered_message_neither_runs_again_nor_hides_a_new_one(deliver):
+    from praisonai_bot.bots._session import build_session_manager
+
+    class Agent:
+        prompts, chat_history, tools = [], [], []
+
+        def chat(self, prompt, **kwargs):
+            self.prompts.append(prompt)
+            return "answer"
+
+    bot = _bot(debounce_ms=50)  # skip_waits does not pass over a wait beside a real turn
+    bot._agent = Agent()
+    bot._session_mgr = build_session_manager(bot.config, platform="whatsapp")
+
+    async def run():
+        await deliver(bot, _text("one"), _text("two"), _text("one"))
+        await deliver(bot, _text("one"))
+        await deliver(bot, _text("three"), _text("two"))
+
+    asyncio.run(run())
+    assert Agent.prompts == ["one\ntwo", "three"]
+    assert bot.send_message.await_count == 2
+
+
+@both_deliveries
 def test_without_debounce_each_message_is_a_turn(deliver):
     bot = _bot(debounce_ms=0)
     asyncio.run(deliver(bot, _text("hello"), _text("world")))
