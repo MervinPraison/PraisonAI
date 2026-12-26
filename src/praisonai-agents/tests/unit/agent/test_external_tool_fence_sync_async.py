@@ -280,6 +280,9 @@ def test_error_of_a_repaired_tool_name_is_fenced_in_async(monkeypatch):
 @pytest.mark.parametrize("mode", ["chat", "achat"])
 def test_result_steps_of_a_repaired_tool_name_go_by_the_tool_that_ran(monkeypatch, mode, form):
     from praisonaiagents import tool
+    from praisonaiagents.tools import registry
+    # ``@tool`` registers globally: keep this ``web_search`` out of the other tests.
+    monkeypatch.setattr(registry, "_global_registry", registry.ToolRegistry())
     seen = []
 
     @tool(output_guardrails=[lambda result: seen.append(result) or (True, result)],

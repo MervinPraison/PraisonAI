@@ -8653,8 +8653,9 @@ class WebSocketGateway:
         token-bucket rate limiting, LRU idempotency dedup, and self-healing
         dead-target suppression.
 
-        Built lazily so it always reflects the current ``_channel_bots`` and so
-        the import cost is only paid when a scheduled/hook delivery occurs.
+        Built on first use: by the first channel with a session, whose turns send
+        through it (#8562), or by a scheduled/hook delivery. It always reflects
+        the current ``_channel_bots``.
         Returns ``None`` (callers fall back to a bare send) only if the router
         cannot be imported, preserving delivery even without the bots package.
         """
@@ -8711,6 +8712,8 @@ class WebSocketGateway:
             undelivered_template=undelivered_template,
             notifications=getattr(self.config, "notifications", None),
         )
+        # The turns of ``gateway.yaml`` channels act only on chats it knows.
+        self._delivery_router.attest_actions = True
         return self._delivery_router
 
     @property
@@ -12076,6 +12079,7 @@ class WebSocketGateway:
                 # channel bot so inbound runs are admitted through the global
                 # concurrency ceiling / fair queue. No-op when not configured.
                 self._stamp_admission_gate(bot)
+                self._stamp_delivery_router(bot)
                 # Issue #3020: stamp the shared cross-platform identity resolver
                 # so this channel keys sessions by canonical identity (unified
                 # user) instead of a per-platform key. No-op when unconfigured.
@@ -12265,6 +12269,24 @@ class WebSocketGateway:
             sess._admission_gate = gate
         elif hasattr(bot, "_admission_gate"):
             bot._admission_gate = gate
+
+    def _stamp_delivery_router(self, bot: Any) -> None:
+        """Give a channel bot the gateway's delivery router (Issue #8562).
+
+        Its turns then have an outbound messenger, as with ``BotOS``: without one
+        ``send_message`` answers "No active gateway" and a background job cannot
+        reach the chat. Called wherever ``_stamp_admission_gate`` is.
+        """
+        sess = self._channel_session(bot)
+        if sess is None or not hasattr(sess, "_delivery_router"):
+            return
+        try:
+            router = self.delivery_router
+        except Exception as e:  # the channel still answers without it
+            logger.warning("Channel turns cannot send messages of their own: %s", e)
+            return
+        if router is not None:
+            sess._delivery_router = router
 
     @staticmethod
     def _replay_inbound_journal(bot: Any) -> None:
@@ -13705,6 +13727,10 @@ class WebSocketGateway:
                 logger.info(f"Stopped bot '{name}'")
             except Exception as e:
                 logger.error(f"Error stopping bot '{name}': {e}")
+            # As in ``_restart_channel``: no job starts a turn in this session now.
+            old_session = self._channel_session(bot)
+            if hasattr(old_session, "_delivery_router"):
+                old_session._delivery_router = None
 
         # Clean up supervisor state for all channels
         for name in list(self._channel_bots.keys()):
@@ -14089,6 +14115,12 @@ class WebSocketGateway:
             except Exception as e:
                 logger.error(f"Error stopping bot '{channel_name}': {e}")
             
+            # A job launched before the restart must not start a turn in the old
+            # session (#8562): its history, agent and access rules are outdated.
+            old_session = self._channel_session(bot)
+            if hasattr(old_session, "_delivery_router"):
+                old_session._delivery_router = None
+
             # Remove from tracking
             del self._channel_bots[channel_name]
             # Issue #5146: drop any shared-listener webhook mount so a reloaded
@@ -14245,6 +14277,7 @@ class WebSocketGateway:
             # Issue #2454: stamp the shared admission gate so a channel restarted
             # during hot-reload still enforces the global concurrency ceiling.
             self._stamp_admission_gate(bot)
+            self._stamp_delivery_router(bot)
             # Issue #3020: stamp the identity resolver on the hot-reloaded
             # channel too, so a restarted channel keeps cross-platform continuity.
             self._stamp_identity_resolver(bot, channel_name)
