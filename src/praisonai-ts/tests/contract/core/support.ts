@@ -66,7 +66,8 @@ beforeAll(() => {
 });
 afterAll(() => guard.restore());
 
-const CASE_LIMIT_MS = 8000;
+/** Only a case that hangs comes near it. */
+const CASE_LIMIT_MS = 60_000;
 
 /**
  * One line of the contract. A case on the known-failures list must fail, and
@@ -135,7 +136,7 @@ export const isExpectFailure = (error: any) =>
 
 // ------------------------------------------------------------ small helpers
 
-export const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+export { sleep, together, until } from '../../helpers/wait';
 
 /** Rejects when `promise` takes longer than `ms`. */
 export async function within<T>(ms: number, promise: Promise<T>): Promise<T> {
@@ -154,12 +155,10 @@ export interface Outcome<T> {
   status: 'resolved' | 'rejected' | 'waiting';
   value?: T;
   error?: any;
-  ms: number;
 }
 
 /** How a call ended, without throwing; `waiting` when it had not ended after `ms`. */
-export async function outcome<T>(call: Promise<T>, ms = 4000): Promise<Outcome<T>> {
-  const started = Date.now();
+export async function outcome<T>(call: Promise<T>, ms = 20_000): Promise<Outcome<T>> {
   let timer: NodeJS.Timeout | undefined;
   const result = await Promise.race([
     call.then(
@@ -171,7 +170,7 @@ export async function outcome<T>(call: Promise<T>, ms = 4000): Promise<Outcome<T
     }),
   ]);
   clearTimeout(timer);
-  return { ...result, ms: Date.now() - started };
+  return result;
 }
 
 /** A promise with its resolver outside. */

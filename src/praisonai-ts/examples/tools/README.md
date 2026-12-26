@@ -14,10 +14,10 @@ Demonstrates how to:
 
 To run:
 ```bash
-npx ts-node examples/tools/arxiv-tools.ts
+npx tsx examples/tools/arxiv-tools.ts
 ```
 
-The downloaded PDFs will be saved in the `examples/downloads` directory.
+The PDF is saved in the folder `downloads` below the one you run the command in.
 
 ## Usage in Your Code
 
@@ -31,8 +31,8 @@ const searchTool = new ArxivSearchTool();
 const downloadTool = new ArxivDownloadTool();
 
 // Search for papers
-const papers = await searchTool.execute('your search query', 5);
+const papers = await searchTool.execute({ query: 'your search query', maxResults: 5 });
 
 // Download a paper
-const pdfBuffer = await downloadTool.execute(papers[0].id);
+const pdfBuffer = await downloadTool.execute({ paperId: papers[0].id });
 ```

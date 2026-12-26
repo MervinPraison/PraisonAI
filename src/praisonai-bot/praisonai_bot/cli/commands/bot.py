@@ -44,6 +44,7 @@ def _build_capabilities(
     tts_voice: str = "alloy",
     tts_model: Optional[str] = None,
     auto_tts: bool = False,
+    voice_mode: Optional[str] = None,
     stt: bool = False,
     stt_model: Optional[str] = None,
     stream: bool = False,
@@ -60,7 +61,16 @@ def _build_capabilities(
     across different bot platform commands.
     """
     from ..features.bots_cli import BotCapabilities
-    
+
+    if voice_mode is not None:
+        from praisonai_bot.bots._tts import _coerce_mode
+
+        mode = _coerce_mode(voice_mode, "")
+        if not mode:
+            raise typer.BadParameter(
+                f"'{voice_mode}' is not one of off, always, match_inbound", param_hint="--voice-mode")
+        voice_mode = mode
+
     return BotCapabilities(
         browser=browser,
         browser_profile=browser_profile,
@@ -83,6 +93,7 @@ def _build_capabilities(
         tts_voice=tts_voice,
         tts_model=tts_model,
         auto_tts=auto_tts,
+        voice_mode=voice_mode,
         stt=stt,
         stt_model=stt_model,
         stream=stream,
@@ -267,6 +278,7 @@ def bot_telegram(
     tts_voice: str = typer.Option("alloy", "--tts-voice", help="TTS voice (alloy, echo, fable, onyx, nova, shimmer)"),
     tts_model: Optional[str] = typer.Option(None, "--tts-model", help="TTS model (default: openai/gpt-audio-1.5)"),
     auto_tts: bool = typer.Option(False, "--auto-tts", help="Auto-convert all responses to speech"),
+    voice_mode: Optional[str] = typer.Option(None, "--voice-mode", help="When to also reply by voice: off, always, match_inbound (overrides --auto-tts)"),
     stt: bool = typer.Option(False, "--stt", help="Enable STT tool for speech-to-text"),
     stt_model: Optional[str] = typer.Option(None, "--stt-model", help="STT model (default: openai/gpt-transcribe)"),
     stream: bool = typer.Option(False, "--stream", help="Enable progressive streaming responses (edit messages live)"),
@@ -317,6 +329,7 @@ def bot_discord(
     tts_voice: str = typer.Option("alloy", "--tts-voice", help="TTS voice (alloy, echo, fable, onyx, nova, shimmer)"),
     tts_model: Optional[str] = typer.Option(None, "--tts-model", help="TTS model (default: openai/gpt-audio-1.5)"),
     auto_tts: bool = typer.Option(False, "--auto-tts", help="Auto-convert all responses to speech"),
+    voice_mode: Optional[str] = typer.Option(None, "--voice-mode", help="When to also reply by voice: off, always, match_inbound (overrides --auto-tts)"),
     stt: bool = typer.Option(False, "--stt", help="Enable STT tool for speech-to-text"),
     stt_model: Optional[str] = typer.Option(None, "--stt-model", help="STT model (default: openai/gpt-transcribe)"),
     group_policy: str = typer.Option("mention_only", "--group-policy", help="Group behavior: respond_all, mention_only, command_only"),
@@ -366,6 +379,7 @@ def bot_slack(
     tts_voice: str = typer.Option("alloy", "--tts-voice", help="TTS voice (alloy, echo, fable, onyx, nova, shimmer)"),
     tts_model: Optional[str] = typer.Option(None, "--tts-model", help="TTS model (default: openai/gpt-audio-1.5)"),
     auto_tts: bool = typer.Option(False, "--auto-tts", help="Auto-convert all responses to speech"),
+    voice_mode: Optional[str] = typer.Option(None, "--voice-mode", help="When to also reply by voice: off, always, match_inbound (overrides --auto-tts)"),
     stt: bool = typer.Option(False, "--stt", help="Enable STT tool for speech-to-text"),
     stt_model: Optional[str] = typer.Option(None, "--stt-model", help="STT model (default: openai/gpt-transcribe)"),
 ):
@@ -416,6 +430,7 @@ def bot_whatsapp(
     tts_voice: str = typer.Option("alloy", "--tts-voice", help="TTS voice (alloy, echo, fable, onyx, nova, shimmer)"),
     tts_model: Optional[str] = typer.Option(None, "--tts-model", help="TTS model (default: openai/gpt-audio-1.5)"),
     auto_tts: bool = typer.Option(False, "--auto-tts", help="Auto-convert all responses to speech"),
+    voice_mode: Optional[str] = typer.Option(None, "--voice-mode", help="When to also reply by voice: off, always, match_inbound (overrides --auto-tts)"),
     stt: bool = typer.Option(False, "--stt", help="Enable STT tool for speech-to-text"),
     stt_model: Optional[str] = typer.Option(None, "--stt-model", help="STT model (default: openai/gpt-transcribe)"),
     respond_to: Optional[List[str]] = typer.Option(None, "--respond-to", help="Phone numbers the bot responds to (besides self). Repeat or comma-separate."),
@@ -681,12 +696,14 @@ def dlq_replay(
     from praisonai_bot.bots import InboundDLQ, BotSessionManager
     from praisonai_bot.bots._config_compose import load_composed_yaml
     from praisonai_bot.bots._turn_outcome import may_repeat
-    from praisonai_bot.cli.features.bots_cli import BotHandler
+    from praisonai_bot.cli.features.bots_cli import _AGENT_FILE_KEYS, BotHandler, _fill_env
 
     cfg = load_composed_yaml(config) or {}
 
-    agent_config_dict = cfg.get("agent") if isinstance(cfg.get("agent"), dict) else None
-    agent = BotHandler()._load_agent(config, agent_config_dict=agent_config_dict)
+    agent_config_dict = _fill_env(cfg["agent"]) if isinstance(cfg.get("agent"), dict) else None
+    # A bot file without an agent block runs the default assistant, as `bot start` does.
+    agent_file = None if "platform" in cfg and not any(k in cfg for k in ("agents", *_AGENT_FILE_KEYS)) else config
+    agent = BotHandler()._load_agent(agent_file, agent_config_dict=agent_config_dict)
     platform = cfg.get("platform", "")
 
     dlq = InboundDLQ(path=_resolve_dlq_path(path))
@@ -769,6 +786,7 @@ Start a bot on any platform with: praisonai bot <platform>
   [yellow]--tts[/yellow]                 Enable TTS tool
   [yellow]--stt[/yellow]                 Enable STT tool
   [yellow]--auto-tts[/yellow]            Auto-convert responses to speech
+  [yellow]--voice-mode MODE[/yellow]     Voice replies: off, always, match_inbound
 
 [bold]Zero-Code Mode (YAML config):[/bold]
   praisonai bot start --config bot.yaml

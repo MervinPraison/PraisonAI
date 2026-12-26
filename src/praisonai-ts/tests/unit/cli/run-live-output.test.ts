@@ -1,4 +1,5 @@
 import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
+import { until } from '../../helpers/wait';
 import { execute } from '../../../src/cli/commands/run';
 
 /** `praisonai-ts run`, with the model on a real local socket. */
@@ -31,7 +32,7 @@ describe('the run command', () => {
     await serve((async function* () { yield 'first '; await rest; yield 'last'; })());
 
     const run = execute(['say it'], { model: 'gpt-4o-mini' });
-    for (let i = 0; i < 100 && !printed.includes('first'); i++) await new Promise((r) => setTimeout(r, 10));
+    await until(() => printed.includes('first'));
     const early = printed;
     finish();
     await run;

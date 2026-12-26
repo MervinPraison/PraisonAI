@@ -10,6 +10,72 @@ What changed in each release of the `praisonai` npm package.
 - With `PRAISONAI_BACKEND=ai-sdk`, an agent on Claude with tools can give its answer as an
   object. The request that asked for the object left out the tools of earlier steps, which
   Claude refuses.
+- `db('redis://...')` and `memory: 'redis'` work with version 6 of the `redis` package. They
+  took it for version 3 and refused it.
+- Redis: programs that change different fields of one run or session at the same time no longer
+  undo each other's change. `disconnect()` returns when the server is gone, and after 10
+  seconds when it hangs.
+- SQL databases: `disconnect()` waits for what was called before it. On Postgres those calls
+  never returned, and nothing was saved. On all of them a `deleteMessages()` that still ran
+  opened a connection that stayed open.
+- `createNLPostgres()` and `createPostgresTool()`: a connection that the server ends during a
+  query fails that query. It ended the program.
+- `PostgresSessionStorage` can be used by programs, or calls, that start together on an empty
+  database. `NeonPostgresAdapter.execute()` gives the number of rows that a statement changed;
+  it was 0.
+- `bot.stop()` no longer waits until Telegram, Slack or another platform allows the next
+  message. After a "too many requests" that could take minutes. An answer that waits to be
+  sent again is given up, also after a short fault such as a 503. The log names its chat and
+  the reason, not its text.
+- A WhatsApp bot answers users whose phone number Meta does not show. It knows them by their user id, such as
+  `US.13491208655302741918`. `allowedUsers`, `blocklist`, `ownerUserId` and approvals look at both ids of a WhatsApp
+  user, so both can be listed; with a `blocklist`, a sender without a visible number is not answered, unless the user id
+  is the owner's, in `allowedUsers` or approved. A person can appear with the number first and with the user id later. The
+  conversation then does not carry over: the bot starts a new one. A corrected or deleted message gets no answer.
+- A Discord bot whose address for resuming does not answer tries the general address and that one in turn. It tried the
+  same one again and again before, and stayed offline.
+- A Discord or Slack bot tries again at once when a connection is refused. Node 22 up to 22.20 does not say that such a
+  connection has ended, so the bot waited 30 seconds each time.
+- These failures no longer end the program. They are logged, and the work goes on: a callback
+  of `Heartbeat`, `AgentScheduler`, `ScheduleLoop` or `Scheduler` that throws or rejects, an
+  async handler of `PubSub` or `AgentEventBus`, a telemetry sink that throws, an automatic
+  checkpoint that cannot be saved, a log formatter that throws, circular data in a log line with
+  `Logger.setPretty(true)`, and a response that `pipeUIMessageStreamToResponse()` cannot write to:
+  that one is ended.
+- `ScheduleLoop.fireDue()` resolves also when `onError` throws. If your own timer relied on the
+  rejection, read `lastError` of the job.
+- A log line prints an object that comes twice both times. The second was printed as `[Circular]`.
+- The webhook listener of `N8NIntegration` answers `{}` when the handler returns nothing. The body was empty, which is no JSON.
+- `start()` of a Slack or Discord bot rejects when no WebSocket can be opened, for example
+  without the package `ws` on Node 20 and older. It waited for ever, or ended the program.
+- Agents answer in React Native again. In 1.14.0 every call through `praisonai/mobile` failed
+  there with "undefined is not a function".
+- A plain function as a tool in React Native gives a warning that names `tool({ ... })`. The
+  engine there keeps no parameter names, so the model was told of an input `a0`, and the function
+  ran without its values. A function that takes one object now gets what the model sends. A call
+  that lacks the values, or a function that takes several, is an error instead of a wrong answer.
+- `MCPServer` and `serveAgents()` over HTTP work on Node 18: clients got `crypto is not defined`.
+- Windows:
+  - A command that is stopped ends with everything it started, and keeps its quotes.
+  - `npm`, `npx` and other batch files get each word as it was written. A word with a line
+    break gives an error.
+  - Python code runs with `python`, external agents (`.exe`) are found, and Docker containers
+    start.
+  - A file check keeps the words of its command apart.
+  - `registerLocalTool()` works in ES modules, on all systems also in a folder with `#` or `%`.
+  - Documents are titled by their file name, and the paragraph strategy of chunking works with
+    Windows line endings.
+- The offsets of a paragraph chunk select exactly its content.
+- Code in a compute sandbox runs where `base64` is the one of macOS.
+- When a provider refuses a request and only says "Error", the message names the provider and the
+  status: "anthropic answered 429 and gave no reason."
+
+### Teams and workflows
+
+- `flow.run(input, { db, runId })` saves a workflow after each step, and
+  `flow.resume(runId, { db })` goes on after the last saved step, also in another process.
+  `variables` given to `resume()` win over the saved ones, so they can answer a step that
+  waited for an approval. `streamEvents()` takes the same options.
 
 ## 1.14.0 (December 2026)
 

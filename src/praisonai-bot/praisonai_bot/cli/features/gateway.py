@@ -75,7 +75,7 @@ _START_FLAG_KEYS = (
     "agent_file", "config_file", "drain_timeout", "max_concurrent_runs",
     "queue_depth", "overflow_policy", "reliability", "openai_api", "mcp",
     "identity_store", "scale_to_zero", "idle_minutes", "drain_marker",
-    "watchdog", "watchdog_timeout", "trusted_proxies", "safe_mode",
+    "watchdog", "watchdog_timeout", "trusted_proxies", "safe_mode", "tunnel",
 )
 
 
@@ -331,6 +331,7 @@ class GatewayHandler:
         watchdog_timeout: Optional[float] = None,
         trusted_proxies: Optional[list] = None,
         safe_mode: Optional[bool] = None,
+        tunnel: Optional[str] = None,
     ) -> int:
         """Start the gateway server.
 
@@ -371,6 +372,9 @@ class GatewayHandler:
             safe_mode: Skip external plugins and inbound YAML hooks (#5747)
                 by setting ``PRAISONAI_NO_PLUGINS`` for this process. Persisted
                 so a direct ``restart`` stays in safe mode.
+            tunnel: Installed program (``cloudflared`` | ``ngrok``) that gives
+                the gateway a public address (#8519). Overrides
+                ``gateway.tunnel``.
         """
         # Ensure INFO-level logs surface to bot-stdout.log / bot-stderr.log
         # when running under launchd / systemd. Many key lifecycle events
@@ -424,6 +428,7 @@ class GatewayHandler:
             "watchdog_timeout": watchdog_timeout,
             "trusted_proxies": trusted_proxies,
             "safe_mode": safe_mode,
+            "tunnel": tunnel,
         }
 
         def _commit_start_flags() -> None:
@@ -505,6 +510,8 @@ class GatewayHandler:
                 self._gateway._watchdog_override = watchdog
             if watchdog_timeout is not None:
                 self._gateway._watchdog_timeout_override = watchdog_timeout
+            if tunnel is not None:
+                self._gateway._tunnel_override = tunnel
             print(f"Loading gateway config from {config_file}")
             # Config wiring validated; the gateway is about to bind. Persist the
             # launch posture now so a restart can replay it, but only after the
@@ -554,6 +561,8 @@ class GatewayHandler:
             self._gateway._configure_watchdog(
                 self._gateway._merge_watchdog_overrides(None)
             )
+        if tunnel is not None:
+            self._gateway._tunnel_override = tunnel
         # Resolved graceful-drain window for this no-config run. Defaults to the
         # explicit ``--drain-timeout`` (``None`` → gateway default) and is
         # replaced below by the ``--reliability`` preset's drain when a preset

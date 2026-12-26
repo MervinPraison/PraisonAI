@@ -41,7 +41,7 @@ export class LangfuseObservabilityProvider extends BaseObservabilityProvider {
   private startFlushTimer(): void {
     this.flushTimer = setInterval(() => {
       if (this.queue.length > 0) {
-        this.flush();
+        void this.flush();
       }
     }, timerDelay(this.flushInterval));
     // Telemetry must not keep a finished program running
@@ -74,7 +74,7 @@ export class LangfuseObservabilityProvider extends BaseObservabilityProvider {
     this.queue.push(event);
     this.exitFlush?.arm();
     if (this.queue.length >= this.flushAt) {
-      this.flush();
+      void this.flush();
     }
   }
 

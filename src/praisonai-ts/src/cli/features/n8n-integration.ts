@@ -320,7 +320,9 @@ return input;
     const answer = toNodeHandler(async (request) => {
       const payload: N8NWebhookPayload = await readAnyJsonBody(request);
       try {
-        return jsonResponse(await handler(payload));
+        // A step of n8n takes an object, so a handler that returns nothing answers `{}`.
+        const result = JSON.stringify(await handler(payload)) ?? '{}';
+        return new Response(result, { headers: { 'Content-Type': 'application/json' } });
       } catch (error) {
         console.error('N8N webhook listener: the handler failed:', redactError(error));
         return jsonResponse({ error: 'Internal server error' }, 500);
