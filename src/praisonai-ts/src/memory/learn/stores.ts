@@ -36,7 +36,7 @@ import { keepDamaged } from '../../cli/runtime/json-file';
 import { getDataDir } from '../../utils/data-dir';
 import { Logger } from '../../utils/logger';
 import { nodeRequire } from '../../utils/node-require';
-import { resolveInside } from '../../utils/safe-path';
+import { digestName, folderOfId, nameOfId, resolveInside } from '../../utils/safe-path';
 import { builtinSqlite } from './builtin-sqlite';
 import { LearnBackendNotAvailableError, type LearnEntryData, type LearnProtocol } from './protocols';
 
@@ -368,38 +368,46 @@ function expandUser(p: string): string {
 // JSON persistence (Python parity: storage/base.py BaseJSONStore, minimal port)
 // ============================================================================
 
+const said = new Set<string>();
+
+function sayOnce(message: string): void {
+  if (said.has(message)) return;
+  said.add(message);
+  void Logger.warnAlways(message);
+}
+
 /** A change takes milliseconds. A lock this old was left behind by a program that was killed. */
 const STALE_LOCK_MS = 5_000;
 
 /**
  * Minimal port of `BaseJSONStore` (storage/base.py:119-256): a JSON object on
- * disk, or a key in a {@link LearnStorageBackend} where the key is the file
- * stem (storage/base.py:155 `self._storage_key = self.storage_path.stem`).
+ * disk, or a key in a {@link LearnStorageBackend}. As long as nothing is saved there, it has what is in `old`.
  */
 class JSONStore {
   readonly storagePath: string;
   private readonly _backend: LearnStorageBackend | null;
-  private readonly _key: string;
   private _damaged = false;
 
-  constructor(storagePath: string, backend: LearnStorageBackend | null = null) {
+  constructor(
+    storagePath: string,
+    backend: LearnStorageBackend | null,
+    private readonly _key: string,
+    private readonly _old?: { file?: string; key: string },
+  ) {
     this.storagePath = storagePath;
     this._backend = backend;
-    this._key = path.parse(storagePath).name;
-    if (backend === null) {
-      fs.mkdirSync(path.dirname(storagePath), { recursive: true });
-    }
   }
 
   /** `null` for a damaged file, which the next save keeps under another name. Throws when there is a file that cannot be read. */
   load(): Record<string, any> | null {
     this._damaged = false;
     if (this._backend) {
-      return this._backend.load(this._key) ?? {};
+      return this._backend.load(this._old && !this._backend.exists(this._key) ? this._old.key : this._key) ?? {};
     }
+    const file = this._old?.file && !fs.existsSync(this.storagePath) ? this._old.file : this.storagePath;
     let text: string;
     try {
-      text = fs.readFileSync(this.storagePath, 'utf-8');
+      text = fs.readFileSync(file, 'utf-8');
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') return {};
       throw err;
@@ -411,7 +419,8 @@ class JSONStore {
     } catch {
       /* said below */
     }
-    this._damaged = true;
+    this._damaged = file === this.storagePath;
+    if (!this._damaged) sayOnce(`The learning file ${file} is damaged, so it is not used.`);
     return null;
   }
 
@@ -470,11 +479,15 @@ class JSONStore {
  * Python parity: praisonaiagents/memory/learn/stores.py:70-78 (`BaseStore.__init__`)
  */
 export interface BaseStoreOptions {
-  /** Explicit file path; defaults to `<learn dir>/<scope>/<userId>/<storeName>.json` (stores.py:121-126). */
+  /** Explicit file path; defaults to `<learn dir>/<scope>/<owner>/<storeName>.json` (stores.py:121-126). */
   storePath?: string | null;
-  /** Owner id; `"default"` when omitted (stores.py:79). */
+  /** Folder to use in place of the learn dir. */
+  storeDir?: string | null;
+  /** Owner id; `agentName`, else `"default"`, when omitted (stores.py:79). */
   userId?: string | null;
-  /** `"private"` (default) or `"shared"` - only selects the directory segment (stores.py:74, :124). */
+  /** The agent that learns. With a `userId`, each user has a place of their own for each agent. */
+  agentName?: string | null;
+  /** `"private"` (default) keeps owners apart. `"shared"` and `"global"` share a `storeDir` or a backend (stores.py:74, :124). */
   scope?: string;
   /** Pluggable key/value backend; `null` means JSON file (stores.py:75). */
   backend?: LearnStorageBackend | null;
@@ -498,34 +511,74 @@ export abstract class BaseStore implements LearnProtocol {
   protected _entries: Map<string, LearnEntry> = new Map();
   protected _wasUpdated: boolean = false;
   private _store: JSONStore;
+  /** A user, an agent, or a user and then the agent. */
+  private readonly _owners: string[];
+  /** Their names in a file path or a key. No user has the name of an agent. */
+  private readonly _ownerNames: string[];
+  private readonly _storeDir?: string;
   /** Each entry as it was last read or written, to tell what another program changed since. */
   private _seen: Map<string, string> = new Map();
 
   constructor(options: BaseStoreOptions = {}) {
-    this.userId = options.userId || 'default';
+    const { userId, agentName, storeDir } = options;
+    this.userId = userId ?? agentName ?? 'default';
     this.scope = options.scope ?? 'private';
+    const shared = this.scope === 'shared' || this.scope === 'global';
+    this._owners = (shared ? [agentName ?? userId] : [userId, agentName]).filter((id) => id != null).map(String);
+    this._ownerNames = this._owners.map((id, index) =>
+      userId == null ? `@${digestName(id)}` : index > 0 ? digestName(id) : nameOfId(id));
+    this._storeDir = storeDir || undefined;
     this._backend = options.backend ?? null;
     // Retention policy: 0 disables (stores.py:82-84)
     this.maxEntries = options.maxEntries || 0;
     this.retentionDays = options.retentionDays || 0;
-    this.storePath = options.storePath || this._defaultPath();
+    const owned = !options.storePath && !shared && this._owners.length > 0;
+    this.storePath = options.storePath || (!owned && this._commonPlace().file) || this._defaultPath();
+    // Without an owner the key is the file stem (storage/base.py:155).
+    const key = owned ? [this.scope, ...this._ownerNames, this._commonPlace().key].join('/') : path.parse(this.storePath).name;
+    const old = owned && userId == null ? this._commonPlace() : undefined;
+
+    // The folder of an owner in a `storeDir` is made by the first save: one that is only read may be read-only.
+    if (!this._backend) fs.mkdirSync((owned && this._storeDir) || path.dirname(this.storePath), { recursive: true });
 
     // stores.py:89-103: fall back to FILE if the backend cannot be used.
     try {
-      this._store = new JSONStore(this.storePath, this._backend);
+      this._store = new JSONStore(this.storePath, this._backend, key, old);
       // Probe the backend once so a broken connection surfaces here, like
       // BaseJSONStore.__init__ (storage/base.py:156) does with `backend.load`.
-      if (this._backend) this._backend.load(path.parse(this.storePath).name);
+      if (this._backend) this._backend.load(key);
     } catch (err) {
       void Logger.warn(`Failed to connect to backend: ${(err as Error)?.message ?? err}. Falling back to FILE.`);
       this._backend = null;
-      this._store = new JSONStore(this.storePath, null);
+      this._store = new JSONStore(this.storePath, null, key, old);
     }
     try {
       this._load();
     } catch (err) {
       // As in Python: it starts empty, and a change is refused as long as the file cannot be read.
       void Logger.warnAlways(`What was learned could not be read from ${this.storePath}: ${(err as Error)?.message ?? err}`);
+    }
+    if (owned && userId != null && this._entries.size === 0) this._sayUnowned();
+  }
+
+  /** Where entries are that have no owner, or that all share: right in the `storeDir`, or under the name of the store. */
+  private _commonPlace(): { file?: string; key: string } {
+    return { file: this._storeDir && `${this._storeDir}/${this.storeName}.json`, key: this.storeName };
+  }
+
+  /** A user starts empty. Say once where the entries without a user are. */
+  private _sayUnowned(): void {
+    const backend = this._backend as (LearnStorageBackend & { dbPath?: string }) | null;
+    const [, agent] = this._owners;
+    try {
+      let { file = '', key } = this._commonPlace();
+      if (!file && agent !== undefined) file = path.join(folderOfId(path.join(getLearnDir(), this.scope), agent), `${key}.json`);
+      if (!(backend ? backend.exists(key) : fs.existsSync(file))) return;
+      const place = backend ? `the key ${key}${backend.dbPath ? ` of ${backend.dbPath}` : ''}` : file;
+      sayOnce(`What was learned in ${place} was saved without a user, so it is not used for one.` +
+        (backend || this._storeDir ? " Set `scope: 'shared'` in `learn` to use it for everyone." : ''));
+    } catch {
+      /* it is only a hint */
     }
   }
 
@@ -547,10 +600,11 @@ export abstract class BaseStore implements LearnProtocol {
     return this._entries.size;
   }
 
-  /** stores.py:121-126 - `<learn dir>/<scope>/<userId>/<storeName>.json`, directory ensured. */
+  /** stores.py:121-126 - `<learn dir>/<scope>/<owner>/<storeName>.json`. */
   protected _defaultPath(): string {
-    const base = resolveInside(getLearnDir(), this.scope, this.userId);
-    fs.mkdirSync(base, { recursive: true });
+    const scope = resolveInside(this._storeDir ?? getLearnDir(), this.scope);
+    const base = this._owners.length > 1 || this._storeDir
+      ? path.join(scope, ...this._ownerNames) : folderOfId(scope, this._owners[0] ?? 'default');
     return path.join(base, `${this.storeName}.json`);
   }
 
