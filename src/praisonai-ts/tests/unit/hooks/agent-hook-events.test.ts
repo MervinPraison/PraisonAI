@@ -220,9 +220,10 @@ describe('hooks.json', () => {
   beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'praisonai-hooks-')); });
   afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
 
+  /** A script that starts by its name. Windows starts only programs that way, so there it is given to node. */
   const script = (name: string, body: string) => {
-    fs.writeFileSync(path.join(dir, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
-    return `./${name}`;
+    fs.writeFileSync(path.join(dir, name), `#!/usr/bin/env node\n${body}\n`, { mode: 0o755 });
+    return process.platform === 'win32' ? `node ./${name}` : `./${name}`;
   };
   const load = async (config: unknown, folder = '.praisonai') => {
     fs.mkdirSync(path.join(dir, folder), { recursive: true });
@@ -234,8 +235,8 @@ describe('hooks.json', () => {
 
   it('runs a script around a tool call of an agent', async () => {
     const hooks = await load({ timeout: 5, hooks: {
-      pre_run_command: { command: script('check.sh', 'case "$PRAISON_HOOK_COMMAND" in rm*) echo refused >&2; exit 1;; esac'), block_on_failure: true },
-      post_run_command: [`${script('log.sh', 'printf "%s|%s" "$1" "$PRAISON_HOOK_TOOL_NAME" > log.txt; echo "MODIFIED: cut"')} "two words"`],
+      pre_run_command: { command: script('check.js', "if (/^rm/.test(process.env.PRAISON_HOOK_COMMAND)) { console.error('refused'); process.exitCode = 1; }"), block_on_failure: true },
+      post_run_command: [`${script('log.js', "require('fs').writeFileSync('log.txt', process.argv[2] + '|' + process.env.PRAISON_HOOK_TOOL_NAME); console.log('MODIFIED: cut');")} "two words"`],
     } });
     server.setScript([
       { tools: [{ name: 'execute_command', args: { command: 'rm x' } }, { name: 'execute_command', args: { command: 'ls' } }] },
@@ -252,8 +253,8 @@ describe('hooks.json', () => {
   it('stops a script at its timeout, and changes fields by JSON', async () => {
     const warn = jest.spyOn(Logger, 'warnAlways').mockResolvedValue(undefined);
     const hooks = await load({ hooks: {
-      pre_tool_call: { command: script('slow.sh', 'exec sleep 5'), timeout: 0.1 },
-      pre_user_prompt: script('edit.sh', `echo 'MODIFIED:{"prompt":"new"}'`),
+      pre_tool_call: { command: script('slow.js', 'setTimeout(() => {}, 5000);'), timeout: 0.1 },
+      pre_user_prompt: script('edit.js', `console.log('MODIFIED:{"prompt":"new"}');`),
     } });
     await expect(hooks.execute('pre_tool_call', { a: 1 })).resolves.toMatchObject({ blocked: false, modifiedContext: { a: 1 } });
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('stopped after 100 ms'));

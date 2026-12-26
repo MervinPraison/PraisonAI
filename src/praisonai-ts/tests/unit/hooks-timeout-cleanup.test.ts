@@ -55,5 +55,5 @@ describe('HooksManager timeout lifecycle', () => {
     expect(result.stdout).toContain('hook settled');
     expect(result.error).toBeUndefined();
     expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 0, stderr: '' });
-  }, 15000);
+  });
 });

@@ -10,8 +10,11 @@ const scenario = process.argv[2];
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'praison-mcp-'));
 const handshakeFile = path.join(directory, 'handshake');
 const { MCPClient } = require('../../../src/mcp');
-const client = new MCPClient({ transport: 'stdio', command: process.execPath, args: [path.join(__dirname, 'stdio-server.cjs')], env: { PRAISON_MCP_FIXTURE_VALUE: 'retained', PRAISON_MCP_FIXTURE_NO_TOOLS: scenario === 'no-tools' ? '1' : '0', PRAISON_MCP_FIXTURE_SLOW_LIST: scenario === 'discovery-timeout' ? '1' : '0', PRAISON_MCP_FIXTURE_HANDSHAKE_FILE: scenario === 'handshake-disconnect' ? handshakeFile : '', PRAISON_MCP_FIXTURE_EXIT_ON_LIST: process.argv[2] === 'startup-close' ? '1' : '0' }, timeout: scenario.startsWith('request-') ? 1000 : 5000, requestTimeout: ['request-timeout', 'discovery-timeout'].includes(scenario) ? 100 : 3000 });
-const deadline = setTimeout(() => { client.disconnect().finally(() => process.exit(2)); }, 10000);
+// Starting a process can take seconds on a busy machine, so only the limit a scenario is about is short. `request-long`
+// is slower than the limit for connecting, to show that a call has its own.
+const LONG_CALL = 7000;
+const client = new MCPClient({ transport: 'stdio', command: process.execPath, args: [path.join(__dirname, 'stdio-server.cjs')], env: { PRAISON_MCP_FIXTURE_VALUE: 'retained', PRAISON_MCP_FIXTURE_NO_TOOLS: scenario === 'no-tools' ? '1' : '0', PRAISON_MCP_FIXTURE_SLOW_LIST: scenario === 'discovery-timeout' ? '1' : '0', PRAISON_MCP_FIXTURE_HANDSHAKE_FILE: scenario === 'handshake-disconnect' ? handshakeFile : '', PRAISON_MCP_FIXTURE_EXIT_ON_LIST: process.argv[2] === 'startup-close' ? '1' : '0' }, timeout: scenario === 'request-long' ? 6000 : 30000, requestTimeout: ['request-timeout', 'discovery-timeout'].includes(scenario) ? 1000 : 5 * LONG_CALL });
+const deadline = setTimeout(() => { client.disconnect().finally(() => process.exit(2)); }, 60000);
 process.on('uncaughtException', error => { console.error(error); client.disconnect().finally(() => process.exit(1)); });
 (async () => {
   try {
@@ -20,7 +23,7 @@ process.on('uncaughtException', error => { console.error(error); client.disconne
       // Observe rejection immediately so cancellation never creates an unhandled rejection.
       const rejected = assert.rejects(connecting, /closed|disconnect/i);
       if (scenario === 'handshake-disconnect') {
-        const limit = Date.now() + 4000;
+        const limit = Date.now() + 30000;
         while (!fs.existsSync(handshakeFile) && Date.now() < limit) await new Promise(resolve => setTimeout(resolve, 10));
         assert.ok(fs.existsSync(handshakeFile), 'peer must enter the delayed handshake');
       }
@@ -53,10 +56,10 @@ process.on('uncaughtException', error => { console.error(error); client.disconne
         assert.equal(client.isConnected(), true);
         break;
       case 'request-long':
-        assert.equal((await client.callTool('echo', { text: 'slow result', delay: 1500 })).content[0].text, 'slow result');
+        assert.equal((await client.callTool('echo', { text: 'slow result', delay: LONG_CALL })).content[0].text, 'slow result');
         break;
       case 'request-timeout':
-        await assert.rejects(client.callTool('echo', { text: 'late', delay: 500 }), /timed out/i);
+        await assert.rejects(client.callTool('echo', { text: 'late', delay: 30000 }), /timed out/i);
         break;
       case 'handshake':
         assert.equal(client.getSession().serverInfo?.name, 'offline-echo');

@@ -44,7 +44,24 @@ _global_option_names_lock = threading.Lock()
 # To guarantee zero backward-incompatible reinterpretation, their presence keeps
 # the invocation on legacy (which owns them). Long forms are unambiguous and are
 # unaffected — ``--session``/``--framework`` still reach the modern engine.
+# One exception: when ``run`` has ``--file``, a bare prompt with ``-f`` goes to
+# the modern engine with ``-f`` written as ``--file`` (``_build_run_argv``), so it
+# keeps its legacy meaning. An older praisonai-code has no ``run --file``, and
+# there ``-f`` stays on legacy.
 _LEGACY_COLLIDING_SHORT_OPTS = frozenset({"-s", "-f"})
+
+# For a prompt with a file only, see ``_file_prompt_needs_legacy``: the values of
+# ``--output`` that ``run`` has, and the options of both parsers that do less there.
+_RUN_OUTPUT_MODES = frozenset(
+    {"actions", "json", "plain", "silent", "stream", "stream-json", "text", "verbose"}
+)
+_LEGACY_OPTS_WITH_FILE = frozenset({"--framework", "--resume", "--quiet", "-q"})
+# The options of the modern engine that legacy knows too. It ignores any other one.
+_COMMON_OPTS = _LEGACY_OPTS_WITH_FILE | {
+    "--approval", "--approval-timeout", "--approve-all-tools", "--file", "-f", "--image",
+    "--max-tokens", "--memory", "--model", "--no-rules", "--output", "--profile",
+    "--profile-deep", "--stream", "--tools", "-t", "--toolset", "--verbose", "-v",
+}
 
 
 def _introspect_option_names(command):
@@ -375,6 +392,65 @@ def _flag_names(argv, value_opts=None):
     ]
 
 
+def _has_prompt_file(argv):
+    """True when ``argv`` attaches a file and ``run`` has ``--file`` to read it."""
+    value_opts = _dispatch_value_opts()
+    return "--file" in value_opts and any(
+        name in ("--file", "-f") for name in _flag_names(argv, value_opts)
+    )
+
+
+def _count_prompt_files(argv, value_opts):
+    """How often ``argv`` has ``--file``/``-f``. Legacy reads only the last one."""
+    return sum(name in ("--file", "-f") for name in _flag_names(argv, value_opts))
+
+
+def _file_prompt_needs_legacy(argv, value_opts):
+    """True when a prompt with a file uses an option as only legacy can serve it.
+
+    Legacy served every prompt with a file until ``run`` got ``--file``, so what
+    ``run`` cannot do equally stays there:
+
+      - ``--output``: ``run`` answers in its default form for a value that it does
+        not have. Legacy has ``jsonl`` and ``editor`` and refuses the rest.
+      - ``--resume``: a session on legacy, a durable run on ``run``.
+      - ``--framework``: legacy checks it; ``run`` ignores it for a prompt.
+      - ``-q``: the bare answer; ``run`` adds a session line and prints it twice.
+      - ``-v`` twice: the debug view. ``run`` has one level.
+      - ``--image a.png,b.png``: ``run`` refuses the comma.
+      - ``-t=x``: Click reads the value as ``=x``.
+
+    Not when legacy would lose something: a second file, or an option it does not
+    know (``--dry-run``). There ``run`` refuses an ``--output`` it does not have.
+    A YAML file alone goes to ``run`` too, which refuses it.
+
+    A test compares the options of both parsers, so a new common one is noticed.
+    """
+    if (
+        _count_prompt_files(argv, value_opts) > 1
+        or not _COMMON_OPTS.issuperset(_flag_names(argv, value_opts))
+    ):
+        return False
+    options = []
+    for arg, name, kind in _iter_argv_tokens(argv, value_opts):
+        if kind == "flag":
+            options.append([name, arg.partition("=")[2], arg])
+        elif kind == "value":
+            options[-1][1] = arg
+    if _find_first_command(argv, value_opts) is None and any(
+        name in ("--file", "-f") and value.lower().endswith((".yaml", ".yml"))
+        for name, value, _arg in options
+    ):
+        return False
+    return sum(name in ("--verbose", "-v") for name, _value, _arg in options) > 1 or any(
+        name in _LEGACY_OPTS_WITH_FILE
+        or (name == "--output" and value not in _RUN_OUTPUT_MODES)
+        or (name == "--image" and "," in value)
+        or arg.startswith("-t=")
+        for name, value, arg in options
+    )
+
+
 def _looks_like_bare_prompt(argv, first_cmd):
     """Return True when argv is a bare free-text prompt for the modern `run` path.
 
@@ -396,13 +472,16 @@ def _looks_like_bare_prompt(argv, first_cmd):
 
     If ``run`` option discovery fails, the rule falls back to its original
     conservative behaviour: any flag present routes to legacy.
+
+    An attached file (``--file``/``-f``) without a prompt is a prompt too. With a
+    file, some options stay on legacy: see :func:`_file_prompt_needs_legacy`.
     """
-    if not first_cmd:
+    if not first_cmd and not _has_prompt_file(argv):
         return False
     # YAML workflow files are handled by :func:`_looks_like_yaml_run_target`,
     # which forwards them to the same modern ``run`` engine; keep them out of
     # the bare-prompt classifier so they aren't joined/quoted as free text.
-    if first_cmd.lower().endswith((".yaml", ".yml")):
+    if first_cmd and first_cmd.lower().endswith((".yaml", ".yml")):
         return False
 
     # A quick, value-unaware scan first: if there are no dash-prefixed tokens at
@@ -420,8 +499,14 @@ def _looks_like_bare_prompt(argv, first_cmd):
     # (``--session -abc``, ``--output -json``) is not mistaken for a flag.
     flags = _flag_names(argv, value_opts)
     # A short option whose meaning differs between legacy and modern (``-s``,
-    # ``-f``) keeps the invocation on legacy to avoid silent reinterpretation.
-    if any(flag in _LEGACY_COLLIDING_SHORT_OPTS for flag in flags):
+    # ``-f``) keeps the invocation on legacy to avoid silent reinterpretation,
+    # unless ``_build_run_argv`` can write ``-f`` as ``--file``.
+    colliding = _LEGACY_COLLIDING_SHORT_OPTS
+    if "--file" in supported:
+        colliding = colliding - {"-f"}
+        if _has_prompt_file(argv) and _file_prompt_needs_legacy(argv, value_opts):
+            return False
+    if any(flag in colliding for flag in flags):
         return False
     # All flags must be run-supported; a single unrecognised flag → legacy.
     return all(flag in supported for flag in flags)
@@ -442,8 +527,8 @@ def _looks_like_yaml_run_target(argv, first_cmd):
     ``--framework``, so multi-framework YAML (``--framework crewai``) is carried
     into the modern envelope too and dispatched via the existing YAML executors.
 
-    A single genuinely legacy-only flag keeps the whole invocation on the legacy
-    argparse dispatcher, which owns that deprecated flag surface. If ``run``
+    A single genuinely legacy-only flag, or ``--file``/``-f``/``-s``, keeps the
+    whole invocation on the legacy argparse dispatcher. If ``run``
     option discovery fails, the rule falls back to the conservative behaviour:
     any flag present routes to legacy.
     """
@@ -464,8 +549,9 @@ def _looks_like_yaml_run_target(argv, first_cmd):
     flags = _flag_names(argv, value_opts)
     # A short option whose meaning differs between legacy and modern (``-s``,
     # ``-f``) keeps the YAML invocation on legacy to avoid silent
-    # reinterpretation of a previously-valid legacy flag.
-    if any(flag in _LEGACY_COLLIDING_SHORT_OPTS for flag in flags):
+    # reinterpretation of a previously-valid legacy flag. So does ``--file``:
+    # ``run`` attaches files to a prompt only and refuses them for a YAML file.
+    if any(flag == "--file" or flag in _LEGACY_COLLIDING_SHORT_OPTS for flag in flags):
         return False
     # All flags must be run-supported; a single unrecognised flag → legacy.
     return all(flag in supported for flag in flags)
@@ -485,17 +571,22 @@ def _build_run_argv(argv, value_opts):
     (e.g. ``--model gpt-4o``); their value token is kept with the flag rather
     than mistaken for part of the prompt. ``--opt=value`` forms are self-
     contained and need no lookahead.
+
+    A bare ``-f`` means ``--file``, but on ``run`` it is ``--framework``, so it is
+    written out as ``--file`` when ``run`` has that option.
     """
     global_flags, rest = _split_global_flags(argv, value_opts)
     positionals = []
     flags = []
-    for arg, _name, kind in _iter_argv_tokens(rest, value_opts):
+    for arg, name, kind in _iter_argv_tokens(rest, value_opts):
         if kind == "pos":
             positionals.append(arg)
+        elif name == "-f" and "--file" in value_opts:
+            flags.append("--file" + arg[len("-f"):])
         else:
             flags.append(arg)
-    prompt = " ".join(positionals)
-    return [*global_flags, "run", prompt, *flags]
+    prompt = [" ".join(positionals)] if positionals else []
+    return [*global_flags, "run", *prompt, *flags]
 
 
 def _split_global_flags(argv, value_opts):
@@ -618,14 +709,20 @@ def main():
       4. First arg is a Typer cmd→ Typer (auto-discovered from app.py)
       5. Bare free-text prompt   → Typer `run` (modern engine), including when
                                    accompanied only by ``run``-supported flags
-                                   (``--model``, ``--continue``, ``--output`` …)
+                                   (``--model``, ``--continue``, ``--output`` …).
+                                   ``-f`` is passed on as ``--file``, and a file
+                                   without a prompt is the prompt. With a file,
+                                   an option that ``run`` cannot serve as legacy
+                                   does (``--output jsonl``, ``-q``) stays there
       6. Workflow YAML file      → Typer `run <file>` (modern engine), when
                                    accompanied only by ``run``-supported flags,
                                    so ``.yaml``/``.yml`` runs gain the same
                                    session continuity, ``--output`` modes,
-                                   credential gate and permissions as prompts
-      7. Everything else         → Legacy (legacy-only flags), with a one-line
-                                   notice on legacy-only-flag fallback
+                                   credential gate and permissions as prompts.
+                                   ``--file``/``-f`` keeps it on legacy
+      7. Everything else         → Legacy (legacy-only flags and ``-s``, which is
+                                   ``--save`` there), with a one-line notice on
+                                   legacy-only-flag fallback
     """
     argv = sys.argv[1:]
 
@@ -665,7 +762,7 @@ def main():
             value_opts = dispatch_opts[1]
     first_cmd = _find_first_command(argv, value_opts)
 
-    if first_cmd is None:
+    if first_cmd is None and not _has_prompt_file(argv):
         # Only flags, no command → Typer handles global flags
         _run_typer(argv)
         return
@@ -730,12 +827,23 @@ def main():
         # implement. Surface a one-line notice so the fallback is never silent —
         # the modern `praisonai run` owns session continuity, --output modes,
         # the credential gate and permissions that legacy lacks.
-        if _flag_names(argv):
+        if _count_prompt_files(argv, value_opts) > 1:
             print(
-                "Note: '{}' contains a flag not supported by the modern engine; "
+                "Error: this command needs the legacy engine, which reads only one --file.",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        if _flag_names(argv):
+            shown = first_cmd or "your prompt"
+            # On ``run``, -f is --framework: name the option that attaches a file.
+            attach = " --file FILE" if _has_prompt_file(argv) and not shown.lower().endswith(
+                (".yaml", ".yml")) else ""
+            print(
+                "Note: '{}' contains a flag {} the modern engine; "
                 "using the legacy engine. For session continuity, --output modes "
-                "and permissions, try: praisonai run \"{}\" ...".format(
-                    first_cmd, first_cmd
+                "and permissions, try: praisonai run \"{}\"{} ...".format(
+                    shown, "not supported or handled differently by" if attach else "not supported by",
+                    shown, attach,
                 ),
                 file=sys.stderr,
             )

@@ -157,7 +157,7 @@ export async function inspect(entry) {
 }
 
 const invokedDirectly =
-  process.argv[1] !== undefined && import.meta.url.endsWith(process.argv[1].split("/").pop());
+  process.argv[1] !== undefined && import.meta.url.endsWith(process.argv[1].split(/[\\/]/).pop());
 
 if (invokedDirectly) {
   const { existsSync } = await import("node:fs");

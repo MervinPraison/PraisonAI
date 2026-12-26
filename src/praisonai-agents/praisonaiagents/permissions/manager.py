@@ -25,6 +25,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 from .rules import PermissionRule, PermissionAction, PermissionResult, PersistentApproval, _literal_start
 from .doom_loop import DoomLoopDetector
 from .user_rules import get_user_permissions, set_user_permissions, user_rules_approve  # noqa: F401 -- also public here
+from .user_rules import _operator_policies
 
 from ..paths import get_permissions_dir
 
@@ -594,8 +595,8 @@ class PermissionManager:
         self._declared_ids: set = set()  # rules from config, not saved by the user
         self._loaded_order: Dict[str, int] = {}  # places in the file the rules came from
         self._replaced_rules: List[PermissionRule] = []  # saved rules that a config rule stands in for
-        self._user_rules: List[PermissionRule] = []
-        self._host_ids: set = set()  # rules of the user or a YAML file, not Python code
+        self._user_rules: List[PermissionRule] = []  # the operator's, then the user's
+        self._host_ids: set = set()  # rules of the operator, the user or a YAML file, not Python code
         self._rules_unavailable = False
         self._approvals: List[PersistentApproval] = []
         self._doom_detector = DoomLoopDetector()
@@ -606,6 +607,11 @@ class PermissionManager:
         if user_rules:
             self.load_rules_from_config(user_rules)
             self._user_rules, self._rules = self._rules, []
+            self._host_ids.update(r.id for r in self._user_rules)
+        for policy in _operator_policies():  # one by one, or a rule replaces the same pattern of another file
+            self.load_rules_from_config(policy)
+            # In front: ``_user_rule`` stops at the first deny.
+            self._user_rules, self._rules = self._rules + self._user_rules, []
             self._host_ids.update(r.id for r in self._user_rules)
 
         # Ensure storage directory exists. Without it the rules above still hold.

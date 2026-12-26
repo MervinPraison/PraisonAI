@@ -1,0 +1,51 @@
+{
+  "$source": "https://docs.discord.com/developers/events/gateway-events#ready",
+  "op": 0,
+  "s": 1,
+  "t": "READY",
+  "d": {
+    "v": 10,
+    "user_settings": {},
+    "user": {
+      "id": "1100000000000000777",
+      "username": "helper",
+      "global_name": null,
+      "discriminator": "4821",
+      "avatar": null,
+      "public_flags": 0,
+      "avatar_decoration_data": null,
+      "collectibles": null,
+      "primary_guild": null,
+      "bot": true,
+      "verified": true,
+      "mfa_enabled": false,
+      "email": null,
+      "flags": 0,
+      "bio": ""
+    },
+    "session_type": "normal",
+    "session_id": "0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+    "resume_gateway_url": "wss://gateway-us-east1-b.discord.gg",
+    "relationships": [],
+    "private_channels": [],
+    "presences": [],
+    "guilds": [
+      {
+        "unavailable": true,
+        "id": "1100000000000000900"
+      }
+    ],
+    "guild_join_requests": [],
+    "geo_ordered_rtc_regions": [
+      "us-east"
+    ],
+    "application": {
+      "id": "1100000000000000777",
+      "flags": 565248,
+      "flags_new": "565248"
+    },
+    "_trace": [
+      "[\"gateway-prd-us-east1-b-0000\",{\"micros\":1000}]"
+    ]
+  }
+}
