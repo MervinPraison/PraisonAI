@@ -153,6 +153,10 @@ def apply_training(
     This function registers a hook that injects training suggestions
     into the agent's prompts at runtime.
     
+    Agents that share a hook registry (the default) are told apart by name. Agents
+    of one name, and all agents without a name, share the training applied last.
+    Give each agent its own name to train them separately.
+    
     Args:
         agent: The agent to apply training to
         session_id: Training session ID to load from
@@ -241,7 +245,8 @@ def remove_training(agent: "Agent") -> bool:
         agent: The agent to remove training from
         
     Returns:
-        True if training was removed, False if no training was applied
+        True if training was removed, False if none was applied, or if another
+        agent of the same name has replaced it
         
     Example:
         remove_training(agent)
@@ -254,8 +259,11 @@ def remove_training(agent: "Agent") -> bool:
     
     try:
         registry = agent._hook_runner.registry
-        registry.unregister(hook_id)
+        removed = registry.unregister(hook_id)
         delattr(agent, _TRAINING_HOOK_ATTR)
+        if not removed:
+            logger.debug("Training was already replaced by another agent of this name")
+            return False
         logger.info(f"Removed training from agent '{agent.name}'")
         return True
     except Exception as e:

@@ -364,6 +364,48 @@ class TestSharedRegistry:
         self._train(agent, "rule")
         assert "rule" in self._prompt(registry, "a")
 
+    def test_removing_replaced_training_reports_that_nothing_was_removed(self):
+        from praisonai_train.train.agents.hook import remove_training
+        from praisonaiagents.hooks import HookRegistry
+
+        registry = HookRegistry()
+        first, second = self._agent(registry, "a"), self._agent(registry, "a")
+        self._train(first, "old rule")
+        self._train(second, "new rule")
+        assert remove_training(first) is False
+        assert "new rule" in self._prompt(registry, "a")
+        assert remove_training(second) is True
+        assert self._prompt(registry, "a") == "Hello"
+
+    @pytest.mark.parametrize("options", [
+        {"name": "a", "instructions": "Be helpful"},
+        {"instructions": "Be helpful"},
+        {"role": "Helper"},
+    ])
+    @pytest.mark.filterwarnings("ignore::DeprecationWarning")
+    def test_a_real_agent_is_guided(self, options):
+        import asyncio
+        from praisonaiagents import Agent
+        from praisonaiagents.cli_backend.protocols import CliBackendResult
+        from praisonaiagents.hooks import HookRegistry
+
+        prompts = []
+
+        class Backend:
+            async def execute(self, prompt, **kwargs):
+                prompts.append(prompt)
+                return CliBackendResult(content="ok")
+
+            async def stream(self, prompt, **kwargs):
+                yield None
+
+        agent = Agent(hooks=HookRegistry(), cli_backend=Backend(), **options)
+        self._train(agent, "rule a")
+        agent.chat("Hello")
+        asyncio.run(agent.achat("Hello"))
+        assert len(prompts) == 2
+        assert all("rule a" in prompt for prompt in prompts)
+
     def test_each_agent_gets_only_its_own_guidance(self):
         from praisonaiagents.hooks import HookRegistry
 
