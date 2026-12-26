@@ -19,6 +19,7 @@ import { AgentTeam } from '../../../src/agent/team';
 import { streamText } from '../../../src/ai/generate-text';
 import { createPagesHandler, createRouteHandler } from '../../../src/ai/nextjs';
 import { pipeUIMessageStreamToResponse, toUIMessageStreamResponse } from '../../../src/ai/ui-message';
+import { reportUnhandledRejections } from '../../helpers/unhandled-rejections';
 
 const chunksOf = (body: string) => body.split('\n\n').filter(Boolean).map(line => line.slice('data: '.length));
 
@@ -266,5 +267,24 @@ describe('the useChat format', () => {
       await new Promise(resolve => setTimeout(resolve, 20));
       expect(logged).not.toHaveBeenCalled();
     });
+  });
+});
+
+describe('A response that cannot be written to', () => {
+  it('ends the stream, and not the program', async () => {
+    let left = false;
+    async function* events() {
+      try {
+        yield { type: 'text', delta: 'Hi' };
+        yield { type: 'text', delta: 'there' };
+      } finally {
+        left = true;
+      }
+    }
+    const response = { write: jest.fn(() => { throw new Error('write after end'); }), end: jest.fn() };
+    pipeUIMessageStreamToResponse(events() as any, response);
+    await reportUnhandledRejections();
+    expect(response.write).toHaveBeenCalled();
+    expect(left).toBe(true);
   });
 });

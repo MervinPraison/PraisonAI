@@ -690,7 +690,7 @@ export function pipeUIMessageStreamToResponse(
       if (!res.hasHeader?.(name)) res.setHeader(name, value);
     }
   }
-  (async () => {
+  void (async () => {
     try {
       for await (const event of events) {
         if (gone) return;
@@ -702,5 +702,5 @@ export function pipeUIMessageStreamToResponse(
       response.write(`data: ${JSON.stringify({ error: publicText(error, String(error)) })}\n\n`);
       response.end();
     }
-  })();
+  })().catch((error) => console.error('The answer could not be sent:', redactError(error)));
 }
