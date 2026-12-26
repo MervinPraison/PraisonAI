@@ -2628,20 +2628,31 @@ Your Role: {self.role}
             if name in fork.__dict__:
                 setattr(self, name, fork.__dict__[name])
 
-    def clone_for_channel(self) -> "Agent":
+    def clone_for_channel(self, *, max_steps: Optional[int] = None, permission_mode: Optional[str] = None) -> "Agent":
         """Return a fully independent copy of this agent for a gateway channel.
-        
+
         This method safely clones an agent for use in multi-channel scenarios
         by avoiding deepcopy issues with tools/handoffs and creating fresh
         instances of mutable objects like interrupt_controller.
-        
+
+        ``max_steps`` and ``permission_mode`` (a ``PermissionMode`` value) are
+        limits for the copy. They only tighten: where this agent is already as
+        strict, its own setting stays. This agent is not changed.
+
         Returns:
             Agent: A new Agent instance with copied configuration but fresh
                   locks, interrupt controller, and shallow-copied tools.
+
+        Raises:
+            ValueError: A limit is not valid or cannot hold for this agent.
         """
         import copy
         from ..tools.base import BaseTool
-        
+
+        # A cli_backend runs its own tool loop and would ignore the limits.
+        if self._cli_backend is not None and (max_steps is not None or permission_mode is not None):
+            raise ValueError("max_steps and permission_mode do not apply to an agent with a cli_backend")
+
         # Build kwargs for new Agent instance, copying core attributes
         clone_kwargs = {
             # Core identity
@@ -2777,7 +2788,12 @@ Your Role: {self.role}
                     elif old_attr == 'auto_save' and clone_kwargs['memory'] is None:
                         from ..config.feature_configs import MemoryConfig
                         clone_kwargs['memory'] = MemoryConfig(auto_save=value)
-        
+
+        if max_steps is not None and max_steps < clone_kwargs['execution'].resolved_max_steps():
+            # A copy: the clone shares its ExecutionConfig with this agent.
+            from dataclasses import replace
+            clone_kwargs['execution'] = replace(clone_kwargs['execution'], max_steps=max_steps)
+
         # Create new Agent instance. Plugin tools are shallow-copied above so
         # callable identity and their ownership metadata can be carried over;
         # otherwise the constructor's name-collision guard would treat a copied
@@ -2805,6 +2821,14 @@ Your Role: {self.role}
             clone._policy = self._policy  # one engine for all channels; else plugin policies stay
         if self._permission_mode is not None:
             clone._permission_mode = self._permission_mode
+        if permission_mode is not None:
+            from ..permissions.rules import PermissionMode
+            from ..tools.subagent_tool import _is_stricter
+            mode = PermissionMode(permission_mode)
+            if _is_stricter(mode, clone._permission_mode):
+                if self._approve_all_tools:  # the mode decides first, so the approver would not be asked
+                    raise ValueError("permission_mode cannot limit an agent with all_tools=True approval")
+                clone._permission_mode = mode
         clone._auto_memory, clone._output_style = self._auto_memory, self._output_style
         if self._reasoning_effort is not None:
             clone.reasoning_effort = self._reasoning_effort
