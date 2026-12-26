@@ -22,6 +22,9 @@ const because = (agent: Agent): string => (freeLevel(agent) ? `, because its aut
 const asksItself = (tool: Known['tool']): boolean => Boolean(tool?.needsApproval) && typeof tool!.needsApproval !== 'function'
   && (typeof tool!.toOpenAITool !== 'function' || typeof tool!.askFirst === 'function');
 
+/** Whether the bot is asked about the tools of `agent`. One of an older version of this package would not ask it. */
+const asksBot = (inChat: boolean, agent?: Agent): boolean => inChat && (!agent || 'toolGate' in agent);
+
 const agentBehind = ({ run, tool }: Known) => agentsAsTools.get((tool ?? run)!);
 
 /**
@@ -32,7 +35,7 @@ const unasked = (tools: Known[], inChat: boolean, agent?: Agent): string | undef
   if (agentBehind(one) || handoffTools.has(one.run!)) return false;
   if (!one.run && one.definition?.type !== 'function') return true; // the model provider runs it
   const level = freeLevel(agent);
-  return level ? isAutoApprovedByLevel(level, one.name) : !inChat && !agent?.['approvalManager'] && !asksItself(one.tool);
+  return level ? isAutoApprovedByLevel(level, one.name) : !asksBot(inChat, agent) && !agent?.['approvalManager'] && !asksItself(one.tool);
 })?.name;
 
 /** What would run without a question, in words, or nothing when `agent` and those it passes work to ask before their tools. */
@@ -61,7 +64,7 @@ function runsUnasked(agent: any, inChat: boolean, seen = new Set<unknown>()): st
   const functions = Object.entries(own['toolFunctions']).map(([tool, run]): Known => ({ name: tool, run: run as Known['run'], tool: toolObjects.get(run) }));
   const found = first([...own.handoffs.map((one) => one.targetAgent), ...functions.map(agentBehind)]);
   if (found) return found;
-  const asksAlways = (inChat || own['approvalManager']) && !freeLevel(own);
+  const asksAlways = (asksBot(inChat, own) || own['approvalManager']) && !freeLevel(own);
   // A definition without a function here is a tool of the model provider, or one that is looked up by its name later.
   const others = (own['tools'] ?? []).filter((one) => !((one.function?.name ?? one.name ?? one.type) in own['toolFunctions']));
   const elsewhere = others.find((one) => one.type !== 'function');

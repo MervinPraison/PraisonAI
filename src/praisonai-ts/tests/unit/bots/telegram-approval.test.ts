@@ -324,6 +324,17 @@ describe('approvals of a bot', () => {
     expect(ran).toEqual([]);
   });
 
+  it('do not help with an agent of a version of the package that never asks the bot', () => {
+    const { agent } = deletingAgent();
+    const old: any = {
+      name: 'old', tools: agent['tools'], toolFunctions: agent['toolFunctions'], handoffs: [], _toolsetToolNames: [], chat: async () => 'x', getInstructions: () => 'x',
+    };
+    const options = { autoApproveTools: false, ownerUserId: '9' };
+    expect(() => makeBot({ ...options, agent: old })).toThrow(/agent 'old' runs the tool 'delete_file' without asking/);
+    expect(() => makeBot({ ...options, agent: new AgentTeam([old]) })).toThrow(/agent 'old' runs the tool/);
+    expect(() => makeBot({ ...options, agent: new AgentTeam({ agents: [agent], tasks: [new Task({ name: 't', description: 'x', agent: old } as any)] } as any) })).toThrow(/agent 'old'/);
+  });
+
   it('hold for work that goes on after the turn: nobody can answer for it any more', async () => {
     const { agent: later, ran, toolAnswer } = deletingAgent();
     let go!: () => void;

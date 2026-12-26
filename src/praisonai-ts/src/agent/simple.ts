@@ -8,7 +8,7 @@ import { expectAbort, logErrorOnce } from '../utils/log-once';
 import type { DbAdapter } from '../db/types';
 import type { LLMProvider, ModelSettings, ToolDefinition } from '../llm/providers/types';
 import type { BackendResolutionResult } from '../llm/backend-resolver';
-import { ApprovalManager } from '../ai/tool-approval';
+import { ApprovalManager, turnApproval } from '../ai/tool-approval';
 import { createDefaultApprovalManager, resolveApprovalOption } from './features/approval-gate';
 import { settledEvents } from './features/turn-transcript';
 import { ranOutOfTime, resolveTimeLimit, runTurnUntil } from './features/turn-end';
@@ -1730,6 +1730,11 @@ export class Agent {
     });
   }
   
+  /** Who is asked before a tool runs: the agent's own `approval`, or the chat bot whose turn it is. A bot looks whether an agent has this. */
+  private get toolGate(): ApprovalManager | undefined {
+    return this.approvalManager ?? turnApproval()?.gate;
+  }
+
   /** What running this agent's tools needs of it (loop/tool-calls.ts). */
   private hostOfToolCalls(): ToolHost {
     return {
@@ -1738,7 +1743,7 @@ export class Agent {
       register: (name, run) => this.registerToolFunction(name, run),
       handOff: (handoff, args, turn, signal) => this.executeHandoff(handoff, args, turn, signal),
       maxCalls: this.maxToolCallsPerTurn,
-      approval: this.approvalManager,
+      approval: this.toolGate,
       autonomyLevel: this._autonomyConfig?.enabled ? this._autonomyConfig.level : undefined,
       config: this._toolConfig,
       place: this._toolPlace,

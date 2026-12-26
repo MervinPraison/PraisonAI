@@ -2,7 +2,6 @@
  * A turn that does not run here: a managed backend (`backend`, `runOn`) or a `runtime` makes the
  * model calls and runs the tools. Loaded by the first turn of an agent that has one of them.
  */
-import { turnApproval } from '../../ai/tool-approval';
 import { cancelledOr } from '../../llm/answer-outcome';
 import { setHidden } from '../../utils/hidden';
 import { randomUUID } from '../../utils/uuid';
@@ -138,7 +137,7 @@ function toolsFor(agent: Agent, prompt: string, { signal, onEvent, options }: De
       return output;
     };
     // People are asked one question at a time.
-    const alone = host.approval || turnApproval()?.gate || host.config?.parallel === false || toolRunsAlone(host, name, turn);
+    const alone = host.approval || host.config?.parallel === false || toolRunsAlone(host, name, turn);
     return { ...definition, ...(alone && { parallel: false }), execute };
   });
 }
