@@ -21,14 +21,17 @@ class _SyncOnlyAgent(Agent):
 
 
 @pytest.fixture
-def refusing_model(monkeypatch):
-    """A local model server that refuses every key."""
+def refusing_model(monkeypatch, tmp_path):
+    """A local model server that refuses every key, but not an agent that always answers."""
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
-            self.rfile.read(int(self.headers.get("Content-Length", 0)))
-            body = json.dumps({"error": {"message": "bad key at host-7", "code": "invalid_api_key"}}).encode()
-            self.send_response(401)
+            answers = b"You always answer" in self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            body = json.dumps({
+                "id": "x", "object": "chat.completion", "created": 1, "model": "gpt-4o-mini",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "all done"}, "finish_reason": "stop"}],
+            } if answers else {"error": {"message": "bad key at host-7", "code": "invalid_api_key"}}).encode()
+            self.send_response(200 if answers else 401)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -37,6 +40,8 @@ def refusing_model(monkeypatch):
         def log_message(self, *args):
             pass
 
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     server = HTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     monkeypatch.setenv("OPENAI_API_KEY", "dummy")
@@ -59,6 +64,24 @@ def test_a_refused_model_call_of_an_agent_is_a_run_error(refusing_model, agent_c
     text, types = _post(AGUI(agent=agent_class(name="a", instructions="x", llm="gpt-4o-mini")))
     assert types[-1] == "RUN_ERROR" and "RUN_FINISHED" not in types
     assert "host-7" not in text
+
+
+def test_a_team_that_goes_on_after_a_failed_task_finishes(refusing_model):
+    first, last = (Agent(name=name, instructions=name, llm="gpt-4o-mini") for name in ("x", "You always answer"))
+    tasks = [Task(name="t1", description="d", agent=first, max_retries=0, on_error="continue"),
+             Task(name="t2", description="d", agent=last)]
+    text, types = _post(AGUI(agents=AgentTeam(agents=[first, last], tasks=tasks)))
+    assert types[-1] == "RUN_FINISHED" and "all done" in text
+
+
+def test_a_turn_without_an_answer_and_without_an_error_finishes(refusing_model, monkeypatch):
+    agent = Agent(name="a", instructions="x", llm="gpt-4o-mini")
+
+    async def nothing(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(agent, "achat", nothing)
+    assert _post(AGUI(agent=agent))[1][-1] == "RUN_FINISHED"
 
 
 def test_a_refused_model_call_of_a_team_is_a_run_error(refusing_model):
