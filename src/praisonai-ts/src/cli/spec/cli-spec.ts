@@ -508,12 +508,16 @@ export const COMMANDS: Record<string, Command> = {
     description: 'Run the agents and chat bots of a gateway.yaml',
     subcommands: {
       start: { description: 'Run the gateway until it is stopped' },
+      stop: {
+        description: 'End the running gateway',
+        flags: [{ name: 'force', type: 'boolean', description: 'End it at once if it does not end by itself within 10 seconds' }]
+      },
       doctor: { description: 'Check the file, the address and the token of each bot' }
     },
     flags: [
       { name: 'config', type: 'string', description: 'The gateway.yaml' },
-      { name: 'host', type: 'string', description: 'Address to listen on, in place of the one in the file' },
-      { name: 'port', type: 'integer', description: 'Port, in place of the one in the file' }
+      { name: 'host', type: 'string', description: 'Address of the gateway. With start and doctor: in place of the one in the file' },
+      { name: 'port', type: 'integer', description: 'Port of the gateway. With start and doctor: in place of the one in the file' }
     ]
   },
   scheduler: {

@@ -2,6 +2,15 @@
 
 What changed in each release of the `praisonai` npm package.
 
+## 1.15.0 (unreleased)
+
+- `praisonai-ts gateway stop` ends the gateway that runs on `--host` and `--port`, also one that
+  Python started. It finds the process in the file that Python uses,
+  `~/.praisonai/gateway-<host>-<port>.pid`, and leaves a program alone that only got the
+  process id of a gateway that crashed. `--force` ends a gateway that hangs.
+- A second `praisonai-ts gateway start` on the same address names the process that has it. In a
+  folder that cannot be written the gateway runs as before, and says that `gateway stop` will not find it.
+
 ## 1.14.0 (December 2026)
 
 One loop runs every agent, and an answer can be a checked, typed value. Read

@@ -1,0 +1,95 @@
+/** The running gateway of an address, seen from another process: `gateway stop`, and the lock that `gateway start` holds. */
+import type { GatewayPIDLock } from '../../gateway/pid-lock';
+import type { WebSocketGateway } from '../../gateway/server';
+
+export interface Address { host: string; port: number }
+
+/** `--host` and `--port`, or what a gateway has without settings. */
+export function addressOf(options: Record<string, unknown>): Address {
+  const [name, given] = options.port === undefined ? ['GATEWAY_PORT', process.env.GATEWAY_PORT || 8765] : ['--port', options.port];
+  const port = Number(given);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`${name} must be a number from 1 to 65535`);
+  return { host: String(options.host ?? '127.0.0.1').replace(/^\[(.*)\]$/, '$1'), port };
+}
+
+export const written = ({ host, port }: Address): string => `${host.includes(':') ? `[${host}]` : host}:${port}`;
+
+const stopCommand = ({ host, port }: Address): string =>
+  `praisonai-ts gateway stop${host === '127.0.0.1' ? '' : ` --host ${host}`}${port === 8765 ? '' : ` --port ${port}`}`;
+
+/**
+ * Start the gateway as the only one of its address. Returns what releases the
+ * address again; if the start fails that is already done.
+ */
+export async function startAlone(gateway: WebSocketGateway): Promise<() => void> {
+  const { GatewayPIDLock } = await import('../../gateway/pid-lock');
+  const { host } = gateway;
+  let lock: GatewayPIDLock | undefined;
+  const note = (reason: string) => console.error(`Note: "gateway stop" will not find this gateway. ${reason}`);
+  /** False when another gateway has the address. */
+  const claim = async (): Promise<boolean> => {
+    lock = new GatewayPIDLock({ host, port: gateway.port });
+    try {
+      return await lock.acquireLock();
+    } catch (error) {
+      note((error as Error).message); // It can run without the file: two gateways cannot listen on one address.
+      return true;
+    }
+  };
+  const anyPort = gateway.port === 0;
+  if (!anyPort && !(await claim())) {
+    const at = { host, port: gateway.port };
+    const holder = await lock!.getLockInfo();
+    throw new Error(`A gateway is already running on ${written(at)}${holder ? ` (PID ${holder.pid})` : ''}. Stop it with: ${stopCommand(at)}`);
+  }
+  try {
+    await gateway.start();
+  } catch (error) {
+    lock?.releaseLock();
+    throw error;
+  }
+  if (anyPort && !(await claim())) note(`${lock!.lockFile} belongs to another process.`);
+  return () => lock?.releaseLock();
+}
+
+/** `gateway stop`. `waitMs` is the time the gateway gets to end by itself. */
+export async function stopGateway(options: Record<string, unknown>, isJson: boolean, waitMs = 10_000): Promise<void> {
+  const { GatewayPIDLock, findProcess, isProcessRunning, isSameProcess } = await import('../../gateway/pid-lock');
+  const address = addressOf(options);
+  const lock = new GatewayPIDLock(address);
+  const info = await lock.getLockInfo();
+  if (!info) throw new Error(`No gateway PID lock found. Gateway may not be running on ${written(address)}`);
+  const { pid } = info;
+  const say = (text: string, result: Record<string, unknown>) =>
+    console.log(isJson ? JSON.stringify({ success: true, ...result, pid, host: info.host, port: info.port }) : text);
+  // This process is no gateway, so the number was given out again.
+  if (!info.isRunning || pid === process.pid) {
+    const removed = await lock.clearStale();
+    return say(`The gateway on ${written(address)} is not running any more (${removed ? 'stale lock removed' : `its lock ${lock.lockFile} could not be removed`}).`, { stopped: false });
+  }
+
+  const before = await findProcess(pid) ?? {};
+  /** Whether the process ended, after a signal and the time it gets. */
+  const end = async (signal: NodeJS.Signals, ms: number): Promise<boolean> => {
+    try {
+      process.kill(pid, signal);
+    } catch (error) {
+      const { code } = error as NodeJS.ErrnoException;
+      if (code === 'ESRCH') return true;
+      if (code === 'EPERM') throw new Error(`The gateway (PID ${pid}) belongs to another user, who has to stop it.`);
+      throw error;
+    }
+    for (const until = Date.now() + ms; Date.now() < until;) {
+      if (!isProcessRunning(pid)) return true;
+      await new Promise((resolve) => setTimeout(resolve, Math.min(100, ms)));
+    }
+    // By now another program may have its id, which must not get the next signal.
+    const now = await findProcess(pid);
+    return !now || !isSameProcess(before, now);
+  };
+  if (!(await end('SIGTERM', waitMs)) && !(options.force && await end('SIGKILL', 5000))) {
+    throw new Error(`The gateway (PID ${pid}) did not end within ${waitMs / 1000} seconds. ${options.force ? 'The system does not end it either.' : `End it at once with: ${stopCommand(address)} --force`}`);
+  }
+  await lock.clearStale(); // A gateway that was ended at once leaves its file.
+  say(`Gateway stopped (PID ${pid})`, { stopped: true });
+}
