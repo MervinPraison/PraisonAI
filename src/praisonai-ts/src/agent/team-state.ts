@@ -15,6 +15,7 @@ import type { ContextManager } from '../context/manager';
 import { checkedTaskOutput } from './engine/task-output';
 import { UsageTotals, renderTeamUsage, reportTeamUsage, summariseTeamUsage, type TeamUsageReport, type TeamUsageSummary } from './team-usage';
 import { Logger } from '../utils/logger';
+import { plainCopy } from '../utils/plain-copy';
 
 /** One task of the team, as far as a checkpoint is concerned. */
 interface TaskEntry {
@@ -49,16 +50,6 @@ interface TeamFields {
   contextManager?: ContextManager;
   _hasRun: boolean;
   _active: number;
-}
-
-/** A deep copy that is safe to write as JSON. Throws on what JSON would lose or empty without a word. */
-function plainCopy<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value, (key, item) => {
-    if (item instanceof Map || item instanceof Set || typeof item === 'function' || typeof item === 'symbol') {
-      throw new TypeError(`"${key}" holds a ${typeof item === 'object' ? item.constructor.name : typeof item}, which JSON cannot hold`);
-    }
-    return item;
-  }));
 }
 
 export abstract class TeamState {

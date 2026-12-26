@@ -22,15 +22,12 @@ The summary should:
 1. Highlight key points and insights
 2. Be clear and accessible to non-technical readers
 3. Include actionable takeaways
-4. Be no more than 500 words
-
-Here is the research to summarize:
-{previous_result}`,
+4. Be no more than 500 words`,
   name: "SummarizeAgent",
   verbose: true
 });
 
-// Create PraisonAIAgents instance
+// Create PraisonAIAgents instance. The second agent gets the answer of the first one with its task.
 const agents = new PraisonAIAgents({
   agents: [researchAgent, summarizeAgent],
   tasks: ["Research current state and future of AI", "Create executive summary"],

@@ -7,6 +7,7 @@ import { toToolParameters } from '../schema/to-json-schema';
 import { isToolCallResult, toolCallOutput } from '../mcp/result';
 import { MCP_TOOL } from '../utils/mcp-pagination';
 import { askWhenNeeded } from '../agent/features/approval-gate';
+import { sameAgent } from '../agent/loop/tool-objects';
 import { describeFunction, takesValues } from './from-function';
 
 /** One entry of an Agent's `tools`: a function, a tool object, or a named set of tool objects. */
@@ -59,7 +60,7 @@ export function functionTool(name: string, fn: Function): NormalizedTool {
   return {
     name,
     definition: { type: 'function', function: { name, description: `Auto-generated function for ${name}`, parameters } },
-    run: call,
+    run: sameAgent(fn, call),
   };
 }
 
@@ -69,7 +70,7 @@ export function functionTool(name: string, fn: Function): NormalizedTool {
  */
 export function namedFunctionTool(name: string, fn: Function): NormalizedTool & { run: Function } {
   const { definition, run } = functionTool(name, fn);
-  return { name, definition, run: (args) => (takesValues(fn, args) ? run!(args) : fn(args)) };
+  return { name, definition, run: sameAgent(fn, (args: any) => (takesValues(fn, args) ? run!(args) : fn(args))) };
 }
 
 /** `{ weather: tool, search: tool }`; an entry's key is its name. */

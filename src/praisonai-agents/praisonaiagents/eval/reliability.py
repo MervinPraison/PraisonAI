@@ -130,11 +130,12 @@ class ReliabilityEvaluator(BaseEvaluator):
         )
         
         try:
+            from ..agent.chat_mixin import _chat_or_raise
             prior_history = self._history_snapshot()
             if hasattr(self.agent, 'chat'):
-                response = self.agent.chat(self.input_text)
+                response = _chat_or_raise(self.agent, self.input_text)
             elif hasattr(self.agent, 'start'):
-                response = self.agent.start(self.input_text)
+                response = _chat_or_raise(self.agent, self.input_text, _method='start')
             else:
                 raise ValueError("Agent must have 'chat' or 'start' method")
             

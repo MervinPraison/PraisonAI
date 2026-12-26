@@ -18,13 +18,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import shlex
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, NoReturn, Optional
 
 from praisonai_bot.bots._channel_access import (
-    ACCESS_KEYS, channel_access_kwargs, denies_unknown, split_ids, user_ids,
-    whatsapp_filter,
+    ACCESS_KEYS, access_setting, channel_access_kwargs, denies_unknown, is_sender_blocked, split_ids,
+    user_ids, web_responds_to_all, whatsapp_filter,
 )
 from praisonai_bot.bots._streaming import StreamingConfig
 
@@ -54,6 +55,19 @@ def _fail(message: str, *hints: str) -> NoReturn:
     for hint in hints:
         print(hint)
     raise BotStartupError(message)
+
+
+_LIMIT_KEYS = ("max_budget", "max_execution_time", "max_steps")
+_AGENT_FILE_KEYS = ("name", "instructions", "model", "llm", "knowledge", "tools", *_LIMIT_KEYS)
+
+
+def _fill_env(value: Any) -> Any:
+    """Replace ``${VAR}`` as in a bot file, also without praisonai-code; an unset one stays."""
+    if isinstance(value, str):
+        return re.sub(r"\$\{([^}]+)\}", lambda m: os.environ.get(m[1], m[0]), value)
+    if isinstance(value, dict):
+        return {k: _fill_env(v) for k, v in value.items()}
+    return [_fill_env(v) for v in value] if isinstance(value, list) else value
 
 
 async def _serve_bot(bot: Any) -> None:
@@ -175,7 +189,11 @@ class BotCapabilities:
     session_id: Optional[str] = None
     user_id: Optional[str] = None
     streaming_config: Optional[StreamingConfig] = None
-    
+
+    # Voice replies
+    voice_mode: Optional[str] = None  # off, always, match_inbound; wins over auto_tts
+    voice: Optional[Any] = None  # The channel's ``voice:`` block; wins over the options
+
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary."""
         return {
@@ -200,6 +218,8 @@ class BotCapabilities:
             "tts_voice": self.tts_voice,
             "tts_model": self.tts_model,
             "auto_tts": self.auto_tts,
+            "voice_mode": self.voice_mode,
+            "voice": self.voice,
             "stt": self.stt,
             "stt_model": self.stt_model,
             "stream": self.stream,
@@ -321,8 +341,12 @@ class BotHandler:
             access={k: v for k in ACCESS_KEYS if (v := getattr(channel, k, None)) not in (None, [])},
             allow_bots=bool(getattr(channel, "allow_bots", False)),
             bot_loop_protection=getattr(channel, "bot_loop_protection", None),
+            # Only the written keys: the default ``enabled: False`` would switch
+            # off a block that sets just ``mode``.
+            voice=channel.voice.model_dump(exclude_unset=True) if channel.voice is not None
+            else (channel.model_extra or {}).get("tts"),
         )
-        
+
         streaming = channel.streaming
         if capabilities.stream and streaming and (
             platform in ("telegram", "discord", "slack")
@@ -374,11 +398,7 @@ class BotHandler:
                 mode=channel.whatsapp_mode if hasattr(channel, 'whatsapp_mode') and channel.whatsapp_mode else "cloud",
                 creds_dir=channel.creds_dir if hasattr(channel, 'creds_dir') else None,
                 graph_api_version=getattr(channel, "graph_api_version", None),
-                **{**only, "respond_to_all": not (
-                    channel.allowed_users or channel.allowlist or channel.blocklist
-                    or channel.unknown_user_policy in ("deny", "pair")
-                ) and (not (only["allowed_numbers"] or only["allowed_groups"])
-                       if only["respond_to_all"] is None else only["respond_to_all"])},
+                **{**only, "respond_to_all": web_responds_to_all(channel)},
             )
         elif platform == "email":
             self.start_email(
@@ -776,14 +796,14 @@ class BotHandler:
                 _fail(
                     "Error: WhatsApp access token required (Cloud mode)",
                     "Provide via --token or WHATSAPP_ACCESS_TOKEN environment variable",
-                    "Or use --mode web for token-free QR scan mode",
+                    "Or use --mode web (in a bot file: channels.whatsapp.whatsapp_mode: web) for token-free QR scan mode",
                 )
             
             if not phone_number_id:
                 _fail(
                     "Error: WhatsApp phone number ID required (Cloud mode)",
                     "Provide via --phone-id or WHATSAPP_PHONE_NUMBER_ID environment variable",
-                    "Or use --mode web for token-free QR scan mode",
+                    "Or use --mode web (in a bot file: channels.whatsapp.whatsapp_mode: web) for token-free QR scan mode",
                 )
         
         # Set auto-approve if enabled
@@ -824,25 +844,35 @@ class BotHandler:
             chats = bot.config.allowed_channels
             numbers = split_ids([*split_ids(allowed_numbers), *bot.config.allowed_users])
             groups = split_ids(allowed_groups)
+            everyone = bot.config.unknown_user_policy == "allow" and not chats
+            answers_owner = bot.config.owner_user_id and not is_sender_blocked(
+                bot.config, bot.config.owner_user_id, "whatsapp")
+            owner = " + the owner" if answers_owner and not everyone else ""
             if respond_to_all and not chats:
                 print("Filtering: responding to ALL messages")
             elif respond_to_all:  # allowed_channels limits it, and allowed_groups adds nothing
                 listed = f"numbers: {', '.join(numbers)} + " if numbers else ""
-                print(f"Filtering: self + {listed}everyone in chats: {', '.join(chats)}")
-            elif numbers or groups:
+                print(f"Filtering: self + {listed}everyone in chats: {', '.join(chats)}{owner}")
+            elif everyone or numbers or groups:
                 parts = []
-                if numbers:
+                if everyone:
+                    blocked = split_ids(access_setting(bot.config, "blocklist"))
+                    parts.append("everyone in direct messages"
+                                 + (" (except users on the blocklist)" if blocked else ""))
+                elif numbers:
                     parts.append(f"numbers: {', '.join(numbers)}")
                 if groups:
                     parts.append(f"groups: {', '.join(groups)}")
-                print(f"Filtering: self + {' + '.join(parts)}")
+                print(f"Filtering: self + {' + '.join(parts)}{owner}")
             elif (denies_unknown(bot.config)
-                  or bot.config.unknown_user_policy == "pair"):
+                  or bot.config.unknown_user_policy == "pair"
+                  or (answers_owner and not chats)):
                 print("Filtering: self + the owner and paired users")
             elif chats:
-                print(f"Filtering: self + everyone in chats: {', '.join(chats)}")
+                print(f"Filtering: self + everyone in chats: {', '.join(chats)}{owner}")
             else:
-                print("Filtering: self-only (message yourself to interact)")
+                print("Filtering: self-only (message yourself to interact). To answer others, list them "
+                      "in allowed_users, or set respond_to_all: true, in the bot file.")
         else:
             self._print_startup_info("WhatsApp", capabilities)
             print(f"Webhook server on port {webhook_port}")
@@ -1048,6 +1078,14 @@ class BotHandler:
             kwargs["bot_loop_protection"] = dict(capabilities.bot_loop_protection)
         if capabilities.stt_model:  # --stt-model also picks the voice note model
             kwargs.setdefault("metadata", {})["stt"] = {"model": capabilities.stt_model}
+        voice = capabilities.voice
+        mode = capabilities.voice_mode or ("always" if capabilities.auto_tts else None)
+        if voice is None and mode:
+            voice = {"mode": mode, "voice": capabilities.tts_voice}
+            if capabilities.tts_model:
+                voice["model"] = capabilities.tts_model
+        if voice is not None:  # read by ``resolve_tts_config``
+            kwargs.setdefault("metadata", {})["voice"] = voice
         return kwargs
 
     @classmethod
@@ -1167,8 +1205,6 @@ class BotHandler:
         Returns:
             Configured Agent instance
         """
-        from praisonaiagents import Agent
-        
         # Intercept Recipe Adapter
         if capabilities and capabilities.recipe:
             from praisonaiagents.gateway.adapters.recipe_adapter import RecipeBotAdapter
@@ -1180,110 +1216,83 @@ class BotHandler:
         # Get agent kwargs from capabilities (DRY)
         agent_kwargs = self._get_agent_kwargs(capabilities)
         
-        # If we have a pre-parsed agent config dict (from bot YAML --config),
-        # use it directly instead of loading from file
-        if agent_config_dict:
-            yaml_tools = agent_config_dict.get("tools", [])
-            if isinstance(yaml_tools, list):
-                all_tools = self._resolve_tools(yaml_tools) + tools
-            else:
-                all_tools = tools
-            
-            # Parse capabilities from YAML agent config
-            if agent_config_dict.get("memory") and "memory" not in agent_kwargs:
-                agent_kwargs["memory"] = True
-            if agent_config_dict.get("knowledge"):
-                k = agent_config_dict["knowledge"]
-                if isinstance(k, list) and "knowledge" not in agent_kwargs:
-                    agent_kwargs["knowledge"] = k
-                elif "knowledge" not in agent_kwargs:
-                    agent_kwargs["knowledge"] = True
-            if agent_config_dict.get("llm") and "llm" not in agent_kwargs:
-                agent_kwargs["llm"] = agent_config_dict["llm"]
-            limit_keys = ("max_budget", "max_execution_time", "max_steps")
-            limits = {k: agent_config_dict[k] for k in limit_keys if agent_config_dict.get(k) is not None}
-            if limits:
-                from praisonaiagents import ExecutionConfig
+        if not agent_config_dict and file_path:
+            agent_config_dict = self._read_agent_file(file_path)
 
-                agent_kwargs["execution"] = ExecutionConfig(**limits)
-            
-            return Agent(
-                name=agent_config_dict.get("name", "assistant"),
-                instructions=agent_config_dict.get("instructions", "You are a helpful assistant."),
-                tools=all_tools if all_tools else None,
-                **agent_kwargs,
-            )
-        
-        # Default agent if no file
-        if not file_path:
-            return Agent(
-                name="assistant",
-                instructions="You are a helpful assistant.",
-                tools=tools if tools else None,
-                **agent_kwargs,
-            )
-        
-        # Resolve file path - try current dir first, then check if it's absolute
-        resolved_path = file_path
-        if not os.path.isabs(file_path):
-            # Try relative to current working directory
-            cwd_path = os.path.join(os.getcwd(), file_path)
-            if os.path.exists(cwd_path):
-                resolved_path = cwd_path
-        
-        if not os.path.exists(resolved_path):
-            print(f"Warning: Agent file not found: {file_path} (resolved: {resolved_path})")
-            return Agent(
-                name="assistant",
-                instructions="You are a helpful assistant.",
-                tools=tools if tools else None,
-                **agent_kwargs,
-            )
-        
+        # Neither a file nor a block gives the default assistant
+        return self._agent_from(agent_config_dict or {}, tools, agent_kwargs)
+
+    @staticmethod
+    def _read_agent_file(file_path: str) -> Dict[str, Any]:
+        """Return the settings of the first agent in ``file_path``, or exit with a message."""
+        from ...bots._config_compose import load_composed_yaml
+
+        if not os.path.exists(file_path):
+            _fail(f"Error: Agent file not found: {file_path}")
         try:
-            from ...bots._config_compose import load_composed_yaml
-            config = load_composed_yaml(resolved_path)
-            
-            # Support both list-style and dict-style YAML agents
-            agent_config = None
-            if "agents" in config and config["agents"]:
-                agents = config["agents"]
-                if isinstance(agents, list):
-                    # List style: agents: - name: foo
-                    agent_config = agents[0]
-                elif isinstance(agents, dict):
-                    # Dict style: agents: searcher: name: foo
-                    first_key = next(iter(agents))
-                    agent_config = agents[first_key]
-            
-            if not agent_config:
-                agent_config = config
-            
-            # Merge tools from YAML and capabilities
-            yaml_tools = agent_config.get("tools", [])
-            all_tools = self._resolve_tools(yaml_tools) + tools
-            
-            # Override llm from YAML if not provided in capabilities
-            if "llm" not in agent_kwargs and agent_config.get("llm"):
-                agent_kwargs["llm"] = agent_config.get("llm")
-            
-            return Agent(
-                name=agent_config.get("name", "assistant"),
-                instructions=agent_config.get("instructions", "You are a helpful assistant."),
-                tools=all_tools if all_tools else None,
-                **agent_kwargs,
-            )
+            config = load_composed_yaml(file_path)
         except Exception as e:
-            import traceback
-            print(f"Error loading agent: {e}")
-            traceback.print_exc()
-            return Agent(
-                name="assistant",
-                instructions="You are a helpful assistant.",
-                tools=tools if tools else None,
-                **agent_kwargs,
-            )
-    
+            _fail(f"Error: Could not read agent file {file_path}: {' '.join(str(e).split())}")
+        nested = isinstance(config, dict) and "agents" in config
+        agent = config["agents"] if nested else config
+        if nested and isinstance(agent, dict):
+            agent = list(agent.values())
+        if nested and isinstance(agent, list):
+            agent = agent[0] if agent else None
+        if not agent or not isinstance(agent, dict):
+            _fail(f"Error: Agent file {file_path} has no agent settings")
+        ignored = [k for k in agent if k not in _AGENT_FILE_KEYS] + [k for k in config if nested and k != "agents"]
+        if ignored:
+            logger.warning("Settings in %s that a bot does not use: %s", file_path, ", ".join(map(str, ignored)))
+        settings = {k: v for k, v in agent.items() if k in _AGENT_FILE_KEYS}
+        if not settings:
+            _fail(f"Error: Agent file {file_path} has no agent settings that a bot uses: {', '.join(_AGENT_FILE_KEYS)}")
+        return _fill_env(settings)
+
+    def _agent_from(self, config: Dict[str, Any], tools: List, agent_kwargs: Dict[str, Any]):
+        """Build the agent that ``config`` describes. Command line options in ``agent_kwargs`` win."""
+        from praisonaiagents import Agent
+        from ..._code_bridge import code_available
+        from ...bots._config_schema import AgentConfigSchema, resolve_model_by_provider
+
+        yaml_tools = [] if config.get("tools") is None else config["tools"]
+        if not isinstance(yaml_tools, list) or not all(isinstance(t, str) for t in yaml_tools):
+            _fail("Error: `tools` in the agent settings must be a list of tool names")
+        all_tools = self._resolve_tools(yaml_tools) + tools
+
+        if config.get("memory"):
+            agent_kwargs.setdefault("memory", True)
+        knowledge = config.get("knowledge") or None
+        if isinstance(knowledge, str):
+            knowledge = [knowledge]
+        if knowledge:
+            if knowledge is not True and not (isinstance(knowledge, list) and all(isinstance(k, str) for k in knowledge)):
+                _fail("Error: `knowledge` in the agent settings must be true or a list of files")
+            agent_kwargs.setdefault("knowledge", knowledge)
+        llm = config.get("model") or config.get("llm")
+        if llm:
+            if str(llm).strip().lower() == "auto":  # without praisonai-code, Agent picks the default
+                llm = resolve_model_by_provider() if code_available() else None
+            if llm:
+                agent_kwargs.setdefault("llm", llm)
+        limits = {k: config[k] for k in _LIMIT_KEYS if config.get(k) is not None}
+        if limits:
+            from praisonaiagents import ExecutionConfig
+
+            try:  # the core takes a limit of the wrong type and fails, or ignores it, in each chat
+                AgentConfigSchema(**limits)
+            except ValueError as e:
+                _fail("Error: Invalid agent settings: " + "; ".join(f"`{x['loc'][0]}`: {x['msg']}" for x in e.errors()))
+            agent_kwargs["execution"] = ExecutionConfig(**limits)
+
+        instructions = config.get("instructions")
+        return Agent(
+            name=config.get("name") or "assistant",
+            instructions="You are a helpful assistant." if instructions is None else instructions,
+            tools=all_tools or None,
+            **agent_kwargs,
+        )
+
     def _build_tools(self, capabilities: BotCapabilities) -> List:
         """Build tools list from capabilities."""
         import os
@@ -1423,6 +1432,8 @@ class BotHandler:
 
 def _add_capability_args(parser) -> None:
     """Add capability arguments to a parser."""
+    from praisonai_bot.bots._tts import MODE_ALWAYS, MODE_MATCH_INBOUND, MODE_OFF, _coerce_mode
+
     # Agent configuration
     parser.add_argument("--agent", help="Path to agent YAML configuration file")
     parser.add_argument("--recipe", help="Recipe name to execute as the bot")
@@ -1467,6 +1478,9 @@ def _add_capability_args(parser) -> None:
     parser.add_argument("--tts-voice", default="alloy", help="TTS voice (alloy, echo, fable, onyx, nova, shimmer)")
     parser.add_argument("--tts-model", help="TTS model (default: openai/gpt-audio-1.5)")
     parser.add_argument("--auto-tts", action="store_true", help="Auto-convert all responses to speech")
+    parser.add_argument("--voice-mode", type=lambda v: _coerce_mode(v, v),
+                        choices=[MODE_OFF, MODE_ALWAYS, MODE_MATCH_INBOUND],
+                        help="When to also reply by voice (overrides --auto-tts)")
     parser.add_argument("--stt", action="store_true", help="Enable STT tool for speech-to-text")
     parser.add_argument("--stt-model", help="STT model (default: openai/gpt-transcribe)")
 
@@ -1495,6 +1509,7 @@ def _build_capabilities_from_args(args) -> BotCapabilities:
         tts_voice=getattr(args, "tts_voice", "alloy"),
         tts_model=getattr(args, "tts_model", None),
         auto_tts=getattr(args, "auto_tts", False),
+        voice_mode=getattr(args, "voice_mode", None),
         stt=getattr(args, "stt", False),
         stt_model=getattr(args, "stt_model", None),
         session_id=getattr(args, "session_id", None),

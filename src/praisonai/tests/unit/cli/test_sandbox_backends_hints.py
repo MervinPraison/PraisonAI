@@ -30,6 +30,25 @@ def test_unavailable_backends_show_install_hint(monkeypatch, capsys):
     assert "  custom: Unavailable\n" in out
 
 
+def test_available_ssh_shows_what_it_needs(monkeypatch, capsys):
+    pytest.importorskip("praisonai_sandbox")
+    from praisonaiagents.sandbox import _sandbox_bridge
+
+    # No cloud SDK is imported and no docker process is started here.
+    registry = _sandbox_bridge.get_sandbox_registry().default()
+    monkeypatch.setattr(registry, "list_names", lambda: ["ssh"])
+    monkeypatch.setattr(
+        _sandbox_bridge, "_package_installed", lambda name: name == "asyncssh"
+    )
+
+    SandboxHandler().status()
+
+    assert (
+        "  ssh: Available (needs host: pass SSHSandbox(host=...) in Python)\n"
+        in capsys.readouterr().out
+    )
+
+
 @pytest.mark.parametrize("command", [lambda h: h.run(code="1", sandbox_type="nope"),
                                      lambda h: h.shell(sandbox_type="nope")])
 def test_unknown_backend_exits_with_install_hint(command, capsys):

@@ -2,6 +2,7 @@
 
 A dangerous tool declared by an agent must hit the denied-by-default check
 whether the agents are a mapping, a list, or the classic ``roles:`` mapping.
+The same goes for a tool of a task, inside an agent or in the file's own list.
 """
 import pytest
 
@@ -12,6 +13,11 @@ LAYOUTS = {
     "dict": "agents:\n  helper:\n    tools: [execute_command]\n",
     "list": "agents:\n  - name: helper\n    tools: [execute_command]\n",
     "roles": "roles:\n  helper:\n    tools: [execute_command]\n",
+    "task": "agents:\n  helper:\n    tasks: {empty: , t: {tools: [execute_command]}}\n",
+    "task of a listed agent": "agents:\n  - name: helper\n    tasks: [{name: t, tools: execute_command}]\n",
+    "task of a role": "roles:\n  helper:\n    tasks: {t: {tools: [execute_command]}}\n",
+    "top-level tasks": "agents:\n  - name: helper\ntasks: [{agent: helper, tools: [execute_command]}]\n",
+    "top-level task mapping": "agents:\n  - name: helper\ntasks: {t: {tools: [execute_command]}}\n",
 }
 
 

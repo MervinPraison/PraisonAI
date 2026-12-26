@@ -1,0 +1,6 @@
+{
+  "$source": "https://docs.slack.dev/reference/events/url_verification",
+  "token": "made-up-verification-token",
+  "challenge": "3eZbrw1aBm2rZgRNFdxV2595E9CY3gmdALWMmHkvFXO7tYXAYM8P",
+  "type": "url_verification"
+}

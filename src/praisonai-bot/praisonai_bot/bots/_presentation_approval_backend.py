@@ -55,6 +55,10 @@ class PresentationApprovalBackend:
             used to render the approval presentation on a chat channel.
         target: Optional default channel/chat id passed to ``channel_send_func``.
         timeout: Seconds to wait for a decision before failing closed.
+        channel_edit_func: Optional async callable ``(target, handle, text)``
+            that replaces a card once its request ended without an answer.
+            ``handle`` is what ``channel_send_func`` returned. Without it the
+            outcome is sent as a new message.
     """
 
     def __init__(
@@ -64,12 +68,14 @@ class PresentationApprovalBackend:
         channel_send_func: Optional[Any] = None,
         target: Optional[str] = None,
         timeout: float = 300.0,
+        channel_edit_func: Optional[Any] = None,
     ) -> None:
         self._handler = PresentationApprovalHandler(store=store)
         self._allowed_actors: Optional[Set[str]] = (
             {str(a) for a in allowed_actors} if allowed_actors is not None else None
         )
         self._channel_send_func = channel_send_func
+        self._channel_edit_func = channel_edit_func
         self._target = target
         self._timeout = timeout
         # The loop the channel runs on: taps arrive there, and the bot's HTTP
@@ -113,6 +119,7 @@ class PresentationApprovalBackend:
         actor: Optional[str] = None,
         approver: Optional[str] = None,
         modified_args: Optional[dict] = None,
+        removed_args: Optional[list] = None,
     ) -> bool:
         """Resolve a pending approval from an inbound button tap.
 
@@ -126,9 +133,14 @@ class PresentationApprovalBackend:
             approval_id,
             decision,
             modified_args=modified_args,
+            removed_args=removed_args,
             actor=actor,
             approver=approver,
         )
+
+    def card_state(self, approval_id: str, actor: Optional[str] = None) -> str:
+        """See :meth:`PresentationApprovalHandler.card_state`."""
+        return self._handler.card_state(approval_id, actor)
 
     # ── ApprovalProtocol ────────────────────────────────────────────────
     async def request_approval(self, request) -> Any:
@@ -152,12 +164,15 @@ class PresentationApprovalBackend:
             approval_id=request.approval_id,
             agent_name=request.agent_name,
             session_id=request.session_id,
+            channel_edit_func=self._channel_edit_func,
+            liveness=getattr(request, "liveness", None),
         )
 
         return ApprovalDecision(
             approved=bool(result.get("approved")),
             reason=result.get("reason", ""),
             modified_args=result.get("modified_args", {}),
+            **{k: result[k] for k in ("removed_args",) if k in result},
             metadata={"approval_id": request.approval_id},
         )
 

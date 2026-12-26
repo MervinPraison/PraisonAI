@@ -1,0 +1,50 @@
+{
+  "$source": [
+    "https://core.telegram.org/bots/api#message",
+    "https://core.telegram.org/bots/api#photosize"
+  ],
+  "update_id": 10004,
+  "message": {
+    "message_id": 1367,
+    "from": {
+      "id": 1111111,
+      "is_bot": false,
+      "first_name": "Ann",
+      "last_name": "Example",
+      "username": "ann_example",
+      "language_code": "en"
+    },
+    "chat": {
+      "id": 1111111,
+      "first_name": "Ann",
+      "last_name": "Example",
+      "username": "ann_example",
+      "type": "private"
+    },
+    "date": 1766701367,
+    "photo": [
+      {
+        "file_id": "AgACAgIAAxkBAAIBs",
+        "file_unique_id": "AQADexamples",
+        "file_size": 1523,
+        "width": 90,
+        "height": 67
+      },
+      {
+        "file_id": "AgACAgIAAxkBAAIBm",
+        "file_unique_id": "AQADexamplem",
+        "file_size": 21440,
+        "width": 320,
+        "height": 240
+      },
+      {
+        "file_id": "AgACAgIAAxkBAAIBx",
+        "file_unique_id": "AQADexamplex",
+        "file_size": 98211,
+        "width": 800,
+        "height": 600
+      }
+    ],
+    "caption": "What is on this picture?"
+  }
+}

@@ -9,19 +9,19 @@ This directory contains examples demonstrating core concepts of the PraisonAI pa
 npm install praisonai
 ```
 
-2. Run any example using ts-node:
+2. Run any example with [tsx](https://tsx.is), on Node.js 18 or newer:
 ```bash
 # Run single agent example
-npx ts-node examples/concepts/single-agent.ts
+npx tsx examples/concepts/single-agent.ts
 
 # Run multi-agent example
-npx ts-node examples/concepts/multi-agent.ts
+npx tsx examples/concepts/multi-agent.ts
 
 # Run task-based agent example
-npx ts-node examples/concepts/task-based-agent.ts
+npx tsx examples/concepts/task-based-agent.ts
 ```
 
-> **Note**: These examples assume you have installed the `praisonai` package from npm. If you're running these examples from within the package source code, the imports will automatically use the local package code.
+> **Note**: These examples assume you have installed the `praisonai` package from npm. If you're running these examples from within the package source code, run `npm run build` first: the imports then use the package you built.
 
 ## Examples
 

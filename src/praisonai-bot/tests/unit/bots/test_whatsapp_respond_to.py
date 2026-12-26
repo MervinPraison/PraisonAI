@@ -45,7 +45,7 @@ def test_the_command_line_names_who_is_answered(mode, args, cloud, web, monkeypa
     ({"respond_to": 15550001}, [LISTED], [LISTED]),
     ({"allowed_numbers": [LISTED]}, [LISTED], [LISTED]),
     ({"respond_to": "${UNSET_NUMBERS}"}, [], []),
-    ({"respond_to": []}, [LISTED, OTHER], [LISTED, OTHER]),  # as ``allowed_users: []``
+    ({"respond_to": []}, [LISTED, OTHER], []),  # as ``allowed_users: []``
     ({"respond_to": ["15550002"], "allowed_users": [LISTED]}, [LISTED], [LISTED]),
     ({"respond_to": [LISTED], "respond_to_all": True}, [LISTED, OTHER], [LISTED, OTHER]),
     ({"allowed_users": [LISTED], "respond_to_all": True}, [LISTED], [LISTED]),
@@ -74,6 +74,63 @@ def test_a_web_channel_that_is_limited_does_not_answer_everyone(channel, tmp_pat
     groups = "respond_to_all" not in channel
     assert routes._web_reaches_agent(bot, OTHER, chat=GROUP) is groups
     assert not routes._web_reaches_agent(bot, OTHER, chat="999@g.us")
+
+
+ACCOUNT = "15557777"
+
+
+@pytest.mark.parametrize("settings, stranger, group", [
+    ({}, False, False),
+    ({"allowed_users": []}, False, False),
+    ({"allowed_channels": []}, False, False),
+    ({"allowed_channels": [" "]}, False, False),
+    ({"allowed_channels": ["${UNSET_CHAT}"]}, False, False),
+    ({"owner_user_id": LISTED}, False, False),
+    ({"respond_to_all": False}, False, False),
+    ({"respond_to_all": "${UNSET_ANSWER}"}, False, False),
+    ({"allowed_users": [LISTED]}, False, False),
+    ({"unknown_user_policy": "deny"}, False, False),
+    ({"unknown_user_policy": "pair"}, False, False),
+    ({"allowed_channels": [GROUP]}, False, True),
+    ({"allowed_channels": [GROUP], "owner_user_id": ACCOUNT}, False, True),
+    ({"respond_to_all": ["15550001"]}, False, False),
+    ({"respond_to_all": True}, True, True),
+    ({"respond_to_all": "yes"}, True, True),
+])
+@pytest.mark.parametrize("start", [
+    routes._started_by_cli, routes._started_by_botos, routes._started_by_bot_class])
+def test_web_mode_answers_the_account_and_whom_the_settings_name(
+        start, settings, stranger, group, tmp_path, monkeypatch):
+    mode = "whatsapp_mode" if start is routes._started_by_cli else "mode"
+    bot = start("whatsapp", {mode: "web", **settings}, tmp_path, monkeypatch)
+    assert routes._web_reaches_agent(bot, OTHER) is stranger
+    assert routes._web_reaches_agent(bot, OTHER, chat=GROUP) is group
+    assert routes._web_reaches_agent(bot, ACCOUNT, from_me=True)  # its chat with itself
+    # What it writes to somebody else starts a turn only where everyone is answered.
+    friend = f"{OTHER}@s.whatsapp.net"
+    assert routes._web_reaches_agent(bot, ACCOUNT, chat=friend, from_me=True) is stranger
+    if settings.get("owner_user_id") == LISTED:
+        assert routes._web_reaches_agent(bot, LISTED)
+
+
+def test_the_account_itself_can_be_on_the_blocklist():
+    from praisonai_bot.bots import WhatsAppBot
+
+    bot = WhatsAppBot(mode="web", respond_to_all=True,
+                      config=BotConfig(metadata={"blocklist": [ACCOUNT]}))
+    assert routes._web_reaches_agent(bot, OTHER)
+    assert not routes._web_reaches_agent(bot, ACCOUNT, chat=f"{OTHER}@s.whatsapp.net", from_me=True)
+
+
+@pytest.mark.parametrize("start", [
+    routes._started_by_cli, routes._started_by_botos, routes._started_by_bot_class])
+def test_web_mode_answers_everyone_when_the_policy_says_so(start, tmp_path, monkeypatch):
+    mode = "whatsapp_mode" if start is routes._started_by_cli else "mode"
+    bot = start("whatsapp", {mode: "web", "unknown_user_policy": "allow"}, tmp_path, monkeypatch)
+    assert _answered(bot, True) == [LISTED, OTHER]
+    assert routes._web_reaches_agent(bot, ACCOUNT, from_me=True)
+    # In groups too from a bot file; elsewhere the policy is about direct messages.
+    assert routes._web_reaches_agent(bot, OTHER, chat=GROUP) is (start is routes._started_by_cli)
 
 
 def test_respond_to_adds_to_the_given_config():

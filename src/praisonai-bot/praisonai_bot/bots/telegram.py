@@ -58,7 +58,7 @@ from ._commands import (
 )
 from . import _automations
 from ._session import RESTART_NOTICE, BotSessionManager
-from ._debounce import ArrivalOrder, InboundDebouncer, should_debounce_inbound
+from ._debounce import ArrivalOrder, InboundDebouncer, join_burst, should_debounce_inbound
 from ._album import (
     AlbumCoalescer,
     resolve_album_window_ms,
@@ -159,28 +159,11 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
         self._command_handlers: Dict[str, Callable] = {}
         self._started_at: Optional[float] = None
         
-        # Create run control if busy mode is configured
-        run_control = None
-        if hasattr(self.config, 'busy_mode') and self.config.busy_mode != "queue":
-            try:
-                from ._run_control import (
-                    SessionRunControl,
-                    make_approval_supersede_callback,
-                )
-                run_control = SessionRunControl(
-                    busy_mode=self.config.busy_mode,
-                    busy_ack_template=getattr(self.config, 'busy_ack', "⏳ {action} — will be considered next"),
-                    on_supersede=make_approval_supersede_callback(),
-                )
-            except ImportError:
-                logger.warning("Run control not available, falling back to basic session management")
-        
         # Use helper to build session manager
         from ._session import build_session_manager
         self._session: BotSessionManager = build_session_manager(
-            self.config, 
+            self.config,
             platform="telegram",
-            run_control=run_control
         )
         self._debouncer: InboundDebouncer = InboundDebouncer(
             debounce_ms=self.config.debounce_ms,
@@ -494,24 +477,37 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
             logger.error("Approval callback error: %s", e)
             handled = False
 
+        username = getattr(getattr(query, "from_user", None), "username", None)
+        who = f"@{username}" if username else f"user {ctx.user_id}"
+        verdict = "✅ Approved" if decision in ("allow", "always") else "❌ Denied"
+        note = f"{verdict} by {who}" if handled else (
+            "⚠️ Approval could not be processed "
+            "(expired, already resolved, or not authorised)."
+        )
+        state = "stale"
         try:
-            if handled:
-                verdict = "✅ Approved" if decision in ("allow", "always") else "❌ Denied"
-                await query.edit_message_text(
-                    text=f"{query.message.text}\n\n{verdict}",
-                    parse_mode="Markdown",
-                )
-            else:
-                await query.edit_message_text(
-                    text=(
-                        f"{query.message.text}\n\n"
-                        "⚠️ Approval could not be processed "
-                        "(expired, already resolved, or not authorised)."
-                    ),
-                    parse_mode="Markdown",
-                )
+            if not handled and hasattr(self._approval_backend, "card_state"):
+                state = self._approval_backend.card_state(approval_id, ctx.user_id)
+            if state == "settled":
+                # Keep the outcome on the card, only make sure no button is left.
+                await query.edit_message_reply_markup(reply_markup=None)
+            elif state != "open":  # someone else can still answer an open one
+                body = query.message.text
+                # Telegram counts UTF-16 units. A full card has no room for the note.
+                if len(f"{body}\n\n{note}".encode("utf-16-le")) > 2 * 4096:
+                    body = f"{body[:len(body) // 2]}…"
+                # Plain text, as the card was sent: markup in an argument could
+                # make Telegram refuse the edit and leave the buttons.
+                await query.edit_message_text(text=f"{body}\n\n{note}")
         except Exception as e:  # noqa: BLE001 — message edit is best-effort
-            logger.debug("Failed to update approval message: %s", e)
+            # A settled card usually has no buttons left, which Telegram refuses.
+            level = logging.DEBUG if state == "settled" else logging.WARNING
+            logger.log(level, "Failed to update approval message: %s", e)
+            if handled:
+                try:
+                    await self.send_message(ctx.chat_id, note)
+                except Exception as e2:  # noqa: BLE001 — the decision stands without it
+                    logger.warning("Failed to send approval outcome: %s", e2)
 
         return f"Approval {approval_id} {'resolved' if handled else 'unresolved'}"
 
@@ -569,6 +565,14 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
             else:
                 logger.debug(f"Unhandled callback: {query.data}")
 
+    async def _edit_approval_card(self, target: str, message_id: str, text: str) -> None:
+        """Replace an approval card by *text*. An edit without markup drops its buttons."""
+        await deliver_with_retry(
+            lambda: self.edit_message(target, message_id, text),
+            policy=self._outbound_backoff,
+            platform="telegram",
+        )
+
     def register_approval_backend(self, backend, target: Optional[str] = None) -> None:
         """Wire a durable :class:`PresentationApprovalBackend` to this channel.
 
@@ -577,7 +581,7 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
 
         * gives the backend a ``channel_send_func`` (:meth:`render_presentation`)
           and default ``target`` so it can render Allow/Deny buttons onto the
-          chat; and
+          chat, and a ``channel_edit_func`` to close cards nobody answered; and
         * enables the ``/approve`` interactive route so inbound taps resolve
           against the backend's SQLite-persisted, actor-authorised store.
 
@@ -599,6 +603,7 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
                 backend._channel_send_func = self.render_presentation
                 if target is not None:
                     backend._target = str(target)
+                backend._channel_edit_func = self._edit_approval_card
             except Exception:  # noqa: BLE001
                 pass
         elif target is not None:
@@ -795,6 +800,15 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
                     _record_passive_group_message(self, passive[0])
                 return
 
+            def supersede():
+                # This message waits for earlier turns before it reaches ``chat()``.
+                if self._agent and not message.is_command:
+                    self._session.supersede_run(
+                        message.sender.user_id if message.sender else "unknown",
+                        str(update.message.chat_id or ""),
+                        str(update.message.message_id), message.content,
+                    )
+
             grouped = None
             if self._message_handlers:
                 # Handlers and turn stay one step, as before. A burst is one
@@ -807,14 +821,19 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
                         message.content, has_media=not update.message.text
                     )
                 ):
-                    batch = await self._debouncer.debounce(
-                        (message.sender.user_id if message.sender else "unknown",
-                         update.message.chat_id, message.thread_id, burst),
+                    sender_id = message.sender.user_id if message.sender else "unknown"
+                    batch = await join_burst(
+                        self._debouncer, self._session,
+                        (sender_id, update.message.chat_id, message.thread_id, burst),
                         message.content, item=message,
+                        user_id=sender_id, chat_id=str(update.message.chat_id or ""),
+                        message_id=str(update.message.message_id),
+                        account=getattr(self.config, "account", "default"),
                     )
                     if batch is None:
                         return
                     grouped = list(batch.items)
+                supersede()
                 await place.reached()
             for handled in grouped or ():
                 for handler in self._message_handlers:
@@ -908,7 +927,12 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
                         has_media=bool(attachments) or _native_media,
                     ):
                         key = (user_id, chat_id, message.thread_id, burst)
-                        batch = await self._debouncer.debounce(key, message_text)
+                        batch = await join_burst(
+                            self._debouncer, self._session, key, message_text,
+                            user_id=user_id, chat_id=str(chat_id),
+                            message_id=str(update.message.message_id),
+                            account=getattr(self.config, "account", "default"),
+                        )
                         if batch is None:
                             # Superseded by a later message in the same burst:
                             # that caller's single turn already carries this
@@ -924,6 +948,7 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
                     # Control/empty/media-bearing message: never held in the
                     # debounce window, dispatch as its own turn.
 
+                    supersede()
                     await place.reached()
 
                     # Check if streaming is enabled and configured
@@ -1125,6 +1150,8 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
                         await self._ack.done(ack_ctx, react_fn=_tg_react, unreact_fn=_tg_unreact)
                 except Exception as e:
                     logger.error(f"Agent error: {safe_log_message(e)}")
+                    if ack_ctx:
+                        await self._ack.clear(ack_ctx, unreact_fn=_tg_unreact)
                     await update.message.reply_text(failure_reply_text(e))
                 finally:
                     # Inbound media is cached to temp files for this turn only;
@@ -2871,13 +2898,16 @@ async def process_inbound_telegram_message(
         # every channel. A reply to the bot is an implicit mention (#5029).
         bot_username = bot._bot_user.username.lower() if bot._bot_user and bot._bot_user.username else ""
         mention_handle = f"@{bot_username}" if bot_username else ""
+        mention = MentionFacts(
+            explicit=bool(mention_handle and mention_handle in message.content.lower()),
+            reply_to_bot=_is_reply_to_bot(update, bot),
+        )
+        # For the ack scope, which the standalone and gateway handlers check later.
+        message._addresses_bot = mention.explicit or mention.reply_to_bot
         admission = decide_group_admission(
             bot.config,
             chat_type=message.channel.channel_type,
-            mention=MentionFacts(
-                explicit=bool(mention_handle and mention_handle in message.content.lower()),
-                reply_to_bot=_is_reply_to_bot(update, bot),
-            ),
+            mention=mention,
             is_command=message.message_type == MessageType.COMMAND,
         )
         if not admission.admit:

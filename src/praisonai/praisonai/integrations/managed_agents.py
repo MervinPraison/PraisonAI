@@ -194,6 +194,196 @@ class VaultManager:
         self.client.beta.vaults.delete(vault_id)
 
 
+class DeploymentManager:
+    """Manager for Anthropic scheduled deployments.
+
+    Anthropic runs the schedule, and each run is a new session. The local
+    ``praisonai schedule`` timer is not involved. Needs ``anthropic>=0.109.0``.
+
+    Example::
+
+        deployments = DeploymentManager(client)
+        created = deployments.create(
+            "Weekly report", "Write the weekly report.",
+            cron="0 20 * * 5", timezone="America/New_York",
+            agent_id="agent_01...", environment_id="env_01...", budget_usd=20,
+        )
+        deployments.runs(created["id"])
+        deployments.pause(created["id"])
+    """
+
+    def __init__(self, client: Any):
+        self.client = client
+
+    @staticmethod
+    def _resource(client: Any, name: str = "deployments") -> Any:
+        resource = getattr(client.beta, name, None)
+        if resource is None:
+            raise RuntimeError(
+                "The installed anthropic SDK has no scheduled deployments. "
+                "Install with: pip install 'anthropic>=0.109.0'"
+            )
+        return resource
+
+    def create(
+        self,
+        name: str,
+        prompt: str,
+        cron: str,
+        timezone: str,
+        agent_id: str,
+        environment_id: str,
+        budget_usd: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Register a schedule that sends ``prompt`` to a new session on each run.
+
+        The request is never repeated, because a second one would register a
+        second schedule. After a lost connection, look at ``list()`` first.
+
+        Args:
+            name: Deployment name
+            prompt: User message that starts each session
+            cron: Five POSIX fields (e.g. "0 20 * * 5")
+            timezone: IANA name (e.g. "America/New_York")
+            agent_id: Agent to run
+            environment_id: Environment to run it in
+            budget_usd: Optional limit in US dollars for each single run
+
+        Raises:
+            ValueError: Bad cron, time zone or budget. Nothing was sent.
+            RuntimeError: The installed anthropic SDK is too old.
+        """
+        if len(cron.split()) != 5:
+            raise ValueError(f"cron needs exactly five fields, such as '0 20 * * 5': {cron!r}")
+        self._check_timezone(timezone)
+        kwargs: Dict[str, Any] = {}
+        if budget_usd is not None:
+            kwargs["budget"] = {
+                "type": "limit",
+                "max_list_cost": {"amount": self._cents(budget_usd), "currency": "USD"},
+            }
+        deployments = self._resource(self.client.with_options(max_retries=0))
+        try:
+            created = deployments.create(
+                name=name,
+                agent=agent_id,
+                environment_id=environment_id,
+                initial_events=[
+                    {"type": "user.message", "content": [{"type": "text", "text": prompt}]}
+                ],
+                schedule={"type": "cron", "expression": cron, "timezone": timezone},
+                **kwargs,
+            )
+        except TypeError as e:
+            # SDK 0.109 to 0.120 knows deployments, but not their budget.
+            if kwargs and "'budget'" in str(e):
+                raise RuntimeError(
+                    "The installed anthropic SDK has no deployment budgets. "
+                    "Install with: pip install 'anthropic>=0.121.0'"
+                ) from e
+            raise
+        return self._to_dict(created)
+
+    def list(self, **kwargs) -> List[Dict[str, Any]]:
+        """List one page: ``agent_id``, ``status``, ``include_archived``, ``limit``."""
+        page = self._resource(self.client).list(**kwargs)
+        return [self._to_dict(d) for d in getattr(page, "data", page)]
+
+    def retrieve(self, deployment_id: str) -> Dict[str, Any]:
+        """Retrieve one deployment. An archived one has ``archived_at`` set."""
+        return self._to_dict(self._resource(self.client).retrieve(deployment_id))
+
+    def pause(self, deployment_id: str) -> Dict[str, Any]:
+        """Stop future scheduled runs. Sessions already started continue."""
+        return self._to_dict(self._resource(self.client).pause(deployment_id))
+
+    def unpause(self, deployment_id: str) -> Dict[str, Any]:
+        """Let a paused deployment run on its schedule again."""
+        return self._to_dict(self._resource(self.client).unpause(deployment_id))
+
+    def archive(self, deployment_id: str) -> Dict[str, Any]:
+        """Archive a deployment. This is final."""
+        return self._to_dict(self._resource(self.client).archive(deployment_id))
+
+    def runs(self, deployment_id: str, **kwargs) -> List[Dict[str, Any]]:
+        """List one page of a deployment's runs: ``has_error``, ``limit``.
+
+        A run has either a ``session_id`` or an ``error``. A session ID says
+        that the session was created, not that its work finished.
+        """
+        # The ID is only a filter here: an empty one could match every deployment.
+        if not deployment_id:
+            raise ValueError("deployment_id must not be empty")
+        page = self._resource(self.client, "deployment_runs").list(
+            deployment_id=deployment_id, **kwargs
+        )
+        return [
+            {
+                "id": getattr(run, "id", None),
+                "deployment_id": getattr(run, "deployment_id", None),
+                "created_at": getattr(run, "created_at", None),
+                "trigger": getattr(getattr(run, "trigger_context", None), "type", None),
+                "session_id": getattr(run, "session_id", None),
+                "error": self._pick(getattr(run, "error", None), "type", "message"),
+            }
+            for run in getattr(page, "data", page)
+        ]
+
+    @staticmethod
+    def _check_timezone(timezone: str) -> None:
+        from zoneinfo import ZoneInfo
+
+        try:
+            if timezone:
+                ZoneInfo(timezone)
+                return
+        except (KeyError, ValueError, OSError):  # OSError: a folder such as "America"
+            pass
+        raise ValueError(
+            f"Unknown time zone {timezone!r}. Use an IANA name such as 'America/New_York' "
+            "(a system without time zone data needs: pip install tzdata)."
+        )
+
+    @staticmethod
+    def _cents(budget_usd: float) -> str:
+        """Convert dollars to the API's string of whole cents."""
+        from decimal import Decimal
+
+        try:
+            cents = Decimal(str(budget_usd)) * 100
+            valid = cents.is_finite() and cents > 0 and cents == int(cents)
+        except ArithmeticError:
+            valid = False
+        if not valid:
+            raise ValueError(f"budget_usd must be a positive amount in whole cents: {budget_usd!r}")
+        return str(int(cents))
+
+    @staticmethod
+    def _pick(source: Any, *names: str) -> Optional[Dict[str, Any]]:
+        if source is None:
+            return None
+        if isinstance(source, dict):  # a field that this SDK version has no type for
+            return {n: source.get(n) for n in names}
+        return {n: getattr(source, n, None) for n in names}
+
+    @classmethod
+    def _to_dict(cls, deployment: Any) -> Dict[str, Any]:
+        result = cls._pick(
+            deployment, "id", "name", "status", "paused_reason", "archived_at", "budget", "schedule"
+        )
+        reason = result["paused_reason"]
+        if hasattr(reason, "model_dump"):
+            result["paused_reason"] = reason.model_dump()
+        budget = cls._pick(result["budget"], "type", "max_list_cost")
+        if budget:
+            budget["max_list_cost"] = cls._pick(budget["max_list_cost"], "amount", "currency")
+        result["budget"] = budget
+        result["schedule"] = cls._pick(
+            result["schedule"], "expression", "timezone", "last_run_at", "upcoming_runs_at"
+        )
+        return result
+
+
 # ---------------------------------------------------------------------------
 # ManagedConfig — Anthropic-specific configuration dataclass
 # Lives in the Wrapper (not Core SDK) because its fields map directly to
@@ -314,6 +504,7 @@ class AnthropicManagedAgent(ManagedBackendBase):
         
         # Lazy-initialized managers
         self._vault_manager: Optional[VaultManager] = None
+        self._deployment_manager: Optional[DeploymentManager] = None
 
     # ------------------------------------------------------------------
     # Client
@@ -350,6 +541,13 @@ class AnthropicManagedAgent(ManagedBackendBase):
             client = self._get_client()
             self._vault_manager = VaultManager(client)
         return self._vault_manager
+
+    @property
+    def deployments(self) -> DeploymentManager:
+        """Lazy-initialized manager for schedules that Anthropic runs."""
+        if self._deployment_manager is None:
+            self._deployment_manager = DeploymentManager(self._get_client())
+        return self._deployment_manager
 
     # ------------------------------------------------------------------
     # Agent
@@ -902,6 +1100,7 @@ class AnthropicManagedAgent(ManagedBackendBase):
         self._session_id = None
         self._client = None
         self._vault_manager = None
+        self._deployment_manager = None
         self.total_input_tokens = 0
         self.total_output_tokens = 0
 

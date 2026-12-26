@@ -294,8 +294,8 @@ def _invoke_with_approval(
         turn = _active_turn_cancel.get()
         if turn is not None and turn[0]._turn_is_over():  # stopped while the question was open
             raise PermissionError(turn[0]._tool_not_started(name)["error"])
-        if decision.modified_args:
-            args, kwargs = _call_with_edits(callable_tool, args, kwargs, decision, flat=True)
+        if decision.modified_args or getattr(decision, "removed_args", None):
+            args, kwargs = _call_with_edits(callable_tool, args, kwargs, decision, name, flat=True)
             # Re-authorise: an approval backend may have rewritten the args into
             # a call an argument-scoped policy/guardrail prohibits. The earlier
             # gate only saw the original args, so re-run the hook on the final

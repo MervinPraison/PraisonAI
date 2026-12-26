@@ -112,6 +112,48 @@ class _IncidentRecord:
     timestamp: float
 
 
+def _bind_to_session(agent: Any, session_id: str) -> Any:
+    """Return a copy of ``agent`` for one turn in ``session_id``, or ``None`` if it has no copy method.
+
+    Raises when the agent refuses to be copied. The copy is not closed after
+    the turn: it shares its tools, such as MCP clients, with ``agent``.
+    """
+    # Asked of the class: a wrapper that forwards attributes would otherwise
+    # give a copy of the agent inside it, without what the wrapper adds.
+    cls = type(agent)
+    if not callable(getattr(cls, "_clone_for_bound_channel", None)):
+        return None
+    from praisonaiagents import Agent
+
+    # Core rebuilds a copy from the options of ``Agent`` alone. A RouterAgent,
+    # for example, would come back with other models than the configured ones.
+    if (
+        cls.__init__ is not Agent.__init__
+        and getattr(cls, "clone_for_channel", None) is Agent.clone_for_channel
+    ):
+        raise TypeError(f"a copy would lose the settings of {cls.__name__}")
+    cloned = agent._clone_for_bound_channel(session_id)
+    backend = getattr(agent, "llm_instance", None)
+    if backend is not None:
+        # Keep endpoint and provider settings, but not the history callback.
+        configured = copy.deepcopy(backend, {id(agent): cloned})
+        if configured is backend:
+            raise TypeError("agent backend cannot be copied")
+        cloned.llm_instance = configured
+        cloned._using_custom_llm = agent._using_custom_llm
+        # The setter above clears these; fallback models take the endpoint from them.
+        cloned._llm_init_params = copy.copy(agent._llm_init_params)
+    # A host may set these on a built agent, so the copy lacks them. The usage
+    # totals are shared, so that ``max_budget`` also counts these runs.
+    for name in (
+        "_session_store", "_approval_backend", "_approve_all_tools", "_approval_timeout",
+        "_yaml_tool_choice", "_workspace", "_cost_lock", "_usage_totals",
+    ):
+        if hasattr(agent, name):
+            setattr(cloned, name, getattr(agent, name))
+    return cloned
+
+
 class ScheduledAgentExecutor:
     """Bridges ScheduleRunner + agent resolution for any consumer.
 
@@ -188,6 +230,7 @@ class ScheduledAgentExecutor:
         # ``claim_due``. Defaults to host+pid+uuid.
         self._owner_id = owner_id or f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
         self._lease_seconds = lease_seconds
+        self._kept_not_before = 0.0  # when results kept by earlier runs may be sent again
 
     # ── public API ───────────────────────────────────────────────────
 
@@ -287,7 +330,18 @@ class ScheduledAgentExecutor:
         (not in ``tick()``) so a success through any path closes an open
         incident and emits a single recovery note. Failures are latched inside
         the inner run via ``_maybe_deliver_failure``.
+
+        Without a live handler, results that an earlier run could not send are
+        sent first (see :func:`._handoff.send_kept`). If that is slow, the jobs
+        claimed together with this one do not wait for it again: their lease runs.
         """
+        if self._deliver is None and time.monotonic() >= self._kept_not_before:
+            from ._handoff import _KEPT_START_SECONDS, send_kept
+
+            kept_started = time.monotonic()
+            await send_kept()
+            if time.monotonic() - kept_started > _KEPT_START_SECONDS:
+                self._kept_not_before = time.monotonic() + self._lease_seconds
         result = await self._execute_one_inner(job)
         if getattr(result, "status", None) == "succeeded":
             try:
@@ -409,6 +463,14 @@ class ScheduledAgentExecutor:
         finally:
             if _restore_pin is not None:
                 _restore_pin()
+
+    @staticmethod
+    async def _ask(agent: Any, chat: Callable, message: str, chat_kwargs: Dict[str, Any]) -> Any:
+        """Return the answer of ``chat``, or raise if the model call failed or the turn was cut."""
+        from ..bots._turn_outcome import answer_or_raise, recorded_turn
+
+        with recorded_turn() as turns:
+            return answer_or_raise(turns, agent, await asyncio.to_thread(chat, message, **chat_kwargs))
 
     async def _fail_early(self, job: "ScheduleJob", err: str, started: float) -> JobResult:
         """Record, audit and announce a job that failed before it could run."""
@@ -625,22 +687,29 @@ class ScheduledAgentExecutor:
                 elif current_session is None:
                     current_session = getattr(agent, "_session_id", None)
                 if session_id != current_session:
-                    raise RuntimeError(
-                        f"Session '{session_id}' is unavailable: agent "
-                        f"'{getattr(job, 'agent_id', None) or 'default'}' cannot switch "
-                        "sessions. Use an agent configured with "
-                        "memory=MemoryConfig(session_id=...) for that session, or "
-                        "set session_target='isolated'."
-                    )
+                    # Copy the agent with all its tools, because an emptied list
+                    # would bring default tools back, and limit the copy instead.
+                    if _restore_tools is not None:
+                        _restore_tools()
+                        _restore_tools = None
+                    bound = cause = None
+                    try:
+                        bound = await asyncio.to_thread(_bind_to_session, agent, session_id)
+                    except Exception as e:
+                        logger.debug("Job '%s': no copy of the agent", job.id, exc_info=True)
+                        cause = e
+                    if bound is None:
+                        raise RuntimeError(
+                            f"Session '{session_id}' is unavailable: agent "
+                            f"'{getattr(job, 'agent_id', None) or 'default'}' cannot be "
+                            "copied for another session. Use an agent configured with "
+                            "memory=MemoryConfig(session_id=...) for that session, or "
+                            "set session_target='isolated'."
+                        ) from cause
+                    agent = bound
+                    self._apply_toolset_scope(agent)
 
             chat = agent.chat
-            try:
-                # A turn that a limit or a cancel cut raises on every model route.
-                from praisonaiagents.agent.chat_mixin import chat_or_raise_if_cut
-
-                chat = partial(chat_or_raise_if_cut, agent)
-            except ImportError:  # older Core: LiteLLM's notice counts as an answer
-                pass
             if session_target == "main":
                 from praisonaiagents import Agent
 
@@ -661,8 +730,8 @@ class ScheduledAgentExecutor:
                             agent,
                             should_commit=lambda reply: not is_intentional_silence_response(str(reply)),
                         )
-            result = await asyncio.to_thread(chat, message, **chat_kwargs)
-            result_str = str(result)
+            result = await self._ask(agent, chat, message, chat_kwargs)
+            result_str = "" if result is None else str(result)
         except Exception as e:
             logger.warning("Job '%s' execution failed: %s", job.id, e)
             err = str(e)
@@ -679,7 +748,7 @@ class ScheduledAgentExecutor:
                 job=job, status="failed", error=err, duration=duration,
             )
             await asyncio.to_thread(self._audit_output, job, failed)
-            if held_until is not None:
+            if held_until is not None and self._runs_after(job, held_until):
                 await self._maybe_deliver_hold(job, failed, held_until)
             else:
                 await self._maybe_deliver_failure(job, failed)
@@ -728,6 +797,7 @@ class ScheduledAgentExecutor:
             silent = is_intentional_silence_response(result_str)
         except Exception:  # pragma: no cover - core primitive always present
             silent = False
+        silent = silent or result is None  # no answer, for example a hook stopped the turn
 
         # Deliver to channel bot if delivery target exists
         delivered = False
@@ -735,7 +805,7 @@ class ScheduledAgentExecutor:
         delivery = getattr(job, "delivery", None)
         if silent:
             logger.info(
-                "Job '%s' chose intentional silence; delivery suppressed", job.id,
+                "Job '%s' has nothing to say; delivery suppressed", job.id,
             )
         elif delivery and self._can_deliver(delivery):
             try:
@@ -1022,7 +1092,7 @@ class ScheduledAgentExecutor:
         )
         await asyncio.to_thread(self._audit_output, job, result)
         if not succeeded:
-            if held_until is not None:
+            if held_until is not None and self._runs_after(job, held_until):
                 await self._maybe_deliver_hold(job, result, held_until)
             else:
                 await self._maybe_deliver_failure(job, result)
@@ -1533,6 +1603,11 @@ class ScheduledAgentExecutor:
             except Exception:  # pragma: no cover - defensive
                 pass
 
+    @staticmethod
+    def _runs_after(job: "ScheduleJob", instant: float) -> bool:
+        """Whether a job that has just run and failed can still run after ``instant``."""
+        return job.enabled and job.schedule.kind != "at" and not job.should_retire(instant)
+
     async def _maybe_deliver_hold(
         self, job: "ScheduleJob", result: JobResult, held_until: float,
     ) -> None:
@@ -1746,7 +1821,8 @@ class ScheduledAgentExecutor:
 
         ``job`` is given for a job's result, not for notices. If this process
         cannot send the result itself, a running gateway that has the channel
-        is asked to send it (see :mod:`._handoff`).
+        is asked to send it (see :mod:`._handoff`). If its own send fails for a
+        temporary reason, the result is kept for a later run and this raises.
 
         ``notice_key`` names a failure or recovery notice. Without a name an
         equal text counts as a repeat, and the second alert for an error that
@@ -1788,9 +1864,22 @@ class ScheduledAgentExecutor:
                 "no live adapter and no standalone sender for channel "
                 f"{getattr(delivery, 'channel', '')!r}"
             )
-        result = sender(delivery, text)
-        if inspect.isawaitable(result):  # plugin senders may be sync (#6099)
-            result = await result
+        try:
+            result = sender(delivery, text)
+            if inspect.isawaitable(result):  # plugin senders may be sync (#6099)
+                result = await result
+        except Exception as e:
+            from ..bots._resilience import is_recoverable_error
+
+            if job is None or not is_recoverable_error(e, channel.lower()):
+                raise
+            from ._handoff import keep_for_later
+
+            if not await keep_for_later(delivery, text, job, e):
+                raise
+            raise RuntimeError(
+                f"{type(e).__name__}: {e} (the result is kept and will be sent on a later run)"
+            ) from e
         return result is not False
 
     def _incident_tracker(self) -> Optional[Any]:

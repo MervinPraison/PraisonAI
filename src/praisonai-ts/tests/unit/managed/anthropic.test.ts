@@ -5,6 +5,7 @@ import { Agent } from '../../../src';
 import { forkAgent } from '../../../src/agent/fork';
 import { AnthropicManagedAgent, HostedAgent } from '../../../src/managed/anthropic';
 import { isManagedBackend } from '../../../src/managed';
+import { until } from '../../helpers/wait';
 
 type Script = (s: FakeSession, text: string) => Promise<void> | void;
 
@@ -26,14 +27,6 @@ class FakeSession {
   say(text: string): void { this.emit({ type: 'agent.message', content: [{ type: 'text', text }] }); }
   idle(type = 'end_turn'): void { this.emit({ type: 'session.status_idle', stop_reason: { type } }); }
   answer(): Promise<any> { return new Promise((resolve) => this.waiting.push(resolve)); }
-}
-
-/** Wait for something the server or the agent does, for two seconds at most. */
-async function until(what: () => unknown): Promise<void> {
-  for (const end = Date.now() + 2000; !what();) {
-    if (Date.now() > end) throw new Error(`never: ${what}`);
-    await new Promise((resolve) => setTimeout(resolve, 2));
-  }
 }
 
 describe('AnthropicManagedAgent', () => {

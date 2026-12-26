@@ -142,6 +142,18 @@ def is_shutdown_error(error: object) -> bool:
     return "cannot schedule new futures after" in str(error)
 
 
+def is_programming_error(error: Exception) -> bool:
+    """True if a call failed on a mistake in the code (e.g. a wrong argument), which a retry repeats.
+
+    An error with an HTTP status, or marked ``is_retryable = True``, does not count.
+    ``ValueError``, ``KeyError`` and ``IndexError`` are left out on purpose: one
+    malformed provider answer can cause them, and a second try can succeed.
+    """
+    return (isinstance(error, (TypeError, NameError, AttributeError, ImportError))
+            and _extract_status_code(error) is None
+            and getattr(error, "is_retryable", None) is not True)
+
+
 def is_unverified_stream_error(exc: BaseException) -> bool:
     """True when OpenAI rejects ``stream=True`` for an unverified organization."""
     seen, cur = set(), exc

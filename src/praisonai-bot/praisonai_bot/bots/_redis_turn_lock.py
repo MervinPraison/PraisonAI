@@ -134,6 +134,8 @@ class RedisTurnLock:
     ``BotSessionManager._locks`` seam with no session-layer change. Each
     ``.get(key)`` returns an async context manager that holds a cluster-wide
     lease for the resolved-session key while a turn runs.
+
+    ``request_stop`` / ``take_stop`` also carry a ``/stop`` between replicas.
     """
 
     # Lua: delete only if the value still equals our owner token (atomic
@@ -187,6 +189,25 @@ class RedisTurnLock:
 
     def size(self) -> int:
         return self._local.size()
+
+    def _stop_key(self, scope: str) -> str:
+        # "-stop" keeps it outside ``_prefix``, so it never equals a lease key.
+        return f"{self._prefix.rstrip(':')}-stop:{scope}"
+
+    async def request_stop(self, scope: str, chat_id: str = "") -> None:
+        """Ask the replica that runs ``scope`` to stop it (kept for 10 seconds)."""
+        await self._client.set(self._stop_key(scope), chat_id, px=10000)
+
+    async def take_stop(self, scope: str) -> Optional[str]:
+        """Remove a stop request and return its chat id, or ``None`` without one.
+
+        An empty string is a request that names no chat.
+        """
+        key = self._stop_key(scope)
+        chat_id = await self._client.get(key)
+        if chat_id is not None:
+            await self._client.delete(key)
+        return chat_id
 
     async def _release_remote(self, redis_key: str, token: str) -> None:
         try:

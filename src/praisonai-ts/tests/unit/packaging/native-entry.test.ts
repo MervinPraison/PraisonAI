@@ -5,7 +5,7 @@ import * as path from 'path';
 import * as vm from 'vm';
 import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
 
-const { buildNativeEntry } = require('../../../scripts/native-entry.js');
+const { buildNativeEntry, onlyDependencies } = require('../../../scripts/native-entry.js');
 const ROOT = path.resolve(__dirname, '..', '..', '..');
 
 let dir: string;
@@ -54,6 +54,16 @@ it('names nothing that Metro cannot find or work out', () => {
   const named = [...code.matchAll(/(?<![.\w])require\(([^)]*)\)/g)].map((match) => match[1]);
   expect(named.filter((name) => !/^"openai(\/[\w/]+)?"$/.test(name))).toEqual([]);
   expect(code.replace(/\/\/.*|\/\*[\s\S]*?\*\//g, '')).not.toMatch(/(?<![.\w])import\(/);
+});
+
+it('takes the path of the entry for a file on Windows, and other names for packages', () => {
+  const onResolve = jest.fn();
+  onlyDependencies.setup({ onResolve, onLoad() {} });
+  const [{ filter }, resolve] = onResolve.mock.calls[0];
+  const find = (name: string, kind: string) => (filter.test(name) ? resolve({ path: name, kind }) : undefined);
+  expect(find('C:\\praisonai\\dist\\esm\\mobile.js', 'entry-point')).toBeUndefined();
+  expect(find('openai/core/error', 'import-statement')).toEqual({ path: 'openai/core/error', external: true });
+  expect(find('pg', 'dynamic-import')).toEqual({ path: 'pg', namespace: 'absent' });
 });
 
 it('runs an agent with tools in React Native', async () => {

@@ -410,14 +410,23 @@ def check_docker_available(config: DoctorConfig) -> CheckResult:
     if docker_path:
         import subprocess
         try:
+            # Unlike `docker --version`, this asks the service and fails without it.
             result = subprocess.run(
-                ["docker", "--version"],
+                ["docker", "version"],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                # Give up before the engine reports a timeout as an error.
+                timeout=min(5, config.timeout * 0.8),
             )
             if result.returncode == 0:
-                version = result.stdout.strip()
+                version = next(
+                    (
+                        line.split(":", 1)[1].strip()
+                        for line in result.stdout.splitlines()
+                        if line.strip().startswith("Version:")
+                    ),
+                    "unknown version",
+                )
                 return CheckResult(
                     id="docker_available",
                     title="Docker",
@@ -445,6 +454,74 @@ def check_docker_available(config: DoctorConfig) -> CheckResult:
             status=CheckStatus.SKIP,
             message="Docker not found (optional)",
         )
+
+
+@register_check(
+    id="sandbox_backends",
+    title="Sandbox Backends",
+    description="Check which sandbox backends are available",
+    category=CheckCategory.ENVIRONMENT,
+    severity=CheckSeverity.LOW,
+)
+def check_sandbox_backends(config: DoctorConfig) -> CheckResult:
+    """Count the available sandbox backends. They are optional, so never fail.
+
+    The probe asks Docker and imports the installed SDKs. It runs on a daemon
+    thread (see ``check_optional_deps``) and stops waiting before the engine
+    would report a timeout as an error.
+    """
+    import threading
+
+    def result(status: CheckStatus, message: str, **extra) -> CheckResult:
+        return CheckResult(
+            id="sandbox_backends",
+            title="Sandbox Backends",
+            category=CheckCategory.ENVIRONMENT,
+            status=status,
+            message=message,
+            severity=CheckSeverity.LOW,
+            **extra,
+        )
+
+    outcome: dict = {}
+
+    def probe() -> None:
+        try:
+            from praisonaiagents.sandbox import SandboxManager
+            from praisonaiagents.sandbox._sandbox_bridge import sandbox_package_available
+
+            if sandbox_package_available():
+                outcome["types"] = SandboxManager().get_available_types()
+            else:
+                outcome["skip"] = "praisonai-sandbox not installed (optional)"
+        except Exception as e:
+            outcome["skip"] = f"Sandbox backends not checked: {type(e).__name__}"
+
+    worker = threading.Thread(target=probe, name="doctor-sandbox", daemon=True)
+    worker.start()
+    worker.join(timeout=config.timeout * 0.8)
+
+    types = outcome.get("types")
+    if types is None:
+        return result(
+            CheckStatus.SKIP,
+            outcome.get("skip", "Sandbox backends not checked: no answer in time"),
+        )
+
+    available = sorted(name for name, info in types.items() if info["available"])
+    return result(
+        CheckStatus.PASS,
+        f"Sandbox backends: {len(available)}/{len(types)} available",
+        metadata={
+            "available": available,
+            "unavailable": sorted(set(types) - set(available)),
+            "hints": {
+                name: "; ".join(info["requires"])
+                for name, info in sorted(types.items())
+                if info["requires"]
+            },
+        },
+    )
 
 
 @register_check(
