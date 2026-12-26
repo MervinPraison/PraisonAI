@@ -43,7 +43,7 @@ from typing import Any, Dict, Literal, Optional
 # any number glued to letters (``req42``, ``id7f`` fragments) while KEEPING short
 # standalone codes (1–3 digits) that carry meaning.
 # A UUID as a whole: some of its groups, such as "bfcb", look like a word.
-_UUID_RE = re.compile(r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b")
+_UUID_RE = re.compile(r"(?<![0-9a-f])[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![0-9a-f])")
 _HEX_RE = re.compile(r"0x[0-9a-fA-F]+|\b[0-9a-fA-F]{8,}\b")
 # Digits fused to an adjacent letter/underscore (e.g. "worker3", "id42") are ids,
 # not categories — drop the whole alnum run so it can't leak a volatile number.

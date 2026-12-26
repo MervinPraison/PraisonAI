@@ -1,8 +1,10 @@
 """A scheduled job whose model call fails is a failed run, not an answer with the text "None"."""
 
 import asyncio
+import json
 import threading
 import time
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace
 
@@ -26,14 +28,17 @@ class _Policy:
 
 
 @pytest.fixture
-def rejected_key(monkeypatch):
-    """A model provider that rejects the key."""
+def provider(monkeypatch):
+    """A model provider that rejects every request, first because of the key."""
 
     class Provider(BaseHTTPRequestHandler):
+        status, code, text = 401, "invalid_api_key", "token expired"
+
         def do_POST(self):
             self.rfile.read(int(self.headers["content-length"]))
-            data = b'{"error": {"message": "token expired", "code": "invalid_api_key"}}'
-            self.send_response(401)
+            data = json.dumps({"error": {"message": self.text, "code": self.code}}).encode()
+            self.send_response(self.status)
+            self.send_header("retry-after", "7200")
             self.send_header("content-type", "application/json")
             self.send_header("content-length", str(len(data)))
             self.end_headers()
@@ -48,17 +53,17 @@ def rejected_key(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "test")
     for name in ("NO_PROXY", "no_proxy"):
         monkeypatch.setenv(name, "127.0.0.1")
-    yield
+    yield Provider
     server.shutdown()
     server.server_close()
 
 
 def _run(tmp_path, agent, **fields):
     store, sent = ConfigYamlScheduleStore(str(tmp_path / "config.yaml")), []
-    job = ScheduleJob(
-        name="brief", schedule=Schedule(kind="every", every_seconds=3600), message="hi",
-        delivery=DeliveryTarget.parse("telegram:7"), **fields,
-    )
+    job = ScheduleJob(**{
+        "name": "brief", "schedule": Schedule(kind="every", every_seconds=3600), "message": "hi",
+        "delivery": DeliveryTarget.parse("telegram:7"), **fields,
+    })
     store.add(job)
     executor = ScheduledAgentExecutor(
         runner=ScheduleRunner(store), agent_resolver=lambda _id: agent, run_policy=_Policy(),
@@ -76,7 +81,7 @@ def _agent():
 
 @pytest.mark.parametrize("session", ["isolated", "main"])
 @pytest.mark.filterwarnings("ignore::FutureWarning")
-def test_a_rejected_key_is_a_failed_run(rejected_key, tmp_path, session):
+def test_a_rejected_key_is_a_failed_run(provider, tmp_path, session):
     result, sent, _ = _run(tmp_path, _agent(), session_target=session)
     assert (result.status, result.result) == ("failed", None)
     (alert,) = sent
@@ -84,7 +89,7 @@ def test_a_rejected_key_is_a_failed_run(rejected_key, tmp_path, session):
 
 
 @pytest.mark.filterwarnings("ignore::FutureWarning")
-def test_the_error_of_an_agent_inside_a_wrapper_counts(rejected_key, tmp_path):
+def test_the_error_of_an_agent_inside_a_wrapper_counts(provider, tmp_path):
     inner = _agent()
     wrapper = type("Wrapper", (), {"chat": lambda self, message: inner.chat(message)})()
     result, (alert,), _ = _run(tmp_path, wrapper)
@@ -92,7 +97,7 @@ def test_the_error_of_an_agent_inside_a_wrapper_counts(rejected_key, tmp_path):
 
 
 @pytest.mark.filterwarnings("ignore::FutureWarning")
-def test_a_rejected_key_fails_the_run_of_botos(rejected_key):
+def test_a_rejected_key_fails_the_run_of_botos(provider):
     from praisonai_bot.bots.botos import BotOS
 
     botos = BotOS()
@@ -128,9 +133,23 @@ def test_a_rate_limit_parks_the_job(tmp_path, monkeypatch, older_core):
     assert len(sent) == 1 and "held until" in sent[0]
 
 
-def test_a_job_that_does_not_run_again_is_not_held(tmp_path):
-    result, (alert,), job = _run(tmp_path, _rate_limited(), max_runs=1)
-    assert (result.status, job.enabled) == ("failed", False)
+@pytest.mark.filterwarnings("ignore::FutureWarning")
+def test_a_spent_quota_of_a_real_agent_parks_the_job(provider, tmp_path):
+    provider.status, provider.code, provider.text = 429, "insufficient_quota", "You exceeded your current quota"
+    result, (notice,), job = _run(tmp_path, _agent())
+    assert result.status == "failed" and "held until" in notice
+    assert job.hold_until > time.time() + 7000
+
+
+@pytest.mark.parametrize("fields", [
+    {"max_runs": 1},
+    {"delete_after_run": True},
+    {"schedule": Schedule(kind="at", at="2020-01-01T00:00:00")},
+    {"until": (datetime.now() + timedelta(hours=1)).isoformat()},
+], ids=["last-run", "one-time", "at", "ends-before"])
+def test_a_job_that_does_not_run_again_is_not_held(tmp_path, fields):
+    result, (alert,), _ = _run(tmp_path, _rate_limited(), **fields)
+    assert result.status == "failed"
     assert alert == "⚠️ Scheduled job 'brief' failed: 429 rate limit reached"
 
 

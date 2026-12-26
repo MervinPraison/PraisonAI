@@ -702,7 +702,7 @@ class ScheduledAgentExecutor:
                 job=job, status="failed", error=err, duration=duration,
             )
             await asyncio.to_thread(self._audit_output, job, failed)
-            if held_until is not None and getattr(job, "enabled", True):  # a spent job does not run again
+            if held_until is not None and self._runs_after(job, held_until):
                 await self._maybe_deliver_hold(job, failed, held_until)
             else:
                 await self._maybe_deliver_failure(job, failed)
@@ -1046,7 +1046,7 @@ class ScheduledAgentExecutor:
         )
         await asyncio.to_thread(self._audit_output, job, result)
         if not succeeded:
-            if held_until is not None and getattr(job, "enabled", True):  # a spent job does not run again
+            if held_until is not None and self._runs_after(job, held_until):
                 await self._maybe_deliver_hold(job, result, held_until)
             else:
                 await self._maybe_deliver_failure(job, result)
@@ -1556,6 +1556,11 @@ class ScheduledAgentExecutor:
                 job.hold_until = None
             except Exception:  # pragma: no cover - defensive
                 pass
+
+    @staticmethod
+    def _runs_after(job: "ScheduleJob", instant: float) -> bool:
+        """Whether a job that has just run and failed can still run after ``instant``."""
+        return job.enabled and job.schedule.kind != "at" and not job.should_retire(instant)
 
     async def _maybe_deliver_hold(
         self, job: "ScheduleJob", result: JobResult, held_until: float,
