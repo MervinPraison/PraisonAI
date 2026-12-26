@@ -11279,6 +11279,7 @@ class WebSocketGateway:
             # resolved value must win so the adapter never receives the raw,
             # unresolved dict (which would e.g. break WhatsApp verify_token).
             _secret_fields = ("token", "app_token", "verify_token")
+            file_default = (raw.get("routing") or {}).get("default")
             merged: Dict[str, Any] = {}
             for name, channel in validated.channels.items():
                 validated_fields = channel.model_dump(exclude_none=True)
@@ -11297,6 +11298,15 @@ class WebSocketGateway:
                             merged[name][key] = val
                 else:
                     merged[name] = validated_fields
+                if any(merged[name].get(k) for k in ("routing", "routes", "bindings")):
+                    continue  # bindings can limit tools: the rest needs a written default
+                # Who may answer a channel without routes, best first. The gateway
+                # chooses: only it knows the agents that Python code registered.
+                merged[name]["_default_agents"] = order = []
+                for agent_id in (file_default, "default", next(iter(agents_cfg))):
+                    order.append(agent_id)
+                    if agent_id in agents_cfg:
+                        break
             display = raw.get("display")
             if isinstance(display, dict) and display:
                 from praisonai_bot.bots._registry import resolve_adapter
@@ -11917,6 +11927,14 @@ class WebSocketGateway:
                 )
         return bindings
 
+    def _channel_routes(self, ch_cfg: Dict[str, Any]) -> Dict[str, str]:
+        """The routes of a channel, or its default agent when it has none."""
+        routes = ch_cfg.get("routing") or ch_cfg.get("routes")
+        if routes:
+            return routes
+        order = ch_cfg.get("_default_agents", ())
+        return {"default": next((a for a in order if a in self._agents), "default")}
+
     async def start_channels(self, channels_cfg: Dict[str, Dict[str, Any]]) -> None:
         """Start bot instances for each configured channel.
 
@@ -11957,7 +11975,7 @@ class WebSocketGateway:
             self._degraded_channels.pop(channel_name, None)
             self._clear_degraded_owner("channel", channel_name)
 
-            routes = ch_cfg.get("routing") or ch_cfg.get("routes") or {"default": "default"}
+            routes = self._channel_routes(ch_cfg)
             self._routing_rules[channel_name] = routes
             self._routing_bindings[channel_name] = self._parse_bindings(
                 ch_cfg.get("bindings")
@@ -12979,7 +12997,8 @@ class WebSocketGateway:
             # class — it must never reach the adapter constructor, whose
             # signature does not accept it. ``system_prompt_hint`` is consumed
             # by the gateway prompt injection (Issue #7014), not the adapter.
-            if key in ("platform", "token", "adapter", "system_prompt_hint"):
+            # ``_default_agents`` is for ``_channel_routes``.
+            if key in ("platform", "token", "adapter", "system_prompt_hint", "_default_agents"):
                 continue
             init_kwargs[key] = value
 
@@ -14153,7 +14172,7 @@ class WebSocketGateway:
         self._degraded_channels.pop(channel_name, None)
         self._clear_degraded_owner("channel", channel_name)
 
-        routes = ch_cfg.get("routing") or ch_cfg.get("routes") or {"default": "default"}
+        routes = self._channel_routes(ch_cfg)
         self._routing_rules[channel_name] = routes
         self._routing_bindings[channel_name] = self._parse_bindings(
             ch_cfg.get("bindings")
