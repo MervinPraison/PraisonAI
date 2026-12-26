@@ -88,6 +88,8 @@ interface Turn {
   requestId?: string;
   /** Who asks, in a session that several write in. */
   sender?: string;
+  /** The token of the sender, or its name when all use one token. */
+  person?: string;
 }
 
 interface Client {
@@ -127,6 +129,8 @@ interface Session {
 
 const KEPT_EVENTS = 1000;
 const KEPT_REQUESTS = 1000;
+/** Messages of one person that wait in a session several write in, so that nobody keeps the others out. */
+const MAX_WAITING = 50;
 /** A client that reads slower than this is dropped, or its backlog would fill the memory. */
 const MAX_BUFFERED = 8 * 1024 * 1024;
 const STOP_WORDS = ['/stop', 'stop', '/stop all', '/cancel'];
@@ -681,9 +685,10 @@ export class WebSocketGateway {
       return this.sendAborted(client, session, ['/stop all', '/cancel'].includes(content.trim().toLowerCase()), id);
     }
     const sender = senderIn(session, client);
+    const person = personIn(session, client);
+    // Two people may count their messages in the same way.
+    const key = person ? `${person} ${requestId}` : requestId;
     if ('request_id' in id) {
-      // Two people may count their messages in the same way.
-      const key = sender ? `${sender} ${requestId}` : requestId;
       // A client that is not sure whether its message arrived can send it again.
       const known = session.requests.get(key);
       if (known !== undefined) {
@@ -693,12 +698,17 @@ export class WebSocketGateway {
           ...(known === content ? { status: 'duplicate' } : { status: 'error', reason: 'request-conflict' }),
         });
       }
+    }
+    if (person && session.queue.filter((turn) => turn.person === person).length >= MAX_WAITING) {
+      return this.send(client, { type: 'error', code: 'queue_full', message: `${MAX_WAITING} of your messages wait for an answer already`, ...id });
+    }
+    if ('request_id' in id) {
       session.requests.set(key, content);
       if (session.requests.size > KEPT_REQUESTS) session.requests.delete(session.requests.keys().next().value as string);
     }
     this.metrics.inc('messages_inbound_total', 1, { channel: 'websocket' });
     const busy = session.turn !== undefined;
-    session.queue.push({ content, requestId, sender });
+    session.queue.push({ content, requestId, sender, person });
     this.send(client, {
       type: 'response', status: 'accepted', content: busy ? 'Message queued.' : 'Started processing.', session_id: session.id, ...id,
     });
@@ -800,9 +810,9 @@ export class WebSocketGateway {
     for (const viewer of session.viewers) if (viewer.streaming) this.send(viewer, frame);
   }
 
-  /** With `all` also the messages that wait: those of `sender`, or everybody's. */
-  private abort(session: Session, all: boolean, sender?: string): { turn_aborted: boolean; pending_cancelled: number } {
-    const stays = (turn: Turn) => !all || (sender !== undefined && turn.sender !== sender);
+  /** With `all` also the messages that wait: those of `person`, or everybody's. */
+  private abort(session: Session, all: boolean, person?: string): { turn_aborted: boolean; pending_cancelled: number } {
+    const stays = (turn: Turn) => !all || (person !== undefined && turn.person !== person);
     const cancelled = session.queue.filter((turn) => !stays(turn));
     session.queue = session.queue.filter(stays);
     // Nobody waits for ever, also not after a dropped connection.
@@ -816,7 +826,7 @@ export class WebSocketGateway {
 
   private sendAborted(client: Client, session: Session, all: boolean, id: { request_id?: string } = {}): void {
     // What others still want to ask is for the owner to cancel, not for a member.
-    const result = this.abort(session, all, client.seat?.name);
+    const result = this.abort(session, all, client.seat && personIn(session, client));
     const type = result.turn_aborted || result.pending_cancelled ? 'aborted' : 'no_active_turn';
     this.send(client, { type, session_id: session.id, scope: all ? 'session' : 'turn', ...result, ...id });
   }
@@ -825,6 +835,11 @@ export class WebSocketGateway {
 /** The name of a client in a session that several write in. */
 function senderIn({ members }: Session, { seat }: Client): string | undefined {
   return members && (seat?.name ?? 'owner');
+}
+
+/** Whose messages are the same person's. Not by name: the next connection with the same token may have got it. */
+function personIn(session: Session, client: Client): string | undefined {
+  return session.members && (client.operator.principal ?? senderIn(session, client));
 }
 
 /** Who asked, and which request of theirs it was. */

@@ -260,6 +260,88 @@ it('keeps the requests of two members apart, also with the same id', async () =>
   expect(model.requests).toHaveLength(2);
 });
 
+describe('when another window of the same person took the place in between', () => {
+  const swap = async () => {
+    await serve();
+    const { sessionId } = await connect('ann');
+    const bob = await connect('bob', { sessionId, role: 'member' });
+    const answers = [bob.send('slow').catch(caught), bob.send('later').catch(caught)];
+    await model.waitForRequests(1);
+    await until(() => bob.frames.filter((frame) => frame.status === 'accepted').length === 2);
+    (bob as any).socket.close();
+    await until(() => !gateway['sessions'].get(sessionId!)!.members!.clients().length);
+    const window = await connect('bob', { sessionId, role: 'member' });
+    expect(window.sender).toBe('member-2');
+    await until(() => bob.sender === 'member-3');
+    return { bob, window, answers };
+  };
+
+  it('runs its messages once', async () => {
+    const release = hold();
+    const { window, answers } = await swap();
+    release();
+    expect(await Promise.all(answers)).toEqual(['heard slow', 'heard later']);
+    expect(await window.send('next')).toBe('heard next');
+    expect(model.requests).toHaveLength(3);
+  });
+
+  it('takes back what it asked before', async () => {
+    model.setScript([{ hang: true }, { text: 'too much' }]);
+    const { bob, answers } = await swap();
+    expect(await bob.send('/stop all')).toBe('Stopped.');
+    expect(await Promise.all(answers)).toEqual(['Cancelled.', 'Cancelled.']);
+    expect(model.requests).toHaveLength(1);
+  });
+});
+
+it('takes a limited number of messages of each person that wait, and the others can still ask', async () => {
+  const MAX_WAITING = 50;
+  const release = hold();
+  await serve();
+  const ann = await raw('ann', {});
+  const { session_id } = ann.hello;
+  const bob = await raw('bob', { session_id, role: 'member' });
+  const ask = (from: typeof bob, n: number) => from.send({ type: 'message', content: `${n}`, request_id: `${n}` });
+  // The first is being answered, so it does not wait.
+  for (let n = 0; n <= MAX_WAITING; n++) ask(bob, n);
+  await until(() => bob.frames.filter((frame) => frame.status === 'accepted').length === MAX_WAITING + 1);
+  ask(bob, 1000);
+  expect(await bob.next((frame) => frame.type === 'error')).toMatchObject({ code: 'queue_full', request_id: '1000' });
+  // Neither a new place nor a message that is there already changes that.
+  const again = await raw('bob', { session_id, role: 'member' });
+  ask(again, 1000);
+  await again.next((frame) => frame.code === 'queue_full');
+  ask(again, 1);
+  expect(await again.next((frame) => frame.request_id === '1')).toMatchObject({ status: 'duplicate' });
+  ask(ann, 1000);
+  await ann.next((frame) => frame.status === 'accepted');
+  release();
+  await ann.next((frame) => frame.status === 'final' && frame.sender === 'owner');
+  // What was refused is not remembered, so it can be sent again.
+  ask(bob, 1000);
+  expect(await bob.next((frame) => frame.status === 'final' && frame.request_id === '1000' && frame.sender === 'member-2')).toMatchObject({ content: 'heard 1000' });
+});
+
+it('gives nobody the place of another token, or more than its own token may do', async () => {
+  await serve({ authScopes: { ...authScopes, bot: ['read', 'write'] } });
+  const { session_id } = (await raw('ann', {})).hello;
+  const bob = await raw('bob', { session_id, role: 'member' });
+  const thief = await raw('bot', { session_id, role: 'member', member_key: bob.hello.member_key });
+  expect(thief.hello).toMatchObject({ sender: 'member-3' });
+  expect(thief.hello.member_key).not.toBe(bob.hello.member_key);
+  expect(bob.socket.readyState).toBe(WebSocket.OPEN);
+  thief.send({ type: 'server_reply', request_id: 'x', value: 'allow' });
+  await thief.next((frame) => frame.required_scope === 'approvals');
+  // The key does not help who only reads either.
+  expect((await raw('cat', { session_id, role: 'member', member_key: bob.hello.member_key })).hello.type).toBe('hello_error');
+  // Who goes on as a viewer no longer writes.
+  bob.send({ type: 'hello', agent_id: 'helper', session_id, role: 'viewer' });
+  await bob.next((frame) => frame.role === 'viewer');
+  bob.send({ type: 'message', content: 'hi' });
+  await bob.next((frame) => frame.code === 'read_only');
+  expect(model.requests).toHaveLength(0);
+});
+
 it('drops a member that does not read, and the others do not wait for it', async () => {
   await serve();
   const ann = await connect('ann');
