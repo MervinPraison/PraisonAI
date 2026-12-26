@@ -271,7 +271,7 @@ describe('the useChat format', () => {
 });
 
 describe('A response that cannot be written to', () => {
-  it('ends the stream, and not the program', async () => {
+  it.each(['works', 'throws'])('is ended or destroyed, and the program goes on: end() %s', async (end) => {
     let left = false;
     async function* events() {
       try {
@@ -281,10 +281,14 @@ describe('A response that cannot be written to', () => {
         left = true;
       }
     }
-    const response = { write: jest.fn(() => { throw new Error('write after end'); }), end: jest.fn() };
+    const response = { write: jest.fn(() => { throw new Error('write after end'); }), end: jest.fn(), destroy: jest.fn() };
+    if (end === 'throws') response.end.mockImplementation(() => { throw new Error('no end'); });
+    else response.end.mockImplementation(() => { Object.assign(response, { writableEnded: true }); });
     pipeUIMessageStreamToResponse(events() as any, response);
     await reportUnhandledRejections();
     expect(response.write).toHaveBeenCalled();
     expect(left).toBe(true);
+    expect(response.end).toHaveBeenCalledTimes(1);
+    expect(response.destroy).toHaveBeenCalledTimes(end === 'throws' ? 1 : 0);
   });
 });

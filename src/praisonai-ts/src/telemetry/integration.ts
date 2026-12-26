@@ -4,6 +4,7 @@
  * Provides hooks for connecting to external observability systems.
  */
 
+import { redactError } from '../observability/redact';
 import { flushBeforeExit, type ExitFlush } from '../utils/exit-flush';
 import { timerDelay } from '../utils/timers';
 import { randomUUID } from '../utils/uuid';
@@ -147,6 +148,8 @@ export class TelemetryIntegration {
     private enabled: boolean;
     private flushTimer?: NodeJS.Timeout;
     private exitFlush?: ExitFlush;
+    /** Sinks whose last `send()` failed. */
+    private failing = new WeakSet<TelemetrySink>();
 
     constructor(config?: TelemetryIntegrationConfig) {
         this.id = randomUUID();
@@ -229,16 +232,23 @@ export class TelemetryIntegration {
     }
 
     /**
-     * Flush all buffered records
+     * Flush all buffered records. A sink that fails is logged once, until it works again.
      */
     async flush(): Promise<void> {
         if (this.buffer.length === 0) return;
 
         const records = this.buffer.splice(0);
 
-        await Promise.all(
-            this.sinks.map(async sink => sink.send(records)).map(sent => sent.catch(() => { }))
-        );
+        await Promise.all(this.sinks.map(async sink => {
+            try {
+                await sink.send(records);
+                this.failing.delete(sink);
+            } catch (error) {
+                if (this.failing.has(sink)) return;
+                this.failing.add(sink);
+                console.error(`[TelemetryIntegration] sink "${sink.name}" failed, its records are lost:`, redactError(error));
+            }
+        }));
     }
 
     /**

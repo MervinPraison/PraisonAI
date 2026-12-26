@@ -212,6 +212,14 @@ describe('callbacks that fail', () => {
     expect(logged.mock.calls.flat().map(String).join('\n')).toContain('mail is down');
   });
 
+  it('fireDue() resolves although onError throws, and the job has the reason', async () => {
+    const store = new FileScheduleStore(file);
+    await store.add({ name: 'bad', prompt: 'x', at: new Date(Date.now() - 1000).toISOString() });
+    const onError = () => { throw new Error('mail is down'); };
+    await new ScheduleLoop({ store, onTrigger: () => { throw new Error('no'); }, onError }).fireDue();
+    expect((await store.list())[0].lastError).toBe('no');
+  });
+
   it('AgentScheduler goes on when an async onSuccess or onFailure rejects', async () => {
     const callback = jest.fn(async () => { throw new Error('mail is down'); });
     const good = new AgentScheduler({ agent: { start: async () => 'ok' }, task: 'x', onSuccess: callback });

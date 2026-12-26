@@ -330,7 +330,8 @@ return input;
         try {
           const payload = JSON.parse(body) as N8NWebhookPayload;
           // Before the headers: a result that is no JSON has to become the 500 below.
-          const result = JSON.stringify(await handler(payload));
+          // `{}` for a handler that returns nothing: a step of n8n gives an object, never `null`.
+          const result = JSON.stringify(await handler(payload)) ?? '{}';
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(result);
         } catch (error: any) {

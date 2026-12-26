@@ -28,9 +28,11 @@ it('the automatic checkpoint is tried again when it could not be saved', async (
 });
 
 it.each([
-  ['is no JSON', () => { const circular: any = {}; circular.self = circular; return circular; }],
-  ['never came, and there is no reason', () => Promise.reject()],
-])('the n8n listener answers 500 when the result %s', async (_what, handler) => {
+  [500, 'is no JSON', () => { const circular: any = {}; circular.self = circular; return circular; }],
+  [500, 'never came, and there is no reason', () => Promise.reject()],
+  [200, 'is nothing', () => undefined],
+  [200, 'becomes nothing as JSON', () => ({ toJSON: () => undefined })],
+])('the n8n listener answers %d with an object when the result %s', async (status, _what, handler) => {
   jest.spyOn(console, 'log').mockImplementation(() => undefined);
   const create = jest.spyOn(http, 'createServer');
   const listener = await new N8NIntegration().createWebhookListener(0, async () => handler());
@@ -40,8 +42,8 @@ it.each([
     const response = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}`, {
       method: 'POST', body: '{}', signal: AbortSignal.timeout(2000),
     });
-    expect(response.status).toBe(500);
-    expect(await response.json()).toHaveProperty('error');
+    expect(response.status).toBe(status);
+    expect(await response.json()).toEqual(status === 200 ? {} : { error: expect.any(String) });
     await reportUnhandledRejections();
   } finally {
     listener.close();

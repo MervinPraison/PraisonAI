@@ -10,7 +10,12 @@ What changed in each release of the `praisonai` npm package.
   of `Heartbeat`, `AgentScheduler`, `ScheduleLoop` or `Scheduler` that throws or rejects, an
   async handler of `PubSub` or `AgentEventBus`, a telemetry sink that throws, an automatic
   checkpoint that cannot be saved, a log formatter that throws, circular data in a log line with
-  `Logger.setPretty(true)`, and a response that `pipeUIMessageStreamToResponse()` cannot write to.
+  `Logger.setPretty(true)`, and a response that `pipeUIMessageStreamToResponse()` cannot write to:
+  that one is ended.
+- `ScheduleLoop.fireDue()` resolves also when `onError` throws. If your own timer relied on the
+  rejection, read `lastError` of the job.
+- A log line prints an object that comes twice both times. The second was printed as `[Circular]`.
+- The webhook listener of `N8NIntegration` answers `{}` when the handler returns nothing. The body was empty, which is no JSON.
 - `start()` of a Slack or Discord bot rejects when no WebSocket can be opened, for example
   without the package `ws` on Node 20 and older. It waited for ever, or ended the program.
 

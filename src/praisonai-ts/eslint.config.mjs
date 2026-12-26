@@ -10,7 +10,7 @@ import tsParser from '@typescript-eslint/parser';
 
 /** These catch their own errors, so nobody has to wait for a line in the log. */
 const loggerCalls = {
-  from: 'file', path: 'src/utils/logger.ts', name: ['debug', 'info', 'warn', 'warnAlways', 'error', 'success', 'section', 'log'],
+  from: 'file', path: 'src/utils/logger.ts', name: ['debug', 'info', 'warn', 'warnAlways', 'error', 'log'],
 };
 
 export default [
