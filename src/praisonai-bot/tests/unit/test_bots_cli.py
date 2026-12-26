@@ -449,3 +449,116 @@ class TestUnknownUserPolicyStartupInfo:
             "WhatsApp", BotCapabilities(unknown_user_policy="allow"), False
         )
         assert "unknown_user_policy" not in out
+
+
+class TestAgentFile:
+    """`--agent FILE` builds the same agent as the `agent:` block of a bot file."""
+
+    @staticmethod
+    def _handler():
+        from praisonai_bot.cli.features.bots_cli import BotHandler
+
+        handler = BotHandler()
+        handler._build_tools = lambda capabilities: []
+        handler._resolve_tools = list
+        return handler
+
+    @staticmethod
+    def _write(tmp_path, data):
+        import yaml
+
+        path = tmp_path / "agents.yaml"
+        path.write_text(data if isinstance(data, str) else yaml.safe_dump(data))
+        return str(path)
+
+    @pytest.mark.parametrize("shape", ["mapping", "list", "single"])
+    @pytest.mark.parametrize("settings, expected", [
+        ({"model": "m1"}, {"llm": "m1"}),
+        ({"llm": "m2"}, {"llm": "m2"}),
+        ({"model": "m1", "llm": "m2"}, {"llm": "m1"}),
+        ({"model": "Auto"}, {}),
+        ({"model": "${BOT_MODEL}"}, {"llm": "m3"}),
+        ({"memory": True}, {"memory": True}),
+        ({"knowledge": ["a.pdf"]}, {"knowledge": ["a.pdf"]}),
+        ({"knowledge": True}, {"knowledge": True}),
+        ({"tools": ["search_web"]}, {"tools": ["search_web"]}),
+        ({"tools": None}, {"tools": None}),
+    ])
+    def test_file_and_block_build_the_same_agent(self, tmp_path, monkeypatch, shape, settings, expected):
+        from praisonai_bot.cli.features.bots_cli import BotCapabilities
+
+        monkeypatch.setenv("BOT_MODEL", "m3")
+        block = {"name": "helper", "instructions": "Help the shop.", **settings}
+        data = {
+            "mapping": {"agents": {"helper": block}},
+            "list": {"agents": [block]},
+            "single": block,
+        }[shape]
+        with patch("praisonaiagents.Agent") as agent_class:
+            self._handler()._load_agent(self._write(tmp_path, data), BotCapabilities())
+            self._handler()._load_agent(None, BotCapabilities(), block)
+        from_file, from_block = (call.kwargs for call in agent_class.call_args_list)
+        wanted = {"name": "helper", "instructions": "Help the shop.", "tools": None, **expected}
+        assert from_file == from_block == wanted
+
+    def test_the_first_agent_gets_its_tools_and_those_of_the_command_line(self, tmp_path):
+        from praisonai_bot.cli.features.bots_cli import BotCapabilities
+
+        handler = self._handler()
+        handler._build_tools = lambda capabilities: ["web"]
+        handler._resolve_tools = lambda names: [f"tool:{name}" for name in names]
+        path = self._write(tmp_path, {"agents": [{"name": "first", "tools": ["a"]}, {"name": "second"}]})
+        with patch("praisonaiagents.Agent") as agent_class:
+            handler._load_agent(path, BotCapabilities())
+        assert agent_class.call_args.kwargs["name"] == "first"
+        assert agent_class.call_args.kwargs["tools"] == ["tool:a", "web"]
+
+    def test_no_file_and_no_block_give_the_default_assistant(self):
+        from praisonai_bot.cli.features.bots_cli import BotCapabilities
+
+        with patch("praisonaiagents.Agent") as agent_class:
+            self._handler()._load_agent(None, BotCapabilities())
+        agent_class.assert_called_once_with(
+            name="assistant", instructions="You are a helpful assistant.", tools=None)
+
+    def test_limits_in_the_file_reach_the_agent(self, tmp_path):
+        from praisonai_bot.cli.features.bots_cli import BotCapabilities
+
+        limits = {"max_budget": 0.5, "max_execution_time": 30, "max_steps": 3}
+        path = self._write(tmp_path, {"agents": {"helper": limits}})
+        with patch("praisonaiagents.Agent") as agent_class:
+            self._handler()._load_agent(path, BotCapabilities())
+        execution = agent_class.call_args.kwargs["execution"]
+        assert (execution.max_budget, execution.max_execution_time) == (0.5, 30)
+        assert self._handler()._load_agent(path, BotCapabilities()).max_iter == 3
+
+    def test_command_line_options_win(self, tmp_path):
+        from praisonai_bot.cli.features.bots_cli import BotCapabilities
+
+        path = self._write(tmp_path, {"model": "m1", "knowledge": ["a.pdf"]})
+        options = BotCapabilities(model="m9", knowledge=True, knowledge_sources=["b.pdf"])
+        with patch("praisonaiagents.Agent") as agent_class:
+            self._handler()._load_agent(path, options)
+        assert agent_class.call_args.kwargs["llm"] == "m9"
+        assert agent_class.call_args.kwargs["knowledge"] == ["b.pdf"]
+
+    @pytest.mark.parametrize("content, message", [
+        (None, "not found"),
+        ("", "no agent settings"),
+        ("just text", "no agent settings"),
+        ("agents: {helper: }", "no agent settings"),
+        ("agents: [", "Could not read"),
+        ("tools: search_web", "must be a list"),
+        ("max_steps: 0", "`max_steps`"),
+        ("max_budget: '0.5'", "`max_budget`"),
+        ("max_execution_time: 30s", "`max_execution_time`"),
+    ])
+    def test_an_unusable_file_stops_the_bot(self, tmp_path, content, message):
+        from praisonai_bot.cli.features.bots_cli import BotCapabilities, BotStartupError
+
+        path = str(tmp_path / "missing.yaml") if content is None else self._write(tmp_path, content)
+        with patch("praisonaiagents.Agent") as agent_class, pytest.raises(BotStartupError) as stopped:
+            self._handler()._load_agent(path, BotCapabilities())
+        assert message in stopped.value.message and "\n" not in stopped.value.message
+        assert stopped.value.code == 1
+        agent_class.assert_not_called()
