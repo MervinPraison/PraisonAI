@@ -454,6 +454,7 @@ Example:
             return None
         
         # Detect type: job or hybrid → route to appropriate executor
+        workflow_type = None
         try:
             import yaml
             from praisonaiagents.utils.text_file import open_text
@@ -484,8 +485,11 @@ Example:
                         from .hybrid_workflow import HybridWorkflowExecutor
                         executor = HybridWorkflowExecutor(raw_data, file_path)
                         return executor.run(args)
-        except Exception:
-            pass  # Fall through to agent workflow
+        except Exception as e:
+            if workflow_type in ("job", "hybrid"):
+                self.print_status(f"Workflow failed: {e}", "error")
+                return None
+            # Fall through to agent workflow
         
         manager = self._get_manager()
         if not manager:
