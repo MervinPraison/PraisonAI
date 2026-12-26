@@ -1055,13 +1055,14 @@ export class AgentFlow<TInput = any, TOutput = any> {
     return { output: result.output, results: [result], stop: false, passthrough: false };
   }
 
-  /** The cache of this run: that of the flow, else that of the flow that includes it. */
+  /** The cache of this run: that of the flow, else that of the flow that includes it, which also goes before `cache: true` of one that may pause. */
   private cachedRun(state: RunState): Promise<CachedRun> | undefined {
     const outer = cachesAround.get(state.visitedIncludes);
-    const around = this.cache ? undefined : outer;
+    // An answer often comes to a flow made anew, which has nothing in a memory of its own.
+    const around = this.cache && !(this.cache === true && this.mayPause) ? undefined : outer;
     if (!this.cache && !around) return undefined;
     return (state.cached ??= import('./step-cache').then(({ CachedRun, InMemoryStepCache }) => {
-      if (this.cache === true) this.cache = new InMemoryStepCache();
+      if (this.cache === true && !around) this.cache = new InMemoryStepCache();
       return new CachedRun(this.name, this.steps, this.cacheWarnings, around ?? { store: this.cache as StepCacheProtocol, pauses: outer?.pauses ?? state.pauses });
     }));
   }
