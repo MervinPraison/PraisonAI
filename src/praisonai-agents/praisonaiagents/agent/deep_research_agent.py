@@ -1106,6 +1106,8 @@ You are a professional research analyst. When conducting research:
                             fallback_text=accumulated_text,
                             fallback_reasoning=reasoning_steps
                         )
+                # A resumed stream that ends cleanly without completion still used an attempt.
+                retry_count += 1
                 
             except Exception as e:
                 retry_count += 1

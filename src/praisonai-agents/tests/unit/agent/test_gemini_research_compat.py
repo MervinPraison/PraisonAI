@@ -171,3 +171,39 @@ def test_gemini_helpers_read_output_text_and_steps(method):
 
     assert getattr(agent, method)("topic") == "OUTPUT TEXT"
     assert getattr(agent, method)("topic") == "STEPS TEXT"
+
+
+def test_gemini_resume_clean_stream_end_consumes_retry_budget(monkeypatch):
+    monkeypatch.setattr(research_module.time, "sleep", lambda *_: None)
+
+    class _BudgetExceeded(BaseException):
+        pass
+
+    def interrupted_stream():
+        yield SimpleNamespace(
+            event_type="interaction.created",
+            interaction=SimpleNamespace(id="interaction-1"),
+            event_id="event-1",
+        )
+        raise RuntimeError("connection dropped")
+
+    client = MagicMock()
+    client.interactions.create.return_value = interrupted_stream()
+    stream_attempts = 0
+
+    def fake_get(*args, **kwargs):
+        nonlocal stream_attempts
+        if kwargs.get("stream"):
+            stream_attempts += 1
+            if stream_attempts > 3:
+                raise _BudgetExceeded("resume retried past the retry budget")
+            return iter([])
+        return _completed_interaction("POLLED REPORT")
+
+    client.interactions.get.side_effect = fake_get
+    agent = _gemini_agent(client)
+
+    result = agent.research("resume question", stream=True)
+
+    assert result.report == "POLLED REPORT"
+    assert stream_attempts == 3
