@@ -46,7 +46,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Gateway | 7 | 113 | 42662 |
 | ✅ Guardrails | 5 | 5 | 3180 |
 | ✅ Handoffs | 11 | 6 | 3216 |
-| ✅ Hooks | 2 | 9 | 5649 |
+| ✅ Hooks | 2 | 9 | 5707 |
 | ✅ Image | 1 | 12 | 1880 |
 | ✅ Knowledge | 4 | 17 | 5654 |
 | ✅ LLM | 3 | 19 | 7744 |
@@ -59,7 +59,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Output | 3 | 6 | 1589 |
 | ✅ Parallel Execution | 3 | 2 | 546 |
 | ✅ Planning | 6 | 7 | 2046 |
-| ✅ Plugins | 8 | 8 | 5191 |
+| ✅ Plugins | 8 | 8 | 5197 |
 | ✅ Prompts | 2 | 9 | 2166 |
 | ✅ Providers | 1 | 52 | 8946 |
 | ✅ Query | 1 | 2 | 736 |
