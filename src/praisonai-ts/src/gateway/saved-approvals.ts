@@ -113,10 +113,14 @@ export class SavedApprovals {
   record(id: string, decision: ApprovalBackendDecision, isFinal: boolean): Promise<ApprovalBackendDecision> {
     return this.track(async () => {
       if (await this.close(id, decision) !== false || isFinal) return decision;
+      // What a person here refused does not run, whatever was recorded first.
+      if (!decision.approved && decision.approver !== 'gateway') return decision;
       const { get } = this.store;
       const found = get && await this.ask(() => get.call(this.store, id));
       // Somebody deleted the row, so nobody else has decided.
       if (found?.value === null) return decision;
+      // Who approved it was told that it starts nothing. So it does not, and a yes here is still needed.
+      if (found?.value.decision?.approved && found.value.decision.metadata.orphaned) return decision;
       return theirs(found?.value) ?? (decision.approved ? approvalDecision({ approved: false, reason: 'The request was closed elsewhere before this answer.', approver: 'gateway' }) : decision);
     });
   }
@@ -174,6 +178,8 @@ export class SavedApprovals {
         const pending = await this.ask(() => this.store.listPending());
         if (!pending) return undefined;
         if (!pending.value.some(([one]) => one === id)) return false;
+        // The gateway that asked may run on another machine, and must know what was approved here.
+        decision = { ...decision, metadata: { ...decision.metadata, orphaned: true } };
       }
       const done = await this.ask(() => this.store.resolve(id, withEnd(decision)));
       return done && done.value !== false;

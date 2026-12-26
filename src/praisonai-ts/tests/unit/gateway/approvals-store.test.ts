@@ -264,6 +264,30 @@ describe('when another gateway decides the same question first', () => {
     expect(await answer).toMatchObject({ approved: true, approver: 'ann', scope: 'once' });
   });
 
+  it('a no here still refuses, also after its yes', async () => {
+    const { approvals, answer, id } = await ask();
+    await other().resolve(id, approvalDecision({ approved: true, approver: 'ann' }));
+    expect(await approvals.answer(boss, id, { approved: false, reason: 'Never.' })).toBe(true);
+    expect(await answer).toMatchObject({ approved: false, approver: 'token:boss', feedback: 'Never.' });
+    // What was recorded first stays in the file.
+    expect(await row(id)).toMatchObject({ status: 'approved', approver: 'ann' });
+  });
+
+  it.each([true, false])('and showed it as orphaned, because it cannot see that this one runs, its yes starts nothing (yes here too: %s)', async (alsoHere) => {
+    // The time here ends when the test says so.
+    const { approvals, answer, id } = await ask();
+    const kept = other();
+    const listPending = async () => (await kept.listPending()).map(([one, { context, ...rest }]): [string, ApprovalBackendRequest] =>
+      [one, { ...rest, context: { praisonai_gateway: { ...(context!.praisonai_gateway as object), host: 'another machine' } } }]);
+    const elsewhere = open({ listPending, persist: kept.persist.bind(kept), resolve: kept.resolve.bind(kept), get: kept.get.bind(kept) });
+    expect(await elsewhere.asked()).toBe(id);
+    expect(await elsewhere.answer(boss, id, { approved: true })).toMatchObject({ orphaned: true, message: 'The decision is recorded. It starts nothing here.' });
+    expect((await row(id)).status).toBe('approved');
+    if (alsoHere) expect(await approvals.answer(boss, id, { approved: true })).toBe(true);
+    else void approvals['pending'].get(id)!.settle(approvalDecision({ approved: false, reason: 'Nobody answered in time.', approver: 'gateway' }));
+    expect((await answer).approved).toBe(alsoHere);
+  });
+
   it.each([
     ['closed it without an answer', approvalDecision({ approved: false, metadata: { terminal: 'expired' } })],
     ['approved other arguments', approvalDecision({ approved: true, modifiedArgs: { path: '/' } })],
