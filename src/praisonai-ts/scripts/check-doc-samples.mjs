@@ -2,7 +2,7 @@
  * Compiles the TypeScript samples of documentation pages against a built package, without running them.
  *
  *   node scripts/check-doc-samples.mjs PACKAGE PAGES...     # PAGES: folders, .md and .mdx files
- *   npm run build && npm run check:docs -- README.md ../PraisonAIDocs/docs/js
+ *   npm run build && npm run check:docs -- README.md ../../../PraisonAIDocs/docs/js
  *
  * PACKAGE is this folder, or `node_modules/praisonai` of an app that has `typescript` and `@types/node`.
  * A sample is a ```ts, ```typescript or ```tsx block that imports from 'praisonai'. One that must not compile,
