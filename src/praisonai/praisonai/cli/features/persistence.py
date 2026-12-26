@@ -290,7 +290,7 @@ def handle_run(args: list) -> bool:
     
     # Run agent with persistence
     try:
-        from praisonaiagents import Agent, db
+        from praisonaiagents import Agent, MemoryConfig, db
         
         db_instance = db(
             database_url=config["conversation_url"],
@@ -301,13 +301,13 @@ def handle_run(args: list) -> bool:
         agent = Agent(
             name=config["agent_name"],
             instructions=config["agent_instructions"],
-            db=db_instance,
-            session_id=config["session_id"],
-            verbose=True
+            memory=MemoryConfig(
+                db=db_instance, session_id=config["session_id"], user_id=config["user_id"]),
+            output="verbose"
         )
         
-        print(f"\n[Session: {agent.session_id}]")
         response = agent.chat(config["prompt"])
+        print(f"\n[Session: {agent.session_id()}]")
         print(f"\nAgent: {response}")
         
         db_instance.close()
@@ -356,14 +356,14 @@ def handle_resume(args: list) -> bool:
             print("--- End History ---\n")
         
         if config["continue_prompt"]:
-            from praisonaiagents import Agent
+            from praisonaiagents import Agent, MemoryConfig
             
             agent = Agent(
                 name=config["agent_name"],
                 instructions=config["agent_instructions"],
-                db=db_instance,
-                session_id=config["session_id"],
-                verbose=True
+                memory=MemoryConfig(
+                    db=db_instance, session_id=config["session_id"], user_id=config["user_id"]),
+                output="verbose"
             )
             
             response = agent.chat(config["continue_prompt"])

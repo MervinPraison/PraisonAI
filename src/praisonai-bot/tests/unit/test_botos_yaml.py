@@ -180,6 +180,18 @@ class TestBotOSFromConfigEnhanced:
         finally:
             os.unlink(path)
 
+    def test_agent_guardrail_parsed(self, tmp_path):
+        """agent.guardrail reaches the agent; its parameter is ``guardrails``."""
+        from praisonai_bot.bots.botos import BotOS
+
+        path = tmp_path / "bot.yaml"
+        path.write_text(yaml.dump({
+            "agent": {"name": "a", "guardrail": "no swearing"},
+            "platforms": {"telegram": {"token": "fake-token"}},
+        }))
+        agent = BotOS.from_config(str(path)).get_bot("telegram").agent
+        assert agent.guardrail == "no swearing"
+
     def test_platform_debounce_ms_parsed(self):
         """Platform-level debounce_ms is passed as BotConfig kwarg."""
         path = self._write_yaml({

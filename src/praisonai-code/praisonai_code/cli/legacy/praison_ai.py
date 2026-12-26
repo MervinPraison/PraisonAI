@@ -1934,7 +1934,7 @@ class PraisonAI:
                 goal=step_action,
                 llm=workflow_llm,
                 tools=workflow_tools,
-                verbose=1 if workflow_verbose else 0
+                output="verbose" if workflow_verbose else None
             )
             
             try:

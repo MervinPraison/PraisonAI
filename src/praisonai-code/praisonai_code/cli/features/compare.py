@@ -357,7 +357,6 @@ class CompareHandler:
                 "role": "Assistant",
                 "goal": "Complete the given task",
                 "backstory": "You are a helpful AI assistant",
-                "verbose": False,
             }
             
             if config.get("llm"):
@@ -375,11 +374,10 @@ class CompareHandler:
             if config.get("memory"):
                 agent_config["memory"] = True
             
-            if config.get("web_search"):
-                agent_config["web_search"] = True
-            
-            if config.get("web_fetch"):
-                agent_config["web_fetch"] = True
+            if config.get("web_search") or config.get("web_fetch"):
+                from praisonaiagents import WebConfig
+                agent_config["web"] = WebConfig(
+                    search=bool(config.get("web_search")), fetch=bool(config.get("web_fetch")))
             
             agent = Agent(**agent_config)
             if not config.get("llm"):
