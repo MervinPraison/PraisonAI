@@ -34,6 +34,7 @@ from ._approval_base import (
     format_arguments,
     is_authorized_actor,
     normalize_approvers,
+    reply_edits,
     sync_wrapper,
 )
 
@@ -390,7 +391,7 @@ class SlackApproval(DurableApprovalMixin):
                                 approved=llm_result["approved"],
                                 reason=llm_result["reason"],
                                 approver=user,
-                                modified_args=llm_result.get("modified_args", {}),
+                                **reply_edits(llm_result),
                                 metadata={
                                     "platform": "slack",
                                     "message_ts": msg.get("ts"),

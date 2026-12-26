@@ -47,6 +47,40 @@ def test_authorized_actor_approves_via_callback():
     assert decision.metadata["approval_id"] == "abc123"
 
 
+def test_changed_and_removed_arguments_reach_the_decision_and_the_store(tmp_path):
+    import json
+    import sqlite3
+
+    from praisonai_bot.bots._approval_store import ApprovalStore
+
+    path = tmp_path / "approvals.sqlite"
+
+    async def run():
+        backend = PresentationApprovalBackend(allowed_actors={"owner"}, store=ApprovalStore(path=path))
+        request = _make_request()
+
+        async def approve_later():
+            await asyncio.sleep(0.05)
+            both = await backend.handle_callback(
+                request.approval_id, "allow", actor="owner",
+                modified_args={"path": "/tmp/a"}, removed_args=["path"],
+            )
+            assert both is False  # a change and a removal of one argument: the approval stays open
+            return await backend.handle_callback(
+                request.approval_id, "allow", actor="owner",
+                modified_args={"path": "/tmp/a"}, removed_args=["recursive"],
+            )
+
+        return await asyncio.gather(_request_with_timeout(backend, request, 2.0), approve_later())
+
+    decision, handled = asyncio.run(run())
+    assert handled is True
+    assert decision.modified_args == {"path": "/tmp/a"}
+    assert decision.removed_args == ["recursive"]
+    (stored,) = sqlite3.connect(path).execute("SELECT decision FROM pending_approvals").fetchone()
+    assert json.loads(stored)["removed_args"] == ["recursive"]
+
+
 def test_unauthorized_actor_cannot_approve():
     async def run():
         backend = PresentationApprovalBackend(allowed_actors={"owner"})

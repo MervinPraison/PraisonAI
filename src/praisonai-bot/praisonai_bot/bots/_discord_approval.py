@@ -36,6 +36,7 @@ from ._approval_base import (
     format_arguments,
     is_authorized_actor,
     normalize_approvers,
+    reply_edits,
     sync_wrapper,
 )
 
@@ -336,7 +337,7 @@ class DiscordApproval(DurableApprovalMixin):
                                 approved=llm_result["approved"],
                                 reason=llm_result["reason"],
                                 approver=user_id,
-                                modified_args=llm_result.get("modified_args", {}),
+                                **reply_edits(llm_result),
                                 metadata={
                                     "platform": "discord",
                                     "message_id": msg.get("id"),
