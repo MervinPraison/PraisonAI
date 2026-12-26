@@ -160,9 +160,10 @@ export class OpenAIProvider extends BaseProvider {
       const { message, finish_reason: reason } = response.choices[0];
       const refused = message.refusal ? 'content_filter' : this.mapFinishReason(reason);
       const answer = spokenText(message) || (refused === 'length' ? '' : '{}');
+      const usage = openaiUsage(response.usage);
       return {
-        object: await this.objectIn<T>(wrapped ? unwrappedText(answer) : answer, refused, options.schema),
-        usage: openaiUsage(response.usage),
+        object: await this.objectIn<T>(wrapped ? unwrappedText(answer) : answer, refused, options.schema, usage),
+        usage,
         raw: response,
       };
     }, options.maxRetries, options.signal);

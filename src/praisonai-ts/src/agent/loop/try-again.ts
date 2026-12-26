@@ -4,6 +4,9 @@ import { Logger } from '../../utils/logger';
 import { runWithFallback } from '../features/fallback-models';
 import type { Agent } from '../simple';
 
+/** The stream ended before the answer did. By its code: the error may come from the other copy (CommonJS or ES module) of the package. */
+const isCutOff = (error: unknown) => (error as { code?: unknown } | undefined)?.code === 'INCOMPLETE';
+
 /**
  * `run` with the agent, again after each passing failure as `retry` says, and then with each of its
  * `fallbackModels` in the same way. `run` gets the agent to ask with: a stand-in for another model.
@@ -16,14 +19,15 @@ export async function untilAnswered<A extends Agent, T>(
   return models?.length ? runWithFallback(agent, models, retrying, mayRepeat) : retrying(agent);
 }
 
-async function withRetry<T>(agent: Agent, run: () => Promise<T>, mayRepeat: () => boolean, signal?: AbortSignal): Promise<T> {
+/** `run`, again after each passing failure as the agent's `retry` says, while `mayRepeat`. */
+export async function withRetry<T>(agent: Agent, run: () => Promise<T>, mayRepeat: () => boolean, signal?: AbortSignal): Promise<T> {
   const config = agent['retryConfig'];
   if (!config) return run();
   for (let attempt = 0; ;) {
     try {
       return await run();
     } catch (error) {
-      const retryable = config.shouldRetry ? config.shouldRetry(error) : isTransientError(error);
+      const retryable = config.shouldRetry ? config.shouldRetry(error) : isTransientError(error) || isCutOff(error);
       if (!retryable || attempt >= config.maxRetries || !mayRepeat()) throw error;
       const delay = Math.min(config.baseDelay * 2 ** attempt, config.maxDelay);
       const jitter = delay * config.jitterRatio * Math.random();

@@ -193,6 +193,35 @@ def test_install_fails_when_the_name_is_still_missing_or_pip_fails(monkeypatch):
     assert failed.exit_code == 1 and "installation failed" in failed.output
 
 
+def test_install_of_a_local_plugin_name_runs_no_installer(monkeypatch, tmp_path):
+    _installed(monkeypatch)
+    calls = _pip(monkeypatch)
+    plugin_dir = tmp_path / "home" / "plugins"
+    plugin_dir.mkdir(parents=True)
+    (plugin_dir / "weather.py").write_text(PLUGIN_FILE, encoding="utf-8")
+
+    result = runner.invoke(plugins_cmd.app, ["install", "weather"])
+
+    assert result.exit_code == 0, result.output
+    assert "Trust: local" in result.output and "Already installed" in result.output
+    assert "praisonai plugins enable weather" in result.output
+    assert "praisonai-plugins" not in result.output
+    assert calls == []
+
+
+@pytest.mark.parametrize("extra", [[], ["--dry-run"]])
+def test_install_of_an_unknown_name_with_the_pack_present_runs_no_installer(monkeypatch, extra):
+    _installed(monkeypatch, _ep("pii_guardrail", "praisonai-plugins"))
+    calls = _pip(monkeypatch)
+
+    result = runner.invoke(plugins_cmd.app, ["install", "nope", *extra])
+
+    assert result.exit_code == 1
+    assert "has no plugin 'nope'" in result.output and "plugins search" in result.output
+    assert "Trust: official" not in result.output
+    assert calls == []
+
+
 def test_install_dry_run_installs_nothing(monkeypatch):
     _installed(monkeypatch)
     calls = _pip(monkeypatch)

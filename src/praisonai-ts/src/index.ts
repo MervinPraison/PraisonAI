@@ -1179,11 +1179,13 @@ export {
   unregisterRuntime, listRuntimes, listRuntimes as list_runtimes,
   resolveRuntime, resolveRuntime as resolve_runtime, addRuntimeAlias, isRuntimeAvailable,
   RuntimeConfig, RuntimeResult, RuntimeDelta,
+  RunJournal,
 } from './runtime';
 export type {
   RuntimeMode, TurnRuntimeProtocol, TurnContextBuilderProtocol,
   RuntimeDeltaType, RuntimeCapabilityMatrix, RunTurnOptions, AgentRuntimeProtocol, RuntimeRegistryEntryInit,
   RuntimeFactory, RuntimeRegistryProtocol,
+  JournalEvent, JournalKind, RunMeta,
 } from './runtime';
 export { AdapterRegistry, BackendNotAvailableError as AdapterBackendNotAvailableError, AdapterCreationError, isBackendUnavailableError } from './utils/adapter-registry';
 export type { AdapterKwargs, AdapterClass, AdapterFactory } from './utils/adapter-registry';

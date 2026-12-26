@@ -22,7 +22,10 @@ import { jsonIn } from '../schema/json-in-text';
 
 export type ModelAnswerErrorCode = 'CANCELLED' | 'TIME_LIMIT' | 'INCOMPLETE' | 'TOKEN_LIMIT' | 'INVALID_OUTPUT' | 'REFUSED';
 
-/** Another try can give a whole or a fitting answer. It is never made by itself: the first one was paid for. */
+/**
+ * Another try can give a whole or a fitting answer. No client makes it by itself: the first one was paid for.
+ * An agent with `retry` asks again after `INCOMPLETE`, unless the caller has seen a part of the answer.
+ */
 const WORTH_ANOTHER_TRY = new Set<ModelAnswerErrorCode>(['INCOMPLETE', 'INVALID_OUTPUT']);
 
 /** A model answer that did not finish, or that does not fit the schema it was asked for (`INVALID_OUTPUT`). */
@@ -122,6 +125,12 @@ export function withPartialText<T>(error: T, partialText: string): T {
   if (partialText && error instanceof Error && Object.isExtensible(error) && !('partialText' in error)) {
     Object.assign(error, { partialText });
   }
+  return error;
+}
+
+/** Keep what an answer cost on the error that takes its place, so that a budget can count it. Not printed. */
+export function withUsage<T>(error: T, usage: unknown): T {
+  if (usage && error instanceof Error && Object.isExtensible(error)) Object.defineProperty(error, 'usage', { value: usage, configurable: true });
   return error;
 }
 

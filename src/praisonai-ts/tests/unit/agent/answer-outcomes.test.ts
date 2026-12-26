@@ -60,7 +60,7 @@ afterEach(() => jest.restoreAllMocks());
 
 function make(vendor: string, stream: boolean, withTools: boolean): Agent {
   const add = (a: number) => a;
-  const base = { instructions: 'x', stream, verbose: false, ...(withTools ? { tools: [add] } : {}) };
+  const base = { instructions: 'x', stream, verbose: false, outputContinuation: false, ...(withTools ? { tools: [add] } : {}) };
   if (vendor === 'openai') return new Agent({ ...base, llm: 'gpt-4o-mini', apiKey: 'test', baseURL: `${origin}/v1` });
   const agent = new Agent({ ...base, llm: 'anthropic/claude-x' });
   jest.spyOn(agent as any, 'getBackend').mockResolvedValue(new AnthropicProvider('claude-x', { apiKey: 'test', baseUrl: origin }));

@@ -24,7 +24,7 @@
 |--------|-------|
 | Python Core Features | 435 |
 | Python Wrapper Features | 21 |
-| TypeScript Features | 2271 |
+| TypeScript Features | 2275 |
 | **Gap Count** | **4** |
 | Stub Exported (parity shim only) | 0 |
 | P0 (Critical) | 0 |
@@ -921,7 +921,7 @@ import { AgentApp, AgentAppConfig, AgentAppOptions, AgentAppProtocol, AgentOS, A
 </details>
 
 <details>
-<summary><strong>other</strong> (584 exports)</summary>
+<summary><strong>other</strong> (588 exports)</summary>
 
 ```typescript
 import { A2UI, A2UIAdapter, A2UINotInstalledError, A2UISystemPromptOptions, A2UIToolResultProtocol, A2UI_MIME_TYPE, AGENT_ERROR_KINDS, ARITY, AUTONOMY_PRESETS, ActionRecord... } from 'praisonai';

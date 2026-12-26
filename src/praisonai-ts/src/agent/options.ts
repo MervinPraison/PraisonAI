@@ -93,7 +93,8 @@ export interface AgentOptions {
   auth?: string;
   /**
    * Try again after rate limits, server errors and lost connections, with growing pauses: `true` (3 times, starting at
-   * 5 seconds) or settings. Default: the model client tries three times, quickly.
+   * 5 seconds) or settings. An answer that broke off is asked for again unless a part of it was shown.
+   * Default: the model client tries three times, quickly.
    */
   retry?: boolean | AgentRetryConfig;
 
@@ -106,6 +107,11 @@ export interface AgentOptions {
   maxIterations?: number;
   /** Tool calls that run in one round. The model is told that the others did not run. Default: 10. */
   maxToolCallsPerTurn?: number;
+  /**
+   * An answer that the output token limit cut off is asked for further, and the parts are put together: `true` (at most 3
+   * more requests, each with its own limit), `false`, or how many. Not for an answer that has to fit a schema. Default: `true`.
+   */
+  outputContinuation?: boolean | number;
   /**
    * Seconds one run may take, with its model calls, retries, tools and handoffs. Then it throws a `ModelAnswerError`
    * with the code `TIME_LIMIT`, and `lastStopReason` is `'timeout'`. Default, and for `0`: no limit.
@@ -137,6 +143,16 @@ export interface AgentOptions {
   autoPersist?: boolean;
   /** Saved messages to load at most. Default: 100. */
   historyLimit?: number;
+  /**
+   * Write each step of a run to a file before it is acted on, so that `resumeRunId` can go on with it after a crash.
+   * The file holds the prompt, the tool arguments and the tool results as they are, also keys and passwords, until
+   * `new RunJournal().deleteEndedRuns()` removes them. `agent.lastDurableRunId` is the id of the latest run. Give the agent
+   * a `name`, by which a new process knows its runs. With `planning` or iterative `autonomy` each step is a run of its own,
+   * and `resumeRunId` does not work. Needs Node.js. Default: `false`.
+   */
+  durable?: boolean;
+  /** The file of `durable`, which {@link RunJournal} reads. Default: `~/.praisonai/runs/journal.db`. */
+  journalPath?: string;
   /** Id of the run in the `db` and in traces. Given one, all turns count as one run. Default: a new id for the agent, or for each turn with a `db`. */
   runId?: string;
   /**
@@ -339,6 +355,21 @@ export interface RunOptions {
   taskDescription?: string;
   /** Id of the task, for hooks and `getTaskContext()`. Default: none. */
   taskId?: string;
+  /**
+   * Go on with a `durable` run that was cut off, for example by a crash, instead of starting a new one. The prompt has to
+   * be the one of that run. A tool that had finished does not run again. One that was at work runs again only when it is
+   * a `tool({ restartSafe: true })`, or says nothing and its name begins with `get`, `read`, `list` or `search` and has no
+   * word such as `update`; else the model is told that it may have done its work. The conversation before the run comes from
+   * the `sessionId`; give images again; `maxBudget` counts from zero. Turns `durable` on for this call. Default: none.
+   *
+   * @example
+   * const journal = new RunJournal();
+   * for (const id of await journal.interruptedRuns()) {
+   *   const { agent: name, task } = (await journal.runMeta(id))!;
+   *   if (name === agent.name) await agent.start(task, { resumeRunId: id }).catch(console.error);
+   * }
+   */
+  resumeRunId?: string;
   /** Settings for the managed runtime of `runOn` or `backend`. Default: none; without one nothing reads it. */
   config?: Record<string, unknown>;
   /** `true` gives a `RunOutcome` in place of the answer. For `run()`, `start()` and `chat()`: see {@link AgentRunOptions}. */
@@ -420,6 +451,9 @@ export interface AgentRetryConfig {
   maxDelay?: number;
   /** Random part of each pause, from 0 to 1. Default: 0.5. */
   jitterRatio?: number;
-  /** Whether to try again after this error. Default: 408, 409, 429, 5xx and lost connections, unless the account is out of credit. */
+  /**
+   * Whether to try again after this error. Default: 408, 409, 429, 5xx, lost connections and
+   * answers that broke off, unless the account is out of credit. An answer that was shown in part is never asked for again.
+   */
   shouldRetry?: (error: unknown) => boolean;
 }
