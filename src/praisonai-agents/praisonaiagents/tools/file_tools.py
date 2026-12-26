@@ -10,6 +10,7 @@ from praisonaiagents.tools import read_file, write_file, list_files
 content = read_file("example.txt")
 """
 
+import errno
 import os
 import json
 import hashlib
@@ -40,6 +41,82 @@ _NOT_FOUND_MAX_ENTRIES = 10
 # Default byte cap for ``download_file`` so an endless or oversized response
 # cannot fill the disk. Override with PRAISONAI_MAX_DOWNLOAD_BYTES.
 _DEFAULT_MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024
+
+
+def _new_file_mode(directory: str) -> int:
+    """Return the mode open() would give a new file in ``directory``.
+
+    Create an empty probe file there and look at its mode, so a default ACL
+    on the directory is honoured as well as the umask. Never calls
+    os.umask(): reading it means setting it, which is process-wide and races
+    with other threads.
+    """
+    import secrets
+    probe = os.path.join(directory, f".dl-probe-{secrets.token_hex(8)}")
+    fd = os.open(probe, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+    try:
+        return os.fstat(fd).st_mode & 0o777
+    finally:
+        os.close(fd)
+        os.unlink(probe)
+
+
+def _match_existing_file(fd: int, path: str) -> Optional[int]:
+    """Give the staging file ``fd`` the group and access ACL of ``path``.
+
+    Returns the permission bits to apply, or None if there is no regular
+    file at ``path`` (missing or a symlink), in which case the download is
+    treated as a new file. If the file exists but can't be read, the
+    staging file is kept 0600 rather than guessing. Mode, group and ACL are
+    all read from one descriptor so they describe the same file. The staging
+    file was created with our group and the directory's default ACL, so
+    copying only the mode could hand the old file's group bits to another
+    group, or widen the ACL mask over named entries the old file never had.
+    """
+    import stat
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        src = os.open(path, flags)
+    except OSError as e:
+        if e.errno in (errno.ENOENT, errno.ELOOP):
+            return None
+        return 0o600
+    try:
+        st = os.fstat(src)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        mode = st.st_mode & 0o777
+        keep_group = True
+        if hasattr(os, "fchown") and os.fstat(fd).st_gid != st.st_gid:
+            try:
+                os.fchown(fd, -1, st.st_gid)
+            except OSError:
+                # Can't keep the group, so don't give its bits to ours.
+                mode &= ~0o070
+                keep_group = False
+        if hasattr(os, "getxattr"):
+            name = "system.posix_acl_access"
+            skip = (errno.ENODATA, errno.ENOTSUP, errno.EOPNOTSUPP)
+            acl = None
+            # Without the old group, the old ACL's mask would open the group
+            # class to our group, so only the inherited ACL is dropped then.
+            if keep_group:
+                try:
+                    acl = os.getxattr(src, name)
+                except OSError as e:
+                    if e.errno not in skip:
+                        raise
+            try:
+                if acl is None:
+                    os.removexattr(fd, name)
+                else:
+                    os.setxattr(fd, name, acl)
+            except OSError as e:
+                if e.errno not in skip:
+                    raise
+        return mode
+    finally:
+        os.close(src)
 
 
 def _render_with_line_numbers(lines, start_index, max_line_chars):
@@ -597,11 +674,14 @@ class FileTools:
             dest_dir = os.path.dirname(safe_path) or "."
             os.makedirs(dest_dir, exist_ok=True)
 
-            # Download into a temp file next to the destination and only
-            # replace the destination on success, so a failed or oversized
-            # download never clobbers an existing file.
+            # Download into a private (0600) temp file next to the destination
+            # and only replace the destination on success, so a failed or
+            # oversized download never clobbers an existing file and partial
+            # data is never readable by other users. Short fixed-length name so
+            # long destination names don't hit the filename length limit.
             import tempfile
-            fd, tmp_path = tempfile.mkstemp(dir=dest_dir, suffix=".part")
+            fd, tmp_path = tempfile.mkstemp(dir=dest_dir, prefix=".dl-", suffix=".part")
+            mode = None
             try:
                 with os.fdopen(fd, "wb") as f, \
                         safe_stream(url, timeout=timeout, allow_local=False) as response:
@@ -619,11 +699,29 @@ class FileTools:
                         if progress_callback and total_size:
                             progress_callback(downloaded, total_size)
 
+                    if downloaded <= max_bytes:
+                        # Don't let mkstemp's 0600 carry over: keep the
+                        # permission bits of a file being replaced (without
+                        # setuid/setgid/sticky), otherwise use what open()
+                        # would have given. Set it through the descriptor so
+                        # a swapped staging path can't redirect the chmod.
+                        # Flush first so a failing final write raises
+                        # while the file is still 0600.
+                        f.flush()
+                        mode = _match_existing_file(f.fileno(), safe_path)
+                        if mode is None:
+                            mode = _new_file_mode(dest_dir)
+                        if hasattr(os, "fchmod"):
+                            os.fchmod(f.fileno(), mode)
+                            mode = None
+
                 if downloaded > max_bytes:
                     return {
                         "success": False, "path": "", "size": 0,
                         "error": f"Download exceeds {max_bytes} bytes"
                     }
+                if mode is not None:
+                    os.chmod(tmp_path, mode)
                 os.replace(tmp_path, safe_path)
             finally:
                 if os.path.exists(tmp_path):
