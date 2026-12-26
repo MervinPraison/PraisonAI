@@ -94,6 +94,33 @@ logger = logging.getLogger(__name__)
 _MAX_LIST_CHANNELS_PAGES = 50
 _LIST_CHANNELS_TIMEOUT = 30.0
 
+# OAuth scope -> what stops working without it, reported by ``probe()``.
+_SCOPE_EFFECTS = {
+    "chat:write": "sending replies",
+    "reactions:write": "acknowledgement reactions",
+    "files:read": "reading files that users send",
+    "files:write": "sending files and voice replies",
+}
+
+
+def _scope_details(header: Optional[str]) -> Dict[str, List[str]]:
+    """Probe details for Slack's ``X-OAuth-Scopes`` header.
+
+    Empty when Slack reported no scopes: unknown is not the same as missing.
+    """
+    scopes = sorted({s.strip() for s in (header or "").split(",")} - {""})
+    if not scopes:
+        return {}
+    details = {"scopes": scopes}
+    warnings = [
+        f"Slack scope {scope} is missing: {effect} will not work."
+        for scope, effect in _SCOPE_EFFECTS.items()
+        if scope not in scopes
+    ]
+    if warnings:
+        details["warnings"] = warnings
+    return details
+
 
 def _slack_author_bot_id(event: Dict[str, Any]) -> str:
     """The ``bot_id`` of a Slack event's author, including an edited bot message.
@@ -1514,7 +1541,10 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
                         return ProbeResult(
                             ok=True, platform="slack", elapsed_ms=elapsed,
                             bot_username=data.get("user"),
-                            details={"team": data.get("team"), "team_id": data.get("team_id"), "user_id": data.get("user_id")},
+                            details={
+                                "team": data.get("team"), "team_id": data.get("team_id"), "user_id": data.get("user_id"),
+                                **_scope_details(resp.headers.get("X-OAuth-Scopes")),
+                            },
                         )
                     else:
                         return ProbeResult(ok=False, platform="slack", elapsed_ms=elapsed, error=data.get("error", "Unknown error"))
