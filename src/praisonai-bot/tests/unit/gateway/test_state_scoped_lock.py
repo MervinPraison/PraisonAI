@@ -3,6 +3,7 @@
 import asyncio
 import multiprocessing
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -68,6 +69,40 @@ def test_concurrent_claims_have_exactly_one_winner(tmp_path):
     assert sum(outcomes) == 1
 
 
+def _hold(d, acquired, finish, release):
+    lock = state_lock(Path(d))
+    acquired.put(lock.acquire_lock("127.0.0.1", 8765))
+    finish.wait()
+    if release:
+        lock.release_lock()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file locks")
+@pytest.mark.parametrize("release", [True, False])
+def test_live_gateway_of_another_container_is_not_replaced(tmp_path, release):
+    """Two containers on one volume: the lock's PID and start time say nothing here."""
+    ctx = multiprocessing.get_context("spawn")
+    acquired, finish = ctx.Queue(), ctx.Event()
+    old = ctx.Process(target=_hold, args=(str(tmp_path), acquired, finish, release))
+    old.start()
+    assert acquired.get(timeout=60) is True
+    lock = state_lock(tmp_path)
+    # What a new container sees: its own PID, with the start time of another process.
+    seen = f"{os.getpid()}\n0.0.0.0\n8765\n0\n1.0\n"
+    lock.lock_file.write_text(seen)
+
+    try:
+        assert lock.acquire_lock("127.0.0.1", 8765) is False
+        assert lock.lock_file.read_text() == seen
+        finish.set()
+        old.join(timeout=60)
+        assert lock.acquire_lock("127.0.0.1", 8765) is True  # stopped, or just died
+        assert state_lock(tmp_path).acquire_lock("127.0.0.1", 8765) is True  # same process
+    finally:
+        finish.set()
+        lock.release_lock()
+
+
 def test_claim_never_overwrites_existing_lock(tmp_path):
     lock = state_lock(tmp_path)
     _seed_foreign_holder(lock, os.getppid())
@@ -123,3 +158,16 @@ def test_collision_error_no_longer_suggests_bare_port_change():
     msg = format_collision_error("127.0.0.1", 8765, {"pid": 1, "is_running": True})
     assert "Or use a different port" not in msg
     assert "HOME=" in msg and "PRAISONAI_HOME" not in msg
+
+
+def test_lock_of_a_killed_gateway_with_our_pid_is_replaced(tmp_path):
+    # In a container the gateway is always PID 1, so a lock left on a volume by a
+    # killed one has our PID. Kept as it is, it would report "not running".
+    pytest.importorskip("psutil")
+    lock = state_lock(tmp_path)
+    lock.lock_file.write_text(f"{os.getpid()}\n0.0.0.0\n8765\n0\n1.0\n")
+    assert lock.get_lock_info()["is_running"] is False
+    assert lock.acquire_lock("127.0.0.1", 9000)
+    info = lock.get_lock_info()
+    assert info["is_running"] is True and info["port"] == 9000
+    assert lock.acquire_lock("127.0.0.1", 9000)  # the same process may claim again
