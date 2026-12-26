@@ -512,8 +512,8 @@ def create_subagent_tool(
                 turn of the agent in this same chat, with the result, and the
                 reply is sent there. Needs ``background=True``, a running bot
                 or gateway and a send policy that allows this chat. The result
-                is sent as text when no turn can start, such as after several
-                such turns in a row. Defaults to False.
+                is sent as text when no turn can start, such as after too
+                many such turns for one message. Defaults to False.
 
         Returns:
             Result from the subagent execution. When ``background=True`` a

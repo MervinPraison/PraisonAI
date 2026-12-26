@@ -292,7 +292,12 @@ def test_a_reset_during_the_turn_is_not_undone():
     assert asyncio.run(run()) == ({}, [("123", "ok", "9")])
 
 
-def test_a_reset_while_the_turn_waits_sends_the_result_as_text():
+def _restart(manager):
+    manager._delivery_router = None  # as the gateway does when it stops a channel
+
+
+@pytest.mark.parametrize("end", [lambda manager: manager.reset("u1"), _restart])
+def test_a_reset_or_restart_while_the_turn_waits_sends_the_result_as_text(end):
     entered, release = threading.Event(), threading.Event()
 
     def during(prompt, _):
@@ -310,7 +315,7 @@ def test_a_reset_while_the_turn_waits_sends_the_result_as_text():
             assert await asyncio.to_thread(entered.wait, 5)
             assert await messenger.continue_turn("job done", **JOB) is True
             await asyncio.sleep(0.05)  # it waits for the running turn
-            assert manager.reset("u1") is True
+            end(manager)
         finally:
             release.set()
         await running
@@ -453,8 +458,33 @@ def test_the_chain_limit():
         return bot.sent
 
     sent = asyncio.run(run())
-    assert accepted == [True, True, True, True, True, False] * 2
-    assert len(sent) == 10
+    assert accepted == ([True] * 10 + [False]) * 2
+    assert len(sent) == 20
+
+
+def test_turns_that_launch_several_jobs_share_the_limit():
+    accepted = []
+
+    async def run():
+        loop = asyncio.get_running_loop()
+
+        def during(prompt, _):  # every turn has three jobs that finish
+            messenger = get_outbound_messenger()
+            for _ in range(3):
+                accepted.append(asyncio.run_coroutine_threadsafe(
+                    messenger.continue_turn("job done", **JOB), loop
+                ).result(5))
+
+        manager, bot = _session()
+        agent = _Agent(during=during)
+        for _ in range(2):  # a new message has a limit of its own
+            await _launch(manager, agent)
+            await _settle(manager)
+        return agent
+
+    agent = asyncio.run(run())
+    assert accepted.count(True) == 20
+    assert len(agent.prompts) == 22
 
 
 def test_a_route_staged_for_another_message_is_left_alone():

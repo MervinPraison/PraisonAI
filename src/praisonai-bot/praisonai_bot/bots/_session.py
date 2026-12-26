@@ -72,10 +72,11 @@ class _TurnNotice(str):
 # The reply to a message that arrives while the bot is draining for a restart.
 RESTART_NOTICE = _TurnNotice("🔄 I'm restarting. Please send your message again in a minute.")
 
-# Finished background jobs may start this many turns in a row (#8562). A turn that a
-# message starts counts as 0, and each turn that a job starts as one more.
-_MAX_JOB_TURNS = 5
-_JOB_TURNS: "contextvars.ContextVar[int]" = contextvars.ContextVar("praisonai_bot_job_turns", default=0)
+# Finished background jobs may start this many turns for one message (#8562). All
+# turns that follow from the message share the list of the jobs that started one, so
+# a turn that launches several jobs cannot multiply them.
+_MAX_JOB_TURNS = 10
+_JOB_TURNS: "contextvars.ContextVar[Any]" = contextvars.ContextVar("praisonai_bot_job_turns", default=())
 # The controllers of the turn that launched the job, see ``_was_reset()``.
 _JOB_LAUNCHED_BY: "contextvars.ContextVar[Any]" = contextvars.ContextVar("praisonai_bot_job_launched_by", default=())
 
@@ -1920,15 +1921,16 @@ class BotSessionManager:
 
     def _start_job_turn(
         self, context: contextvars.Context, loop: asyncio.AbstractEventLoop,
-        bound: tuple, route: Dict[str, str], controllers: list, messenger: Any,
-        prompt: str, *, job_id: str, fallback: str,
+        bound: tuple, route: Dict[str, str], controllers: list, started: list,
+        messenger: Any, prompt: str, *, job_id: str, fallback: str,
     ) -> bool:
         """Schedule a new turn for a finished background job (#8562).
 
         ``context``, ``loop``, ``bound`` (agent, tool policy, profile), ``route``
-        and ``controllers`` are those of the turn that launched the job. Returns
-        at once, so no worker thread waits for a model turn; ``False``: none
-        starts, and the caller sends the result as text.
+        and ``controllers`` are those of the turn that launched the job, and
+        ``started`` is the list described at ``_MAX_JOB_TURNS``. Returns at once,
+        so no worker thread waits for a model turn; ``False``: none starts, and
+        the caller sends the result as text.
         """
         if self._drop_turn and self._drop_turn(str(route["user_id"]), str(route["chat_id"])):
             logger.info("Dropped background job %s: its user has no access now", job_id)
@@ -1938,13 +1940,16 @@ class BotSessionManager:
             or self._delivery_router is None  # the gateway stopped this channel
             or any(controller.is_set() for controller in controllers)  # /stop
             or self._was_reset(controllers)
-            or context.get(_JOB_TURNS, 0) >= _MAX_JOB_TURNS
+            or len(started) >= _MAX_JOB_TURNS
             or asyncio.get_running_loop() is not loop  # the bot's own loop has ended
         ):
             return False
+        started.append(job_id)
         task = context.run(
             loop.create_task,
-            self._run_job_turn(bound, route, messenger, prompt, job_id, fallback, controllers),
+            self._run_job_turn(
+                bound, route, messenger, prompt, job_id, fallback, controllers, started
+            ),
         )
         self._job_turn_tasks.add(task)  # the loop keeps only a weak reference
         task.add_done_callback(self._job_turn_tasks.discard)
@@ -1956,7 +1961,7 @@ class BotSessionManager:
 
     async def _run_job_turn(
         self, bound: tuple, route: Dict[str, str], messenger: Any,
-        prompt: str, job_id: str, fallback: str, controllers: list,
+        prompt: str, job_id: str, fallback: str, controllers: list, started: list,
     ) -> None:
         """Run the turn of a finished job and send its reply to the chat.
 
@@ -1966,7 +1971,7 @@ class BotSessionManager:
         from praisonaiagents.bots.silence import classify_final
 
         agent = bound[0]
-        _JOB_TURNS.set(_JOB_TURNS.get() + 1)
+        _JOB_TURNS.set(started)
         _JOB_LAUNCHED_BY.set(controllers)
         self.bind_turn(*bound)
         if getattr(agent, "voices", None):
@@ -2087,6 +2092,7 @@ class BotSessionManager:
         # is staged now is for a message that waits for its ``chat()``: leave it.
         job_turn = bool(routed and _JOB_TURNS.get())
         run_controllers: list = []  # of this turn, for the jobs that it launches
+        job_turns = _JOB_TURNS.get() if job_turn else []  # a message starts at 0
         staged_policy = None if job_turn else self._pending_tool_policies.pop(id(agent), None)
         if routed:
             staged_policy = routed[2]
@@ -2338,6 +2344,7 @@ class BotSessionManager:
                         dict(user_id=user_id, chat_id=chat_id, thread_id=thread_id,
                              user_name=user_name, account=account),
                         run_controllers,
+                        job_turns,
                     ) if origin_source is not None else None,
                 )
                 messenger_token = _register_messenger(messenger)
@@ -2478,9 +2485,12 @@ class BotSessionManager:
                         if self._drop_turn and self._drop_turn(str(user_id), str(chat_id)):
                             logger.info("Dropped a waiting message: its run was cancelled")
                             raise InterruptedError("Run cancelled")
-                        if job_turn and self._was_reset(_JOB_LAUNCHED_BY.get()):
-                            # ``/new`` came while this turn waited: its result goes out as text.
-                            raise RuntimeError("The conversation was reset")
+                        if job_turn and (
+                            self._delivery_router is None or self._was_reset(_JOB_LAUNCHED_BY.get())
+                        ):
+                            # A restart of the channel or ``/new`` came while this turn
+                            # waited: its result goes out as text.
+                            raise RuntimeError("The conversation was reset or the channel restarted")
                         saved_history = agent.chat_history
                         storage_key = self._storage_key(user_id)
                         controller = None
