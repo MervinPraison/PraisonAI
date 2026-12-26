@@ -23,7 +23,9 @@ Design notes:
   network) are retried; a permanent failure (bad token, 4xx) raises immediately
   so the executor records ``delivery_error`` without wasting the tick. Retries
   reuse the same battle-tested ``bots._resilience`` primitives interactive
-  replies use, so behaviour stays consistent across paths.
+  replies use, so behaviour stays consistent across paths. A job's result that
+  still fails for a transient reason is kept for a later run (see
+  :func:`._handoff.keep_for_later`).
 """
 
 from __future__ import annotations

@@ -1,13 +1,19 @@
-"""Give a scheduled result to the running gateway when this process cannot send it.
+"""Leave a scheduled result in the gateway's outbox when it cannot be sent now.
 
-If the gateway is alive and reports the channel as running, the result goes into
-its own ``scheduled_outbox``, which already deduplicates and retries. Otherwise
-nothing is stored and the caller reports its usual delivery error.
+* This process has no way to send it: if the gateway is alive and reports the
+  channel as running, the result goes into its own ``scheduled_outbox``, which
+  already deduplicates and retries. Otherwise nothing is stored and the caller
+  reports its usual delivery error.
+* This process can send it, but the send failed for a temporary reason: the
+  result waits in the same outbox. The next scheduled run that has the
+  credentials sends it, or the gateway if that comes first.
 """
 
 from __future__ import annotations
 
 import asyncio
+import inspect
+import json
 import logging
 import time
 import uuid
@@ -21,6 +27,12 @@ logger = logging.getLogger(__name__)
 _CONFIRM_SECONDS = 45.0
 _POLL_SECONDS = 1.0
 
+_KEPT_NOTE = "An earlier attempt to send this failed, so part of it may already have arrived."
+# A claimed job waits for the kept results. Its lease and the outbox's claim on a row both
+# end after 300 seconds, so one send is cut off here and the rest is left for the next run.
+_KEPT_SEND_SECONDS = 120.0
+_KEPT_START_SECONDS = 30.0
+
 
 def outbox_path() -> Path:
     from ..gateway.port_utils import resolve_state_dir
@@ -30,10 +42,30 @@ def outbox_path() -> Path:
 
 def _open_outbox() -> Any:
     from ..bots import OutboundQueue
+    from ..bots._resilience import BackoffPolicy
 
     # ``read_only`` leaves the gateway's in-flight sends alone: a normal open
-    # treats them as left over from a crash. Adding a row still works.
-    return OutboundQueue(outbox_path(), read_only=True)
+    # treats them as left over from a crash. Adding and sending rows still works.
+    # The backoff is the gateway's: a send that timed out may have arrived.
+    return OutboundQueue(outbox_path(), read_only=True, backoff=BackoffPolicy(max_ms=15 * 60_000))
+
+
+def _with_target(delivery: Any, head: str) -> Tuple[Any, str]:
+    """``delivery`` with its chat id, and its outbox target, which is empty if no chat is known."""
+    from ._standalone_sender import _with_home
+
+    if not delivery.channel_id and "/" not in head:  # a platform's home chat may belong to another account
+        delivery = _with_home(delivery, head.lower(), f"{head.upper()}_HOME_CHANNEL")
+    if not delivery.channel_id:
+        return delivery, ""
+    return delivery, ":".join(str(part) for part in (head, delivery.channel_id, delivery.thread_id) if part)
+
+
+def _payload(key: str, delivery: Any, text: str) -> dict:
+    return {
+        "text": text, "idempotency_key": key, "category": "agent_finished",
+        "identity": delivery.session_id, "source": "scheduled",
+    }
 
 
 def _route(delivery: Any) -> Tuple[Optional[str], str]:
@@ -46,7 +78,6 @@ def _route(delivery: Any) -> Tuple[Optional[str], str]:
 
     from ..cli.commands.gateway import _fetch_gateway
     from ..gateway.server import WebSocketGateway, _ChannelBotOS
-    from ._standalone_sender import _with_home
 
     host = "localhost" if lock["host"] in ("0.0.0.0", "::", "::1") else lock["host"]
     _, health = _fetch_gateway(host, lock["port"], "/health")
@@ -62,11 +93,8 @@ def _route(delivery: Any) -> Tuple[Optional[str], str]:
     bot = _ChannelBotOS(channels).get_bot(head) if head else None
     if bot is None or not bot.running:
         return None, f"the gateway does not report channel {head!r} as running"
-    if not delivery.channel_id and "/" not in head:  # a platform's home chat may belong to another account
-        delivery = _with_home(delivery, head.lower(), f"{head.upper()}_HOME_CHANNEL")
-    if not delivery.channel_id:
-        return None, f"no chat id for channel {head!r}"
-    return ":".join(str(part) for part in (head, delivery.channel_id, delivery.thread_id) if part), ""
+    _, target = _with_target(delivery, head)
+    return (target, "") if target else (None, f"no chat id for channel {head!r}")
 
 
 def run_key(job: Any) -> Optional[str]:
@@ -84,14 +112,14 @@ def _outbox_key(job: Any) -> str:
 async def handed_over_before(job: Any) -> bool:
     """Whether a crashed attempt of this one-shot, here or in the gateway, is in its outbox.
 
-    Returns ``True`` once the gateway sent it and raises while it has not, so
+    Returns ``True`` once it was sent from there and raises while it was not, so
     the retry never sends a second copy.
     """
     if getattr(job, "_retiring", 0) != 2 or not outbox_path().exists():
         return False
     status = await asyncio.to_thread(lambda: _open_outbox().status_for(_outbox_key(job)))
     if status not in (None, "sent"):
-        raise RuntimeError(f"an earlier attempt already left this result with the gateway (status: {status})")
+        raise RuntimeError(f"an earlier attempt already left this result in the gateway's outbox (status: {status})")
     return status == "sent"
 
 
@@ -108,10 +136,7 @@ async def hand_over(delivery: Any, text: str, job: Any = None) -> bool:
             logger.warning("Scheduled result not given to the gateway: %s", reason)
             return False
         outbox = await asyncio.to_thread(_open_outbox)
-        await outbox.enqueue(key, route, {
-            "text": text, "idempotency_key": key, "category": "agent_finished",
-            "identity": delivery.session_id, "source": "scheduled",
-        })
+        await outbox.enqueue(key, route, _payload(key, delivery, text))
     except Exception as e:  # no row was added, so the caller may still send it
         logger.warning("Scheduled result not given to the gateway: %s: %s", type(e).__name__, e)
         return False
@@ -127,3 +152,74 @@ async def hand_over(delivery: Any, text: str, job: Any = None) -> bool:
                 "see `praisonai gateway outbox list`"
             )
         await asyncio.sleep(_POLL_SECONDS)
+
+
+async def keep_for_later(delivery: Any, text: str, job: Any) -> bool:
+    """Store a result whose direct send failed for a temporary reason.
+
+    Returns ``False`` if it could not be stored. ``deliver_to`` marks the row for
+    :func:`send_kept`; a gateway sends it like every other row.
+    """
+    key = _outbox_key(job)
+    try:
+        from ..bots.delivery import _format_route_key
+
+        head = _format_route_key(delivery.channel, delivery.account)
+        delivery, target = _with_target(delivery, head)
+        if not target:
+            logger.warning("Scheduled result not kept for a later run: no chat id for channel %r", head)
+            return False
+        outbox = await asyncio.to_thread(_open_outbox)
+        await outbox.enqueue(key, target, {
+            **_payload(key, delivery, f"{_KEPT_NOTE}\n\n{text}"), "deliver_to": delivery.to_dict(),
+        })
+    except Exception as e:
+        logger.warning("Scheduled result not kept for a later run: %s: %s", type(e).__name__, e)
+        return False
+    return True
+
+
+def kept_target(row: Any) -> Optional[dict]:
+    """Where a row of :func:`keep_for_later` goes; ``None`` for every other row."""
+    return json.loads(row.payload).get("deliver_to")
+
+
+async def send_kept() -> None:
+    """Send the results of :func:`keep_for_later` that are due and that this process can send.
+
+    The outbox claims each row atomically, so two processes do not send it at
+    the same time. Only a gateway that starts during a send may repeat it, with
+    a note. Errors are logged and never raised.
+    """
+    try:
+        if not outbox_path().exists():
+            return
+        from praisonaiagents.scheduler.models import DeliveryTarget
+
+        from ..bots._delivery import _annotate_recovered_payload
+        from ._standalone_sender import can_send_directly, resolve_standalone_sender
+
+        started = time.monotonic()
+
+        def accept(row: Any) -> bool:
+            if time.monotonic() - started >= _KEPT_START_SECONDS:
+                return False
+            kept = kept_target(row)
+            return bool(kept) and can_send_directly(kept["channel"], account=kept.get("account"))
+
+        async def send(_target: str, payload: dict) -> bool:
+            # Not from the target string: a chat id can contain ":".
+            delivery = DeliveryTarget.from_dict(payload["deliver_to"])
+            sender = resolve_standalone_sender(delivery.channel, account=delivery.account)
+            result = sender(delivery, payload["text"])
+            if inspect.isawaitable(result):
+                result = await asyncio.wait_for(result, _KEPT_SEND_SECONDS)
+            if result is False:
+                return False
+            logger.info("Sent a kept scheduled result to %s:%s", delivery.channel, delivery.channel_id)
+            return True
+
+        outbox = await asyncio.to_thread(_open_outbox)
+        await outbox.drain(send, recovery_annotator=_annotate_recovered_payload, _accept=accept)
+    except Exception as e:
+        logger.warning("Could not send kept scheduled results: %s: %s", type(e).__name__, e)
