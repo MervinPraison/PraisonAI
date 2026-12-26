@@ -1359,8 +1359,7 @@ const SETTINGS = [
   { key: "approval_timeout", section: "safety", label: "Approval timeout",
     description: "Seconds to wait before declining an unanswered request.",
     control: { kind: "number", min: 10, max: 3600, step: 10, unit: "s" },
-    default: 300, validate: clampNum(10, 3600),
-    visibleWhen: (g) => g("approval_mode") !== "never" },
+    default: 300, validate: clampNum(10, 3600) },
 
   { key: "confirm_delete", section: "safety", label: "Confirm before deleting a chat",
     control: { kind: "toggle" }, default: true },
@@ -3549,7 +3548,7 @@ async function runActionInner(def){
       +'<button type="button" class="ghost" id="m-close">Close</button></div>'
       +'<div class="panel-scroll">'
       +'<h3>Remote connectors</h3>'
-      +'<div class="hint">Verify tool discovery here. OAuth sign-in is shared with <code>praisonai connectors</code>. Desktop chat uses its built-in tools.</div>'
+      +'<div class="hint">Verify tool discovery here. OAuth sign-in is shared with <code>praisonai connectors</code>. Chat can use the tools of enabled connectors. Each call asks you first.</div>'
       +'<div id="connlist"></div>'
       +'<div class="fld"><label for="c-pick">Add connector</label><select id="c-pick"></select></div>'
       +'<div class="row"><button type="button" id="c-add">Add connector</button></div>'
@@ -3619,6 +3618,8 @@ async function runActionInner(def){
         d.innerHTML='<div class="srow-top"><div class="srow-lbl"><b></b><span></span></div>'
           +'<div class="srow-ctl"><button class="ghost c-auth">Sign in</button>'
           +'<button class="ghost c-test">Test</button>'
+          +'<button type="button" class="sw'+(c.enabled?' on':'')
+          +'" role="switch" aria-checked="'+String(!!c.enabled)+'"><i aria-hidden="true"></i></button>'
           +'<button class="rst" title="Remove">✕</button></div></div>';
         d.querySelector('b').textContent=c.label;
         let info=LABEL[c.state]||c.state;
@@ -3632,6 +3633,14 @@ async function runActionInner(def){
           if(!r.ok) await showErr(r.error); renderConn(); };
         d.querySelector('.c-test').onclick=async()=>{ const r=await connApi('/connectors/test',{name:c.name});
           if(!r.ok) await showErr(r.error); renderConn(); };
+        const sw=d.querySelector('.sw');
+        sw.setAttribute('aria-label','Use '+c.label+' in chat');
+        sw.onclick=async()=>{
+          sw.disabled=true;                                 // the action flips: a second click would undo it
+          const r=await connApi('/mcp',{action:'toggle',name:c.name})
+            .catch(()=>({ok:false,error:'The engine did not answer.'}));
+          if(!r.ok) await showErr(r.error);
+          sw.disabled=false; renderConn().catch(()=>{}); };
         d.querySelector('.rst').onclick=async()=>{
           if(!await askConfirm('Remove '+c.label+'?',{ok:'Remove'})) return;
           await connApi('/mcp',{action:'remove',name:c.name}); renderConn(); };
