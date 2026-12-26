@@ -80,10 +80,11 @@ async def _run(request: Dict[str, Any], result_fd: int) -> None:
         )
         reply = {"ok": True, "result": result}
     except Exception as exc:
-        from ..bots._turn_outcome import may_repeat
+        from .server import _turn_error_payload
 
+        # Only here is the exception itself, with its type and the provider's headers.
         reply = {
-            "ok": False, "error": str(exc) or type(exc).__name__, "used_tools": not may_repeat(exc),
+            "ok": False, "error": str(exc) or type(exc).__name__, "details": _turn_error_payload(exc),
         }
     if agent is not None:
         reply["cost"] = agent._total_cost - spent

@@ -59,6 +59,13 @@ class Agent:
         subprocess.run([sys.executable, "-c", "print('from a child')"], check=True)
         if content == "fail":
             raise ValueError("no answer")
+        if content == "budget":
+            from praisonaiagents.errors import BudgetExceededError
+            raise BudgetExceededError("spent", budget_type="cost", limit=1.0, used=2.0)
+        if content == "rate limit":
+            error = RuntimeError("Rate limit reached (429)")
+            error.retry_after = 77
+            raise error
         decision = await get_approval_registry().approve_async("a", "some_tool", {}, force=True)
         memory = None
         if sys.platform == "linux":
@@ -173,12 +180,16 @@ async def test_default_command_starts_the_worker(gateway):
         await _drive(gw, _session(), "hi")
 
 
-@pytest.mark.parametrize("used_tools", [True, False])
-async def test_a_turn_that_used_tools_is_not_to_be_repeated(gateway, used_tools):
-    reply = {"ok": False, "error": "Rate limit reached (429)", "used_tools": used_tools}
+@pytest.mark.parametrize("content, expected", [
+    ("budget", {"code": "billing", "retryable": False, "retry_after_seconds": None,
+                "message": "The agent has reached its budget."}),
+    ("rate limit", {"code": "rate_limit", "retryable": True, "retry_after_seconds": 77}),
+])
+async def test_client_gets_the_details_of_the_error(gateway, content, expected):
     with pytest.raises(RuntimeError) as caught:
-        await _drive(gateway(f"print({json.dumps(json.dumps(reply))})"), _session(), "hi")
-    assert _turn_error_payload(caught.value)["retryable"] is not used_tools
+        await _drive(gateway(REAL), _session(), content)
+    payload = _turn_error_payload(caught.value)
+    assert {key: payload[key] for key in expected} == expected
 
 
 async def test_settings_of_the_gateway_reach_the_worker(gateway, user_permissions):
@@ -211,6 +222,7 @@ async def test_wall_seconds_ends_the_stuck_turn_alone(gateway, tmp_path, is_gone
 
     result = await stuck
     assert result.outcome_status == "error" and "wedged" in result
+    assert result.error["retryable"] is False  # its tools may have run
     await _assert_gone(pids, is_gone)
     assert (await gw._executor.place("s1")).epoch == 1
     assert (await gw._executor.place("s2")).epoch == 0

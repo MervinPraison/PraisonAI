@@ -443,6 +443,10 @@ def _turn_error_payload(exc: BaseException) -> Dict[str, Any]:
     ``code``, ``retryable`` and provider ``retry_after_seconds`` instead of a
     bare ``"Error: <str>"``. Unknown failures map to ``"internal"``.
     """
+    carried = getattr(exc, "_turn_error_payload", None)
+    if carried is not None:  # made in the process where the turn ran (#8580)
+        return carried
+
     from praisonaiagents.errors import BudgetExceededError, PraisonAIError
     from praisonaiagents.llm.error_classifier import (
         ErrorCategory, classify_error, extract_retry_after,
@@ -6414,7 +6418,7 @@ class WebSocketGateway:
             else:
                 await self._settle_cancelled_turn(task, controller, reason)
             return self._finalise_aborted_turn(controller, reason)
-        except WorkerWedgedError:
+        except WorkerWedgedError as exc:
             # Scope the blast radius to this session only: reclaim the wedged
             # worker and let the session be re-placed on its next turn, instead
             # of the process-wide ``os._exit`` a shared loop would force.
@@ -6425,14 +6429,18 @@ class WebSocketGateway:
                     "Executor teardown failed for wedged session %s", sid,
                     exc_info=True,
                 )
+            from ..bots._turn_outcome import may_repeat
+
+            repeat = may_repeat(exc)
             return _TerminalTurn(
                 "Turn cancelled: worker wedged; session will be re-placed.",
                 outcome_status="error",
                 error={
                     "code": "transient",
-                    "retryable": True,
+                    "retryable": repeat,
                     "retry_after_seconds": None,
-                    "message": _TURN_ERROR_MESSAGES["transient"],
+                    "message": _TURN_ERROR_MESSAGES["transient"] if repeat
+                    else "The agent failed to complete this turn.",
                 },
             )
         finally:

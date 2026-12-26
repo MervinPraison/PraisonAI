@@ -178,6 +178,7 @@ class SubprocessTurnExecutor:
             logger.warning(
                 "The turn worker of session %s was given up: %s", request.get("session_id"), exc
             )
+            exc._turn_used_tools = True  # nobody knows, so a client must not repeat the turn
             raise
         finally:
             exchange.cancel()
@@ -186,6 +187,5 @@ class SubprocessTurnExecutor:
         if succeeded:
             return value
         failure = RuntimeError(value)
-        # See ``may_repeat``: a client must not repeat what the tools have done.
-        failure._turn_used_tools = reply.get("used_tools", False)
+        failure._turn_error_payload = reply.get("details")  # what the client gets
         raise failure
