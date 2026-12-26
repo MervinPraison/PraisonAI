@@ -134,6 +134,349 @@ def test_sync_tool_preserves_normalized_caller_key(decorated):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("as_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("use_db", [False, True], ids=["session", "db"])
+async def test_repeat_after_tool_error_saves_the_prompt_once(tmp_path, as_async, use_db):
+    from praisonaiagents import MemoryConfig
+    from praisonaiagents.errors import ToolExecutionError
+
+    class FailingClient(_ScriptedClient):
+        async def acreate_completion(self, messages, **kwargs):
+            if not self.requests:
+                self.requests.append(list(messages))
+                raise ToolExecutionError("tool failed")
+            return await super().acreate_completion(messages, **kwargs)
+
+    saved = []
+
+    class Adapter:
+        def on_agent_start(self, **kwargs):
+            return []
+
+        def on_user_message(self, session_id, content):
+            saved.append(content)
+
+        def on_agent_message(self, session_id, content):
+            saved.append(content)
+
+    client = FailingClient(_response("Done"))
+    if use_db:
+        agent = _agent(client, "retry", None, memory=MemoryConfig(db=Adapter(), user_id="test"))
+    else:
+        store = DefaultSessionStore(session_dir=str(tmp_path))
+        agent = _agent(client, "retry", store)
+    with pytest.raises(ToolExecutionError):
+        await _chat(agent, "Try this", as_async)
+    assert await _chat(agent, "Try this", as_async) == "Done"
+    if not use_db:
+        saved = [m["content"] for m in store.get_chat_history("retry")]
+    assert saved == ["Try this", "Done"]
+    assert [m["content"] for m in agent.chat_history] == saved
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["plain", "tools", "json"])
+async def test_legacy_achat_persists_completed_turn(tmp_path, monkeypatch, mode):
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    agent = _agent(_ScriptedClient(), "legacy", store)
+    agent._use_unified_llm_dispatch = False
+    if mode != "tools":
+        agent.tools = []
+    answer = '{"answer":"Done"}' if mode == "json" else "Done"
+
+    async def complete(**kwargs):
+        return _response(answer)
+
+    monkeypatch.setattr(agent, "_anative_request", complete)
+    reply = await agent.achat("Try this", stream=False, output_json=dict if mode == "json" else None)
+    assert reply == answer
+    for history in (agent.chat_history, store.get_chat_history("legacy")):
+        assert [m["content"] for m in history] == ["Try this", answer]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["tools", "json"])
+async def test_legacy_achat_does_not_save_rejected_output(tmp_path, monkeypatch, mode):
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    agent = _agent(
+        _ScriptedClient(), "legacy", store,
+        guardrails=GuardrailConfig(validator=lambda output: (False, "Rejected"), max_retries=0),
+    )
+    agent._use_unified_llm_dispatch = False
+    if mode == "json":
+        agent.tools = []
+
+    async def complete(**kwargs):
+        return _response('{"answer":"Wrong"}')
+
+    monkeypatch.setattr(agent, "_anative_request", complete)
+    reply = await agent.achat("Try this", stream=False, output_json=dict if mode == "json" else None)
+    assert "Wrong" not in reply
+    assert agent.chat_history == []
+    assert store.get_chat_history("legacy") == []
+
+
+@pytest.mark.asyncio
+async def test_legacy_tool_retry_keeps_the_result(tmp_path, monkeypatch):
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    client = _ScriptedClient(_response("Correct"))
+    agent = _agent(
+        client, "legacy", store, guardrails=GuardrailConfig(
+            validator=lambda output: (False, "Try again") if output.raw == "Wrong" else (True, output),
+            max_retries=1,
+        ),
+    )
+    agent._use_unified_llm_dispatch = False
+
+    async def stream():
+        yield SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="Wrong"))])
+
+    async def complete(**kwargs):
+        return stream() if kwargs.get("stream") else _response(None, call_id="lookup")
+
+    monkeypatch.setattr(agent, "_anative_request", complete)
+    monkeypatch.setattr(agent, "_guardrail_retry_delay", lambda attempt: 0)
+    assert await agent.achat("Track it", stream=False) == "Correct"
+    for history in (client.requests[-1], agent.chat_history, store.get_chat_history("legacy")):
+        calls = [m for m in history if m.get("tool_calls")]
+        results = [m for m in history if m["role"] == "tool"]
+        assert len(calls) == len(results) == 1
+        assert calls[0]["tool_calls"][0]["id"] == results[0]["tool_call_id"] == "lookup"
+        assert "tracking=1Z999(42)" in results[0]["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["plain", "tools", "json"])
+@pytest.mark.parametrize("empty", [None, ""])
+async def test_legacy_empty_reply_allows_same_prompt_retry(tmp_path, monkeypatch, mode, empty):
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    agent = _agent(_ScriptedClient(), "legacy", store)
+    agent._use_unified_llm_dispatch = False
+    if mode != "tools":
+        agent.tools = []
+    answer = '{"answer":"Done"}' if mode == "json" else "Done"
+    answers = iter([empty, answer])
+
+    async def complete(**kwargs):
+        return _response(next(answers))
+
+    monkeypatch.setattr(agent, "_anative_request", complete)
+    options = {"stream": False, "output_json": dict if mode == "json" else None}
+    assert await agent.achat("Try this", **options) == empty
+    assert agent.chat_history == []
+    assert store.get_chat_history("legacy") == []
+    assert await agent.achat("Try this", **options) == answer
+    assert [m["content"] for m in store.get_chat_history("legacy")] == ["Try this", answer]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_async", [False, True], ids=["sync", "async"])
+async def test_blank_answer_is_not_sent_on_retry(tmp_path, as_async):
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    client = _ScriptedClient(_response("  "), _response("Done"))
+    agent = _agent(client, "blank", store)
+    assert await _chat(agent, "Try this", as_async) == ""
+    assert store.get_chat_history("blank") == []
+    assert await _chat(agent, "Try this", as_async) == "Done"
+    prompts = [m["content"] for m in client.requests[-1] if m["role"] == "user"]
+    assert prompts == ["Try this"]
+    assert [m["content"] for m in store.get_chat_history("blank")] == ["Try this", "Done"]
+
+
+@pytest.mark.asyncio
+async def test_legacy_achat_keeps_an_approved_empty_rewrite(tmp_path, monkeypatch):
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    agent = _agent(_ScriptedClient(), "legacy", store, guardrails=lambda output: (True, ""))
+    agent._use_unified_llm_dispatch = False
+
+    async def complete(**kwargs):
+        return _response("Redact this")
+
+    monkeypatch.setattr(agent, "_anative_request", complete)
+    assert await agent.achat("Try this", stream=False) == ""
+    assert [m["content"] for m in store.get_chat_history("legacy")] == ["Try this", ""]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_archive_saves_completed_turn_while_another_prompt_is_pending(tmp_path, cancel):
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class PausedClient(_ScriptedClient):
+        async def acreate_completion(self, messages, **kwargs):
+            if not entered.is_set():
+                entered.set()
+                await release.wait()
+                return _response("Outer answer")
+            return _response("Inner answer")
+
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    agent = _agent(PausedClient(), "live", store)
+    agent.auto_save = "archive"
+    pending = asyncio.create_task(agent.achat("Outer", stream=False))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        assert await asyncio.to_thread(agent.run, "Inner", stream=False) == "Inner answer"
+        saved = [m["content"] for m in store.get_chat_history("archive")]
+    finally:
+        if cancel:
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+        else:
+            release.set()
+            await pending
+    assert saved == ["Inner", "Inner answer"]
+    agent._auto_save_session()
+    agent._auto_save_session()
+    expected = saved if cancel else saved + ["Outer", "Outer answer"]
+    assert [m["content"] for m in store.get_chat_history("archive")] == expected
+
+
+@pytest.mark.parametrize("auto_save", [False, True])
+@pytest.mark.parametrize("reject", ["raise", "false", "legacy-none"])
+def test_prompt_write_result_controls_reply_persistence(tmp_path, reject, auto_save):
+    class FailingStore(DefaultSessionStore):
+        def add_message(self, session_id, role, content, *args, **kwargs):
+            if role == "user":
+                if reject == "false":
+                    return False
+                if reject == "raise":
+                    raise OSError("prompt write failed")
+                super().add_message(session_id, role, content, *args, **kwargs)
+                return None
+            return super().add_message(session_id, role, content, *args, **kwargs)
+
+    store = FailingStore(session_dir=str(tmp_path))
+    agent = _agent(_ScriptedClient(_response("Done")), "broken", store)
+    if auto_save:
+        agent.auto_save = "broken"
+    chat = agent.run if auto_save else agent.chat
+    assert chat("Try this", stream=False) == "Done"
+    assert [m["content"] for m in agent.chat_history] == ["Try this", "Done"]
+    expected = ["Try this", "Done"] if reject == "legacy-none" else []
+    assert [m["content"] for m in store.get_chat_history("broken")] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", [
+    "same-text", "checkpoint", "retention", "null-meta", "auto-save", "auto-save-both",
+])
+async def test_overlapping_turn_preserves_the_successful_prompt(tmp_path, scenario):
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class PausedClient(_ScriptedClient):
+        async def acreate_completion(self, messages, **kwargs):
+            if not entered.is_set():
+                entered.set()
+                await release.wait()
+                if scenario in ("same-text", "auto-save"):
+                    raise RuntimeError("first turn failed")
+                return _response("Outer answer")
+            return _response("Inner answer")
+
+    store = DefaultSessionStore(session_dir=str(tmp_path), active_window=2 if scenario == "retention" else 20)
+    if scenario == "retention":
+        store.add_user_message("overlap", "Earlier")
+    agent = _agent(PausedClient(), "overlap", store)
+    if scenario.startswith("auto-save"):
+        agent.auto_save = "overlap"
+    pending = asyncio.create_task(agent.achat("Outer", stream=False))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        prompt = "Outer" if scenario == "same-text" else "Inner"
+        assert await asyncio.to_thread(agent.chat, prompt, stream=False) == "Inner answer"
+        if scenario.startswith("auto-save"):
+            agent._auto_save_session()
+        if scenario == "null-meta":
+            rows = store.get_chat_history("overlap")
+            rows[-1]["metadata"] = None
+            store.set_chat_history("overlap", rows)
+        if scenario == "checkpoint":
+            assert store.append_compaction_checkpoint("overlap", "Inner summary")
+    finally:
+        release.set()
+        await pending
+
+    if scenario.startswith("auto-save"):
+        agent._auto_save_session()
+    resumed = DefaultSessionStore(session_dir=str(tmp_path))
+    if scenario == "retention":
+        session = resumed.get_session("overlap")
+        assert [m.content for m in session.archived_messages] == ["Earlier", "Outer", "Inner"]
+        assert session.messages[0].metadata["compacted_count"] == 3
+    else:
+        expected = [prompt, "Inner answer"] if scenario in ("same-text", "auto-save") else [
+            "Outer", "Inner", "Inner answer", "Outer answer",
+        ]
+        assert [m["content"] for m in agent.chat_history] == expected
+        assert [m["content"] for m in resumed.get_working_history("overlap")] == expected
+
+
+@pytest.mark.asyncio
+async def test_prompt_order_when_another_turn_finishes_during_the_write(tmp_path, monkeypatch):
+    entered, release = Event(), Event()
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    append = store._append_messages
+
+    def pause_first_write(session_id, messages, metadata):
+        if messages[0]["content"] == "First":
+            entered.set()
+            assert release.wait(timeout=10)
+        return append(session_id, messages, metadata)
+
+    monkeypatch.setattr(store, "_append_messages", pause_first_write)
+    client = _ScriptedClient(_response("First answer"), _response("Second answer"))
+    agent = _agent(client, "overlap", store)
+    first = asyncio.create_task(asyncio.to_thread(agent.chat, "First", stream=False))
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        assert await agent.achat("Second", stream=False) == "Second answer"
+    finally:
+        release.set()
+        assert await first == "First answer"
+    assert [m["content"] for m in store.get_chat_history("overlap")] == [
+        "First", "Second", "Second answer", "First answer",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["sync-error", "async-error", "cancel"])
+async def test_unanswered_prompt_is_not_replayed_on_resume(tmp_path, outcome):
+    entered = asyncio.Event()
+
+    class InterruptedClient(_ScriptedClient):
+        async def acreate_completion(self, messages, **kwargs):
+            if messages[-1]["content"] == "Discard this":
+                if outcome == "cancel":
+                    entered.set()
+                    await asyncio.Event().wait()
+                raise RuntimeError("model failed")
+            return await super().acreate_completion(messages, **kwargs)
+
+    as_async = outcome != "sync-error"
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    agent = _agent(InterruptedClient(_response("Saved")), "resume", store)
+    assert await _chat(agent, "Keep this", as_async) == "Saved"
+    if outcome == "cancel":
+        pending = asyncio.create_task(_chat(agent, "Discard this", True))
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+    else:
+        assert await _chat(agent, "Discard this", as_async) is None
+    assert [m["content"] for m in agent.chat_history] == ["Keep this", "Saved"]
+
+    client = _ScriptedClient(_response("Done"))
+    resumed = _agent(client, "resume", DefaultSessionStore(session_dir=str(tmp_path)))
+    assert await _chat(resumed, "Continue", as_async) == "Done"
+    assert [m["content"] for m in client.requests[-1] if m["role"] == "user"] == [
+        "Keep this", "Continue",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_async", [False, True], ids=["sync", "async"])
 async def test_tool_history_survives_followup_and_resume(tmp_path, as_async):
     client = _ScriptedClient(
         _response(call_id="call_1"), _response("Found order 42."), _response("Still 42."),
@@ -527,3 +870,54 @@ async def test_async_chat_keeps_sync_db_tool_exchange_in_one_worker_call(monkeyp
     batch = calls[1][1]
     assert batch is not None
     assert all(call is batch for _, call in calls[1:])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("remove", ["index", "matching", "prune"])
+async def test_archive_keeps_pending_prompt_when_earlier_history_is_removed(tmp_path, remove):
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+
+    class EditingClient(_ScriptedClient):
+        async def acreate_completion(self, messages, **kwargs):
+            if remove == "index":
+                assert agent.delete_history(0)
+            elif remove == "matching":
+                assert agent.delete_history_matching("old") == 1
+            else:
+                assert agent.prune_history(keep_last=1) == 2
+            return _response("New answer")
+
+    agent = _agent(EditingClient(), "live", store)
+    agent.auto_save = "archive"
+    agent.chat_history.extend([
+        {"role": "user", "content": "Old"},
+        {"role": "assistant", "content": "Previous answer"},
+    ])
+    agent._auto_save_session()
+    assert await agent.achat("New", stream=False) == "New answer"
+    agent._auto_save_session()
+    agent._auto_save_session()
+    assert [m["content"] for m in store.get_chat_history("archive")] == [
+        "Old", "Previous answer", "New", "New answer",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_staged_prompt_does_not_split_parallel_tool_results(tmp_path):
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    calls = [{"id": key, "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+             for key in ("first", "second")]
+    store.add_user_message("s", "Look up both")
+    store.add_message("s", "assistant", "", tool_calls=calls)
+
+    class FinishingClient(_ScriptedClient):
+        async def acreate_completion(self, messages, **kwargs):
+            for call in calls:
+                store.add_message("s", "tool", "Found", tool_call_id=call["id"])
+            return _response("Done")
+
+    agent = _agent(FinishingClient(), "s", store)
+    assert await agent.achat("Next", stream=False) == "Done"
+    history = DefaultSessionStore(session_dir=str(tmp_path)).get_chat_history("s")
+    assert [m["role"] for m in history] == ["user", "assistant", "tool", "tool", "user", "assistant"]
+    assert [m["tool_call_id"] for m in history[2:4]] == ["first", "second"]

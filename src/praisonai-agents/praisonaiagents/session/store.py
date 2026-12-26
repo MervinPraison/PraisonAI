@@ -1478,14 +1478,15 @@ class DefaultSessionStore:
 
     def _on_write_failure(
         self, session_id: str, messages: List["SessionMessage"], error: str
-    ) -> None:
+    ) -> bool:
         """Spill salvage + fire the observability hook on a durable-write failure."""
         if not messages:
-            return
+            return False
         spill_path = self._spill(session_id, messages)
         self._fire_persist_failed_hook(
             session_id, messages[-1], error, spill_path
         )
+        return spill_path is not None
 
     def _spill_files(self, session_id: str) -> List[str]:
         """Paths of spill files that may belong to a session, oldest first."""
@@ -1838,6 +1839,33 @@ class DefaultSessionStore:
             for index, message in enumerate(messages)
         ]
 
+        if messages and "_staged_at" in messages[0]:
+            # A shared wake can finish while this prompt is awaiting its reply.
+            prompt = rows[0]
+            prompt.timestamp = messages[0]["_staged_at"] or now
+
+            def insert_prompt(session: SessionData) -> None:
+                index = len(session.messages)
+                while index and session.messages[index - 1].timestamp > prompt.timestamp:
+                    if (session.messages[index - 1].metadata or {}).get("compaction"):
+                        break  # the synthetic retention summary must stay first
+                    index -= 1
+                # A concurrent writer may have completed a tool exchange since staging.
+                while index < len(session.messages) and session.messages[index].role == "tool":
+                    index += 1
+                if session.last_compaction and index < session.last_compaction.message_index:
+                    # The summary never saw this prompt. Resume from the transcript instead.
+                    session.last_compaction = None
+                session.messages.insert(index, prompt)
+                session.messages.extend(rows[1:])
+                self._merge_metadata(session, metadata)
+
+            if not self._modify_session_locked(session_id, insert_prompt, error_label="save session turn"):
+                # A durable spill will be replayed on load. Count it for
+                # auto-save so it does not enqueue the same exchange twice.
+                return self._on_write_failure(session_id, rows, "could not save session turn")
+            self._mirror_append(session_id, rows)
+            return True
         # The caller adds a refused batch again one by one, and each of those is
         # salvaged on its own; a spill of the batch as well would repeat them.
         return self._append_rows(
