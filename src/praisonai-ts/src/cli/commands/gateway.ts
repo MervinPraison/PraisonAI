@@ -13,9 +13,10 @@ export async function execute(args: string[], options: Record<string, unknown>):
   const [subcommand = 'help', ...rest] = args;
   if (subcommand === 'help') return showHelp(isJson);
   if (!['start', 'stop', 'status', 'doctor'].includes(subcommand)) exitInvalidArgs(`Unknown subcommand '${subcommand}'. Use: gateway start, gateway stop, gateway status, gateway doctor`);
-  if (rest.length) exitInvalidArgs(`Unexpected '${rest[0]}'. ${['stop', 'status'].includes(subcommand) ? 'Name the gateway with --host and --port' : `Name the file with --config ${rest[0]}`}`);
+  if (rest.length) exitInvalidArgs(`Unexpected '${rest[0]}'. ${['stop', 'status'].includes(subcommand) ? 'Name the gateway with --host and --port, or with --config' : `Name the file with --config ${rest[0]}`}`);
   try {
     if (subcommand === 'start') await start(options, isJson);
+    else if (['stop', 'status'].includes(subcommand) && options.config !== undefined) return await execute([subcommand], { ...options, ...await addressIn(options), config: undefined });
     else if (subcommand === 'stop') await (await import('../features/gateway-process')).stopGateway(options, isJson);
     else if (subcommand === 'status') await (await import('../features/gateway-status')).gatewayStatus(options, isJson);
     else await doctor(options, isJson);
@@ -42,6 +43,13 @@ async function read(options: Record<string, unknown>): Promise<GatewayConfig & {
     },
   });
   return { ...config, options: config.options, file };
+}
+
+/** Where the gateway of `--config` listens. */
+async function addressIn(options: Record<string, unknown>): Promise<{ host: string; port: number }> {
+  const { makeGateway } = await import('../../gateway/config');
+  const { host, port } = makeGateway(await read(options));
+  return { host, port };
 }
 
 async function start(options: Record<string, unknown>, isJson: boolean): Promise<void> {
@@ -137,8 +145,8 @@ function showHelp(isJson: boolean): void {
     description: 'Run the agents and chat bots of a gateway.yaml',
     subcommands: {
       start: 'Run the gateway until Ctrl+C or `gateway stop`',
-      stop: 'End the gateway of --host (default: 127.0.0.1) and --port. On Windows it ends at once, without finishing its answers',
-      status: 'Say whether the gateway of --host and --port answers, since when, and which bots run. Exit code 0 when it is healthy',
+      stop: 'End the gateway of --host (default: 127.0.0.1) and --port, or of the file in --config. On Windows it ends at once, without finishing its answers',
+      status: 'Say whether the gateway of --host and --port, or of the file in --config, answers, since when, and which bots run. Exit code 0 when it is healthy',
       doctor: 'Check the file, the address and the token of each bot, without starting',
     },
     flags: {

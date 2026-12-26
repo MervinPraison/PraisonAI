@@ -3,7 +3,7 @@ import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { elapsedSeconds, GatewayPIDLock, isStillRunning } from '../../../src/gateway/pid-lock';
+import { elapsedSeconds, GatewayPIDLock, isSameProcess, isStillRunning } from '../../../src/gateway/pid-lock';
 import { bundle, startScript, type Child } from '../../helpers/bundle';
 
 const now = () => Date.now() / 1000;
@@ -40,6 +40,21 @@ const startOf = (pid: number) => now() - elapsedSeconds(execFileSync('ps', ['-o'
 const write = (pid: number | string, { at = now(), created = '' as number | string, more = '' } = {}) =>
   fs.writeFileSync(file, `${pid}\n127.0.0.1\n8765\n${Math.floor(at)}\n${created}\n${more}`);
 const old = (name: string) => fs.utimesSync(name, now() - 60, now() - 60);
+
+it('tells when the system does not say since when a process runs', async () => {
+  const { platform, env: { PATH } } = process;
+  const info = { pid: alive, host: '127.0.0.1', port: 1, timestamp: now() };
+  Object.defineProperty(process, 'platform', { value: 'freebsd' });
+  process.env.PATH = folder;
+  try {
+    expect(await isSameProcess(info)).toBeUndefined();
+    expect(await isStillRunning(info)).toBe(true);
+    expect(await isSameProcess({ ...info, pid: dead })).toBe(false);
+  } finally {
+    Object.defineProperty(process, 'platform', { value: platform });
+    process.env.PATH = PATH;
+  }
+});
 
 describe('GatewayPIDLock', () => {
   it('writes the five lines of Python, and removes the file again', async () => {

@@ -15,11 +15,12 @@ export function addressOf(options: Record<string, unknown>): Address {
 export const written = ({ host, port }: Address): string => `${host.includes(':') ? `[${host}]` : host}:${port}`;
 
 const stopCommand = ({ host, port }: Address): string =>
-  `praisonai-ts gateway stop${host === '127.0.0.1' ? '' : ` --host ${host}`}${port === 8765 ? '' : ` --port ${port}`}`;
+  `praisonai-ts gateway stop${host === '127.0.0.1' ? '' : ` --host ${host}`}${port === 8765 && !process.env.GATEWAY_PORT ? '' : ` --port ${port}`}`;
 
 /**
  * The lock of the gateway that answers at an address, and what it says. One that
- * listens on every address, as in a container, answers at 127.0.0.1 too.
+ * listens on every address, as in a container, answers at 127.0.0.1 too, unless it
+ * has only IPv6 addresses.
  */
 export async function findGateway({ host, port }: Address): Promise<{ lock: GatewayPIDLock; info: GatewayLockInfo } | undefined> {
   const { GatewayPIDLock } = await import('../../gateway/pid-lock');
@@ -27,10 +28,20 @@ export async function findGateway({ host, port }: Address): Promise<{ lock: Gate
   for (const name of new Set([host, ...(['127.0.0.1', 'localhost'].includes(host) ? ['127.0.0.1', 'localhost', '0.0.0.0', '::'] : [])])) {
     const lock = new GatewayPIDLock({ host: name, port });
     const info = await lock.getLockInfo();
-    if (info?.isRunning) return { lock, info };
-    if (info) ended ??= { lock, info };
+    if (info?.isRunning && ([host, '0.0.0.0'].includes(name) || await listensAt(host, port))) return { lock, info };
+    if (info && !info.isRunning) ended ??= { lock, info };
   }
   return ended;
+}
+
+/** Whether anything takes a connection there. */
+async function listensAt(host: string, port: number): Promise<boolean> {
+  const { connect } = await import('net');
+  return new Promise((resolve) => {
+    const socket = connect({ host, port, timeout: 2000 });
+    const end = (answers: boolean) => { socket.destroy(); resolve(answers); };
+    socket.once('connect', () => end(true)).once('error', () => end(false)).once('timeout', () => end(false));
+  });
 }
 
 /**
@@ -70,7 +81,7 @@ export async function startAlone(gateway: WebSocketGateway): Promise<() => void>
 
 /** `gateway stop`. `waitMs` is the time the gateway gets to end by itself. */
 export async function stopGateway(options: Record<string, unknown>, isJson: boolean, waitMs = 10_000): Promise<void> {
-  const { isProcessRunning, isStillRunning } = await import('../../gateway/pid-lock');
+  const { isProcessRunning, isSameProcess, isStillRunning } = await import('../../gateway/pid-lock');
   const address = addressOf(options);
   const found = await findGateway(address);
   if (!found) throw new Error(`No gateway PID lock found. Gateway may not be running on ${written(address)}`);
@@ -82,6 +93,10 @@ export async function stopGateway(options: Record<string, unknown>, isJson: bool
   if (!info.isRunning || pid === process.pid) {
     const removed = await lock.clearStale();
     return say(`The gateway on ${written(address)} is not running any more (${removed ? 'stale lock removed' : `its lock ${lock.lockFile} could not be removed`}).`, { stopped: false });
+  }
+
+  if (!options.force && await isSameProcess(info) === undefined) {
+    throw new Error(`The system does not say since when process ${pid} runs, so it may be another program than the gateway of ${lock.lockFile}. Look at it, and end it with: ${stopCommand(address)} --force`);
   }
 
   /** Whether the process ended, after a signal and the time it gets. */

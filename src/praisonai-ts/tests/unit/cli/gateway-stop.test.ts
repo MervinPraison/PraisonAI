@@ -133,6 +133,24 @@ describe('praisonai-ts gateway stop', () => {
     expect(running.process.exitCode).toBeNull();
   }, 30_000);
 
+  it('ends the gateway of a file, and says how when GATEWAY_PORT names another', async () => {
+    const file = path.join(home, 'other.yaml');
+    fs.writeFileSync(file, `gateway: { port: ${port} }\nagents: { helper: { instructions: You help. } }\nchannels: {}\n`);
+    const running = gateway('start', '--config', file);
+    await running.printed('Press Ctrl+C');
+    expect(await gateway('status', '--config', file).ended).toMatchObject({ code: 0 });
+    const other = await start(cli, ['gateway', 'start', '--config', file], { GATEWAY_PORT: '9000' }).ended;
+    expect(other.err).toContain(`gateway stop --port ${port}\n`);
+    expect(await gateway('stop', '--config', file).ended).toMatchObject({ code: 0, out: `Gateway stopped (PID ${running.process.pid})\n` });
+  }, 30_000);
+
+  it('does not take a gateway that has only IPv6 addresses for one of 127.0.0.1', async () => {
+    const lines = [process.pid, '::', port, Math.floor(Date.now() / 1000), '', ''];
+    fs.mkdirSync(path.dirname(lockFile), { recursive: true });
+    fs.writeFileSync(path.join(path.dirname(lockFile), `gateway-__-${port}.pid`), lines.join('\n'));
+    expect(await gateway('stop', '--port', String(port)).ended).toMatchObject({ code: 1, err: expect.stringContaining('No gateway PID lock found') });
+  }, 30_000);
+
   it('knows the port that the system chose', async () => {
     const running = startGateway('--json', '--port', '0');
     await running.printed('\n');

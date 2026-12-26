@@ -200,12 +200,18 @@ async function startOf(pid: number): Promise<{ started?: number; mark?: string }
   }
 }
 
-/** Whether the process that wrote the file still runs. The system gives the id of a process that ended to another program. */
-export async function isStillRunning({ pid, timestamp, createTime, mark }: Omit<GatewayLockInfo, 'isRunning'>): Promise<boolean> {
+/** Whether the process that wrote the file still runs, as far as the system tells. */
+export const isStillRunning = async (info: Omit<GatewayLockInfo, 'isRunning'>): Promise<boolean> => (await isSameProcess(info)) ?? true;
+
+/**
+ * Whether the process with the id of the file is the one that wrote it: the system gives the id of a process
+ * that ended to another program. Undefined when it runs and the system does not say since when.
+ */
+export async function isSameProcess({ pid, timestamp, createTime, mark }: Omit<GatewayLockInfo, 'isRunning'>): Promise<boolean | undefined> {
   if (!isProcessRunning(pid)) return false;
   const now = await startOf(pid);
   if (mark && now.mark) return mark === now.mark;
-  if (now.started === undefined) return true;
+  if (now.started === undefined) return undefined;
   // Without its start in the file: the gateway began before it wrote the file, and what got its id began after that.
   return createTime === undefined ? now.started <= timestamp + TOLERANCE : Math.abs(now.started - createTime) <= TOLERANCE;
 }
@@ -242,13 +248,13 @@ async function describe(text: string): Promise<GatewayLockInfo | undefined> {
   return info && { ...info, isRunning: await isStillRunning(info) };
 }
 
-/** Seconds since the file changed; endless when it is gone, or the clock of its disk is far ahead. */
+/** Seconds since the file changed. 0 when another process has just removed it; endless when the clock of its disk is far ahead. */
 function ageOf(file: string): number {
   try {
     const age = Date.now() / 1000 - statSync(file).mtimeMs / 1000;
     return age < -HALF_WRITTEN ? Infinity : age;
-  } catch {
-    return Infinity;
+  } catch (error) {
+    return codeOf(error) === 'ENOENT' ? 0 : Infinity;
   }
 }
 
