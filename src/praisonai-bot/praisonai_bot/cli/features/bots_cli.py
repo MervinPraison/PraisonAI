@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import shlex
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, NoReturn, Optional
@@ -54,6 +55,19 @@ def _fail(message: str, *hints: str) -> NoReturn:
     for hint in hints:
         print(hint)
     raise BotStartupError(message)
+
+
+_LIMIT_KEYS = ("max_budget", "max_execution_time", "max_steps")
+_AGENT_FILE_KEYS = ("name", "instructions", "model", "llm", "knowledge", "tools", *_LIMIT_KEYS)
+
+
+def _fill_env(value: Any) -> Any:
+    """Replace ``${VAR}`` as in a bot file, also without praisonai-code; an unset one stays."""
+    if isinstance(value, str):
+        return re.sub(r"\$\{([^}]+)\}", lambda m: os.environ.get(m[1], m[0]), value)
+    if isinstance(value, dict):
+        return {k: _fill_env(v) for k, v in value.items()}
+    return [_fill_env(v) for v in value] if isinstance(value, list) else value
 
 
 async def _serve_bot(bot: Any) -> None:
@@ -1201,42 +1215,43 @@ class BotHandler:
             config = load_composed_yaml(file_path)
         except Exception as e:
             _fail(f"Error: Could not read agent file {file_path}: {' '.join(str(e).split())}")
-        agents = config.get("agents") if isinstance(config, dict) else None
-        if isinstance(agents, dict):
-            agents = list(agents.values())
-        agent = agents[0] if isinstance(agents, list) and agents else agents or config
+        nested = isinstance(config, dict) and "agents" in config
+        agent = config["agents"] if nested else config
+        if nested and isinstance(agent, dict):
+            agent = list(agent.values())
+        if nested and isinstance(agent, list):
+            agent = agent[0] if agent else None
         if not agent or not isinstance(agent, dict):
             _fail(f"Error: Agent file {file_path} has no agent settings")
-        if agent.get("memory"):
-            logger.warning("`memory` in %s is not used. Start the bot with --memory instead.", file_path)
-        return {k: v for k, v in agent.items() if k != "memory"}
+        ignored = [k for k in agent if k not in _AGENT_FILE_KEYS] + [k for k in config if nested and k != "agents"]
+        if ignored:
+            logger.warning("Settings in %s that a bot does not use: %s", file_path, ", ".join(map(str, ignored)))
+        return _fill_env({k: v for k, v in agent.items() if k in _AGENT_FILE_KEYS})
 
     def _agent_from(self, config: Dict[str, Any], tools: List, agent_kwargs: Dict[str, Any]):
         """Build the agent that ``config`` describes. Command line options in ``agent_kwargs`` win."""
         from praisonaiagents import Agent
-        from praisonai_bot._code_bridge import code_available, import_code_module
+        from ...bots._config_schema import AgentConfigSchema, resolve_model_by_provider
 
-        if code_available():  # ${VAR}, as in a bot file
-            config = import_code_module("praisonai_code.cli.utils.env_utils").substitute_env_vars(config)
-        yaml_tools = config.get("tools") or []
-        if not isinstance(yaml_tools, list):
+        yaml_tools = [] if config.get("tools") is None else config["tools"]
+        if not isinstance(yaml_tools, list) or not all(isinstance(t, str) for t in yaml_tools):
             _fail("Error: `tools` in the agent settings must be a list of tool names")
         all_tools = self._resolve_tools(yaml_tools) + tools
 
         if config.get("memory"):
             agent_kwargs.setdefault("memory", True)
         if config.get("knowledge"):
-            knowledge = config["knowledge"]
-            agent_kwargs.setdefault("knowledge", knowledge if isinstance(knowledge, list) else True)
-        # "auto" means the detected provider's default, which Agent picks itself.
-        llm = next((m for m in (config.get("model"), config.get("llm")) if m and str(m).strip().lower() != "auto"), None)
+            knowledge = [config["knowledge"]] if isinstance(config["knowledge"], str) else config["knowledge"]
+            if knowledge is not True and not isinstance(knowledge, list):
+                _fail("Error: `knowledge` in the agent settings must be true or a list of files")
+            agent_kwargs.setdefault("knowledge", knowledge)
+        llm = config.get("model") or config.get("llm")
         if llm:
-            agent_kwargs.setdefault("llm", llm)
-        limit_keys = ("max_budget", "max_execution_time", "max_steps")
-        limits = {k: config[k] for k in limit_keys if config.get(k) is not None}
+            auto = str(llm).strip().lower() == "auto"
+            agent_kwargs.setdefault("llm", resolve_model_by_provider() if auto else llm)
+        limits = {k: config[k] for k in _LIMIT_KEYS if config.get(k) is not None}
         if limits:
             from praisonaiagents import ExecutionConfig
-            from ...bots._config_schema import AgentConfigSchema
 
             try:  # the core takes a limit of the wrong type and fails, or ignores it, in each chat
                 AgentConfigSchema(**limits)
@@ -1244,9 +1259,10 @@ class BotHandler:
                 _fail("Error: Invalid agent settings: " + "; ".join(f"`{x['loc'][0]}`: {x['msg']}" for x in e.errors()))
             agent_kwargs["execution"] = ExecutionConfig(**limits)
 
+        instructions = config.get("instructions")
         return Agent(
             name=config.get("name") or "assistant",
-            instructions=config.get("instructions") or "You are a helpful assistant.",
+            instructions="You are a helpful assistant." if instructions is None else instructions,
             tools=all_tools or None,
             **agent_kwargs,
         )

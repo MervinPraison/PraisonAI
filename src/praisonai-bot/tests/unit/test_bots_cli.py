@@ -4,6 +4,8 @@ Unit tests for bot CLI capabilities wiring.
 Tests that BotCapabilities are correctly passed to Agent constructor.
 """
 
+import sys
+
 import pytest
 from unittest.mock import Mock, patch, MagicMock
 
@@ -471,24 +473,26 @@ class TestAgentFile:
         path.write_text(data if isinstance(data, str) else yaml.safe_dump(data))
         return str(path)
 
-    def test_memory_in_a_file_is_named_and_left_out(self, tmp_path, caplog):
+    def test_settings_that_a_file_cannot_give_are_named(self, tmp_path, caplog):
         from praisonai_bot.cli.features.bots_cli import BotCapabilities
 
         block = {"name": "helper", "memory": True}
         with patch("praisonaiagents.Agent") as agent_class:
-            self._handler()._load_agent(self._write(tmp_path, block), BotCapabilities())
+            path = self._write(tmp_path, {"agents": {"helper": block}, "max_budget": 1})
+            self._handler()._load_agent(path, BotCapabilities())
             self._handler()._load_agent(None, BotCapabilities(), block)
         from_file, from_block = (call.kwargs for call in agent_class.call_args_list)
         assert "memory" not in from_file and from_block["memory"] is True
-        assert "--memory" in caplog.text
+        assert "does not use: memory, max_budget" in caplog.text
 
     @pytest.mark.parametrize("shape", ["mapping", "list", "single"])
     @pytest.mark.parametrize("settings, expected", [
         ({"model": "m1"}, {"llm": "m1"}),
         ({"llm": "m2"}, {"llm": "m2"}),
         ({"model": "m1", "llm": "m2"}, {"llm": "m1"}),
-        ({"model": "Auto"}, {}),
-        ({"model": "${BOT_MODEL}"}, {"llm": "m3"}),
+        ({"model": "Auto", "llm": "m2"}, {"llm": "claude-m4"}),
+        ({"instructions": ""}, {"instructions": ""}),
+        ({"knowledge": "a.pdf"}, {"knowledge": ["a.pdf"]}),
         ({"knowledge": ["a.pdf"]}, {"knowledge": ["a.pdf"]}),
         ({"knowledge": True}, {"knowledge": True}),
         ({"tools": ["search_web"]}, {"tools": ["search_web"]}),
@@ -497,7 +501,7 @@ class TestAgentFile:
     def test_file_and_block_build_the_same_agent(self, tmp_path, monkeypatch, shape, settings, expected):
         from praisonai_bot.cli.features.bots_cli import BotCapabilities
 
-        monkeypatch.setenv("BOT_MODEL", "m3")
+        monkeypatch.setattr("praisonai_bot.bots._config_schema.resolve_model_by_provider", lambda: "claude-m4")
         block = {"name": "helper", "instructions": "Help the shop.", **settings}
         data = {
             "mapping": {"agents": {"helper": block}},
@@ -510,6 +514,17 @@ class TestAgentFile:
         from_file, from_block = (call.kwargs for call in agent_class.call_args_list)
         wanted = {"name": "helper", "instructions": "Help the shop.", "tools": None, **expected}
         assert from_file == from_block == wanted
+
+    def test_variables_in_the_file_are_filled_in_without_praisonai_code(self, tmp_path, monkeypatch):
+        from praisonai_bot.cli.features.bots_cli import BotCapabilities
+
+        monkeypatch.setenv("BOT_MODEL", "m3")
+        monkeypatch.setitem(sys.modules, "praisonai_code", None)
+        with patch("praisonaiagents.Agent") as agent_class:
+            path = self._write(tmp_path, {"model": "${BOT_MODEL}", "instructions": "Say ${UNSET_WORD}"})
+            self._handler()._load_agent(path, BotCapabilities())
+        kwargs = agent_class.call_args.kwargs
+        assert (kwargs["llm"], kwargs["instructions"]) == ("m3", "Say ${UNSET_WORD}")
 
     def test_the_first_agent_gets_its_tools_and_those_of_the_command_line(self, tmp_path):
         from praisonai_bot.cli.features.bots_cli import BotCapabilities
@@ -558,7 +573,11 @@ class TestAgentFile:
         ("just text", "no agent settings"),
         ("agents: {helper: }", "no agent settings"),
         ("agents: [", "Could not read"),
+        ("agents: []", "no agent settings"),
         ("tools: search_web", "must be a list"),
+        ("tools: {}", "must be a list"),
+        ("tools: [1]", "must be a list"),
+        ("knowledge: {path: a.pdf}", "`knowledge`"),
         ("max_steps: 0", "`max_steps`"),
         ("max_budget: '0.5'", "`max_budget`"),
         ("max_execution_time: 30s", "`max_execution_time`"),
