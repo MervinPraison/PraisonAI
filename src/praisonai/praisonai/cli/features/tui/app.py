@@ -120,6 +120,7 @@ if TEXTUAL_AVAILABLE:
             
             # State
             self._current_run_id: Optional[str] = None
+            self._submit_lock = asyncio.Lock()  # A fast run waits until its answer is on screen
             self._streaming_content: str = ""
             self._last_stream_update: float = 0.0  # Throttle streaming UI to 100ms
             self._total_tokens: int = 0
@@ -248,14 +249,22 @@ if TEXTUAL_AVAILABLE:
             Using @work decorator ensures the UI remains responsive.
             User can type while agent is processing.
             """
+            async with self._submit_lock:
+                await self._submit_message(content)
+        
+        async def _submit_message(self, content: str) -> None:
+            """Show and queue one message, with an empty answer for the run to fill."""
             # Add user message to chat display
             main_screen = self.screen
             if isinstance(main_screen, MainScreen):
                 await main_screen.add_user_message(content)
                 main_screen.set_processing(True)
             
-            # Add user message to session store for history persistence
-            self._session_store.add_user_message(self.session_id, content)
+            # Earlier messages for context, then save this one to the session
+            session = self._session_store.get_or_create(self.session_id)
+            chat_history = session.get_chat_history(max_messages=50)
+            session.add_user_message(content)
+            self._session_store.save(session)
 
             # Record a pre-turn checkpoint so /undo can roll back this turn's
             # file edits individually. Best-effort and default-safe: no-ops when
@@ -267,9 +276,6 @@ if TEXTUAL_AVAILABLE:
             except Exception:
                 pass
 
-            # Get chat history for context continuity
-            chat_history = self._session_store.get_chat_history(self.session_id, max_messages=50)
-            
             # Submit to queue with chat history
             # Note: tools are NOT included in config (they can't be JSON serialized)
             # Instead, they are stored in QueueManager._tools_registry and retrieved by worker
@@ -424,6 +430,8 @@ if TEXTUAL_AVAILABLE:
         
         async def _handle_output(self, run_id: str, chunk: str) -> None:
             """Handle streaming output with 100ms throttle."""
+            async with self._submit_lock:
+                pass
             if run_id != self._current_run_id:
                 return
             
@@ -441,6 +449,8 @@ if TEXTUAL_AVAILABLE:
         
         async def _handle_complete(self, run_id: str, run: QueuedRun) -> None:
             """Handle run completion."""
+            async with self._submit_lock:
+                pass
             output_content = run.output_content or self._streaming_content
             
             main_screen = self.screen
@@ -450,7 +460,9 @@ if TEXTUAL_AVAILABLE:
             
             # Store assistant response in session store for history persistence
             if output_content and run.session_id:
-                self._session_store.add_assistant_message(run.session_id, output_content, run_id)
+                session = self._session_store.get_or_create(run.session_id)
+                session.add_assistant_message(output_content)
+                self._session_store.save(session)
             
             # Update metrics
             if run.metrics:
@@ -466,6 +478,8 @@ if TEXTUAL_AVAILABLE:
         
         async def _handle_error(self, run_id: str, error: Exception) -> None:
             """Handle run error."""
+            async with self._submit_lock:
+                pass
             main_screen = self.screen
             if isinstance(main_screen, MainScreen):
                 await main_screen.complete_streaming(run_id, f"Error: {error}")

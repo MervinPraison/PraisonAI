@@ -15,7 +15,6 @@ Requires the [tui] extra: pip install praisonai[tui]
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from .app import TUIApp
     from .events import TUIEvent, TUIEventType
     from .orchestrator import TuiOrchestrator, UIStateModel, SimulationRunner
     from .mock_provider import MockProvider, MockProviderConfig
@@ -30,10 +29,11 @@ def __getattr__(name: str):
     if name in _lazy_cache:
         return _lazy_cache[name]
     
-    if name == "TUIApp":
-        from .app import TUIApp
-        _lazy_cache[name] = TUIApp
-        return TUIApp
+    if name in ("TUIApp", "run_tui"):
+        # The app itself is part of the praisonai package.
+        from praisonai_code._wrapper_bridge import get_wrapper_attr
+        _lazy_cache[name] = get_wrapper_attr("praisonai.cli.features.tui.app", name)
+        return _lazy_cache[name]
     elif name == "TUIEvent":
         from .events import TUIEvent
         _lazy_cache[name] = TUIEvent
@@ -42,10 +42,6 @@ def __getattr__(name: str):
         from .events import TUIEventType
         _lazy_cache[name] = TUIEventType
         return TUIEventType
-    elif name == "run_tui":
-        from .app import run_tui
-        _lazy_cache[name] = run_tui
-        return run_tui
     elif name == "TuiOrchestrator":
         from .orchestrator import TuiOrchestrator
         _lazy_cache[name] = TuiOrchestrator
