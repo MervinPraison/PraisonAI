@@ -34,7 +34,7 @@ from ..tools.call_executor import (
     DeferredToolResult, ToolCall, ToolCapacityError, ToolTimeoutError,
     _durable_iteration_kwargs, _run_with_timeout, create_tool_call_executor, run_single_tool_call,
 )
-from ..tools.schema import build_tool_definition
+from ..tools.schema import _offered_name, build_tool_definition
 from ._helpers import (
     _captured_tool_turns, chat_tool_choice, inject_steering, notify_tool_call, release_tool_choice,
     responses_tool_choice, split_at_tool_limit, tool_parse_error_message, usage_detail, usage_value,
@@ -3286,7 +3286,8 @@ Respond with ONLY a valid JSON tool call in this format:
             
         # Find the target function
         target_function = None
-        for tool in available_tools:
+        # The tool offered as function_name first: a renamed one keeps the ``__name__`` of its function.
+        for tool in sorted(available_tools, key=lambda t: _offered_name(t) != function_name):
             if isinstance(tool, dict):  # definitions that a hook rewrote
                 definition = tool.get("function") or {}
                 accepted = (definition.get("parameters") or {}).get("properties")
@@ -3294,9 +3295,9 @@ Respond with ONLY a valid JSON tool call in this format:
                 if definition.get("name") == function_name and accepted and extras is False:
                     return {name: value for name, value in arguments.items() if name in accepted}
                 continue
-            tool_name = getattr(tool, '__name__', str(tool))
-            if tool_name == function_name:
-                target_function = tool
+            if function_name in (getattr(tool, 'name', None), getattr(tool, '__name__', None)):
+                target = getattr(tool, '_signature_target', None)
+                target_function = target() if target else tool
                 break
                 
         if not target_function:
@@ -3307,6 +3308,8 @@ Respond with ONLY a valid JSON tool call in this format:
             # Get function signature
             sig = inspect.signature(target_function)
             valid_params = set(sig.parameters.keys())
+            takes_any = any(p.kind is p.VAR_KEYWORD for p in sig.parameters.values())
+            bound = getattr(target_function, "_bound_arguments", ())  # kept, so that the tool refuses them
             
             # Filter arguments to only include valid parameters
             filtered_args = {}
@@ -3330,6 +3333,8 @@ Respond with ONLY a valid JSON tool call in this format:
                             filtered_args[param_name] = param_value
                     else:
                         filtered_args[param_name] = param_value
+                elif takes_any or param_name in bound:
+                    filtered_args[param_name] = param_value
                 else:
                     invalid_params.append(param_name)
                     
