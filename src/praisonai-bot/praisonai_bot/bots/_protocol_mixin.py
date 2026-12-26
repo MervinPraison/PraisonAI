@@ -16,6 +16,7 @@ import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set
 
 from praisonaiagents.bots import ChatCommandInfo
@@ -532,29 +533,34 @@ class MessageHookMixin:
 
     async def afire_message_received(self, message: Any) -> Dict[str, Any]:
         """:meth:`fire_message_received` for async code: slow hooks do not hold up the event loop."""
-        from ._session import LET_IN, clear_routed_turn
+        from ._debounce import should_debounce_inbound
+        from ._session import clear_routed_turn
 
         clear_routed_turn()  # here too: the hooks run in a copy of the context
-        session = getattr(self, "_session", None) or getattr(self, "_session_mgr", None)
-        was_open = not getattr(session, "_draining", True)
-        fire = self._fire_off_loop("message_received", message)
         window = (getattr(getattr(self, "_debouncer", None), "_debounce_s", 0)
                   or getattr(getattr(self, "_album", None), "_window_s", 0))
-        if not window:
-            result = await fire
-        else:
-            # Messages of one chat whose hooks wait go on together, or the window would split them.
-            chat = getattr(getattr(message, "channel", None), "channel_id", "")
-            calls = self.__dict__.setdefault("_inbound_hooks", {})
-            calls[call := asyncio.ensure_future(fire)] = chat
-            try:
-                result = await call
-                if others := [other for other, its_chat in calls.items() if its_chat == chat and other is not call]:
-                    await asyncio.wait(others)
-            finally:
-                del calls[call]
-        if was_open and session._draining:
-            LET_IN.set(session)  # a shutdown began during the hook: this message came first
+        # Messages that the window may join go on together, when none of their hooks waits any more.
+        key = (getattr(message.sender, "user_id", ""), getattr(message.channel, "channel_id", ""),
+               getattr(message, "thread_id", None))
+        bursts = self.__dict__.setdefault("_inbound_hooks", {})
+        if not window or not should_debounce_inbound(message.content or ""):
+            bursts.pop(key, None)  # a command does not wait for later messages, and ends the burst
+            return await self._fire_off_loop("message_received", message)
+        burst = bursts.setdefault(key, SimpleNamespace(hooks=0, joined=False, done=asyncio.Event()))
+        burst.hooks += 1
+        try:
+            result = await self._fire_off_loop("message_received", message)
+        finally:
+            burst.hooks -= 1
+            if not burst.hooks:
+                burst.done.set()
+                if bursts.get(key) is burst:
+                    del bursts[key]
+        if burst.hooks:
+            burst.joined = True
+            await burst.done.wait()
+        elif burst.joined:
+            await asyncio.sleep(0)  # the earlier messages go first
         return result
 
     async def afire_message_sending(

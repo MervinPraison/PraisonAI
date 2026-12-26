@@ -1736,17 +1736,22 @@ class BotOS:
         self._accepting = False
         logger.info("BotOS: draining (graceful shutdown, timeout=%.0fs)", timeout)
 
+        async def drained(owner: Any) -> int:
+            drain = getattr(owner, "drain", None)
+            if not asyncio.iscoroutinefunction(drain):
+                return 0
+            try:
+                return int(await asyncio.wait_for(drain(timeout), timeout + 5) or 0)
+            except Exception as e:
+                logger.warning("BotOS: error draining a bot: %r", e)
+                return 0
+
         # Each bot turns new messages away and sends the replies of its last turns.
-        # An adapter with a ``drain()`` of its own does it, for example to tell whom it could not answer.
-        drains = [
-            getattr(getattr(bot, "_adapter", None) or bot, "drain", None)
-            or getattr(self._find_session_manager(bot), "drain", None)
-            for bot in self._bots.values()
-        ]
-        replies = asyncio.gather(
-            *[drain(timeout) for drain in drains if callable(drain)],
-            return_exceptions=True,
-        )
+        # An adapter's own ``drain()`` may also tell the senders that it could not answer.
+        replies = asyncio.gather(*[
+            drained(owner) for bot in self._bots.values()
+            for owner in (self._find_session_manager(bot), getattr(bot, "_adapter", None) or bot)
+        ])
 
         from praisonaiagents.gateway.protocols import DrainTimeoutPolicy
 
@@ -1765,12 +1770,8 @@ class BotOS:
                 seconds_elapsed=time.monotonic() - start,
             )
 
-        cut = 0
-        for result in await replies:
-            if isinstance(result, Exception):
-                logger.warning("BotOS: error draining a bot: %s", result)
-            elif isinstance(result, int):
-                cut += result
+        cut = await replies
+        cut = sum(map(max, cut[::2], cut[1::2]))  # a session and its adapter count the same turns
 
         # Flush any completed-but-undelivered replies before teardown.
         flush = getattr(self._delivery_router, "flush", None)
@@ -1783,7 +1784,7 @@ class BotOS:
                 logger.warning("BotOS: outbox flush during drain failed: %s", e)
 
         running, _ = self._probe_activity()
-        abandoned = max(0, running, cut)
+        abandoned = self._running_schedules + max(0, running - self._running_schedules, cut)
         if abandoned:
             logger.warning(
                 "BotOS: drain timeout — %d turn(s) abandoned (agent_turns=%d, scheduled_runs=%d)",

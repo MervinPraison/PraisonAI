@@ -216,6 +216,8 @@ async def join_burst(
     """
     from ._ingress import InboundJournal
 
+    if getattr(session, "_draining", False) is True:  # each sender is told at once, before the bot stops
+        return DebouncedBatch(final=text, items=(item,))
     journal = getattr(session, "_ingress_journal", None)
     if not isinstance(journal, InboundJournal) or not message_id or debouncer._debounce_s <= 0:
         return await debouncer.debounce(key, text, *(() if item is None else (item,)))

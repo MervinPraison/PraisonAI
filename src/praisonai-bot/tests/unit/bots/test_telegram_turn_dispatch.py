@@ -244,10 +244,15 @@ async def test_group_messages_that_address_the_bot_are_acknowledged(start):
         await stop()
 
 
+@pytest.mark.parametrize("hooked", [False, True])
 @pytest.mark.asyncio
-async def test_messages_keep_their_side_of_new(start):
+async def test_messages_keep_their_side_of_new(start, hooked):
     """Text sent after /new is answered, even when the reset waited for a turn."""
     api, agent, stop = await start(debounce_ms=100)
+    if hooked:
+        registry = HookRegistry()
+        registry.register_function(HookEvent.MESSAGE_RECEIVED, lambda data: time.sleep(0.02), name="slow")
+        agent._hook_runner = HookRunner(registry)
     try:
         api.say("first")
         await api.until(lambda: agent.calls)
@@ -489,7 +494,7 @@ async def test_a_shutdown_tells_the_sender_of_a_message_whose_hook_still_runs(st
     finally:
         hook.release.set()
         await stop()
-    assert not api.bot._unanswered
+    assert not api.bot._unanswered and not agent.calls  # a message that is sent again must not run twice
 
 
 @pytest.mark.parametrize("start, text, streaming", [

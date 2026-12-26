@@ -32,6 +32,7 @@ import logging
 import os
 import re
 import time
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING, Union
 
 if TYPE_CHECKING:
@@ -919,7 +920,13 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                 author="user" if context.get("from") == sender_id else "bot",
             )
 
-        decision = await self.afire_message_received(bot_message)
+        decision = {"drop": True}
+        try:
+            decision = await self.afire_message_received(bot_message)
+        finally:
+            if decision.get("drop"):  # also when a shutdown ends the wait for the hook
+                for path in attachments:
+                    Path(path).unlink(missing_ok=True)
         if decision.get("drop"):
             logger.debug("Message dropped by MESSAGE_RECEIVED hook")
             return

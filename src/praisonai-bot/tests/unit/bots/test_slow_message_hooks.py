@@ -6,12 +6,14 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
 import praisonai_bot
+from praisonai_bot.bots._session import RESTART_NOTICE
 from praisonai_bot.bots.signal import SignalBot
-from praisonaiagents.bots import BotConfig
+from praisonaiagents.bots import BotChannel, BotConfig, BotMessage, BotUser
 from praisonaiagents.hooks import HookEvent, HookRegistry, HookResult, HookRunner
 
 EVENTS = [HookEvent.MESSAGE_RECEIVED, HookEvent.MESSAGE_SENDING, HookEvent.MESSAGE_SENT]
@@ -134,12 +136,49 @@ def test_debounce_joins_messages_that_waited_for_their_hooks():
     assert bot._session_mgr.prompts == ["one\ntwo\nthree"] and not bot._inbound_hooks
 
 
-@pytest.mark.parametrize("debounce_ms, sender", [(0, "1"), (50, "2")])
-def test_an_answer_does_not_wait_for_the_hook_of_a_later_message(debounce_ms, sender):
+def test_debounce_joins_a_message_that_comes_during_the_hook_of_an_earlier_one():
+    async def run():
+        loop, third = asyncio.get_running_loop(), []
+
+        def hook(data):
+            if data.content == "two":
+                third.append(asyncio.run_coroutine_threadsafe(_write(bot, ("1", "three")), loop))
+            time.sleep(0.2)  # longer than the window
+
+        bot = _whatsapp(hook, debounce_ms=50)
+        await _write(bot, ("1", "one"), ("1", "two"))
+        await asyncio.wrap_future(third[0])
+        return bot._session_mgr.prompts
+
+    assert asyncio.run(run()) == ["one\ntwo\nthree"]
+
+
+@pytest.mark.parametrize("debounce_ms, first, sender", [(0, "one", "1"), (50, "one", "2"), (50, "stop", "1")])
+def test_an_answer_does_not_wait_for_the_hook_of_a_later_message(debounce_ms, first, sender):
     async def run():
         bot = _whatsapp(lambda data: data.content != "two" or bot.answered.wait(5), debounce_ms)
-        await _write(bot, ("1", "one"), (sender, "two"))
+        await _write(bot, ("1", first), (sender, "two"))
         return bot._session_mgr.prompts
+
+    assert asyncio.run(run()) == [first, "two"]
+
+
+def test_messages_go_on_in_order_and_do_not_wait_for_other_people_in_the_group():
+    async def run():
+        release, done = threading.Event(), []
+        bot = _whatsapp(lambda data: data.content != "slow" or release.wait(5), debounce_ms=50)
+
+        async def receive(sender, text):
+            await bot.afire_message_received(BotMessage(
+                message_id=text, content=text, sender=BotUser(user_id=sender), channel=BotChannel(channel_id="group")))
+            done.append(text)
+
+        *own, other = (asyncio.create_task(receive(*args)) for args in (("1", "one"), ("1", "two"), ("2", "slow")))
+        await asyncio.wait(own, timeout=3)
+        before = list(done)
+        release.set()
+        await asyncio.gather(*own, other)
+        return before
 
     assert asyncio.run(run()) == ["one", "two"]
 
@@ -207,8 +246,11 @@ def test_a_sent_hook_that_never_ends_holds_up_later_hooks_for_a_limited_time():
         release.set()
 
 
-@pytest.mark.parametrize("event", [HookEvent.MESSAGE_RECEIVED, HookEvent.MESSAGE_SENT])
-def test_a_shutdown_waits_for_a_running_hook_and_answers_its_message(monkeypatch, event):
+@pytest.mark.parametrize("event, debounce_ms, first_reply", [
+    (HookEvent.MESSAGE_RECEIVED, 0, RESTART_NOTICE), (HookEvent.MESSAGE_RECEIVED, 60_000, RESTART_NOTICE),
+    (HookEvent.MESSAGE_SENT, 0, "answer to early"),
+], ids=["received", "received-debounce", "sent"])
+def test_a_shutdown_waits_for_a_running_hook_and_tells_the_sender(monkeypatch, event, debounce_ms, first_reply):
     from praisonai_bot.bots import _session
 
     monkeypatch.setattr(_session, "_REPLY_GRACE_SECONDS", 0)
@@ -219,17 +261,39 @@ def test_a_shutdown_waits_for_a_running_hook_and_answers_its_message(monkeypatch
         release.wait(5)
 
     async def run():
-        bot = _whatsapp(hook, 0, event)
+        bot = _whatsapp(hook, debounce_ms, event)
         bot._session_mgr = _session.BotSessionManager(platform="whatsapp", ingress_journal=None)
         turns = asyncio.create_task(_webhook(bot, ("1", "early"), ("1", "late")))
         await asyncio.to_thread(entered.wait, 5)
-        assert await bot._session_mgr.drain(0.3) == 1
-        release.set()
+        assert await bot._session_mgr.drain(0.3)
+        release.set()  # after the time was over: nothing may start now
         assert await bot._session_mgr.drain(5) == 0
-        await turns
+        await asyncio.wait_for(turns, 5)
         return bot.sent
 
-    assert asyncio.run(run()) == ["answer to early", _session.RESTART_NOTICE]
+    assert asyncio.run(run()) == [first_reply, RESTART_NOTICE]
+
+
+def test_a_shutdown_during_a_hook_removes_the_files_of_the_message(tmp_path):
+    entered, release, photo = threading.Event(), threading.Event(), tmp_path / "photo.jpg"
+    photo.write_bytes(b"x")
+
+    def hook(data):
+        entered.set()
+        release.wait(5)
+
+    async def run():
+        bot = _whatsapp(hook, 0)
+        bot._cache_inbound_media = AsyncMock(return_value=str(photo))
+        turn = asyncio.create_task(bot._process_webhook_data({"entry": [{"changes": [{"value": {"messages": [
+            {"type": "image", "from": "1", "id": "m", "image": {"id": "i"}}]}}]}]}))
+        await asyncio.to_thread(entered.wait, 5)
+        turn.cancel()
+        await asyncio.gather(turn, return_exceptions=True)
+        release.set()
+
+    asyncio.run(run())
+    assert not photo.exists()
 
 
 def test_hooks_still_block_and_rewrite():

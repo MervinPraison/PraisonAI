@@ -776,11 +776,11 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
             is_bot=True,
         )
         
-        # PTB waits for a blocking handler before it reads the next update, so
-        # turns and commands run with ``block=False``: /stop, /status and approval
-        # taps are answered during a turn, and a shutdown knows every message
-        # that waits for a hook. Turns, and commands that change the
+        # PTB waits for a blocking handler before it reads the next update, so a
+        # turn runs with ``block=False``: /stop, /status and approval taps are
+        # answered while it works. Turns, and commands that change the
         # conversation, still run one at a time in the order they arrived.
+        # Every command runs so: a shutdown then knows each message that waits.
         order = ArrivalOrder()
         bursts = 0  # a command or a file ends the burst a text may join
 
