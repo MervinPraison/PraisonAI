@@ -191,6 +191,8 @@ class TestLooksLikeBarePrompt(unittest.TestCase):
         # Even though the *name* is in the modern option set, their presence must
         # keep a previously-legacy prompt on legacy to avoid silent semantic
         # reinterpretation. Long forms remain unaffected (tested elsewhere).
+        # ``-f`` stays only while ``run`` has no ``--file`` (an older
+        # praisonai-code); see TestPromptFileRouting for the other case.
         with mock.patch.object(
             dispatcher,
             "_get_run_option_names",
@@ -821,6 +823,96 @@ class TestMainRouting(unittest.TestCase):
             dispatcher.main()
         run_typer.assert_called_once_with(["run", "totally-unknown"])
         run_legacy.assert_not_called()
+
+
+class TestPromptFileRouting(unittest.TestCase):
+    """A bare prompt with ``--file``/``-f`` reaches ``run --file``.
+
+    On ``run`` itself ``-f`` is ``--framework``, so the dispatcher writes a bare
+    ``-f`` out as ``--file``.
+    """
+
+    VALUE_OPTS = frozenset(
+        {"--session", "-s", "--framework", "-f", "--output", "-o", "--file"}
+    )
+
+    def setUp(self):
+        self._saved_argv = sys.argv
+
+    def tearDown(self):
+        sys.argv = self._saved_argv
+
+    def _dispatch(self, argv, opts=VALUE_OPTS):
+        """Return ``(engine, argv)`` for ``praisonai <argv>``."""
+        sys.argv = ["praisonai", *argv]
+        with mock.patch.object(
+            dispatcher, "_get_typer_commands", return_value={"chat", "run"}
+        ), mock.patch.object(
+            dispatcher, "_get_run_option_names", return_value=(set(opts), set(opts))
+        ), mock.patch.object(dispatcher, "_run_typer") as run_typer, \
+             mock.patch.object(dispatcher, "_run_legacy") as run_legacy, \
+             mock.patch("builtins.print") as self.printed:
+            dispatcher.main()
+        self.assertEqual(run_typer.call_count + run_legacy.call_count, 1)
+        if run_typer.called:
+            return "modern", run_typer.call_args.args[0]
+        return "legacy", run_legacy.call_args.args[0]
+
+    def test_prompt_with_file_reaches_run(self):
+        for argv, expected in (
+            (["read this", "-f", "input.txt"], ["read this", "--file", "input.txt"]),
+            (["read this", "-f=input.txt"], ["read this", "--file=input.txt"]),
+            (["read this", "--file", "input.txt"], ["read this", "--file", "input.txt"]),
+            (["-f", "input.txt", "read", "this"], ["read this", "--file", "input.txt"]),
+            (["both", "-f", "a", "--file", "b"], ["both", "--file", "a", "--file", "b"]),
+            # A value that looks like the option is not rewritten.
+            (["read this", "--output", "-f"], ["read this", "--output", "-f"]),
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(self._dispatch(argv), ("modern", ["run", *expected]))
+                self.printed.assert_not_called()
+
+    def test_file_alone_is_the_prompt(self):
+        for flag in ("--file", "-f"):
+            with self.subTest(flag=flag):
+                self.assertEqual(
+                    self._dispatch([flag, "input.txt"]),
+                    ("modern", ["run", "--file", "input.txt"]),
+                )
+
+    def test_legacy_only_option_keeps_the_file_on_legacy(self):
+        for argv in (
+            ["read this", "-f", "input.txt", "-s"],
+            ["read this", "-f", "input.txt", "--serve"],
+            ["--file", "input.txt", "--serve"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(self._dispatch(argv), ("legacy", argv))
+                notice = self.printed.call_args.args[0]
+                self.assertIn("legacy engine", notice)
+                self.assertNotIn("None", notice)
+
+    def test_run_without_file_option_keeps_legacy(self):
+        # An older praisonai-code: ``run`` has no ``--file``.
+        older = self.VALUE_OPTS - {"--file"}
+        for argv in (["read this", "-f", "input.txt"], ["read this", "--file", "input.txt"]):
+            with self.subTest(argv=argv):
+                self.assertEqual(self._dispatch(argv, older), ("legacy", argv))
+
+    def test_yaml_target_with_file_stays_on_legacy(self):
+        for option in ("-f", "--file"):
+            argv = ["agents.yaml", option, "input.txt"]
+            with self.subTest(argv=argv):
+                self.assertEqual(self._dispatch(argv), ("legacy", argv))
+
+    def test_explicit_run_keeps_f_as_framework(self):
+        argv = ["run", "build it", "-f", "crewai"]
+        self.assertEqual(self._dispatch(argv), ("modern", argv))
+
+    def test_installed_run_has_the_file_option(self):
+        with mock.patch.object(dispatcher, "_run_option_names_cache", None):
+            _supported, value_opts = dispatcher._get_run_option_names()
+        self.assertIn("--file", value_opts)
 
 
 class TestImplementedLegacyVerbRouting(unittest.TestCase):
