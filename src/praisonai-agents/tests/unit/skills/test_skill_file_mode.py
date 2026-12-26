@@ -90,3 +90,57 @@ def test_existing_private_file_stays_private(skill):
     assert result["success"], result
     assert notes.read_text(encoding="utf-8") == "new\n"
     assert _mode(notes) == 0o600
+
+
+def test_new_pending_store_is_owner_only(skill, tmp_path, monkeypatch):
+    manager, _ = skill
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    result = manager.edit_skill("demo", SKILL_MD + "\nMore.\n", propose=True)
+    assert result.get("pending_id") or result.get("success"), result
+    store = manager._pending_store_path()
+    assert store.exists()
+    assert _mode(store) == 0o600
+
+
+def test_new_backup_is_owner_only(skill):
+    manager, skill_dir = skill
+    result = manager.patch_skill("demo", "Run scripts", "Use scripts")
+    assert result["success"], result
+    assert _mode(skill_dir / ".skill.bak") == 0o600
+
+
+def test_private_skill_md_stays_private(skill):
+    manager, skill_dir = skill
+    os.chmod(skill_dir / "SKILL.md", 0o600)
+    result = manager.patch_skill("demo", "Run scripts", "Use scripts")
+    assert result["success"], result
+    assert _mode(skill_dir / "SKILL.md") == 0o600
+    assert _mode(skill_dir / ".skill.bak") == 0o600
+
+
+def test_long_file_name_can_be_written(skill):
+    manager, skill_dir = skill
+    name = "a" * 240 + ".md"
+    result = manager.write_skill_file("demo", f"references/{name}", "notes\n")
+    assert result["success"], result
+    assert (skill_dir / "references" / name).read_text(encoding="utf-8") == "notes\n"
+
+
+def test_temp_file_is_owner_only_until_final_mode(skill, monkeypatch):
+    manager, skill_dir = skill
+    seen = []
+    real_fchmod = os.fchmod
+
+    def fchmod(fd, mode):
+        seen.append(_mode_fd(fd))
+        real_fchmod(fd, mode)
+
+    monkeypatch.setattr(os, "fchmod", fchmod)
+    result = manager.write_skill_file("demo", "references/notes.md", "notes\n")
+    assert result["success"], result
+    assert seen and all(m == 0o600 for m in seen)
+    assert _mode(skill_dir / "references" / "notes.md") == 0o644
+
+
+def _mode_fd(fd):
+    return stat.S_IMODE(os.fstat(fd).st_mode)

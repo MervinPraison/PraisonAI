@@ -1346,23 +1346,23 @@ version: 1.0.0
     
     def _write_skill_atomically(self, file_path, content: str) -> None:
         """Write file content atomically using temp file + rename."""
+        import tempfile
         import os
-        import secrets
-        import stat
 
-        # Create the temp file in the same directory. Not mkstemp: its 0600
-        # would be carried over by os.replace, so a patched script loses its
-        # exec bit and SKILL.md turns owner-only. Create it like open() does
-        # (umask applies) and keep the mode of a file being replaced.
-        temp_path = file_path.parent / f".{file_path.name}.{secrets.token_hex(6)}.tmp"
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-        temp_fd = os.open(temp_path, flags, 0o666)
+        # mkstemp keeps the staged file 0600 while it is being written; the
+        # short prefix keeps the temp name valid for long target names.
+        temp_fd, temp_path = tempfile.mkstemp(
+            dir=file_path.parent, prefix=".skw-", suffix=".tmp"
+        )
 
         try:
             with os.fdopen(temp_fd, 'w', encoding='utf-8') as f:
-                if file_path.exists():
-                    os.chmod(temp_path, stat.S_IMODE(file_path.stat().st_mode))
                 f.write(content)
+                f.flush()
+                # Set the final mode through the descriptor, otherwise
+                # os.replace carries mkstemp's 0600 over to the target.
+                if hasattr(os, "fchmod"):
+                    os.fchmod(f.fileno(), self._final_file_mode(file_path))
             os.replace(temp_path, file_path)
         except Exception:
             try:
@@ -1370,6 +1370,39 @@ version: 1.0.0
             except OSError:
                 logger.debug("Failed to clean up temp file %s", temp_path, exc_info=True)
             raise
+
+    @staticmethod
+    def _final_file_mode(file_path) -> int:
+        """Mode for a file written by _write_skill_atomically.
+
+        A file being replaced keeps its permission bits. New internal state
+        files (dot-files such as .pending_skills.json and .skill.bak) stay
+        0600; other new files get what open() would give them.
+        """
+        try:
+            return file_path.stat().st_mode & 0o777
+        except FileNotFoundError:
+            pass
+        if file_path.name.startswith("."):
+            return 0o600
+        return SkillManager._new_file_mode(file_path.parent)
+
+    @staticmethod
+    def _new_file_mode(directory) -> int:
+        """Return the mode open() would give a new file in ``directory``.
+
+        Uses a probe file rather than os.umask(), which can only be read by
+        setting it and that is process-wide.
+        """
+        import os
+        import secrets
+        probe = os.path.join(directory, f".skw-probe-{secrets.token_hex(6)}")
+        fd = os.open(probe, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+        try:
+            return os.fstat(fd).st_mode & 0o777
+        finally:
+            os.close(fd)
+            os.unlink(probe)
 
     def validate_skill_capabilities(self, skill_name: str, force_refresh: bool = False) -> ValidationResult:
         """Validate a skill's capability requirements.
