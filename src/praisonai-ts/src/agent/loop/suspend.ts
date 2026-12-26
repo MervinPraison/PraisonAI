@@ -100,6 +100,7 @@ export async function resolveApproval(journalPath: string | undefined, runId: st
   await within(found.journal, (journal) => journal.change(found.runId, found.seq, 'approval', (row, status) => {
     if (row?.status !== 'pending') throw notOpen(id, `it was already ${row?.status ?? 'removed'}`, row?.status);
     if (status !== 'running') throw notOpen(id, `the run '${found.runId}' has ended (${status ?? 'removed'})`);
+    if (found.over) throw notOpen(id, 'the run went on without the tool');
     return {
       ...row, status: approved ? 'approved' : 'denied', ...(reason && { reason: String(reason) }),
       ...(approved && Object.keys(modifiedArgs ?? {}).length > 0 && { modified_args: modifiedArgs }),
@@ -108,10 +109,11 @@ export async function resolveApproval(journalPath: string | undefined, runId: st
 }
 
 /** Where the question is: in this run, or in one that it handed work to. */
-async function find(journal: RunJournal, runId: string, id: string): Promise<{ journal: string; runId: string; seq: number } | undefined> {
-  for (const { kind, seq, payload } of await journal.events(runId)) {
+async function find(journal: RunJournal, runId: string, id: string): Promise<{ journal: string; runId: string; seq: number; over: boolean } | undefined> {
+  const events = await journal.events(runId);
+  for (const { kind, seq, payload } of events) {
     if (kind !== 'approval') continue;
-    if (payload.id === id) return { journal: journal.path, runId, seq };
+    if (payload.id === id) return { journal: journal.path, runId, seq, over: events.some((one) => one.kind === 'tool_result' && one.seq === seq) };
     const { run } = payload as ApprovalRow;
     const below = run && await within(run.journal, (its) => find(its, run.id, id));
     if (below) return below;

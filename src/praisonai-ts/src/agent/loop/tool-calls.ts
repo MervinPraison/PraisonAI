@@ -195,10 +195,12 @@ export async function runToolCalls(
       const found = toolFunction(host, name, turn) || await findGlobalTool(host, name);
       const refusal = durable?.refusal(id, name, toolFunction(host, name, turn));
       if (refusal) return answer(call, false, refusal);
-      if (!found) throw new Error(`Function ${name} not registered`);
+      const shown = durable?.askedBefore(id);
+      const mustBeThere = () => { if (!found) throw new Error(`Function ${name} not registered`); };
+      // A question stays open, also for an agent without the tool: another one can go on with the run.
+      if (shown?.status !== 'pending') mustBeThere();
 
       // What was shown to a person has been through the hooks. They can still refuse it.
-      const shown = durable?.askedBefore(id);
       const hooked = hookedCall(host, name, shown?.args ?? call.args, id, turn);
       const { args: hookedArgs, blockedBy } = await beforeTool(host.agent, hooked);
       if (blockedBy) return answer(call, false, `Error: Tool call "${name}" was blocked by a ${blockedBy} hook.`);
@@ -221,6 +223,7 @@ export async function runToolCalls(
         input = decision.args;
       }
 
+      mustBeThere();
       if (call.ahead) return undefined;
       const loops = refuseLoop(turn, name, input);
       if (loops) return answer(call, false, loops);

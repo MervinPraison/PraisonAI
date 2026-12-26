@@ -287,6 +287,27 @@ it('keeps to the question when an agent without `onApproval`, or without `approv
   expect(toolTexts(other)).toEqual(['Error: Tool call "pay" was denied by the approval gate.']);
 });
 
+it('keeps the question open when an agent without the tool goes on with the run', async () => {
+  const first = await suspended(make([call('c1', 'pay', { n: 1 })]).start('Go'));
+  const { runId, pendingApprovals: [{ id }] } = first;
+  const without = make(['I cannot.'], { tools: [] });
+  expect((await suspended(without.start('Go', { resumeRunId: runId }))).pendingApprovals).toEqual(first.pendingApprovals);
+  await without.resolveApproval(runId, id, { approved: true });
+  await without.start('Go', { resumeRunId: runId });
+  expect(toolTexts(without)).toEqual(['Error: Function pay not registered']);
+});
+
+it('does not take an answer for a call that the run went on without', async () => {
+  const { runId, pendingApprovals: [{ id }] } = await suspended(make([call('c1', 'pay', { n: 1 })]).start('Go'));
+  // The call is blocked, and then the server is away: the run is still open.
+  const agent = make([modelError(503)], { hooks: { pre_tool_call: async () => null } });
+  await expect(agent.start('Go', { resumeRunId: runId })).rejects.toThrow();
+  expect(await journal.interruptedRuns()).toEqual([runId]);
+  await expect(agent.resolveApproval(runId, id, { approved: true })).rejects.toMatchObject({
+    code: 'APPROVAL_NOT_OPEN', message: expect.stringContaining('the run went on without the tool'),
+  });
+});
+
 it('lets the rules decide first, and asks nobody', async () => {
   const approval = new ApprovalManager();
   const handler = jest.fn(async () => true);

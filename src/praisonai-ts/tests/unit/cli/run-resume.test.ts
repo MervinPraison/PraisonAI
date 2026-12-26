@@ -3,6 +3,8 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execute, type RunOptions } from '../../../src/cli/commands/run';
+import { Agent } from '../../../src/agent/simple';
+import { mockModel, toolCall } from '../../../src/testing';
 import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
 
 let server: ModelServer;
@@ -65,6 +67,16 @@ it('does not go on with the run of another agent, or one that nobody knows', asy
   expect(await run('', { resume: id, agent: file, output: 'text' })).toBe('Paris\n');
   expect(await run('', { resume: 'x' })).toContain("Cannot resume unknown durable run 'x'");
   expect(await run('')).toContain('Please provide a task');
+});
+
+it('does not say to go on with a run that waits for a person, which would wait again', async () => {
+  const pay = { name: 'pay', description: 'x', execute: () => 'paid' };
+  const agent = new Agent({ name: 'CLI Agent', instructions: 'x', verbose: false, llm: mockModel([toolCall('pay', {})]), tools: [pay], approval: true, durable: true, onApproval: 'suspend' });
+  const { runId } = await agent.start('Pay', { returnOutcome: true });
+  up();
+  const text = await run('', { resume: runId, output: 'text' });
+  expect(text).toContain('waits for an approval of "pay"');
+  expect(text).not.toContain('Go on with it');
 });
 
 it('writes nothing down unless it is asked to', async () => {
