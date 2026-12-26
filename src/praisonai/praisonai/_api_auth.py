@@ -32,7 +32,7 @@ class ApiCaller:
         return names is None or name in names
 
     def session_id(self, client_id: Optional[str]) -> Optional[str]:
-        """The id to bind for a client's id, so named callers never share a history."""
+        """The id to bind for a client's id, so named callers never share a chat session."""
         return f"{self.name}:{client_id}" if self.name and client_id else client_id
 
 
