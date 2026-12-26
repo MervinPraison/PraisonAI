@@ -263,3 +263,175 @@ def test_cli_rejects_invalid_tunnel_before_saving_flags(monkeypatch):
         == GATEWAY_FATAL_CONFIG_EXIT_CODE
     )
     assert saved == []
+
+
+@pytest.mark.asyncio
+async def test_close_during_pending_spawn_stops_child(monkeypatch):
+    """Shutdown while subprocess creation is pending must not lose the child."""
+    process = _FakeProcess([b"https://calm-lake-42.trycloudflare.com\n"])
+    spawn_gate = asyncio.Event()
+
+    async def fake_exec(*argv, **kwargs):
+        await spawn_gate.wait()
+        return process
+
+    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    tunnel = GatewayTunnel("cloudflared", 8765)
+    start_task = asyncio.create_task(tunnel.start())
+    await asyncio.sleep(0.05)  # spawn pending, _process not yet assigned
+    close_task = asyncio.create_task(tunnel.close())
+    await asyncio.sleep(0.05)
+    spawn_gate.set()  # child creation finishes after shutdown began
+    await asyncio.wait_for(close_task, timeout=5)
+    with pytest.raises(asyncio.CancelledError):
+        await start_task
+    assert process.terminated
+    assert tunnel._process is None
+
+
+@pytest.mark.asyncio
+async def test_cancelled_close_still_terminates_and_keeps_ownership(monkeypatch):
+    """Cancelling close() mid-wait must not release a live child."""
+    process, _ = _install_fake(
+        monkeypatch, [b"https://calm-lake-42.trycloudflare.com\n"]
+    )
+    tunnel = GatewayTunnel("cloudflared", 8765)
+    await tunnel.start()
+    wait_gate = asyncio.Event()
+
+    async def blocking_wait():
+        await wait_gate.wait()
+        return process.returncode
+
+    process.wait = blocking_wait
+    close_task = asyncio.create_task(tunnel.close())
+    await asyncio.sleep(0.05)
+    close_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await close_task
+    # Termination is still in flight; ownership retained, drain alive.
+    assert tunnel._process is process
+    wait_gate.set()
+    await asyncio.wait_for(tunnel.close(), timeout=5)  # joins same close
+    assert process.terminated
+    assert tunnel._process is None
+    assert tunnel._drain_task is None
+
+
+@pytest.mark.asyncio
+async def test_cancelled_start_terminates_spawned_process(monkeypatch):
+    process, _ = _install_fake(monkeypatch, [b"still starting\n"])
+    tunnel = GatewayTunnel("ngrok", 8765)
+    start_task = asyncio.create_task(tunnel.start())
+    await asyncio.sleep(0.05)
+    start_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await start_task
+    assert process.terminated
+    assert tunnel._process is None
+
+
+@pytest.mark.parametrize(
+    "provider, expected",
+    [
+        # Tunnel hop is trusted for attribution: bucket on the real
+        # client the tunnel appended, never the spoofed prefix.
+        ("cloudflared", ["203.0.113.9", "198.51.100.7", "127.0.0.1"]),
+        # No tunnel: forwarding headers stay untrusted, bucket on peer.
+        (None, ["127.0.0.1", "127.0.0.1"]),
+    ],
+)
+def test_tunnel_clients_get_own_preauth_buckets(
+    monkeypatch, tmp_path, provider, expected
+):
+    """Tunnel clients must not share one pre-auth budget (and vice versa)."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from praisonaiagents.gateway import GatewayConfig
+
+    from praisonai_bot.gateway.server import WebSocketGateway
+
+    seen = []
+
+    class _Budget:
+        def __init__(self, *a, **kw):
+            pass
+
+        def acquire(self, ip):
+            seen.append(ip)
+            return False  # exhausted -> rejected before auth
+
+        def release(self, ip):
+            pass
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setattr(
+        "praisonai_bot.gateway.rate_limiter.PreauthConnectionBudget", _Budget
+    )
+    monkeypatch.setattr(
+        "praisonai_bot.gateway.port_utils.check_port_available",
+        lambda *a: (True, None),
+    )
+    lock = SimpleNamespace(
+        acquire_lock=Mock(return_value=True), release_lock=Mock()
+    )
+    monkeypatch.setattr(
+        "praisonai_bot.gateway.port_utils.GatewayPIDLock", lambda **kw: lock
+    )
+    server = SimpleNamespace(serve=AsyncMock(), should_exit=False)
+
+    def capture_server(cfg):
+        cfg.load()
+        server.app = cfg.loaded_app
+        return server
+
+    monkeypatch.setattr("uvicorn.Server", capture_server)
+    gateway = WebSocketGateway(
+        config=GatewayConfig(
+            host="127.0.0.1", port=8765,
+            auth_token="a-strong-token-0123456789",
+        )
+    )
+    asyncio.run(gateway.start())
+    gateway._tunnel_provider = provider
+    if provider is None:
+        gateway._host = "0.0.0.0"  # external bind: budget applies, peer-keyed
+    gateway._loaded_config = {"gateway": {}}  # no trusted_proxies configured
+
+    async def connect(forwarded_for):
+        scope = {
+            "type": "websocket", "path": "/ws", "raw_path": b"/ws",
+            "query_string": b"", "scheme": "ws",
+            "server": ("gateway", 80), "client": ("127.0.0.1", 5555),
+            "headers": [(b"host", b"gateway")] + (
+                [(b"x-forwarded-for", forwarded_for.encode())]
+                if forwarded_for else []
+            ),
+            "subprotocols": [], "asgi": {"version": "3.0"},
+        }
+        inbox = [{"type": "websocket.connect"}]
+
+        async def receive():
+            if inbox:
+                return inbox.pop(0)
+            await asyncio.sleep(0.01)
+            return {"type": "websocket.disconnect", "code": 1000}
+
+        async def send(message):
+            pass
+
+        await asyncio.wait_for(server.app(scope, receive, send), 5)
+
+    async def scenario():
+        # Spoofed prefix + real client appended by the tunnel hop.
+        await connect("192.0.2.1, 203.0.113.9")
+        await connect("198.51.100.7")
+        # No forwarding headers: with a tunnel up there is no loopback
+        # exemption (bucketed on the peer); without one, direct local
+        # stays exempt and never reaches the budget.
+        await connect(None)
+
+    asyncio.run(scenario())
+    assert seen == expected

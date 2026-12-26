@@ -2182,7 +2182,14 @@ class WebSocketGateway:
             out and the token was not compared. Only failures are counted. A
             direct loopback peer (no forwarding headers) is never gated.
             """
-            direct_local = is_loopback(peer_ip or "") and not _has_forwarding_headers(headers)
+            # With a tunnel up, a loopback peer may be relaying a public
+            # client, so loopback trust (here and for the WS limits
+            # below) is off, matching the auth-bypass rule.
+            direct_local = (
+                is_loopback(peer_ip or "")
+                and not _has_forwarding_headers(headers)
+                and not getattr(self, "_tunnel_provider", None)
+            )
             if direct_local:
                 return token_matches(token, self.config.auth_token), 0.0
             key = _client_subject(peer_ip, headers)
@@ -2361,7 +2368,22 @@ class WebSocketGateway:
             configured, this returns the raw socket peer — today's behaviour.
             """
             peer = peer_ip or "unknown"
-            return _attribute(peer, headers, _trusted_proxy_list())
+            trusted = _trusted_proxy_list()
+            if getattr(self, "_tunnel_provider", None) and is_loopback(peer):
+                # The gateway's own tunnel program (cloudflared/ngrok) is
+                # the loopback hop relaying public clients; both append
+                # the real client to X-Forwarded-For, so trusting that
+                # one hop for attribution gives each tunnel client its
+                # own rate-limit/budget bucket instead of collapsing
+                # everyone onto the tunnel peer. The resolver walks the
+                # chain right-to-left, so a client-supplied spoofed
+                # prefix is never believed. Scoped to attribution only:
+                # _trusted_proxy_list() itself is unchanged, so e.g.
+                # X-Operator-Id trust is not extended to tunnel traffic.
+                # A non-loopback peer (direct remote client on a
+                # wildcard bind) gains nothing.
+                trusted = [*trusted, peer]
+            return _attribute(peer, headers, trusted)
 
         def _trusted_proxy_list() -> list:
             """Return the live declared trusted-proxy set (IPs / CIDRs)."""
@@ -2521,13 +2543,16 @@ class WebSocketGateway:
             # Only a *direct* local connection is exempt: a loopback peer that
             # carries forwarding headers is a local proxy relaying remote
             # clients (uvicorn proxy_headers is off, #6428).
-            _direct_local = is_loopback(peer_ip) and not _has_forwarding_headers(
-                websocket.headers
-            )
             # A tunnel makes a loopback bind public: relayed clients get
-            # the same limits as external ones (keyed on the raw peer,
-            # never on unverified forwarding headers).
+            # the same limits as external ones, keyed per client via
+            # _client_subject's tunnel-hop attribution, and no loopback
+            # exemption applies while it is up.
             _tunnel_exposed = bool(getattr(self, "_tunnel_provider", None))
+            _direct_local = (
+                is_loopback(peer_ip)
+                and not _has_forwarding_headers(websocket.headers)
+                and not _tunnel_exposed
+            )
             if not _direct_local and (
                 not is_loopback(self._host) or _tunnel_exposed
             ):
@@ -3706,10 +3731,18 @@ class WebSocketGateway:
             logger.error("Tunnel failed to open (%s); serving locally only", exc)
 
     async def _close_tunnel(self) -> None:
-        """Close the public tunnel if open. Safe to call twice."""
-        tunnel, self._tunnel = getattr(self, "_tunnel", None), None
+        """Close the public tunnel if open. Safe to call twice.
+
+        Ownership is released only after close settles: if shutdown
+        begins while the tunnel is still starting (or this call is
+        cancelled), the handle stays so a later cleanup can still stop
+        the child instead of losing it.
+        """
+        tunnel = getattr(self, "_tunnel", None)
         if tunnel is not None:
             await tunnel.close()
+            if getattr(self, "_tunnel", None) is tunnel:
+                self._tunnel = None
 
     async def _cancel_liveness_task(self) -> None:
         """Stop the connection-liveness heartbeat/reaper task (idempotent)."""

@@ -35,6 +35,23 @@ def _argv(provider: str, program: str, port: int, host: str = "127.0.0.1"):
     return [program, "http", local, "--log", "stdout", "--log-format", "logfmt"]
 
 
+async def _await_settled(task: "asyncio.Task"):
+    """Await ``task`` to completion even if the caller is cancelled.
+
+    Cancellation of the caller must not abandon a child process halfway
+    through startup or termination, so keep waiting (shielded) until the
+    task settles; the caller re-raises its own cancellation afterwards.
+    """
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task.done():
+                raise
+            continue
+    return task.result()
+
+
 class GatewayTunnel:
     """One tunnel subprocess; ``start()`` returns its public address."""
 
@@ -49,8 +66,23 @@ class GatewayTunnel:
         self.host = host
         self._process: Optional[asyncio.subprocess.Process] = None
         self._drain_task: Optional[asyncio.Task] = None
+        self._start_task: Optional[asyncio.Task] = None
+        self._close_task: Optional[asyncio.Task] = None
 
     async def start(self, timeout: float = 30.0) -> str:
+        # Register before the first await so a concurrent close() can
+        # serialize with startup instead of missing a half-spawned child.
+        # Cleared on exit: the caller's task outlives start(), and a
+        # later close() must never cancel it.
+        self._start_task = asyncio.current_task()
+        self._close_task = None
+        try:
+            return await self._start(timeout)
+        finally:
+            if self._start_task is asyncio.current_task():
+                self._start_task = None
+
+    async def _start(self, timeout: float) -> str:
         program = shutil.which(self.provider)
         if program is None:
             raise GatewayStartupError(
@@ -58,11 +90,22 @@ class GatewayTunnel:
                 f"on PATH; install {self.provider} first, then retry "
                 f"--tunnel {self.provider}"
             )
-        self._process = await asyncio.create_subprocess_exec(
-            *_argv(self.provider, program, self.port, self.host),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
+        # Shield the spawn: if startup is cancelled while the child is
+        # being created, still take ownership of it so it can be stopped
+        # instead of leaking with no handle.
+        spawn = asyncio.create_task(
+            asyncio.create_subprocess_exec(
+                *_argv(self.provider, program, self.port, self.host),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
         )
+        try:
+            self._process = await asyncio.shield(spawn)
+        except asyncio.CancelledError:
+            self._process = await _await_settled(spawn)
+            await self._terminate_settled()
+            raise
         pattern = _PATTERNS[self.provider]
         try:
             address = await asyncio.wait_for(
@@ -74,10 +117,11 @@ class GatewayTunnel:
                 f"{self.provider} did not print a public address within "
                 f"{timeout:g} seconds; tunnel stopped"
             ) from None
-        except Exception:
-            # Spawned but failed (e.g. exited early): never leave the
-            # process running behind a failed start.
-            await self.close()
+        except BaseException:
+            # Spawned but failed or was cancelled: never leave the
+            # process running behind a failed start. Termination itself
+            # must settle even under cancellation.
+            await self._terminate_settled()
             raise
         # Keep draining so a chatty tunnel program cannot fill the pipe
         # and block (or die) while the gateway is serving.
@@ -107,7 +151,46 @@ class GatewayTunnel:
             logger.debug("Tunnel output drain ended", exc_info=True)
 
     async def close(self) -> None:
-        """End the tunnel process. Safe to call twice.
+        """End the tunnel process. Safe to call twice or concurrently.
+
+        Serializes with an in-progress ``start()``: startup is cancelled
+        and awaited first, so a child whose creation finishes after
+        shutdown began is still stopped. The termination runs as its own
+        task behind a shield, so cancelling the caller cannot abandon a
+        live child — ownership (``_process``) is released only once the
+        child has exited, and a later ``close()`` joins the same task.
+        """
+        if asyncio.current_task() is self._start_task:
+            # Startup's own cleanup (e.g. address timeout): terminate
+            # directly instead of cancelling ourselves via _close().
+            await self._terminate_settled()
+            return
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self._close())
+        await asyncio.shield(self._close_task)
+
+    async def _close(self) -> None:
+        start_task = self._start_task
+        if (
+            start_task is not None
+            and not start_task.done()
+            and start_task is not asyncio.current_task()
+        ):
+            start_task.cancel()
+            try:
+                await start_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logger.debug("Tunnel startup failed during close", exc_info=True)
+        await self._terminate()
+
+    async def _terminate_settled(self) -> None:
+        """Terminate, waiting out caller cancellation until it settles."""
+        await _await_settled(asyncio.create_task(self._terminate()))
+
+    async def _terminate(self) -> None:
+        """End the tunnel process, releasing ownership only after exit.
 
         Stdout keeps draining until the process is gone: a child that
         ignores SIGTERM and keeps writing would otherwise fill the pipe
