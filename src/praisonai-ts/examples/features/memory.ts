@@ -1,7 +1,7 @@
 /**
  * Memory Example - Using memory for agent context
  * 
- * Run: npx ts-node examples/features/memory.ts
+ * Run: npx tsx examples/features/memory.ts
  */
 
 import { Agent, Memory } from 'praisonai';

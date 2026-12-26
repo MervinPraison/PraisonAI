@@ -1,7 +1,7 @@
 /**
  * Workflow Pattern - Step-based pipeline with agent integration
  * 
- * Run: npx ts-node examples/patterns/workflow.ts
+ * Run: npx tsx examples/patterns/workflow.ts
  */
 
 import { Agent, Workflow } from 'praisonai';

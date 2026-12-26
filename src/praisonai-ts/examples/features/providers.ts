@@ -1,7 +1,7 @@
 /**
  * LLM Providers Example - Using different LLM providers
  * 
- * Run: npx ts-node examples/features/providers.ts
+ * Run: npx tsx examples/features/providers.ts
  */
 
 import { Agent } from 'praisonai';

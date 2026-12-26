@@ -2,7 +2,7 @@
  * Real Agent Integration Test
  * Tests actual agent execution with real API calls
  * 
- * Run with: npx ts-node examples/real-agent-test.ts
+ * Run with: npx tsx examples/real-agent-test.ts
  */
 
 import { Agent, tool } from 'praisonai';

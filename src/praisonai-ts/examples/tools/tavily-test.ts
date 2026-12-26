@@ -2,7 +2,7 @@
  * Tavily Search Tool Test
  * 
  * Tests the Tavily search tool with a real API key.
- * Run with: TAVILY_API_KEY=your-key npx ts-node examples/tools/tavily-test.ts
+ * Run with: TAVILY_API_KEY=your-key npx tsx examples/tools/tavily-test.ts
  */
 
 import { tavilySearch } from 'praisonai/tools/builtins/tavily';
@@ -16,7 +16,7 @@ async function main() {
     process.exit(1);
   }
   
-  console.log('API Key found: ' + process.env.TAVILY_API_KEY.substring(0, 10) + '...\n');
+  console.log('TAVILY_API_KEY is set.\n');
 
   try {
     // Create the tool

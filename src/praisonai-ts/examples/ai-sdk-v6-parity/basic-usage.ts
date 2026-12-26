@@ -13,7 +13,7 @@ import {
   withApproval,
   createDangerousPatternChecker,
   // UI Messages
-  UIMessage,
+  type UIMessage,
   convertToModelMessages,
   createTextMessage,
   toUIMessageStreamResponse,

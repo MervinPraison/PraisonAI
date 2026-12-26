@@ -4,7 +4,8 @@
  * Demonstrates using multiple AI providers with the same interface.
  * 
  * Usage:
- *   npx ts-node examples/ai-sdk/multi-provider.ts
+ *   npm install ai @ai-sdk/openai @ai-sdk/anthropic @ai-sdk/google
+ *   npx tsx examples/ai-sdk/multi-provider.ts
  * 
  * Required environment variables (set at least one):
  *   OPENAI_API_KEY - Your OpenAI API key

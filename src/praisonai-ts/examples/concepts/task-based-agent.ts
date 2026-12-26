@@ -85,7 +85,4 @@ Format your response in markdown.`
     }
 }
 
-// Run the example
-if (require.main === module) {
-    main();
-}
+main();

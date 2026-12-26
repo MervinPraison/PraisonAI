@@ -14,10 +14,10 @@ Demonstrates how to:
 
 To run:
 ```bash
-npx ts-node examples/tools/arxiv-tools.ts
+npx tsx examples/tools/arxiv-tools.ts
 ```
 
-The downloaded PDFs will be saved in the `examples/downloads` directory.
+The PDF is saved in the folder `downloads` below the one you run the command in.
 
 ## Usage in Your Code
 

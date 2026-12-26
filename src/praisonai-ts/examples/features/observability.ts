@@ -1,7 +1,7 @@
 /**
  * Observability Example - Tracing and monitoring agents
  * 
- * Run: npx ts-node examples/features/observability.ts
+ * Run: npx tsx examples/features/observability.ts
  */
 
 import { Agent, setObservabilityAdapter, ConsoleObservabilityAdapter } from 'praisonai';

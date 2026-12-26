@@ -4,7 +4,8 @@
  * Demonstrates tool calling using the AI SDK backend.
  * 
  * Usage:
- *   npx ts-node examples/ai-sdk/tool-calling.ts
+ *   npm install ai @ai-sdk/openai
+ *   npx tsx examples/ai-sdk/tool-calling.ts
  * 
  * Required environment variables:
  *   OPENAI_API_KEY - Your OpenAI API key

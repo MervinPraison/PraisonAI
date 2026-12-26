@@ -4,7 +4,8 @@
  * Demonstrates basic text generation using the AI SDK backend.
  * 
  * Usage:
- *   npx ts-node examples/ai-sdk/basic-chat.ts
+ *   npm install ai @ai-sdk/openai
+ *   npx tsx examples/ai-sdk/basic-chat.ts
  * 
  * Required environment variables:
  *   OPENAI_API_KEY - Your OpenAI API key

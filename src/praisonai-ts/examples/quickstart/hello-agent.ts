@@ -1,7 +1,7 @@
 /**
  * Hello Agent - The simplest possible PraisonAI example (3 lines)
  * 
- * Run: npx ts-node examples/quickstart/hello-agent.ts
+ * Run: npx tsx examples/quickstart/hello-agent.ts
  */
 
 import { Agent } from 'praisonai';

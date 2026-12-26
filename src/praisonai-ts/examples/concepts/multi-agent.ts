@@ -44,7 +44,4 @@ async function main() {
     }
 }
 
-// Run the example
-if (require.main === module) {
-    main();
-}
+main();

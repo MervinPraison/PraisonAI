@@ -1,7 +1,7 @@
 /**
  * Multi-Agent Pattern - Orchestrate multiple agents
  * 
- * Run: npx ts-node examples/patterns/multi-agent.ts
+ * Run: npx tsx examples/patterns/multi-agent.ts
  */
 
 import { Agent, Agents } from 'praisonai';

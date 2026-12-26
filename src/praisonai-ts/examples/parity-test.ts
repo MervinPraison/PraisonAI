@@ -4,7 +4,7 @@
  * All but the last part works without a key, a model or a network. With
  * OPENAI_API_KEY set, the last part asks a real model, which costs a little.
  *
- * Run with: npx ts-node examples/parity-test.ts
+ * Run with: npx tsx examples/parity-test.ts
  */
 
 import assert from 'node:assert/strict';

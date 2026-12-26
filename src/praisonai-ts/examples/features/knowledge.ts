@@ -1,7 +1,7 @@
 /**
  * Knowledge Base Example - RAG with agents
  * 
- * Run: npx ts-node examples/features/knowledge.ts
+ * Run: npx tsx examples/features/knowledge.ts
  */
 
 import { Agent, BaseKnowledgeBase } from 'praisonai';

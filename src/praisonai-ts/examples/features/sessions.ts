@@ -1,7 +1,8 @@
 /**
  * Sessions Example - Conversation persistence with session IDs
  * 
- * Run: npx ts-node examples/features/sessions.ts
+ * Needs Node 22.13 or newer, or: npm install better-sqlite3
+ * Run: npx tsx examples/features/sessions.ts
  */
 
 import { Agent, db } from 'praisonai';

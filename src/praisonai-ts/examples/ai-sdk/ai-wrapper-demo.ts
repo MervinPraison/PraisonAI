@@ -3,6 +3,10 @@
  * 
  * Demonstrates the new AI SDK wrapper functions in praisonai-ts.
  * These wrappers provide a stable interface over the AI SDK primitives.
+ * 
+ * Usage:
+ *   npm install ai @ai-sdk/openai
+ *   npx tsx examples/ai-sdk/ai-wrapper-demo.ts
  */
 
 import {

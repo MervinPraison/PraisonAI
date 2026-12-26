@@ -1,7 +1,7 @@
 /**
  * Evaluation Example - Testing agent accuracy and performance
  * 
- * Run: npx ts-node examples/features/evaluation.ts
+ * Run: npx tsx examples/features/evaluation.ts
  */
 
 import { Agent, accuracyEval, performanceEval } from 'praisonai';

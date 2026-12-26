@@ -1,7 +1,7 @@
 /**
  * Agent with Tools - Pass plain functions as tools (5 lines)
  * 
- * Run: npx ts-node examples/quickstart/with-tools.ts
+ * Run: npx tsx examples/quickstart/with-tools.ts
  */
 
 import { Agent } from 'praisonai';

@@ -1,7 +1,7 @@
 /**
  * Guardrails Example - Input/output validation for agents
  * 
- * Run: npx ts-node examples/features/guardrails.ts
+ * Run: npx tsx examples/features/guardrails.ts
  */
 
 import { Agent, LLMGuardrail } from 'praisonai';

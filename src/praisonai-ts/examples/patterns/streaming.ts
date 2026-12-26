@@ -1,7 +1,7 @@
 /**
  * Streaming Pattern - Real-time response streaming
  * 
- * Run: npx ts-node examples/patterns/streaming.ts
+ * Run: npx tsx examples/patterns/streaming.ts
  */
 
 import { Agent } from 'praisonai';
