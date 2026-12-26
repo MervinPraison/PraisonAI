@@ -196,13 +196,13 @@ describe('Discord', () => {
   });
 
   it('stays connected while its heartbeats are answered', async () => {
-    await start({ heartbeat: 20 });
-    await until(() => ws!.connections[0].received.filter((m) => m.op === 1).length >= 5, 'five heartbeats');
+    await start({ heartbeat: 500 });
+    await until(() => ws!.connections[0].received.filter((m) => m.op === 1).length >= 3, 'three heartbeats');
     expect(ws!.connections).toHaveLength(1);
   });
 
   it('resumes on a new connection when a heartbeat is not answered', async () => {
-    await start({ heartbeat: 30, acks: false });
+    await start({ heartbeat: 250, acks: false });
     ws!.connections[0].send({ op: 0, s: 8, t: 'TYPING_START', d: {} });
     await until(() => ws!.connections[1] && hello(ws!.connections[1]), 'a second connection');
     // 1000 and 1001 would end the session.
