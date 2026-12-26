@@ -2,6 +2,18 @@
 
 What changed in each release of the `praisonai` npm package.
 
+## Unreleased
+
+- A WhatsApp bot answers users whose phone number Meta does not show. It knows them by their user id, such as
+  `US.13491208655302741918`. `allowedUsers`, `blocklist`, `ownerUserId` and approvals look at both ids of a WhatsApp
+  user, so both can be listed; with a `blocklist`, a sender without a visible number is not answered, unless the user id
+  is the owner's, in `allowedUsers` or approved. A person can appear with the number first and with the user id later. The
+  conversation then does not carry over: the bot starts a new one. A corrected or deleted message gets no answer.
+- A Discord bot whose address for resuming does not answer tries the general address and that one in turn. It tried the
+  same one again and again before, and stayed offline.
+- A Discord or Slack bot tries again at once when a connection is refused. Node 22 up to 22.20 does not say that such a
+  connection has ended, so the bot waited 30 seconds each time.
+
 ## 1.14.0 (December 2026)
 
 One loop runs every agent, and an answer can be a checked, typed value. Read
