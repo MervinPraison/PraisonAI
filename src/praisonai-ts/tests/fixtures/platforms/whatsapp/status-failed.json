@@ -1,0 +1,40 @@
+{
+  "$source": "https://developers.facebook.com/documentation/business-messaging/whatsapp/webhooks/reference/messages/status",
+  "object": "whatsapp_business_account",
+  "entry": [
+    {
+      "id": "100000000000900",
+      "changes": [
+        {
+          "value": {
+            "messaging_product": "whatsapp",
+            "metadata": {
+              "display_phone_number": "15550100001",
+              "phone_number_id": "100000000000001"
+            },
+            "statuses": [
+              {
+                "id": "wamid.MADEUPBYBOT1==",
+                "status": "failed",
+                "timestamp": "1793610100",
+                "recipient_id": "15550100123",
+                "errors": [
+                  {
+                    "code": 131047,
+                    "title": "Re-engagement message",
+                    "message": "Re-engagement message",
+                    "error_data": {
+                      "details": "Message failed to send because more than 24 hours have passed since the customer last replied to this number."
+                    },
+                    "href": "/documentation/business-messaging/whatsapp/support/error-codes"
+                  }
+                ]
+              }
+            ]
+          },
+          "field": "messages"
+        }
+      ]
+    }
+  ]
+}

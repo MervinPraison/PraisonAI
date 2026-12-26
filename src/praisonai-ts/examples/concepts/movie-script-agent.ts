@@ -37,7 +37,4 @@ Format the output in proper screenplay format.`,
     }
 }
 
-// Run the example
-if (require.main === module) {
-    main();
-}
+main();

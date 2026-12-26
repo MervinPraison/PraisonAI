@@ -795,9 +795,9 @@ def handle_stop_command(session_manager, user_id: str, chat_id: str = "") -> str
         session_manager: BotSessionManager instance or SessionRunControl
         user_id: User ID to cancel run for
         chat_id: Chat the command came from; a run there is cancelled first
-        
+
     Returns:
-        Response message indicating success or failure
+        Response message: success, failure, or that other replicas were asked to stop
     """
     # Handle SessionRunControl (newer approach)
     if hasattr(session_manager, 'stop'):
@@ -827,9 +827,15 @@ def handle_stop_command(session_manager, user_id: str, chat_id: str = "") -> str
         )
         if was_cancelled:
             return "✅ Current task cancelled. Send a new message to start fresh."
-        else:
-            return "ℹ️ No active task to cancel."
-    
+        # With a shared turn lock the run may be on another gateway replica.
+        request_remote_stop = getattr(session_manager, "request_remote_stop", None)
+        if request_remote_stop is not None and request_remote_stop(user_id, chat_id):
+            return (
+                "⏳ No task runs on this gateway replica. "
+                "A stop request was sent to the others."
+            )
+        return "ℹ️ No active task to cancel."
+
     else:
         return "❌ Stop command not available (run control not enabled)"
 
