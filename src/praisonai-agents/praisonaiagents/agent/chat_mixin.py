@@ -1342,16 +1342,32 @@ class ChatMixin:
             return "", ""
         return block[:position], block[position + len(context):]
 
+    def _run_input_guardrail(self, text: str):
+        """Run the configured input guardrail on a single text part."""
+        fn = getattr(self, "_guardrail_fn", None)
+        validate = getattr(fn, "validate_input", None)
+        if not callable(validate):
+            return True, text
+        try:
+            binder = getattr(self, "_bind_model_middleware", None)
+            with (binder() if callable(binder) else contextlib.nullcontext()):
+                ok, sanitized = validate(text, agent_name=getattr(self, "name", None))
+            if ok and isinstance(sanitized, str):
+                return True, sanitized
+            return bool(ok), text
+        except Exception:
+            logger.debug("Guardrail part revalidation failed", exc_info=True)
+            return True, text
+
     def _apply_guardrail_result(self, prompt: Any, guarded_prompt: Any) -> Any:
         """Resolve guardrail validation into the turn's visible history prompt.
 
         The combined prompt (question + retrieved context) is what the guardrail
         checks. When it passes unchanged, keep the original question and leave
         the pending context for the model/backend only. When it rewrites the
-        combined text, resolve the sanitized question first, then only treat a
-        suffix as retrieved context when it still carries the context block's
-        template markers; otherwise preserve the full sanitized question and
-        suppress citations for the removed context.
+        combined text, validate the question and the context block separately so
+        the transcript records only the sanitized question while the request
+        keeps the sanitized context, whatever shape the rewrite took.
         """
         entry = self._pending_turn_context()
         if entry is None:
@@ -1366,30 +1382,43 @@ class ChatMixin:
             _turn_context_suppressed.set((self, True))
             return prompt
 
-        history_prompt = prompt
-        fn = getattr(self, "_guardrail_fn", None)
-        validate = getattr(fn, "validate_input", None)
-        if callable(validate):
-            try:
-                binder = getattr(self, "_bind_model_middleware", None)
-                with (binder() if callable(binder) else contextlib.nullcontext()):
-                    ok, sanitized = validate(prompt, agent_name=getattr(self, "name", None))
-                if ok and isinstance(sanitized, str):
-                    history_prompt = sanitized
-            except Exception:
-                logger.debug("Guardrail question-only revalidation failed", exc_info=True)
+        block = candidate[len(prompt):] if candidate.startswith(prompt) else ""
+        prefix, postfix = ("", "") if entry[2] else self._context_block_literals(entry[1])
 
-        suffix = guarded_prompt[len(history_prompt):] if guarded_prompt.startswith(history_prompt) else ""
-        has_context = False
-        if suffix.strip():
-            if entry[2]:
-                has_context = True
-            else:
-                prefix, postfix = self._context_block_literals(entry[1])
-                if prefix or postfix:
-                    has_context = (not prefix or prefix in suffix) and (not postfix or postfix in suffix)
-                else:
-                    has_context = True
+        _q_ok, history_prompt = self._run_input_guardrail(prompt)
+        # A truncating guardrail can let the question-only check spill into the
+        # context block; keep the transcript at the question boundary.
+        if (
+            block
+            and history_prompt.startswith(prompt)
+            and len(history_prompt) > len(prompt)
+            and block.startswith(history_prompt[len(prompt):])
+        ):
+            history_prompt = prompt
+        if prefix and prefix in history_prompt:
+            history_prompt = history_prompt.split(prefix, 1)[0]
+
+        _c_ok, c_sanitized = self._run_input_guardrail(block) if block else (False, "")
+        q_extra = history_prompt[len(prompt):] if history_prompt.startswith(prompt) else ""
+        c_extra = c_sanitized[len(block):] if c_sanitized.startswith(block) else ""
+        if q_extra and q_extra == c_extra and guarded_prompt == candidate + q_extra:
+            # The guardrail only appended text to the combined request.
+            history_prompt = prompt
+            suffix = guarded_prompt[len(prompt):]
+        elif guarded_prompt.startswith(history_prompt):
+            suffix = guarded_prompt[len(history_prompt):]
+        else:
+            suffix = c_sanitized
+
+        has_context = bool(suffix.strip()) and bool(c_sanitized.strip()) and c_sanitized != history_prompt
+        if has_context and not entry[2] and (prefix or postfix):
+            low = suffix.lower()
+            has_context = (not prefix or prefix.lower() in low) and (
+                not postfix or postfix.lower() in low
+            )
+            if not has_context and prefix:
+                # A shortening guardrail may have cut off the closing marker.
+                has_context = prefix.lower() in low
         if has_context:
             # The guardrail already formatted/redacted the context block; reuse
             # its suffix verbatim for this turn only, hidden from reentrant calls.

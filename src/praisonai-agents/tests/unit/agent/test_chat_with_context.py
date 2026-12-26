@@ -935,3 +935,73 @@ def test_skill_grant_tool_names_expands_nested_tool_lists(tmp_path):
     finally:
         registry._agent_tool_auto_approve.clear()
         registry._agent_tool_auto_approve.update(saved)
+
+
+def test_auto_rag_default_budget_defers_to_rag():
+    from praisonaiagents import AutoRagAgent
+    from praisonaiagents.agents.auto_rag_agent import AutoRagConfig
+
+    assert AutoRagConfig().max_context_tokens is None
+    assert AutoRagConfig.from_dict({}).max_context_tokens is None
+    assert AutoRagConfig.from_dict({"max_context_tokens": 120}).max_context_tokens == 120
+
+    large = ContextPack(context="token " * 400, query="q")
+    rag = MagicMock()
+    rag.retrieve.return_value = large
+    agent = MagicMock(rag=rag, user_id="u")
+    agent.chat_with_context.return_value = "ok"
+
+    auto_rag = AutoRagAgent(agent=agent, rag=rag)
+    assert auto_rag.chat("What is X?") == "ok"
+    sent = agent.chat_with_context.call_args.kwargs["context"]
+    assert sent.context == large.context
+
+
+def test_chat_with_context_skips_sources_when_subclass_chat_ignores_pack(stub):
+    from praisonaiagents import Agent
+
+    class CustomAgent(Agent):
+        def chat(self, prompt, **kwargs):
+            return "custom-answer"
+
+    agent = CustomAgent(name="custom", instructions="x", llm="gpt-4o-mini", output="silent")
+    assert agent.chat_with_context("question", _pack(citation=True)) == "custom-answer"
+
+
+@pytest.mark.parametrize("mode", ["wrap", "shorten", "escape", "upper", "append"])
+def test_guardrail_rewrites_keep_history_clean_and_citations(stub, mode):
+    from tests.unit.contract.test_chat_path_contract import REQUESTS, _agent
+
+    context = 'RETRIEVED-CTX "quoted"'
+
+    class Guardrail:
+        def validate_input(self, content, **kwargs):
+            if mode == "wrap":
+                return True, f"<<{content}>>"
+            if mode == "shorten":
+                return True, content[:75]
+            if mode == "escape":
+                return True, content.replace('"', '\\"')
+            if mode == "upper":
+                return True, content.upper()
+            return True, f"{content}\nEXTRA"
+
+    agent = _agent("openai_client", stub, guardrails=Guardrail())
+    result = agent.chat_with_context("question", _pack(context, citation=True))
+
+    assert "Sources:" in result and "doc.pdf" in result
+    sent = str(REQUESTS[0][1])
+    assert "RETRIEVED-CTX" in sent
+    history = str(agent.chat_history)
+    assert "RETRIEVED-CTX" not in history
+    assert "retrieved_context" not in history.lower()
+    expected_history = {
+        "wrap": "<<question>>",
+        "shorten": "question",
+        "escape": "question",
+        "upper": "QUESTION",
+        "append": "question",
+    }[mode]
+    assert [m["content"] for m in agent.chat_history if m["role"] == "user"] == [
+        expected_history
+    ]

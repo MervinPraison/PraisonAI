@@ -50,7 +50,7 @@ class AutoRagConfig:
     include_citations: bool = True
     citations_mode: str = "append"  # append, hidden, none
     
-    max_context_tokens: int = 4000
+    max_context_tokens: Optional[int] = None
     
     auto_keywords: Set[str] = field(default_factory=lambda: {
         "what", "how", "why", "when", "where", "who", "which",
@@ -92,7 +92,7 @@ class AutoRagConfig:
             "hybrid": data.get("hybrid"),
             "rerank": data.get("rerank"),
             "include_citations": data.get("include_citations", True),
-            "max_context_tokens": data.get("max_context_tokens", 4000),
+            "max_context_tokens": data.get("max_context_tokens"),
             "auto_min_length": data.get("auto_min_length", 10),
             "citations_mode": data.get("citations_mode", "append"),
         }

@@ -6068,7 +6068,15 @@ Summary:"""
         try:
             response = self.chat(message, **kwargs)
             suppression = _turn_context_suppressed.get()
-            context_suppressed = suppression is not None and suppression[0] is self
+            pending = _turn_context_pack.get()
+            context_suppressed = (
+                (suppression is not None and suppression[0] is self)
+                or (
+                    pending is not None
+                    and pending[0] is self
+                    and (len(pending) < 4 or pending[3] is None)
+                )
+            )
         finally:
             _turn_context_pack.reset(token)
             _turn_context_suppressed.reset(suppress_token)
