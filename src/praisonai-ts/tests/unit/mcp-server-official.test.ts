@@ -72,6 +72,17 @@ describe('sessions and streaming', () => {
     expect((await two.client.listTools()).tools).toHaveLength(1);
   });
 
+  it('starts a session without the global `crypto`, as on Node 18', async () => {
+    const own = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
+    cleanups.push(async () => {
+      if (own) Object.defineProperty(globalThis, 'crypto', own);
+      else delete (globalThis as { crypto?: unknown }).crypto;
+    });
+    Object.defineProperty(globalThis, 'crypto', { value: undefined, writable: true, configurable: true });
+    const { client } = await connect((await serve()).url!);
+    expect((await client.listTools()).tools).toHaveLength(1);
+  });
+
   it('streams progress while a tool runs, and passes on a cancellation', async () => {
     let finish!: () => void;
     let cancelled!: (reason: unknown) => void;

@@ -23,6 +23,7 @@ on:
     paths:
       - 'src/praisonai-ts/src/**'
       - 'src/praisonai-ts/tests/**'
+      - 'src/praisonai-ts/examples/**'
       - 'src/praisonai-ts/package.json'
       - 'src/praisonai-ts/package-lock.json'
       - 'src/praisonai-ts/scripts/**'
@@ -34,6 +35,7 @@ on:
     paths:
       - 'src/praisonai-ts/src/**'
       - 'src/praisonai-ts/tests/**'
+      - 'src/praisonai-ts/examples/**'
       - 'src/praisonai-ts/package.json'
       - 'src/praisonai-ts/package-lock.json'
       - 'src/praisonai-ts/scripts/**'
@@ -195,6 +197,10 @@ jobs:
             echo "::warning title=Samples of the documentation::$(tail -n 1 "$report"). See the summary of this run. If a page is wrong, change it in PraisonAIDocs, or keep the old name working."
             { echo '### Samples of the documentation'; echo '```'; cat "$report"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           fi
+      # Compiled only: some examples need a key, a server or the network.
+      - name: Typecheck the examples
+        if: ${{ !cancelled() && steps.pack.outcome != 'skipped' }}
+        run: npm run check:examples
       - uses: actions/setup-node@v4
         with:
           node-version: '18'
