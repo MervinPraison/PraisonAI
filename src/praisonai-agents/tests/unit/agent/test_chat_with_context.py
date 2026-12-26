@@ -1005,3 +1005,21 @@ def test_guardrail_rewrites_keep_history_clean_and_citations(stub, mode):
     assert [m["content"] for m in agent.chat_history if m["role"] == "user"] == [
         expected_history
     ]
+
+
+def test_guardrail_wrap_and_redaction_does_not_restore_removed_text(stub):
+    from tests.unit.contract.test_chat_path_contract import REQUESTS, _agent
+
+    class Guardrail:
+        def validate_input(self, content, **kwargs):
+            return True, f"<<{content.replace('SECRET', '[REDACTED]')}>>"
+
+    agent = _agent("openai_client", stub, guardrails=Guardrail())
+    result = agent.chat_with_context("question", _pack("SECRET-CONTEXT", citation=True))
+
+    assert "Sources:" in result and "doc.pdf" in result
+    sent = str(REQUESTS[0][1])
+    assert "SECRET" not in sent and "[REDACTED]" in sent
+    assert sent.count("<retrieved_context>") == 1
+    assert "SECRET" not in str(agent.chat_history)
+    assert "retrieved_context" not in str(agent.chat_history).lower()

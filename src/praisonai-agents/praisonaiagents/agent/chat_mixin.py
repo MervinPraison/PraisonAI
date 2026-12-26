@@ -1407,8 +1407,14 @@ class ChatMixin:
             suffix = guarded_prompt[len(prompt):]
         elif guarded_prompt.startswith(history_prompt):
             suffix = guarded_prompt[len(history_prompt):]
+        elif prefix:
+            # A wrapping or reshaping guardrail can change the question's
+            # boundaries too. Locate the context header inside the guardrail's
+            # actual combined output so removed text never returns.
+            position = guarded_prompt.lower().find(prefix.lower())
+            suffix = guarded_prompt[position:] if position >= 0 else ""
         else:
-            suffix = c_sanitized
+            suffix = ""
 
         has_context = bool(suffix.strip()) and bool(c_sanitized.strip()) and c_sanitized != history_prompt
         if has_context and not entry[2] and (prefix or postfix):
