@@ -76,6 +76,7 @@ _START_FLAG_KEYS = (
     "queue_depth", "overflow_policy", "reliability", "openai_api", "mcp",
     "identity_store", "scale_to_zero", "idle_minutes", "drain_marker",
     "watchdog", "watchdog_timeout", "trusted_proxies", "safe_mode", "tunnel",
+    "tracing",
 )
 
 
@@ -332,6 +333,7 @@ class GatewayHandler:
         trusted_proxies: Optional[list] = None,
         safe_mode: Optional[bool] = None,
         tunnel: Optional[str] = None,
+        tracing: Optional[bool] = None,
     ) -> int:
         """Start the gateway server.
 
@@ -375,6 +377,8 @@ class GatewayHandler:
             tunnel: Installed program (``cloudflared`` | ``ngrok``) that gives
                 the gateway a public address (#8519). Overrides
                 ``gateway.tunnel``.
+            tracing: Publish trace events of WebSocket and channel turns on
+                the default ``EventBus`` (#8577). Overrides ``gateway.tracing``.
         """
         # Ensure INFO-level logs surface to bot-stdout.log / bot-stderr.log
         # when running under launchd / systemd. Many key lifecycle events
@@ -429,6 +433,7 @@ class GatewayHandler:
             "trusted_proxies": trusted_proxies,
             "safe_mode": safe_mode,
             "tunnel": tunnel,
+            "tracing": tracing,
         }
 
         def _commit_start_flags() -> None:
@@ -512,6 +517,9 @@ class GatewayHandler:
                 self._gateway._watchdog_timeout_override = watchdog_timeout
             if tunnel is not None:
                 self._gateway._tunnel_override = tunnel
+            # CLI --tracing/--no-tracing overrides gateway.tracing in YAML (#8577)
+            if tracing is not None:
+                self._gateway._tracing_override = tracing
             print(f"Loading gateway config from {config_file}")
             # Config wiring validated; the gateway is about to bind. Persist the
             # launch posture now so a restart can replay it, but only after the
@@ -549,8 +557,13 @@ class GatewayHandler:
             config.trusted_proxies = [
                 str(p).strip() for p in trusted_proxies if str(p).strip()
             ]
+        trace_hook = None
+        if tracing:
+            from praisonaiagents.gateway import EventBusGatewayTraceHook
+
+            trace_hook = EventBusGatewayTraceHook()
         self._gateway = WebSocketGateway(
-            config=config, openai_api=openai_api, mcp=mcp
+            config=config, openai_api=openai_api, mcp=mcp, trace_hook=trace_hook
         )
         # CLI --watchdog also applies in no-config mode (#3410): build the
         # opt-in liveness watchdog directly since start_with_config's YAML

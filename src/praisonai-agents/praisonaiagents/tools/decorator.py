@@ -46,7 +46,7 @@ import warnings
 from typing import Any, Callable, Dict, Optional, Union, get_type_hints
 
 from .base import BaseTool
-from .schema import build_parameters_schema
+from .schema import _TOOL_SETTINGS, _named_function, build_parameters_schema
 
 logger = logging.getLogger(__name__)
 
@@ -130,6 +130,7 @@ class FunctionTool(BaseTool):
         input_guardrails: Optional[Any] = None,
         output_guardrails: Optional[Any] = None
     ):
+        func = _named_function(func)  # a partial, a callable object or a lambda
         self._func = func
         # Restart-safety contract for durable resume (see BaseTool.restart_safe).
         self.restart_safe = restart_safe
@@ -177,9 +178,15 @@ class FunctionTool(BaseTool):
         # Generate schema from the original function, not run()
         self.parameters = self._generate_schema_from_func(func)
         
-        # Copy function metadata
+        # Copy function metadata. A setting given here wins over the function's own.
+        given = {k: v for k in _TOOL_SETTINGS if (v := vars(self).get(k)) is not None}
         functools.update_wrapper(self, func)
-        
+        vars(self).update(given)
+        if availability is not None:
+            vars(self).pop("check_availability", None)
+        if to_model_output is not None:
+            vars(self).pop("to_model_output", None)
+
         # Skip parent's schema generation since we already did it
         # Just set defaults that parent would set
         if not self.name:

@@ -12,6 +12,7 @@ whole process.
 
 import asyncio
 import sys
+import threading
 import types
 from contextlib import contextmanager
 from contextvars import Context
@@ -259,6 +260,176 @@ async def test_eventbus_trace_hook_emits_diagnostics_for_gateway_turn():
     assert end["correlation_id"] == "cid-7293"
     assert end["attrs"]["session"] == "s-otel"
     assert end["outcome"] == "ok"
+
+
+class _ChannelAgent:
+    """An agent of a channel turn. It notes the trace context that it runs in."""
+
+    name = "helper"
+
+    def __init__(self, hook=None, error=None):
+        self.chat_history = []
+        self.hook, self.error, self.carrier = hook, error, {}
+
+    def chat(self, prompt, **_):
+        if self.hook is not None:
+            self.hook.inject_context(self.carrier)
+        if self.error is not None:
+            raise self.error
+        return f"r:{prompt}"
+
+    async def astart(self, prompt, **_):
+        return self.chat(prompt)
+
+
+@pytest.fixture
+def default_bus(monkeypatch, tmp_path):
+    from praisonaiagents.bus import EventBus, get_default_bus, set_default_bus
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setenv("GATEWAY_AUTH_TOKEN", "x" * 32)  # else a gateway saves a new one
+    previous, bus = get_default_bus(), EventBus()
+    set_default_bus(bus)
+    yield bus
+    set_default_bus(previous)
+
+
+def _channel_bot(gateway):
+    from praisonai_bot.bots import BotSessionManager
+
+    bot = types.SimpleNamespace(_session=BotSessionManager(platform="telegram"))
+    gateway._stamp_trace(bot)
+    return bot
+
+
+def _channel_turn(bot, agent, stream, prompt="m"):
+    extra = {"stream_callback": lambda _event: None} if stream else {}
+    return bot._session.chat(agent, "u", prompt, correlation_id="cid-8577", **extra)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_channel_turn_publishes_one_event_pair(default_bus, stream):
+    """Issue #8577: a turn of a channel is traced like a WebSocket turn."""
+    from praisonaiagents.gateway import EventBusGatewayTraceHook
+
+    hook = EventBusGatewayTraceHook()
+    agent = _ChannelAgent(hook)
+    bot = _channel_bot(WebSocketGateway(trace_hook=hook))
+
+    assert await _channel_turn(bot, agent, stream, "private words") == "r:private words"
+
+    events = default_bus.get_history()
+    assert [e.type for e in events] == ["gateway.stage.started", "gateway.stage.ended"]
+    for event in events:
+        assert event.data["stage"] == "agent.run"
+        assert event.data["correlation_id"] == "cid-8577"
+        assert event.data["attrs"]["platform"] == "telegram"
+        assert event.data["attrs"]["agent"] == "helper"
+        assert event.data["attrs"]["session"] == bot._session._storage_key("u")
+        assert "private words" not in str(event.data)
+    assert events[-1].data["outcome"] == "ok"
+    # The agent, in its worker thread too, runs inside the stage.
+    assert events[0].data["span_id"] in agent.carrier["traceparent"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_failed_channel_turn_is_traced_and_still_raises(default_bus, stream):
+    from praisonaiagents.gateway import EventBusGatewayTraceHook
+
+    error = RuntimeError("private words")
+    bot = _channel_bot(WebSocketGateway(trace_hook=EventBusGatewayTraceHook()))
+
+    with pytest.raises(RuntimeError) as caught:
+        await _channel_turn(bot, _ChannelAgent(error=error), stream)
+
+    assert caught.value is error
+    events = default_bus.get_history()
+    assert [e.type for e in events] == ["gateway.stage.started", "gateway.stage.ended"]
+    assert events[-1].data["outcome"] == "error"
+    assert events[-1].data["error_type"] == "RuntimeError"
+    assert "private words" not in str(events[-1].data)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_channel_turn_is_traced_and_stays_cancelled(default_bus):
+    from praisonaiagents.gateway import EventBusGatewayTraceHook
+
+    started = asyncio.Event()
+
+    class Waiting(_ChannelAgent):
+        async def astart(self, prompt, **_):
+            started.set()
+            await asyncio.Event().wait()
+
+    bot = _channel_bot(WebSocketGateway(trace_hook=EventBusGatewayTraceHook()))
+    turn = asyncio.create_task(_channel_turn(bot, Waiting(), True))
+    await asyncio.wait_for(started.wait(), 5)
+    turn.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await turn
+    assert default_bus.get_history()[-1].data["outcome"] == "cancelled"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_channel_turn_over_its_time_limit_is_a_traced_error(default_bus, stream):
+    from praisonaiagents.gateway import EventBusGatewayTraceHook
+    from praisonai_bot.bots._session import BotRunTimeout
+
+    release = threading.Event()
+
+    class Slow(_ChannelAgent):
+        def chat(self, prompt, **_):
+            release.wait(5)
+
+        async def astart(self, prompt, **_):
+            await asyncio.Event().wait()
+
+    bot = _channel_bot(WebSocketGateway(trace_hook=EventBusGatewayTraceHook()))
+    bot._session._run_timeout = 0.05
+    try:
+        with pytest.raises(BotRunTimeout):
+            await _channel_turn(bot, Slow(), stream)
+    finally:
+        release.set()
+    await asyncio.sleep(0.05)  # let the worker of the plain path clean up
+    events = default_bus.get_history()
+    assert [e.type for e in events] == ["gateway.stage.started", "gateway.stage.ended"]
+    assert events[-1].data["outcome"] == "error"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_channel_turn_without_a_hook_publishes_nothing(default_bus, stream):
+    bot = _channel_bot(WebSocketGateway())
+    assert bot._session._trace is None
+    assert await _channel_turn(bot, _ChannelAgent(), stream) == "r:m"
+    assert default_bus.get_history() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("attribute", ["_session", "_session_mgr"])
+@pytest.mark.parametrize("restart", [False, True])
+async def test_started_and_restarted_channels_get_the_hook(
+    default_bus, monkeypatch, attribute, restart
+):
+    hook = _TraceRecorder()
+    gw = WebSocketGateway(trace_hook=hook)
+    gw._agents["default"] = _Agent()
+    bot = types.SimpleNamespace(**{attribute: types.SimpleNamespace(_trace=None)})
+    monkeypatch.setattr(gw, "_create_bot", lambda *_a, **_k: bot)
+
+    async def run(*_a, **_k):
+        return None
+
+    monkeypatch.setattr(gw, "_run_bot_safe", run)
+    if restart:
+        await gw._start_single_channel("telegram", {"token": "t"})
+    else:
+        await gw.start_channels({"telegram": {"token": "t"}})
+    assert getattr(bot, attribute)._trace is hook
 
 
 if __name__ == "__main__":

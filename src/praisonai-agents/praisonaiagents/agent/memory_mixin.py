@@ -1056,7 +1056,17 @@ class MemoryMixin:
             upsert = getattr(store, "upsert_partial_assistant_message", None)
             if upsert is not None:
                 try:
-                    upsert(session_id, content, finalize=True)
+                    saved = upsert(session_id, content, finalize=True)
+                    # The reply ends chat_history: move the auto_save index past it, or auto-save
+                    # stores it again. A refused write is left for auto-save.
+                    if content and saved is not False and self.auto_save and self.auto_save == session_id:
+                        with self._history_lock:
+                            # Late results of deferred tools are only in chat_history so far.
+                            late = [m for m in self.chat_history[getattr(self, "_auto_save_last_index", 0):]
+                                    if m["role"] == "tool" and str(m["content"]).startswith("[deferred:")]
+                            self._auto_save_last_index = len(self.chat_history) - len(late)
+                        if late:
+                            self._store_messages(late)
                     self._persist_session_stats()
                     return
                 except Exception as e:

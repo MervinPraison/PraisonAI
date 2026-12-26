@@ -32,10 +32,10 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Citations | 2 | 1 | 202 |
 | ✅ Code Execution | 2 | 14 | 4710 |
 | ✅ Conditions | 1 | 3 | 1444 |
-| ✅ Configuration | 3 | 8 | 3278 |
+| ✅ Configuration | 3 | 8 | 3279 |
 | ✅ Context Management | 16 | 37 | 13839 |
 | ✅ Deep Research | 8 | 2 | 582 |
-| ✅ Display | 6 | 3 | 866 |
+| ✅ Display | 6 | 3 | 867 |
 | ✅ Embeddings | 6 | 23 | 2082 |
 | ✅ Evaluation | 1 | 9 | 3824 |
 | ✅ Events | 1 | 2 | 795 |
@@ -63,7 +63,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Prompts | 2 | 9 | 2166 |
 | ✅ Providers | 1 | 52 | 8959 |
 | ✅ Query | 1 | 2 | 736 |
-| ✅ RAG | 5 | 14 | 3131 |
+| ✅ RAG | 5 | 14 | 2823 |
 | ✅ Realtime | 2 | 5 | 707 |
 | ✅ Reflection | 3 | 3 | 753 |
 | ✅ Retrieval | 2 | 4 | 1051 |
@@ -75,7 +75,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Tasks | 2 | 10 | 3488 |
 | ✅ Telemetry | 1 | 2 | 681 |
 | ✅ Templates | 1 | 8 | 1810 |
-| ✅ Tools | 13 | 137 | 44180 |
+| ✅ Tools | 13 | 137 | 44172 |
 | ✅ Tracing | 3 | 2 | 139 |
 | ✅ Vector Store | 1 | 12 | 1243 |
 | ✅ Video | 2 | 13 | 1967 |
@@ -89,7 +89,7 @@ These docs exist but don't match any implemented feature category:
 
 - ℹ️ Database (35 docs, 7339 lines)
 - ℹ️ Documents (1 docs, 810 lines)
-- ℹ️ Teams (2 docs, 422 lines)
+- ℹ️ Teams (2 docs, 439 lines)
 
 ---
 
