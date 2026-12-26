@@ -584,3 +584,44 @@ async def test_tunnel_origin_removed_on_close(
     ]
     await gateway._close_tunnel()
     assert gateway.config.allowed_origins == expected_after_close
+
+
+@pytest.mark.asyncio
+async def test_tunnel_opener_rejects_startup_once_draining(monkeypatch):
+    """Shutdown before listener readiness must not publish a tunnel.
+
+    ``announce_and_shutdown`` flips ``_draining`` before announcing
+    drain; the opener must honour it even when no tunnel exists yet
+    to close, instead of starting one and printing the public URL
+    during shutdown.
+    """
+    from praisonaiagents.gateway import GatewayConfig
+
+    from praisonai_bot.gateway.server import WebSocketGateway
+
+    constructed = []
+
+    class _FakeTunnel:
+        def __init__(self, provider, port, host="127.0.0.1"):
+            constructed.append(provider)
+
+        async def start(self):
+            return "https://example.trycloudflare.com"
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(tunnel_module, "GatewayTunnel", _FakeTunnel)
+    gateway = WebSocketGateway(
+        config=GatewayConfig(host="127.0.0.1", port=8765)
+    )
+    gateway._tunnel_provider = "cloudflared"
+
+    class _Server:
+        started = True
+
+    gateway._server = _Server()
+    gateway._draining = True  # shutdown began before the opener ran
+    await gateway._open_tunnel_when_listening()
+    assert constructed == []
+    assert gateway._tunnel is None

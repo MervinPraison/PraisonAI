@@ -3533,6 +3533,12 @@ class WebSocketGateway:
             # Warn connected clients first, then close the public
             # tunnel: shutdown has begun, so the public address must
             # stop reaching the gateway now, not after serve() returns.
+            # Flip draining first, matching _stop_inner: if the tunnel
+            # opener is still waiting for listener readiness there is
+            # no tunnel to close yet, and its draining check must
+            # reject a late startup instead of publishing during
+            # shutdown.
+            self._draining = True
             await self._announce_drain()
             await self._close_tunnel()
             await uvicorn.Server.shutdown(server, sockets)
@@ -3701,6 +3707,10 @@ class WebSocketGateway:
                     "Tunnel not opened: gateway listener did not start; "
                     "serving locally only"
                 )
+                return
+            if getattr(self, "_draining", False):
+                # Shutdown began while waiting for the listener: do
+                # not construct or start a tunnel at all.
                 return
             # Forward to the address actually bound: 127.0.0.2 or ::1
             # listeners are unreachable via 127.0.0.1. A wildcard bind
