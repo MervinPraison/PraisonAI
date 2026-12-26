@@ -7,6 +7,7 @@ Manages background task execution.
 import asyncio
 import threading
 from contextlib import asynccontextmanager, nullcontext
+from functools import partial, wraps
 from praisonaiagents._logging import get_logger
 from typing import Optional, List, Dict, Any, Callable, Iterable, Union
 from datetime import datetime
@@ -287,22 +288,21 @@ class BackgroundRunner:
         task_name = name or f"agent_{getattr(agent, 'name', 'unknown')}"
         
         # Determine the method to call
-        if hasattr(agent, 'start'):
-            func = agent.start
-        elif hasattr(agent, 'chat'):
-            func = agent.chat
-        elif hasattr(agent, 'run'):
-            func = agent.run
-        else:
+        method = next((m for m in ('start', 'chat', 'run') if hasattr(agent, m)), None)
+        if method is None:
             raise ValueError("Agent must have start(), chat(), or run() method")
+        func = getattr(agent, method)
 
         from ..agent.agent import Agent
 
         stop = None
         scope = nullcontext()
         if isinstance(agent, Agent):
-            from ..agent.chat_mixin import _stop_scope
+            from ..agent.chat_mixin import _achat_or_raise, _chat_or_raise, _stop_scope
 
+            # A failed model call returns None: raise it, so that the task fails.
+            call = _achat_or_raise if asyncio.iscoroutinefunction(func) else _chat_or_raise
+            func = wraps(func)(partial(call, agent, _method=method))
             stop = threading.Event()
             scope = _stop_scope(stop)
 
