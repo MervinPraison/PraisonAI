@@ -5,6 +5,9 @@
  * reported as unhonoured. Python has six in a separate package; these are the
  * contract plus the two providers that need no SDK.
  */
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import {
   ComputeError,
   DockerCompute,
@@ -14,6 +17,9 @@ import {
   resolveComputeProvider,
 } from '../../../src/compute';
 import { toolPlaceNames } from '../../../src/agent/features/placement';
+
+/** A command that the shell of every system starts: this Node with a script. */
+const node = (script: string) => `"${process.execPath}" -e "${script}"`;
 
 describe('LocalCompute', () => {
   it('runs a command and returns its output', async () => {
@@ -30,43 +36,46 @@ describe('LocalCompute', () => {
     // collapsing them makes a slow command look like a failing one.
     const local = new LocalCompute();
     const instance = await local.provision();
-    const result = await local.execute(instance.id, 'sleep 5', { timeoutSeconds: 0.2 });
+    const result = await local.execute(instance.id, node('setTimeout(() => {}, 5000)'), { timeoutSeconds: 0.2 });
     expect(result.timedOut).toBe(true);
     expect(result.exitCode).toBeNull();
   });
 
+  it('passes the quotes of a command on as they are', async () => {
+    const local = new LocalCompute();
+    const instance = await local.provision();
+    const result = await local.execute(instance.id, node("console.log('two  words')"));
+    expect(result).toMatchObject({ stdout: 'two  words\n', stderr: '', exitCode: 0 });
+  });
+
   it('a timeout terminates descendant processes, not just the shell', async () => {
     // exec's own `timeout` kills only the shell; a child it spawned keeps
-    // running. On POSIX we lead a process group and kill the group. Verify with
-    // a backgrounded descendant that touches a marker once it sees `go`, which
-    // is written only AFTER the timeout: if the group was killed the marker
-    // never appears.
-    if (process.platform === 'win32') return; // POSIX process groups only
-    const os = await import('os');
-    const path = await import('path');
-    const fs = await import('fs');
+    // running. Verify with a descendant that writes a marker once it sees `go`,
+    // which is written only AFTER the timeout: if the descendant was ended too,
+    // the marker never appears.
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'praison-timeout-'));
     const file = (name: string) => path.join(dir, name);
+    // It ends by itself, so a survivor does not outlive the test run.
+    fs.writeFileSync(file('descendant.js'), `
+      const fs = require('fs');
+      fs.writeFileSync('started', '');
+      setInterval(() => { if (fs.existsSync('go')) { fs.writeFileSync('marker', ''); process.exit(); } }, 20);
+      setTimeout(() => process.exit(), 10000);`);
+    // Its output is detached so that a survivor cannot hold execute() open.
+    fs.writeFileSync(file('program.js'), `
+      require('child_process').spawn(process.execPath, ['descendant.js'], { stdio: 'ignore' });
+      setTimeout(() => {}, 10000);`);
     try {
       const local = new LocalCompute();
       const instance = await local.provision({ workdir: dir });
-      // Its output is detached so that a survivor cannot hold execute() open.
-      // The loop ends by itself, so a survivor does not outlive the test run.
-      const descendant =
-        'touch started; i=0; while [ $i -lt 200 ]; do ' +
-        '[ -e go ] && touch marker && exit; i=$((i+1)); sleep 0.05; done';
-      const result = await local.execute(
-        instance.id,
-        `(${descendant}) >/dev/null 2>&1 & sleep 5`,
-        { timeoutSeconds: 1 }
-      );
+      const result = await local.execute(instance.id, `"${process.execPath}" program.js`, { timeoutSeconds: 3 });
       expect(result.timedOut).toBe(true);
       expect(fs.existsSync(file('started'))).toBe(true);
       fs.writeFileSync(file('go'), '');
-      await new Promise((r) => setTimeout(r, 500)); // ten polls of a survivor
+      await new Promise((r) => setTimeout(r, 500)); // many looks of a survivor
       expect(fs.existsSync(file('marker'))).toBe(false);
     } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10 });
     }
   }, 15000);
 
