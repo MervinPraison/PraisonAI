@@ -21,7 +21,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Agent | 22 | 65 | 20525 |
 | ✅ Agent-to-Agent (A2A) | 1 | 7 | 3459 |
 | ✅ Agent-to-User (A2U) | 1 | 3 | 725 |
-| ✅ Approval | 1 | 10 | 5052 |
+| ✅ Approval | 1 | 10 | 5057 |
 | ✅ Audio | 2 | 12 | 1051 |
 | ✅ Auto Generation | 5 | 12 | 4131 |
 | ✅ Autonomy | 3 | 7 | 3158 |
@@ -75,7 +75,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Tasks | 2 | 10 | 3634 |
 | ✅ Telemetry | 1 | 2 | 681 |
 | ✅ Templates | 1 | 8 | 1810 |
-| ✅ Tools | 13 | 137 | 45921 |
+| ✅ Tools | 13 | 137 | 45958 |
 | ✅ Tracing | 3 | 2 | 139 |
 | ✅ Vector Store | 1 | 12 | 1243 |
 | ✅ Video | 2 | 13 | 1967 |
@@ -87,7 +87,7 @@ This report compares **Python SDK feature categories** against **Python document
 
 These docs exist but don't match any implemented feature category:
 
-- ℹ️ Database (35 docs, 7372 lines)
+- ℹ️ Database (35 docs, 7374 lines)
 - ℹ️ Documents (1 docs, 810 lines)
 - ℹ️ Teams (2 docs, 422 lines)
 
