@@ -191,7 +191,8 @@ describe('praisonai dual ESM+CJS packaging', () => {
   }, 120000);
 
   it('loads in ESM what must load synchronously: Express, a plugin file, a local tool', () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'praison-sync-'));
+    // In an address the rest of this name would be left out, as a drive letter of Windows would be a protocol.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'praison-sync-#'));
     fs.mkdirSync(path.join(dir, 'plugins'));
     fs.writeFileSync(path.join(dir, 'plugins', 'p.cjs'), "exports.plugin = new globalThis.PluginBase({ name: 'p', version: '1' });");
     fs.writeFileSync(path.join(dir, 'tool.cjs'), "module.exports = { name: 'mine', execute: () => 1 };");
