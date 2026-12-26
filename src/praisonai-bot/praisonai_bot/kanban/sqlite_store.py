@@ -337,6 +337,8 @@ class SQLiteKanbanStore:
             'channel_id': str(ctx.chat_id),
             'thread_id': str(ctx.thread_id) if ctx.thread_id else None,
             'account': getattr(ctx, 'account', '') or None,
+            'user_id': str(ctx.user_id) if ctx.user_id else None,
+            'user_name': ctx.user_name or None,
         })
 
     def create_task(self, task_data: Dict[str, Any], *, idempotency_key: Optional[str] = None) -> Task:

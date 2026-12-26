@@ -84,11 +84,12 @@ def _finish(store, task, status="done", **run):
 
 
 def test_origin_keeps_thread_and_account(store):
-    with _chat(thread_id="7", account="work"):
+    with _chat(thread_id="7", account="work", user_id="5", user_name="ann"):
         store.create_task({"title": "t"})
-    assert _origins(store) == [
-        {"channel": "telegram", "channel_id": "100", "thread_id": "7", "account": "work"},
-    ]
+    assert _origins(store) == [{
+        "channel": "telegram", "channel_id": "100", "thread_id": "7", "account": "work",
+        "user_id": "5", "user_name": "ann",
+    }]
 
 
 @pytest.mark.parametrize("context", [
@@ -276,6 +277,19 @@ def test_account_that_is_not_configured_uses_no_other_account(store):
     assert bot.sent == [] and len(store.pending_outcomes()) == 1
 
 
+@pytest.mark.parametrize("entry", ["5", "@Ann"])
+def test_blocked_creator_gets_nothing(store, entry):
+    for user, name in (("5", "ann"), ("6", "bob")):
+        with _chat(chat_id=user, user_id=user, user_name=name):
+            task = store.create_task({"title": "t"})
+        _finish(store, task, summary="ok")
+    bot = _Bot("telegram")
+    gw = _gateway(telegram=bot)
+    gw._loaded_config = {"channels": {"telegram": {"platform": "telegram", "blocklist": [entry]}}}
+    asyncio.run(deliver_outcomes(gw))
+    assert [chat for chat, _, _ in bot.sent] == ["6"] and store.pending_outcomes() == []
+
+
 def test_send_that_hangs_does_not_hold_up_the_next_task(store, monkeypatch):
     class _Hangs(_Bot):
         async def send_message(self, channel_id, text, thread_id=None):
@@ -318,6 +332,7 @@ def test_without_an_outbox_a_failed_send_is_tried_again(store):
         return len(calls) > 2
 
     gw = SimpleNamespace(
+        _channel_bots={}, _loaded_config=None,
         _delivery_channel=lambda target: target.channel,
         _resolve_channel_bot=lambda name: object(),
         _deliver_scheduled_result=deliver,

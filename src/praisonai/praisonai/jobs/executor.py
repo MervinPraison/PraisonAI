@@ -54,7 +54,9 @@ def _count_steps(agent_file: str) -> Optional[int]:
         if isinstance(steps, list) and steps:
             return len(steps)
         roles = {**(config.get("agents") or {}), **(config.get("roles") or {})}
-        return sum(len((role or {}).get("tasks") or ()) or 1 for role in roles.values()) or None
+        # A role without tasks gets one, except in a workflow file.
+        least = 0 if config.get("process") == "workflow" else 1
+        return sum(len((role or {}).get("tasks") or ()) or least for role in roles.values()) or None
     except Exception as e:
         # Only the type: a YAML error quotes the file, which can hold a key.
         logger.debug(f"Could not count the steps of {agent_file}: {type(e).__name__}")

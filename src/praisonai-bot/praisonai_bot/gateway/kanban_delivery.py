@@ -27,9 +27,10 @@ _SEND_SECONDS = 60.0
 async def deliver_outcomes(gateway: Any) -> None:
     """Send every new outcome on the board to the chat its task came from.
 
-    An outcome that was sent, or that the outbox has, is not sent again. A task
-    whose channel this gateway does not have is left alone. The caller must not
-    run two sweeps at the same time.
+    An outcome that was sent, or that the outbox has, is not sent again. The
+    creator of a task who is on the ``blocklist`` now gets nothing. A task whose
+    channel this gateway does not have is left alone. The caller must not run two
+    sweeps at the same time.
     """
     from ..kanban.paths import get_kanban_db_path
     from ..kanban.sqlite_store import SQLiteKanbanStore
@@ -61,6 +62,9 @@ async def _send(gateway: Any, outcome: Dict[str, Any]) -> bool:
     bot = gateway._resolve_channel_bot(gateway._delivery_channel(target))
     if bot is None:
         return False
+    if _creator_is_blocked(gateway, bot, outcome["origin"]):
+        logger.info("Kanban task %s is not reported: its creator is blocked", outcome["task_id"])
+        return True
     key = outcome["key"]
     # The text can be a worker's output, so it is not something the agent said.
     send = gateway._deliver_scheduled_result(
@@ -73,6 +77,27 @@ async def _send(gateway: Any, outcome: Dict[str, Any]) -> bool:
         logger.warning("Sending the outcome of kanban task %s timed out", outcome["task_id"])
     outbox = gateway.scheduled_outbox
     return outbox is not None and outbox.status_for(f"sched:{key}") is not None
+
+
+def _creator_is_blocked(gateway: Any, bot: Any, origin: Dict[str, Any]) -> bool:
+    """Whether the user who created the task is on the channel's ``blocklist`` now."""
+    name = next((n for n, b in gateway._channel_bots.items() if b is bot), None)
+    channel = ((gateway._loaded_config or {}).get("channels") or {}).get(name)
+    if not origin.get("user_id") or not isinstance(channel, dict):
+        return False
+    blocked, _ = gateway._channel_gate(name, channel)(origin["user_id"], origin["channel_id"])
+    if blocked:
+        return True
+    from praisonaiagents.bots import BotConfig
+
+    from ..bots._channel_access import channel_access_kwargs, is_sender_blocked
+
+    # A bot that replaced another one, as after a reload, does not know the names
+    # of the users yet, so an ``@name`` entry is compared with the stored name.
+    return is_sender_blocked(
+        BotConfig(**channel_access_kwargs(channel)), origin["user_id"],
+        str(channel.get("platform") or name).lower(), origin.get("user_name"),
+    )
 
 
 def _outcome_text(outcome: Dict[str, Any], bot: Any) -> str:
