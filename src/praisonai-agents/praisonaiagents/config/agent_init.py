@@ -1127,25 +1127,33 @@ class DuplicateToolNameError(ValueError, PraisonAIError):
     """Raised when distinct Python callables share an advertised tool name."""
 
 
-def _loaded_twice(first, second):
-    """Whether both tools are one definition of a file that was loaded twice.
+def _same_tool(first, second):
+    """Whether two tools with one name are one function, or come from two loads of one file.
 
-    The CLI does that: ``--agent`` or ``--tools`` names a tool of ``.praisonai/tools/``, and
-    the discovery of that folder loads its files again.
+    The CLI loads a file twice: ``--agent`` or ``--tools`` names a tool of ``.praisonai/tools/``,
+    and the discovery of that folder loads its files again. Two tools of a single load, or of two
+    files, are different tools. A tool comes from the load that made it and from the one that
+    has its code: a tool file can also use a function or a class that it imports.
     """
-    from inspect import isfunction, unwrap
+    from functools import partial
+    from inspect import isfunction, ismethod, unwrap
+    from os.path import realpath
 
-    if type(first).__qualname__ != type(second).__qualname__:
-        return False
-    a, b = (unwrap(getattr(tool, "_func", None) or (tool if isfunction(tool) else getattr(type(tool), "run", None)))
-            for tool in (first, second))
-    return (
-        isfunction(a) and isfunction(b)
-        and a.__globals__ is not b.__globals__
-        and a.__code__ == b.__code__ and a.__code__.co_filename == b.__code__.co_filename
-        and a.__qualname__ == b.__qualname__
-        and "<" not in a.__qualname__ and not a.__code__.co_filename.startswith("<")
-    )
+    from ..tools.base import _module_load
+
+    def loads(tool):
+        code = unwrap(getattr(tool, "_func", None) or getattr(type(tool), "run", None) or tool)
+        while isinstance(code, partial):
+            code = unwrap(code.func)
+        if not (isfunction(code) or ismethod(code)):
+            code = type(code).__call__
+        found = [getattr(tool, "_made_in", None), _module_load(getattr(unwrap(code), "__globals__", {}))]
+        return [(realpath(load[0]), load) for load in found if load and load[0]]
+
+    if (getattr(first, "_func", None) or first) == (getattr(second, "_func", None) or second):
+        return True  # search and tool(search)
+    return any(file == other_file and load != other
+               for file, load in loads(first) for other_file, other in loads(second))
 
 
 def _deduplicate_python_tools(tools, agent_name):
@@ -1168,15 +1176,17 @@ def _deduplicate_python_tools(tools, agent_name):
         if name:
             # The caller's object: a nameless callable listed twice gets a new function each time.
             identity = (id(given.__func__), id(given.__self__)) if ismethod(given) else (id(given),)
-            previous = names.get(name)
-            if previous is not None:
-                if previous[0] != identity and not _loaded_twice(previous[1], tool):
-                    raise DuplicateToolNameError(
-                        f"Duplicate tool name {name!r} for agent {agent_name!r}. "
-                        "Rename one of the tools before registering both, for example with tool(func, name=...)."
-                    )
+            previous = names.setdefault(name, {})
+            if previous and identity not in previous and not all(
+                    _same_tool(other, tool) for other in previous.values()):
+                raise DuplicateToolNameError(
+                    f"Duplicate tool name {name!r} for agent {agent_name!r}. "
+                    "Rename one of the tools before registering both, for example with tool(func, name=...)."
+                )
+            repeated = bool(previous)
+            previous[identity] = tool
+            if repeated:
                 continue
-            names[name] = (identity, tool)
         unique.append(tool)
     return unique
 

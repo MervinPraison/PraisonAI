@@ -18,12 +18,26 @@ from abc import ABC, abstractmethod
 from typing import Any, Callable, Dict, List, Optional, get_type_hints
 import inspect
 import json
+import sys
 from praisonaiagents._logging import get_logger
 import copy
 
 from .schema import build_parameters_schema
 
 logger = get_logger(__name__)
+
+
+def _module_load(namespace: Dict[str, Any]) -> tuple:
+    """One load of a file, from the module's globals: a second load of that file differs."""
+    return namespace.get("__file__"), namespace.get("__name__"), id(namespace)
+
+
+def _running_module() -> Optional[tuple]:
+    """The load whose top-level code is making a tool right now, also through a function of another module."""
+    frame = sys._getframe(1)
+    while frame is not None and frame.f_code.co_name != "<module>":
+        frame = frame.f_back
+    return _module_load(frame.f_globals) if frame is not None else None
 
 
 class ToolValidationError(Exception):
@@ -247,6 +261,7 @@ class BaseTool(ABC):
         Args:
             dynamic_schema_overrides: Optional function to dynamically modify tool schema at runtime
         """
+        self._made_in = _running_module()
         if not self.name:
             # Use class name as default
             self.name = self.__class__.__name__.lower().replace("tool", "")

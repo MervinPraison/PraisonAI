@@ -45,7 +45,7 @@ import logging
 import warnings
 from typing import Any, Callable, Dict, Optional, Union, get_type_hints
 
-from .base import BaseTool
+from .base import BaseTool, _running_module
 from .schema import _TOOL_SETTINGS, _named_function, build_parameters_schema
 
 logger = logging.getLogger(__name__)
@@ -135,6 +135,7 @@ class FunctionTool(BaseTool):
             # A call also finds a tool by __name__: it must not take the calls of the function behind it.
             func.__name__ = func.__qualname__ = name
         self._func = func
+        self._made_in = _running_module()
         # Restart-safety contract for durable resume (see BaseTool.restart_safe).
         self.restart_safe = restart_safe
         # Optional compact model-facing view builder: result -> compact view.

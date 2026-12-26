@@ -131,8 +131,8 @@ notes = Notes()
 """
 
 
-def _load(path):
-    spec = importlib.util.spec_from_file_location("local_tools", path)
+def _load(path, name="local_tools"):
+    spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -145,6 +145,112 @@ def test_tools_of_a_file_loaded_twice_are_kept_once(tool_registry, tmp_path):
     first, second = _load(path), _load(path)
     agent = make(tools=["search", first.plain, first.notes, second.search, second.plain, second.notes])
     assert agent.tools == [first.search, first.plain, first.notes]
+
+
+SHARED_CODE = """
+from praisonaiagents import tool
+from praisonaiagents.tools import BaseTool
+
+def find(query: str) -> str:
+    return query
+
+def make(prefix):
+    def made(query: str) -> str:
+        return prefix + query
+    return made
+
+class Finder:
+    def find(self, query: str) -> str:
+        return query
+
+class Shelf(BaseTool):
+    name = "shelf"
+    description = "Shelf"
+
+    def __init__(self):
+        super().__init__()
+        self.client = object()
+
+    def run(self, query: str) -> str:
+        return query
+"""
+
+# A tool file loaded twice makes two objects of each of these, some from code that is imported once.
+TOOL_KINDS = {
+    "lambda": 'tool(lambda query: query, name="x")',
+    "plain lambda": "lambda query: query",
+    "closure": "tool(own_make('a'))",
+    "imported closure": "tool(shared_code.make('a'))",
+    "imported function": "tool(shared_code.find)",
+    "partial": 'tool(functools.partial(own_make, "a"), name="x")',
+    "imported partial": 'tool(functools.partial(shared_code.find), name="x")',
+    "bound method": "tool(Own().find)",
+    "imported bound method": "tool(shared_code.Finder().find)",
+    "callable object": "Own()",
+    "tool of a callable object": 'tool(Own(), name="x")',
+    "imported class": "shared_code.Shelf()",
+}
+KIND_FILE = """
+import functools
+import shared_code
+from praisonaiagents import tool
+
+def own_make(prefix):
+    def made(query: str) -> str:
+        return prefix + query
+    return made
+
+class Own:
+    def find(self, query: str) -> str:
+        return query
+
+    def __call__(self, query: str) -> str:
+        return query
+
+first = {kind}
+second = {kind}
+"""
+
+
+@pytest.fixture(params=TOOL_KINDS.values(), ids=TOOL_KINDS)
+def kind_file(request, tool_registry, tmp_path, monkeypatch):
+    (tmp_path / "shared_code.py").write_text(SHARED_CODE)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    path = tmp_path / "tools.py"
+    path.write_text(KIND_FILE.format(kind=request.param))
+    yield path
+    sys.modules.pop("shared_code", None)
+
+
+def test_every_kind_of_tool_of_a_file_loaded_twice_is_kept_once(kind_file):
+    # The CLI gives each load its own module name; ``import tools`` is a third way to load ./tools.py.
+    loads = [_load(kind_file, name) for name in ("userload::1", "userload::2", "tools")]
+    assert len(make(tools=[module.first for module in loads]).tools) == 1
+
+
+def test_two_tools_of_one_load_are_refused_also_after_another_load(kind_file, request):
+    if "imported function" in request.node.callspec.id:
+        pytest.skip("both are the same function")
+    once, twice = _load(kind_file, "userload::1"), _load(kind_file, "userload::2")
+    for tools in ([once.first, once.second], [once.first, twice.first, twice.second]):
+        with pytest.raises(DuplicateToolNameError):
+            make(tools=tools)
+
+
+def test_edited_tool_file_still_starts(tool_registry, tmp_path):
+    # A long-running process keeps the first version in the registry.
+    path = tmp_path / "tools.py"
+    path.write_text('from praisonaiagents import tool\necho = tool(lambda text: text, name="echo")\n')
+    first = _load(path)
+    path.write_text('from praisonaiagents import tool\n\n@tool\ndef echo(text: str) -> str:\n    return text + "!"\n')
+    assert make(tools=["echo", _load(path).echo]).tools == [first.echo]
+
+
+def test_function_and_its_own_tool_are_kept_once(tool_registry):
+    plain = _plain_search()
+    decorated = tool(plain)
+    assert make(tools=[plain, decorated]).tools == [plain]
+    assert make(tools=[decorated, plain]).tools == [decorated]
 
 
 @pytest.mark.parametrize("name", ["search", "plain", "notes"])
