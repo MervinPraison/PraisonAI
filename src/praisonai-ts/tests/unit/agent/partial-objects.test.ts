@@ -197,6 +197,17 @@ it.each<[string, ScriptedReply]>([
   expect(server.requests.slice(length).map(({ stream }) => stream)).toEqual([false]);
 });
 
+it('streams again after a server was down that speaks of streams', async () => {
+  let down = true;
+  serve(() => (down ? { status: 503, error: { message: 'Streaming backend temporarily unavailable' } } : { text: PARIS }));
+  const a = agent({ retry: { maxRetries: 0 } });
+  expect((await eventsOf(a.streamEvents('hi', { output: Trip }))).pop()).toMatchObject({ type: 'error' });
+  expect(server.requests).toHaveLength(1);
+  down = false;
+  await eventsOf(a.streamEvents('hi', { output: Trip }));
+  expect(server.requests[1].stream).toBe(true);
+});
+
 it('takes no error of a gateway for a server that cannot stream', async () => {
   serve(() => ({ status: 400, error: { message: 'The upstream model is gone.' } }));
   expect(await eventsOf(agent().streamEvents('hi', { output: Trip }))).toMatchObject([{ type: 'error' }]);

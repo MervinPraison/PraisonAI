@@ -244,9 +244,9 @@ export function isUnverifiedStreamError(err: unknown): boolean {
     return false;
 }
 
-/** Whether a server cannot stream, as some cannot for an answer with a schema: it says so, or did not send a stream. */
+/** Whether a server cannot stream, as some cannot for an answer with a schema: it says so, or did not send a stream. Not a server that is down. */
 const refusesToStream = (err: any): boolean =>
-    !(err instanceof ModelAnswerError) && ![401, 403, 429].includes(err?.status) && /\bstream/i.test(`${JSON.stringify(err?.error ?? '')} ${err?.message}`);
+    !(err instanceof ModelAnswerError) && [undefined, 400, 404, 405, 415, 422, 501].includes(err?.status) && /\bstream(ing|ed|s)?\b/i.test(`${JSON.stringify(err?.error ?? '')} ${err?.message}`);
 
 /** Whether a stream that had begun failed in a way that a request without one is repeated for. */
 const brokeOff = (err: any): boolean => (err instanceof ModelAnswerError ? err.code === 'INCOMPLETE' : worthRetrying(err));
