@@ -66,7 +66,6 @@ export const DEFAULT_MODEL_PROFILES: readonly ModelProfile[] = [
   { name: 'claude-sonnet-5-5', provider: 'anthropic', complexityRange: [MODERATE, VERY_COMPLEX], costPer1kTokens: 0.006, strengths: ['reasoning', 'code-generation', 'analysis', 'writing'], capabilities: VISION, contextWindow: 200000 },
   { name: 'gemini/gemini-3.8-flash', provider: 'google', complexityRange: [COMPLEX, VERY_COMPLEX], costPer1kTokens: 0.00225, strengths: ['reasoning', 'long-context', 'multimodal'], capabilities: VISION, contextWindow: 2097152 },
   { name: 'claude-opus-5-5', provider: 'anthropic', complexityRange: [COMPLEX, VERY_COMPLEX], costPer1kTokens: 0.012, strengths: ['deep-reasoning', 'complex-analysis', 'creative-writing'], capabilities: VISION, contextWindow: 200000 },
-  // DeepSeek ended deepseek-chat, which Python still names, in July 2026.
   { name: 'deepseek/deepseek-flash', provider: 'deepseek', complexityRange: [COMPLEX, VERY_COMPLEX], costPer1kTokens: 0.00075, strengths: ['reasoning', 'code-generation', 'mathematics'], capabilities: TOOLS, contextWindow: 1000000 },
 ];
 

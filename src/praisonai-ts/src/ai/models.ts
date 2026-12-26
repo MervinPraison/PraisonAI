@@ -47,8 +47,8 @@ export const MODEL_ALIASES: Record<string, string> = {
   'gemini-1.5-flash': 'google/gemini-1.5-flash',
   
   // DeepSeek
-  'deepseek-r1': 'deepseek/deepseek-reasoner',
-  'deepseek-v3': 'deepseek/deepseek-chat',
+  'deepseek-r1': 'deepseek/deepseek-flash',
+  'deepseek-v3': 'deepseek/deepseek-flash',
   'deepseek-v3.2': 'deepseek/deepseek-chat-v3.2',
   
   // Meta Llama
