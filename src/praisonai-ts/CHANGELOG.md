@@ -5,8 +5,9 @@ What changed in each release of the `praisonai` npm package.
 ## Unreleased
 
 - `bot.stop()` no longer waits until Telegram, Slack or another platform allows the next
-  message. After a "too many requests" that could take minutes. The answer that was waiting
-  is given up and named in the log.
+  message. After a "too many requests" that could take minutes. An answer that waits to be
+  sent again is given up, also after a short fault such as a 503. The log names its chat and
+  the reason, not its text.
 
 ## 1.14.0 (December 2026)
 

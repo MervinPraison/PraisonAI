@@ -18,7 +18,6 @@ import { BotConfig, type BotConfigOptions } from './config';
 import { startWebhookServer, type WebhookContext, type WebhookHandler, type WebhookServer } from './http';
 import { PairingStore } from './pairing';
 import { ChatCommandInfo, type ChatCommandProtocol } from './protocols';
-import { pause } from './socket';
 import { requireToolApproval } from './tool-approval';
 
 /** One message a person sent, in the same shape for every platform. */
@@ -126,8 +125,10 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
   private declare readonly lastUsed: Map<string, number>;
   private declare readonly work: Set<Promise<unknown>>;
   private declare store: PairingStore | undefined;
-  /** Fires while the bot stops, which ends the waits before an answer is sent again. */
+  /** Fires when the bot stops, so that a failed answer is not sent again. */
   private declare stopping: AbortController;
+  /** Ends each wait of {@link sleep}. One listener per wait on the signal makes Node 18 and 20 warn of a leak. */
+  private declare readonly waits: Set<() => void>;
   private declare finish: ((error?: unknown) => void) | undefined;
   private declare finished: Promise<void> | undefined;
   private declare identified: Promise<void> | undefined;
@@ -142,7 +143,7 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
     setHidden(this, {
       options, config, policyWritten: written.unknownUserPolicy !== undefined, agent: options.agent, store: options.pairingStore,
       sessions: new AgentSessions(options.maxSessions ?? 1000, 'Bot'), commands: new Map(), handlers: [], seen: new Set(),
-      warned: new Set(), active: new Map(), lastUsed: new Map(), work: new Set(), stopping: new AbortController(),
+      warned: new Set(), active: new Map(), lastUsed: new Map(), work: new Set(), stopping: new AbortController(), waits: new Set(),
       finish: undefined, finished: undefined, identified: undefined, server: undefined, ownServer: true,
     });
     if (options.agent && typeof options.agent.chat !== 'function') {
@@ -217,6 +218,7 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
     const finish = this.finish;
     this.finished = undefined;
     this.stopping.abort();
+    for (const end of [...this.waits]) end();
     try {
       await this.disconnect();
       for (const key of [...this.active.keys()]) this.cancelTurns(key);
@@ -529,7 +531,7 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
       replyTo: message.isGroup ? message.id : null,
       metadata: message.threadId ? { threadId: message.threadId } : null,
     });
-    if (!result.ok) void Logger.error(`${this.platform} bot: an answer could not be sent: ${result.error}`);
+    if (!result.ok) void Logger.error(`${this.platform} bot: an answer to chat ${message.chatId} could not be sent: ${result.error}`);
   }
 
   /** Python parity: `maxMessageLength` can lower the platform's own limit, not raise it. */
@@ -540,10 +542,20 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
   }
 
   /** A platform can ask for minutes, which {@link stop} must not wait for. */
-  protected async sleep(seconds: number): Promise<void | boolean> {
-    const { signal } = this.stopping;
-    await pause(timerDelay(seconds * 1000), signal);
-    return !signal.aborted;
+  protected sleep(seconds: number): Promise<void> {
+    return new Promise((resolve) => {
+      const end = () => {
+        clearTimeout(timer);
+        this.waits.delete(end);
+        resolve();
+      };
+      const timer = setTimeout(end, timerDelay(seconds * 1000));
+      this.waits.add(end);
+    });
+  }
+
+  protected get stopSignal(): AbortSignal {
+    return this.stopping.signal;
   }
 
   classifyError(error: unknown): SendResult {

@@ -307,7 +307,7 @@ describe('Telegram', () => {
     await idle(bot);
     expect(waits).toEqual([1, 2]);
     expect(sent()).toHaveLength(3);
-    expect(logged).toEqual([expect.stringContaining('an answer could not be sent')]);
+    expect(logged).toEqual([expect.stringMatching(/an answer to chat \S+ could not be sent/)]);
   });
 
   it('does not wait on when it is stopped, and does not send again', async () => {
@@ -318,7 +318,57 @@ describe('Telegram', () => {
     await api.waitFor('/sendMessage');
     await bot.stop();
     expect(sent()).toHaveLength(1);
-    expect(logged).toEqual([expect.stringContaining('an answer could not be sent')]);
+    expect(logged).toEqual([expect.stringMatching(/an answer to chat \S+ could not be sent: .*Too Many Requests/)]);
+    expect(logged[0]).not.toContain('heard: hi');
+  });
+
+  it('gives up an answer that would be sent again after a short fault (503) when it is stopped', async () => {
+    next.sendMessage = [1, 2, 3].map(() => refuse(503, 'Service Unavailable'));
+    const bot = telegram();
+    // Stopped at the very start of the wait. A wait that goes on would end in a second message.
+    const adapter = (await bot.adapter()) as any;
+    const sleep = adapter.sleep.bind(adapter);
+    let stopped: Promise<void> | undefined;
+    jest.spyOn(adapter, 'sleep').mockImplementation((seconds) => {
+      const wait = sleep(seconds);
+      stopped = bot.stop();
+      return wait;
+    });
+    await bot.start();
+    push(message(20, 'hi'));
+    await until(() => stopped, 'the wait');
+    await stopped;
+    expect(sent()).toHaveLength(1);
+    expect(logged).toEqual([expect.stringMatching(/an answer to chat \S+ could not be sent/)]);
+  });
+
+  it('puts no listener on a shared signal for each answer that waits, and works again after a new start', async () => {
+    const chats = 12;
+    next.sendMessage = Array.from({ length: chats }, () => refuse(429, 'Too Many Requests: retry after 3600', { retry_after: 3600 }));
+    const bot = telegram();
+    const waiting = jest.spyOn((await bot.adapter()) as any, 'sleep');
+    const added = jest.spyOn(EventTarget.prototype, 'addEventListener');
+    await bot.start();
+    push(...Array.from({ length: chats }, (_, n) => message(20 + n, 'hi', { chat: { id: 500 + n, type: 'private', first_name: 'Ada' } })));
+    await until(() => waiting.mock.calls.length === chats, 'every answer waits');
+    const perSignal = new Map<unknown, number>();
+    added.mock.contexts.forEach((target, n) => {
+      if (added.mock.calls[n][0] === 'abort') perSignal.set(target, (perSignal.get(target) ?? 0) + 1);
+    });
+    // Node 18 and 20 print "Possible EventTarget memory leak detected" from the eleventh on.
+    expect(Math.max(0, ...perSignal.values())).toBeLessThan(chats);
+
+    await bot.stop();
+    expect(sent()).toHaveLength(chats);
+    expect(logged).toHaveLength(chats);
+
+    waiting.mockImplementation(async () => undefined);
+    next.sendMessage = [refuse(503, 'Service Unavailable')];
+    await bot.start();
+    push(message(60, 'back'));
+    await confirmed(61);
+    await idle(bot);
+    expect(sent().slice(chats).map((body) => body.text)).toEqual(['heard: back', 'heard: back']);
   });
 
   it('answers each picture of an album on its own, so the ones without a caption get the notice', async () => {
