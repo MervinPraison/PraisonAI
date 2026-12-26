@@ -588,6 +588,20 @@ def _apply_turn_settings(config_kwargs: Dict[str, Any], ch_cfg: Mapping[str, Any
         logger.warning("Ignoring debounce_ms %r: use a whole number of 0 or more (milliseconds)", raw)
 
 
+def _apply_session_settings(config_kwargs: Dict[str, Any], ch_cfg: Mapping[str, Any]) -> None:
+    """Hand a channel's ``session:`` block to ``build_session_manager``.
+
+    BotConfig has no field for it, so it travels in the metadata. A channel
+    without the block keeps the defaults.
+    """
+    session = ch_cfg.get("session")
+    if not session:
+        return
+    if ch_cfg.get("max_history") is not None:  # the older place of this key, which wins
+        session = {**session, "max_history": ch_cfg["max_history"]}
+    config_kwargs["metadata"] = {**(config_kwargs.get("metadata") or {}), "session": session}
+
+
 def _should_bypass_loopback_auth(
     bind_host: Optional[str],
     client_host: Optional[str],
@@ -11996,6 +12010,7 @@ class WebSocketGateway:
             # runaway A<->B reply loop using the per-pair sliding-window budget.
             _apply_bot_loop_config(config_kwargs, ch_cfg)
             _apply_turn_settings(config_kwargs, ch_cfg)
+            _apply_session_settings(config_kwargs, ch_cfg)
 
             # Only pass default_tools when the channel explicitly overrides it,
             # so BotConfig's own default_factory stays the single source of truth.
@@ -13224,7 +13239,15 @@ class WebSocketGateway:
         reset_generations: dict[str, int] = {}
         resets_done: dict[str, int] = {}
 
-        def _session_key(message: Any, chat_id: str) -> str:
+        def _topic_id(update: Update, message: Any) -> str:
+            """The forum topic, which has its own transcript with ``per_chat``.
+
+            A reply outside a forum also has a thread id, but is not a topic.
+            """
+            in_topic = getattr(update.message, "is_topic_message", False)
+            return (getattr(message, "thread_id", None) or "") if in_topic else ""
+
+        def _session_key(message: Any, chat_id: str, topic: str) -> str:
             """The key ``chat()``/``reset()`` will use for this turn."""
             user_id = message.sender.user_id if message.sender else "unknown"
             session = getattr(bot, "_session", None)
@@ -13236,6 +13259,7 @@ class WebSocketGateway:
                     user_id,
                     account=getattr(bot.config, "account", "default"),
                     chat_id=chat_id,
+                    thread_id=topic,
                 )
             except Exception:  # pragma: no cover — defensive
                 return f"{user_id}|{chat_id}"
@@ -13252,9 +13276,15 @@ class WebSocketGateway:
                 unanswered.pop(id(update), None)
 
         async def _accept_inbound(update: Update, command: str = ""):
+            from praisonai_bot.bots._group_policy import record_passive_group_message
             from praisonai_bot.bots.telegram import process_inbound_telegram_message
 
-            message = await process_inbound_telegram_message(update, bot)
+            message = await process_inbound_telegram_message(
+                update, bot,
+                on_passive=lambda seen: record_passive_group_message(
+                    bot, seen, thread_id=_topic_id(update, seen)
+                ),
+            )
             if message:
                 self._record_channel_inbound(name)
                 user_id = message.sender.user_id if message.sender else "unknown"
@@ -13295,6 +13325,7 @@ class WebSocketGateway:
             # Forum-topic id doubles as the thread fact for per-thread routing
             # (Issue #4839); the parent is the chat the topic lives under.
             thread_id = getattr(message, "thread_id", None)
+            topic = _topic_id(update, message)
             facts = gateway._build_route_facts(
                 routing_ctx,
                 peer=user_id,
@@ -13351,6 +13382,13 @@ class WebSocketGateway:
                 "message_id": str(update.message.message_id),
                 "account": getattr(bot.config, "account", "default"),
             }
+            if getattr(getattr(bot, "_session", None), "_session_scope", "") == "per_chat":
+                # A shared transcript needs the topic and the name of the speaker.
+                _session_ids["thread_id"] = topic
+                _session_ids["user_name"] = (
+                    getattr(message.sender, "username", None)
+                    or getattr(message.sender, "display_name", None) or ""
+                )
 
             streamer = None
             try:
@@ -13372,7 +13410,7 @@ class WebSocketGateway:
                     or getattr(update.message, "sticker", None)
                 )
                 generation = reset_generations.get(
-                    _session_key(message, chat_id or ""), 0
+                    _session_key(message, chat_id or "", topic), 0
                 )
                 if chat_id and should_debounce_inbound(
                     # Eligibility is judged on the raw inbound text, exactly as
@@ -13410,7 +13448,7 @@ class WebSocketGateway:
                     )
                 async with turn_lock:
                     if resets_done.get(
-                        _session_key(message, chat_id or ""), 0
+                        _session_key(message, chat_id or "", topic), 0
                     ) > generation:
                         # ``/new`` ran while this message waited in the window:
                         # the session it was written for is gone, so drop the
@@ -13462,9 +13500,8 @@ class WebSocketGateway:
                     # this chat (and forum topic).
                     from praisonai_bot.bots._room import reply_target
 
-                    _topic = message.thread_id if getattr(update.message, "is_topic_message", False) else ""
                     _chat_type = getattr(getattr(update.message, "chat", None), "type", "") or ""
-                    with reply_target(agent, chat_id, _topic, _chat_type) as voiced:
+                    with reply_target(agent, chat_id, topic, _chat_type) as voiced:
                         # Show typing indicator with renewal during long operation
                         if bot.config.typing_indicator:
                             from praisonai_bot.bots._typing_indicator import with_typing_renewal
@@ -13585,7 +13622,8 @@ class WebSocketGateway:
             # Bump the generation of the session being cleared, so a message
             # buffered for that same session is dropped while a different
             # session's window keeps running.
-            session_key = _session_key(message, chat_id)
+            topic = _topic_id(update, message)
+            session_key = _session_key(message, chat_id, topic)
             generation = reset_generations.get(session_key, 0) + 1
             reset_generations[session_key] = generation
             async with turn_lock:
@@ -13594,6 +13632,7 @@ class WebSocketGateway:
                     user_id,
                     account=getattr(bot.config, "account", "default"),
                     chat_id=chat_id,
+                    thread_id=topic,
                 )
                 resets_done[session_key] = generation
             await update.message.reply_text("Session reset. Starting fresh conversation.")
@@ -14189,6 +14228,7 @@ class WebSocketGateway:
         # Issue #5062: honour bot-to-bot opt-in + loop guard on hot-reload too.
         _apply_bot_loop_config(config_kwargs, ch_cfg)
         _apply_turn_settings(config_kwargs, ch_cfg)
+        _apply_session_settings(config_kwargs, ch_cfg)
 
         # Only pass default_tools when the channel explicitly overrides it
         _raw_yaml_tools = ch_cfg.get("default_tools")
