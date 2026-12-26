@@ -311,7 +311,7 @@ return input;
     });
     const http = await import('http');
 
-    const server = http.createServer(async (req, res) => {
+    const server = http.createServer((req, res) => {
       if (req.method !== 'POST') {
         res.writeHead(405);
         res.end('Method not allowed');
@@ -326,17 +326,19 @@ return input;
 
       let body = '';
       req.on('data', chunk => { body += chunk; });
-      req.on('end', async () => {
+      const answer = async () => {
         try {
           const payload = JSON.parse(body) as N8NWebhookPayload;
-          const result = await handler(payload);
+          // Before the headers: a result that is no JSON has to become the 500 below.
+          const result = JSON.stringify(await handler(payload));
           res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify(result));
+          res.end(result);
         } catch (error: any) {
           res.writeHead(500);
-          res.end(JSON.stringify({ error: error.message }));
+          res.end(JSON.stringify({ error: error?.message ?? String(error) }));
         }
-      });
+      };
+      req.on('end', () => void answer());
     });
 
     server.listen(port, host);
