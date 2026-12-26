@@ -310,7 +310,7 @@ export class Chunking {
    * Chunk by paragraphs
    */
   chunkByParagraph(text: string): Chunk[] {
-    const paragraphs = text.split(/\n\n+/).filter(p => p.trim().length > 0);
+    const paragraphs = text.split(/\r?\n(?:\r?\n)+/).filter(p => p.trim().length > 0);
     let offset = 0;
     
     return paragraphs.map((content, index) => {
