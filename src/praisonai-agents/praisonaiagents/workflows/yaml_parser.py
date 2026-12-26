@@ -949,6 +949,8 @@ class YAMLWorkflowParser:
         """
         self._warn_unused_on_error(step_data)
 
+        self._refuse_pause(step_data)
+
         # Check for pattern types
         if 'route' in step_data:
             return self._parse_route_step(step_data)
@@ -1003,6 +1005,15 @@ class YAMLWorkflowParser:
         "if": "set it on the agent steps under 'then' and 'else'",
         "include": "set it on the steps of the included recipe",
     }
+
+    @staticmethod
+    def _refuse_pause(step_data: Any) -> None:
+        """Raise for a step that waits for an answer: ignored, the flow would go on without it."""
+        if isinstance(step_data, dict) and 'pause' in step_data:
+            raise ValueError(
+                "A 'pause:' step works only in the JavaScript SDK: "
+                "run the file with `praisonai-ts workflow <file> --cache`"
+            )
 
     def _warn_unused_on_error(self, step_data: Dict) -> None:
         """Say so when ``on_error`` sits on a step that only holds other steps."""
@@ -1181,6 +1192,7 @@ class YAMLWorkflowParser:
         # Build list of parallel steps
         parallel_steps = []
         for item in parallel_config:
+            self._refuse_pause(item)
             if isinstance(item, dict) and item.get('agent') in self._agents:
                 # position 0: only the run knows whether earlier output exists, so
                 # a specialized agent's default prompt is settled there.
