@@ -4,6 +4,10 @@ Unit tests for cloud provider adapters.
 from unittest.mock import Mock, patch, MagicMock
 import subprocess
 
+import pytest
+
+from praisonai_deploy.models import CloudConfig, CloudProvider
+
 
 def test_base_provider_interface():
     """Test BaseProvider abstract interface."""
@@ -180,6 +184,37 @@ def test_azure_provider_deploy_success(mock_run):
         argv = call.args[0]
         assert '--subscription' in argv
         assert config.subscription_id in argv
+
+
+@pytest.mark.parametrize("size, cpu, memory", [
+    ({}, "0.25", "0.5Gi"),                                     # the defaults
+    ({"cpu": "0.5", "memory": "1024"}, "0.5", "1Gi"),          # MB, as documented
+    ({"cpu": "0.5", "memory": "1.0"}, "0.5", "1Gi"),           # GiB, as in `deploy init`
+    ({"cpu": "1", "memory": "2Gi"}, "1", "2Gi"),               # with its unit
+    ({"cpu": "0.25", "memory": "512Mi"}, "0.25", "0.5Gi"),     # `az` takes only Gi
+    ({"memory": "1024"}, "0.5", "1Gi"),                        # one alone: 2 GiB per core
+    ({"cpu": "1"}, "1", "2Gi"),
+    ({"cpu": None, "memory": "3Gi"}, "1.5", "3Gi"),
+])
+@patch('subprocess.run')
+def test_azure_gets_cpu_and_memory_in_its_own_units(mock_run, size, cpu, memory):
+    """`az` counts in cores and GiB: the default memory asked for 512 GiB."""
+    from praisonai_deploy.providers.azure import AzureProvider
+
+    # A failed create makes the provider try an update, so both commands are seen.
+    mock_run.side_effect = lambda cmd, **kwargs: Mock(
+        returncode=1, stdout="", stderr=f"{cmd[2]} was refused")
+    provider = AzureProvider(CloudConfig(
+        provider=CloudProvider.AZURE, region="eastus", service_name="svc",
+        resource_group="rg", subscription_id="sub", **size))
+    error = provider.deploy().error
+    assert "create was refused" in error and "update was refused" in error
+    commands = [call.args[0] for call in mock_run.call_args_list if "--image" in call.args[0]]
+    assert [c[2] for c in commands] == ["create", "update"]
+    for command in commands:
+        assert command[command.index("--cpu") + 1] == cpu
+        assert command[command.index("--memory") + 1] == memory
+    assert (provider.plan()["cpu"], provider.plan()["memory"]) == (cpu, memory)
 
 
 @patch('subprocess.run')
