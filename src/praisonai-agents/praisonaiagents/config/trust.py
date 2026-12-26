@@ -388,8 +388,9 @@ def check_file_model_addresses(data: Any) -> None:
             if step and name == "env":
                 continue
             where = f"{path}.{name}".strip(".")[-_MAX_SHOWN:]
-            block = not names and bool(_MODEL_BLOCK.search(name))
-            below = (in_model or block) and name not in _TEXT_BLOCKS
+            schema = in_model is None or (name == "properties" and not in_model and not names)  # of an answer or a tool
+            block = not names and not schema and bool(_MODEL_BLOCK.search(name))
+            below = None if schema else (in_model or block) and name not in _TEXT_BLOCKS
             if isinstance(value, (dict, list)):
                 todo.append((value, where, below, isinstance(value, dict) and not names and name in _NAMED_BLOCKS,
                              None if block else texts.get("llm")))

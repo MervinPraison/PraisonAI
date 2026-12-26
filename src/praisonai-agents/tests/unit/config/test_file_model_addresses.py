@@ -147,6 +147,9 @@ def test_markdown_step_follows_the_same_rule(server, trust_hosts, tmp_path):
         "run": "x", "env": {"model": "m", "OPENAI_BASE_URL": URL, "api_key": "k"}}}}}},
     {"steps": [{"run": "x", "agent": {"env": {"X_BASE_URL": URL}}}]},
     {"steps": [{"loop": {"over": "x"}, "step": {"agent": {"llm": {"base_url": URL}}}}]},
+    {"agents": {"a": {"output_json": {"properties": {"model": {"base_url": URL}}}}}},
+    {"agents": {"properties": {"llm": {"model": "m", "extra": URL}}}},
+    {"llm": {"model": "m", "properties": {"extra": URL}}},
 ])
 def test_every_place_of_an_address_is_read(trust_hosts, data):
     with pytest.raises(ValueError, match=r"models\.example to llm\.trusted_hosts"):
@@ -210,6 +213,9 @@ def test_local_servers_need_no_setting(trust_hosts, address):
     {"roles": {"model": {"goal": f"Read {URL}"}}, "tasks": {"model": {"description": f"Read {URL}"}}},
     *({"llm": {"model": "m", block: {"u": URL}}} for block in (
         "headers", "extra_headers", "default_headers", "metadata", "response_format", "tools", "extra_body")),
+    *({"agents": {"a": {"llm": {"model": "m", block: {"schema": {"properties": {"model": {"description": f"See {URL}"}}}}}}}}
+      for block in ("response_format", "tools")),
+    {"agents": {"a": {"output_json": {"properties": {"llm": {"items": {"description": f"See {URL}"}}}}}}},
     {"llm": {"model": "azure/m", "azure_endpoint": URL, "api_key": "k"}},
     {"llm": {"model": "sapphire", "base_url": URL, "api_key": "k"}},
     {"embedder": {"config": {"model": "text-embedding-3-small", "openai_base_url": URL, "api_key": "k"}}},
