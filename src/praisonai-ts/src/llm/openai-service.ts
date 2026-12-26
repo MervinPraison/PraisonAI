@@ -1,4 +1,4 @@
-import { buildOpenAIClientOptions, resolveOpenAIApiKey, isOpenAIHost } from './openaiClientOptions';
+import { buildOpenAIClientOptions, getEnv, resolveOpenAIApiKey, isOpenAIHost } from './openaiClientOptions';
 import { Logger } from '../utils/logger';
 import { logErrorOnce } from '../utils/log-once';
 import { setHidden } from '../utils/hidden';
@@ -318,6 +318,12 @@ export class OpenAIService {
         Logger.debug(`OpenAIService initialized with model: ${model}`);
     }
 
+    /** Whether the requests go to OpenAI itself, not to a server that speaks its protocol. */
+    get isOpenAI(): boolean {
+        const address = this.options.baseURL || getEnv('OPENAI_BASE_URL')?.trim();
+        return !address || isOpenAIHost(address);
+    }
+
     // Lazy initialization of client
     private async getClient(): Promise<ChatClient> {
         if (!this.client) {
@@ -398,7 +404,7 @@ export class OpenAIService {
         const client = await this.getClient();
         let format = call.responseFormat;
         let wrapped = false;
-        // Text that is shown as it comes cannot be unwrapped. An agent does not stream a structured answer.
+        // Text that is shown as it comes cannot be unwrapped. An agent does not stream an answer that needs the wrapper.
         if (format?.type === 'json_schema' && !onToken) {
             const root = withObjectRoot(format.json_schema.schema);
             ({ wrapped } = root);
@@ -445,8 +451,9 @@ export class OpenAIService {
     }
 
     /** The answer of a stream, once it is finished; rejects if the stream stops before that. */
-    private async readStream(stream: AsyncIterable<any>, { signal, onToken, onToolCall, onFinish, onUsage }: ChatCall): Promise<LLMResponse> {
+    private async readStream(stream: AsyncIterable<any>, { signal, onToken, onToolCall, onFinish, onUsage, responseFormat }: ChatCall): Promise<LLMResponse> {
         let content = '';
+        let refused = false;
         let finishReason: string | undefined;
         // A server may repeat the usage as it grows: the last one is the call's.
         let usage: unknown;
@@ -454,7 +461,9 @@ export class OpenAIService {
         await readUntilFinished(stream, (chunk) => {
             usage = chunk.usage ?? usage;
             const choice = chunk.choices?.[0];
-            const finished = choice?.finish_reason;
+            refused ||= Boolean(choice?.delta?.refusal);
+            // As in `ask()`: words of refusal are no answer that a schema can check.
+            const finished = choice?.finish_reason && (refused && responseFormat ? 'content_filter' : choice.finish_reason);
             if (finished) {
                 finishReason = finished;
                 this.reportFinish(finished, onFinish);

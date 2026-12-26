@@ -61,6 +61,8 @@ export interface RunStep {
   planned?: boolean;
   /** Not the final answer: an output schema does not apply to it. */
   draft?: boolean;
+  /** The run waits for words that have no place in an answer to a schema. */
+  ownWords?: boolean;
   /** Receives the tool calls and results of the turn. */
   toolRounds: any[];
   /** Receives what the model wrote, of which an output schema keeps only the JSON. */

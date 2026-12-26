@@ -8,6 +8,12 @@ What changed in each release of the `praisonai` npm package.
   together, with every provider. `outputContinuation` of an Agent, or `output_continuation` under
   `execution:` in YAML, says how often: 3 times unless you set a number. When that is not
   enough, or the rest cannot be had, `lastStopReason` is `length_truncated` as before.
+- **A typed answer of an agent with tools costs one request less on OpenAI**, as in Python: the
+  schema goes along with the tools, and the model writes the answer once, as JSON. `text` events
+  of `streamEvents()` have that JSON as a draft; the answer is still `output` of `finish`.
+  Compatible servers, Claude, Gemini and AI SDK models get the schema in a request of its own, as before.
+- A streamed answer in which OpenAI's model refuses, in words, to answer a schema rejects with the
+  code `REFUSED`, as one that is not streamed.
 
 ### Behaviour changes in 1.15.0
 

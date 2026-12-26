@@ -24,7 +24,7 @@ export interface ModelRequest {
   /** Tool definitions as the agent keeps them: `{ type: 'function', function: {...} }`. */
   tools?: any[];
   toolChoice?: LoopToolChoice;
-  /** The answer has to fit this schema. Never sent together with `tools`. */
+  /** The answer has to fit this schema. Together with `tools` only where the port says so. */
   schema?: Record<string, any>;
   temperature?: number;
   signal?: AbortSignal;
@@ -49,6 +49,8 @@ export interface ModelReply {
 
 /** One way to a model. Every request of a run goes through it. */
 export interface ModelPort {
+  /** Whether the model takes tools and a schema in one request. Asked before each: a tool may switch the model. */
+  schemaWithTools?(): boolean;
   ask(request: ModelRequest): Promise<ModelReply>;
 }
 

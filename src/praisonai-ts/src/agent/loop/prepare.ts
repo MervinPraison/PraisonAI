@@ -39,6 +39,8 @@ export interface PreparedTurn {
   functions: Record<string, Function>;
   streaming: boolean;
   outputSchema?: Record<string, any>;
+  /** See `RunStep.ownWords`. */
+  ownWords?: boolean;
   /** What the answer is checked against. */
   answerSchema?: Record<string, any> | TypedOutput;
   /** The provider has checked the answer already. */
@@ -175,6 +177,7 @@ export async function prepareTurn(
     streaming: opts.reasoningSteps !== true && (opts.stream ?? own.streaming),
     // Only the answer of a run of several turns has to fit.
     ...(!runStepOf(options)?.draft && host.schemasOf(opts)),
+    ownWords: runStepOf(options)?.ownWords,
     toolChoice: toolChoiceOf(opts.toolChoice),
     seed: opts.seed,
     promptContent,

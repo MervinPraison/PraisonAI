@@ -1550,6 +1550,7 @@ export class Agent {
   /** The way to this agent's own model, looked up for each request: a tool may add a hook or switch the model. */
   private portToOwnModel(): ModelPort {
     return {
+      schemaWithTools: () => !this._useAISDKBackend && this.llmService.isOpenAI,
       ask: async (request) => (this._useAISDKBackend
         ? providerPort(await this.getBackend(), { checksSchemas: this._backendSource === 'ai-sdk' })
         : servicePort(this.llmService, this.outputSchemaName)).ask(request),
@@ -2458,6 +2459,7 @@ export class Agent {
         tools,
         toolChoice: turn.toolChoice,
         schema: turn.outputSchema,
+        ownWords: turn.ownWords,
         temperature: turn.temperature,
         signal,
         onToken: turn.streaming ? onToken : undefined,

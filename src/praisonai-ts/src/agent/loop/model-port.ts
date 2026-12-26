@@ -5,6 +5,7 @@
  */
 import type { OpenAIService, ResponseFormat } from '../../llm/openai-service';
 import type { GenerateObjectOptions, GenerateTextOptions, LLMProvider, ToolDefinition } from '../../llm/providers/types';
+import { withObjectRoot } from '../../schema/object-root';
 import { isSchemaObject, jsonSchemaOf } from '../../schema/to-json-schema';
 import type { HookedChunk } from '../features/agent-hooks';
 import type { LoopMessage, LoopToolCall, ModelPort, ModelReply, ModelRequest } from './types';
@@ -88,7 +89,7 @@ function draftOf(messages: readonly LoopMessage[]): string | undefined {
 // -------------------------------------------------------------- OpenAI service
 
 /** How Chat Completions is asked for an answer that fits `schema`. */
-export function responseFormat(schema: Record<string, any>, name: string): ResponseFormat {
+export function responseFormat(schema: Record<string, any>, name: string): Extract<ResponseFormat, { type: 'json_schema' }> {
   return { type: 'json_schema', json_schema: { name, schema: jsonSchemaOf(schema) } };
 }
 
@@ -112,8 +113,10 @@ export function servicePort(service: OpenAIService, schemaName = 'response'): Mo
         return { text, finishReason };
       }
       const format = schema && responseFormat(schema, schemaName);
-      const { content, tool_calls: toolCalls, finishReason: reason } = onToken && !schema
-        ? await service.streamChatWithTools(messages, temperature, tools, onToken, toolChoice, undefined, signal)
+      // The pieces of an answer that is no object come with a wrapper around them, which nobody is to see.
+      const show = format && (!tools || withObjectRoot(format.json_schema.schema).wrapped) ? undefined : onToken;
+      const { content, tool_calls: toolCalls, finishReason: reason } = show
+        ? await service.streamChatWithTools(messages, temperature, tools, show, toolChoice, format, signal)
         : await service.generateChat(messages, temperature, tools, toolChoice, format, signal);
       // OpenAI takes the draft along with the schema. A server that has nothing to add to it leaves it as the answer.
       return { text: content || (schema && draftOf(sent)) || '', toolCalls, finishReason: reason };

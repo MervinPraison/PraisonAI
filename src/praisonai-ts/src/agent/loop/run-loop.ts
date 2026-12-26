@@ -4,6 +4,7 @@
  * functions), and what it leaves behind is what it returns, and `messages`.
  */
 import { cancelledOr } from '../../llm/answer-outcome';
+import { jsonIn } from '../../schema/json-in-text';
 import { randomUUID } from '../../utils/uuid';
 import { answerAtLimit, roundToolChoice, wrapUpMessage, type RepeatGuard } from '../features/step-limit';
 import { stopReasonFor } from '../finish-reason';
@@ -12,6 +13,8 @@ import type { LoopMessage, LoopToolCall, ModelPort, ModelReply, ModelRequest } f
 
 export interface LoopInput extends Pick<ModelRequest, 'tools' | 'toolChoice' | 'schema' | 'temperature' | 'signal' | 'onToken'> {
   port: ModelPort;
+  /** The model has to say something in its own words before it answers in `schema`. */
+  ownWords?: boolean;
   /** What the model is asked with. In a run with tools, each reply and each tool result is added to it. */
   messages: LoopMessage[];
   /** Model calls of an earlier attempt at the same run. They count toward `maxRounds`. */
@@ -62,9 +65,11 @@ export async function runLoop(run: LoopInput): Promise<LoopEnd> {
   for (let round = (run.roundsDone ?? 0) + 1; ; round++) {
     // Set when no tool may run any more: this request asks for the answer.
     const wrapUp = tools && wrapUpMessage(round, run.maxRounds, run.repeats);
+    const together = tools && schema && !run.ownWords && port.schemaWithTools?.();
     const request: ModelRequest = tools ? {
       messages: wrapUp ? [...messages, wrapUp] : messages,
       tools,
+      ...(together && { schema }),
       toolChoice: roundToolChoice(run.toolChoice, round, wrapUp),
       onToken,
       wrapUp: Boolean(wrapUp),
@@ -81,8 +86,10 @@ export async function runLoop(run: LoopInput): Promise<LoopEnd> {
       continue;
     }
 
-    // Providers refuse tools and a schema in one request, so the schema gets a request of its own.
-    const answer = tools && schema ? await ask({ messages, schema }) : reply;
+    // Many providers refuse or ignore a schema beside tools, so it gets a request of its own. So does an answer
+    // without any JSON; one that was cut or filtered would only be so again.
+    const answered = !schema || !tools || (together && (/^(length|content_filter)$/.test(reply.finishReason ?? '') || jsonIn(reply.text)));
+    const answer = answered ? reply : await ask({ messages, schema });
     const { text, finishReason, fits, decoded } = answer;
     return wrapUp
       ? { ...answerAtLimit(answer, messages), atLimit: true, finishReason, fits, decoded }
