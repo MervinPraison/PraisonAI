@@ -1,11 +1,8 @@
 """A scheduled job whose model call fails is a failed run, not an answer with the text "None"."""
 
 import asyncio
-import json
-import threading
 import time
 from datetime import datetime, timedelta
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace
 
 import pytest
@@ -25,37 +22,6 @@ class _Policy:
 
     def filter_tools(self, tools):
         return tools
-
-
-@pytest.fixture
-def provider(monkeypatch):
-    """A model provider that rejects every request, first because of the key."""
-
-    class Provider(BaseHTTPRequestHandler):
-        status, code, text = 401, "invalid_api_key", "token expired"
-
-        def do_POST(self):
-            self.rfile.read(int(self.headers["content-length"]))
-            data = json.dumps({"error": {"message": self.text, "code": self.code}}).encode()
-            self.send_response(self.status)
-            self.send_header("retry-after", "7200")
-            self.send_header("content-type", "application/json")
-            self.send_header("content-length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
-
-        def log_message(self, *_):
-            pass
-
-    server = HTTPServer(("127.0.0.1", 0), Provider)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    monkeypatch.setenv("OPENAI_BASE_URL", f"http://127.0.0.1:{server.server_port}/v1")
-    monkeypatch.setenv("OPENAI_API_KEY", "test")
-    for name in ("NO_PROXY", "no_proxy"):
-        monkeypatch.setenv(name, "127.0.0.1")
-    yield Provider
-    server.shutdown()
-    server.server_close()
 
 
 def _run(tmp_path, agent, **fields):
@@ -97,13 +63,22 @@ def test_the_error_of_an_agent_inside_a_wrapper_counts(provider, tmp_path):
 
 
 @pytest.mark.filterwarnings("ignore::FutureWarning")
-def test_a_rejected_key_fails_the_run_of_botos(provider):
+@pytest.mark.parametrize("cut", [False, True])
+def test_a_failed_or_cut_turn_fails_the_run_of_botos(provider, monkeypatch, cut):
+    from praisonaiagents.agent.tool_execution import _active_turn_cancel
     from praisonai_bot.bots.botos import BotOS
 
+    def stopped(*_args, **_kwargs):  # LiteLLM replies with a notice
+        _active_turn_cancel.get()[2]["notice"] = "Task interrupted: timeout"
+        return "Task interrupted: timeout"
+
+    if cut:
+        monkeypatch.setattr(Agent, "_custom_llm_get_response", stopped)
+    agent = Agent(name="a", instructions="x", llm="openai/gpt-4o-mini") if cut else _agent()
     botos = BotOS()
-    botos._bots = {"telegram": SimpleNamespace(get_agent=_agent)}
+    botos._bots = {"telegram": SimpleNamespace(get_agent=lambda: agent)}
     job = ScheduleJob(name="brief", schedule=Schedule(kind="every", every_seconds=3600), message="hi")
-    with pytest.raises(Exception, match="token expired"):
+    with pytest.raises(Exception, match="interrupted: timeout" if cut else "token expired"):
         asyncio.run(botos._execute_schedule_job(job))
 
 
