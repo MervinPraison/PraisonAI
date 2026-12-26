@@ -75,7 +75,7 @@ RESTART_NOTICE = _TurnNotice("🔄 I'm restarting. Please send your message agai
 # Finished background jobs may start this many turns for one message (#8562). All
 # turns that follow from the message share the list of the jobs that started one, so
 # a turn that launches several jobs cannot multiply them.
-_MAX_JOB_TURNS = 10
+_MAX_JOB_TURNS = 5
 _JOB_TURNS: "contextvars.ContextVar[Any]" = contextvars.ContextVar("praisonai_bot_job_turns", default=())
 # The controllers of the turn that launched the job, see ``_launcher_ended()``.
 _JOB_LAUNCHED_BY: "contextvars.ContextVar[Any]" = contextvars.ContextVar("praisonai_bot_job_launched_by", default=())
@@ -2969,6 +2969,11 @@ class BotSessionManager:
                                 partial(self._save_history, user_id, updated_history, **route),
                             ),
                         )
+                        if job_turn and controller and self._was_reset([controller]):
+                            # ``/new`` came while the save ran.
+                            self._clear_session_data(
+                                storage_key, self._persist_key(storage_key)
+                            )
 
                     # Normalise an agent-emitted presentation (if any) into
                     # (text, presentation). Agents/hooks may return a plain str

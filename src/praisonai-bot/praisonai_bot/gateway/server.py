@@ -8680,6 +8680,8 @@ class WebSocketGateway:
             undelivered_template=undelivered_template,
             notifications=getattr(self.config, "notifications", None),
         )
+        # The turns of ``gateway.yaml`` channels act only on chats it knows.
+        self._delivery_router.attest_actions = True
         return self._delivery_router
 
     @property
@@ -13693,6 +13695,10 @@ class WebSocketGateway:
                 logger.info(f"Stopped bot '{name}'")
             except Exception as e:
                 logger.error(f"Error stopping bot '{name}': {e}")
+            # As in ``_restart_channel``: no job starts a turn in this session now.
+            old_session = self._channel_session(bot)
+            if hasattr(old_session, "_delivery_router"):
+                old_session._delivery_router = None
 
         # Clean up supervisor state for all channels
         for name in list(self._channel_bots.keys()):

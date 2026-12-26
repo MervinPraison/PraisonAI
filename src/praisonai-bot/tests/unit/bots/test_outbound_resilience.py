@@ -547,11 +547,14 @@ def test_all_shipped_adapters_use_the_mixin():
 
 
 @pytest.mark.asyncio
-async def test_discord_splits_a_long_message_of_send_message(tmp_path):
+async def test_discord_splits_a_long_message_of_send_message(monkeypatch, tmp_path):
     """Discord refuses more than 2,000 characters, also for a reply no user message started."""
     from types import SimpleNamespace
 
     from praisonai_bot.bots.discord import DiscordBot
+    from praisonai_bot.gateway import pairing
+
+    monkeypatch.setattr(pairing, "_DEFAULT_STORE_DIR", str(tmp_path / "pairing"))
 
     sent = []
 

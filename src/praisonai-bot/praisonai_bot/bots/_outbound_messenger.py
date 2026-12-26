@@ -295,6 +295,27 @@ class BotOutboundMessenger:
             logger.warning("BotOutboundMessenger: attestation check failed: %s", e)
             return False
 
+    def _unattested(self, target: str) -> bool:
+        """Whether an action on ``target`` must be refused as an unknown chat.
+
+        On a router with ``attest_actions`` the native actions (react, thread,
+        edit, delete) follow the destination rule of :meth:`send`. A target that
+        does not resolve is left to the router.
+        """
+        if getattr(self._router, "attest_actions", False) is not True:
+            return False
+        try:
+            platform, channel_id, _thread_id = self._router.resolve(target, self._origin)
+        except ValueError:
+            return False
+        if self._is_attested(platform, channel_id):
+            return False
+        logger.warning(
+            "BotOutboundMessenger: refusing an action on unattested destination %s:%s",
+            platform, channel_id,
+        )
+        return True
+
     async def _deliver_media(
         self,
         target: str,
@@ -385,6 +406,10 @@ class BotOutboundMessenger:
             return ReactionResult(
                 status="failed", target=target, detail=self._STALE_DETAIL
             )
+        if self._unattested(target):
+            return ReactionResult(
+                status="failed", target=target, detail="destination not attested"
+            )
         resolved_message_id = message_id
         if not resolved_message_id and target == "origin" and self._origin is not None:
             resolved_message_id = self._origin.message_id or ""
@@ -430,6 +455,10 @@ class BotOutboundMessenger:
             return ThreadResult(
                 status="failed", target=target, detail=self._STALE_DETAIL
             )
+        if self._unattested(target):
+            return ThreadResult(
+                status="failed", target=target, detail="destination not attested"
+            )
         status, resolved, thread_id = await self._router.create_thread(
             target,
             name,
@@ -466,6 +495,10 @@ class BotOutboundMessenger:
             return MessageActionResult(
                 status="failed", target=target, detail=self._STALE_DETAIL
             )
+        if self._unattested(target):
+            return MessageActionResult(
+                status="failed", target=target, detail="destination not attested"
+            )
         status, resolved = await self._router.edit(
             target, message_id, text, self._origin
         )
@@ -490,6 +523,10 @@ class BotOutboundMessenger:
         if self._is_stale():
             return MessageActionResult(
                 status="failed", target=target, detail=self._STALE_DETAIL
+            )
+        if self._unattested(target):
+            return MessageActionResult(
+                status="failed", target=target, detail="destination not attested"
             )
         status, resolved = await self._router.delete(
             target, message_id, self._origin

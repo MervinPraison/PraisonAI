@@ -292,6 +292,24 @@ def test_a_reset_during_the_turn_is_not_undone():
     assert asyncio.run(run()) == ({}, [("123", "ok", "9")])
 
 
+def test_a_reset_while_the_save_runs_is_not_undone():
+    async def run():
+        manager, _ = _session()
+        messenger = await _launch(manager, _Agent())
+        save = manager._save_history
+
+        def reset_then_save(user_id, history, **route):
+            manager.reset(user_id, **route)  # /new, between the check and the write
+            save(user_id, history, **route)
+
+        manager._save_history = reset_then_save
+        assert await messenger.continue_turn("job done", **JOB) is True
+        await _settle(manager)
+        return manager._histories
+
+    assert asyncio.run(run()) == {}
+
+
 def _restart(manager):
     manager._delivery_router = None  # as the gateway does when it stops a channel
 
@@ -493,8 +511,8 @@ def test_the_chain_limit():
         return bot.sent
 
     sent = asyncio.run(run())
-    assert accepted == ([True] * 10 + [False]) * 2
-    assert len(sent) == 20
+    assert accepted == ([True] * 5 + [False]) * 2
+    assert len(sent) == 10
 
 
 def test_turns_that_launch_several_jobs_share_the_limit():
@@ -518,8 +536,8 @@ def test_turns_that_launch_several_jobs_share_the_limit():
         return agent
 
     agent = asyncio.run(run())
-    assert accepted.count(True) == 20
-    assert len(agent.prompts) == 22
+    assert accepted.count(True) == 10
+    assert len(agent.prompts) == 12
 
 
 def test_a_route_staged_for_another_message_is_left_alone():

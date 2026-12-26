@@ -103,6 +103,44 @@ def test_a_job_from_before_a_restart_starts_no_turn():
     assert asyncio.run(run()) is False
 
 
+def test_a_channel_turn_acts_only_on_known_chats():
+    async def run():
+        gateway, agent = _gateway(), _Agent()
+        bot = await _start(gateway, "start_channels", "telegram", "telegram")
+        session = gateway._channel_session(bot)
+        with patch.object(type(bot), "send_message", new_callable=AsyncMock):
+            await session.chat(agent, "u1", "hi", chat_id="123")
+        messenger = agent.messengers[0]
+        refused = [
+            await messenger.react("telegram:999", "x", message_id="1"),
+            await messenger.create_thread("telegram:999", "t"),
+            await messenger.edit("telegram:999", "1", "new"),
+            await messenger.delete("telegram:999", "1"),
+        ]
+        own = await messenger.create_thread("telegram:123", "t")
+        return [result.detail for result in refused], own.detail
+
+    refused, own = asyncio.run(run())
+    assert refused == ["destination not attested"] * 4
+    assert own != "destination not attested"
+
+
+def test_a_job_from_before_a_full_stop_starts_no_turn():
+    """A full reload stops every channel and builds new sessions."""
+    async def run():
+        gateway, agent = _gateway(), _Agent()
+        bot = await _start(gateway, "start_channels", "telegram", "telegram")
+        old = gateway._channel_session(bot)
+        with patch.object(type(bot), "send_message", new_callable=AsyncMock):
+            await old.chat(agent, "u1", "hi", chat_id="123")
+        gateway._channel_tasks.clear()
+        with patch.object(type(bot), "stop", new_callable=AsyncMock):
+            await gateway.stop_channels(drain_timeout=0)
+        return await agent.messengers[0].continue_turn("job done", job_id="j1", fallback="raw")
+
+    assert asyncio.run(run()) is False
+
+
 @pytest.mark.parametrize("router", [None, RuntimeError("bad notifications")])
 def test_a_channel_starts_without_a_router(router):
     from praisonai_bot.gateway.server import WebSocketGateway
