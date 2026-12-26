@@ -594,8 +594,18 @@
               "type": "string"
             },
             {
+              "type": "integer"
+            },
+            {
               "items": {
-                "type": "string"
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  }
+                ]
               },
               "type": "array"
             },

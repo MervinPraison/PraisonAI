@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import secrets
 import time
 import uuid
@@ -79,11 +78,7 @@ class HTTPApproval(DurableApprovalMixin):
         self._host = host
         self._port = port
         self._timeout = timeout
-        if allowed_approvers is None:
-            _env = os.environ.get("HTTP_APPROVERS", "").strip()
-            if _env:
-                allowed_approvers = [a.strip() for a in _env.split(",") if a.strip()]
-        self._allowed_approvers = normalize_approvers(allowed_approvers)
+        self._allowed_approvers = normalize_approvers(allowed_approvers, "HTTP_APPROVERS")
         self._pending: Dict[str, Optional[Dict[str, Any]]] = {}
         self._server_started = False
         self._runner: Optional[Any] = None
@@ -103,10 +98,10 @@ class HTTPApproval(DurableApprovalMixin):
         from aiohttp import web
         from praisonaiagents.agent.launch_security import require_bind_token
 
-        # The per-approval token exists only with an allowlist; without one any
-        # visitor may decide, so only a loopback bind is allowed.
+        # The per-approval token exists only with an allowlist; without a list that
+        # names somebody, only a loopback bind is allowed.
         require_bind_token(
-            self._host, "per-approval" if self._allowed_approvers is not None else None,
+            self._host, "per-approval" if self._allowed_approvers else None,
             server="HTTPApproval", hint="Pass allowed_approvers=[...] (or HTTP_APPROVERS)",
         )
         app = web.Application()

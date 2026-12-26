@@ -11,6 +11,7 @@ This is an internal module — end users import the concrete classes.
 from __future__ import annotations
 
 import logging
+import os
 import re
 import time
 from dataclasses import replace
@@ -45,19 +46,32 @@ def classify_keyword(text: str) -> str | None:
 
 def normalize_approvers(
     allowed_approvers: Optional[Union[Iterable[str], str]],
+    env_key: str = "",
 ) -> Optional[Set[str]]:
     """Normalise an allowed-approver allowlist to a ``set`` of ``str`` IDs.
 
-    Returns ``None`` when *allowed_approvers* is ``None`` (no restriction —
-    legacy behaviour). Otherwise returns a set of stringified IDs so
-    cross-platform user IDs (int Telegram ids, str Slack/Discord ids) compare
-    consistently.
+    Without *allowed_approvers* the environment variable *env_key* is read.
+    Returns ``None`` when neither is set (no restriction — legacy behaviour).
+    Otherwise returns a set of stringified IDs so cross-platform user IDs (int
+    Telegram ids, str Slack/Discord ids) compare consistently. A list that is
+    set but names nobody, as from an unset ``${VAR}``, gives an empty set:
+    every approval is refused.
     """
+    if allowed_approvers is None and env_key:
+        allowed_approvers = os.environ.get(env_key)
     if allowed_approvers is None:
         return None
     if isinstance(allowed_approvers, str):
         allowed_approvers = allowed_approvers.split(",")
-    return {str(a).strip() for a in allowed_approvers if str(a).strip()}
+    ids = {str(a).strip() for a in allowed_approvers}
+    ids = {i for i in ids if i and not i.startswith("${")}
+    if not ids:
+        logger.warning(
+            "The list of approvers is set but names nobody (is an environment variable "
+            "unset?), so every approval is refused. List user ids in allowed_approvers%s.",
+            f" or {env_key}" if env_key else "",
+        )
+    return ids
 
 
 def is_authorized_actor(

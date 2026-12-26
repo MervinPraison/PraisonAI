@@ -632,7 +632,7 @@ class ChannelConfigSchema(BaseModel):
     # approval unless the operator acknowledges the exposure here.
     auto_approve_shell_acknowledge_exposed: bool = False
     approval_channel: Optional[str] = None
-    approval_users: Optional[Union[str, List[str]]] = None
+    approval_users: _IdList = None
     # channel (default) | gateway | http | webhook
     approval_mode: Optional[str] = None
     approval_webhook_url: Optional[str] = None
@@ -689,7 +689,7 @@ class ChannelConfigSchema(BaseModel):
             return [item.strip() for item in v.split(",") if item.strip()]
         return v
 
-    @field_validator("admin_users", "user_allowed_commands", mode="before")
+    @field_validator("admin_users", "user_allowed_commands", "approval_users", mode="before")
     @classmethod
     def join_list(cls, v):
         """Accept a YAML list or an unquoted number, not just a comma string."""

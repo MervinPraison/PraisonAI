@@ -218,18 +218,18 @@ def test_pairing_request_goes_to_the_bare_owner_id():
     assert adapter.send_approval_dm.await_args.kwargs["owner_user_id"] == "987654"
 
 
-@pytest.mark.parametrize("platform", ["telegram", "slack"])
-def test_shell_approval_goes_to_the_bare_owner_id(platform, monkeypatch):
+@pytest.mark.parametrize("platform, owner", [("telegram", "7"), ("slack", "U7")])
+def test_shell_approval_goes_to_the_bare_owner_id(platform, owner, monkeypatch):
     from praisonai_bot.bots._defaults import _wire_shell_approval_backend
 
     for name in ("SLACK_APPROVAL_CHANNEL", "TELEGRAM_CHAT_ID"):
         monkeypatch.delenv(name, raising=False)
     agent = SimpleNamespace()
     _wire_shell_approval_backend(
-        agent, channel_type=platform, config=BotConfig(token="t", owner_user_id=f"{platform}:U7"),
-        ch_cfg={}, allowed_approvers=["U7"])
+        agent, channel_type=platform, config=BotConfig(token="t", owner_user_id=f"{platform}:{owner}"),
+        ch_cfg={})
     backend = agent._approval_backend
-    assert (backend._target if platform == "telegram" else backend._channel) == "U7"
+    assert (backend._target if platform == "telegram" else backend._channel) == owner
 
 
 def test_owner_with_a_prefix_is_one_identity_across_channels():

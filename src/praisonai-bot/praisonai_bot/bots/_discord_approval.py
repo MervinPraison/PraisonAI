@@ -91,11 +91,7 @@ class DiscordApproval(DurableApprovalMixin):
         self._channel_id = channel_id or os.environ.get("DISCORD_CHANNEL_ID", "")
         self._timeout = timeout
         self._poll_interval = poll_interval
-        if allowed_approvers is None:
-            _env = os.environ.get("DISCORD_APPROVERS", "").strip()
-            if _env:
-                allowed_approvers = [a.strip() for a in _env.split(",") if a.strip()]
-        self._allowed_approvers = normalize_approvers(allowed_approvers)
+        self._allowed_approvers = normalize_approvers(allowed_approvers, "DISCORD_APPROVERS")
         # Optional: set PRAISONAI_DISCORD_SSL_VERIFY=false to skip SSL verify
         # (e.g. corporate proxy / CA issues)
         _v = os.environ.get("PRAISONAI_DISCORD_SSL_VERIFY", "true").lower()
