@@ -810,7 +810,7 @@ else:
                 "status": "completed" if conclusion else "in_progress", "conclusion": conclusion,
                 "actor": {"login": actor}, "created_at": created.strftime("%Y-%m-%dT%H:%M:%SZ")}
 
-    def started(self, pulls, runs=(), authors=None, starts=100, **env):
+    def started(self, pulls, runs=(), authors=None, starts=100, total=0, **env):
         """Return the pull requests started. `starts` replaces the limit per timer run."""
         authors = authors or {n: f"closed{n}" for n in range(900, 1000)}
         with tempfile.TemporaryDirectory() as folder:
@@ -826,7 +826,7 @@ else:
             subprocess.run([sys.executable, str(script)], check=True, capture_output=True, env={
                 "GETS": str(gets), "AUTHORS": json.dumps(authors), "PATH": f"{folder}{os.pathsep}{os.environ['PATH']}", "POSTS": str(posts),
                 "GITHUB_REPOSITORY": "MervinPraison/PraisonAI", "PULLS": json.dumps(pulls),
-                "RUNS": json.dumps({"workflow_runs": list(runs)}), **env})
+                "RUNS": json.dumps({"total_count": total, "workflow_runs": list(runs)}), **env})
             self.gets = gets.read_text().splitlines()
             self.posts = [json.loads(line) for line in posts.read_text().splitlines()]
         return [int(fields["inputs[number]"]) for _, fields in self.posts]
@@ -854,17 +854,20 @@ else:
 
     def test_each_commit_is_reviewed_once_and_a_failure_is_retried_once(self):
         old = "a" * 40
-        self.assertEqual(self.started([self.pull(1)], [self.run_record(1)]), [])
         self.assertEqual(self.started([self.pull(1)], [self.run_record(1, old)]), [1])
         self.assertEqual(self.started([self.pull(1)], [self.run_record(1, old, None)]), [])
         self.assertEqual(self.started([self.pull(1)], [self.run_record(1, conclusion="failure")]), [1])
         self.assertEqual(self.started([self.pull(1)], [self.run_record(1, conclusion="failure")] * 2), [])
-        # A review older than the run history, or started by hand, uses no slot.
+        # Only a posted review counts: a run that was skipped is green as well.
         def review(sha, login="github-actions[bot]", body="<!-- claude-owner-review:1:x -->"):
             return json.dumps([{"id": 1, "user": {"login": login}, "commit_id": sha, "body": body}])
 
         now = format(1, "040x")
         self.assertEqual(self.started([self.pull(1)], REVIEWS=review(now)), [])
+        self.assertEqual(self.started([self.pull(1)], [self.run_record(1)], REVIEWS=review(now)), [])
+        self.assertEqual(self.started([self.pull(1)], [self.run_record(1)]), [1])
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.started([self.pull(1)], total=1000)
         for other in (review(old), review(now, login="outsider"), review(now, body="Another bot")):
             self.assertEqual(self.started([self.pull(1)], REVIEWS=other), [1])
         # A maintainer's unfinished review is left alone, a finished one is no attempt.

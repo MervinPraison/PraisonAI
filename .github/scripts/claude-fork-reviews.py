@@ -14,7 +14,7 @@ import subprocess
 
 REPO = os.environ["GITHUB_REPOSITORY"]
 HISTORY_DAYS = 14
-MAX_ATTEMPTS = 2  # A failed review of one commit is retried once.
+MAX_ATTEMPTS = 2  # A commit without a posted review is tried once more.
 MAX_STARTS = 5  # Per timer run, so that a backlog does not hold up other jobs.
 BOT = "github-actions[bot]"
 # The run-name of claude.yml. The commit is only named in runs of this timer.
@@ -34,7 +34,7 @@ def gh_lines(path, jq):
 
 
 def has_review(number, sha):
-    """Ask GitHub about a review that is older than the run history or was started by hand."""
+    """Ask GitHub for a posted review. A skipped run is green too, so runs are no proof."""
     return bool(gh_lines(
         f"repos/{REPO}/pulls/{number}/reviews?per_page=100",
         f".[] | select(.user.login == \"{BOT}\" and .commit_id == \"{sha}\""
@@ -56,10 +56,12 @@ def main():
     runs = gh_lines(
         f"repos/{REPO}/actions/workflows/claude.yml/runs"
         f"?event=workflow_dispatch&created=%3E%3D{since}&per_page=100",
-        ".workflow_runs[] | {title: .display_title, actor: .actor.login, status, conclusion,"
+        # GitHub returns at most 1,000 filtered runs, and the limits need them all.
+        "if .total_count >= 1000 then error(\"Incomplete run history\") else . end"
+        " | .workflow_runs[] | {title: .display_title, actor: .actor.login, status, conclusion,"
         " created: .created_at}")
 
-    attempts, reviewed, busy, used_today = Counter(), set(), set(), Counter()
+    attempts, busy, used_today = Counter(), set(), Counter()
     for run in runs:
         match = TITLE.fullmatch(run["title"])
         if not match:
@@ -72,8 +74,6 @@ def main():
         if run["actor"] != BOT or not sha:
             continue
         attempts[number, sha] += 1
-        if run["conclusion"] == "success":
-            reviewed.add((number, sha))
         if run["created"].startswith(today):
             used_today[number] += 1
 
@@ -90,7 +90,7 @@ def main():
     for pull in sorted(pulls, key=lambda pull: (used_today[pull["number"]], pull["number"])):
         number, sha, author = pull["number"], pull["sha"], pull["author"]
         key = number, sha
-        if number in busy or key in reviewed or attempts[key] >= MAX_ATTEMPTS:
+        if number in busy or attempts[key] >= MAX_ATTEMPTS:
             continue
         if total >= max_daily:
             print(f"Daily limit of {max_daily} fork reviews reached. The rest waits.")
