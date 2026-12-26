@@ -90,18 +90,29 @@ export class PostgresDbAdapter extends SqlServerAdapter {
     });
     // A connection that breaks while idle is replaced by the next query; without a listener it ends the process.
     pool.on('error', () => undefined);
-    const query = (sql: string, params: SqlValue[] = []) => {
+    const running = new Set<Promise<any>>();
+    const query = (sql: string, params: SqlValue[] = []): Promise<any> => {
       let position = 0;
-      return pool.query(
+      const result: Promise<any> = pool.query(
         sql.replace(/\?/g, () => `$${++position}`),
         // Postgres has no text with a NUL in it, and refuses the whole row.
         params.map((value) => (typeof value === 'string' ? value.replace(/\0/g, '') : value)),
-      );
+      ).finally(() => { running.delete(result); });
+      running.add(result);
+      return result;
     };
     return {
       all: async (sql, params) => (await query(sql, params)).rows,
       run: query,
-      close: () => pool.end(),
+      close: async () => {
+        // A pool that ends forgets the queries that wait for a connection: their promises never settle.
+        do {
+          await Promise.allSettled(running);
+          // What was called before may only now send its first, or its next, statement.
+          await new Promise((resolve) => setTimeout(resolve));
+        } while (running.size > 0);
+        await pool.end();
+      },
     };
   }
 }
