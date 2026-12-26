@@ -495,6 +495,7 @@ export class Agent {
   private maxIterations: number;
   private maxExecutionTime?: number;
   private maxToolCallsPerTurn: number;
+  private outputContinuation: boolean | number;
   /** Counts every model call's usage; capped by `maxBudget`/`onBudgetExceeded`. */
   private _budget!: AgentBudget;
   /**
@@ -755,6 +756,7 @@ export class Agent {
     this.maxIterations = config.maxIterations ?? 20;
     this.maxExecutionTime = resolveTimeLimit(config.maxExecutionTime);
     this.maxToolCallsPerTurn = config.maxToolCallsPerTurn ?? 10;
+    this.outputContinuation = config.outputContinuation ?? true;
     this._budget = resolveBudget(this.name, config.maxBudget, config.onBudgetExceeded ?? 'stop');
     this.dbAdapter = config.db;
     // JavaScript may pass a number, and 0 is one.
@@ -2465,6 +2467,7 @@ export class Agent {
         replies: turn.replies,
         runTools: (calls) => this.processToolCalls(calls, signal, onEvent, turn),
         afterRound: fitContext,
+        rest: async (...cut) => (await import('./loop/continuation')).withRest(this, this.outputContinuation, ...cut),
       });
       turn.answerFits = end.fits;
       turn.answerDecoded = end.decoded;

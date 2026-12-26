@@ -16,7 +16,8 @@ export async function untilAnswered<A extends Agent, T>(
   return models?.length ? runWithFallback(agent, models, retrying, mayRepeat) : retrying(agent);
 }
 
-async function withRetry<T>(agent: Agent, run: () => Promise<T>, mayRepeat: () => boolean, signal?: AbortSignal): Promise<T> {
+/** `run`, again after each passing failure as the agent's `retry` says, while `mayRepeat`. */
+export async function withRetry<T>(agent: Agent, run: () => Promise<T>, mayRepeat: () => boolean, signal?: AbortSignal): Promise<T> {
   const config = agent['retryConfig'];
   if (!config) return run();
   for (let attempt = 0; ;) {

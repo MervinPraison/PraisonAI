@@ -107,6 +107,11 @@ export interface AgentOptions {
   /** Tool calls that run in one round. The model is told that the others did not run. Default: 10. */
   maxToolCallsPerTurn?: number;
   /**
+   * An answer that the output token limit cut off is asked for further, and the parts are put together: `true` (at most 3
+   * more requests, each with its own limit), `false`, or how many. Not for an answer that has to fit a schema. Default: `true`.
+   */
+  outputContinuation?: boolean | number;
+  /**
    * Seconds one run may take, with its model calls, retries, tools and handoffs. Then it throws a `ModelAnswerError`
    * with the code `TIME_LIMIT`, and `lastStopReason` is `'timeout'`. Default, and for `0`: no limit.
    */

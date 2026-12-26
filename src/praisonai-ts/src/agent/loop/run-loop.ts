@@ -23,6 +23,8 @@ export interface LoopInput extends Pick<ModelRequest, 'tools' | 'toolChoice' | '
   runTools(calls: LoopToolCall[]): Promise<LoopMessage[]>;
   /** Before the model is asked again: make `messages` fit. */
   afterRound?(): unknown;
+  /** Gets the rest of a reply that the output token limit cut off, and puts them together. */
+  rest?(cut: ModelReply, request: ModelRequest, ask: (request: ModelRequest) => Promise<ModelReply>): Promise<ModelReply>;
   /** Given when somebody wants to know every reply, not only the last one. Added to as they arrive. */
   replies?: ModelReply[];
 }
@@ -60,13 +62,16 @@ export async function runLoop(run: LoopInput): Promise<LoopEnd> {
   for (let round = (run.roundsDone ?? 0) + 1; ; round++) {
     // Set when no tool may run any more: this request asks for the answer.
     const wrapUp = tools && wrapUpMessage(round, run.maxRounds, run.repeats);
-    const reply = await ask(tools ? {
+    const request: ModelRequest = tools ? {
       messages: wrapUp ? [...messages, wrapUp] : messages,
       tools,
       toolChoice: roundToolChoice(run.toolChoice, round, wrapUp),
       onToken,
       wrapUp: Boolean(wrapUp),
-    } : { messages, schema, onToken });
+    } : { messages, schema, onToken };
+    let reply = await ask(request);
+    // Two parts of a structured answer are seldom JSON.
+    if (run.rest && reply.finishReason === 'length' && !schema) reply = await run.rest(reply, request, ask);
 
     const calls = tools && !wrapUp && reply.toolCalls?.length ? reply.toolCalls : undefined;
     if (tools) messages.push({ role: 'assistant', content: reply.text, tool_calls: calls });
