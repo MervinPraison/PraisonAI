@@ -365,6 +365,16 @@ describe('inside', () => {
   });
 });
 
+it('a variable that a step changed in place is what it was when the same flow goes on', async () => {
+  const notes: string[] = [];
+  const add = step('add', (_input, context) => { context.get('notes').push('one'); return 'added'; });
+  const flow = flowOf([add, pause({ name: 'check' }), step('send', (_input, context) => context.get('notes'))], true, { variables: { notes } });
+  expect((await flow.run('x')).context.metadata.notes).toEqual(['one']);
+  expect((await flow.answer('yes', 'x')).output).toEqual(['one']);
+  expect(took()).toEqual(['add', 'send']);
+  expect(notes).toEqual([]);
+});
+
 it('an agent knows after the pause what it said before it', async () => {
   const asked: string[][] = [];
   const steps = () => {

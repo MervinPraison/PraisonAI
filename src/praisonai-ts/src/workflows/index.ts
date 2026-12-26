@@ -469,7 +469,10 @@ export interface AgentFlowConfig {
    * keeps it in memory, for this flow. For more than 128 steps, or several flows, give
    * `new InMemoryStepCache(size)`; to go on after a crash or a new start of the program,
    * `new FileStepCache('run.json')`; for a cache of your own, an object with `get()` and
-   * `set()` (Python: `cache`). A flow with a `pause()` needs one. Default: off.
+   * `set()` (Python: `cache`). Default: off.
+   *
+   * A flow with a `pause()` needs one. It also holds the answers: what a full `InMemoryStepCache`
+   * has dropped is done and asked again.
    *
    * A step is the same when its place in the flow, its name and what it does are the same
    * (the text of a function; the role, goal, instructions, model, tool names, `sessionId`
@@ -887,7 +890,9 @@ export class AgentFlow<TInput = any, TOutput = any> {
     if (!this.mayPause) throw new Error(`Flow ${this.name} has no pause() to answer.`);
     const [{ Pauses }, { InMemoryStepCache }] = await Promise.all([import('./pause'), import('./step-cache')]);
     if (this.cache === true) this.cache = new InMemoryStepCache();
-    return Pauses.open(this.name, this.cache, context, answer);
+    const pauses = await Pauses.open(this.name, this.cache, context, answer);
+    if (holds(this.steps, [Pause])) pauses.keepVariables(context);
+    return pauses;
   }
 
   private async runEach(

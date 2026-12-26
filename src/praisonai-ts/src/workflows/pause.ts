@@ -49,6 +49,20 @@ export class Pauses {
     return pauses;
   }
 
+  /**
+   * Give the steps copies of the lists and objects in the variables. A step may change one in place, and the next
+   * run in this program has to start with the same, or the flow would wait for its answer in vain.
+   */
+  keepVariables({ metadata }: WorkflowContext): void {
+    for (const [name, value] of Object.entries(metadata)) {
+      try {
+        metadata[name] = plain(value, name);
+      } catch {
+        // No plain data, such as a client: used as it is.
+      }
+    }
+  }
+
   private async waitsFor({ pauseId }: PauseAnswer): Promise<FlowPause> {
     const waiting = await this.waiting();
     if (!waiting) {
@@ -125,7 +139,7 @@ export class Pauses {
     if (this.answer && !this.taken) {
       throw this.refused ?? Object.assign(new Error(
         `The answer was not used: flow ${this.flow} no longer comes to the pause "${this.asked?.step}" as it was asked, `
-        + 'because something before it changed or failed. Call run() to see where the flow is now.',
+        + 'because something before it changed or failed, or is not in the cache. Call run() to see where the flow is now.',
       ), { cause: failure });
     }
     if (paused && (await this.waiting())?.id !== paused.id) await this.store.set(this.key, { output: { ...paused }, variables: {} });
