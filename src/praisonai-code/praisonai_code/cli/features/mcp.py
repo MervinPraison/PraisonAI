@@ -28,9 +28,9 @@ ALLOWED_MCP_COMMANDS = {
 
 # Per-executable argument flags that enable arbitrary inline code execution
 # and must be rejected to prevent command-injection via MCP command strings.
-# For python and node only the arguments up to the program (a script, "--", or
-# python's "-m") are examined: later ones belong to the server. For deno, bun
-# and "node inspect", which take a subcommand, all arguments are examined.
+# For python and node only the arguments up to the program (a script or python's
+# "-m") are examined: later ones belong to the server. For deno, bun and
+# "node inspect", which take a subcommand, all arguments are examined.
 _INLINE_EXEC_ARGS = {
     "python":  {"-c", "--command"},
     "python3": {"-c", "--command"},
@@ -56,7 +56,11 @@ def _inline_code_option(program: str, args: List[str]) -> Optional[str]:
         if arg in forbidden:
             return arg
         if options_end:
-            if arg == "--" or (is_python and arg == "-m"):
+            if arg == "--":
+                # The program comes next; an option there is still examined.
+                previous = ""
+                continue
+            if is_python and arg == "-m":
                 # Python's -W and -X take the next argument, whatever it is.
                 if not (previous.startswith("-") and previous.endswith(("W", "X"))):
                     return None

@@ -158,6 +158,9 @@ def mcp_handler():
         # "inspect" is a subcommand of node, not the program.
         "node inspect -e 1",
         "node -- inspect -e 1",
+        # An option right after "--" is not a program.
+        "python -- -c 'print(1)'",
+        "node -- -r dotenv -e 1",
         # Unclear whether server.js is the value of the option before it.
         "node --enable-source-maps server.js -p 3000",
     ],
