@@ -824,7 +824,8 @@
     "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\"",
     "prebuild": "npm run clean",
     "check:webview": "node scripts/webview-gate.mjs",
-    "check:examples": "tsc -p tsconfig.examples.json"
+    "check:examples": "tsc -p tsconfig.examples.json",
+    "check:docs": "node scripts/check-doc-samples.mjs ."
   },
   "keywords": [
     "ai",
