@@ -497,6 +497,10 @@ class UIMessageChunks {
         if (typeof event.text !== 'string') break;
         this.held = '';
         return this.begin();
+      case 'partial':
+        if (!('partial' in event)) break;
+        // Not checked yet: the answer comes with `finish`.
+        return this.begin();
       case 'tool_call':
         return [
           ...this.begin(), ...this.release(), ...this.nextStep(), ...this.closeText(),

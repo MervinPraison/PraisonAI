@@ -62,7 +62,7 @@ export type {
   TeamEvent, TeamEventSource, TeamResult, TeamTaskResult, TeamRunError, TaskCallback, TaskGuardrail, TaskOnError,
 } from './agent';
 export type { Schema, Infer, JsonSchema } from './tools/infer';
-export type { AgentAnswerEvent, AgentAnswerOptions } from './agent/loop/typed-output';
+export type { AgentAnswerEvent, AgentAnswerOptions, PartialAnswer } from './agent/loop/typed-output';
 export type { AgentRunOptions, WithOutcome } from './agent/options';
 export type { EndedRun } from './agent/run-outcome';
 export type { RunStep, RunToolCall } from './agent/loop/types';

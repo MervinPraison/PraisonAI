@@ -14,7 +14,7 @@ const OPTIONS = Object.keys({
   cache: 1, cacheTTL: 1, context: 1, db: 1, durable: 1, fetch: 1, goal: 1, guardrails: 1, handoffs: 1, historyLimit: 1, hooks: 1,
   instructions: 1, journalPath: 1, knowledge: 1, learn: 1, llm: 1, markdown: 1, maxBudget: 1, maxExecutionTime: 1, maxGuardrailRetries: 1,
   maxIterations: 1, maxToolCallsPerTurn: 1, memory: 1, messageSteering: 1, model: 1, name: 1, onBudgetExceeded: 1,
-  output: 1, outputSchema: 1, outputSchemaName: 1, planning: 1, pretty: 1, reasoningEffort: 1, reflection: 1, retry: 1,
+  output: 1, outputContinuation: 1, outputSchema: 1, outputSchemaName: 1, planning: 1, pretty: 1, reasoningEffort: 1, reflection: 1, retry: 1,
   role: 1, rules: 1, runId: 1, runOn: 1, runtime: 1, sandbox: 1, selfImprove: 1, sessionId: 1, signal: 1, skills: 1,
   stream: 1, telemetry: 1, templates: 1, toolConfig: 1, toolFunctions: 1, toolSearch: 1, tools: 1, toolsRunOn: 1,
   toolsets: 1, verbose: 1, web: 1,

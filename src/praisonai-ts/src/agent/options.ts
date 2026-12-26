@@ -93,7 +93,8 @@ export interface AgentOptions {
   auth?: string;
   /**
    * Try again after rate limits, server errors and lost connections, with growing pauses: `true` (3 times, starting at
-   * 5 seconds) or settings. Default: the model client tries three times, quickly.
+   * 5 seconds) or settings. An answer that broke off is asked for again unless a part of it was shown.
+   * Default: the model client tries three times, quickly.
    */
   retry?: boolean | AgentRetryConfig;
 
@@ -106,6 +107,11 @@ export interface AgentOptions {
   maxIterations?: number;
   /** Tool calls that run in one round. The model is told that the others did not run. Default: 10. */
   maxToolCallsPerTurn?: number;
+  /**
+   * An answer that the output token limit cut off is asked for further, and the parts are put together: `true` (at most 3
+   * more requests, each with its own limit), `false`, or how many. Not for an answer that has to fit a schema. Default: `true`.
+   */
+  outputContinuation?: boolean | number;
   /**
    * Seconds one run may take, with its model calls, retries, tools and handoffs. Then it throws a `ModelAnswerError`
    * with the code `TIME_LIMIT`, and `lastStopReason` is `'timeout'`. Default, and for `0`: no limit.
@@ -139,8 +145,10 @@ export interface AgentOptions {
   historyLimit?: number;
   /**
    * Write each step of a run to a file before it is acted on, so that `resumeRunId` can go on with it after a crash.
-   * The file holds the prompt, the tool arguments and the tool results. `agent.lastDurableRunId` is the id of the latest
-   * run. Needs Node.js. Default: `false`.
+   * The file holds the prompt, the tool arguments and the tool results as they are, also keys and passwords, until
+   * `new RunJournal().deleteEndedRuns()` removes them. `agent.lastDurableRunId` is the id of the latest run. Give the agent
+   * a `name`, by which a new process knows its runs. With `planning` or iterative `autonomy` each step is a run of its own,
+   * and `resumeRunId` does not work. Needs Node.js. Default: `false`.
    */
   durable?: boolean;
   /** The file of `durable`, which {@link RunJournal} reads. Default: `~/.praisonai/runs/journal.db`. */
@@ -168,7 +176,8 @@ export interface AgentOptions {
   cacheTTL?: number;
   /**
    * Learn from conversations: `true` or `'agentic'` stores what was learned, `'propose'` queues it for your review; or
-   * settings, which need a `mode`. Kept under the agent's `name`. Default: off.
+   * settings, which need a `mode`. Kept under the agent's `name`, for each `userId` of `memory` on its own;
+   * `scope: 'shared'` shares it between the users, and all of a `storePath` or database. Default: off.
    */
   learn?: boolean | 'agentic' | 'propose' | (string & {}) | Record<string, unknown>;
 
@@ -349,14 +358,17 @@ export interface RunOptions {
   /**
    * Go on with a `durable` run that was cut off, for example by a crash, instead of starting a new one. The prompt has to
    * be the one of that run. A tool that had finished does not run again. One that was at work runs again only when it is
-   * a `tool({ restartSafe: true })`, or says nothing and its name says that it only reads (`get_…`, `read_…`, `list_…`);
-   * else the model is told that nobody knows whether it did its work. Turns `durable` on for this call. Default: none.
+   * a `tool({ restartSafe: true })`, or says nothing and its name begins with `get`, `read`, `list` or `search` and has no
+   * word such as `update`; else the model is told that it may have done its work. The conversation before the run comes from
+   * the `sessionId`; give images again; `maxBudget` counts from zero. A run that was cancelled or ran out of time has ended
+   * and cannot go on. Do not go on with a run that a Python program is still working on: Python does not see that it is taken.
+   * Turns `durable` on for this call. Default: none.
    *
    * @example
    * const journal = new RunJournal();
    * for (const id of await journal.interruptedRuns()) {
    *   const { agent: name, task } = (await journal.runMeta(id))!;
-   *   if (name === agent.name) await agent.start(task, { resumeRunId: id });
+   *   if (name === agent.name) await agent.start(task, { resumeRunId: id }).catch(console.error);
    * }
    */
   resumeRunId?: string;
@@ -441,6 +453,9 @@ export interface AgentRetryConfig {
   maxDelay?: number;
   /** Random part of each pause, from 0 to 1. Default: 0.5. */
   jitterRatio?: number;
-  /** Whether to try again after this error. Default: 408, 409, 429, 5xx and lost connections, unless the account is out of credit. */
+  /**
+   * Whether to try again after this error. Default: 408, 409, 429, 5xx, lost connections and
+   * answers that broke off, unless the account is out of credit. An answer that was shown in part is never asked for again.
+   */
   shouldRetry?: (error: unknown) => boolean;
 }

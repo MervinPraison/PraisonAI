@@ -11,7 +11,9 @@ import type { ModelReply, RunStep, RunToolCall } from './types';
 
 /** What the agent notes about a turn while it runs. */
 export interface TurnNotes {
-  turn?: { transcript: TurnTranscript; stopReason: StopReason | null; replies?: ModelReply[]; durable?: { restored: RunToolCall[] } };
+  turn?: {
+    transcript: TurnTranscript; stopReason: StopReason | null; replies?: ModelReply[]; restMissing?: boolean; durable?: { restored: RunToolCall[] };
+  };
   /** The answer that was given. */
   answer?: string;
   /** Set once the turn is over. */

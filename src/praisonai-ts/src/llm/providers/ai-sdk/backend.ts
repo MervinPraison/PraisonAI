@@ -50,6 +50,7 @@ import {
   isDroppedConnection,
   ModelAnswerError,
   withPartialText,
+  withUsage,
 } from '../../answer-outcome';
 import { attributionHeaders } from '../../attribution';
 
@@ -464,15 +465,15 @@ export class AISDKBackend implements LLMProvider {
       };
     } catch (error) {
       // NoObjectGeneratedError says why the model stopped, and holds its text.
-      const stopped = error as { name?: string; message?: string; finishReason?: string; text?: string } | null;
-      throw this.failure(
+      const stopped = error as { name?: string; message?: string; finishReason?: string; text?: string; usage?: unknown } | null;
+      throw withUsage(this.failure(
         options.signal?.aborted ? cancelledError(error)
           : controller.signal.aborted ? timedOutError(error)
           : stopped?.finishReason === 'length' ? cutObjectError(stopped.text ?? '')
           : stopped?.finishReason === 'content-filter' ? refusedError(stopped.text)
           : stopped?.name === 'AI_NoObjectGeneratedError' && stopped.text ? invalidOutputError(stopped.message ?? '', stopped.text)
           : classifyError(error, this.asked)
-      );
+      ), toPraisonUsage(stopped?.usage));
     } finally {
       clearTimeout(timeoutId);
       merged.cleanup();
@@ -632,8 +633,8 @@ function streamFailure(
   if (callerSignal?.aborted) return cancelledError(error);
   if (timeoutSignal.aborted) return timedOutError(error);
   if (error instanceof ModelAnswerError) return error;
-  // The second is what recent OpenAI-compatible packages say of a stream that just stops.
-  if ((partialText && isDroppedConnection(error)) || /ended without a finish reason/i.test(errorMessage(error))) {
+  // The second is what recent OpenAI-compatible packages and `ai` 6 say of a stream that just stops.
+  if ((partialText && isDroppedConnection(error)) || /ended without a finish (reason|chunk)/i.test(errorMessage(error))) {
     return incompleteAnswerError(partialText, error);
   }
   return classifyError(error, asked);

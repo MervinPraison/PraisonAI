@@ -17,15 +17,15 @@ This report compares **Python SDK feature categories** against **Python document
 
 | Category | Features | Docs | Lines |
 |----------|----------|------|-------|
-| ✅ AGUI | 1 | 2 | 716 |
-| ✅ Agent | 22 | 65 | 20525 |
+| ✅ AGUI | 1 | 2 | 705 |
+| ✅ Agent | 22 | 65 | 20532 |
 | ✅ Agent-to-Agent (A2A) | 1 | 7 | 3459 |
-| ✅ Agent-to-User (A2U) | 1 | 3 | 725 |
-| ✅ Approval | 1 | 10 | 5065 |
+| ✅ Agent-to-User (A2U) | 1 | 3 | 714 |
+| ✅ Approval | 1 | 10 | 5104 |
 | ✅ Audio | 2 | 12 | 1051 |
 | ✅ Auto Generation | 5 | 12 | 4131 |
 | ✅ Autonomy | 3 | 7 | 3158 |
-| ✅ Bots | 7 | 42 | 17530 |
+| ✅ Bots | 7 | 42 | 17569 |
 | ✅ Budget | 1 | 1 | 287 |
 | ✅ CLI | 5 | 128 | 39530 |
 | ✅ Chunking | 2 | 1 | 295 |
@@ -41,11 +41,11 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Events | 1 | 2 | 795 |
 | ✅ Execution | 3 | 5 | 1898 |
 | ✅ Failover | 2 | 1 | 621 |
-| ✅ Files | 2 | 7 | 2734 |
+| ✅ Files | 2 | 7 | 2739 |
 | ✅ Flow | 1 | 3 | 815 |
-| ✅ Gateway | 7 | 113 | 42662 |
+| ✅ Gateway | 7 | 113 | 42768 |
 | ✅ Guardrails | 5 | 5 | 3180 |
-| ✅ Handoffs | 11 | 6 | 3216 |
+| ✅ Handoffs | 11 | 6 | 3215 |
 | ✅ Hooks | 2 | 9 | 5707 |
 | ✅ Image | 1 | 12 | 1880 |
 | ✅ Knowledge | 4 | 17 | 5575 |
@@ -59,9 +59,9 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Output | 3 | 6 | 1589 |
 | ✅ Parallel Execution | 3 | 2 | 546 |
 | ✅ Planning | 6 | 7 | 2046 |
-| ✅ Plugins | 8 | 8 | 5198 |
+| ✅ Plugins | 8 | 8 | 5193 |
 | ✅ Prompts | 2 | 9 | 2166 |
-| ✅ Providers | 1 | 52 | 8946 |
+| ✅ Providers | 1 | 52 | 8959 |
 | ✅ Query | 1 | 2 | 736 |
 | ✅ RAG | 5 | 14 | 3131 |
 | ✅ Realtime | 2 | 5 | 707 |
@@ -75,7 +75,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Tasks | 2 | 10 | 3634 |
 | ✅ Telemetry | 1 | 2 | 681 |
 | ✅ Templates | 1 | 8 | 1810 |
-| ✅ Tools | 13 | 137 | 44868 |
+| ✅ Tools | 13 | 137 | 44620 |
 | ✅ Tracing | 3 | 2 | 139 |
 | ✅ Vector Store | 1 | 12 | 1243 |
 | ✅ Video | 2 | 13 | 1967 |
@@ -87,7 +87,7 @@ This report compares **Python SDK feature categories** against **Python document
 
 These docs exist but don't match any implemented feature category:
 
-- ℹ️ Database (35 docs, 7374 lines)
+- ℹ️ Database (35 docs, 7339 lines)
 - ℹ️ Documents (1 docs, 810 lines)
 - ℹ️ Teams (2 docs, 422 lines)
 

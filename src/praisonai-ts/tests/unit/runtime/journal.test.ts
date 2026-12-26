@@ -1,5 +1,5 @@
 /** The record of a durable run: what one process wrote, another can read. */
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync } from 'fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { openWithAnyDriver, type SqliteConnection } from '../../../src/db/sqlite-driver';
@@ -126,6 +126,41 @@ describe.each(drivers)('with the driver %s', (driver) => {
     expect(await two.interruptedRuns()).toEqual(['r1', 'r2']);
     (await two.claim('r1'))!(true);
     expect(readdirSync(`${file}-locks`)).toEqual([]);
+  });
+
+  it('finds every run that did not end, however many look or take one at once', async () => {
+    const all = [journal(), journal(), journal()];
+    await all[0].openRun('r1');
+    await all[0].openRun('r2');
+    for (const id of ['r1', 'r2']) (await all[0].claim(id))!(false);
+    for (let i = 0; i < 10; i++) {
+      expect(await Promise.all(all.map((one) => one.interruptedRuns()))).toEqual(all.map(() => ['r1', 'r2']));
+      const [release] = await Promise.all([all[0].claim('r1'), all[1].interruptedRuns(), all[2].interruptedRuns()]);
+      release!(false);
+    }
+  });
+
+  it('removes a run without a trace, and all that ended before a time', async () => {
+    const one = journal();
+    for (const id of ['old', 'open', 'new']) {
+      await one.openRun(id, { task: `TASK-${id}.` });
+      await one.append(event(0, 'tool_result', { result: `RESULT-${id}.` }, id));
+    }
+    await one.closeRun('old', 'succeeded');
+    const between = new Date((await one.runMeta('old'))!.updatedAt * 1000 + 1);
+    while (Date.now() <= between.getTime()) await new Promise(setImmediate);
+    await one.closeRun('new', 'failed');
+    expect(await one.deleteEndedRuns(between)).toBe(1);
+    expect([await one.runMeta('old'), await one.events('old')]).toEqual([undefined, []]);
+    expect(await one.events('new')).toHaveLength(1);
+    expect(await one.deleteEndedRuns()).toBe(1);
+    expect(await one.deleteEndedRuns()).toBe(0);
+    expect((await one.runMeta('open'))?.status).toBe('running');
+    await one.close();
+    const left = readdirSync(join(dir, 'runs')).filter((name) => name.startsWith('journal.db') && !name.endsWith('-locks'))
+      .map((name) => readFileSync(join(dir, 'runs', name), 'latin1')).join();
+    expect(['TASK-old', 'RESULT-old', 'TASK-new', 'RESULT-new'].filter((text) => left.includes(text))).toEqual([]);
+    expect(left).toContain('RESULT-open');
   });
 
   it('reads a file that Python made', async () => {

@@ -92,6 +92,23 @@ const trip = await agent.start('Two days in Rome', { output: Trip });
 console.log(trip.sights.length, trip.days + 1);
 ```
 
+To fill a form or a list while the model still writes, read the `partial` events (OpenAI and compatible servers).
+Nothing in them is checked: a field may be missing, cut short or wrong. The answer is `event.output` of `finish`.
+
+```typescript
+import { Agent } from 'praisonai';
+import { z } from 'zod';
+
+const Trip = z.object({ city: z.string(), days: z.number(), sights: z.array(z.string()) });
+const agent = new Agent({ instructions: 'You plan city trips.' });
+
+for await (const event of agent.streamEvents('Two days in Rome', { output: Trip })) {
+  if (event.type === 'partial') console.log(event.partial.city ?? '...', event.partial.sights ?? []);
+  if (event.type === 'finish') console.log(event.output.sights.length);
+  if (event.type === 'error') console.error(event.error.message);
+}
+```
+
 `await agent.run('Two days in Rome', { returnOutcome: true })` tells you how a run went: its answer, steps, tokens and cost, also when it failed.
 
 ### 4. Task-Based Agent Example

@@ -40,7 +40,10 @@ it('writes each decision, begin and result, with the calls of a round next to ea
   const decision = (callId: string, name: string, args: object, content: string, round: number) => ({
     message: { role: 'assistant', content, tool_calls: [{ id: callId, type: 'function', function: { name, arguments: JSON.stringify(args) } }] }, round,
   });
-  expect(steps(await journal.events(id))).toEqual([
+  const rows = steps(await journal.events(id));
+  const third = (rows[rows.length - 1][2] as any).tool_call_id;
+  expect(third).toMatch(/^call_\w{32}$/);
+  expect(rows).toEqual([
     [0, 'model_decision', decision('c1', 'add', { a: 1, b: 2 }, 'Adding.', 0)],
     [0, 'tool_call', { name: 'add', args: { a: 1, b: 2 }, tool_call_id: 'c1', idempotency_key: `${id}:0:add` }],
     [0, 'tool_result', { tool_call_id: 'c1', result: '3', ok: true }],
@@ -49,10 +52,10 @@ it('writes each decision, begin and result, with the calls of a round next to ea
     [1, 'tool_call', { name: 'add', args: { a: 3, b: 4 }, tool_call_id: 'c2', idempotency_key: `${id}:1:add` }],
     [1, 'tool_result', { tool_call_id: 'c2', result: '7', ok: true }],
     [1, 'iteration', { index: 1 }],
-    // The id again, as servers do that count from zero in every reply.
-    [2, 'model_decision', decision('c1', 'fail', {}, '', 1)],
-    [2, 'tool_call', { name: 'fail', args: {}, tool_call_id: 'c1', idempotency_key: `${id}:2:fail` }],
-    [2, 'tool_result', { tool_call_id: 'c1', result: 'Error: no money', ok: false }],
+    // Asked with the id of the first call, as servers do that count from zero in every reply.
+    [2, 'model_decision', decision(third, 'fail', {}, '', 1)],
+    [2, 'tool_call', { name: 'fail', args: {}, tool_call_id: third, idempotency_key: `${id}:2:fail` }],
+    [2, 'tool_result', { tool_call_id: third, result: 'Error: no money', ok: false }],
   ]);
   expect(await journal.lastIteration(id)).toBe(1);
   expect(readdirSync(`${journalPath}-locks`)).toEqual([]);
@@ -216,6 +219,15 @@ describe('a journal that cannot be written', () => {
     expect(await status(other)).toBe('running');
   });
 
+  it('and does not ask again, whatever `shouldRetry` says', async () => {
+    const append = jest.spyOn(RunJournal.prototype, 'append').mockRejectedValueOnce(new Error('database is locked'));
+    const model = mockModel([call('call_0', 'add', { a: 1, b: 1 }), call('call_0', 'add', { a: 1, b: 1 }), 'Two.']);
+    const agent = make([], { tools: [add], llm: model, retry: { maxRetries: 2, baseDelay: 0.001, shouldRetry: () => true } });
+    await expect(agent.start('Go')).rejects.toMatchObject({ code: 'JOURNAL_NOT_WRITTEN' });
+    append.mockRestore();
+    expect(model.requests).toHaveLength(1);
+  });
+
   it('stops it after a tool whose result it could not keep', async () => {
     const { append: write } = RunJournal.prototype;
     const spy = jest.spyOn(RunJournal.prototype, 'append').mockImplementation(function (this: RunJournal, event, added) {
@@ -257,12 +269,16 @@ it('loads nothing for an agent without it', async () => {
       (async () => {
         await make({}).run('Go');
         console.log(JSON.stringify(loaded()));
+        // An ES module has to load the class with \`import 'praisonai'\`, but not the rest.
+        sdk('runtime/journal');
+        console.log(JSON.stringify(loaded()));
         await make({ durable: true, journalPath: process.env.FILE }).run('Go');
         console.log(JSON.stringify(loaded()));
       })();`, { FILE: journalPath }).ended;
     expect({ code, err }).toEqual({ code: 0, err: '' });
-    const [without, withIt] = out.trim().split('\n').map((line) => JSON.parse(line));
+    const [without, named, withIt] = out.trim().split('\n').map((line) => JSON.parse(line));
     expect(without).toEqual([]);
+    expect(named).toEqual(['runtime/journal.js']);
     expect(withIt).toEqual(expect.arrayContaining(['agent/loop/durable.js', 'runtime/journal.js', 'runtime/run-claim.js']));
   } finally {
     await programs.close();

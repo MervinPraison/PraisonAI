@@ -6,6 +6,7 @@ import { resolveBackend } from './backend-resolver';
 import { connectionOf, getEnv } from './openaiClientOptions';
 import { PROVIDER_DEFAULT_MODELS, resolveDefaultModel } from './default-model';
 import { ModelRouter, type ModelRouterOptions } from './model-router';
+import { withUsage } from './answer-outcome';
 import { Logger } from '../utils/logger';
 import type {
   GenerateObjectOptions, GenerateObjectResult, GenerateTextOptions, GenerateTextResult, LLMProvider, StreamChunk, StreamTextOptions, TokenUsage,
@@ -170,15 +171,28 @@ export class RoutedModel {
     return this.withModel(options, maxRetries, async (client, own, model) => {
       const result = await client.generateText(own);
       this.count(model, result.usage);
-      return result;
+      return answeredBy(model, result);
     });
   }
 
   generateObject<T>(options: GenerateObjectOptions<T>, maxRetries?: number): Promise<GenerateObjectResult<T>> {
+    // What the models before cost whose answers did not fit.
+    const alsoPaid: object[] = [];
     return this.withModel(options, maxRetries, async (client, own, model) => {
-      const result = await client.generateObject<T>(own);
-      this.count(model, result.usage);
-      return result;
+      try {
+        const result = await client.generateObject<T>(own);
+        this.count(model, result.usage);
+        const answer = answeredBy(model, result);
+        return alsoPaid.length ? { ...answer, usage: { ...answer.usage, alsoPaid } } : answer;
+      } catch (error: any) {
+        if (error?.usage) {
+          this.count(model, error.usage);
+          const paid = { ...error.usage, model };
+          withUsage(error, { ...paid, alsoPaid: [...alsoPaid] });
+          alsoPaid.push(paid);
+        }
+        throw error;
+      }
     });
   }
 
@@ -193,7 +207,7 @@ export class RoutedModel {
         try {
           for (; !next.done; next = await chunks.next()) {
             if (next.value.usage) usage = next.value.usage;
-            yield next.value;
+            yield answeredBy(model, next.value);
           }
         } finally {
           count(usage);
@@ -202,6 +216,11 @@ export class RoutedModel {
       })();
     });
   }
+}
+
+/** `result`, whose tokens are to be paid at the price of `model`, not of the first one of the table. */
+function answeredBy<R extends { usage?: Partial<TokenUsage> }>(model: string, result: R): R {
+  return result.usage ? { ...result, usage: { ...result.usage, model } } : result;
 }
 
 /** The text of the last message that the user wrote. */

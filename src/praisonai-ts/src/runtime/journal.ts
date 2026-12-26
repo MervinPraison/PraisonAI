@@ -5,11 +5,10 @@
  * Python parity: `praisonaiagents/runtime/journal.py`. Both languages write the same
  * file with the same tables, so a run of one can be read by the other.
  */
-import { realpathSync } from 'fs';
 import { join, resolve } from 'path';
-import { openWithAnyDriver, type SqliteConnection, type SqliteParam, type SqliteStatement } from '../db/sqlite-driver';
+import type { SqliteParam } from '../db/sqlite-driver';
 import { getDataDir } from '../utils/data-dir';
-import { claimRun, forgetClaim, isClaimed, makePrivateFile } from './run-claim';
+import type { OpenJournal } from './journal-file';
 
 const KINDS = ['model_decision', 'tool_call', 'tool_result', 'approval', 'iteration', 'verification'] as const;
 export type JournalKind = typeof KINDS[number];
@@ -39,18 +38,8 @@ export interface RunMeta {
   metadata: Record<string, unknown>;
 }
 
-const SCHEMA = `
-CREATE TABLE IF NOT EXISTS runs (
-  run_id TEXT PRIMARY KEY, agent TEXT NOT NULL DEFAULT '', task TEXT NOT NULL DEFAULT '',
-  status TEXT NOT NULL DEFAULT 'running', outcome TEXT, checkpoint_id TEXT,
-  created_at REAL NOT NULL, updated_at REAL NOT NULL, metadata TEXT
-);
-CREATE TABLE IF NOT EXISTS journal (
-  run_id TEXT NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL,
-  created_at REAL NOT NULL, PRIMARY KEY (run_id, seq, kind)
-);
-CREATE INDEX IF NOT EXISTS idx_journal_run ON journal(run_id, seq);
-CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status);`;
+const file = () => import('./journal-file');
+const seconds = () => Date.now() / 1000;
 
 const INSERT = 'INSERT INTO journal (run_id, seq, kind, payload, created_at) VALUES (?, ?, ?, ?, ?)';
 const REPLACE = `${INSERT} ON CONFLICT(run_id, seq, kind) DO UPDATE SET payload = excluded.payload, created_at = excluded.created_at`;
@@ -60,7 +49,8 @@ const REPLACE = `${INSERT} ON CONFLICT(run_id, seq, kind) DO UPDATE SET payload 
  *
  * The file holds the prompts, the tool arguments and the tool results as they are,
  * because a run that goes on needs them. It and its folder are made for the current user
- * only (modes 600 and 700). `deleteRun()` removes what is stored about one run.
+ * only (modes 600 and 700). It grows with each run: `deleteRun()` removes what is stored
+ * about one, `deleteEndedRuns()` about all that have ended.
  *
  * An Agent writes it with `durable: true`.
  *
@@ -90,12 +80,13 @@ export class RunJournal {
   ): Promise<void> {
     const { agent = '', task = '', checkpointId = null, metadata = {} } = about;
     const now = seconds();
-    (await this.open()).run(
+    const journal = await this.open();
+    journal.run(
       `INSERT INTO runs (run_id, agent, task, status, outcome, checkpoint_id, created_at, updated_at, metadata)
        VALUES (?, ?, ?, 'running', NULL, ?, ?, ?, ?)
        ON CONFLICT(run_id) DO UPDATE SET status = 'running',
          checkpoint_id = COALESCE(excluded.checkpoint_id, checkpoint_id), updated_at = excluded.updated_at`,
-      runId, agent, task, checkpointId, now, now, toJson(metadata),
+      runId, agent, task, checkpointId, now, now, journal.toJson(metadata),
     );
   }
 
@@ -110,18 +101,39 @@ export class RunJournal {
     (await this.open()).run('UPDATE runs SET checkpoint_id = ?, updated_at = ? WHERE run_id = ?', checkpointId, seconds(), runId);
   }
 
-  /** Remove the run and all its events. */
+  /** Remove the run and all its events. Not for one that is still at work: what it does after that is written again. */
   async deleteRun(runId: string): Promise<void> {
+    await this.remove([runId]);
+  }
+
+  /**
+   * Remove the runs that have ended, with all their events; those that did not end stay. Nothing
+   * else removes a run, so call it from time to time.
+   *
+   * @param before - only those that ended before this time. Default: all
+   * @returns how many
+   */
+  async deleteEndedRuns(before = new Date()): Promise<number> {
+    const ended = (await this.open()).all("SELECT run_id FROM runs WHERE status <> 'running' AND updated_at <= ?", before.getTime() / 1000);
+    await this.remove(ended.map((row) => row.run_id));
+    return ended.length;
+  }
+
+  private async remove(runIds: readonly string[]): Promise<void> {
     const journal = await this.open();
     journal.together(() => {
-      journal.run('DELETE FROM journal WHERE run_id = ?', runId);
-      journal.run('DELETE FROM runs WHERE run_id = ?', runId);
+      for (const id of runIds) {
+        journal.run('DELETE FROM journal WHERE run_id = ?', id);
+        journal.run('DELETE FROM runs WHERE run_id = ?', id);
+      }
     });
-    if (journal.file) forgetClaim(journal.file, runId);
+    const { forgetClaim } = await file();
+    if (journal.file) for (const id of runIds) forgetClaim(journal.file, id);
   }
 
   async runMeta(runId: string): Promise<RunMeta | undefined> {
-    const [row] = (await this.open()).all('SELECT * FROM runs WHERE run_id = ?', runId);
+    const journal = await this.open();
+    const [row] = journal.all('SELECT * FROM runs WHERE run_id = ?', runId);
     return row && {
       runId: row.run_id,
       agent: row.agent,
@@ -131,7 +143,7 @@ export class RunJournal {
       checkpointId: row.checkpoint_id ?? undefined,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
-      metadata: fromJson(row.metadata),
+      metadata: journal.fromJson(row.metadata),
     };
   }
 
@@ -140,12 +152,13 @@ export class RunJournal {
    * working on now, in any process, is not one of them.
    */
   async interruptedRuns(): Promise<string[]> {
-    const { file, all } = await this.open();
+    const { file: path, all } = await this.open();
     const running = () => all("SELECT run_id FROM runs WHERE status = 'running' ORDER BY created_at ASC, rowid ASC").map((row) => row.run_id as string);
     const ids = running();
-    if (!file) return ids;
+    if (!path) return ids;
+    const { isClaimed } = await file();
     const left: string[] = [];
-    for (const id of ids) if (!(await isClaimed(file, id))) left.push(id);
+    for (const id of ids) if (!(await isClaimed(path, id))) left.push(id);
     // One may have ended before its lock was looked at.
     const still = new Set(left.length ? running() : []);
     return left.filter((id) => still.has(id));
@@ -159,11 +172,11 @@ export class RunJournal {
    */
   async append(event: JournalEvent | readonly JournalEvent[], added = false): Promise<void> {
     const events = [event].flat() as JournalEvent[];
+    const journal = await this.open();
     const rows = events.map(({ runId, seq, kind, payload, createdAt = seconds() }): SqliteParam[] => {
       if (!KINDS.includes(kind)) throw new Error(`Unknown kind of journal event '${kind}'. Kinds: ${KINDS.join(', ')}.`);
-      return [runId, Math.trunc(seq), kind, toJson(payload), createdAt];
+      return [runId, Math.trunc(seq), kind, journal.toJson(payload), createdAt];
     });
-    const journal = await this.open();
     const write = () => { for (const row of rows) journal.run(added ? INSERT : REPLACE, ...row); };
     if (rows.length > 1) journal.together(write);
     else write();
@@ -171,8 +184,9 @@ export class RunJournal {
 
   /** The events of a run, by `seq` and then in the order they were written. */
   async events(runId: string): Promise<JournalEvent[]> {
-    const rows = (await this.open()).all('SELECT * FROM journal WHERE run_id = ? ORDER BY seq ASC, rowid ASC', runId);
-    return rows.map((row) => ({ runId: row.run_id, seq: row.seq, kind: row.kind, payload: fromJson(row.payload), createdAt: row.created_at }));
+    const journal = await this.open();
+    const rows = journal.all('SELECT * FROM journal WHERE run_id = ? ORDER BY seq ASC, rowid ASC', runId);
+    return rows.map((row) => ({ runId: row.run_id, seq: row.seq, kind: row.kind, payload: journal.fromJson(row.payload), createdAt: row.created_at }));
   }
 
   /** The highest `index` of the `iteration` events: how many rounds are done, counted from 0. */
@@ -188,8 +202,8 @@ export class RunJournal {
    * @internal
    */
   async claim(runId: string): Promise<((over: boolean) => void) | undefined> {
-    const { file } = await this.open();
-    return file ? claimRun(file, runId) : () => undefined;
+    const { file: path } = await this.open();
+    return path ? (await file()).claimRun(path, runId) : () => undefined;
   }
 
   /** Close the file. A later call opens it again. */
@@ -201,107 +215,9 @@ export class RunJournal {
   }
 
   private open(): Promise<OpenJournal> {
-    return (this.opened ??= openJournal(this.path).catch((error) => {
+    return (this.opened ??= file().then(({ openJournal }) => openJournal(this.path)).catch((error) => {
       this.opened = undefined;
       throw error;
     }));
   }
-}
-
-// ----------------------------------------------------------------------- the file
-
-interface OpenJournal {
-  /** The real path, by which all processes know the file. Not set in memory. */
-  file?: string;
-  run(sql: string, ...params: SqliteParam[]): void;
-  all(sql: string, ...params: SqliteParam[]): any[];
-  /** Write all of it or nothing. */
-  together(write: () => void): void;
-  close(): void;
-}
-
-async function openJournal(path: string): Promise<OpenJournal> {
-  const inMemory = path === ':memory:';
-  if (!inMemory) makePrivateFile(path);
-  const { connection } = await openWithAnyDriver(path);
-  try {
-    connection.exec('PRAGMA busy_timeout = 5000');
-    if (!inMemory) useWriteAheadLog(connection);
-    // Each write is on the disk before the next step of the run, also when the power fails.
-    connection.exec('PRAGMA synchronous = FULL');
-    connection.exec(SCHEMA);
-  } catch (error) {
-    connection.close();
-    throw error;
-  }
-  const statements = new Map<string, SqliteStatement>();
-  const prepared = (sql: string) => {
-    if (!statements.has(sql)) statements.set(sql, connection.prepare(sql));
-    return statements.get(sql)!;
-  };
-  return {
-    file: inMemory ? undefined : realpathSync(path),
-    run: (sql, ...params) => { prepared(sql).run(...params); },
-    all: (sql, ...params) => prepared(sql).all(...params),
-    together: (write) => {
-      connection.exec('BEGIN IMMEDIATE');
-      try {
-        write();
-        connection.exec('COMMIT');
-      } catch (error) {
-        // A full disk ends the transaction by itself.
-        try { connection.exec('ROLLBACK'); } catch { /* it is over */ }
-        throw error;
-      }
-    },
-    close: () => connection.close(),
-  };
-}
-
-/** Readers and a writer do not wait for each other then. Where the file system refuses it, the file works as well. */
-function useWriteAheadLog(connection: SqliteConnection): void {
-  try {
-    connection.exec('PRAGMA journal_mode = WAL');
-  } catch { /* the mode stays as it is */ }
-}
-
-// ----------------------------------------------------------------------- values
-
-const seconds = () => Date.now() / 1000;
-
-/** `value` as far as JSON can hold it. Never throws. */
-function toJson(value: unknown): string {
-  try {
-    return JSON.stringify(value, (_, inner) => (typeof inner === 'bigint' ? String(inner) : inner)) ?? '{}';
-  } catch {
-    // It holds itself, or a part of it cannot be read.
-    return JSON.stringify(readable(value)) ?? '{}';
-  }
-}
-
-function readable(value: unknown, above: readonly object[] = []): unknown {
-  if (typeof value === 'bigint') return String(value);
-  if (typeof value !== 'object' || value === null) return value;
-  if (above.includes(value)) return '[Circular]';
-  const inside = [...above, value];
-  try {
-    if (typeof (value as { toJSON?: unknown }).toJSON === 'function') return readable((value as { toJSON(): unknown }).toJSON(), inside);
-    if (Array.isArray(value)) return value.map((one) => readable(one, inside));
-    return Object.fromEntries(Object.entries(value).map(([key, one]) => [key, readable(one, inside)]));
-  } catch (error) {
-    return `[${String(error)}]`;
-  }
-}
-
-/** Python writes NaN and Infinity, which are not JSON. Outside a text they become null. */
-const NOT_JSON = /"(?:[^"\\]|\\.)*"|-?\bInfinity\b|\bNaN\b/g;
-
-function fromJson(text: string | null): Record<string, unknown> {
-  for (const read of [(t: string) => t, (t: string) => t.replace(NOT_JSON, (part) => (part[0] === '"' ? part : 'null'))]) {
-    try {
-      const value = JSON.parse(read(text || '{}'));
-      return value && typeof value === 'object' ? value : {};
-    } catch { /* the next way, or nothing */ }
-  }
-  return {};
 }
