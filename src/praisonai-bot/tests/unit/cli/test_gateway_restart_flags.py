@@ -265,3 +265,9 @@ def test_restart_default_drain_timeout_when_none_persisted(tmp_path, monkeypatch
     assert captured["stop_kwargs"]["drain_timeout"] == 10.0
     # ...and no drain_timeout is forced into the relaunch (falls back to YAML).
     assert "drain_timeout" not in captured["start_kwargs"]
+
+
+def test_tunnel_flag_round_trips_for_restart(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    _persist_start_flags("127.0.0.1", 8765, {"tunnel": "cloudflared"})
+    assert load_start_flags("127.0.0.1", 8765) == {"tunnel": "cloudflared"}

@@ -360,7 +360,7 @@ class TtsConfigSchema(BaseModel):
     """
     enabled: bool = False
     mode: str = "off"  # off | always | match_inbound
-    model: Optional[str] = None  # Optional TTS model override (default tts-1)
+    model: Optional[str] = None  # Optional TTS model override (default openai/gpt-audio-1.5)
     voice: Optional[str] = None  # Optional voice name (e.g. "alloy")
     speed: Optional[float] = None  # Optional speaking-rate multiplier
     format: str = "ogg"  # Voice-note native formats: ogg/opus
@@ -523,6 +523,10 @@ def _coerce_owner_user_id(v):
     return text or None
 
 
+# Ids as a list, a comma-separated string or one number.
+_IdList = str | int | list[str | int] | None
+
+
 class ChannelConfigSchema(BaseModel):
     """Schema for a single channel configuration.
 
@@ -574,13 +578,15 @@ class ChannelConfigSchema(BaseModel):
     blocklist: List[str] = Field(default_factory=list)
     allowed_users: List[str] = Field(default_factory=list)  # Changed to List for consistency
     # Inbound admission policy for users not on the allowlist (Issue #2855 /
-    # #5093): "deny" (default, silently drop), "pair" (route through pairing),
-    # or "allow" (open DMs). Declared here so both the gateway and the
-    # ``praisonai bot start`` CLI wire it into BotConfig from the same field.
+    # #5093): "deny" (default, silently drop), "pair" (route through pairing;
+    # Telegram, Discord and Slack only), or "allow" (open DMs). Declared here so
+    # both the gateway and the ``praisonai bot start`` CLI wire it into BotConfig
+    # from the same field.
     unknown_user_policy: Optional[str] = None
     owner_user_id: Optional[str] = None  # Owner user ID for pairing approvals
-    admin_users: Optional[str] = None  # Comma-separated list of admin user IDs
-    user_allowed_commands: Optional[str] = None  # Comma-separated list of allowed commands
+    # Admin user IDs and allowed commands, stored as a comma-separated string.
+    admin_users: _IdList = None
+    user_allowed_commands: _IdList = None
     routes: Dict[str, str] = Field(default_factory=dict)  # Context -> agent_id mapping
     routing: Optional[Dict[str, str]] = None  # Alias for routes
     bindings: List[Dict[str, Any]] = Field(default_factory=list)  # Priority-ordered route bindings (Issue #2225)
@@ -626,7 +632,7 @@ class ChannelConfigSchema(BaseModel):
     # approval unless the operator acknowledges the exposure here.
     auto_approve_shell_acknowledge_exposed: bool = False
     approval_channel: Optional[str] = None
-    approval_users: Optional[Union[str, List[str]]] = None
+    approval_users: _IdList = None
     # channel (default) | gateway | http | webhook
     approval_mode: Optional[str] = None
     approval_webhook_url: Optional[str] = None
@@ -683,7 +689,7 @@ class ChannelConfigSchema(BaseModel):
             return [item.strip() for item in v.split(",") if item.strip()]
         return v
 
-    @field_validator("admin_users", "user_allowed_commands", mode="before")
+    @field_validator("admin_users", "user_allowed_commands", "approval_users", mode="before")
     @classmethod
     def join_list(cls, v):
         """Accept a YAML list or an unquoted number, not just a comma string."""
@@ -844,25 +850,22 @@ class ChannelConfigSchema(BaseModel):
         if not self.allowed_users and not self.allowlist and not self.blocklist:
             policy = (self.unknown_user_policy or "deny").lower()
             if policy == "allow":
+                chats = getattr(self, "allowed_channels", None) not in (None, [])
                 logger.warning(
                     "Channel has no user restrictions (allowed_users/allowlist/blocklist) "
-                    "and unknown_user_policy=allow. Bot will respond to EVERYONE. "
-                    "Consider adding allowed_users for security."
+                    "and unknown_user_policy=allow. Bot will respond to %s. "
+                    "Consider adding allowed_users for security.",
+                    "everyone in the chats in allowed_channels" if chats else "EVERYONE",
                 )
             elif policy == "pair":
                 logger.info(
                     "Channel has no allowed_users and unknown_user_policy=pair. "
-                    "Unknown users must complete pairing before the bot replies."
+                    "Where the channel has pairing, unknown users must be paired before "
+                    "the agent answers them."
                 )
-            else:  # deny (the validated default)
-                logger.warning(
-                    "Channel has no allowed_users and unknown_user_policy=deny. "
-                    "DMs from users not in allowed_users (and not already paired) "
-                    "are dropped and the bot responds to NOBODY new. Set "
-                    "unknown_user_policy=allow or add allowed_users to let users "
-                    "through."
-                )
-            
+            elif self.platform:  # else ``GatewayConfigSchema`` sets it and then reports
+                self._report_unanswered()
+
         # Warn about respond_all in production
         if self.group_policy == "respond_all":
             logger.warning(
@@ -870,6 +873,24 @@ class ChannelConfigSchema(BaseModel):
                 "Consider 'mention_only' for better security."
             )
         return self
+
+    def _report_unanswered(self) -> None:
+        """Log that the default policy drops messages, on a platform where it does."""
+        from ._channel_access import access_note
+
+        if (
+            self.allowed_users or self.allowlist or self.blocklist
+            or self.unknown_user_policy in ("allow", "pair")
+            or access_note(self, self.platform.lower())  # the adapter says who is answered
+        ):
+            return
+        logger.warning(
+            "Channel has no allowed_users and unknown_user_policy=deny. "
+            "DMs from users not in allowed_users (and not already paired) "
+            "are dropped and the bot responds to NOBODY new. Set "
+            "unknown_user_policy=allow or add allowed_users to let users "
+            "through."
+        )
 
     def apply_channel_descriptor(self, descriptor: Any) -> "ChannelConfigSchema":
         """Wire plugin-declared config fields from a channel descriptor.
@@ -998,6 +1019,7 @@ class GatewayServerSchema(BaseModel):
     per_turn_timeout: Optional[float] = Field(None, ge=0)
     ssl_cert: Optional[str] = None
     ssl_key: Optional[str] = None
+    tunnel: Optional[Literal["cloudflared", "ngrok"]] = None
     max_buffered_bytes: Optional[int] = Field(None, ge=0)
     max_queued_frames: Optional[int] = Field(None, ge=0)
     # Admission control (#2454)
@@ -1042,6 +1064,15 @@ class GatewayServerSchema(BaseModel):
     control: Optional[Dict[str, Any]] = None
     # Crash/shutdown forensics (#2436)
     forensics: Optional[Dict[str, Any]] = None
+    # Blocks that the gateway runtime reads from this section. One missing here
+    # makes ``gateway start`` refuse a documented setting (``extra="forbid"``).
+    session: Optional[Dict[str, Any]] = None
+    watchdog: Optional[Union[bool, str, Dict[str, Any]]] = None
+    lifecycle: Optional[Dict[str, Any]] = None
+    logging: Optional[Dict[str, Any]] = None
+    hooks_idempotency: Optional[Union[str, Dict[str, Any]]] = None
+    max_concurrent_runs_per_scope: Optional[int] = Field(None, ge=0)
+    revoke_on_secret_rotation: Optional[bool] = None
     # Hooks may be nested under ``gateway:`` for grouping
     hooks: Optional[List["HookSchema"]] = None
     # Outbound lifecycle sinks (#6140): shell commands run on core hook events
@@ -1169,10 +1200,6 @@ class OutboundHookSchema(BaseModel):
 GatewayServerSchema.model_rebuild()
 
 
-# Ids as a list, a comma-separated string or one number.
-_IdList = str | int | list[str | int] | None
-
-
 class GatewayConfigSchema(BaseModel):
     """Unified schema for gateway.yaml/bot.yaml configuration.
     
@@ -1201,6 +1228,9 @@ class GatewayConfigSchema(BaseModel):
     allowed_channels: _IdList = None
     admin_users: _IdList = None
     user_allowed_commands: _IdList = None
+    respond_to: _IdList = None  # these three: WhatsApp
+    respond_to_groups: _IdList = None
+    respond_to_all: Optional[Union[bool, str]] = None
 
     # Set by the single-bot migration when a top-level ``platform:`` was
     # declared. Credential-presence autofill uses it to refuse to bring up any
@@ -1254,7 +1284,8 @@ class GatewayConfigSchema(BaseModel):
     # (``agents:``/``roster:``, ``max_rounds``, ``max_messages``, ``lead``) is
     # parsed by core ``RoomConfig.from_dict`` and bound like an agent via
     # ``room:<name>``. ``voices: {member: channel}`` posts each member's turn
-    # through that channel's bot.
+    # through that channel's bot. ``max_steps`` and ``permission_mode``
+    # (``dont_ask`` or ``plan``) limit every member turn and only tighten.
     rooms: Optional[Dict[str, Dict[str, Any]]] = None
 
     # Downstream MCP tool servers (Issue #6004). Each ``mcp_servers.<name>``
@@ -1282,12 +1313,11 @@ class GatewayConfigSchema(BaseModel):
     ) -> Optional[Dict[str, Dict[str, Any]]]:
         """Reject an unbuildable room at load time, naming it (Issue #5768)."""
         if v:
-            from praisonaiagents.rooms import RoomConfig
-            from ._room import _validate_routing, _validate_voices
+            from ._room import _room_config, _validate_routing, _validate_voices
 
             for name, data in v.items():
                 try:
-                    config = RoomConfig.from_dict(str(name), data or {})
+                    config = _room_config(name, data)
                     _validate_routing((data or {}).get("routing", "mentions"))
                     _validate_voices(config.name, (data or {}).get("voices"), config.roster)
                 except (TypeError, ValueError) as e:
@@ -1391,6 +1421,16 @@ class GatewayConfigSchema(BaseModel):
             }
             self._explicit_single_platform = declared_platform
 
+        else:
+            from ._channel_access import top_level_access
+
+            if ignored := top_level_access(vars(self)):
+                logger.warning(
+                    "Ignoring top-level %s: with `channels:` or `platforms:`, access "
+                    "settings belong under each channel (channels.<name>.<setting>).",
+                    ", ".join(ignored),
+                )
+
         # Migrate BotOS platforms format to channels
         if self.platforms and not self.channels:
             for platform_name, platform_config in self.platforms.items():
@@ -1475,6 +1515,8 @@ class GatewayConfigSchema(BaseModel):
 
                     ids = expand_access_groups(ids, self.access_groups)
                     setattr(channel, key, ids)
+                    if key == "blocklist":
+                        continue  # a group without members blocks nobody
                     channel.unknown_user_policy = (
                         written_policy({**vars(channel), key: ids or [""]}) or None
                     )
@@ -1483,6 +1525,7 @@ class GatewayConfigSchema(BaseModel):
         for name, channel in self.channels.items():
             if not channel.platform:
                 channel.platform = name
+                channel._report_unanswered()
 
         # Fail fast on route/binding targets that don't name a declared agent
         # (Issue #3468). A one-character typo in ``routes``/``routing`` or a

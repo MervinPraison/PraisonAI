@@ -1,0 +1,143 @@
+"""Gateway public tunnel via cloudflared/ngrok (#8519)."""
+
+import asyncio
+import shutil
+
+import pytest
+
+from praisonai_bot.gateway.auth import GatewayStartupError
+from praisonai_bot.gateway import tunnel as tunnel_module
+from praisonai_bot.gateway.tunnel import GatewayTunnel
+
+
+class _FakeStdout:
+    def __init__(self, lines):
+        self._lines = list(lines)
+
+    async def readline(self):
+        if self._lines:
+            return self._lines.pop(0)
+        await asyncio.sleep(3600)
+        return b""
+
+
+class _FakeProcess:
+    def __init__(self, lines):
+        self.stdout = _FakeStdout(lines)
+        self.returncode = None
+        self.terminated = False
+        self.killed = False
+
+    def terminate(self):
+        self.terminated = True
+        self.returncode = 0
+
+    def kill(self):
+        self.killed = True
+        self.returncode = -9
+
+    async def wait(self):
+        return self.returncode
+
+
+def _install_fake(monkeypatch, lines):
+    process = _FakeProcess(lines)
+    calls = {}
+
+    async def fake_exec(*argv, **kwargs):
+        calls["argv"] = argv
+        calls["kwargs"] = kwargs
+        return process
+
+    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    return process, calls
+
+
+@pytest.mark.asyncio
+async def test_cloudflared_address_found_and_api_ignored(monkeypatch):
+    _, calls = _install_fake(
+        monkeypatch,
+        [
+            b"INF api.trycloudflare.com endpoint https://api.trycloudflare.com\n",
+            b"INF |  https://brave-river-1234.trycloudflare.com  |\n",
+        ],
+    )
+    tunnel = GatewayTunnel("cloudflared", 8765)
+    assert await tunnel.start() == "https://brave-river-1234.trycloudflare.com"
+    assert calls["argv"][1:] == (
+        "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:8765",
+    )
+    await tunnel.close()
+
+
+@pytest.mark.asyncio
+async def test_ngrok_address_found(monkeypatch):
+    _, calls = _install_fake(
+        monkeypatch,
+        [b't=2026 lvl=info msg="started tunnel" url=https://abc.ngrok-free.app\n'],
+    )
+    tunnel = GatewayTunnel("ngrok", 9000)
+    assert await tunnel.start() == "https://abc.ngrok-free.app"
+    assert calls["argv"][1:] == (
+        "http", "http://127.0.0.1:9000",
+        "--log", "stdout", "--log-format", "logfmt",
+    )
+    await tunnel.close()
+
+
+@pytest.mark.asyncio
+async def test_missing_program_names_it(monkeypatch):
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    with pytest.raises(GatewayStartupError, match="cloudflared"):
+        await GatewayTunnel("cloudflared", 8765).start()
+
+
+@pytest.mark.asyncio
+async def test_timeout_stops_process(monkeypatch):
+    process, _ = _install_fake(monkeypatch, [b"still starting\n"])
+    with pytest.raises(GatewayStartupError, match="did not print"):
+        await GatewayTunnel("ngrok", 8765).start(timeout=0.05)
+    assert process.terminated
+
+
+@pytest.mark.asyncio
+async def test_close_twice_is_safe(monkeypatch):
+    process, _ = _install_fake(
+        monkeypatch, [b"https://calm-lake-42.trycloudflare.com\n"]
+    )
+    tunnel = GatewayTunnel("cloudflared", 8765)
+    await tunnel.start()
+    await tunnel.close()
+    await tunnel.close()
+    assert process.terminated
+
+
+def test_unknown_provider_refused():
+    with pytest.raises(GatewayStartupError, match="Unknown tunnel provider"):
+        GatewayTunnel("tailscale", 8765)
+
+
+@pytest.mark.asyncio
+async def test_weak_token_refused_before_binding(monkeypatch):
+    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
+    from praisonaiagents.gateway import GatewayConfig
+
+    from praisonai_bot.gateway.server import WebSocketGateway
+
+    config = GatewayConfig(host="127.0.0.1", port=8765, auth_token="change-me")
+    gateway = WebSocketGateway(config=config)
+    gateway._tunnel_provider = "cloudflared"
+    with pytest.raises(GatewayStartupError):
+        await gateway._start_locked()
+
+
+def test_tunnel_schema_accepts_providers_and_rejects_others():
+    from pydantic import ValidationError
+
+    from praisonai_bot.bots._config_schema import GatewayServerSchema
+
+    assert GatewayServerSchema(tunnel="ngrok").tunnel == "ngrok"
+    assert GatewayServerSchema().tunnel is None
+    with pytest.raises(ValidationError):
+        GatewayServerSchema(tunnel="tailscale")
