@@ -176,15 +176,25 @@ it('a file that cannot be written does not stop the flow', async () => {
 it('on Windows tries again when another process has the file open', async () => {
   const cache = new FileStepCache(file);
   const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
-  const rename = jest.spyOn(fs, 'renameSync').mockImplementationOnce(() => { throw Object.assign(new Error('busy'), { code: 'EPERM' }); });
+  const busy = (): never => { throw Object.assign(new Error('busy'), { code: 'EPERM' }); };
+  const calls = [
+    jest.spyOn(fs, 'renameSync').mockImplementationOnce(busy),
+    jest.spyOn(fs, 'readFileSync').mockImplementationOnce(busy),
+    jest.spyOn(fs.promises, 'rm').mockImplementationOnce(async () => busy()),
+  ];
   try {
     Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
     await cache.set('a', entry(1));
+    expect(await cache.get('a')).toEqual(entry(1));
+    calls[1].mockImplementationOnce(busy);
+    await cache.set('b', entry(2));
+    expect(await cache.get('b')).toEqual(entry(2));
+    await cache.clear();
   } finally {
     Object.defineProperty(process, 'platform', platform);
-    rename.mockRestore();
+    calls.forEach((call) => call.mockRestore());
   }
-  expect(saved()).toEqual({ a: entry(1) });
+  expect(fs.readdirSync(folder)).toEqual([]);
 });
 
 describe('praisonai-ts workflow --cache', () => {

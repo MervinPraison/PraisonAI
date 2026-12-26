@@ -11,8 +11,18 @@ import { plain, type StepCacheEntry, type StepCacheProtocol } from './step-cache
 
 type Entries = Record<string, StepCacheEntry>;
 
-/** How often `set()` tries again when Windows does not let it replace the file. */
-const WINDOWS_TRIES = 10;
+/** Windows may refuse to read, replace or remove a file while another process does so: then try again, up to ten times. */
+async function patiently<T>(work: () => T | Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await work();
+    } catch (error) {
+      const busy = process.platform === 'win32' && ['EPERM', 'EACCES', 'EBUSY'].includes((error as NodeJS.ErrnoException).code ?? '');
+      if (!busy || attempt === 10) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 10 * attempt));
+    }
+  }
+}
 
 /**
  * Keeps the finished steps of a flow in a JSON file. After a crash, or with a new start
@@ -49,38 +59,28 @@ export class FileStepCache implements StepCacheProtocol {
   }
 
   async get(key: string): Promise<StepCacheEntry | undefined> {
-    let state: string;
-    try {
-      const { ino, mtimeMs, size } = await fs.promises.stat(this.path);
-      state = `${ino} ${mtimeMs} ${size}`;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
-      throw error;
-    }
-    // The file is only ever replaced as a whole, so it can be read while another process writes.
-    if (this.read?.state !== state) this.read = { state, entries: this.checked(readJson(this.path, {})) };
-    return this.read.entries[key];
+    return patiently(async () => {
+      const stat = await fs.promises.stat(this.path).catch((error) => {
+        if (error.code !== 'ENOENT') throw error;
+      });
+      if (!stat) return undefined;
+      const state = `${stat.ino} ${stat.mtimeMs} ${stat.size}`;
+      // The file is only ever replaced as a whole, so it can be read while another process writes.
+      if (this.read?.state !== state) this.read = { state, entries: this.checked(readJson(this.path, {})) };
+      return this.read.entries[key];
+    });
   }
 
   /** Add an entry to those in the file. Rejects, and leaves the file as it was, when the entry is no plain data. */
   async set(key: string, value: StepCacheEntry): Promise<void> {
     const entry = plain(value, '') as StepCacheEntry;
-    for (let attempt = 1; ; attempt++) {
-      try {
-        return await updateJson<Entries>(this.path, {}, (entries) => { this.checked(entries)[key] = entry; });
-      } catch (error) {
-        // Windows may refuse to replace a file while another process reads it.
-        const busy = process.platform === 'win32' && ['EPERM', 'EACCES', 'EBUSY'].includes((error as NodeJS.ErrnoException).code ?? '');
-        if (!busy || attempt === WINDOWS_TRIES) throw error;
-        await new Promise((resolve) => setTimeout(resolve, 10 * attempt));
-      }
-    }
+    await patiently(() => updateJson<Entries>(this.path, {}, (entries) => { this.checked(entries)[key] = entry; }));
   }
 
   /** Remove the file. */
   async clear(): Promise<void> {
     if (!fs.existsSync(this.path)) return;
-    await withLock(this.path, () => fs.promises.rm(this.path, { force: true }));
+    await patiently(() => withLock(this.path, () => fs.promises.rm(this.path, { force: true })));
   }
 
   private checked(entries: unknown): Entries {
