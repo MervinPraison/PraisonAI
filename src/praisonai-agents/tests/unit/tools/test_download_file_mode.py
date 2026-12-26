@@ -272,6 +272,26 @@ def test_symlinked_destination_is_treated_as_new(tools, tmp_path, umask_022):
     assert real.read_text() == "old"
 
 
+def test_unreadable_destination_stays_private(tools, tmp_path, monkeypatch, umask_022):
+    from praisonaiagents.tools import file_tools
+    target = tmp_path / "wo.txt"
+    target.write_text("old")
+    os.chmod(target, 0o200)
+    real_open = os.open
+
+    def deny(path, flags, *a, **kw):
+        # Root can open anything, so refuse reads of the old file here.
+        if os.fspath(path) == str(target) and not flags & (os.O_WRONLY | os.O_RDWR):
+            raise PermissionError(errno.EACCES, "denied")
+        return real_open(path, flags, *a, **kw)
+
+    monkeypatch.setattr(file_tools.os, "open", deny)
+    result = tools.download_file("https://example.com/wo.txt", "wo.txt")
+    assert result["success"], result
+    assert target.read_bytes() == b"hello"
+    assert _mode(target) == 0o600
+
+
 def test_new_download_honours_default_acl(tools, tmp_path, umask_022):
     # Default ACL user::rw-,group::---,other::--- (binary xattr format v2).
     entry = struct.Struct("<HHI")

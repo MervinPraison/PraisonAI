@@ -64,20 +64,23 @@ def _new_file_mode(directory: str) -> int:
 def _match_existing_file(fd: int, path: str) -> Optional[int]:
     """Give the staging file ``fd`` the group and access ACL of ``path``.
 
-    Returns the permission bits to apply, or None if ``path`` can't be
-    opened as a regular file, in which case the download is treated as a
-    new file. Mode, group and ACL are all read from one descriptor so they
-    describe the same file. The staging file was created with our group and
-    the directory's default ACL, so copying only the mode could hand the old
-    file's group bits to another group, or widen the ACL mask over named
-    entries the old file never had.
+    Returns the permission bits to apply, or None if there is no regular
+    file at ``path`` (missing or a symlink), in which case the download is
+    treated as a new file. If the file exists but can't be read, the
+    staging file is kept 0600 rather than guessing. Mode, group and ACL are
+    all read from one descriptor so they describe the same file. The staging
+    file was created with our group and the directory's default ACL, so
+    copying only the mode could hand the old file's group bits to another
+    group, or widen the ACL mask over named entries the old file never had.
     """
     import stat
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         src = os.open(path, flags)
-    except OSError:
-        return None
+    except OSError as e:
+        if e.errno in (errno.ENOENT, errno.ELOOP):
+            return None
+        return 0o600
     try:
         st = os.fstat(src)
         if not stat.S_ISREG(st.st_mode):
