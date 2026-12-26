@@ -7,19 +7,9 @@ What changed in each release of the `praisonai` npm package.
 - `retry` asks again when the stream of an answer broke off before the caller saw a part of it.
   Before, the run failed with the code `INCOMPLETE`. A tool that ran does not run again. With
   version 6 of the `ai` package such an error also has this code now, and not `UNKNOWN`.
-- `db('redis://...')` and `memory: 'redis'` work with version 6 of the `redis` package. They
-  took it for version 3 and refused it.
-- Redis: programs that change different fields of one run or session at the same time no longer
-  undo each other's change. `disconnect()` returns when the server is gone, and after 10
-  seconds when it hangs.
-- SQL databases: `disconnect()` waits for what was called before it. On Postgres those calls
-  never returned, and nothing was saved. On all of them a `deleteMessages()` that still ran
-  opened a connection that stayed open.
-- `createNLPostgres()` and `createPostgresTool()`: a connection that the server ends during a
-  query fails that query. It ended the program.
-- `PostgresSessionStorage` can be used by programs, or calls, that start together on an empty
-  database. `NeonPostgresAdapter.execute()` gives the number of rows that a statement changed;
-  it was 0.
+- With `PRAISONAI_BACKEND=ai-sdk`, an agent on Claude with tools can give its answer as an
+  object. The request that asked for the object left out the tools of earlier steps, which
+  Claude refuses.
 
 ## 1.14.0 (December 2026)
 
