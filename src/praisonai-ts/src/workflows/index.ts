@@ -5,7 +5,7 @@
 import { randomUUID } from '../utils/uuid';
 import { timerDelay } from '../utils/timers';
 import { ranOutOfTime } from '../agent/features/turn-end';
-import { Loop, type LoopConfig } from './loop';
+import { Loop, notAwaited, type LoopConfig } from './loop';
 import {
   agentOfStep, chatInScope, effectiveWorkers, forkContext, isTeamTask, keepResult, mergeForks, mergeIncluded, noteContents, noteRetry, noteStepAgent, noteWrite,
   runPool, setWatch, shareFork, sharedAgents, valueOf, watchOf, watchedStep, withStepSignal,
@@ -1181,7 +1181,7 @@ export class AgentFlow<TInput = any, TOutput = any> {
 
     const runIteration = async (i: number, scope: WorkflowContext): Promise<void> => {
       const item = items[i];
-      loopStep.config.onIteration(item, i, total);
+      notAwaited('onIteration', loopStep.config.onIteration(item, i, total));
       scope.metadata[varName] = item;
       scope.metadata['loopIndex'] = i;
       scope.metadata['loop_index'] = i;
@@ -1189,7 +1189,7 @@ export class AgentFlow<TInput = any, TOutput = any> {
       outcomes[i] = outcome;
       if (outcome.error !== undefined) {
         if (firstError === undefined) firstError = outcome.error;
-        loopStep.config.onError(outcome.error instanceof Error ? outcome.error : new Error(String(outcome.error)), item);
+        notAwaited('onError', loopStep.config.onError(outcome.error instanceof Error ? outcome.error : new Error(String(outcome.error)), item));
       }
       if (outcome.stop) stop = true;
     };
@@ -1268,7 +1268,7 @@ export class AgentFlow<TInput = any, TOutput = any> {
       const text = textOf(current);
       allResults.push(text);
       context.metadata['repeat_iterations'] = i + 1;
-      repeatStep.config.onIteration(text, i);
+      notAwaited('onIteration', repeatStep.config.onIteration(text, i));
 
       const shouldStop = await repeatStep.config.until({
         lastResult: text,

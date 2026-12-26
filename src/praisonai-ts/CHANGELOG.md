@@ -14,6 +14,8 @@ What changed in each release of the `praisonai` npm package.
   on after a crash or a new start of the program. Several processes may use one file.
   `praisonai-ts workflow flow.yaml --cache` does so for a YAML file, in `~/.praisonai/runs`
   or in the file you name.
+- An async `onIteration` or `onError` of a loop or repeat that fails no longer ends the program:
+  the failure is logged, and the flow goes on.
 
 ## 1.14.0 (December 2026)
 
