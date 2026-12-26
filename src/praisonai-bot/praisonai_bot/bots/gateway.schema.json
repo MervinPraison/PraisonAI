@@ -2272,6 +2272,22 @@
           ],
           "default": null,
           "title": "Hooks Outbound"
+        },
+        "tunnel": {
+          "anyOf": [
+            {
+              "enum": [
+                "cloudflared",
+                "ngrok"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tunnel"
         }
       },
       "title": "GatewayServerSchema",
