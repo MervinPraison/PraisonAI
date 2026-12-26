@@ -287,8 +287,11 @@ async function decide(d) {{
         if token:
             url = f"{url}?token={token}"
         logger.info(f"HTTPApproval: Waiting for decision at {url}")
-        # stdout may be captured during the turn, and then nobody would see the URL
-        print(f"\n🔗 Open this URL to approve/deny:\n   {url}\n", file=sys.__stderr__ or sys.stderr)
+        link = f"\n🔗 Open this URL to approve/deny:\n   {url}\n"
+        print(link)
+        if sys.stdout is not sys.__stdout__ and sys.__stderr__:
+            # A captured stdout, as in `praisonai chat`, may be seen by nobody.
+            print(link, file=sys.__stderr__)
 
         # Poll for decision
         deadline = time.monotonic() + self._timeout

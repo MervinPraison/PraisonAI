@@ -164,7 +164,6 @@ class AsyncTUIConfig:
     show_cost: bool = True  # Show running session cost in the status bar (hide for shared screens)
     enable_acp: bool = True  # Load ACP tools + start the ACP runtime (disable via --no-acp)
     enable_lsp: bool = True  # Load LSP tools + start the LSP runtime (disable via --no-lsp)
-    approval: Optional[Any] = None  # Backend of --approval; the registry holds the same object
     # Consolidated Agent capability params threaded from `chat`/`code` CLI flags
     # so an interactive session honours --knowledge/--guardrails/--web/etc.
     # exactly as `run`/YAML/Python do. Each is None when the flag was not
@@ -186,6 +185,7 @@ class AsyncTUIConfig:
     # default interactive tools load unchanged.
     tools: Optional[Any] = None
     toolset: Optional[Any] = None
+    approval: Optional[Any] = None  # Backend of --approval; the registry holds the same object
 
 
 # ============================================================================
@@ -1714,13 +1714,12 @@ Tips:
             # the approval backend (PLAN denies write/edit/delete/bash/shell),
             # not just a one-shot prompt. Reuses set_permission_mode so the very
             # next turn is actually blocked from mutating the workspace.
-            from praisonaiagents.approval.backends import AutoApproveBackend
-
+            backend = self.config.approval
             sub = args.strip().lower() if args else ""
-            if sub != "off" and not self.config.plan_mode and isinstance(self.config.approval, AutoApproveBackend):
+            if sub != "off" and backend is not None and not hasattr(backend, "set_permission_mode"):
                 self.messages.append(ChatMessage(role="system", content=(
-                    "Plan mode is not available with --approval auto, which approves every call. "
-                    "Start with --approval bypass to switch it on and off."
+                    "Plan mode is not available, because the backend chosen with --approval has no read-only mode. "
+                    "No task was sent. Start with --approval console or bypass to use /plan."
                 )))
             elif sub == "off":
                 # Explicit exit — flip enforcement back to normal.
