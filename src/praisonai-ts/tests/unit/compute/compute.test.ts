@@ -5,6 +5,7 @@
  * reported as unhonoured. Python has six in a separate package; these are the
  * contract plus the two providers that need no SDK.
  */
+import { ChildProcess } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -170,7 +171,7 @@ describe('DockerCompute', () => {
   // by stubbing the one seam every docker command flows through: `runOnHost`.
   function fakeDocker(hostResponses: (cmd: string) => any): DockerCompute {
     const docker = new DockerCompute();
-    (docker as any).runOnHost = async (command: string) => hostResponses(command);
+    (docker as any).runOnHost = async (args: string[]) => hostResponses(['docker', ...args].join(' '));
     return docker;
   }
   const ok = (stdout = '') => ({ stdout, stderr: '', exitCode: 0, timedOut: false, durationMs: 1 });
@@ -224,5 +225,42 @@ describe('DockerCompute', () => {
     const instance = await docker.provision();
     await docker.execute(instance.id, 'echo hi', { timeoutSeconds: 7 });
     expect(seen).toContain('timeout -k 5 7');
+  });
+
+  it('starts docker without a shell, as the one of Windows knows no single quotes', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'docker-args-'));
+    const log = path.join(dir, 'log');
+    // Node under the name of docker, with a script that writes down the arguments and ends it.
+    if (process.platform === 'win32') fs.copyFileSync(process.execPath, path.join(dir, 'docker.exe'));
+    else fs.symlinkSync(process.execPath, path.join(dir, 'docker'));
+    const script = path.join(dir, 'docker.cjs').replace(/\\/g, '/');
+    fs.writeFileSync(script, `require('fs').appendFileSync(${JSON.stringify(log)}, JSON.stringify([require('path').basename(process.argv[1]), ...process.argv.slice(2)]) + '\\n');
+      console.log('box1');
+      process.exit(0);`);
+    const env = { ...process.env };
+    const started = jest.spyOn(ChildProcess.prototype as any, 'spawn');
+    try {
+      Object.assign(process.env, { PATH: `${dir}${path.delimiter}${env.PATH}`, NODE_OPTIONS: `--require ${script}` });
+      const docker = new DockerCompute();
+      expect(await docker.isAvailable()).toBe(true);
+      const { id } = await docker.provision({ image: 'my/image:1', env: { WHO: 'you & me' } });
+      await docker.execute(id, `echo "it's" & echo two`, { timeoutSeconds: 7 });
+      await docker.shutdown(id);
+      expect(started.mock.calls.map(([options]: any) => options.file)).toEqual(['docker', 'docker', 'docker', 'docker']);
+    } finally {
+      started.mockRestore();
+      for (const name of ['PATH', 'NODE_OPTIONS']) {
+        if (env[name] === undefined) delete process.env[name];
+        else process.env[name] = env[name];
+      }
+    }
+    const calls = fs.readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+    expect(calls).toEqual([
+      ['info', '--format', '{{.ServerVersion}}'],
+      ['run', '-d', '--rm', '-w', '/workspace', '-e', 'WHO=you & me', 'my/image:1', 'sh', '-c', 'sleep infinity'],
+      ['exec', '-w', '/workspace', 'box1', 'sh', '-c', `timeout -k 5 7 sh -c 'echo "it'\\''s" & echo two'`],
+      ['rm', '-f', 'box1'],
+    ]);
   });
 });

@@ -202,7 +202,7 @@ it('a failed setup command ends the instance', async () => {
 it('Docker: limits reach `docker run`', async () => {
   const docker: any = new DockerCompute();
   const commands: string[] = [];
-  docker.runOnHost = async (command: string) => { commands.push(command); return { stdout: 'c1\n', stderr: '', exitCode: 0, timedOut: false, durationMs: 1 }; };
+  docker.runOnHost = async (args: string[]) => { commands.push(args.join(' ')); return { stdout: 'c1\n', stderr: '', exitCode: 0, timedOut: false, durationMs: 1 }; };
   await docker.provision({ cpu: 1, memoryMb: 512, networking: { type: 'none' }, options: { pidsLimit: 128 } });
   expect(commands[0]).toContain('--cpus 1 --memory 512m --network none --pids-limit 128');
   await docker.shutdown('c1');
