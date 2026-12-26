@@ -14,6 +14,8 @@
  * A run that was cut off goes on with {@link DurableRun.resume}: the rounds that were done are
  * put back into the conversation, and the calls of the last one that have no result are looked
  * at again (loop/tool-calls.ts), without asking the model what it wanted.
+ *
+ * With `onApproval: 'suspend'` a run also ends at a question for a person (loop/suspend.ts).
  */
 import { AsyncLocalStorage } from 'async_hooks';
 import { randomUUID } from 'crypto';
@@ -23,9 +25,11 @@ import type { DbAdapter } from '../../db/types';
 import { isReadOnlyToolName, ToolNotRestartSafeError } from '../../tools/decorator';
 import type { AgentChatOptions } from '../options';
 import { createAsyncStore, withRunMark } from '../run-scope';
+import { isSuspended, RunSuspendedError, type PendingApproval } from '../run-suspended';
 import type { Agent } from '../simple';
 import { withOwnIds } from './run-loop';
-import { agentsAsTools, handoffTools, toolObjects } from './tool-objects';
+import type { ApprovalRow, Decision, Question } from './suspend';
+import { agentBehind, toolObjects } from './tool-objects';
 import type { LoopMessage, LoopToolCall, ModelReply, RunToolCall } from './types';
 
 /** What a tool is told about the call that it runs for. */
@@ -43,6 +47,8 @@ interface EarlierCall {
   call: LoopToolCall;
   /** Its `tool_call` row: the tool began. */
   begun?: Record<string, unknown>;
+  /** Its `approval` row: a person was asked about it. */
+  asked?: ApprovalRow;
   /** What the model reads. */
   result?: string;
   ok: boolean;
@@ -59,10 +65,19 @@ const READER = /^(get|read|list|search)(?=_|[A-Z]|$)/;
 
 /** The run that a piece of work belongs to. */
 const around = createAsyncStore<DurableRun>(AsyncLocalStorage);
+/** A call that hands work to another agent, which may wait for a person in a run of its own. */
+interface Handed {
+  /** That run, when it is there from before. */
+  runId?: string;
+  /** Notes in the outer run which one it is. */
+  began?(runId: string, journalPath: string): Promise<unknown>;
+}
+const handed = createAsyncStore<Handed>(AsyncLocalStorage);
 
 /**
  * `run`, written down in the journal of `agent`. An agent that a tool or a handoff of a durable
- * run calls does not write a run of its own, as in Python: it is part of that tool call.
+ * run calls does not write a run of its own, as in Python: it is part of that tool call. One that
+ * may wait for a person does, so that it can go on.
  *
  * @param task - the prompt as the caller gave it, before hooks and templates
  */
@@ -70,12 +85,14 @@ export async function runDurably(
   agent: Agent, task: string, options: AgentChatOptions | undefined, run: (options?: AgentChatOptions) => Promise<string>,
 ): Promise<string> {
   const outer = around.getStore();
-  const { resumeRunId } = options ?? {};
-  if (outer && !outer.over && resumeRunId === undefined) return run(options);
-  const durable = new DurableRun(agent, task);
+  const isPart = outer && !outer.over && options?.resumeRunId === undefined;
+  const call = isPart ? handed.getStore() : undefined;
+  const resumeRunId = isPart ? call?.runId : options?.resumeRunId;
+  if (isPart && agent.onApproval !== 'suspend' && resumeRunId === undefined) return run(options);
+  const durable = new DurableRun(agent, task, isPart ? { outer: outer.runId, began: call?.began } : undefined);
   try {
     if (resumeRunId !== undefined) await durable.resume(resumeRunId);
-    const answer = await around.run(durable, () => run(withRunMark(options, { durable })));
+    const answer = await around.run(durable, () => handed.run({}, () => run(withRunMark(options, { durable }))));
     await durable.close('succeeded');
     return answer;
   } catch (error) {
@@ -104,7 +121,8 @@ export class DurableRun {
   /** The calls that have their result from before, for who reports the steps of the run. */
   readonly restored: RunToolCall[] = [];
 
-  constructor(private readonly agent: Agent, private readonly task: string) {
+  /** @param partOf - the run of the agent that this one works for */
+  constructor(private readonly agent: Agent, private readonly task: string, private readonly partOf?: { outer: string; began?: Handed['began'] }) {
     this.journal = new RunJournal(agent.journalPath);
   }
 
@@ -115,8 +133,10 @@ export class DurableRun {
     if (this.earlier) return this;
     await (this.beginning = this.write('so the run did not begin', async () => {
       this.release = await this.journal.claim(this.runId);
-      await this.journal.openRun(this.runId, { agent: this.agent.name, task: this.task, metadata: { version: 1, explicit_resume: false } });
+      const metadata = { version: 1, explicit_resume: false, ...(this.partOf && { part_of: this.partOf.outer }) };
+      await this.journal.openRun(this.runId, { agent: this.agent.name, task: this.task, metadata });
     }));
+    await this.partOf?.began?.(this.runId, this.journal.path);
     return this;
   }
 
@@ -201,16 +221,47 @@ export class DurableRun {
    * @param run - the function of the tool, when the agent still has it
    */
   refusal(id: string, name: string, run: Function | undefined): string | undefined {
-    if (!this.cutOff.get(id)?.begun) return undefined;
+    const { begun, asked } = this.cutOff.get(id) ?? {};
+    // The agent behind it has a run of its own, which knows what was done.
+    if (!begun || (asked?.run && agentBehind(run)?.durable)) return undefined;
     const tool = run && toolObjects.get(run) as { restartSafe?: unknown } | undefined;
-    const passesOn = run && (handoffTools.has(run) || agentsAsTools.has(tool ?? run));
-    const safe = tool?.restartSafe ?? (!passesOn && READER.test(name) && isReadOnlyToolName(name));
+    const safe = tool?.restartSafe ?? (!agentBehind(run) && READER.test(name) && isReadOnlyToolName(name));
     if (safe === true) return undefined;
     const { message, errorType } = new ToolNotRestartSafeError(name);
     return JSON.stringify({
       error: `${message} It may have done its work: do not call it again before you know that it did not.`,
       error_type: errorType, not_safely_resumable: true, restart_safe: false,
     });
+  }
+
+  /** What was asked about a call before the run went on. It runs with these arguments, if at all. */
+  askedBefore(id: string): ApprovalRow | undefined {
+    return this.cutOff.get(id)?.asked;
+  }
+
+  /** Whether a call may run, or the question that stays open. */
+  async approval(question: Omit<Question, 'before' | 'change'>): Promise<Decision> {
+    const { id, name } = question.call;
+    const { decideOrAsk } = await import('./suspend');
+    return decideOrAsk({ ...question, before: this.askedBefore(id), change: (next) => this.changeRow(id, name, next) });
+  }
+
+  /** Run a call that hands work to another agent. The run of that one goes on with this one. */
+  handing<T>({ id, name, args }: Question['call'], work: () => Promise<T>): Promise<T> {
+    return handed.run({
+      runId: this.askedBefore(id)?.run?.id,
+      began: (runId, journal) => this.changeRow(id, name, (row) => ({ ...(row ?? { tool_call_id: id, name, args }), run: { id: runId, journal } })),
+    }, work);
+  }
+
+  /** What the run throws when somebody has to answer first. */
+  suspended(pendingApprovals: readonly PendingApproval[]): RunSuspendedError {
+    return new RunSuspendedError({ runId: this.runId, agentName: this.agent.name, journalPath: this.journal.path, pendingApprovals });
+  }
+
+  private changeRow(id: string, name: string, next: (row: ApprovalRow | undefined) => ApprovalRow): Promise<ApprovalRow> {
+    return this.write(`so nobody can be asked about the tool "${name}"`, () => this.journal.change(
+      this.runId, this.open.get(id)!, 'approval', (row) => next(row as ApprovalRow | undefined))) as Promise<ApprovalRow>;
   }
 
   /** The answer, when the run was cut off after its turn was saved in the `db` of the agent. */
@@ -271,6 +322,7 @@ export class DurableRun {
 
   /** How a run that threw `error` ended. Undefined: it did not, and can go on later, when a server is back for example. */
   outcomeOf(error: unknown): 'cancelled' | 'failed' | undefined {
+    if (isSuspended(error)) return undefined;
     if (this.signal?.aborted) return 'cancelled';
     const { name, isRetryable } = (error ?? {}) as { name?: string; isRetryable?: boolean };
     return name === 'ToolExecutionError' && isRetryable === false ? 'failed' : undefined;
@@ -305,7 +357,7 @@ export class DurableRun {
       // Python does not know the lock of a run.
       const why = /UNIQUE constraint/i.test(message) ? 'another program is writing this run' : message;
       throw Object.assign(new Error(`Agent ${this.agent.name}: the journal ${this.journal.path} could not be written, ${consequence}. ${why}`), {
-        code: 'JOURNAL_NOT_WRITTEN', cause: error,
+        code: 'JOURNAL_NOT_WRITTEN', runId: this.runId, cause: error,
       });
     }
   }
@@ -325,14 +377,14 @@ function doneOf({ call, begun, result, ok }: EarlierCall): RunToolCall | undefin
  */
 function roundsOf(events: readonly JournalEvent[]): EarlierRound[] {
   const rowOf = (kind: JournalKind) => new Map(events.filter((event) => event.kind === kind).map(({ seq, payload }) => [seq, payload]));
-  const [begun, results] = [rowOf('tool_call'), rowOf('tool_result')];
+  const [begun, asked, results] = [rowOf('tool_call'), rowOf('approval'), rowOf('tool_result')];
   const rounds: EarlierRound[] = [];
   for (const [seq, { message, round }] of rowOf('model_decision')) {
     const { content: text, tool_calls: [call] = [] } = (message ?? {}) as LoopMessage;
     if (!call?.function) continue;
     const answered = results.get(seq);
     const one: EarlierCall = {
-      seq, call, begun: begun.get(seq), ok: answered?.ok !== false,
+      seq, call, begun: begun.get(seq), asked: asked.get(seq) as ApprovalRow | undefined, ok: answered?.ok !== false,
       ...(answered && { result: typeof answered.result === 'string' ? answered.result : JSON.stringify(answered.result ?? null) }),
     };
     const last = rounds[rounds.length - 1];

@@ -20,6 +20,14 @@ What changed in each release of the `praisonai` npm package.
   run, one gets it. A turn with a `sessionId` or a `db` is not saved twice.
 - `praisonai-ts run --durable`, `run --interrupted` lists the runs that did not end, and `run --resume <id>`
   goes on with one.
+- A run can end at an approval and go on after the answer, in another process and days later: `new Agent({ durable:
+  true, approval: true, onApproval: 'suspend' })`. `start(task, { returnOutcome: true })` gives `reason: 'suspended'`,
+  `runId` and `pendingApprovals`; without `returnOutcome` it throws a `RunSuspendedError` with the same. `await
+  agent.resolveApproval(runId, id, { approved, reason, modifiedArgs })` writes the answer down, once, and
+  `agent.start(task, { resumeRunId: runId })` goes on: the tool runs once with the arguments that were shown, or with
+  `modifiedArgs`, and after a no the model reads the reason. All calls of one answer of the model that need a yes are
+  asked about together. An agent that is a tool or a handoff of another one can wait too, when both have `'suspend'`; a
+  team or a flow ends with the error. The default is `'wait'`, as before.
 - The gateway can keep open approvals through a restart: `new WebSocketGateway({ approvalStore: new
   ApprovalStore() })` with `ApprovalStore` from `praisonai/approval/sqlite-store`, or `gateway.approval_store:
   <path>` in `gateway.yaml`. Operators see a question again after a restart, marked `orphaned`, and their

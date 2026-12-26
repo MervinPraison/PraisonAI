@@ -149,11 +149,15 @@ export class RunJournal {
 
   /**
    * Ids of the runs that did not end, oldest first. A run that an Agent of this SDK is
-   * working on now, in any process, is not one of them.
+   * working on now, in any process, is not one of them, nor is one that another run waits for.
    */
   async interruptedRuns(): Promise<string[]> {
-    const { file: path, all } = await this.open();
-    const running = () => all("SELECT run_id FROM runs WHERE status = 'running' ORDER BY created_at ASC, rowid ASC").map((row) => row.run_id as string);
+    const { file: path, all, fromJson } = await this.open();
+    const running = () => {
+      const rows = all("SELECT run_id, metadata FROM runs WHERE status = 'running' ORDER BY created_at ASC, rowid ASC");
+      const open = new Set<unknown>(rows.map((row) => row.run_id));
+      return rows.filter((row) => !open.has(fromJson(row.metadata).part_of)).map((row) => row.run_id as string);
+    };
     const ids = running();
     if (!path) return ids;
     const { isClaimed } = await file();
@@ -180,6 +184,27 @@ export class RunJournal {
     const write = () => { for (const row of rows) journal.run(added ? INSERT : REPLACE, ...row); };
     if (rows.length > 1) journal.together(write);
     else write();
+  }
+
+  /**
+   * Keep what `next` makes of the payload of an event, with no other writer in between. When `next` throws,
+   * nothing is written.
+   *
+   * @returns the payload as it is on the disk
+   * @internal
+   */
+  async change(
+    runId: string, seq: number, kind: JournalKind, next: (payload: Record<string, unknown> | undefined, status: RunMeta['status'] | undefined) => Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const journal = await this.open();
+    let kept = '';
+    journal.together(() => {
+      const [run] = journal.all('SELECT status FROM runs WHERE run_id = ?', runId);
+      const [row] = journal.all('SELECT payload FROM journal WHERE run_id = ? AND seq = ? AND kind = ?', runId, seq, kind);
+      kept = journal.toJson(next(row && journal.fromJson(row.payload), run?.status));
+      journal.run(REPLACE, runId, seq, kind, kept, seconds());
+    });
+    return journal.fromJson(kept);
   }
 
   /** The events of a run, by `seq` and then in the order they were written. */

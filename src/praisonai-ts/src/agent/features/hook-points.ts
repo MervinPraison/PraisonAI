@@ -1,6 +1,7 @@
 /** What happens at each hook of an agent. Loaded by `agent-hooks.ts` when there is one. */
 import type { HookEvent } from '../../hooks/manager';
 import { MCP_TOOL } from '../../utils/mcp-pagination';
+import { isSuspended } from '../run-suspended';
 import { hasAnyHook, runHooks, type HookedAgent, type HookedCall, type HookedChunk } from './agent-hooks';
 
 type Context = Record<string, any>;
@@ -41,7 +42,7 @@ export async function hookRun(
     if (typeof asked.prompt === 'string') prompt = asked.prompt;
     response = await run(prompt);
   } catch (error) {
-    const status = signal?.aborted ? 'cancelled' : 'error';
+    const status = signal?.aborted ? 'cancelled' : isSuspended(error) ? 'suspended' : 'error';
     await runHooks(own, 'run_completed', { ...base, prompt, status, error: messageOf(error), durationMs: Date.now() - began });
     throw error;
   }

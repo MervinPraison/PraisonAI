@@ -86,7 +86,7 @@ export async function askApproval(
   agent: { name: string },
   call: { id: string; name: string; args: Record<string, unknown> },
   signal?: AbortSignal,
-  { approved: autoApprove, owner = agent }: { approved?: boolean; owner?: object } = {},
+  { approved: autoApprove, owner = agent, onUndecided }: { approved?: boolean; owner?: object; onUndecided?: () => void } = {},
 ): Promise<{ args: Record<string, unknown> } | { refusal: string }> {
   let details: ToolApprovalDetails = {};
   const approved = await manager.requestApproval({
@@ -96,6 +96,7 @@ export async function askApproval(
     agentName: agent.name,
     owner,
     autoApprove,
+    onUndecided,
     onDetails: (told) => { details = told; },
     signal,
   });
@@ -105,6 +106,11 @@ export async function askApproval(
     approvedCalls.add(args);
     return { args };
   }
-  const refusal = `Error: Tool call "${call.name}" was denied by the approval gate.`;
-  return { refusal: feedback ? `${refusal} Do not retry it as it is. Guidance: ${feedback}` : refusal };
+  return { refusal: refusalOf(call.name, feedback) };
+}
+
+/** What the model is told of a call that was denied. */
+export function refusalOf(name: string, feedback?: string | null): string {
+  const refusal = `Error: Tool call "${name}" was denied by the approval gate.`;
+  return feedback ? `${refusal} Do not retry it as it is. Guidance: ${feedback}` : refusal;
 }

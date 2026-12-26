@@ -22,6 +22,8 @@ export type {
   AgentGuardrailInput, AgentHooksInput, AgentWebConfig, AgentTeamProcess, AgentTeamStartOptions,
   AgentTeamStartDictOptions, AgentTeamStartOptionsInput,
 } from './simple';
+export { RunSuspendedError } from './run-suspended';
+export type { ApprovalResolution, PendingApproval } from './run-suspended';
 export type { AgentTeamRunOptions, AgentTeamStartResultOptions, AgentTeamStreamOptions } from './team';
 export type { TeamUsageMetrics, TeamUsageReport, TeamUsageSummary } from './team-usage';
 export type { TeamEvent, TeamEventSource, TeamResult, TeamTaskResult, TeamRunError } from './team-run';

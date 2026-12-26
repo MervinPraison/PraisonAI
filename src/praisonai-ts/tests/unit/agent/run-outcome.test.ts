@@ -215,6 +215,7 @@ describe('RunOutcome (agent/run_outcome.py)', () => {
     expect(TERMINAL_REASON_PRECEDENCE).toEqual({
       completed: 0, failed: 1, content_filtered: 2, refused: 2, length_truncated: 2,
       aborted: 3, cancelled: 4, hard_timeout: 5,
+      suspended: 0, // not in Python
     });
   });
 

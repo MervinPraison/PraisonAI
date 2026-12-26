@@ -47,6 +47,7 @@ import type { AgentAnswerEvent, AgentAnswerOptions, TypedOutput } from './loop/t
 import type { Infer, JsonSchema, Schema, Written } from '../tools/infer';
 import type { TurnNotes } from './loop/record';
 import type { EndedRun } from './run-outcome';
+import { isSuspended, type ApprovalResolution } from './run-suspended';
 import type { AutonomyResult, RunAutonomousOptions, RunHost, RunInternals } from './autonomous-run';
 import type { GoalStore, RunGoalOptions } from '../goal/loop';
 import type { EvaluationLoopResult, RunUntilOptions } from '../eval/loop';
@@ -188,7 +189,9 @@ export type StopReason =
   /** The model's token limit cut the answer; the text is what there was. */
   | 'length_truncated'
   /** The provider withheld all or part of the answer. */
-  | 'content_filtered';
+  | 'content_filtered'
+  /** A person has to approve a tool first: see `onApproval`. */
+  | 'suspended';
 
 /**
  * A single conversation message, as stored on the Agent.
@@ -271,6 +274,7 @@ const TERMINAL_CHAT_ERROR_NAMES = new Set([
   'BudgetExceededError',
   'InterruptedError',
   'ModelRequestBlocked',
+  'RunSuspendedError',
   'ToolExecutionError',
 ]);
 
@@ -510,6 +514,8 @@ export class Agent {
   readonly durable: boolean;
   /** The file of `durable`. */
   readonly journalPath?: string;
+  /** Whether a run waits for an approval, or ends and goes on later. */
+  readonly onApproval: 'wait' | 'suspend';
   /**
    * Text the agent last produced, for {@link Agent.getResult}. `null` until the
    * agent has completed a turn; set by {@link Agent.runTurn}, which every
@@ -781,6 +787,7 @@ export class Agent {
     this.signal = config.signal;
     this.durable = config.durable ?? false;
     this.journalPath = config.journalPath;
+    this.onApproval = config.onApproval ?? 'wait';
 
     // Python-parity options with a non-null Python default.
     this.planning = config.planning ?? false;
@@ -1030,7 +1037,6 @@ export class Agent {
         if (config[name] !== undefined && config[name] !== false) hasNoEffect('Agent', name, 'The `runtime` runs the whole turn.');
       }
     }
-    if (this.durable) this.checkDurable();
     this._reflectionConfig = resolveReflection(config.reflection);
     this._templates = resolveTemplates(config.templates);
     this._toolSearchConfig = resolveToolSearch(config.toolSearch);
@@ -1040,6 +1046,7 @@ export class Agent {
     // Autonomy decides which tool calls need a human, so it shapes the
     // approval gate (Python bridges `full_auto` to an auto-approve backend).
     this._autonomyConfig = resolveAutonomy(config.autonomy);
+    if (this.durable || this.onApproval !== 'wait') this.checkDurable();
     if (this._autonomyConfig?.enabled) {
       if (!this.approvalManager) {
         // `full_auto` never prompts, so it needs no handler; the other levels
@@ -1741,10 +1748,14 @@ export class Agent {
     });
   }
   
-  /** Whether this agent can write down its runs, or an error that says why not. With `resume`, also go on with one. */
+  /** Whether this agent can write down its runs, or an error that says why not. With `resume` or `'suspend'`, also go on with one. */
   private checkDurable(resume = false): void {
-    if (resume && (this.planning || (this._autonomyConfig?.enabled && this._autonomyConfig.mode === 'iterative'))) {
-      throw new TypeError('resumeRunId does not work with planning or autonomy');
+    const suspends = this.onApproval === 'suspend';
+    if (!suspends && this.onApproval !== 'wait') throw new TypeError(`onApproval is 'wait' or 'suspend', not ${JSON.stringify(this.onApproval)}.`);
+    if (suspends && !this.durable) throw new TypeError("onApproval: 'suspend' needs durable: true, to go on with the run later.");
+    if (suspends && this.journalPath === ':memory:') throw new TypeError("onApproval: 'suspend' does not work with journalPath ':memory:', which ends with the program.");
+    if ((resume || suspends) && (this.planning || (this._autonomyConfig?.enabled && this._autonomyConfig.mode === 'iterative'))) {
+      throw new TypeError(`${suspends ? "onApproval: 'suspend'" : 'resumeRunId'} does not work with planning or autonomy`);
     }
     if (!isOnNode()) throw new Error('durable needs Node.js: it writes a file.');
     if (this._managedBackend || this._runtime) throw new TypeError('durable does not work with backend, runOn or runtime, which run the tools themselves.');
@@ -1759,6 +1770,7 @@ export class Agent {
       handOff: (handoff, args, turn, signal) => this.executeHandoff(handoff, args, turn, signal),
       maxCalls: this.maxToolCallsPerTurn,
       approval: this.approvalManager,
+      suspends: this.onApproval === 'suspend',
       autonomyLevel: this._autonomyConfig?.enabled ? this._autonomyConfig.level : undefined,
       config: this._toolConfig,
       place: this._toolPlace,
@@ -1884,6 +1896,21 @@ export class Agent {
     return this.start(prompt, withRunMark({ ...options, stream: options?.stream ?? false }, { silent }) as AgentStreamOptions);
   }
 
+  /**
+   * Answer a question of a run that ended with `'suspended'`, see `onApproval`. It is only written down, here or in
+   * another process: the tool runs when `start(task, { resumeRunId: runId })` goes on with the run. The first answer
+   * counts; another one, or one for a run that has ended, throws an error with the code `APPROVAL_NOT_OPEN`.
+   *
+   * @param id - the `id` of one of the `pendingApprovals`
+   * @example
+   * await agent.resolveApproval(runId, id, { approved: false, reason: 'Too expensive. Look for another one.' });
+   */
+  async resolveApproval(runId: string, id: string, answer: ApprovalResolution): Promise<void> {
+    if (!isOnNode()) throw new Error('resolveApproval() needs Node.js: it writes a file.');
+    const { resolveApproval } = await loadNodeOnly<typeof import('./loop/suspend')>('agent/loop/suspend');
+    return resolveApproval(this.journalPath, runId, id, answer);
+  }
+
   /** `run`, and what it did and how it ended in place of its answer or its error. */
   private async runForOutcome<T>(options: { returnOutcome?: boolean; errorsAsNull?: boolean }, run: (options: any) => Promise<T>): Promise<EndedRun<T>> {
     const { returnOutcome: _, errorsAsNull: _null, ...own } = options;
@@ -1900,7 +1927,7 @@ export class Agent {
     onEvent: ((event: AgentEvent) => void) | undefined,
     options?: AgentChatOptions,
   ): Promise<string> {
-    if (options?.resumeRunId !== undefined) this.checkDurable(true);
+    if (options?.resumeRunId !== undefined || this.onApproval === 'suspend') this.checkDurable(true);
     const iterative = this._autonomyConfig?.enabled && this._autonomyConfig.mode === 'iterative';
     if (!(iterative || this.planning) || runScopeOf(options) || runStepOf(options) || this._managedBackend || this._runtime) {
       return this.runRecorded(prompt, previousResult, onToken, signal, onEvent, options);
@@ -2524,7 +2551,7 @@ export class Agent {
     } catch (error) {
       // Preserve a more specific reason (e.g. 'max_steps') if already set.
       // `runTurn` says how a stopped run ended: this may be what it left behind.
-      if (!signal?.aborted) this.lastStopReason = turn.stopReason ??= 'error';
+      if (!signal?.aborted) this.lastStopReason = turn.stopReason ??= isSuspended(error) ? 'suspended' : 'error';
       const { providerId: provider, modelId: model } = parseModelString(this.llm);
       if ((error as { modelName?: string } | undefined)?.modelName === 'unknown') nameModel(error, { provider, model });
       await logErrorOnce('Error in agent execution', error, signal);

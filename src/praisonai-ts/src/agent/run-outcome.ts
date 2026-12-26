@@ -15,6 +15,7 @@
  */
 import type { AgentCostSummary } from './features/budget';
 import type { RunStep } from './loop/types';
+import { isSuspended, type PendingApproval } from './run-suspended';
 import type { AgentMessage, StopReason } from './simple';
 
 // ============================================================================
@@ -326,7 +327,9 @@ export type TerminalReason =
    * code is `REFUSED`. A refusal in words, where no schema was asked for, is an answer: `completed`.
    */
   | 'refused'
-  | 'length_truncated';
+  | 'length_truncated'
+  /** With `onApproval: 'suspend'`: not over yet. A person has to answer first, and then the run `runId` goes on. */
+  | 'suspended';
 
 /**
  * Provider-side terminal reasons derived from the LLM `finish_reason`/refusal
@@ -346,6 +349,7 @@ export const PROVIDER_BLOCK_REASONS: readonly TerminalReason[] = Object.freeze([
  */
 export const TERMINAL_REASON_PRECEDENCE: Readonly<Record<TerminalReason, number>> = Object.freeze({
   completed: 0,
+  suspended: 0,
   failed: 1,
   content_filtered: 2,
   refused: 2,
@@ -373,6 +377,8 @@ export interface RunOutcomeInit<T = string> {
   usage?: AgentCostSummary;
   stopReason?: StopReason | null;
   durationMs?: number;
+  runId?: string;
+  pendingApprovals?: readonly PendingApproval[];
 }
 
 /** Lower-cased error name substrings that classify an exception. */
@@ -438,6 +444,10 @@ export class RunOutcome<T = string> {
   /** As `agent.lastStopReason`, but of this run. */
   readonly stopReason: StopReason | null;
   readonly durationMs: number;
+  /** Of a `'suspended'` run: what `resolveApproval()` and `resumeRunId` take. */
+  readonly runId?: string;
+  /** Of a `'suspended'` run: the calls that wait for a person. */
+  readonly pendingApprovals?: readonly PendingApproval[];
 
   constructor(init: RunOutcomeInit<T>) {
     this.reason = init.reason;
@@ -450,6 +460,8 @@ export class RunOutcome<T = string> {
     this.usage = init.usage ?? { tokensIn: 0, tokensOut: 0, cost: 0, llmCalls: 0 };
     this.stopReason = init.stopReason ?? null;
     this.durationMs = init.durationMs ?? 0;
+    if (init.runId !== undefined) this.runId = init.runId;
+    if (init.pendingApprovals) this.pendingApprovals = init.pendingApprovals;
     Object.freeze(this);
   }
 
@@ -483,6 +495,7 @@ export class RunOutcome<T = string> {
       return new RunOutcome({ reason: 'aborted', output });
     }
     const message = exc instanceof Error ? exc.message : String(exc);
+    if (isSuspended(exc)) return new RunOutcome({ reason: 'suspended', output, error: message, runId: exc.runId, pendingApprovals: exc.pendingApprovals });
     return new RunOutcome({ reason: 'failed', output, error: message });
   }
 }

@@ -6,6 +6,7 @@ import { onModelUsage, type AgentCostSummary } from '../features/budget';
 import type { TurnTranscript } from '../features/turn-transcript';
 import { PROVIDER_BLOCK_REASONS, RunOutcome, type EndedRun, type TerminalReason } from '../run-outcome';
 import { createAsyncStore, type AsyncStore } from '../run-scope';
+import { isSuspended } from '../run-suspended';
 import type { AgentEvent, AgentMessage, StopReason } from '../simple';
 import type { ModelReply, RunStep, RunToolCall } from './types';
 
@@ -155,6 +156,7 @@ const cutBy = (stopped: StopReason | undefined) => PROVIDER_BLOCK_REASONS.find((
 /** Why a run that threw `error` ended. `stopped` is what its last turn said. */
 function reasonOf(error: unknown, stopped: StopReason | undefined): [TerminalReason, StopReason] {
   const { reason } = RunOutcome.fromException(error);
+  if (reason === 'suspended') return [reason, reason];
   if (stopped === 'timeout' || reason === 'hard_timeout') return ['hard_timeout', 'timeout'];
   if (reason === 'aborted') return ['aborted', 'cancelled'];
   if (stopped === 'cancelled' || reason === 'cancelled') return ['cancelled', 'cancelled'];
@@ -190,6 +192,7 @@ export async function recordRun<T>(budget: object, run: (log: RunLog) => Promise
     const { partialText, message } = (error ?? {}) as { partialText?: unknown; message?: unknown };
     return new RunOutcome<T>({
       ...did, reason, stopReason, cause: error,
+      ...(isSuspended(error) && { runId: error.runId, pendingApprovals: error.pendingApprovals }),
       text: typeof partialText === 'string' ? partialText : '',
       error: String(message || error),
     }) as EndedRun<T>;

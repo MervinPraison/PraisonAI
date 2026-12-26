@@ -5,6 +5,7 @@
  */
 
 import { askWhenNeeded } from '../agent/features/approval-gate';
+import { isSuspended } from '../agent/run-suspended';
 import { approvedArguments } from '../ai/tool-approval';
 import { timerDelay } from '../utils/timers';
 import {
@@ -390,7 +391,7 @@ export class FunctionTool<TParams = any, TResult = any> {
       } catch (error) {
         attempt += 1;
         const kind = classifyToolError(error);
-        if (attempt >= maxAttempts || !retryOn.includes(kind) || context?.signal?.aborted) {
+        if (attempt >= maxAttempts || !retryOn.includes(kind) || context?.signal?.aborted || isSuspended(error)) {
           throw error;
         }
         const delay = retryDelayMs(policy, attempt - 1);

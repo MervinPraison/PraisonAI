@@ -12,6 +12,11 @@ export const handoffTools = shared<Function, Handoff>('handoffTools');
 /** The agent behind each tool that `asTool()` made. It runs tools of its own. */
 export const agentsAsTools = shared<object, object>('agentsAsTools');
 
+/** The agent that the function of a tool hands its work to: one made with `asTool()`, or the target of a handoff. */
+export function agentBehind(run: Function | undefined): { durable?: boolean } | undefined {
+  return run && (handoffTools.get(run)?.targetAgent ?? agentsAsTools.get(toolObjects.get(run) ?? run));
+}
+
 /** Notes that `tool` passes its work to the same agent as `from`, if that has one. */
 export function sameAgent<T extends object>(from: object, tool: T): T {
   const agent = agentsAsTools.get(from);

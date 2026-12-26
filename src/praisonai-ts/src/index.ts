@@ -1129,6 +1129,8 @@ export {
   RunTerminal, isSticky, isSticky as is_sticky, mergeRunTerminal, mergeRunTerminal as merge_run_terminal,
   collapse,
 } from './agent/run-outcome';
+export { RunSuspendedError } from './agent/run-suspended';
+export type { ApprovalResolution, PendingApproval } from './agent/run-suspended';
 export type {
   AgentRunStatus, AgentRunOutcomeInit, AgentRunOutcomeOptions, AgentRunOutcomeFailureOptions,
   TerminalReason, RunOutcomeInit,

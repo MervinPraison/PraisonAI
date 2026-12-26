@@ -21,8 +21,9 @@ import type { ToolSearchAssembly } from '../features/tool-search';
 import { resolveUnderlyingCall } from '../features/tool-search-option';
 import type { Handoff } from '../handoff';
 import type { RunScope } from '../run-scope';
+import { isSuspended, type PendingApproval } from '../run-suspended';
 import type { AgentEvent } from '../simple';
-import { handoffTools, toolObjects } from './tool-objects';
+import { agentBehind, handoffTools, toolObjects } from './tool-objects';
 import type { DurableCall, DurableRun } from './durable';
 import type { LoopMessage, LoopToolCall, RunToolCall } from './types';
 
@@ -42,6 +43,8 @@ export interface ToolHost {
   /** Calls over this number are answered, not run (Python `split_at_tool_limit`). */
   maxCalls: number;
   approval?: ApprovalManager;
+  /** `onApproval: 'suspend'`: a `durable` run ends at a question, in place of waiting for the answer. */
+  suspends?: boolean;
   /** Calls that this level of `autonomy` lets through are not asked about. */
   autonomyLevel?: AutonomyLevel;
   /** `toolConfig`: time limit, retries, size of the output. */
@@ -93,6 +96,8 @@ interface Call {
   name: string;
   args: Args;
   announced: boolean;
+  /** A call before it waits for a person, so this one is only asked about, and nobody hears of it unless it waits too. */
+  ahead: boolean;
 }
 
 /**
@@ -100,7 +105,7 @@ interface Call {
  * calls. They are checked in order and then run together, unless
  * `toolConfig.parallel` is false or a call must run alone (features/tool-round.ts).
  * Whatever goes wrong is an answer to the model; only a cancelled run rejects, at once,
- * and a `durable` one whose journal cannot be written.
+ * and a `durable` one whose journal cannot be written or that waits for a person.
  */
 export async function runToolCalls(
   host: ToolHost, toolCalls: readonly LoopToolCall[], { turn, signal, onEvent, record }: ToolCallOptions = {},
@@ -109,17 +114,21 @@ export async function runToolCalls(
   const durable = turn?.durable;
   const asked = toolCalls.slice(0, host.maxCalls);
   if (turn?.toolCalls !== undefined) turn.toolCalls += asked.length;
+  const waiting: PendingApproval[] = [];
 
   const callAt = (at: number): Call => {
     const { id, function: { name } } = toolCalls[at];
-    return { at, id, name, args: {}, announced: false };
+    return { at, id, name, args: {}, announced: false, ahead: waiting.length > 0 };
   };
   const announce = (call: Call): void => {
+    if (call.ahead) return;
     onEvent?.({ type: 'tool_call', callId: call.id, name: call.name, args: call.args });
     call.announced = true;
   };
   // `ok` is said, never guessed: a tool that failed with a message reads like one that succeeded with it.
-  const answer = ({ at, id, name, args }: Call, ok: boolean, content: string, failure?: unknown): Promise<undefined> | undefined => {
+  const answer = ({ at, id, name, args, ahead }: Call, ok: boolean, content: string, failure?: unknown): Promise<undefined> | undefined => {
+    // Again, and for good, when the run goes on.
+    if (ahead) return undefined;
     const tell = (): undefined => {
       answers[at] = { role: 'tool', tool_call_id: id, name, content };
       if (record) record[at] = { callId: id, name, args, ok, output: content };
@@ -129,11 +138,20 @@ export async function runToolCalls(
   };
   const failed = async (call: Call, error: any): Promise<void> => {
     if (signal?.aborted) throw signal.reason ?? error;
+    if (error?.code === 'JOURNAL_NOT_WRITTEN' && error.runId === durable?.runId) throw error;
+    if (call.ahead) return;
     await Logger.error(`Error executing tool ${call.name}: ${error?.message ?? error}`, error);
     // Every result has its call before it, also when the arguments could not be read.
     if (!call.announced) announce(call);
     // A tool can throw anything, also a text or nothing at all.
-    await answer(call, false, `Error: ${String(error?.message || (typeof error !== 'object' && error) || 'Unknown error')}`, modelErrorIn(error));
+    await answer(call, false, `Error: ${String(error?.message || (typeof error !== 'object' && error) || 'Unknown error')}${
+      durable?.askedBefore(call.id)?.run ? ' It may have done its work: do not call it again before you know that it did not.' : ''}`, modelErrorIn(error));
+  };
+  const wait = (call: Call, open: readonly PendingApproval[]): undefined => {
+    waiting.push(...open);
+    call.ahead = false;
+    if (!call.announced) announce(call);
+    return undefined;
   };
 
   /** With `durable`: the call has its result from before the run was cut off, and nobody is told again. */
@@ -179,12 +197,20 @@ export async function runToolCalls(
       if (refusal) return answer(call, false, refusal);
       if (!found) throw new Error(`Function ${name} not registered`);
 
-      const hooked = hookedCall(host, name, call.args, id, turn);
+      // What was shown to a person has been through the hooks. They can still refuse it.
+      const shown = durable?.askedBefore(id);
+      const hooked = hookedCall(host, name, shown?.args ?? call.args, id, turn);
       const { args: hookedArgs, blockedBy } = await beforeTool(host.agent, hooked);
       if (blockedBy) return answer(call, false, `Error: Tool call "${name}" was blocked by a ${blockedBy} hook.`);
 
-      let input = hookedArgs;
-      if (host.approval) {
+      let input = shown?.args ?? hookedArgs;
+      if (durable && (host.suspends || shown)) {
+        const decision = await durable.approval({ host, call: { id, name, args: input }, run: toolFunction(host, name, turn), turn, signal });
+        stopIfCancelled(signal);
+        if ('waits' in decision) return wait(call, [decision.waits]);
+        if ('refusal' in decision) return answer(call, false, decision.refusal);
+        input = decision.args;
+      } else if (host.approval) {
         const decision = await approveCall(host, { id, name, args: input }, signal, turn);
         // Cancelled while waiting: stop the run, whatever the answer was.
         stopIfCancelled(signal);
@@ -195,6 +221,7 @@ export async function runToolCalls(
         input = decision.args;
       }
 
+      if (call.ahead) return undefined;
       const loops = refuseLoop(turn, name, input);
       if (loops) return answer(call, false, loops);
 
@@ -203,12 +230,15 @@ export async function runToolCalls(
         const noted = durable && await durable.begins({ id, name, args: input });
         let result: unknown;
         let content: string;
+        const passesOn = durable && (host.suspends || shown?.run) && agentBehind(toolFunction(host, name, turn));
+        const work = () => runToolWithHooks(host.agent, { ...hooked, args: input }, signal,
+          () => invokeTool(host, name, input, turn, signal, id, noted));
         try {
-          result = await runToolWithHooks(host.agent, { ...hooked, args: input }, signal,
-            () => invokeTool(host, name, input, turn, signal, id, noted));
+          result = await (passesOn ? durable.handing({ id, name, args: input }, work) : work());
           content = asText(result);
           if (host.config) content = truncateToolOutput(host.config, content);
         } catch (error) {
+          if (passesOn && isSuspended(error)) return void wait(call, error.pendingApprovals);
           return failed(call, error);
         }
         await answer(call, true, content);
@@ -223,6 +253,7 @@ export async function runToolCalls(
   const together = asked.length > 1 && host.config?.parallel !== false;
   const alone = together ? planToolRound(asked, (name) => toolRunsAlone(host, name, turn)) : () => true;
   await runToolRound(asked.length, alone, begin, signal);
+  if (waiting.length) throw durable!.suspended(waiting);
   turn?.repeats?.record(asked, answers);
 
   for (let at = asked.length; at < toolCalls.length; at++) {
@@ -289,9 +320,10 @@ export function hookedCall(host: ToolHost, name: string, args: Args, callId: str
 /** Ask the agent's approval manager about a tool call; its autonomy level may answer. */
 export async function approveCall(
   host: ToolHost, call: { id: string; name: string; args: Args }, signal?: AbortSignal, turn?: ToolTurn,
+  options: { approved?: boolean; onUndecided?: () => void } = {},
 ): Promise<{ args: Args } | { refusal: string }> {
-  const approved = host.autonomyLevel !== undefined && await levelApproves(host.autonomyLevel, call);
-  return askApproval(host.approval!, host.agent, call, signal, { approved, owner: turn?.owner });
+  const approved = options.approved || (host.autonomyLevel !== undefined && await levelApproves(host.autonomyLevel, call));
+  return askApproval(host.approval!, host.agent, call, signal, { ...options, approved, owner: turn?.owner });
 }
 
 /**
