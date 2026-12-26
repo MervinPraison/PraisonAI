@@ -502,6 +502,17 @@ DO NOT use strings for tasks. Each task MUST be a complete object with all four 
         # This should never be reached due to the raise statements above
         raise RuntimeError(f"Failed to generate valid configuration after {max_retries} attempts")
 
+    def _legacy_reflection_config(self):
+        # Only an explicit opt-in should trigger extra model calls.
+        if self.self_reflect is not True:
+            return None
+        from ..config.feature_configs import ReflectionConfig
+        return ReflectionConfig(
+            min_iterations=self.min_reflect,
+            max_iterations=self.max_reflect,
+            llm=self.reflect_llm,
+        )
+
     def _create_agents_and_tasks(self, config: AutoAgentsConfig) -> Tuple[List[Agent], List[Task]]:
         """Create agents and tasks from configuration"""
         agents = []
@@ -516,11 +527,14 @@ DO NOT use strings for tasks. Each task MUST be a complete object with all four 
             # Use consolidated knowledge if provided, else fall back to legacy knowledge_sources
             effective_knowledge = self._knowledge if self._knowledge is not None else self.knowledge_sources
             
-            # Build execution config merging legacy code_execution params
+            # Keep legacy execution settings local to each generated member.
             _effective_execution = self._execution
-            if _effective_execution is None and (self.allow_code_execution or self.code_execution_mode != "safe"):
+            if _effective_execution is None:
                 from ..config.feature_configs import ExecutionConfig
                 _effective_execution = ExecutionConfig(
+                    max_iter=self.max_iter,
+                    max_rpm=self.max_rpm,
+                    max_execution_time=self.max_execution_time,
                     code_execution=bool(self.allow_code_execution),
                     code_mode=self.code_execution_mode,
                 )
@@ -537,10 +551,10 @@ DO NOT use strings for tasks. Each task MUST be a complete object with all four 
                 api_key=self.api_key,
                 # Consolidated params (new SDK contract)
                 output=self._output,  # Overrides verbose/markdown
-                reflection=self._reflection,  # Overrides self_reflect/max_reflect/min_reflect/reflect_llm
+                reflection=self._reflection if self._reflection is not None else self._legacy_reflection_config(),
                 caching=self._caching,  # Overrides cache
                 knowledge=effective_knowledge,  # Overrides knowledge_sources/embedder_config
-                execution=_effective_execution,  # Overrides max_iter + code execution
+                execution=_effective_execution,
                 guardrails=self._guardrails,
                 web=self._web,
                 hooks=self._hooks,
