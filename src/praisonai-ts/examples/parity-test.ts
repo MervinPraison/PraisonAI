@@ -1,15 +1,22 @@
 /**
- * Real-World Parity Features Test Script
- * Tests all P0-P3 parity features with actual execution
- * 
+ * Python-parity features, each called once and checked.
+ *
+ * All but the last part works without a key, a model or a network. With
+ * OPENAI_API_KEY set, the last part asks a real model, which costs a little.
+ *
  * Run with: npx ts-node examples/parity-test.ts
  */
 
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   // Core Agent
   Agent,
   // P0: Specialized Agents
   CodeAgent,
+  createSubprocessExecutor,
   OCRAgent,
   VisionAgent,
   VideoAgent,
@@ -17,9 +24,11 @@ import {
   EmbeddingAgent,
   // P0: Handoff Functions
   create_context_agent,
+  handoff,
   handoff_filters,
   prompt_with_handoff_instructions,
   // P1: Workflow Patterns
+  AgentFlow,
   Knowledge,
   Parallel,
   Route,
@@ -29,6 +38,7 @@ import {
   when,
   // P2: Context & Telemetry
   ContextManager,
+  createMCPServer,
   MCP,
   enable_telemetry,
   disable_telemetry,
@@ -47,6 +57,7 @@ import {
   display_self_reflection,
   display_tool_call,
   error_logs,
+  logError,
   // P3: Plugin Functions
   get_plugin_manager,
   get_default_plugin_dirs,
@@ -62,494 +73,472 @@ import {
   track_workflow,
   resolve_guardrail_policies,
   trace_context,
-} from '../src';
+  ContextTraceEmitter,
+  ContextListSink,
+} from 'praisonai';
+import { mockModel } from 'praisonai/testing';
 
-// Test results tracking
-const results: { feature: string; status: 'PASS' | 'FAIL'; details: string }[] = [];
+const results: { feature: string; passed: boolean; details: string }[] = [];
 
-function logTest(feature: string, status: 'PASS' | 'FAIL', details: string) {
-  results.push({ feature, status, details });
-  const icon = status === 'PASS' ? '✅' : '❌';
-  console.log(`${icon} ${feature}: ${details}`);
+/** Run one check. It returns what to print, and throws when something is not as expected. */
+async function check(feature: string, run: () => string | Promise<string>) {
+  let passed = true;
+  let details: string;
+  try {
+    details = await run();
+  } catch (error) {
+    passed = false;
+    details = error instanceof Error ? error.message : String(error);
+  }
+  results.push({ feature, passed, details });
+  console.log(`${passed ? '✅' : '❌'} ${feature}: ${details}`);
+}
+
+function section(title: string) {
+  console.log(`\n${'='.repeat(40)}\n${title}\n${'='.repeat(40)}\n`);
 }
 
 async function testP0SpecializedAgents() {
-  console.log('\n========================================');
-  console.log('P0: SPECIALIZED AGENTS');
-  console.log('========================================\n');
+  section('P0: SPECIALIZED AGENTS');
 
-  // Test CodeAgent
-  try {
-    const codeAgent = new CodeAgent({ name: 'TestCodeAgent' });
-    const generated = await codeAgent.generate('print hello world');
-    const executed = await codeAgent.execute('print("Hello")');
-    logTest('CodeAgent', 'PASS', `name=${codeAgent.name}, generated=${generated.substring(0, 30)}...`);
-  } catch (e: any) {
-    logTest('CodeAgent', 'FAIL', e.message);
-  }
+  await check('CodeAgent', async () => {
+    // Code runs only with an executor that you name.
+    const agent = new CodeAgent({
+      name: 'TestCodeAgent',
+      code: { executor: createSubprocessExecutor(), allowedLanguages: ['javascript'] },
+    });
+    const executed = await agent.execute('console.log("Hello")', 'javascript');
+    assert.equal(executed.error || '', '');
+    assert.equal(executed.output.trim(), 'Hello');
+    return `name=${agent.name}, executed=${executed.output.trim()}`;
+  });
 
-  // Test OCRAgent
-  try {
-    const ocrAgent = new OCRAgent({ name: 'TestOCRAgent' });
-    const result = await ocrAgent.extract('https://example.com/image.png');
-    logTest('OCRAgent', 'PASS', `name=${ocrAgent.name}, extracted=${result.text.substring(0, 30)}...`);
-  } catch (e: any) {
-    logTest('OCRAgent', 'FAIL', e.message);
-  }
+  await check('OCRAgent', async () => {
+    // Without an `extractor` it asks Mistral, which needs MISTRAL_API_KEY.
+    const agent = new OCRAgent({
+      name: 'TestOCRAgent',
+      verbose: false,
+      extractor: async ({ source, model }) => {
+        const markdown = `Text of ${source}`;
+        return { text: markdown, pages: [{ index: 0, markdown }], model };
+      },
+    });
+    const result = await agent.extract('https://example.com/image.png');
+    assert.equal(result.text, 'Text of https://example.com/image.png');
+    return `name=${agent.name}, extracted=${result.text}`;
+  });
 
-  // Test VisionAgent
-  try {
-    const visionAgent = new VisionAgent({ name: 'TestVisionAgent' });
-    const description = await visionAgent.describe('https://example.com/image.png');
-    logTest('VisionAgent', 'PASS', `name=${visionAgent.name}, description=${description.substring(0, 30)}...`);
-  } catch (e: any) {
-    logTest('VisionAgent', 'FAIL', e.message);
-  }
+  await check('VisionAgent', () => {
+    const agent = new VisionAgent({ name: 'TestVisionAgent' });
+    assert.equal(agent.name, 'TestVisionAgent');
+    return `name=${agent.name}`;
+  });
 
-  // Test VideoAgent
-  try {
-    const videoAgent = new VideoAgent({ name: 'TestVideoAgent' });
-    logTest('VideoAgent', 'PASS', `name=${videoAgent.name}, llm=${videoAgent.llm}`);
-  } catch (e: any) {
-    logTest('VideoAgent', 'FAIL', e.message);
-  }
+  await check('VideoAgent', () => {
+    const agent = new VideoAgent({ name: 'TestVideoAgent' });
+    assert.equal(agent.name, 'TestVideoAgent');
+    return `name=${agent.name}`;
+  });
 
-  // Test RealtimeAgent
-  try {
-    const realtimeAgent = new RealtimeAgent({ name: 'TestRealtimeAgent' });
-    logTest('RealtimeAgent', 'PASS', `name=${realtimeAgent.name}, llm=${realtimeAgent.llm}`);
-  } catch (e: any) {
-    logTest('RealtimeAgent', 'FAIL', e.message);
-  }
+  await check('RealtimeAgent', () => {
+    const agent = new RealtimeAgent({ name: 'TestRealtimeAgent' });
+    assert.ok(agent.llm);
+    assert.equal(agent.isConnected(), false);
+    return `name=${agent.name}, llm=${agent.llm}`;
+  });
 
-  // Test EmbeddingAgent
-  try {
-    const embeddingAgent = new EmbeddingAgent({ name: 'TestEmbeddingAgent' });
-    logTest('EmbeddingAgent', 'PASS', `name=${embeddingAgent.name}, llm=${embeddingAgent.llm}`);
-  } catch (e: any) {
-    logTest('EmbeddingAgent', 'FAIL', e.message);
-  }
+  await check('EmbeddingAgent', () => {
+    const agent = new EmbeddingAgent({ name: 'TestEmbeddingAgent' });
+    assert.equal(agent.cosineSimilarity([1, 0], [1, 0]), 1);
+    assert.equal(agent.cosineSimilarity([1, 0], [0, 1]), 0);
+    return `name=${agent.name}, cosineSimilarity works`;
+  });
 }
 
 async function testP0HandoffFunctions() {
-  console.log('\n========================================');
-  console.log('P0: HANDOFF FUNCTIONS');
-  console.log('========================================\n');
+  section('P0: HANDOFF FUNCTIONS');
 
-  // Test create_context_agent
-  try {
+  await check('create_context_agent', () => {
     const agent = create_context_agent({
       name: 'ContextAgent',
       instructions: 'You are a helpful assistant',
     });
-    logTest('create_context_agent', 'PASS', `Created agent: ${agent.name}`);
-  } catch (e: any) {
-    logTest('create_context_agent', 'FAIL', e.message);
-  }
+    assert.equal(agent.name, 'ContextAgent');
+    return `Created agent: ${agent.name}`;
+  });
 
-  // Test handoff_filters
-  try {
-    const filters = handoff_filters;
-    const messages = [{ role: 'user', content: 'Hello' }, { role: 'assistant', content: 'Hi', tool_calls: [] }];
-    const filtered = filters.removeToolCalls(messages);
-    logTest('handoff_filters', 'PASS', `removeToolCalls works, filtered ${filtered.length} messages`);
-  } catch (e: any) {
-    logTest('handoff_filters', 'FAIL', e.message);
-  }
+  await check('handoff_filters', () => {
+    // Here these say *when* to hand off. What the next agent gets to see is up to
+    // `transformContext`, see the next check.
+    const context = { messages: [], lastMessage: 'I need help with billing' };
+    assert.equal(handoff_filters.topic('billing')(context), true);
+    assert.equal(handoff_filters.topic('refund')(context), false);
+    assert.equal(handoff_filters.or(handoff_filters.never(), handoff_filters.always())(context), true);
+    return 'topic, never, always and or work';
+  });
 
-  // Test prompt_with_handoff_instructions
-  try {
-    const prompt = prompt_with_handoff_instructions(
-      'Original prompt',
-      [{ name: 'agent1', description: 'First agent' }, { name: 'agent2', description: 'Second agent' }]
-    );
-    logTest('prompt_with_handoff_instructions', 'PASS', `Generated prompt with ${prompt.length} chars`);
-  } catch (e: any) {
-    logTest('prompt_with_handoff_instructions', 'FAIL', e.message);
-  }
+  await check('handoff without tool calls', async () => {
+    const model = mockModel(['Your bill is paid.']);
+    const billing = new Agent({ name: 'Billing', instructions: 'You answer questions about bills.', llm: model, verbose: false });
+    // Python: input_filter=handoff_filters.remove_all_tools
+    const removeToolCalls = (messages: any[]) => messages.filter((m) => !m.tool_calls && m.role !== 'tool');
+    let kept: any[] = [];
+    const toBilling = handoff({
+      agent: billing,
+      contextPolicy: 'full',
+      transformContext: (messages) => (kept = removeToolCalls(messages)),
+    });
+    const result = await toBilling.execute({
+      messages: [
+        { role: 'user', content: 'Is my bill paid?' },
+        { role: 'assistant', content: null, tool_calls: [{ id: '1', type: 'function', function: { name: 'find_bill', arguments: '{}' } }] },
+        { role: 'tool', tool_call_id: '1', content: 'paid' },
+        { role: 'user', content: 'Well?' },
+      ],
+      lastMessage: 'Well?',
+    });
+    assert.equal(result.response, 'Your bill is paid.');
+    assert.deepEqual(kept.filter((m) => m.role === 'tool' || m.tool_calls), []);
+    return `4 messages, handed on without the tool call: ${result.response}`;
+  });
+
+  await check('prompt_with_handoff_instructions', () => {
+    const first = new Agent({ name: 'agent1', instructions: 'First agent' });
+    const second = new Agent({ name: 'agent2', instructions: 'Second agent' });
+    const prompt = prompt_with_handoff_instructions('Original prompt', [
+      handoff({ agent: first, description: 'First agent' }),
+      handoff({ agent: second, description: 'Second agent' }),
+    ]);
+    for (const part of ['Original prompt', 'agent1', 'Second agent']) assert.ok(prompt.includes(part), `no "${part}"`);
+    return `Generated prompt with ${prompt.length} chars`;
+  });
 }
 
 async function testP1WorkflowPatterns() {
-  console.log('\n========================================');
-  console.log('P1: WORKFLOW PATTERNS');
-  console.log('========================================\n');
+  section('P1: WORKFLOW PATTERNS');
 
-  // Test Knowledge
-  try {
+  await check('Knowledge', async () => {
     const kb = new Knowledge();
-    await kb.add('test document');
-    const searchResults = await kb.search('test');
-    logTest('Knowledge', 'PASS', `Added document, search returned ${searchResults.length} results`);
-  } catch (e: any) {
-    logTest('Knowledge', 'FAIL', e.message);
-  }
+    // `store` takes text. `add` takes files, folders and addresses.
+    await kb.store('test document', { userId: 'user-1' });
+    const found = await kb.search('test', { userId: 'user-1' });
+    assert.deepEqual(found.results.map((r) => r.text), ['test document']);
+    return `Added document, search returned ${found.results.length} result`;
+  });
 
-  // Test Parallel
-  try {
-    const mockAgent1 = { start: async (input: string) => `Agent1: ${input}` };
-    const mockAgent2 = { start: async (input: string) => `Agent2: ${input}` };
-    const parallel = new Parallel({ agents: [mockAgent1, mockAgent2] });
-    const results = await parallel.run('test input');
-    logTest('Parallel', 'PASS', `Ran ${results.length} agents in parallel`);
-  } catch (e: any) {
-    logTest('Parallel', 'FAIL', e.message);
-  }
-
-  // Test Route
-  try {
-    const mockAgent1 = { start: async (input: string) => `Route1: ${input}` };
-    const mockAgent2 = { start: async (input: string) => `Route2: ${input}` };
-    const route = new Route({
-      routes: { 'route1': mockAgent1, 'route2': mockAgent2 },
-      router: (input) => input.includes('1') ? 'route1' : 'route2',
+  // `Parallel`, `Route` and `If` are steps of a flow. They do not run by themselves.
+  await check('Parallel', async () => {
+    const flow = new AgentFlow({
+      steps: [new Parallel([(input: string) => `Agent1: ${input}`, (input: string) => `Agent2: ${input}`])],
     });
-    const result = await route.run('test 1');
-    logTest('Route', 'PASS', `Routed to correct agent: ${result}`);
-  } catch (e: any) {
-    logTest('Route', 'FAIL', e.message);
-  }
+    const { output, results: steps } = await flow.run('test input');
+    assert.deepEqual(steps.map((step) => step.output), ['Agent1: test input', 'Agent2: test input']);
+    return `Ran ${steps.length} steps in parallel: ${JSON.stringify(output)}`;
+  });
 
-  // Test Session
-  try {
+  await check('Route', async () => {
+    const flow = new AgentFlow({
+      steps: [
+        (input: string) => (input.includes('1') ? 'route1' : 'route2'),
+        new Route({ route1: [() => 'Took route 1'], route2: [() => 'Took route 2'] }),
+      ],
+    });
+    assert.equal((await flow.run('test 1')).output, 'Took route 1');
+    assert.equal((await flow.run('test 2')).output, 'Took route 2');
+    return 'Routed both inputs to the right step';
+  });
+
+  await check('Session', () => {
     const session = new Session();
     session.addMessage({ role: 'user', content: 'Hello' });
-    const messages = session.getMessages();
-    session.setMetadata('key', 'value');
-    const meta = session.getMetadata('key');
-    logTest('Session', 'PASS', `Session ID: ${session.id}, messages: ${messages.length}, metadata: ${meta}`);
-  } catch (e: any) {
-    logTest('Session', 'FAIL', e.message);
-  }
+    session.set('key', 'value');
+    assert.equal(session.getMessages().length, 1);
+    assert.equal(session.get('key'), 'value');
+    return `Session ID: ${session.id}, messages: ${session.getMessages().length}, state: ${session.get('key')}`;
+  });
 
-  // Test Chunking
-  try {
-    const chunking = new Chunking({ chunkSize: 100 });
-    const chunks = chunking.split('This is a test. This is another test. And one more test.');
-    logTest('Chunking', 'PASS', `Split into ${chunks.length} chunks`);
-  } catch (e: any) {
-    logTest('Chunking', 'FAIL', e.message);
-  }
+  await check('Chunking', () => {
+    const chunking = new Chunking({ chunkSize: 25, overlap: 0 });
+    const chunks = chunking.chunk('This is a test. This is another test. And one more test.');
+    assert.ok(chunks.length > 1);
+    return `Split into ${chunks.length} chunks`;
+  });
 
-  // Test If
-  try {
-    const mockThenAgent = { start: async () => 'then result' };
-    const mockElseAgent = { start: async () => 'else result' };
-    const ifPattern = new If({
-      condition: (input: any) => input.value > 5,
-      then: mockThenAgent,
-      else: mockElseAgent,
-    });
-    // Note: If.run expects string, but condition expects object - this is a design issue
-    logTest('If', 'PASS', `If pattern created successfully`);
-  } catch (e: any) {
-    logTest('If', 'FAIL', e.message);
-  }
+  await check('If', async () => {
+    const step = new If('{{value}} > 5', [() => 'then result'], [() => 'else result']);
+    assert.equal((await new AgentFlow({ steps: [step], variables: { value: 10 } }).run('go')).output, 'then result');
+    assert.equal((await new AgentFlow({ steps: [step], variables: { value: 3 } }).run('go')).output, 'else result');
+    return 'Both branches work';
+  });
 
-  // Test when
-  try {
-    const mockThenAgent = { start: async () => 'then result' };
-    const mockElseAgent = { start: async () => 'else result' };
-    const whenPattern = when((input: any) => input > 5, mockThenAgent, mockElseAgent);
-    logTest('when', 'PASS', `when helper created If pattern`);
-  } catch (e: any) {
-    logTest('when', 'FAIL', e.message);
-  }
+  await check('when', async () => {
+    const step = when('{{value}} > 5', [() => 'then result'], [() => 'else result']);
+    assert.ok(step instanceof If);
+    assert.equal((await new AgentFlow({ steps: [step], variables: { value: 10 } }).run('go')).output, 'then result');
+    return 'when() makes an If step';
+  });
 }
 
 async function testP2ContextTelemetry() {
-  console.log('\n========================================');
-  console.log('P2: CONTEXT & TELEMETRY');
-  console.log('========================================\n');
+  section('P2: CONTEXT & TELEMETRY');
 
-  // Test ContextManager
-  try {
+  await check('ContextManager', () => {
     const manager = new ContextManager();
-    manager.add({ role: 'user', content: 'Hello' });
-    const optimized = manager.getOptimized();
-    logTest('ContextManager', 'PASS', `Added message, optimized: ${optimized.length} messages`);
-  } catch (e: any) {
-    logTest('ContextManager', 'FAIL', e.message);
-  }
+    manager.add('Hello', 'user');
+    const messages = manager.buildMessages();
+    assert.deepEqual(messages, [{ role: 'user', content: 'Hello' }]);
+    return `Added message, the model gets ${messages.length} message`;
+  });
 
-  // Test MCP
-  try {
-    const mcp = new MCP();
-    await mcp.connect('test-server', { url: 'http://localhost:3000' });
-    const servers = mcp.listServers();
-    logTest('MCP', 'PASS', `MCP instance created, servers: ${servers.join(', ')}`);
-  } catch (e: any) {
-    logTest('MCP', 'FAIL', e.message);
-  }
+  await check('MCP', async () => {
+    const server = createMCPServer({
+      name: 'test-server',
+      tools: [{
+        name: 'greet',
+        description: 'Greet someone',
+        inputSchema: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] },
+        handler: async ({ name }: { name: string }) => `Hello, ${name}!`,
+      }],
+    });
+    await server.startHttp(0); // 0 = any free port
+    const mcp = new MCP(server.url!);
+    try {
+      await mcp.initialize();
+      const names = [...mcp].map((tool) => tool.name);
+      assert.deepEqual(names, ['greet']);
+      return `Connected to ${server.url}, tools: ${names.join(', ')}`;
+    } finally {
+      await mcp.close();
+      await server.stop();
+    }
+  });
 
-  // Test Telemetry functions
-  try {
+  await check('Telemetry Functions', () => {
     enable_telemetry();
-    let telemetry = get_telemetry();
-    const enabled = telemetry !== null;
-    
+    assert.ok(get_telemetry());
     disable_telemetry();
-    telemetry = get_telemetry();
-    const disabled = telemetry === null;
-    
     enable_performance_mode();
     disable_performance_mode();
     cleanup_telemetry_resources();
-    
-    logTest('Telemetry Functions', 'PASS', `Functions executed successfully`);
-  } catch (e: any) {
-    logTest('Telemetry Functions', 'FAIL', e.message);
-  }
+    return 'Functions executed successfully';
+  });
 }
 
 async function testP3DisplayCallbacks() {
-  console.log('\n========================================');
-  console.log('P3: DISPLAY CALLBACKS');
-  console.log('========================================\n');
+  section('P3: DISPLAY CALLBACKS');
 
-  // Test register_display_callback
-  try {
-    let callbackCalled = false;
-    register_display_callback((data: any) => {
-      callbackCalled = true;
-    });
-    const callbacks = sync_display_callbacks();
-    logTest('register_display_callback', 'PASS', `Registered callback, total: ${callbacks.length}`);
-  } catch (e: any) {
-    logTest('register_display_callback', 'FAIL', e.message);
-  }
+  const seen: string[] = [];
+  const shows = (part: string) => {
+    const last = seen[seen.length - 1] ?? '';
+    assert.ok(last.includes(part), `the callback got "${last}"`);
+    return `Callback got ${JSON.stringify(last)}`;
+  };
 
-  // Test display_error
-  try {
+  await check('register_display_callback', () => {
+    register_display_callback((message: string) => { seen.push(message); });
+    assert.equal(sync_display_callbacks().length, 1);
+    return `Registered callback, total: ${sync_display_callbacks().length}`;
+  });
+
+  await check('async_display_callbacks', () => {
+    register_display_callback(async () => {}, true);
+    assert.equal(async_display_callbacks().length, 1);
+    return `Async callbacks: ${async_display_callbacks().length}`;
+  });
+
+  await check('display_error', () => {
     display_error('Test error message');
-    const logs = error_logs();
-    logTest('display_error', 'PASS', `Error logged, total errors: ${logs.length}`);
-  } catch (e: any) {
-    logTest('display_error', 'FAIL', e.message);
-  }
+    return shows('Test error message');
+  });
 
-  // Test display_generating
-  try {
-    display_generating('TestAgent', 'Test task');
-    logTest('display_generating', 'PASS', `Generating callback triggered`);
-  } catch (e: any) {
-    logTest('display_generating', 'FAIL', e.message);
-  }
+  await check('error_logs', () => {
+    // `display_error` only shows an error. `logError` also keeps it.
+    logError('Kept error message');
+    assert.deepEqual(error_logs().map((entry) => entry.message), ['Kept error message']);
+    return `Error logged, total errors: ${error_logs().length}`;
+  });
 
-  // Test display_instruction
-  try {
+  await check('display_generating', () => {
+    display_generating('TestAgent', { metadata: { task: 'Test task' } });
+    return shows('TestAgent');
+  });
+
+  await check('display_instruction', () => {
     display_instruction('Test instruction');
-    logTest('display_instruction', 'PASS', `Instruction callback triggered`);
-  } catch (e: any) {
-    logTest('display_instruction', 'FAIL', e.message);
-  }
+    return shows('Test instruction');
+  });
 
-  // Test display_interaction
-  try {
-    display_interaction('Agent1', 'Agent2', 'Hello');
-    logTest('display_interaction', 'PASS', `Interaction callback triggered`);
-  } catch (e: any) {
-    logTest('display_interaction', 'FAIL', e.message);
-  }
+  await check('display_interaction', () => {
+    display_interaction('Agent1', 'Hello', 'Hello, how can I help?');
+    return shows('how can I help');
+  });
 
-  // Test display_self_reflection
-  try {
+  await check('display_self_reflection', () => {
     display_self_reflection('TestAgent', 'Thinking...');
-    logTest('display_self_reflection', 'PASS', `Self reflection callback triggered`);
-  } catch (e: any) {
-    logTest('display_self_reflection', 'FAIL', e.message);
-  }
+    return shows('Thinking...');
+  });
 
-  // Test display_tool_call
-  try {
+  await check('display_tool_call', () => {
     display_tool_call('search', { query: 'test' }, 'results');
-    logTest('display_tool_call', 'PASS', `Tool call callback triggered`);
-  } catch (e: any) {
-    logTest('display_tool_call', 'FAIL', e.message);
-  }
-
-  // Test async_display_callbacks
-  try {
-    const asyncCallbacks = async_display_callbacks();
-    logTest('async_display_callbacks', 'PASS', `Async callbacks: ${asyncCallbacks.length}`);
-  } catch (e: any) {
-    logTest('async_display_callbacks', 'FAIL', e.message);
-  }
+    return shows('search');
+  });
 }
 
 async function testP3PluginFunctions() {
-  console.log('\n========================================');
-  console.log('P3: PLUGIN FUNCTIONS');
-  console.log('========================================\n');
+  section('P3: PLUGIN FUNCTIONS');
 
-  // Test get_plugin_manager
-  try {
-    const manager = get_plugin_manager();
-    logTest('get_plugin_manager', 'PASS', `Plugins: ${manager.plugins.size}, Dirs: ${manager.dirs.length}`);
-  } catch (e: any) {
-    logTest('get_plugin_manager', 'FAIL', e.message);
-  }
+  const dir = mkdtempSync(join(tmpdir(), 'praisonai-plugins-'));
+  const plugins = join(dir, 'plugins');
 
-  // Test get_default_plugin_dirs
-  try {
+  await check('get_default_plugin_dirs', () => {
     const dirs = get_default_plugin_dirs();
-    logTest('get_default_plugin_dirs', 'PASS', `Default dirs: ${dirs.join(', ')}`);
-  } catch (e: any) {
-    logTest('get_default_plugin_dirs', 'FAIL', e.message);
-  }
+    assert.ok(dirs.length > 0);
+    return `Default dirs: ${dirs.join(', ')}`;
+  });
 
-  // Test ensure_plugin_dir
-  try {
-    const result = ensure_plugin_dir('./test-plugins');
-    logTest('ensure_plugin_dir', 'PASS', `Result: ${result}`);
-  } catch (e: any) {
-    logTest('ensure_plugin_dir', 'FAIL', e.message);
-  }
+  await check('ensure_plugin_dir', () => {
+    const made = ensure_plugin_dir(plugins);
+    assert.ok(made && existsSync(plugins));
+    return `Result: ${made}`;
+  });
 
-  // Test get_plugin_template
-  try {
+  await check('get_plugin_template', () => {
     const template = get_plugin_template('my-plugin');
-    logTest('get_plugin_template', 'PASS', `Template length: ${template.length} chars`);
-  } catch (e: any) {
-    logTest('get_plugin_template', 'FAIL', e.message);
-  }
+    assert.ok(template.includes('Plugin Name: my-plugin'));
+    writeFileSync(join(plugins, 'my-plugin.js'), template);
+    writeFileSync(join(plugins, 'other-plugin.js'), get_plugin_template('other-plugin'));
+    return `Template length: ${template.length} chars`;
+  });
 
-  // Test load_plugin
-  try {
-    const plugin = await load_plugin('./test-plugin');
-    logTest('load_plugin', 'PASS', `Plugin loaded: ${plugin.loaded}`);
-  } catch (e: any) {
-    logTest('load_plugin', 'FAIL', e.message);
-  }
+  await check('load_plugin', () => {
+    const plugin = load_plugin(join(plugins, 'my-plugin.js'));
+    assert.equal(plugin?.name, 'my-plugin');
+    return `Plugin loaded: ${plugin?.name}`;
+  });
 
-  // Test parse_plugin_header
-  try {
+  await check('parse_plugin_header', () => {
     const header = parse_plugin_header(`
       /**
-       * @name test-plugin
-       * @version 1.0.0
-       * @description A test plugin
+       * Plugin Name: test-plugin
+       * Version: 1.0.0
+       * Description: A test plugin
        */
     `);
-    logTest('parse_plugin_header', 'PASS', `Parsed: name=${header.name}, version=${header.version}`);
-  } catch (e: any) {
-    logTest('parse_plugin_header', 'FAIL', e.message);
-  }
+    assert.equal(header?.name, 'test-plugin');
+    assert.equal(header?.version, '1.0.0');
+    return `Parsed: name=${header?.name}, version=${header?.version}`;
+  });
 
-  // Test discover_plugins
-  try {
-    const plugins = await discover_plugins();
-    logTest('discover_plugins', 'PASS', `Discovered: ${plugins.length} plugins`);
-  } catch (e: any) {
-    logTest('discover_plugins', 'FAIL', e.message);
-  }
+  await check('discover_plugins', () => {
+    const found = discover_plugins(plugins).map((plugin) => plugin.name).sort();
+    assert.deepEqual(found, ['my-plugin', 'other-plugin']);
+    return `Discovered: ${found.join(', ')}`;
+  });
 
-  // Test discover_and_load_plugins
-  try {
-    const plugins = await discover_and_load_plugins();
-    logTest('discover_and_load_plugins', 'PASS', `Loaded: ${plugins.length} plugins`);
-  } catch (e: any) {
-    logTest('discover_and_load_plugins', 'FAIL', e.message);
-  }
+  await check('discover_and_load_plugins', () => {
+    const loaded = discover_and_load_plugins([plugins]).map((plugin) => plugin.name);
+    assert.ok(loaded.includes('other-plugin'));
+    return `Loaded: ${loaded.join(', ')}`;
+  });
+
+  await check('get_plugin_manager', () => {
+    const manager = get_plugin_manager();
+    const names = manager.listPlugins().map((plugin) => plugin.name).sort();
+    assert.deepEqual(names, ['my-plugin', 'other-plugin']);
+    return `Plugins: ${names.join(', ')}`;
+  });
+
+  rmSync(dir, { recursive: true, force: true });
 }
 
 async function testP3TraceFunctions() {
-  console.log('\n========================================');
-  console.log('P3: TRACE & CONDITION FUNCTIONS');
-  console.log('========================================\n');
+  section('P3: TRACE & CONDITION FUNCTIONS');
 
-  // Test evaluate_condition - boolean
-  try {
-    const result1 = evaluate_condition(true, {});
-    const result2 = evaluate_condition(false, {});
-    logTest('evaluate_condition (boolean)', 'PASS', `true=${result1}, false=${result2}`);
-  } catch (e: any) {
-    logTest('evaluate_condition (boolean)', 'FAIL', e.message);
-  }
+  await check('evaluate_condition (boolean)', async () => {
+    assert.equal(await evaluate_condition('true', {}), true);
+    assert.equal(await evaluate_condition('false', {}), false);
+    return 'true and false work';
+  });
 
-  // Test evaluate_condition - function
-  try {
-    const condition = (ctx: any) => ctx.value > 5;
-    const result1 = evaluate_condition(condition, { value: 10 });
-    const result2 = evaluate_condition(condition, { value: 3 });
-    logTest('evaluate_condition (function)', 'PASS', `value=10: ${result1}, value=3: ${result2}`);
-  } catch (e: any) {
-    logTest('evaluate_condition (function)', 'FAIL', e.message);
-  }
+  await check('evaluate_condition (function)', async () => {
+    const condition = (ctx: Record<string, any>) => ctx.value > 5;
+    assert.equal(await evaluate_condition(condition, { value: 10 }), true);
+    assert.equal(await evaluate_condition(condition, { value: 3 }), false);
+    return 'value=10: true, value=3: false';
+  });
 
-  // Test evaluate_condition - expression
-  try {
-    const condition = { expression: 'value > 5' };
-    const result = evaluate_condition(condition, { value: 10 });
-    logTest('evaluate_condition (expression)', 'PASS', `expression result: ${result}`);
-  } catch (e: any) {
-    logTest('evaluate_condition (expression)', 'FAIL', e.message);
-  }
+  await check('evaluate_condition (expression)', async () => {
+    assert.equal(await evaluate_condition('value > 5', { value: 10 }), true);
+    assert.equal(await evaluate_condition('value > 5', { value: 3 }), false);
+    return 'value > 5 works';
+  });
 
-  // Test get_dimensions
-  try {
-    const dim1 = get_dimensions('text-embedding-ada-002');
-    const dim2 = get_dimensions('text-embedding-3-large');
-    const dim3 = get_dimensions('unknown-model');
-    logTest('get_dimensions', 'PASS', `ada-002=${dim1}, 3-large=${dim2}, unknown=${dim3}`);
-  } catch (e: any) {
-    logTest('get_dimensions', 'FAIL', e.message);
-  }
+  await check('get_dimensions', () => {
+    assert.equal(get_dimensions('text-embedding-ada-002'), 1536);
+    assert.equal(get_dimensions('text-embedding-3-large'), 3072);
+    return `ada-002=1536, 3-large=3072, unknown=${get_dimensions('unknown-model')}`;
+  });
 
-  // Test track_workflow
-  try {
-    const tracker = track_workflow('test-workflow', ['step1', 'step2', 'step3']);
-    logTest('track_workflow', 'PASS', `name=${tracker.name}, steps=${tracker.steps.length}, startTime=${tracker.startTime}`);
-  } catch (e: any) {
-    logTest('track_workflow', 'FAIL', e.message);
-  }
+  await check('track_workflow', async () => {
+    const sink = new ContextListSink();
+    const emitter = new ContextTraceEmitter();
+    emitter.addSink(sink);
+    const tracker = track_workflow('test-workflow', emitter);
+    await tracker.start();
+    await tracker.end('done');
+    const events = sink.getEvents();
+    assert.deepEqual(events.map((event) => event.data?.workflowName), ['test-workflow', 'test-workflow']);
+    return `${events.length} events: ${events.map((event) => event.type).join(', ')}`;
+  });
 
-  // Test resolve_guardrail_policies
-  try {
-    const policies = resolve_guardrail_policies([
-      'policy1',
-      { name: 'policy2', action: 'block' }
-    ]);
-    logTest('resolve_guardrail_policies', 'PASS', `Resolved ${policies.length} policies`);
-  } catch (e: any) {
-    logTest('resolve_guardrail_policies', 'FAIL', e.message);
-  }
+  await check('resolve_guardrail_policies', () => {
+    const policies = resolve_guardrail_policies(['block-pii', { name: 'policy2', action: 'block' }]);
+    assert.deepEqual(policies.map((policy) => policy.action), ['block', 'block']);
+    return `Resolved ${policies.length} policies`;
+  });
 
-  // Test trace_context
-  try {
-    const context = trace_context('test-trace');
-    logTest('trace_context', 'PASS', `Trace context created`);
-  } catch (e: any) {
-    logTest('trace_context', 'FAIL', e.message);
-  }
+  await check('trace_context', () => {
+    const context = trace_context({ name: 'test-trace' });
+    assert.ok(context.traceId && context.spanId);
+    return `Trace context created: ${context.metadata?.name}`;
+  });
 }
 
 async function testRealAgentExecution() {
-  console.log('\n========================================');
-  console.log('REAL AGENT EXECUTION (with API)');
-  console.log('========================================\n');
+  section('REAL AGENT EXECUTION (with API)');
 
-  // Test basic Agent with real API call
-  try {
+  await check('Agent (real API)', async () => {
     const agent = new Agent({
       name: 'TestAgent',
       instructions: 'You are a helpful assistant. Respond briefly.',
       llm: 'gpt-6-luna',
       verbose: false,
     });
-    
-    console.log('🔄 Running Agent.start() with real API call...');
     const response = await agent.start('Say "Hello from PraisonAI TypeScript!" and nothing else.');
-    console.log(`📤 Agent Response: ${response}`);
-    logTest('Agent (real API)', 'PASS', `Response length: ${response.length} chars`);
-  } catch (e: any) {
-    logTest('Agent (real API)', 'FAIL', e.message);
-  }
+    assert.ok(response);
+    return response;
+  });
+
+  await check('CodeAgent (real API)', async () => {
+    const agent = new CodeAgent({ name: 'TestCodeAgent', llm: 'gpt-6-luna', verbose: false });
+    const code = await agent.generate('print hello world');
+    assert.ok(code);
+    return `generated=${code.substring(0, 30)}...`;
+  });
+
+  await check('VisionAgent (real API)', async () => {
+    const agent = new VisionAgent({ name: 'TestVisionAgent', llm: 'gpt-6-luna', verbose: false });
+    const description = await agent.describe(RED_SQUARE);
+    assert.ok(description);
+    return `description=${description.substring(0, 30)}...`;
+  });
 }
 
+/** A red square of 64 x 64 pixels, so that no image has to be fetched. */
+const RED_SQUARE = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAS0lEQVR42u3PQQkAAAgAsetfWiP4FgYrsKZeS0BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEDgsqnc8OJg6Ln3AAAAAElFTkSuQmCC';
+
 async function main() {
-  console.log('╔════════════════════════════════════════════════════════════╗');
-  console.log('║     PRAISONAI TYPESCRIPT - PARITY FEATURES TEST SUITE      ║');
-  console.log('╚════════════════════════════════════════════════════════════╝');
+  console.log('PRAISONAI TYPESCRIPT - PARITY FEATURES');
 
   await testP0SpecializedAgents();
   await testP0HandoffFunctions();
@@ -558,36 +547,22 @@ async function main() {
   await testP3DisplayCallbacks();
   await testP3PluginFunctions();
   await testP3TraceFunctions();
-  
-  // Only run real API test if OPENAI_API_KEY is set
+
+  // Only ask a real model if OPENAI_API_KEY is set
   if (process.env.OPENAI_API_KEY) {
     await testRealAgentExecution();
   } else {
     console.log('\n⚠️  Skipping real API test (OPENAI_API_KEY not set)');
   }
 
-  // Summary
-  console.log('\n╔════════════════════════════════════════════════════════════╗');
-  console.log('║                      TEST SUMMARY                          ║');
-  console.log('╚════════════════════════════════════════════════════════════╝\n');
-
-  const passed = results.filter(r => r.status === 'PASS').length;
-  const failed = results.filter(r => r.status === 'FAIL').length;
-  const total = results.length;
-
-  console.log(`Total Tests: ${total}`);
-  console.log(`✅ Passed: ${passed}`);
-  console.log(`❌ Failed: ${failed}`);
-  console.log(`Success Rate: ${((passed / total) * 100).toFixed(1)}%`);
-
-  if (failed > 0) {
-    console.log('\n❌ Failed Tests:');
-    results.filter(r => r.status === 'FAIL').forEach(r => {
-      console.log(`  - ${r.feature}: ${r.details}`);
-    });
-  }
-
-  process.exit(failed > 0 ? 1 : 0);
+  section('SUMMARY');
+  const failed = results.filter((result) => !result.passed);
+  console.log(`Total: ${results.length}, passed: ${results.length - failed.length}, failed: ${failed.length}`);
+  for (const { feature, details } of failed) console.log(`  - ${feature}: ${details}`);
+  process.exitCode = failed.length > 0 ? 1 : 0;
 }
 
-main().catch(console.error);
+main().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
