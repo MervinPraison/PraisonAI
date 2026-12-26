@@ -236,6 +236,23 @@ def test_an_empty_list_is_a_limit_that_closes_everything():
     assert client.get("/api/agents", headers=_auth(LIMITED)).json() == {"agents": []}
 
 
+def test_no_route_is_open_to_a_key_that_may_use_nothing():
+    # Walks the app, so a route added later without a limit check fails here.
+    app = _app(api_keys={LIMITED: {"name": "crm", "agents": []}}).get_app()
+    client = TestClient(app)
+    names = {"team_name": "desk", "flow_name": "nightly", "run_id": "r1", "session_id": "s1"}
+    status = {
+        (method, route.path): client.request(
+            method, route.path.format(**names), json={"message": "hi"}, headers=_auth(LIMITED),
+        ).status_code
+        for route in app.routes if route.path.startswith("/api/")
+        for method in getattr(route, "methods", None) or ()
+    }
+    # The list is open, and empty for this key (see the test above).
+    assert status.pop(("GET", "/api/agents")) == 200
+    assert len(status) >= 9 and set(status.values()) == {403}
+
+
 @pytest.mark.parametrize("config", [{"api_key": SINGLE}, {"api_keys": KEYS}])
 def test_a_request_without_a_known_caller_is_refused(monkeypatch, config):
     # The routes do not rely on the middleware alone.

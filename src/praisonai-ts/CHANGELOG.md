@@ -2,8 +2,11 @@
 
 What changed in each release of the `praisonai` npm package.
 
-## Unreleased
+## 1.15.0 (unreleased)
 
+- `retry` asks again when the stream of an answer broke off before the caller saw a part of it.
+  Before, the run failed with the code `INCOMPLETE`. A tool that ran does not run again. With
+  version 6 of the `ai` package such an error also has this code now, and not `UNKNOWN`.
 - A WhatsApp bot answers users whose phone number Meta does not show. It knows them by their user id, such as
   `US.13491208655302741918`. `allowedUsers`, `blocklist`, `ownerUserId` and approvals look at both ids of a WhatsApp
   user, so both can be listed; with a `blocklist`, a sender without a visible number is not answered, unless the user id
