@@ -43,7 +43,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Failover | 2 | 1 | 621 |
 | ✅ Files | 2 | 7 | 2734 |
 | ✅ Flow | 1 | 3 | 815 |
-| ✅ Gateway | 7 | 113 | 42632 |
+| ✅ Gateway | 7 | 113 | 42662 |
 | ✅ Guardrails | 5 | 5 | 3180 |
 | ✅ Handoffs | 11 | 6 | 3216 |
 | ✅ Hooks | 2 | 9 | 5649 |
@@ -70,7 +70,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Routing | 1 | 2 | 430 |
 | ✅ Sandbox | 5 | 7 | 3781 |
 | ✅ Security | 1 | 3 | 3429 |
-| ✅ Sessions | 4 | 20 | 8704 |
+| ✅ Sessions | 4 | 20 | 8710 |
 | ✅ Skills | 6 | 15 | 5995 |
 | ✅ Tasks | 2 | 10 | 3634 |
 | ✅ Telemetry | 1 | 2 | 681 |
@@ -87,7 +87,7 @@ This report compares **Python SDK feature categories** against **Python document
 
 These docs exist but don't match any implemented feature category:
 
-- ℹ️ Database (35 docs, 7375 lines)
+- ℹ️ Database (35 docs, 7372 lines)
 - ℹ️ Documents (1 docs, 810 lines)
 - ℹ️ Teams (2 docs, 422 lines)
 
