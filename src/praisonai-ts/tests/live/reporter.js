@@ -13,18 +13,29 @@ const inWorkflow = process.env.GITHUB_ACTIONS === 'true';
 
 /** The values of every key in the environment, longest first. */
 const secrets = Object.entries(process.env)
-  .filter(([name, value]) => /(_KEY|_TOKEN|_SECRET)$/.test(name) && value && value.length >= 8)
+  // Clients trim a key as well: one that was pasted with a line break is printed without it.
+  .map(([name, value = '']) => [name, value.trim()])
+  .filter(([name, value]) => /(_KEY|_TOKEN|_SECRET)$/.test(name) && value.length >= 8)
   .map(([, value]) => value).sort((a, b) => b.length - a.length);
 const withoutKeys = (text) => secrets.reduce((clean, secret) => clean.split(secret).join('[key]'), String(text))
-  .replace(/\b(sk-[\w-]{8}|AIza)[\w-]{10,}/g, '[key]');
+  .replace(/\b(sk-[\w-]{8}|AIza|AQ\.)[\w-]{10,}/g, '[key]')
+  // Providers name the account in their errors, Google as `projects/123` or `project 123`.
+  .replace(/\b(org-|proj_)[A-Za-z0-9]{8,}/g, '$1[hidden]')
+  .replace(/\b(projects?[/ =:]|project_number[:= ])\d{4,}/gi, '$1[hidden]');
 
 for (const stream of [process.stdout, process.stderr]) {
   const write = stream.write.bind(stream);
   stream.write = (chunk, ...rest) => write(typeof chunk === 'string' ? withoutKeys(chunk) : chunk, ...rest);
 }
 
-/** After the limit is reached, the other cases only say so. */
-const wasRun = ({ failureMessages = [] }) => !failureMessages.some((message) => /Not run: the limit/.test(message));
+/**
+ * Why a case failed. After the limit is reached the other cases only say so, and so does
+ * the second try of the case that reached it. What the checks after such a try say means
+ * nothing. jest keeps the errors of the first try in `retryReasons`.
+ */
+const failuresOf = ({ failureMessages, retryReasons }) => [failureMessages ?? [], retryReasons ?? []]
+  .filter((messages) => !messages.some((message) => /^(Error: )?Not run: /.test(message))).flat();
+const wasRun = (result) => result.status !== 'failed' || failuresOf(result).length > 0;
 
 const dollars = (value) => `$${value.toFixed(value < 0.01 ? 5 : 4)}`;
 const cell = (text) => withoutKeys(text).replace(/\x1b\[[\d;]*m/g, '').replace(/[\r\n|<>`]+/g, ' ').trim();
@@ -86,7 +97,7 @@ class LiveReporter extends DefaultReporter {
     const paid = new Map(lines.filter(({ type }) => type === 'paid').map((line) => [line.id, line.usd]));
     const costs = lines.filter(({ type }) => type === 'asked' || type === 'more')
       .map((line) => ({ ...line, usd: line.type === 'more' ? line.usd : paid.get(line.id) ?? line.most, assumed: line.type === 'asked' && !paid.has(line.id) }));
-    return { costs, stopped: lines.find(({ type }) => type === 'stopped')?.reason };
+    return { costs, stopped: lines.filter(({ type }) => type === 'stopped').map(({ reason }) => reason) };
   }
 
   summary(finished) {
@@ -98,7 +109,7 @@ class LiveReporter extends DefaultReporter {
     const lines = [
       `## Live tests of the JavaScript SDK${standIn ? ' against stand-ins (no provider was asked, no money was spent)' : ''}`, '',
       ...(finished ? [] : ['**This run did not come to its end.**', '']),
-      ...(stopped ? [`**${stopped}**`, ''] : []),
+      ...stopped.flatMap((reason) => [`**${reason}**`, '']),
       ...(this.broken ? [`**${this.broken}**`, ''] : []),
       `Total cost: **${dollars(sum(costs))}** of ${dollars(budget)} at most, in ${costs.filter(({ type }) => type === 'asked').length} requests and ${Math.round((Date.now() - this.started) / 1000)} seconds.`
         + (assumed.length ? ` ${dollars(sum(assumed))} of it is assumed: ${assumed.length} requests failed or were cancelled, and count with the most they could cost.` : ''), '',
@@ -114,9 +125,9 @@ class LiveReporter extends DefaultReporter {
     if (results.length) {
       lines.push('| Provider | Way | Case | Result | Seconds | Cost |', '|---|---|---|---|---|---|');
       for (const result of results.filter(wasRun)) {
-        const { ancestorTitles: [label, way = ''], title, status, duration, invocations, fullName, failureMessages } = result;
+        const { ancestorTitles: [label, way = ''], title, status, duration, invocations, fullName } = result;
         const again = invocations > 1 ? ' at the second try' : '';
-        const why = status === 'failed' ? `: ${cell((failureMessages?.[0] ?? '').split(/\n\s+at /)[0]).slice(0, 300)}` : '';
+        const why = status === 'failed' ? `: ${cell((failuresOf(result)[0] ?? '').split(/\n\s+at /)[0]).slice(0, 300)}` : '';
         lines.push(`| ${label} | ${way} | ${cell(title)} | ${status}${status === 'passed' ? again : ''}${why} | ${((duration ?? 0) / 1000).toFixed(1)} | ${dollars(sum(costs.filter(({ test }) => test === fullName)))} |`);
       }
       lines.push('');

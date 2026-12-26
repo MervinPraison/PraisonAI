@@ -40,13 +40,16 @@ export function liveAgent(provider: ProviderId, options: AgentOptions): Agent {
 export function beginTest(): void {
   agents = [];
   linesBefore = runLedger().lines().length;
-  if (runLedger().stopped()) throw brief('Not run: the limit of this run is reached.');
+  const provider = (Object.keys(PROVIDERS) as ProviderId[]).find((id) => testName().startsWith(`${PROVIDERS[id].label} `));
+  const reason = runLedger().stopped(provider);
+  // The reporter knows such a case by its first words.
+  if (reason) throw brief(`Not run: ${reason}`);
 }
 
 /** An error without a stack, which would only name this file. */
 const brief = (message: string): Error => Object.assign(new Error(message), { stack: message });
 
-/** Adds what the SDK counted beyond the ledger, so that the higher of both counts, and fails the test that reached the limit. */
+/** Adds what the SDK counted beyond the ledger, so that the higher of both counts, and fails the test after which no more is asked. */
 export function endTest(): void {
   const own = runLedger();
   const lines = own.lines().slice(linesBefore);

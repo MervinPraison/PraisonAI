@@ -9,6 +9,10 @@
  * - when a client, or jest, tries again: each try is a request of its own;
  * - when a request fails, is cancelled, or says nothing of its cost: the most counts;
  * - for all test files together: they share the file, and jest runs them one by one.
+ *
+ * A provider that fails again and again would use up the money of the others, as
+ * each failed request counts with the most. After FAILURES_IN_A_ROW nothing more is
+ * asked of it, and the others go on.
  */
 import * as fs from 'node:fs';
 import providers from './providers.json';
@@ -33,15 +37,22 @@ const LONGEST_REQUEST = 90_000;
 /** Tokens that a provider may add to what we send: its own words about tools, and a picture. */
 const ADDED_TOKENS = 3000;
 
-export interface Tokens { input: number; output: number; cacheWrite: number }
+/** Failures of one provider (429 or 5xx), one after the other, after which it is left alone. */
+export const FAILURES_IN_A_ROW = 5;
+/** What a dearer service costs at most, in usual prices. A project of OpenAI can have one set for all its requests. */
+const DEARER = 2;
+
+export interface Tokens { input: number; output: number; cacheWrite: number; dearer?: boolean }
 
 /** The lines of the file. `most` is replaced by the `paid` of the same id. */
 type Line =
   | { type: 'asked'; id: string; provider: ProviderId; test: string; client: string; most: number }
-  | { type: 'paid'; id: string; usd: number; input: number; output: number }
+  | { type: 'paid'; id: string; usd: number; input: number; output: number; dearer?: ProviderId }
+  | { type: 'answered'; provider: ProviderId; status: number }
   /** What the SDK counted beyond the lines above. */
   | { type: 'more'; provider: ProviderId; test: string; usd: number }
-  | { type: 'stopped'; test: string; reason: string };
+  /** For all providers, or for the one that is named. */
+  | { type: 'stopped'; test: string; reason: string; provider?: ProviderId };
 
 /** What a run has cost so far, in a file that all test files and the reporter read. */
 export class Ledger {
@@ -63,34 +74,48 @@ export class Ledger {
     return lines.reduce((sum, line) => sum + (line.type === 'asked' ? paid.get(line.id) ?? line.most : line.type === 'more' ? line.usd : 0), 0);
   }
 
-  /** Why no more requests are sent. */
-  stopped(): string | undefined {
-    return this.lines().flatMap((line) => (line.type === 'stopped' ? [line.reason] : []))[0];
+  /** Why no more requests are sent, to any provider or to this one. */
+  stopped(provider?: ProviderId): string | undefined {
+    return this.lines().flatMap((line) => (line.type === 'stopped' && (!line.provider || line.provider === provider) ? [line.reason] : []))[0];
   }
 
   /** The id for a request, or undefined when it might cross the limit. From then on nothing is sent. */
-  reserve(line: Omit<Extract<Line, { type: 'asked' }>, 'type' | 'id'>): string | undefined {
-    if (this.stopped()) return undefined;
+  reserve({ most, ...line }: Omit<Extract<Line, { type: 'asked' }>, 'type' | 'id'>): string | undefined {
+    if (this.stopped(line.provider)) return undefined;
     const total = this.total();
-    if (total + line.most > this.budget) {
+    // Who has answered at a dearer price will do so again.
+    if (this.lines().some((each) => each.type === 'paid' && each.dearer === line.provider)) most *= DEARER;
+    if (total + most > this.budget) {
       this.write({
         type: 'stopped', test: line.test,
-        reason: `The live tests stopped at their limit of $${this.budget}: $${total.toFixed(4)} is counted, and the next request could cost $${line.most.toFixed(4)}.`,
+        reason: `The live tests stopped at their limit of $${this.budget}: $${total.toFixed(4)} is counted, and the next request could cost $${most.toFixed(4)}.`,
       });
       return undefined;
     }
     const id = `${process.pid}-${Date.now().toString(36)}-${++this.made}-${Math.random().toString(36).slice(2, 8)}`;
-    this.write({ type: 'asked', id, ...line });
+    this.write({ type: 'asked', id, most, ...line });
     return id;
+  }
+
+  /** Notes how a provider answered, and leaves it alone when it only fails. */
+  answered(provider: ProviderId, status: number, test: string): void {
+    this.write({ type: 'answered', provider, status });
+    const last = this.lines().flatMap((line) => (line.type === 'answered' && line.provider === provider ? [line.status] : [])).slice(-FAILURES_IN_A_ROW);
+    if (last.length < FAILURES_IN_A_ROW || !last.every((each) => each === 429 || each >= 500) || this.stopped(provider)) return;
+    this.write({
+      type: 'stopped', test, provider,
+      reason: `${PROVIDERS[provider].label} failed ${FAILURES_IN_A_ROW} times in a row (${last.join(', ')}), so nothing more was asked of it.`,
+    });
   }
 }
 
-const usd = ({ input, output, cacheWrite }: Tokens, { price }: { price: { input: number; output: number; cacheWrite: number } }): number =>
-  (input * price.input + output * price.output + cacheWrite * price.cacheWrite) / 1e6;
+const usd = ({ input, output, cacheWrite, dearer }: Tokens, { price }: { price: { input: number; output: number; cacheWrite: number } }): number =>
+  ((input * price.input + output * price.output + cacheWrite * price.cacheWrite) / 1e6) * (dearer ? DEARER : 1);
 
-/** The most tokens that the answer may have, under each name that the providers use. */
+/** The most tokens that the answer may have, under each name that the providers use. Undefined when none limits it. */
 function limitOf(body: any): number | undefined {
-  return body.max_completion_tokens ?? body.max_output_tokens ?? body.max_tokens ?? body.generationConfig?.maxOutputTokens;
+  const given = [body.max_completion_tokens, body.max_output_tokens, body.max_tokens, body.generationConfig?.maxOutputTokens].filter((value) => value !== undefined);
+  return given.length > 0 && given.every((value) => Number.isInteger(value) && value >= 1) ? Math.max(...given) : undefined;
 }
 
 /** The most that a request can cost: a token has at least one byte, and the answer ends at its limit. */
@@ -100,6 +125,7 @@ export function mostOf(provider: ProviderId, rawBody: string, limit: number): nu
   return usd({ input: 0, output: limit, cacheWrite: input }, { price: { ...price, cacheWrite: Math.max(price.input, price.cacheWrite) } });
 }
 
+const isDearer = (service: unknown): boolean => /priority|fast/i.test(String(service));
 const count = (value: unknown): number => (typeof value === 'number' && value > 0 ? value : 0);
 
 /**
@@ -119,6 +145,8 @@ export function tokensIn(text: string): Tokens | undefined {
   const tokens: Tokens = { input: 0, output: 0, cacheWrite: 0 };
   let final = false;
   for (const event of events) {
+    const said = event?.usage ?? event?.message?.usage;
+    tokens.dearer ||= [event?.service_tier, event?.response?.service_tier, said?.service_tier, said?.speed, event?.usageMetadata?.serviceTier].some(isDearer);
     const google = event?.usageMetadata;
     const usage = google ?? event?.usage ?? event?.response?.usage ?? event?.message?.usage;
     if (!usage) continue;
@@ -147,7 +175,7 @@ function counted(response: Response, paid: (tokens: Tokens) => void): Response {
   const read = (more: string) => {
     text += more;
     const tokens = tokensIn(text);
-    if (tokens) paid(tokens);
+    if (tokens) paid({ ...tokens, dearer: tokens.dearer || isDearer(response.headers.get('x-gemini-service-tier')) });
   };
   const body = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
     transform(chunk, controller) {
@@ -193,26 +221,60 @@ export function cappedFetch(send: typeof fetch, { ledger, test = () => '', uncou
       return refusal(`A live test may not ask ${provider} for ${model ?? url.pathname}: its price is not in providers.json.`);
     }
     const limit = limitOf(body);
-    if (typeof limit !== 'number') return refusal('A live test has to set maxTokens: without it, the cost of an answer has no limit.');
+    if (limit === undefined) return refusal('A live test has to set maxTokens, a whole number of at least 1: without it, the cost of an answer has no limit.');
     if (Buffer.byteLength(init.body) > LONGEST_REQUEST) return refusal(`A live test may send ${LONGEST_REQUEST} bytes at most.`);
     // Anything else would cost more than is counted here.
     if ((body.n ?? 1) > 1 || (body.generationConfig?.candidateCount ?? 1) > 1 || costsMore(body)) {
       return refusal('A live test asks for one answer at the usual price, and only offers tools of its own.');
     }
+    const elsewhere = notInBody(body);
+    if (elsewhere) return refusal(`A live test may not send ${elsewhere}: what it stands for is not in the request, so its cost cannot be told.`);
 
     const client = /ai-sdk\//.test(new Headers(init.headers).get('user-agent') ?? '') ? 'ai-sdk' : 'own';
     const id = ledger.reserve({ provider, test: test(), client, most: mostOf(provider, init.body, limit) });
-    if (!id) return refusal(ledger.stopped() ?? 'The live tests stopped at their limit.');
+    if (!id) return refusal(ledger.stopped(provider) ?? 'The live tests stopped at their limit.');
     const response = await send(input, init);
+    ledger.answered(provider, response.status, test());
     return counted(response, (tokens) => ledger.write({
       type: 'paid', id, usd: usd(tokens, PROVIDERS[provider]), input: tokens.input, output: tokens.output,
+      ...(tokens.dearer ? { dearer: provider } : {}),
     }));
   };
 }
 
 /** Whether a tool is one that the provider runs, such as a web search, or the request asks for a dearer service. */
 function costsMore({ tools = [], web_search_options: search, service_tier: tier, serviceTier = tier, speed }: any): boolean {
+  // Claude's own tools have a `type`, and can have an `input_schema` as well.
   const ours = (tool: any) => (tool.functionDeclarations ? Object.keys(tool).length === 1
-    : Boolean(tool.input_schema) || tool.type === 'function');
+    : tool.type === 'function' || (Boolean(tool.input_schema) && ['custom', undefined].includes(tool.type)));
   return Boolean(search ?? serviceTier ?? speed) || !tools.every(ours);
+}
+
+/** Settings that bring in text from elsewhere, or have another model answer. */
+const FROM_ELSEWHERE = ['previous_response_id', 'conversation', 'prompt', 'mcp_servers', 'fallbacks', 'cachedContent', 'cached_content'];
+
+/**
+ * The first field that stands for something the provider gets from elsewhere, which
+ * no byte of the request counts. The AI SDK's `item_reference` may stay: it names
+ * thoughts and calls of the same test, for which ADDED_TOKENS has room.
+ */
+function notInBody({ tools: _tools, ...body }: any): string | undefined {
+  return FROM_ELSEWHERE.find((name) => body[name] != null) ?? partNotInBody(body);
+}
+
+function partNotInBody(value: any): string | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  if (typeof value.file_url === 'string') return 'file_url';
+  if (typeof value.file_id === 'string') return 'file_id';
+  // In Gemini an address; OpenAI's `file_data` is the file itself.
+  if (value.fileData || (value.file_data && typeof value.file_data === 'object')) return 'fileData';
+  const address = value.image_url?.url ?? value.image_url ?? (value.type === 'url' ? value.url : undefined);
+  if (typeof address === 'string' && !/^data:/i.test(address)) return 'the address of a picture or document';
+  for (const [name, part] of Object.entries(value)) {
+    // What a model or a tool of ours has said is only text, whatever its names are.
+    if (name === 'args' || name === 'response' || (name === 'input' && value.type === 'tool_use') || /schema|format/i.test(name)) continue;
+    const found = partNotInBody(part);
+    if (found) return found;
+  }
+  return undefined;
 }

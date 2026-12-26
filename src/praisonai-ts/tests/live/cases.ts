@@ -198,7 +198,9 @@ function basics(provider: ProviderId, agent: MakeAgent, noSuchModel: string): vo
 
   it('says that there is no such model', async () => {
     const error = await failureOf(agent({ stream: false }, { model: noSuchModel }).chat('Hello'));
-    expect(error).toMatchObject({ errorCategory: 'model_not_found', status: 404 });
+    expect(error.errorCategory).toBe('model_not_found');
+    // OpenAI may say it with 400 on /v1/responses.
+    expect(provider === 'openai' ? [400, 404] : [404]).toContain(error.status);
     expect(error.message).toContain(NO_SUCH_MODEL);
   });
 }
@@ -243,7 +245,8 @@ function more(provider: ProviderId, agent: MakeAgent): void {
   });
 
   it('says that the token limit cut the answer', async () => {
-    const outcome = await agent({ reasoningEffort: 'off', stream: false }, { maxTokens: 16 })
+    // Gemini may think a little all the same, and end within 16 tokens before the first word.
+    const outcome = await agent({ reasoningEffort: 'off', stream: false }, { maxTokens: provider === 'google' ? 64 : 16 })
       .run('Write the numbers from 1 to 200 in digits, separated by spaces.', { returnOutcome: true });
     expect(outcome.stopReason).toBe('length_truncated');
   });
@@ -285,13 +288,21 @@ function more(provider: ProviderId, agent: MakeAgent): void {
   });
 
   it('hands the conversation to another agent', async () => {
-    const booking = agent({ name: 'Booking', instructions: 'You answer questions about bookings. The booking code is KX-417.', stream: false });
+    // The goal describes the transfer to Desk. Without one its text would be the instructions, with the code.
+    const booking = agent({
+      name: 'Booking', goal: 'Answer questions about bookings.', stream: false,
+      instructions: 'You answer questions about bookings. The booking code is KX-417.',
+    });
+    const askedByDesk: string[] = [];
     const desk = agent({
       name: 'Desk', instructions: 'You know nothing about bookings. Transfer such questions to Booking, and pass on its answer.',
       handoffs: [booking], stream: false,
+      fetch: (input, init) => { askedByDesk.push(String(init?.body)); return fetch(input, init); },
     });
     const outcome = await desk.run('What is my booking code?', { returnOutcome: true });
     expect(outcome.steps!.flatMap(({ toolCalls }) => toolCalls.map(({ name }) => name))).toEqual(['transfer_to_booking']);
+    // Desk could not have known the code without the transfer.
+    expect(['transfer_to_booking', 'KX-417'].map((words) => askedByDesk[0].includes(words))).toEqual([true, false]);
     expect(outcome.text).toContain('KX-417');
     expect(booking.costSummary.llmCalls).toBe(1);
   });

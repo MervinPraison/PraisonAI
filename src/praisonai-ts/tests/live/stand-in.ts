@@ -29,11 +29,16 @@ function refused(request: RecordedRequest): ScriptedReply | undefined {
   if ((google ? path : body.model).includes(NO_SUCH_MODEL)) {
     return google ? refuse(404, 'NOT_FOUND', `models/${NO_SUCH_MODEL} is not found for API version v1beta.`)
       : protocol === 'anthropic' ? refuse(404, 'not_found_error', `model: ${NO_SUCH_MODEL}`)
-        : refuse(404, 'invalid_request_error', `The model \`${NO_SUCH_MODEL}\` does not exist or you do not have access to it.`, 'model_not_found');
+        // The Responses API is said to answer 400, and Chat Completions 404.
+        : refuse(protocol === 'responses' ? 400 : 404, 'invalid_request_error', `The model \`${NO_SUCH_MODEL}\` does not exist or you do not have access to it.`, 'model_not_found');
   }
   const samples = body.temperature !== undefined || body.top_p !== undefined;
   if (protocol === 'anthropic' && (samples || body.top_k !== undefined || body.thinking?.type === 'enabled')) {
     return refuse(400, 'invalid_request_error', 'This model takes no sampling parameters and no budget_tokens.');
+  }
+  const usedTools = request.messages.some(({ content }) => Array.isArray(content) && content.some(({ type }) => type === 'tool_use' || type === 'tool_result'));
+  if (protocol === 'anthropic' && usedTools && !body.tools?.length) {
+    return refuse(400, 'invalid_request_error', 'Requests which have `tool_use` or `tool_result` blocks must define tools');
   }
   if (protocol === 'openai') {
     if (body.max_tokens !== undefined) return refuse(400, 'invalid_request_error', "Unsupported parameter: 'max_tokens'. Use 'max_completion_tokens' instead.");
