@@ -15,6 +15,11 @@ What changed in each release of the `praisonai` npm package.
   gateway runs on and says why. `--no-watch` turns the watching off. In your own program:
   `watchGatewayConfig(files, onChange)` from `praisonai/gateway/watch`.
 
+### Fixed
+
+- `onReconnectPaused`, `onFrame` or `onToken` of a `GatewayClient` that throws or rejects no longer
+  ends the program. It is logged, and the answer still arrives.
+
 ## 1.14.0 (December 2026)
 
 One loop runs every agent, and an answer can be a checked, typed value. Read

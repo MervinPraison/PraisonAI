@@ -405,3 +405,54 @@ it('runs without a bot that refuses the first agent', async () => {
   expect(await (await connect()).send('hi')).toBe('heard hi');
   errors.mockRestore();
 });
+
+describe('a callback of the client that fails', () => {
+  let logged: jest.SpyInstance;
+  let rejections: unknown[];
+  const onRejection = (reason: unknown) => rejections.push(reason);
+  beforeEach(() => {
+    logged = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    rejections = [];
+    process.on('unhandledRejection', onRejection);
+  });
+  afterEach(async () => {
+    await new Promise((resolve) => setImmediate(resolve));
+    process.removeListener('unhandledRejection', onRejection);
+    logged.mockRestore();
+    expect(rejections).toEqual([]);
+  });
+  const failing = [['throws', () => { throw new Error('mine'); }], ['rejects', async () => { throw new Error('mine'); }]] as const;
+
+  it.each(failing)('onReconnectPaused %s: the client is stopped, and says so', async (_, fail) => {
+    let connections = 0;
+    const server = new WebSocketServer({ port: 0 });
+    server.on('connection', (socket) => {
+      const first = !connections++;
+      socket.on('message', () => {
+        socket.send(JSON.stringify(first ? { type: 'hello_ok', session_id: 's' } : { type: 'hello_error', message: 'no', code: 'gone', next_step: 'do_not_retry' }));
+        socket.close(first ? 1011 : 1000);
+      });
+    });
+    const paused = jest.fn(fail);
+    const client = new GatewayClient({ url: `ws://127.0.0.1:${(server.address() as any).port}`, agentId: 'helper', onReconnectPaused: paused });
+    clients.push(client);
+    try {
+      await client.connect();
+      await expect(client.send('hi')).rejects.toMatchObject({ code: 'gone' });
+      await until(() => logged.mock.calls.length);
+      expect(paused).toHaveBeenCalledWith('gone', 'do_not_retry');
+      expect(logged.mock.calls.join()).toContain('onReconnectPaused failed');
+      await expect(client.send('hi')).rejects.toMatchObject({ code: 'gone' });
+    } finally {
+      server.close();
+    }
+  });
+
+  it.each(failing)('onFrame or onToken %s: the answer arrives', async (_, fail) => {
+    gateway = new WebSocketGateway({ port: 0, agents: { helper: makeAgent() } });
+    await gateway.start();
+    const client = await connect({ onFrame: fail });
+    expect(await client.send('hi', fail)).toBe('heard hi');
+    expect(logged.mock.calls.join()).toMatch(/onFrame failed[^]*onToken failed/);
+  });
+});
