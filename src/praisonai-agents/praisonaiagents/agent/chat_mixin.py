@@ -35,6 +35,7 @@ from .tool_execution import (
 )
 from .interrupt import protect_turn
 from .turn_lock import _turn, awaited, serial_aturn, serial_stream_turn, serial_turn
+from .turn_model import configured_aturn, configured_stream_turn, configured_turn
 
 # Shared lazy display helpers (cached, thread-safe; avoid circular imports)
 from ._lazy_display import _get_console, _get_live, _get_display_functions
@@ -3138,7 +3139,7 @@ class ChatMixin:
             self._openai_client = get_openai_client(api_key=getattr(self, 'api_key', None))
         return create_llm_dispatcher(openai_client=self._openai_client, model=model)
 
-    def _fallback_llm_for(self, model):
+    def _fallback_llm_for(self, model, params=None):
         """Build a throwaway LLM bound to fallback ``model`` for the custom-LLM path.
 
         Never assigned to ``self.llm_instance``, so concurrent turns keep the
@@ -3150,7 +3151,7 @@ class ChatMixin:
         if not isinstance(model, str):
             return model
         from ..llm.llm import LLM
-        params = dict(getattr(self, '_llm_init_params', None) or {})
+        params = dict(params or getattr(self, '_llm_init_params', None) or {})
         primary = str(params.get('model') or self.llm or '')
         # Bare names (no "provider/" prefix) share the configured server.
         prefix = lambda name: name.split('/', 1)[0] if '/' in name else ''
@@ -5670,6 +5671,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
     def chat(self, prompt: str, temperature: Optional[float] = None, tools: Optional[List[Any]] = None, output_json: Optional[Any] = None, output_pydantic: Optional[Type[_OutputT]] = None, reasoning_steps: bool = False, stream: Optional[bool] = None, task_name: Optional[str] = None, task_description: Optional[str] = None, task_id: Optional[str] = None, config: Optional[Dict[str, Any]] = None, force_retrieval: bool = False, skip_retrieval: bool = False, attachments: Optional[List[str]] = None, tool_choice: Optional[str] = None, seed: Optional[int] = None, cancel_token: Optional[Any] = None) -> Optional[Union[str, _OutputT]]: ...
 
     @serial_turn
+    @configured_turn
     def chat(self, prompt: str, temperature: Optional[float] = None, tools: Optional[List[Any]] = None, output_json: Optional[Any] = None, output_pydantic: Optional[Any] = None, reasoning_steps: bool = False, stream: Optional[bool] = None, task_name: Optional[str] = None, task_description: Optional[str] = None, task_id: Optional[str] = None, config: Optional[Dict[str, Any]] = None, force_retrieval: bool = False, skip_retrieval: bool = False, attachments: Optional[List[str]] = None, tool_choice: Optional[str] = None, seed: Optional[int] = None, cancel_token: Optional[Any] = None) -> Optional[Union[str, "BaseModel"]]:
         """
         Chat with the agent.
@@ -5679,6 +5681,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             attachments: Optional list of image/file paths that are ephemeral
                         (used for THIS turn only, NEVER stored in history).
                         Supports: file paths, URLs, or data URIs.
+            config: Optional ``model``, ``provider`` and ``temperature`` for THIS turn only,
+                        such as ``{"model": "anthropic/claude-sonnet-5-5"}``.
             tool_choice: Optional tool choice mode ('auto', 'required', 'none').
                         'required' forces the LLM to call a tool before responding.
             ...other args...
@@ -6436,6 +6440,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
     async def achat(self, prompt: str, temperature: Optional[float] = None, tools: Optional[List[Any]] = None, output_json: Optional[Any] = None, output_pydantic: Optional[Type[_OutputT]] = None, reasoning_steps: bool = False, stream: Optional[bool] = None, task_name: Optional[str] = None, task_description: Optional[str] = None, task_id: Optional[str] = None, config: Optional[Dict[str, Any]] = None, force_retrieval: bool = False, skip_retrieval: bool = False, attachments: Optional[List[str]] = None, tool_choice: Optional[str] = None, seed: Optional[int] = None, cancel_token: Optional[Any] = None) -> Optional[Union[str, _OutputT]]: ...
 
     @serial_aturn
+    @configured_aturn
     async def achat(self, prompt: str, temperature: Optional[float] = None, tools: Optional[List[Any]] = None, output_json: Optional[Any] = None, output_pydantic: Optional[Any] = None, reasoning_steps: bool = False, stream: Optional[bool] = None, task_name: Optional[str] = None, task_description: Optional[str] = None, task_id: Optional[str] = None, config: Optional[Dict[str, Any]] = None, force_retrieval: bool = False, skip_retrieval: bool = False, attachments: Optional[List[str]] = None, tool_choice: Optional[str] = None, seed: Optional[int] = None, cancel_token: Optional[Any] = None) -> Optional[Union[str, "BaseModel"]]:
         """Async version of chat method with self-reflection support.
         
@@ -7737,6 +7742,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         return self._using_custom_llm and _uses_builtin_llm_request_limits(
             self.llm_instance, asynchronous=False, entry="get_response_stream")
 
+    @configured_stream_turn
     def _start_stream_turn(self, prompt: str, **kwargs) -> Generator[str, None, Optional[str]]:
         self._last_stop_reason = "completed"
         self._last_error = None
