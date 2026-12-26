@@ -90,6 +90,10 @@ describe('the app, in Node', () => {
         },
       };
       globals.global = globals.window = globals.self = globals;
+      // The Promise of Hermes calls what `finally` got, also when that is no function.
+      vm.runInNewContext(`Promise.prototype.finally = function (f) {
+        return this.then((value) => Promise.resolve(f()).then(() => value), (error) => Promise.resolve(f()).then(() => { throw error; }));
+      };`, globals);
       const run = (code: string, find: (name: string) => unknown) => {
         const module = { exports: {} as any };
         vm.runInNewContext(`(function (module, exports, require) {${code}\n})`, globals)(module, module.exports, find);
