@@ -1741,8 +1741,9 @@ class WebSocketGateway:
             trace_hook: Optional ``GatewayTraceHook`` (e.g. an OTel exporter
                 plugin, or ``praisonaiagents.gateway.EventBusGatewayTraceHook``
                 to publish structured stage events on an ``EventBus``) fired
-                around each agent turn as an ``agent.run`` stage. ``None``
-                resolves to the zero-cost no-op hook.
+                around each WebSocket and channel turn as an ``agent.run``
+                stage. ``None`` resolves to the zero-cost no-op hook, unless
+                ``gateway.tracing`` or ``--tracing`` asks for trace events.
         """
         self.config = config or GatewayConfig(host=host, port=port)
 
@@ -1750,6 +1751,8 @@ class WebSocketGateway:
         from praisonaiagents.gateway.protocols import resolve_trace_hook
 
         self._trace = resolve_trace_hook(trace_hook)
+        # Issue #8577: CLI ``--tracing/--no-tracing`` wins over ``gateway.tracing``.
+        self._tracing_override: Optional[bool] = None
 
         # Issue #4766: resolve the per-session turn-execution seam. ``None`` (the
         # default) resolves to the zero-cost in-process executor, so every turn
@@ -12039,6 +12042,7 @@ class WebSocketGateway:
                 # Issue #3352: share the gateway's metrics registry so per-turn
                 # prompt-prefix drift increments ``prompt_cache_invalidations_total``.
                 self._stamp_metrics(bot)
+                self._stamp_trace(bot)
                 # Issue #3621: re-drive any inbound journaled message left mid-turn
                 # by a previous crash/restart. The durable path is on by default
                 # but its crash-recovery (``InboundJournal.replay()``) had no caller,
@@ -12620,6 +12624,24 @@ class WebSocketGateway:
         )
         if sess is not None and hasattr(sess, "_metrics"):
             sess._metrics = metrics
+
+    def _stamp_trace(self, bot: Any) -> None:
+        """Share the gateway's trace hook with a channel bot (Issue #8577).
+
+        Channel turns run in the bot's ``BotSessionManager``, not in
+        ``_drive_turn``. A no-op for the null hook.
+        """
+        from praisonaiagents.gateway.protocols import NULL_GATEWAY_TRACE_HOOK
+
+        trace = getattr(self, "_trace", NULL_GATEWAY_TRACE_HOOK)
+        if trace is NULL_GATEWAY_TRACE_HOOK:
+            return
+        sess = (
+            getattr(bot, "_session", None)
+            or getattr(bot, "_session_mgr", None)
+        )
+        if sess is not None and hasattr(sess, "_trace"):
+            sess._trace = trace
 
     def _register_channel_shell_cfg(
         self, channel_name: str, config: Any, ch_cfg: Dict[str, Any]
@@ -14188,6 +14210,7 @@ class WebSocketGateway:
             # Issue #3352: re-share the metrics registry on the hot-reloaded
             # channel so prompt-cache invalidation metering keeps working.
             self._stamp_metrics(bot)
+            self._stamp_trace(bot)
             # Issue #3621: re-drive any journaled inbound stranded by a crash on
             # the hot-reloaded channel too, so recovery isn't limited to full
             # gateway boot.
@@ -15108,6 +15131,17 @@ class WebSocketGateway:
         # Empty means unset, so GATEWAY_ALLOWED_ORIGINS still applies.
         if gw_cfg.get("allowed_origins"):
             self.config.allowed_origins = list(gw_cfg["allowed_origins"])
+        tracing = self._tracing_override
+        if tracing is None:
+            tracing = gw_cfg.get("tracing")
+        if self._config_bool(tracing):
+            from praisonaiagents.gateway.protocols import NULL_GATEWAY_TRACE_HOOK
+
+            # A hook given in Python always wins.
+            if self._trace is NULL_GATEWAY_TRACE_HOOK:
+                from praisonaiagents.gateway.trace_events import EventBusGatewayTraceHook
+
+                self._trace = EventBusGatewayTraceHook()
         self.apply_hot_reload({"gateway.logging.level"}, {"gateway": gw_cfg})
 
     async def start_with_config(
