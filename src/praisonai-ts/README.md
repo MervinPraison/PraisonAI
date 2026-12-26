@@ -92,6 +92,23 @@ const trip = await agent.start('Two days in Rome', { output: Trip });
 console.log(trip.sights.length, trip.days + 1);
 ```
 
+To fill a form or a list while the model still writes, read the `partial` events (OpenAI and compatible servers).
+Nothing in them is checked: a field may be missing, cut short or wrong. The answer is `event.output` of `finish`.
+
+```typescript
+import { Agent } from 'praisonai';
+import { z } from 'zod';
+
+const Trip = z.object({ city: z.string(), days: z.number(), sights: z.array(z.string()) });
+const agent = new Agent({ instructions: 'You plan city trips.' });
+
+for await (const event of agent.streamEvents('Two days in Rome', { output: Trip })) {
+  if (event.type === 'partial') console.log(event.partial.city ?? '...', event.partial.sights ?? []);
+  if (event.type === 'finish') console.log(event.output.sights.length);
+  if (event.type === 'error') console.error(event.error.message);
+}
+```
+
 `await agent.run('Two days in Rome', { returnOutcome: true })` tells you how a run went: its answer, steps, tokens and cost, also when it failed.
 
 ### 4. Task-Based Agent Example
@@ -234,6 +251,26 @@ const agent = new Agent({ instructions: 'You report the weather.', tools: [getWe
 
 await agent.chat('What is the weather in Paris?');
 expectToolCalled(model, 'getWeather', { city: 'Paris' });
+```
+
+For a team that your program made, `mockAgents(team, { researcher: 'Three facts.', writer: 'An article.' })` gives
+each agent a script by its name.
+
+`crash()` ends a program as if it were killed, and `untilCrash()` keeps the test runner alive, so you can test that a
+`durable` agent does nothing twice:
+
+```typescript
+import { Agent, tool } from 'praisonai';
+import { mockModel, toolCall, crash, untilCrash, type ScriptEntry } from 'praisonai/testing';
+
+let paid = 0;
+const pay = tool({ name: 'pay', description: 'Pay a bill', execute: () => { paid++; return 'paid'; } });
+const start = (script: ScriptEntry[], options = {}) => new Agent({
+  instructions: 'You pay bills.', llm: mockModel(script), tools: [pay], durable: true, journalPath: './test-journal.db',
+}).start('Pay the bill', options);
+
+const [resumeRunId] = await untilCrash(() => start([toolCall('pay'), crash]));
+await start(['It is paid.'], { resumeRunId });   // paid is still 1
 ```
 
 ## Async Jobs API

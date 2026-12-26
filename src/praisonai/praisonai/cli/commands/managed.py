@@ -920,12 +920,21 @@ def _print_deployment(d: dict) -> None:
     typer.echo(f"Status   : {text['status']}")
     reason = d["paused_reason"]
     if reason:
-        typer.echo(f"Paused   : {reason.get('type') if isinstance(reason, dict) else reason}")
+        error = reason.get("error") if isinstance(reason, dict) else None
+        # {"type": "error", "error": {...}}: a failed run paused it, not a person.
+        cause = f"failed run ({error['type']})" if error else reason.get("type")
+        typer.echo(f"Paused   : {cause}")
     typer.echo(f"Cron     : {(d['schedule'] or {}).get('expression') or '-'}")
     typer.echo(f"Time zone: {text['zone']}")
     typer.echo(f"Next run : {text['next']}")
     typer.echo(f"Last run : {text['last']}")
     typer.echo(f"Budget   : {text['budget']}{' for each run' if d['budget'] else ''}")
+
+
+def _note_full_page(rows: list, limit: int) -> None:
+    """Say that a full page may not be everything."""
+    if len(rows) >= limit:
+        typer.echo(f"Showing the first {len(rows)}. There may be more: use a larger --limit.")
 
 
 @deployments_app.command("list")
@@ -953,6 +962,7 @@ def deployments_list(
             f"{d['id']:<34} {text['status']:<9} {text['next']:<21} {text['last']:<21} "
             f"{text['zone']:<20} {text['budget']:<11} {d['name'] or ''}"
         )
+    _note_full_page(rows, limit)
 
 
 @deployments_app.command("get")
@@ -991,9 +1001,19 @@ def deployments_create(
         praisonai managed deployments create "Weekly report" --prompt "Write the report" --cron "0 20 * * 5" --timezone America/New_York --agent agent_01... --env env_01... --budget-usd 20
     """
     with _deployments("creating deployment") as manager:
-        deployment = manager.create(
-            name, prompt, cron, timezone, agent_id, environment_id, budget_usd=budget_usd
-        )
+        try:
+            deployment = manager.create(
+                name, prompt, cron, timezone, agent_id, environment_id, budget_usd=budget_usd
+            )
+        except (ValueError, RuntimeError, TypeError):  # refused here, nothing was sent
+            raise
+        except Exception as e:
+            if not 400 <= (getattr(e, "status_code", None) or 0) < 500:
+                typer.echo(
+                    "The deployment may exist already. Check "
+                    "'praisonai managed deployments list' before you try again."
+                )
+            raise
     typer.echo("Deployment created.")
     _print_deployment(deployment)
 
@@ -1070,11 +1090,14 @@ def deployments_runs(
     typer.echo("-" * 118)
     for run in rows:
         error = run["error"]
-        result = (error["type"] or "error") if error else "session started"
+        result = "session started"
+        if error:
+            result = ": ".join(filter(None, (error["type"] or "error", error["message"])))
         typer.echo(
             f"{run['id']:<34} {run['session_id'] or '-':<34} "
             f"{_format_run_time(run['created_at'], None):<21} {run['trigger'] or '-':<9} {result}"
         )
+    _note_full_page(rows, limit)
 
 
 # ─────────────────────────────────────────────────────────────────────────────

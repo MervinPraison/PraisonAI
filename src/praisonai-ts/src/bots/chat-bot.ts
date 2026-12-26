@@ -78,6 +78,17 @@ export interface BotStartOptions {
   server?: boolean;
 }
 
+export interface BotStopOptions {
+  /**
+   * What happens to answers being written. `'finish'` takes the bot offline and lets them go out
+   * after `stop()` returned; `idle()` waits for them, and a second `stop()` cancels them. Default: `'cancel'`.
+   */
+  answers?: 'cancel' | 'finish';
+}
+
+/** The settings that say who may write, and when a group message is for the bot. */
+export type BotAccess = Pick<ChatBotOptions, 'allowedUsers' | 'blocklist' | 'allowedChannels' | 'ownerUserId' | 'unknownUserPolicy' | 'groupPolicy'>;
+
 /** Settings of BotConfig that the JavaScript bots do not act on. Asking for one is said out loud. */
 const NOT_SUPPORTED: Array<keyof BotConfigOptions> = [
   'pollingInterval', 'defaultTools', 'debounceMs', 'ackEmoji', 'doneEmoji', 'ackScope', 'busyAck', 'threadThreshold',
@@ -103,7 +114,7 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
   /** The bot's own name on the platform, known once it started. */
   botName = '';
   declare readonly config: BotConfig;
-  declare protected readonly options: ChatBotOptions;
+  declare protected options: ChatBotOptions;
 
   /** The webhook of the platform, where it has one. */
   readonly webhook?: WebhookHandler;
@@ -115,20 +126,27 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
   private declare agent: BotAgent | undefined;
   /** Whether `unknownUserPolicy` was written, and is not just the default. */
   private declare readonly policyWritten: boolean;
+  /** Who may write has to be let in by these as well. */
+  private declare limit: BotAccess | undefined;
   private declare readonly sessions: AgentSessions;
   private declare readonly commands: Map<string, { info: ChatCommandInfo; run: ChatCommandHandler }>;
   private declare readonly handlers: ChatMessageHandler[];
   private declare readonly seen: Set<string>;
   private declare readonly warned: Set<string>;
-  private declare readonly active: Map<string, Set<AbortController>>;
+  /** The turns of each conversation, with the message they answer. */
+  private declare readonly active: Map<string, Map<AbortController, IncomingChatMessage>>;
   private declare readonly lastUsed: Map<string, number>;
   private declare readonly work: Set<Promise<unknown>>;
   private declare store: PairingStore | undefined;
   private declare finish: ((error?: unknown) => void) | undefined;
   private declare finished: Promise<void> | undefined;
+  /** Settles when the last `start()` is over, also one that was stopped. */
+  private declare connecting: Promise<unknown> | undefined;
   private declare identified: Promise<void> | undefined;
   private declare server: WebhookServer | undefined;
   private declare ownServer: boolean;
+  /** Offline, and still writing its last answers. */
+  private declare leaving: boolean;
 
   constructor(options: ChatBotOptions = {}) {
     super();
@@ -136,10 +154,10 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
     // A BotConfig object has a value for every setting, so only the options next to it count as written.
     const written: BotConfigOptions = options.config instanceof BotConfig ? options : { ...options.config, ...options };
     setHidden(this, {
-      options, config, policyWritten: written.unknownUserPolicy !== undefined, agent: options.agent, store: options.pairingStore,
+      options, config, policyWritten: written.unknownUserPolicy !== undefined, limit: undefined, agent: options.agent, store: options.pairingStore,
       sessions: new AgentSessions(options.maxSessions ?? 1000, 'Bot'), commands: new Map(), handlers: [], seen: new Set(),
       warned: new Set(), active: new Map(), lastUsed: new Map(), work: new Set(), finish: undefined, finished: undefined,
-      identified: undefined, server: undefined, ownServer: true,
+      connecting: undefined, identified: undefined, server: undefined, ownServer: true, leaving: false,
     });
     if (options.agent && typeof options.agent.chat !== 'function') {
       throw new Error('A bot needs an agent with a chat() method, such as an Agent or an AgentTeam.');
@@ -171,18 +189,14 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
   async start(options: BotStartOptions = {}): Promise<void> {
     if (this.finished) return;
     this.ownServer = options.server ?? true;
-    this.finished = new Promise<void>((resolve, reject) => {
+    this.leaving = false;
+    const online = this.finished = new Promise<void>((resolve, reject) => {
       this.finish = (error) => (error === undefined ? resolve() : reject(error as Error));
     });
     // run() reports a later failure; without run() it was already logged.
-    this.finished.catch(() => undefined);
-    try {
-      await this.connect();
-    } catch (error) {
-      this.finished = undefined;
-      await this.disconnect().catch(() => undefined);
-      throw error;
-    }
+    online.catch(() => undefined);
+    await (this.connecting = this.goOnline(online, this.connecting));
+    if (this.finished !== online) return;
     const c = this.config;
     if (this.agent && !this.openToNewUsers && !c.allowedUsers.length && !c.ownerUserId && c.unknownUserPolicy === 'deny'
       && !this.pairing().listPaired().some((p) => p.channelType === this.platform)) {
@@ -190,6 +204,20 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
         `${this.platform} bot: nobody may write to it yet. Set allowedUsers or ownerUserId, `
         + "unknownUserPolicy: 'pair' to approve people one by one, or unknownUserPolicy: 'allow' for everyone.",
       );
+    }
+  }
+
+  /** Connect, unless `online` is not wanted any more. An earlier start that was stopped is over first: they share one connection. */
+  private async goOnline(online: Promise<void>, before?: Promise<unknown>): Promise<void> {
+    await before?.catch(() => undefined);
+    if (this.finished !== online) return;
+    try {
+      await this.connect();
+      if (this.finished !== online) await this.disconnect();
+    } catch (error) {
+      if (this.finished === online) this.finished = undefined;
+      await this.disconnect().catch(() => undefined);
+      throw error;
     }
   }
 
@@ -207,12 +235,14 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
     }
   }
 
-  /** Go offline. Answers being written are cancelled. */
-  async stop(): Promise<void> {
-    if (!this.finished) return;
-    const finish = this.finish;
+  /** Go offline. Answers being written are cancelled, unless `answers` is `'finish'`. */
+  async stop({ answers = 'cancel' }: BotStopOptions = {}): Promise<void> {
+    if (!this.finished && !this.leaving) return;
+    const finish = this.finished && this.finish;
     this.finished = undefined;
-    await this.disconnect();
+    this.leaving = answers === 'finish';
+    if (finish) await this.disconnect();
+    if (answers === 'finish') return finish?.();
     for (const key of [...this.active.keys()]) this.cancelTurns(key);
     await this.idle();
     finish?.();
@@ -291,10 +321,11 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
     return this.options.routes?.[isGroup ? 'group' : 'dm'] ?? this.agent;
   }
 
-  /** Give the bot another agent. Conversations start again. */
-  setAgent(agent: BotAgent): void {
-    requireToolApproval(this.config, agent);
+  /** Give the bot another agent. Conversations start again. `routes`, when given, replaces the agents for direct messages and groups. */
+  setAgent(agent: BotAgent, routes?: ChatBotOptions['routes']): void {
+    requireToolApproval(this.config, agent, ...Object.values(routes ?? {}));
     this.agent = agent;
+    if (routes) this.options = { ...this.options, routes };
   }
 
   /** Handle one message without holding up the connection it came from. */
@@ -345,9 +376,8 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
 
   /** Python parity: effective_group_policy and resolve_ingress_admission. */
   private isForBot(message: IncomingChatMessage, isCommand: boolean): boolean {
-    const { groupPolicy, mentionRequired } = this.config;
-    if (groupPolicy === 'respond_all' || (groupPolicy === 'mention_only' && !mentionRequired)) return true;
-    return isCommand || (message.mentioned && groupPolicy !== 'command_only');
+    return this.access.every(({ groupPolicy }) => groupPolicy === 'respond_all' || (groupPolicy === 'mention_only' && !this.config.mentionRequired)
+      || isCommand || (message.mentioned && groupPolicy !== 'command_only'));
   }
 
   /** `/name args`, also as `/name@bot args`. A command for another bot is not a command. */
@@ -371,27 +401,52 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
     return key !== '' && list.some((entry) => entry && this.userKey(String(entry)) === key);
   }
 
+  /** The settings that all have to let a message in. */
+  private get access(): BotAccess[] {
+    const { allowedUsers, allowedChannels, ownerUserId, unknownUserPolicy, groupPolicy } = this.config;
+    const own: BotAccess = {
+      allowedUsers, allowedChannels, ownerUserId, groupPolicy, blocklist: this.options.blocklist,
+      // 'deny' is also the default, which an open platform does not go by.
+      unknownUserPolicy: this.policyWritten || unknownUserPolicy !== 'deny' ? unknownUserPolicy : undefined,
+    };
+    return this.limit ? [own, this.limit] : [own];
+  }
+
+  /**
+   * Let in only whom `limit` lets in as well, until it is called without one. Answers for others are cancelled.
+   * @internal For a bot whose successor, with other settings, cannot start.
+   */
+  limitTo(limit?: BotAccess): void {
+    this.limit = limit;
+    if (!limit) return;
+    for (const turns of this.active.values()) turns.forEach((message, turn) => { if (!this.mayWrite(message)) turn.abort(); });
+  }
+
   private isOwner(userId: string): boolean {
-    return this.isListed(userId, [this.config.ownerUserId]);
+    return this.access.every(({ ownerUserId }) => this.isListed(userId, [ownerUserId]));
+  }
+
+  private isOpen({ unknownUserPolicy, allowedUsers }: BotAccess): boolean {
+    return unknownUserPolicy === 'allow' || (this.openByDefault && unknownUserPolicy === undefined && !allowedUsers?.length);
   }
 
   private get openToNewUsers(): boolean {
-    const { unknownUserPolicy, allowedUsers } = this.config;
-    if (unknownUserPolicy === 'allow') return true;
-    return this.openByDefault && !this.policyWritten && !allowedUsers.length;
+    return this.access.every((access) => this.isOpen(access));
   }
 
   /** Python parity: is_sender_allowed. The block list wins over all, and the owner over the rest. */
   private mayWrite(message: IncomingChatMessage): boolean {
     const { userId } = message;
-    if (!userId || this.isListed(userId, this.options.blocklist ?? [])) return false;
-    if (this.isOwner(userId)) return true;
-    if (!this.isChatAllowed(message)) return false;
-    return this.openToNewUsers || this.isListed(userId, this.config.allowedUsers) || this.pairing().isPaired(userId, this.platform);
+    return Boolean(userId) && this.access.every((access) => {
+      if (this.isListed(userId, access.blocklist ?? [])) return false;
+      if (this.isListed(userId, [access.ownerUserId])) return true;
+      if (!this.isChatAllowed(message, access)) return false;
+      return this.isOpen(access) || this.isListed(userId, access.allowedUsers ?? []) || this.pairing().isPaired(userId, this.platform);
+    });
   }
 
-  protected isChatAllowed(message: IncomingChatMessage): boolean {
-    return !this.config.allowedChannels.length || this.isListed(message.chatId, this.config.allowedChannels);
+  protected isChatAllowed(message: IncomingChatMessage, { allowedChannels }: BotAccess = this.config): boolean {
+    return !allowedChannels?.length || this.isListed(message.chatId, allowedChannels);
   }
 
   private pairing(): PairingStore {
@@ -400,8 +455,9 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
 
   private async askToPair(message: IncomingChatMessage): Promise<void> {
     const { userId } = message;
-    const blocked = this.isListed(userId, this.options.blocklist ?? []);
-    if (this.config.unknownUserPolicy !== 'pair' || blocked || !this.isChatAllowed(message)) {
+    const mayAsk = this.access.every((access) => access.unknownUserPolicy === 'pair'
+      && !this.isListed(userId, access.blocklist ?? []) && this.isChatAllowed(message, access));
+    if (!mayAsk) {
       if (this.warned.size < REMEMBERED_IDS && !this.warned.has(userId)) {
         this.warned.add(userId);
         void Logger.warnAlways(`${this.platform} bot: user ${userId} in chat ${message.chatId} is not allowed to write, so the message was ignored.`);
@@ -447,8 +503,8 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
     if (busyMode === 'interrupt') this.cancelTurns(key);
 
     const turn = new AbortController();
-    const turns = this.active.get(key) ?? new Set();
-    this.active.set(key, turns.add(turn));
+    const turns = this.active.get(key) ?? new Map();
+    this.active.set(key, turns.set(turn, message));
     const typing = this.showTyping(message.chatId);
     let reply: unknown;
     try {
@@ -488,7 +544,7 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
 
   private cancelTurns(key: string): boolean {
     const turns = this.active.get(key);
-    turns?.forEach((turn) => turn.abort());
+    turns?.forEach((_, turn) => turn.abort());
     return Boolean(turns?.size);
   }
 

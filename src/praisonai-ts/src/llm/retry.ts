@@ -74,7 +74,7 @@ function gaveUpWaiting(error: unknown): boolean {
 }
 
 /** The same, but not after a time-out; and a server that says whether to try again (`x-should-retry`) decides. */
-function worthRetrying(error: unknown): boolean {
+export function worthRetrying(error: unknown): boolean {
   const advice = header(error, 'x-should-retry');
   return advice === 'true' || (advice !== 'false' && isTransientError(error) && !gaveUpWaiting(error));
 }
@@ -106,6 +106,13 @@ export function wait(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+let checkRetry: (() => void) | undefined;
+
+/** `check` runs before a request is sent again, and throws to refuse it: another call may have spent a shared budget meanwhile. */
+export function checkBeforeRetry(check: () => void): void {
+  checkRetry = check;
+}
+
 /** Run `send`, and again after each transient failure that is not a time-out. Aborting `signal` ends the wait too. */
 export async function withRetries<T>(
   send: () => Promise<T>,
@@ -119,6 +126,7 @@ export async function withRetries<T>(
       if (attempt >= maxRetries || !worthRetrying(error)) throw error;
       await wait(retryDelayMs(error, attempt), signal);
       if (signal?.aborted) throw cancelledOr(error, signal);
+      checkRetry?.();
     }
   }
 }

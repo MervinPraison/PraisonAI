@@ -13,6 +13,7 @@
  * connects again, continues the session and receives what it missed.
  */
 import { backoff, openWebSocket, pause } from '../bots/socket';
+import { callAndForget } from '../utils/callback';
 import { setHidden } from '../utils/hidden';
 import { Logger } from '../utils/logger';
 import { randomUUID } from '../utils/uuid';
@@ -212,7 +213,12 @@ export class GatewayClient {
     this.stopped = undefined;
     this.lost = error;
     this.failAll(error);
-    if (error instanceof GatewayConnectError) this.options.onReconnectPaused?.(error.code, error.nextStep);
+    if (error instanceof GatewayConnectError) this.tell('onReconnectPaused', () => this.options.onReconnectPaused?.(error.code, error.nextStep));
+  }
+
+  /** A callback that fails must not end the program, or keep an answer from its request. */
+  private tell(name: string, callback: () => unknown): void {
+    callAndForget(callback, (error) => void Logger.error(`Gateway client: ${name} failed:`, error));
   }
 
   private failAll(error: Error): void {
@@ -306,12 +312,13 @@ export class GatewayClient {
       if (cursor <= this.cursor) return;
       this.cursor = cursor;
     }
-    this.options.onFrame?.(event);
+    this.tell('onFrame', () => this.options.onFrame?.(event));
     if (event.type === 'server_request' && event.request?.kind === 'approval') void this.onApproval(event.request);
     if (event.type === 'token_stream') {
       // Python does not say which request it is: the first that waits is the one the agent works on.
       const { content, request_id: id } = event.data;
-      (id ? this.requests.get(id) : this.requests.values().next().value)?.onToken?.(content);
+      const request: Request | undefined = id ? this.requests.get(id) : this.requests.values().next().value;
+      this.tell('onToken', () => request?.onToken?.(content));
     }
     if (event.type === 'error') this.settle(event.request_id, new Error(`The gateway refused the message: ${event.message}`));
     if (event.type === 'aborted' || event.type === 'no_active_turn') this.onStopped(event);
