@@ -73,6 +73,18 @@ more_random = 4
         assert "def important_function" in result or len(result) < len(text)
 
 
+    def test_oversized_lines_keep_evidence_within_budget(self):
+        from praisonaiagents.context.fast.compressor import SmartCompressor
+
+        compressor = SmartCompressor()
+        text = "START" + "\n".join(["x" * 500] * 12) + "END"
+        for payload in (text, text + "\n"):
+            result = compressor.compress(payload, max_tokens=32)
+            assert result.startswith("START")
+            assert result.rstrip().endswith("END")
+            assert len(result) <= 32 * compressor.config.chars_per_token
+
+
 class TestCompressorSelection:
     """Tests for compressor selection."""
     
