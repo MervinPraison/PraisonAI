@@ -1269,7 +1269,7 @@ export class AgentFlow<TInput = any, TOutput = any> {
       scope.metadata[varName] = item;
       scope.metadata['loopIndex'] = i;
       scope.metadata['loop_index'] = i;
-      const outcome = await withItem(item, scope, () => this.executeSequence(steps, item, scope, depth + 1, state));
+      const outcome = await withItem(item, i, scope, () => this.executeSequence(steps, item, scope, depth + 1, state));
       outcomes[i] = outcome;
       if (outcome.error !== undefined) {
         if (firstError === undefined) firstError = outcome.error;
@@ -1416,7 +1416,7 @@ export class AgentFlow<TInput = any, TOutput = any> {
     };
     shareFork(context, nestedOptions);
     const cached = this.cachedRun(state);
-    if (cached) cachesAround.set(includeChain, (await cached).inside(includeStep));
+    if (cached) cachesAround.set(includeChain, (await cached).inside(includeStep, context));
     const nested = await workflow.run(recipeInput ?? '', nestedOptions);
     if (nested.paused && !cached) throw new Error(NEEDS_CACHE);
 

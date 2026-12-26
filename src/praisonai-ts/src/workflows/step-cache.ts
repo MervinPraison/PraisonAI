@@ -15,7 +15,7 @@ import type { StepResult, Task, WorkflowContext } from './index';
 import { agentOfStep, childSteps, contentsOf, conversationOf, isTeamTask, reporterOf, savedConversation, sharedVariable, writtenIn } from './loop-scope';
 import { Pause, type FlowStep } from './patterns';
 import type { Pauses } from './pause';
-import { routedBy, textOf } from './step-prompt';
+import { roundsOf, routedBy, textOf } from './step-prompt';
 
 /** What a cache keeps of a step that completed: plain data, as JSON holds it. */
 export interface StepCacheEntry {
@@ -119,10 +119,10 @@ export class CachedRun {
     steps.forEach((step, i) => this.place(step, `${i}`));
   }
 
-  /** For the flow that `include` runs. */
-  inside(include: unknown): CacheScope {
+  /** For the flow that `include` runs in `context`. */
+  inside(include: unknown, context: WorkflowContext): CacheScope {
     const { store, generated, seen, pauses } = this;
-    return { store, generated, seen, pauses, path: [...this.path, this.places.get(include) ?? ''] };
+    return { store, generated, seen, pauses, path: [...this.path, this.places.get(include) ?? '', ...roundsOf(context).map(String)] };
   }
 
   /** Note where a step stands, with those inside it. One that stands in several places has the first. */

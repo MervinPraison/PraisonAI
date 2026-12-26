@@ -86,15 +86,18 @@ export function actionPrompt(action: string, input: unknown, context: WorkflowCo
 
 const SUBJECT = Symbol('subject');
 const CHOICE = Symbol('choice');
+const ROUNDS = Symbol('rounds');
 interface RoutedContext extends WorkflowContext {
   /** The item, inside a loop. */
   [SUBJECT]?: unknown;
   /** The answer that chose the route at work. */
   [CHOICE]?: string;
+  /** The round of every loop around the step at work, the outermost first. */
+  [ROUNDS]?: number[];
 }
 
-/** Run `work` with a loop's `item`, or the answer that chose a route, known to {@link inputPrompt}. */
-async function within<T>(key: typeof SUBJECT | typeof CHOICE, value: any, context: RoutedContext, work: () => Promise<T>): Promise<T> {
+/** Run `work` with a loop's `item` or round, or the answer that chose a route, known to {@link inputPrompt}. */
+async function within<T>(key: typeof SUBJECT | typeof CHOICE | typeof ROUNDS, value: any, context: RoutedContext, work: () => Promise<T>): Promise<T> {
   const before = context[key];
   context[key] = value;
   try {
@@ -104,11 +107,15 @@ async function within<T>(key: typeof SUBJECT | typeof CHOICE, value: any, contex
   }
 }
 
-export const withItem = <T>(item: unknown, context: WorkflowContext, work: () => Promise<T>): Promise<T> => within(SUBJECT, item, context, work);
+export const withItem = <T>(item: unknown, round: number, context: WorkflowContext, work: () => Promise<T>): Promise<T> =>
+  within(SUBJECT, item, context, () => within(ROUNDS, [...roundsOf(context), round], context, work));
 export const withChoice = <T>(answer: unknown, context: WorkflowContext, work: () => Promise<T>): Promise<T> => within(CHOICE, textOf(answer), context, work);
 
-/** What the two above say in `context`. */
-export const routedBy = (context: RoutedContext): unknown[] => [context[SUBJECT], context[CHOICE]];
+/** The rounds that {@link withItem} noted. An inner loop hides the variables of the one around it, but not these. */
+export const roundsOf = (context: RoutedContext): readonly number[] => context[ROUNDS] ?? [];
+
+/** What the three above say in `context`. */
+export const routedBy = (context: RoutedContext): unknown[] => [context[SUBJECT], context[CHOICE], ...roundsOf(context)];
 
 /**
  * The prompt of an agent without a task: what it is given. An agent that a route chose is

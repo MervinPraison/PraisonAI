@@ -302,6 +302,19 @@ describe('inside', () => {
     expect(output).toBe('sent');
   });
 
+  it.each([[false], [true]])('a loop in rounds that run at the same time, with an included flow: %p: the answer goes to the round that asked', async (included) => {
+    let last!: () => void;
+    const bobHasLoaded = new Promise<void>((resolve) => { last = resolve; });
+    // The inner loop hides the customer, so both ask the same. The first time Bob asks first, later Ada.
+    const load = new Task({ name: 'load', execute: async (customer) => { if (customer === 'Ada') await bobHasLoaded; else setImmediate(last); return 'loaded'; } });
+    const checks = () => new Loop(pause({ name: 'check' }), { over: 'checks' });
+    const steps = () => [new Loop([
+      load, included ? new Include(null, new AgentFlow({ name: 'inner', steps: [checks()] })) : checks(), step('send', (input, context) => `${context.metadata.item}: ${input}`),
+    ], { over: 'customers', parallel: true })];
+    const { output } = await through(steps, (_message, n) => `answer ${n}`, { variables: { customers: ['Ada', 'Bob'], checks: ['legal'] } });
+    expect(output).toBe('Ada: answer 1\n---\nBob: answer 2');
+  });
+
   it('a repeat: each round asks anew', async () => {
     const steps = () => [new Repeat([step('draft', () => 'same'), check()], { until: ({ lastResult }) => String(lastResult).includes('true'), maxIterations: 5 })];
     const { asked, output, ran } = await through(steps, (_message, n) => ({ ok: n === 3 }));
