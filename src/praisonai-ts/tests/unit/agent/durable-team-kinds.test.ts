@@ -81,6 +81,11 @@ async function run(make: Make, before: readonly Write[] = []) {
 describe('goes on from each point of', () => {
   jest.setTimeout(120_000);
   const kinds: Record<string, Make> = {
+    'tasks of one name at the same time, whose answers are shared': (said) => {
+      const ann = member(said, 'Ann');
+      const same = (description: string, more = {}) => task('same', { description, agent: ann, ...more });
+      return { agents: [ann], context: true, tasks: [same('p', { asyncExecution: true }), same('q', { asyncExecution: true }), same('r')] };
+    },
     'a team with shared memory and a task that is skipped': (said) => ({
       agents: [member(said, 'Ann')], memory: true, tasks: [task('alpha', { description: 'alpha beta', shouldRun: () => false }), task('gamma'), task('alpha beta gamma')],
     }),
