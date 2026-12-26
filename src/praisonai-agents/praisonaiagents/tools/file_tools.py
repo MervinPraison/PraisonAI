@@ -43,6 +43,24 @@ _NOT_FOUND_MAX_ENTRIES = 10
 _DEFAULT_MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024
 
 
+def _current_umask() -> int:
+    """Return the process umask.
+
+    os.umask() can only be read by setting it, which is process-wide and races
+    with other threads, so read it from /proc where available.
+    """
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("Umask:"):
+                    return int(line.split()[1], 8)
+    except (OSError, ValueError, IndexError):
+        pass
+    mask = os.umask(0o077)
+    os.umask(mask)
+    return mask
+
+
 def _render_with_line_numbers(lines, start_index, max_line_chars):
     """Render ``lines`` with a right-aligned 1-based line-number gutter.
 
@@ -598,15 +616,13 @@ class FileTools:
             dest_dir = os.path.dirname(safe_path) or "."
             os.makedirs(dest_dir, exist_ok=True)
 
-            # Download into a temp file next to the destination and only
-            # replace the destination on success, so a failed or oversized
-            # download never clobbers an existing file.
-            # mkstemp would create it 0600, which the replace below would
-            # carry over to the download. Create it like open() does (umask
-            # applies), and keep the mode of a file that is being replaced.
-            import secrets
-            tmp_path = os.path.join(dest_dir, f".{os.path.basename(safe_path)}.{secrets.token_hex(6)}.part")
-            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o666)
+            # Download into a private (0600) temp file next to the destination
+            # and only replace the destination on success, so a failed or
+            # oversized download never clobbers an existing file and partial
+            # data is never readable by other users. Short fixed-length name so
+            # long destination names don't hit the filename length limit.
+            import tempfile
+            fd, tmp_path = tempfile.mkstemp(dir=dest_dir, prefix=".dl-", suffix=".part")
             try:
                 with os.fdopen(fd, "wb") as f, \
                         safe_stream(url, timeout=timeout, allow_local=False) as response:
@@ -629,8 +645,13 @@ class FileTools:
                         "success": False, "path": "", "size": 0,
                         "error": f"Download exceeds {max_bytes} bytes"
                     }
+                # Don't let mkstemp's 0600 carry over: keep the mode of a file
+                # being replaced, otherwise use what open() would have given.
                 if os.path.isfile(safe_path):
-                    os.chmod(tmp_path, stat.S_IMODE(os.stat(safe_path).st_mode))
+                    mode = stat.S_IMODE(os.stat(safe_path).st_mode)
+                else:
+                    mode = 0o666 & ~_current_umask()
+                os.chmod(tmp_path, mode)
                 os.replace(tmp_path, safe_path)
             finally:
                 if os.path.exists(tmp_path):
