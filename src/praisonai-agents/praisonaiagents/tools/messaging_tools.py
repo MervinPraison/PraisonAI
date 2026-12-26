@@ -192,8 +192,14 @@ def _parse_media(message: str) -> tuple[str, Optional[List[str]]]:
 
     media: List[str] = []
     lines: List[str] = []
+    after_removed = False  # the previous line was a directive-only line
     for line in message.split("\n"):
         if "MEDIA:" not in line:
+            # A blank line right after a removed directive line that already
+            # sits below a blank line would leave a double gap: skip it.
+            if after_removed and not line.strip() and (not lines or not lines[-1].strip()):
+                continue
+            after_removed = False
             lines.append(line)
             continue
         for m in _MEDIA_RE.finditer(line):
@@ -205,12 +211,16 @@ def _parse_media(message: str) -> tuple[str, Optional[List[str]]]:
         cleaned = " ".join(_MEDIA_RE.sub("", line).split())
         if cleaned:
             lines.append(cleaned + ("\r" if line.endswith("\r") else ""))
+            after_removed = False
+        else:
+            after_removed = True
 
+    # Drop blank lines at the ends; text lines are left as they are.
+    while lines and not lines[-1].strip():
+        lines.pop()
+    while lines and not lines[0].strip():
+        lines.pop(0)
     text = "\n".join(lines)
-    # Collapse the extra blank lines a removed directive line leaves (LF or
-    # CRLF), then trim blank lines at the ends without touching indentation.
-    text = re.sub(r"(\r?\n)[ \t]*\r?\n(?:[ \t]*\r?\n)+", r"\1\1", text)
-    text = re.sub(r"\A(?:[ \t]*\r?\n)+", "", text).rstrip()
     return text, (media or None)
 
 

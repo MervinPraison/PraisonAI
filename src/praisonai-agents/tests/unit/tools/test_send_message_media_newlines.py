@@ -33,3 +33,13 @@ def test_first_line_keeps_its_indentation():
     text, media = _parse_media("    step one\n    step two\nMEDIA:/tmp/report.pdf")
     assert text == "    step one\n    step two"
     assert media == ["/tmp/report.pdf"]
+
+
+def test_blank_lines_away_from_the_directive_are_kept():
+    text, _ = _parse_media("Intro\n\n\nCode\nMEDIA:/x")
+    assert text == "Intro\n\n\nCode"
+
+
+def test_trailing_spaces_on_the_last_line_are_kept():
+    text, _ = _parse_media("A\nMEDIA:/x\nB  ")
+    assert text == "A\nB  "
