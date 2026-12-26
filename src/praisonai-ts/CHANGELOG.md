@@ -121,6 +121,13 @@ What changed in each release of the `praisonai` npm package.
   or in a tool, ends a program as if it were killed, inside `untilCrash(() => …)`, which gives the ids of the
   durable runs that it cut off. So one test, in one process, shows that an agent does nothing twice after a crash.
 
+### Teams and workflows
+
+- `flow.run(input, { db, runId })` saves a workflow after each step, and
+  `flow.resume(runId, { db })` goes on after the last saved step, also in another process.
+  `variables` given to `resume()` win over the saved ones, so they can answer a step that
+  waited for an approval. `streamEvents()` takes the same options.
+
 ### Behaviour changes in 1.15.0
 
 - **An answer that the token limit cut off costs up to three more requests**, as in Python, and so does

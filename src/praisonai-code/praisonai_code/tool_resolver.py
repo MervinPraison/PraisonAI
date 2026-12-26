@@ -487,6 +487,12 @@ class ToolResolver:
                     # Use __getattr__ to lazily load the tool
                     try:
                         tool = getattr(agent_tools, name)
+                        if inspect.ismodule(tool) and callable(getattr(tool, name, None)):
+                            # `web_search` is a tool and also the submodule that
+                            # defines it. Once imported, the submodule hides the
+                            # tool, so ask the lazy loader again. The core has
+                            # get_builtin_tool for this, but an older core does not.
+                            tool = agent_tools.__getattr__(name)
                     except Exception as e:
                         # Tool exists in TOOL_MAPPINGS but failed to load
                         # (e.g. missing dependency like psutil)
