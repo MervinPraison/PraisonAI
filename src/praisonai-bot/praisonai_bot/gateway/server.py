@@ -11126,12 +11126,12 @@ class WebSocketGateway:
             raw = copy.deepcopy(dict(config_path))
             config_path = "<in-memory config>"
         else:
-            from praisonai_bot.bots._config_compose import load_composed_yaml
+            from praisonai_bot.bots._config_compose import load_config_to_run
 
             if not os.path.exists(config_path):
                 raise FileNotFoundError(f"Gateway config not found: {config_path}")
 
-            raw = load_composed_yaml(config_path)
+            raw = load_config_to_run(config_path)
 
         if not raw or not isinstance(raw, dict):
             raise ValueError(f"Invalid gateway config: {config_path}")

@@ -179,6 +179,8 @@ def test_every_place_of_an_address_is_read(trust_hosts, data):
         "google/x", "oci/x", "sap/x", "gdc/x", "github_copilot/x", "chatgpt/x", " Vertex_AI/x", "multimodalembedding",
         "text-embedding-005", "text-embedding-large-exp-03-07", "text-multilingual-embedding-002")),
     {"model": " ", "api_key": "k"},
+    {"model": "auto", "api_key": "k"},
+    {"model": "${PREFIX}vertex_ai/x", "api_key": "k"},
     {"api_key": "k"},
     {"llm": "m", "api_key": "k"},
 ])
@@ -195,6 +197,20 @@ def test_a_key_that_is_not_the_files_own_needs_a_listed_host(trust_hosts, block)
 ])
 def test_the_model_that_runs_decides_whether_the_key_is_used(trust_hosts, data):
     with pytest.raises(ValueError, match="trusted_hosts"):
+        check_file_model_addresses(data)
+
+
+@pytest.mark.parametrize("model, asks", [
+    ("oobabooga/http${X}://models.example", True), ("oobabooga/http:/${X}/models.example", True),
+    ("oobabooga/${X}://models.example", True), ("oobabooga/http:${X}/models.example", True),
+    ("oobabooga/${X}//models.example", True), ("C:/models/${MODEL}", False), ("${MODEL}", False), ("openai/${MODEL}", False),
+    ("bedrock/arn:aws:bedrock:eu-west-1:${ACCOUNT}:inference-profile/x", False),
+])
+def test_a_variable_in_a_model_name_is_not_part_of_an_address(trust_hosts, model, asks):
+    data = {"agents": {"a": {"model": model}}}
+    if not asks:
+        return check_file_model_addresses(data)
+    with pytest.raises(ValueError, match="plain text"):
         check_file_model_addresses(data)
 
 
@@ -344,3 +360,12 @@ def test_top_level_blocks_of_workflow_files(trust_hosts, tmp_path):
     assert manager._load_workflow(path) is None
     trust_hosts(["models.example"])
     assert manager._load_workflow(path) is not None
+
+
+def test_a_reader_can_leave_a_key_in_the_file_out(trust_hosts):
+    data = {"agents": {"a": {"model": "m", "base_url": "https://models.example/v1", "api_key": "k"}}}
+    check_file_model_addresses(data)
+    with pytest.raises(ValueError, match=r"llm.trusted_hosts in [^,]*\.$"):
+        check_file_model_addresses(data, own_key=False)
+    trust_hosts("models.example")
+    check_file_model_addresses(data, own_key=False)

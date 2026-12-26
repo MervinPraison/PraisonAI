@@ -2152,9 +2152,9 @@ def load_and_validate_gateway_yaml(path: str, apply_env_substitution: bool = Tru
     load_env_file = import_code_module("praisonai_code.cli.utils.env_utils").load_env_file
     load_env_file()
     
-    from praisonai_bot.bots._config_compose import load_composed_yaml
+    from praisonai_bot.bots._config_compose import load_config_to_run
 
-    raw = load_composed_yaml(path) or {}
+    raw = load_config_to_run(path) or {}
 
     return validate_gateway_config(raw, apply_env_substitution)
 

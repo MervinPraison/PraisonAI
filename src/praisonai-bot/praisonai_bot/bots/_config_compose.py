@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
 INCLUDE_KEY = "$include"
 MAX_INCLUDE_DEPTH = 8
@@ -59,6 +59,7 @@ def load_composed_yaml(path: str, *, on_file: Optional[Callable[[str], None]] = 
 
     If supplied, *on_file* observes each source before it is read, including
     a missing source that may be created after an unsuccessful reload.
+    A caller that acts on the settings uses :func:`load_config_to_run`.
 
     Raises:
         ValueError: An include escapes the config directory, is missing,
@@ -72,6 +73,85 @@ def load_composed_yaml(path: str, *, on_file: Optional[Callable[[str], None]] = 
     # A pipe such as /dev/stdin resolves to a name that cannot be opened.
     source = resolved if os.path.exists(resolved) else path
     return _load(resolved, os.path.dirname(resolved), [], 0, on_file, source)
+
+
+def _entries(node: Any) -> Iterable[Tuple[Any, Any]]:
+    """The ``(key or index, value)`` pairs of a mapping or list; none for anything else."""
+    return node.items() if isinstance(node, dict) else enumerate(node) if isinstance(node, list) else ()
+
+
+def _walk(root: Dict[str, Any]) -> Iterator[Tuple[str, Any]]:
+    """Each mapping and list in *root* once, with its place."""
+    todo, seen = [("", root)], set()
+    while todo:
+        where, node = todo.pop()
+        if isinstance(node, (dict, list)) and id(node) not in seen:
+            seen.add(id(node))
+            yield where, node
+            todo += [(f"{where}.{key}".strip("."), value) for key, value in _entries(node)]
+
+
+#: Settings of the chat side that hold a credential or a command. The model does not see them.
+_NOT_TOLD = ("token", "app_token", "verify_token", "app_secret", "signing_secret", "auth_token", "secret", "auth",
+             "password", "phone_number_id", "command")
+
+
+def _filled_in(raw: Dict[str, Any]) -> str:
+    """The first place where a ``${VAR}`` can become part of what a model is told, or ``""``."""
+    chat, told = {}, {}
+    for key, value in raw.items():
+        if key != "mcp_servers":
+            on_chat_side = key in ("channels", "platforms", "gateway", "hooks") or not isinstance(value, (dict, list))
+            (chat if on_chat_side else told)[key] = value
+    for part, skipped in ((told, ()), (chat, _NOT_TOLD)):
+        for where, node in _walk(part):
+            for key, value in _entries(node):
+                if isinstance(value, str) and "${" in value and key not in skipped:
+                    return f"{where}.{key}".strip(".")
+    return ""
+
+
+def _check_model_addresses(raw: Dict[str, Any]) -> None:
+    """Raise ValueError when *raw* names a model server that the user did not list."""
+    from praisonaiagents.config.trust import check_file_model_addresses
+
+    # The address of a channel is a chat server; blocks below it can name a model.
+    checked = dict(raw)
+    for section in ("channels", "platforms"):
+        if isinstance(raw.get(section), dict):
+            checked[section] = {
+                name: {k: v for k, v in channel.items() if not str(k).lower().endswith(("base_url", "api_base"))}
+                for name, channel in raw[section].items() if isinstance(channel, dict)
+            }
+    check_file_model_addresses(checked)
+    filled = _filled_in(raw)
+    if filled:
+        try:
+            check_file_model_addresses(checked, own_key=False)
+        except ValueError as exc:
+            raise ValueError(f"{exc} The api_key in the file is not enough here, because {filled} holds a "
+                             "${NAME}, which can bring in a value of your environment.") from None
+
+
+def load_config_to_run(path: str) -> Any:
+    """Load *path* like :func:`load_composed_yaml`, for a caller that acts on its settings.
+
+    A file in the user's own ``~/.praisonai`` folder counts as the user's
+    config. Any other file follows the lists in that config.
+
+    Raises:
+        ValueError: The file asks for something that the user did not list.
+    """
+    from praisonaiagents.config.trust import is_user_source
+
+    raw = load_composed_yaml(path)
+    if not isinstance(raw, dict) or is_user_source(os.path.realpath(path)):
+        return raw
+    try:
+        _check_model_addresses(raw)
+    except ValueError as exc:
+        raise ValueError(f"{path}: {exc}") from None
+    return raw
 
 
 def _load(
