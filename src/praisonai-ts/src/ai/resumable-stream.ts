@@ -56,7 +56,8 @@ interface Reader {
   bytes: number;
   /** It has begun to read: a response that nobody sends is no reader. */
   reads: boolean;
-  tooSlow: boolean;
+  /** Why it was cut off. */
+  lost?: string;
   wake?: () => void;
 }
 
@@ -65,6 +66,12 @@ const PIECES = 256;
 
 /** A page may always be this many bytes behind, however little is kept. */
 const MIN_BACKLOG = 1024 ** 2;
+
+/** What a page gets at once, about. The copy is its own, so a page that stops reading holds no more than this. */
+const PORTION = 64 * 1024;
+
+/** Pages that read one answer. A phone that lost its connection may count for minutes, so the oldest makes room. */
+const MAX_READERS = 100;
 
 /** One answer, from its start until it is forgotten. */
 class Answer {
@@ -113,8 +120,9 @@ class Answer {
   /** Everything from the beginning, and then what comes. */
   read(): Response {
     this.pack();
-    const reader: Reader = { waiting: [...this.kept], bytes: this.keptBytes, reads: false, tooSlow: false };
+    const reader: Reader = { waiting: [...this.kept], bytes: this.keptBytes, reads: false };
     if (!this.ended) {
+      if (this.readers.size >= MAX_READERS) this.lose([...this.readers][0], 'Too many pages read this answer.');
       this.readers.add(reader);
       this.watch();
     }
@@ -124,14 +132,16 @@ class Answer {
           reader.reads = true;
           this.watch();
         }
-        while (reader.waiting.length === 0 && !this.ended && !reader.tooSlow) {
+        while (reader.waiting.length === 0 && !this.ended && !reader.lost) {
           await new Promise<void>((resolve) => { reader.wake = resolve; });
         }
-        if (reader.tooSlow) return controller.error(new Error('This reader was too slow for the answer.'));
+        if (reader.lost) return controller.error(new Error(reader.lost));
         if (reader.waiting.length === 0) return controller.close();
-        controller.enqueue(join(reader.waiting));
-        reader.waiting = [];
-        reader.bytes = 0;
+        let count = 0;
+        let bytes = 0;
+        while (count < reader.waiting.length && bytes < PORTION) bytes += reader.waiting[count++].byteLength;
+        controller.enqueue(join(reader.waiting.splice(0, count)));
+        reader.bytes -= bytes;
       },
       cancel: () => {
         reader.waiting = [];
@@ -165,15 +175,12 @@ class Answer {
     if (this.ended) return;
     for (const reader of this.readers) {
       if (reader.bytes > Math.max(this.limits.maxBytes, MIN_BACKLOG)) {
-        reader.tooSlow = true;
-        reader.waiting = [];
-        this.readers.delete(reader);
-        this.watch();
+        this.lose(reader, 'This reader was too slow for the answer.');
       } else {
         reader.waiting.push(piece);
         reader.bytes += piece.byteLength;
+        reader.wake?.();
       }
-      reader.wake?.();
     }
     if (!this.whole) return;
     if (this.keptBytes + piece.byteLength > this.limits.maxBytes) return this.forget();
@@ -181,6 +188,14 @@ class Answer {
     this.keptBytes += piece.byteLength;
     if (++this.small >= PIECES) this.pack();
     this.onKept(piece.byteLength);
+  }
+
+  private lose(reader: Reader, why: string): void {
+    reader.lost = why;
+    reader.waiting = [];
+    this.readers.delete(reader);
+    this.watch();
+    reader.wake?.();
   }
 
   private end(chunk?: object): void {
@@ -217,6 +232,7 @@ class Answer {
  * Lets a page pick up a running answer after a reload or a lost connection: `useChat({ resume: true })`
  * of the AI SDK (ai 5 and later). The answer runs once, on the server. Each page that reads it
  * gets it from the beginning and then live, and it goes on while no page reads, for `abandonedSeconds`.
+ * At most 100 pages read one answer: the next one ends the oldest.
  *
  * Answers are kept in the memory of this process. Several servers need one address for each chat
  * (sticky sessions), or a store of their own. The process has to go on when a response has

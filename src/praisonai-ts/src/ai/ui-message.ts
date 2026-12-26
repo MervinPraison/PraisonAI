@@ -538,7 +538,7 @@ class UIMessageChunks {
         throw event.error;
     }
     this.foreign = true;
-    return [piece];
+    return [event?.type === 'start' && this.messageId ? { messageId: this.messageId, ...event } : piece];
   }
 
   /** The closing chunks. None when the source brought its own chunks. */

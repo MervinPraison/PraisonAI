@@ -166,6 +166,12 @@ describe('a page that comes back', () => {
   });
 });
 
+it('gives chunks that a source makes itself the id too', async () => {
+  const source = async function* () { yield { type: 'start' }; yield { type: 'finish' }; };
+  const page = reader(new ResumableStreams().start('c', source, { messageId: 'm1' }));
+  expect(chunksOf(await page.rest())).toEqual(['{"messageId":"m1","type":"start"}', '{"type":"finish"}', '[DONE]']);
+});
+
 describe('several pages', () => {
   it('each read the whole answer at their own speed', async () => {
     const streams = new ResumableStreams();
@@ -220,6 +226,20 @@ describe('several pages', () => {
     expect(jest.getTimerCount()).toBe(0);
     jest.advanceTimersByTime(10_000);
     expect(streams.resume('c').status).toBe(200);
+  });
+
+  it('more than 100 of them end the oldest, and the answer goes on for the others', async () => {
+    const streams = new ResumableStreams();
+    const { source, push, seen } = script();
+    const pages = [reader(streams.start('c', source))];
+    push('one ');
+    await pages[0].until('one ');
+    const waits = expect(pages[0].rest()).rejects.toThrow(/Too many pages/);
+    for (let i = 0; i < 100; i++) await pages[pages.push(reader(streams.resume('c'))) - 1].until('one ');
+    await waits;
+    push('two', 'END');
+    expect(new Set((await Promise.all(pages.slice(1).map((page) => page.rest()))).map(said))).toEqual(new Set(['one two']));
+    expect(seen).toMatchObject({ runs: 1, closed: true });
   });
 });
 
@@ -318,6 +338,20 @@ describe('an answer without a reader', () => {
 });
 
 describe('memory', () => {
+  it('a page that comes back and stops reading holds a small part of a long answer', async () => {
+    const streams = new ResumableStreams();
+    const { source, push } = script();
+    const page = reader(streams.start('c', source));
+    push(...Array.from({ length: 2_000 }, () => 'x'.repeat(1_000)), 'END');
+    const all = await page.rest();
+    const body = streams.resume('c').body!.getReader();
+    const { value } = await body.read();
+    expect(value!.byteLength).toBeLessThan(all.length / 4);
+    let length = value!.byteLength;
+    for (let piece = await body.read(); !piece.done; piece = await body.read()) length += piece.value.byteLength;
+    expect(length).toBe(all.length);
+  });
+
   const kept = (streams: ResumableStreams) => (streams as unknown as { total: number }).total;
 
   it('an answer past maxBytes is no longer kept, but the page that reads it gets all of it', async () => {
