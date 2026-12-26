@@ -3502,11 +3502,11 @@ class WebSocketGateway:
 
         async def announce_and_shutdown(sockets: Any = None) -> None:
             # SIGTERM and SIGINT end here without ``stop()`` (Issue #8066).
-            # Close the public tunnel first: shutdown has begun, so the
-            # public address must stop reaching the gateway now, not
-            # after serve() returns.
-            await self._close_tunnel()
+            # Warn connected clients first, then close the public
+            # tunnel: shutdown has begun, so the public address must
+            # stop reaching the gateway now, not after serve() returns.
             await self._announce_drain()
+            await self._close_tunnel()
             await uvicorn.Server.shutdown(server, sockets)
 
         server.shutdown = announce_and_shutdown
@@ -4862,8 +4862,6 @@ class WebSocketGateway:
         # routing new traffic while in-flight sessions finish. Keep _is_running
         # True so liveness (/live) still reports the process as alive during drain.
         self._draining = True
-        # Public tunnel closes as shutdown begins, before draining.
-        await self._close_tunnel()
         if self._hook_coalescer is not None:
             self._hook_coalescer.begin_close()
         # Issue #6123: tell systemd this is a clean drain, not a hang/crash.
@@ -4874,6 +4872,10 @@ class WebSocketGateway:
             sd_notify("STOPPING=1")
 
         await self._announce_drain()
+
+        # Public tunnel closes as shutdown begins, right after the
+        # drain warning and before sessions drain.
+        await self._close_tunnel()
 
         # Gracefully drain active sessions before closing
         await self._drain_active_sessions(reason="shutdown", timeout=drain_timeout)
