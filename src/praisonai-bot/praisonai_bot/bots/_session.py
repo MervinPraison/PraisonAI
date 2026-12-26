@@ -3534,13 +3534,20 @@ class BotSessionManager:
         """Apply a /stop that another replica received while this run is active."""
         take_stop, scope = self._locks.take_stop, self._remote_stop_scope(user_id)
         old_dropped = False  # a request from before this run is not for it
+        passed_on = None  # a request for another chat, left for one poll
         # A cancelled run may take long to end; it must not take a later run's stop.
         while id(controller) in self._run_origins and not controller.is_set():
             try:
                 chat_id = await asyncio.wait_for(take_stop(scope), _REMOTE_STOP_TIMEOUT_SECONDS)
                 if old_dropped and chat_id is not None and id(controller) in self._run_origins:
-                    self.cancel_run(user_id, "user_stop_command", chat_id=chat_id)
-                old_dropped = True
+                    chats = [c for _, u, c in self._run_origins.values() if u == str(user_id)]
+                    if chat_id in ("", passed_on, *chats):
+                        self.cancel_run(user_id, "user_stop_command", chat_id=chat_id)
+                    else:  # the run in that chat may be on another replica
+                        await asyncio.wait_for(
+                            self._locks.request_stop(scope, chat_id), _REMOTE_STOP_TIMEOUT_SECONDS
+                        )
+                passed_on, old_dropped = chat_id, True
             except Exception as e:
                 logger.debug("Failed to read a stop request: %r", e)
             await asyncio.sleep(_REMOTE_STOP_POLL_SECONDS)

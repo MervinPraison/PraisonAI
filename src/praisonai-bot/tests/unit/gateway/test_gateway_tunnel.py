@@ -4,9 +4,15 @@
 """
 
 import asyncio
+import json
 import os
 import signal
-from contextlib import asynccontextmanager
+import socket
+import subprocess
+import sys
+import textwrap
+import time
+from contextlib import asynccontextmanager, suppress
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -109,18 +115,24 @@ def _gateway(**config):
     ))
 
 
+async def _start_up_only(server, sockets=None):
+    """``uvicorn.Server.serve`` that ends once the gateway has started."""
+    await server.startup(sockets=sockets)
+
+
 @asynccontextmanager
 async def _running(provider=None, **config):
     """The real app and start-up, with only the listener replaced."""
     serving, shutdown = asyncio.Event(), asyncio.Event()
 
-    async def serve(_server):
+    async def serve(server):
+        await server.startup()
         serving.set()
         await shutdown.wait()
 
     gateway = _gateway(**config)
     gateway._tunnel_override = provider
-    with patch("uvicorn.Server.serve", serve):
+    with patch("uvicorn.Server.serve", serve), patch("uvicorn.Server.startup", AsyncMock()):
         task = asyncio.create_task(gateway._start_locked())
         try:
             await asyncio.wait_for(serving.wait(), 5)
@@ -338,7 +350,7 @@ async def test_stop_request_ends_the_wait_for_an_address(programs):
     programs.lines = []
     gateway = _gateway()
     gateway._tunnel_override = "cloudflared"
-    with patch("uvicorn.Server.serve", AsyncMock()):
+    with patch("uvicorn.Server.serve", _start_up_only), patch("uvicorn.Server.startup", AsyncMock()):
         task = asyncio.create_task(gateway._start_locked())
         while not programs.processes:
             await asyncio.sleep(0.01)
@@ -346,6 +358,91 @@ async def test_stop_request_ends_the_wait_for_an_address(programs):
         await asyncio.wait_for(task, 5)
     assert programs.processes[0].signals == [False]
     await gateway.stop()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="needs a shell and POSIX signals")
+@pytest.mark.parametrize("number, prints_address", [
+    (signal.SIGTERM, False), (signal.SIGTERM, True),
+    # A closed terminal. (Windows has no SIGHUP.)
+    (getattr(signal, "SIGHUP", None), False), (getattr(signal, "SIGHUP", None), True),
+])
+def test_no_program_is_left_when_a_signal_ends_the_gateway(tmp_path, is_gone, number, prints_address):
+    """The real server in its own process, also while it still waits for an address."""
+    child, script = tmp_path / "child", tmp_path / "cloudflared"
+    script.write_text(
+        f'#!/bin/sh\n{f"echo {CLOUDFLARED}" if prints_address else ":"}\necho $$ > "{child}"\nexec sleep 60\n'
+    )
+    script.chmod(0o755)
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        port = free.getsockname()[1]
+    code = textwrap.dedent(f"""
+        import asyncio
+        from praisonai_bot.gateway.server import WebSocketGateway
+        from praisonaiagents.gateway.config import GatewayConfig, SessionConfig
+        gateway = WebSocketGateway(config=GatewayConfig(
+            port={port}, auth_token="{TOKEN}", session_config=SessionConfig(persist=False)))
+        gateway._tunnel_override = "cloudflared"
+        asyncio.run(gateway.start())
+    """)
+    env = {**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+           "PYTHONPATH": os.pathsep.join(sys.path)}
+    gateway = subprocess.Popen([sys.executable, "-c", code], env=env, stdout=subprocess.PIPE, text=True)
+    try:
+        if prints_address:
+            assert gateway.stdout.readline().strip() == f"Public URL: {CLOUDFLARED}"
+        deadline = time.monotonic() + 60
+        while not (child.exists() and child.read_text().strip()):
+            assert gateway.poll() is None and time.monotonic() < deadline
+            time.sleep(0.05)
+        # The gateway already serves this machine while it waits.
+        socket.create_connection(("127.0.0.1", port), 5).close()
+        gateway.send_signal(number)
+        gateway.wait(30)
+        pid = int(child.read_text())
+        for _ in range(100):
+            if is_gone(pid):
+                break
+            time.sleep(0.05)
+        assert is_gone(pid)
+    finally:
+        gateway.kill()
+        gateway.communicate()
+        if child.exists() and child.read_text().strip():
+            with suppress(ProcessLookupError, PermissionError):
+                os.kill(int(child.read_text()), signal.SIGKILL)
+
+
+async def test_no_tunnel_opens_when_the_port_is_taken(programs):
+    """Else the address would show another program's service."""
+    with socket.socket() as other:
+        other.bind(("127.0.0.1", 0))
+        other.listen()
+        gateway = _gateway(port=other.getsockname()[1])
+        gateway._tunnel_override = "cloudflared"
+        with pytest.raises(SystemExit):
+            # Not a task: asyncio would raise SystemExit through the loop too.
+            await gateway._start_locked()
+    assert programs.calls == []
+
+
+@pytest.mark.parametrize("override, signals", [(None, [False]), ("cloudflared", [])])
+async def test_removing_the_yaml_key_closes_the_tunnel_on_reload(programs, tmp_path, override, signals):
+    config = {"agents": {"a": {"instructions": "hi"}},
+              "channels": {"telegram": {"token": "t", "allowed_users": ["1"]}}}
+    path = tmp_path / "gateway.yaml"
+    path.write_text(json.dumps(config))
+    async with _running("cloudflared") as gateway:
+        gateway._tunnel_override = override
+        gateway._loaded_config = gateway.load_gateway_config(
+            {**config, "gateway": {"tunnel": "cloudflared"}})
+        with patch.multiple(gateway, start_channels=AsyncMock(
+            side_effect=lambda *_a, **_k: gateway._channel_bots.update(telegram=object())
+        ), stop_channels=AsyncMock(), _load_declarative_schedules=lambda *_a: None):
+            await gateway.reload_config(str(path))
+        gateway._channel_bots.clear()
+        assert programs.processes[0].signals == signals
+        assert await _get(gateway) == 401  # the access rules stay
 
 
 async def test_gateway_serves_locally_when_the_tunnel_fails(programs, caplog):
@@ -385,7 +482,7 @@ def test_yaml_key_opens_a_tunnel_and_the_cli_wins(
     config = {"agents": {"a": {"instructions": "hi"}}, "gateway": {"tunnel": "ngrok"},
               "channels": {"telegram": {"token": "t", "allowed_users": ["1"]}}}
     monkeypatch.setattr(gateway, "start_channels", AsyncMock())
-    with patch("uvicorn.Server.serve", AsyncMock()):
+    with patch("uvicorn.Server.serve", _start_up_only), patch("uvicorn.Server.startup", AsyncMock()):
         asyncio.run(gateway.start_with_config(config))
     assert [command[0] for command, _ in programs.calls] == [f"/opt/{started}"]
     assert "Public URL: https://" in capsys.readouterr().out

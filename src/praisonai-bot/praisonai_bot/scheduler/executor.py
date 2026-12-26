@@ -143,6 +143,12 @@ def _bind_to_session(agent: Any, session_id: str) -> Any:
         cloned._using_custom_llm = agent._using_custom_llm
         # The setter above clears these; fallback models take the endpoint from them.
         cloned._llm_init_params = copy.copy(agent._llm_init_params)
+    if getattr(agent, "_cli_backend", None) is not None:
+        # Every run makes a new copy. With its own record of started sessions, the
+        # second run would start the CLI conversation again instead of resuming it.
+        _, started, locks = agent._cli_backend_session_state(session_id)
+        cloned._cli_backend_sessions_started = started
+        cloned._cli_backend_session_locks = locks
     # A host may set these on a built agent, so the copy lacks them. The usage
     # totals are shared, so that ``max_budget`` also counts these runs.
     for name in (
