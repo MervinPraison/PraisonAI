@@ -1237,6 +1237,12 @@ class AgentsGenerator:
             else:
                 self.logger.warning(f"Ignoring non-tool entry in tools: {tool!r}")
 
+        if self._is_strict():
+            # An injected tool can replace a YAML tool that failed to instantiate.
+            from .tool_resolver import _yaml_tool_names
+            if failed := sorted(_yaml_tool_names(config) - tools_dict.keys()):
+                raise ValueError("\n".join(map(self.tool_resolver.describe_unresolved, failed)))
+
         # Enforce tool_timeout from CLI/YAML at the wrapper layer so the field is
         # not silently dropped. The timeout stack (_wrap_tool_with_timeout) is
         # framework-agnostic and works for both the native and external adapters.
