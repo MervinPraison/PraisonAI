@@ -18,6 +18,7 @@ import collections.abc as _cabc
 import contextvars
 import dataclasses
 import enum
+import functools
 import inspect
 import logging
 import re
@@ -486,6 +487,94 @@ def _refused_by_openai(function: Any) -> Optional[str]:
     return None
 
 
+# An object with one of these describes or runs itself as a tool.
+_TOOL_METHODS = ("to_openai_tool", "get_schema", "run", "_run", "as_tools")
+# Settings that the Agent reads from the tool object itself.
+_TOOL_SETTINGS = ("check_availability", "input_guardrails", "output_guardrails", "restart_safe",
+                  "idempotent", "retry_policy", "to_model_output")
+
+
+def _named_function(tool: Any) -> Any:
+    """*tool* itself, or a named function that calls it when it is a callable without a usable name.
+
+    That is a ``functools.partial``, an object with ``__call__`` or a lambda. Arguments that a
+    partial binds by keyword are not in the signature, and a call that passes one is refused.
+    Tool objects, partials of them and callables without a readable signature stay as they are.
+    """
+    if (not callable(tool) or getattr(tool, "name", None)
+            or getattr(tool, "__name__", None) not in (None, "", "<lambda>")):
+        return tool
+    inner, fixed = tool, set()
+    while isinstance(inner, functools.partial):
+        fixed.update(inner.keywords)
+        inner = inner.func
+    # A partial of a tool object, or of its run(), would lose the tool's approval, guardrails and retry policy.
+    runs = getattr(inner, "__self__", None) if getattr(inner, "__name__", None) in ("run", "_run") else None
+    if hasattr(runs, "get_schema") or any(
+            hasattr(level, method) for level in (tool, inner) for method in _TOOL_METHODS):
+        return tool
+    # Logged instead of the tool: the repr of a partial shows the values it binds.
+    name = getattr(inner, "__name__", None) or type(inner).__name__
+    try:
+        signature = inspect.signature(tool)
+    except (TypeError, ValueError) as e:
+        logger.debug("Tool %r has no readable signature: %s", name, e)
+        return tool
+
+    if inspect.isclass(inner):
+        owner, doc = inner.__init__, inner.__doc__
+    else:
+        owner = inner if hasattr(inner, "__name__") else type(inner).__call__
+        doc = owner.__doc__ or inner.__doc__
+    try:
+        # Unlike inspect.get_annotations(), this also resolves the name in Optional["Item"].
+        annotations = get_type_hints(owner, include_extras=True)
+    except Exception as e:  # noqa: BLE001 - evaluates the author's text; the signature has the raw ones
+        logger.debug("Could not resolve the type hints of tool %r: %s", name, e)
+        annotations = {}
+    signature = signature.replace(parameters=[
+        p.replace(annotation=annotations.get(p.name, p.annotation))
+        for p in signature.parameters.values() if p.name not in fixed
+    ])
+
+    def check(args, kwargs):
+        signature.bind(*args, **kwargs)
+        if not fixed:
+            return
+        # bind() lets these through when the function takes **kwargs. Approval reads "Action=" as "action".
+        from ..approval.utils import match_name
+        bound = {match_name(name) for name in fixed}
+        for name in kwargs:
+            if name not in signature.parameters and match_name(name) in bound:
+                raise TypeError(f"got an unexpected keyword argument {name!r}")
+
+    if inspect.iscoroutinefunction(owner):
+        async def call(*args, **kwargs):
+            check(args, kwargs)
+            return await tool(*args, **kwargs)
+    else:
+        def call(*args, **kwargs):
+            check(args, kwargs)
+            return tool(*args, **kwargs)
+
+    function = getattr(inner, "__func__", inner)
+    if inspect.isfunction(function):
+        vars(call).update(vars(function))  # as functools.wraps() does
+    call.__name__ = call.__qualname__ = "lambda_tool" if name == "<lambda>" else name
+    call.__doc__ = doc
+    call.__signature__ = signature
+    call.__annotations__ = {
+        p.name: p.annotation for p in signature.parameters.values() if p.annotation is not p.empty}
+    call.__wrapped__ = tool  # approval reads the tool behind a function from here
+    for setting in _TOOL_SETTINGS:
+        value = getattr(tool, setting, None)
+        if value is None:
+            value = getattr(inner, setting, None)
+        if value is not None:
+            setattr(call, setting, value)
+    return call
+
+
 def build_tool_definition(
     func: Callable,
     function_name: Optional[str] = None,
@@ -626,9 +715,11 @@ def _tool_fingerprint(tool: Any) -> str:
         return "d:" + hashlib.sha1(blob.encode()).hexdigest()
     if isinstance(tool, str):
         return f"s:{tool}"
-    if isinstance(tool, types.FunctionType):
+    if isinstance(tool, types.FunctionType) and not {"__signature__", "__wrapped__"} <= vars(tool).keys():
         # Called every turn for every tool: reuse the fingerprint until the
         # function's code, docstring, defaults or annotations are replaced.
+        # Not for a function of _named_function(): the stamp would keep the object
+        # it wraps, and an Agent which that object refers to, alive for good.
         stamp = tuple(getattr(tool, a, None) for a in _FUNCTION_STAMP_ATTRS)
         cached = _function_fingerprints.get(tool)
         if cached is not None and all(x is y for x, y in zip(cached[0], stamp)):

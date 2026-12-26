@@ -1263,6 +1263,11 @@ class ToolExecutionMixin:
                         plugin_owners[id(tool)] = owner_entries
                 continue
             name = self._tool_name_for_plugin_merge(tool)
+            if name == "<lambda>":
+                # Named here and not when the agent is cloned: the owner is recorded by id.
+                from ..tools.schema import _named_function
+                tool = _named_function(tool)
+                name = self._tool_name_for_plugin_merge(tool)
             function = tool.get("function") if isinstance(tool, dict) else None
             if (
                 isinstance(tool, dict)
