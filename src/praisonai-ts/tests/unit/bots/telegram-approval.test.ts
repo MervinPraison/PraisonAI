@@ -140,7 +140,7 @@ describe('with a token of its own', () => {
     const { text, entities, parse_mode } = api.to('/sendMessage')[0].body;
     expect(parse_mode).toBeUndefined();
     const shown = (type: string) => entities.filter((e: any) => e.type === type).map((e: any) => text.substr(e.offset, e.length));
-    expect([shown('code'), shown('pre')]).toEqual([['delete_file'], ['{\n  "path": "😀`_*<b>"\n}']]);
+    expect([shown('code'), shown('pre')]).toEqual([['delete_file', 'tidy_agent'], ['{\n  "path": "😀`_*<b>"\n}']]);
     expect(question.approve!.length).toBeLessThanOrEqual(64);
     await press(question, question.deny);
     await common.edits();

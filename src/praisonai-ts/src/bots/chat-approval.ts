@@ -13,7 +13,7 @@ import { redactError } from '../observability/redact';
 import { Logger } from '../utils/logger';
 import { timerDelay } from '../utils/timers';
 import { APPROVAL_DATA, isApprover, NOT_AUTHORIZED, NOT_OPEN } from './approvals';
-import type { ChatAction } from './chat-bot';
+import type { ChatAction, ChatBot } from './chat-bot';
 import type { PlatformApiError } from './http';
 import { pause } from './socket';
 
@@ -66,7 +66,7 @@ const TITLES: Record<Ending, string> = {
   approved: '✅ Tool Approved', denied: '❌ Tool Denied', timeout: '⌛ Tool Timed out — not run',
   cancelled: '🚫 Tool Cancelled — not run', failed: '🚫 Tool not run',
 };
-const RISKS: Record<string, string> = { critical: '🔴', high: '🟠', medium: '🟡', low: '🟢' };
+const RISKS: Record<string, string> = Object.assign(Object.create(null), { critical: '🔴', high: '🟠', medium: '🟡', low: '🟢' });
 
 export const refused = (reason: string, feedback: string | null = null, metadata: Record<string, unknown> = {}): ApprovalBackendDecision =>
   approvalDecision({ approved: false, reason, feedback, metadata });
@@ -117,7 +117,7 @@ export class ApprovalDesk {
         }));
         // The answer counts, whether or not the message can still be changed.
         void sent.then((message) => this.platform.edit(message, [
-          { bold: TITLES[how] }, '\n\nTool: ', { code: short(line(request.toolName), 200) }, ...(who ? [`\nBy: ${short(who, 200)}`] : []),
+          { bold: TITLES[how] }, '\n\nTool: ', { code: short(line(request.toolName), 200) }, ...(who ? ['\nBy: ', { code: short(who, 200) }] : []),
         ])).catch((error) => Logger.debug(`${platform} approval: the message could not be changed:`, redactError(error)));
       };
       const timer = setTimeout(() => end('timeout'), timerDelay(this.timeout * 1000));
@@ -186,7 +186,44 @@ export class ApprovalDesk {
   }
 }
 
+/**
+ * {@link ApprovalPlatform.read} for a bot that nothing else runs: online while a
+ * question is open. Messages that people write to it meanwhile are dropped.
+ */
+export function readWith(bot: ChatBot): NonNullable<ApprovalPlatform['read']> {
+  let taken: ((action: ChatAction) => Promise<string>) | undefined;
+  bot.onAction((action) => taken?.(action));
+  bot.receive = () => undefined;
+  return async (signal, press) => {
+    taken = press;
+    const stop = () => void bot.stop().catch(() => undefined);
+    signal.addEventListener('abort', stop, { once: true });
+    try {
+      await bot.start({ server: false });
+      if (!signal.aborted) await bot['finished'];
+    } finally {
+      signal.removeEventListener('abort', stop);
+      await bot.stop();
+      // Stopped while it was still connecting, it would go online afterwards.
+      await bot.disconnect();
+    }
+  };
+}
+
 // ---- The message ------------------------------------------------------------
+
+/**
+ * The message for a platform that reads markdown. Whatever comes from a model is
+ * in code, and no two backticks stand together there, so that it cannot end it.
+ */
+export function toMarkdown(parts: Part[], bold: string, escape: (text: string) => string = (text) => text): string {
+  return parts.map((part) => {
+    if (typeof part === 'string') return part;
+    if ('bold' in part) return `${bold}${part.bold}${bold}`;
+    if ('code' in part) return `\`${escape(part.code.replace(/`/g, '\\u0060'))}\``;
+    return `\`\`\`\n${escape(part.block.replace(/`(?=`)/g, '\\u0060'))}\n\`\`\``;
+  }).join('');
+}
 
 /** Characters that a chat hides or shows as a space, or that turn the direction of the text, written out. Python parity: `visible`. */
 function visible(text: string): string {
@@ -228,8 +265,8 @@ function compose(platform: ApprovalPlatform, request: ApprovalBackendRequest, fr
   const [tool, agent, risk] = [line(request.toolName), line(request.agentName ?? ''), line(request.riskLevel ?? '')];
   const message = (args: string, note = '', name = tool, asks = agent): Part[] => [
     { bold: '🔒 Tool Approval Required' }, '\n\nTool: ', { code: name },
-    `\nRisk: ${RISKS[risk.toLowerCase()] ?? '⚪'} ${short(risk.toUpperCase(), 20)}`, ...(asks ? [`\nAgent: ${asks}`] : []),
-    ...(from ? ['\nMessage from: ', { code: short(line(from), 200) }] : []),
+    '\nRisk: ', ...(risk.toLowerCase() in RISKS ? [`${RISKS[risk.toLowerCase()]} ${risk.toUpperCase()}`] : ['⚪ ', { code: short(risk, 20) || 'unknown' }]),
+    ...(asks ? ['\nAgent: ', { code: asks }] : []), ...(from ? ['\nMessage from: ', { code: short(line(from), 200) }] : []),
     '\nArguments:\n', { block: args }, ...(note ? [`\n${note}`] : []), `\n\nTimeout: ${Math.ceil(timeout)}s`,
   ];
   const fits = (parts: Part[]) => platform.render(parts).length <= platform.limit;

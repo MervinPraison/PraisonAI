@@ -295,7 +295,7 @@ function readChannel(name: string, from: Fields, { agents, groups, anyTools }: A
   };
   if ((approvals || (askFirst && anyTools)) && !approversOf(platform, { autoApproveTools: !askFirst, approvals, ownerUserId, allowedUsers }).length) {
     throw new Error(`${place}.${approvals ? 'approval_users and approval_channel' : 'auto_approve_tools: false'}: the ${platform} bot asks in the chat before it runs a tool, `
-      + 'and that takes Telegram and somebody who may approve (approval_users, owner_user_id or allowed_users). Set them, take the tools from the agents, or remove the field.');
+      + 'and that takes Telegram or Slack and somebody who may approve (approval_users, owner_user_id or allowed_users). Set them, take the tools from the agents, or remove the field.');
   }
 
   const routes = reader.map(isUnset(from.routing) ? from.routes : from.routing, `${place}.routes`);

@@ -3,10 +3,12 @@
  * API webhook (https://docs.slack.dev/apis/events-api).
  *
  * Socket Mode needs an app-level token (`xapp-...`) and no public address. The
- * webhook needs the signing secret, and every request is checked against it.
+ * webhook needs the signing secret, and every request is checked against it. It also
+ * takes the presses of buttons: give Slack its address under "Interactivity" too.
  */
 import { verifySlackSignature } from '../integrations/slack';
 import { SendResult, type ChatId, type MessageContent, type SendOptions } from './base';
+import type { ApprovalPlatform } from './chat-approval';
 import { ChatBot, type ChatBotOptions } from './chat-bot';
 import { callJson, PlatformApiError, type WebhookContext, type WebhookHandler } from './http';
 import { PlatformCapabilities } from './protocols';
@@ -137,6 +139,8 @@ export class SlackChatBot extends ChatBot {
         socket.end();
       } else if (message.type === 'events_api') {
         this.dispatch(message.payload);
+      } else if (message.type === 'interactive') {
+        this.onInteraction(message.payload);
       }
     });
     clearTimeout(renew);
@@ -153,14 +157,17 @@ export class SlackChatBot extends ChatBot {
     }
     let payload: any = null;
     try {
-      payload = JSON.parse(body);
+      // Events are JSON; a pressed button is a form with the JSON in one field.
+      payload = JSON.parse(body.startsWith('payload=') ? new URLSearchParams(body).get('payload')! : body);
     } catch {
       return new Response('invalid JSON', { status: 400 });
     }
+    if (!payload || typeof payload !== 'object') return new Response('invalid JSON', { status: 400 });
     // Slack asks once, when the address is saved.
     if (payload.type === 'url_verification') return new Response(payload.challenge, { headers: { 'content-type': 'text/plain' } });
     await this.ready();
     if (payload.type === 'event_callback') this.dispatch(payload, context);
+    else this.onInteraction(payload, context);
     return new Response('ok');
   };
 
@@ -173,6 +180,31 @@ export class SlackChatBot extends ChatBot {
     });
     this.track(seen);
     context?.waitUntil?.(seen);
+  }
+
+  /** A pressed button, or a choice from a menu. Other interactions, such as dialogs, are left alone. */
+  private onInteraction(payload: any, context?: WebhookContext): void {
+    const action = payload?.type === 'block_actions' ? payload.actions?.[0] : undefined;
+    if (!action) return;
+    const channel = String(payload.channel?.id ?? payload.container?.channel_id ?? '');
+    const userId = String(payload.user?.id ?? '');
+    this.press({
+      id: String(payload.trigger_id ?? `${action.action_ts}:${userId}`),
+      userId,
+      userName: payload.user?.name ?? payload.user?.username,
+      chatId: channel,
+      messageId: String(payload.message?.ts ?? payload.container?.message_ts ?? ''),
+      data: String(action.value ?? action.selected_option?.value ?? action.action_id ?? ''),
+    }, async (text) => {
+      if (text && channel) await this.call('chat.postEphemeral', { channel, user: userId, text });
+    }, context);
+  }
+
+  protected get approvalPlatform() {
+    return {
+      name: 'slack',
+      connect: async (): Promise<ApprovalPlatform> => new (await import('./slack-approval')).SlackQuestions(this),
+    };
   }
 
   private onSlackEvent(event: any, context?: WebhookContext): void {

@@ -1,5 +1,6 @@
 /**
- * Ask a person in a chat before a tool runs, with the buttons "Approve" and "Deny".
+ * Ask a person in a chat before a tool runs, with the buttons "Approve" and "Deny":
+ * in Telegram or Slack.
  *
  * ```ts
  * import { Agent, TelegramApproval, setApprovalBackend } from 'praisonai';
@@ -11,7 +12,7 @@
  * Only a press of "Approve" by a person who may decide runs the tool. No answer in
  * time, a cancelled run and a message that cannot be sent all count as no.
  *
- * Python parity: praisonai_bot/bots/_telegram_approval.py. This file is part of the
+ * Python parity: praisonai_bot/bots/_{telegram,slack}_approval.py. This file is part of the
  * main entry, so it holds only the settings; the rest is loaded with the first question.
  */
 import type { ApprovalBackend, ApprovalBackendDecision, ApprovalBackendRequest } from '../approval/backends';
@@ -21,6 +22,7 @@ import type { Bot } from './bot';
 import type { ApprovalDesk, ApprovalPlatform } from './chat-approval';
 import type { BotApprovalOptions, ChatBot } from './chat-bot';
 import type { BotConfigOptions } from './config';
+import type { SlackChatBot } from './slack';
 import type { TelegramBot } from './telegram';
 
 /** What a button of a question carries. */
@@ -48,7 +50,13 @@ export function isApprover(platform: string, userId: string, ids: readonly strin
 }
 
 /** Platforms whose bots ask in the chat. */
-const ASK_IN_CHAT = ['telegram'];
+const ASK_IN_CHAT = ['telegram', 'slack'];
+
+/** The id of the one person whose private chat with the bot `chatId` is, when it says so. Python parity: `_OWN_CHAT`. */
+function ownerOfChat(platform: string, chatId = ''): string[] | undefined {
+  const own = platform === 'telegram' ? /^\d+$/ : platform === 'slack' ? /^[UW][A-Z0-9]+$/ : undefined;
+  return own?.test(chatId) ? [chatId] : undefined;
+}
 
 /**
  * Who may answer when a bot with these settings asks in the chat before a tool runs.
@@ -59,10 +67,8 @@ export function approversOf(platform: string | undefined, { config, approvals, .
 }): string[] {
   const { autoApproveTools = config?.autoApproveTools ?? true, ownerUserId = config?.ownerUserId, allowedUsers = config?.allowedUsers ?? [] } = own;
   if (!platform || !ASK_IN_CHAT.includes(platform) || (!approvals && autoApproveTools === true)) return [];
-  // The id of a private chat in Telegram is that of its owner.
-  const inOwnChat = platform === 'telegram' && /^\d+$/.test(approvals?.chatId ?? '') ? [approvals!.chatId!] : undefined;
   return readApprovers(approvals?.allowedApprovers, `${platform.toUpperCase()}_APPROVERS`, `The ${platform} bot`)
-    ?? inOwnChat ?? (ownerUserId ? [ownerUserId] : allowedUsers);
+    ?? ownerOfChat(platform, approvals?.chatId) ?? (ownerUserId ? [ownerUserId] : allowedUsers);
 }
 
 export function checkTimeout(seconds: number, who: string): number {
@@ -163,8 +169,8 @@ export class TelegramApproval extends ChatApproval {
     const name = 'TelegramApproval';
     const chatId = need(name, 'chatId', options.chatId, 'TELEGRAM_CHAT_ID');
     const token = options.bot ? undefined : need(name, 'token or bot', options.token, 'TELEGRAM_BOT_TOKEN');
-    // The id of a private chat is that of its owner; groups have a negative one or a name.
-    const approvers = readApprovers(options.allowedApprovers, 'TELEGRAM_APPROVERS', name) ?? (/^\d+$/.test(chatId) ? [chatId] : undefined);
+    // Groups have a negative id or a name.
+    const approvers = readApprovers(options.allowedApprovers, 'TELEGRAM_APPROVERS', name) ?? ownerOfChat('telegram', chatId);
     if (!approvers) throw new Error(`${name} needs allowedApprovers in a group: every member could approve.`);
     super({ name, platform: 'telegram', chatId, approvers, timeout: options.timeout ?? DEFAULT_TIMEOUT, bot: options.bot as Bot | ChatBot | undefined });
     setHidden(this, { options: { ...options, token } });
@@ -176,5 +182,49 @@ export class TelegramApproval extends ChatApproval {
     if (bot) return new TelegramQuestions(await adapterOf<TelegramBot>(bot));
     const { TelegramBot: Adapter } = await import('./telegram');
     return new TelegramQuestions(new Adapter({ token, apiUrl }), true);
+  }
+}
+
+export interface SlackApprovalOptions {
+  /** Bot token (`xoxb-...`) of an app that nothing else runs. Default: `SLACK_BOT_TOKEN`. Not needed with `bot`. */
+  token?: string;
+  /** App-level token (`xapp-...`) to read the presses over Socket Mode. Default: `SLACK_APP_TOKEN`. Not needed with `bot`. */
+  appToken?: string;
+  /** The bot that runs already. Slack sends each press to only one of the programs that listen. */
+  bot?: Bot | SlackChatBot;
+  /** Where to ask: the id or name of a channel, or a user id for a direct message. Default: `SLACK_CHANNEL`. */
+  channel?: string;
+  /** Seconds until a question without an answer counts as no. Default: 300. */
+  timeout?: number;
+  /** User ids that may decide. Default: `SLACK_APPROVERS`, separated by commas; in a direct message its user. */
+  allowedApprovers?: string[];
+  /** Default: https://slack.com/api */
+  apiUrl?: string;
+}
+
+/**
+ * Ask in Slack: `setApprovalBackend(new SlackApproval({ bot, channel: 'C0123', allowedApprovers: ['U0123'] }))`.
+ * Turn on "Interactivity" in the settings of the Slack app, or a press never arrives.
+ */
+export class SlackApproval extends ChatApproval {
+  private declare readonly options: SlackApprovalOptions;
+
+  constructor(options: SlackApprovalOptions = {}) {
+    const name = 'SlackApproval';
+    const channel = need(name, 'channel', options.channel, 'SLACK_CHANNEL');
+    const token = options.bot ? undefined : need(name, 'token or bot', options.token, 'SLACK_BOT_TOKEN');
+    const appToken = options.bot ? undefined : need(name, 'appToken or bot', options.appToken, 'SLACK_APP_TOKEN');
+    const approvers = readApprovers(options.allowedApprovers, 'SLACK_APPROVERS', name) ?? ownerOfChat('slack', channel);
+    if (!approvers) throw new Error(`${name} needs allowedApprovers in a channel: every member could approve.`);
+    super({ name, platform: 'slack', chatId: channel, approvers, timeout: options.timeout ?? DEFAULT_TIMEOUT, bot: options.bot as Bot | ChatBot | undefined });
+    setHidden(this, { options: { ...options, token, appToken } });
+  }
+
+  protected async connect(): Promise<ApprovalPlatform> {
+    const { bot, token, appToken, apiUrl } = this.options;
+    const { SlackQuestions } = await import('./slack-approval');
+    if (bot) return new SlackQuestions(await adapterOf<SlackChatBot>(bot));
+    const { SlackChatBot: Adapter } = await import('./slack');
+    return new SlackQuestions(new Adapter({ token, appToken, apiUrl, mode: 'polling' }), true);
   }
 }
