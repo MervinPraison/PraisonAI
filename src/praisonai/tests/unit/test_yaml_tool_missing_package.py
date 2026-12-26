@@ -94,11 +94,12 @@ def model(monkeypatch):
     server.server_close()
 
 
-def _run(tmp_path, tool):
+def _run(tmp_path, tool, *, tools=None):
     agents_file = tmp_path / "agents.yaml"
     agents_file.write_text(AGENTS_YAML.format(tool=tool))
     return AgentsGenerator(
         str(agents_file), "praisonai", [{"model": "openai/local-model"}],
+        tools=tools,
         tool_resolver=ToolResolver(tools_py_path=str(tmp_path / "tools.py")),
     ).generate_crew_and_kickoff()
 
@@ -124,6 +125,20 @@ def test_strict_validation_stops_with_the_reason(tools_package, model, tmp_path,
     with pytest.raises(ValueError, match="'ProbeScore' cannot be loaded: .*pip install requests"):
         _run(tmp_path, "ProbeScore")
     assert model == []
+
+
+def test_strict_validation_accepts_an_injected_override(tools_package, model, tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_VALIDATE_STRICT", "true")
+
+    def ProbeScore(value: int) -> int:
+        """Return the supplied score."""
+        return value
+
+    result = _run(tmp_path, "ProbeScore", tools=[ProbeScore])
+
+    assert "DONE" in str(result)
+    offered = [{tool["function"]["name"] for tool in request.get("tools", [])} for request in model]
+    assert offered == [{"ProbeScore", "probe_weather"}, set()]
 
 
 def test_a_mistake_in_your_own_tools_file_stops_the_run(tools_package, model, tmp_path, monkeypatch):
