@@ -1,8 +1,14 @@
-"""A process outside the gateway gives results it cannot send to the running gateway."""
+"""A process outside the gateway gives results it cannot send to the running gateway.
+
+If it can send but the send fails for a temporary reason, it keeps them for a later run.
+"""
 
 import asyncio
 import logging
+import sqlite3
+import threading
 import time
+from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
@@ -16,6 +22,7 @@ from praisonai_bot.gateway.port_utils import state_lock
 from praisonai_bot.gateway.server import WebSocketGateway
 from praisonai_bot.scheduler import _handoff
 from praisonai_bot.scheduler import _standalone_sender as standalone
+from praisonai_bot.scheduler import executor as executor_module
 from praisonai_bot.scheduler.executor import ScheduledAgentExecutor
 
 
@@ -25,6 +32,8 @@ class _Bot:
         self.sent = []
 
     async def send_message(self, channel_id, text, thread_id=None):
+        if not self.is_running:
+            raise RuntimeError("Bot not started")
         if self.fail_times:
             self.fail_times -= 1
             raise RuntimeError("not connected")
@@ -508,6 +517,331 @@ def test_unusable_outbox_reports_the_usual_error(live, caplog):
     result = asyncio.run(_executor()._execute_one(_job()))
     assert "WHATSAPP_ACCESS_TOKEN" in result.delivery_error
     assert "not given to the gateway" in caplog.text
+
+
+_KEPT_TEXT = f"{_handoff._KEPT_NOTE}\n\necho:hi"
+
+
+def _busy():
+    return standalone._HttpSendError(503, "busy")
+
+
+@pytest.fixture
+def telegram(monkeypatch):
+    """This process can send to Telegram itself; each error in ``fail`` makes one send fail."""
+    channel = SimpleNamespace(sent=[], fail=[])
+
+    async def send(target, text):
+        if channel.fail:
+            raise channel.fail.pop(0)
+        channel.sent.append((target.channel_id, target.thread_id, text))
+
+    monkeypatch.setitem(standalone._STANDALONE_SENDERS, "telegram", send)
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test")
+    return channel
+
+
+def _run_job(deliver=None, chat=None, thread=None):
+    """One run in a process without a gateway; without ``deliver`` it has nothing of its own to send."""
+    job = _job(deliver)
+    if chat:
+        job.delivery.channel_id, job.delivery.thread_id = chat, thread
+    return asyncio.run(_executor()._execute_one(job))
+
+
+def test_temporary_failure_is_kept(telegram):
+    telegram.fail = [_busy()]
+    executor = _executor()
+    result = asyncio.run(executor._execute_one(_job("telegram:7")))
+    assert result.status == "succeeded" and result.delivered is False
+    assert "HTTP 503: busy" in result.delivery_error and "is kept" in result.delivery_error
+    assert executor._runner.run["delivered"] is False
+    assert [(row.target, row.status, row.attempts) for row in _rows()] == [("telegram:7", "pending", 0)]
+
+
+@pytest.mark.parametrize("chat, thread", [("7", None), ("7", "9"), ("!room:example.org", None)])
+def test_next_run_sends_a_kept_result_once(telegram, chat, thread):
+    telegram.fail = [_busy()]
+    _run_job("telegram:7", chat, thread)
+    _run_job("telegram:8")
+    _run_job()
+    assert telegram.sent == [(chat, thread, _KEPT_TEXT), ("8", None, "echo:hi")]
+    assert [row.status for row in _rows()] == ["sent"]
+
+
+def test_kept_result_goes_to_the_account_it_was_for(monkeypatch):
+    from praisonai_bot.bots import _registry
+
+    fail, sent = [_busy()], []
+
+    def send(target, text):
+        if fail:
+            raise fail.pop()
+        sent.append((target.channel_id, target.account))
+
+    descriptor = SimpleNamespace(standalone_sender=send)
+    monkeypatch.setattr(_registry, "get_platform_descriptor", lambda name: descriptor)
+    job = _job("matrix:room")
+    job.delivery.account = "work"
+    asyncio.run(_executor()._execute_one(job))
+    _run_job()
+    assert sent == [("room", "work")]
+
+
+@pytest.mark.parametrize("home_chat, account, targets", [
+    ("55", None, ["telegram:55"]), ("55", "Telegram", ["telegram/Telegram:55"]), ("", None, []),
+])
+def test_result_for_the_home_chat_is_kept_with_its_id(telegram, monkeypatch, home_chat, account, targets):
+    monkeypatch.setenv("TELEGRAM_HOME_CHANNEL", home_chat)
+    telegram.fail = [_busy()]
+    job = _job("telegram")
+    job.delivery.account = account
+    result = asyncio.run(_executor()._execute_one(job))
+    assert [row.target for row in _rows()] == targets
+    assert ("is kept" in result.delivery_error) is bool(targets)
+
+
+def test_home_chat_is_not_used_for_another_account(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_HOME_CHANNEL", "55")
+    delivery = DeliveryTarget(channel="telegram", account="work")
+    assert _handoff._with_target(delivery, "telegram/work")[1] == ""
+
+
+def test_permanent_failure_keeps_nothing(telegram):
+    telegram.fail = [standalone._HttpSendError(403, "forbidden")]
+    assert _run_job("telegram:7").delivery_error == "HTTP 403: forbidden"
+    assert _rows() == []
+
+
+def test_failed_notice_is_not_kept(telegram):
+    telegram.fail = [_busy()]
+    with pytest.raises(standalone._HttpSendError):
+        asyncio.run(_executor()._dispatch_delivery(DeliveryTarget.parse("telegram:7"), "notice"))
+    assert _rows() == []
+
+
+def test_handed_over_result_is_left_to_the_gateway(live, monkeypatch):
+    monkeypatch.setattr(_handoff, "_CONFIRM_SECONDS", 0)
+    live(_gateway(whatsapp=_Bot("whatsapp")))
+    asyncio.run(_executor()._execute_one(_job()))
+    sent = []
+    monkeypatch.setitem(standalone._STANDALONE_SENDERS, "whatsapp", lambda *args: sent.append(args))
+    for name in standalone._REQUIRED_ENV["whatsapp"]:
+        monkeypatch.setenv(name, "test")
+    asyncio.run(_handoff.send_kept())
+    assert sent == []
+    assert [(row.status, row.attempts) for row in _rows()] == [("pending", 0)]
+
+
+def test_kept_result_waits_for_a_process_with_credentials(telegram, monkeypatch):
+    telegram.fail = [_busy()]
+    _run_job("telegram:7")
+    monkeypatch.delenv("TELEGRAM_BOT_TOKEN")
+    _run_job()
+    assert [(row.status, row.attempts) for row in _rows()] == [("pending", 0)]
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test")
+    _run_job()
+    assert telegram.sent == [("7", None, _KEPT_TEXT)]
+
+
+def test_running_gateway_sends_a_kept_result_once(telegram):
+    telegram.fail = [_busy()]
+    _run_job("telegram:7")
+    bot = _Bot("telegram")
+    gw = _gateway(telegram=bot)
+    asyncio.run(gw._drain_scheduled_outbox())
+    asyncio.run(gw._drain_scheduled_outbox())
+    _run_job()
+    assert bot.sent == [("7", _KEPT_TEXT)]
+    assert telegram.sent == []
+
+
+@pytest.mark.parametrize("thread", [None, "$event:example.org"])
+def test_gateway_keeps_a_chat_id_with_colons_whole(telegram, thread):
+    telegram.fail = [_busy()]
+    _run_job("telegram:7", "!room:example.org", thread)
+    sent = []
+
+    class _Rooms(_Bot):
+        async def send_message(self, channel_id, text, thread_id=None):
+            sent.append((channel_id, thread_id, text))
+
+    asyncio.run(_gateway(telegram=_Rooms("telegram"))._drain_scheduled_outbox())
+    assert sent == [("!room:example.org", thread, _KEPT_TEXT)]
+    assert [row.status for row in _rows()] == ["sent"]
+
+
+@pytest.mark.parametrize("bots", [
+    {"whatsapp": _Bot("whatsapp")}, {"telegram": _Bot("telegram", running=False)},
+], ids=["no-channel", "not-started"])
+def test_gateway_that_cannot_send_leaves_a_kept_result_alone(telegram, bots):
+    """Its attempts would use up those of the process that can send it."""
+    telegram.fail = [_busy()]
+    _run_job("telegram:7")
+    asyncio.run(_gateway(**bots)._drain_scheduled_outbox())
+    assert [(row.status, row.attempts) for row in _rows()] == [("pending", 0)]
+    _run_job()
+    assert telegram.sent == [("7", None, _KEPT_TEXT)]
+
+
+def test_kept_result_that_fails_again_waits_before_the_next_try(telegram, monkeypatch):
+    clock = [time.time()]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    telegram.fail = [_busy(), _busy()]
+    _run_job("telegram:7")
+    _run_job()
+    _run_job()
+    assert telegram.sent == [] and [row.attempts for row in _rows()] == [1]
+    clock[0] += 3600
+    _run_job()
+    assert telegram.sent == [("7", None, _KEPT_TEXT)]
+
+
+def test_kept_result_waits_as_long_as_the_platform_asked(telegram, monkeypatch):
+    clock = [time.time()]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    telegram.fail = [standalone._HttpSendError(429, "slow down", "600")]
+    _run_job("telegram:7")
+    clock[0] += 590
+    _run_job()
+    assert telegram.sent == []
+    clock[0] += 20
+    _run_job()
+    assert telegram.sent == [("7", None, _KEPT_TEXT)]
+
+
+def test_wait_of_a_kept_result_counts_from_the_moment_it_is_stored(telegram, monkeypatch):
+    """Another process may look at the outbox as soon as the row is there."""
+    telegram.fail = [standalone._HttpSendError(429, "slow down", "600")]
+    enqueue = OutboundQueue._sync_enqueue
+
+    def then_drain(self, *args, **kwargs):
+        entry = enqueue(self, *args, **kwargs)
+        asyncio.run(_handoff.send_kept())
+        return entry
+
+    monkeypatch.setattr(OutboundQueue, "_sync_enqueue", then_drain)
+    _run_job("telegram:7")
+    assert telegram.sent == []
+    assert [(row.status, row.attempts) for row in _rows()] == [("failed", 1)]
+
+
+def test_long_platform_wait_for_a_kept_result_is_left_to_the_outbox(monkeypatch):
+    """Sleeping through it would end at the cut-off, and the wait would be lost."""
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test")
+    monkeypatch.setattr(_handoff, "_KEPT_SEND_SECONDS", 2)
+    asyncio.run(_handoff.keep_for_later(DeliveryTarget.parse("telegram:7"), "x", _job("telegram:7")))
+
+    def throttled(url, payload):
+        raise standalone._HttpSendError(429, "slow down", "600")
+
+    monkeypatch.setattr(standalone, "_post_json", throttled)
+    asyncio.run(_handoff.send_kept())
+    (row,) = _rows()
+    assert row.status == "failed" and "[retry_after: 600]" in row.error
+
+
+@pytest.mark.parametrize("payload", [
+    "[]", "{bad", '{"deliver_to": 5}', '{"deliver_to": {}}',
+    '{"deliver_to": {"channel": 5, "channel_id": "9"}}',
+    '{"deliver_to": {"channel": "telegram", "channel_id": 9}}',
+    '{"deliver_to": {"channel": "telegram", "channel_id": "9", "account": 5}}',
+])
+@pytest.mark.parametrize("by_gateway", [False, True])
+def test_unreadable_row_does_not_block_the_others(telegram, payload, by_gateway):
+    telegram.fail = [_busy()]
+    _run_job("telegram:7")
+    with closing(sqlite3.connect(_handoff.outbox_path())) as conn:
+        conn.execute(
+            "INSERT INTO outbound_queue(ts, idempotency_key, target, payload) VALUES (1, 'bad', 'telegram:9', ?)",
+            (payload,),
+        )
+        conn.commit()
+    bot = _Bot("telegram")
+    if by_gateway:
+        asyncio.run(_gateway(telegram=bot)._drain_scheduled_outbox())
+    else:
+        _run_job()
+    assert ("7", _KEPT_TEXT) in (bot.sent if by_gateway else [(c, t) for c, _, t in telegram.sent])
+
+
+def test_one_shot_repeated_after_a_crash_sends_its_kept_result_once(telegram):
+    telegram.fail = [_busy()]
+    for attempt in (1, 2):
+        job = _one_shot(attempt)
+        job.delivery = DeliveryTarget.parse("telegram:7")
+        result = asyncio.run(_executor()._execute_one(job))
+        assert result.delivered is (attempt == 2)
+    assert telegram.sent == [("7", None, _KEPT_TEXT)]
+
+
+def test_kept_results_do_not_hold_up_the_job(telegram, monkeypatch):
+    telegram.fail = [_busy()]
+    _run_job("telegram:7")
+    monkeypatch.setattr(_handoff, "_KEPT_START_SECONDS", 0)
+    assert _run_job().status == "succeeded"
+    assert [(row.status, row.attempts) for row in _rows()] == [("pending", 0)]
+
+    async def hang(target, text):
+        await asyncio.Event().wait()
+
+    monkeypatch.setitem(standalone._STANDALONE_SENDERS, "telegram", hang)
+    monkeypatch.setattr(_handoff, "_KEPT_START_SECONDS", 60)
+    monkeypatch.setattr(_handoff, "_KEPT_SEND_SECONDS", 0.01)
+    assert _run_job().status == "succeeded"
+    assert [(row.status, row.attempts) for row in _rows()] == [("failed", 1)]
+
+
+def test_blocking_plugin_sender_is_cut_off_too(telegram, monkeypatch):
+    telegram.fail = [_busy()]
+    _run_job("telegram:7")
+    release = threading.Event()
+    monkeypatch.setitem(standalone._STANDALONE_SENDERS, "telegram", lambda *args: release.wait(10))
+    monkeypatch.setattr(_handoff, "_KEPT_SEND_SECONDS", 0.01)
+
+    async def scenario():
+        try:
+            await _handoff.send_kept()
+            return release.is_set(), [(row.status, row.attempts) for row in _rows()]
+        finally:
+            release.set()
+
+    started = time.monotonic()
+    assert asyncio.run(scenario()) == (False, [("failed", 1)])
+    assert time.monotonic() - started < 5
+
+
+def test_slow_kept_results_hold_up_only_one_of_the_due_jobs(monkeypatch):
+    clock, calls = [1000.0], []
+    monkeypatch.setattr(executor_module, "time", SimpleNamespace(time=time.time, monotonic=lambda: clock[0]))
+
+    async def slow():
+        calls.append(clock[0])
+        clock[0] += 150
+
+    monkeypatch.setattr(_handoff, "send_kept", slow)
+    executor = _executor(lease_seconds=300)
+
+    async def scenario():
+        for _ in range(3):
+            await executor._execute_one(_job(None))
+        clock[0] += 300
+        await executor._execute_one(_job(None))
+
+    asyncio.run(scenario())
+    assert calls == [1000.0, 1450.0]
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_damaged_outbox_does_not_stop_the_job(telegram, caplog, fails):
+    path = _handoff.outbox_path()
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"not a database" * 100)
+    telegram.fail = [_busy()] if fails else []
+    result = _run_job("telegram:7")
+    assert result.status == "succeeded" and result.delivered is not fails
+    assert result.delivery_error == ("HTTP 503: busy" if fails else None)
+    assert "Could not send kept scheduled results" in caplog.text
 
 
 def test_giving_up_is_logged(tmp_path, caplog):

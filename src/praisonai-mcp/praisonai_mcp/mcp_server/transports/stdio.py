@@ -19,6 +19,7 @@ import logging
 import queue
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
@@ -90,10 +91,13 @@ class StdioTransport:
             target=_blocking_reader, name="mcp-stdio-reader", daemon=True
         )
         reader_thread.start()
-        
+        # Its own thread: tools running as tasks can fill the default pool, and
+        # then no message, not even ``tasks/cancel``, would be read.
+        queue_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mcp-stdio-queue")
+
         try:
             while self._running:
-                raw = await loop.run_in_executor(None, line_queue.get)
+                raw = await loop.run_in_executor(queue_pool, line_queue.get)
                 if raw is None:
                     # EOF reached
                     break
@@ -134,6 +138,7 @@ class StdioTransport:
         finally:
             self._running = False
             self._line_queue = None
+            queue_pool.shutdown(wait=False)
             logger.info("MCP server stopped")
     
     def _write_message(self, message: dict) -> None:

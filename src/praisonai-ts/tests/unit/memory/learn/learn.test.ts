@@ -153,7 +153,7 @@ describe('persistence across manager instances', () => {
     expect(second.search('typescript')).toEqual({
       insights: [expect.objectContaining({ content: 'Uses TypeScript' })],
     });
-    expect(fs.existsSync(path.join(dir, 'persona.json'))).toBe(true);
+    expect(fs.existsSync(path.join(dir, 'private', 'alice', 'persona.json'))).toBe(true);
   });
 });
 
@@ -332,7 +332,7 @@ describe('unavailable backends', () => {
     const m = new LearnManager({ backend: LearnBackend.REDIS, thread: false, insights: false }, 'u', path.join(tmpRoot, 'redis'));
     expect(warn).toHaveBeenCalledWith(expect.stringMatching(/Failed to create Redis backend.*Falling back to FILE/));
     m.capturePersona('still works');
-    expect(fs.existsSync(path.join(tmpRoot, 'redis', 'persona.json'))).toBe(true);
+    expect(fs.existsSync(path.join(tmpRoot, 'redis', 'private', 'u', 'persona.json'))).toBe(true);
     warn.mockRestore();
   });
 
@@ -370,10 +370,11 @@ describe('sqlite backend', () => {
     expect(second.getPersonaContext()).toEqual(['lives in sqlite']);
 
     const backend = new SQLiteLearnBackend(path.join(dir, 'learn.db'), 'learn_store');
-    expect(backend.listKeys()).toEqual(['persona']);
-    expect(backend.exists('persona')).toBe(true);
-    expect(backend.delete('persona')).toBe(true);
-    expect(backend.load('persona')).toBeNull();
+    const key = 'private/u/persona';
+    expect(backend.listKeys()).toEqual([key]);
+    expect(backend.exists(key)).toBe(true);
+    expect(backend.delete(key)).toBe(true);
+    expect(backend.load(key)).toBeNull();
     backend.close();
   });
 

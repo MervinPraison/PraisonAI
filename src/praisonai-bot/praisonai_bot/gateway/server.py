@@ -166,7 +166,7 @@ logger = logging.getLogger(__name__)
 _active_stream_turn = contextvars.ContextVar("praisonai_gateway_stream_turn", default=None)
 
 
-from .unicode_utils import safe_error_message, safe_log_message, extract_root_cause_from_error
+from .unicode_utils import safe_log_message
 from .supervisor import ChannelState, ChannelSupervisor
 
 
@@ -433,10 +433,12 @@ def _turn_error_payload(exc: BaseException) -> Dict[str, Any]:
     ``code``, ``retryable`` and provider ``retry_after_seconds`` instead of a
     bare ``"Error: <str>"``. Unknown failures map to ``"internal"``.
     """
-    from praisonaiagents.errors import PraisonAIError
+    from praisonaiagents.errors import BudgetExceededError, PraisonAIError
     from praisonaiagents.llm.error_classifier import (
         ErrorCategory, classify_error, extract_retry_after,
     )
+
+    from ..bots._turn_outcome import may_repeat
 
     kind = getattr(exc, "error_category", None) if isinstance(exc, PraisonAIError) else None
     if isinstance(exc, InterruptedError):  # stopped or out of time: its tools may have run
@@ -453,6 +455,11 @@ def _turn_error_payload(exc: BaseException) -> Dict[str, Any]:
             ErrorCategory.TRANSIENT: "transient",
         }.get(classify_error(exc), "internal")
         retryable = code in _RETRYABLE_TURN_ERRORS
+    message = _TURN_ERROR_MESSAGES.get(code)
+    if isinstance(exc, BudgetExceededError):  # its own limit, not the provider's account
+        message = "The agent has reached its budget."
+    elif retryable and not may_repeat(exc):  # a second try would repeat what its tools did
+        retryable, message = False, None
     # Export the provider's full wait: the default 300s backoff cap would make
     # clients retry before the provider allows it.
     retry_after = extract_retry_after(exc, cap_seconds=math.inf) if retryable else None
@@ -460,7 +467,7 @@ def _turn_error_payload(exc: BaseException) -> Dict[str, Any]:
         "code": code,
         "retryable": retryable,
         "retry_after_seconds": math.ceil(retry_after) if retry_after else None,
-        "message": _TURN_ERROR_MESSAGES.get(code, "The agent failed to complete this turn."),
+        "message": message or "The agent failed to complete this turn.",
     }
 
 
@@ -523,6 +530,30 @@ def _apply_bot_loop_config(config_kwargs: Dict[str, Any], ch_cfg: Mapping[str, A
     _raw_loop = ch_cfg.get("bot_loop_protection")
     if isinstance(_raw_loop, dict):
         config_kwargs["bot_loop_protection"] = dict(_raw_loop)
+
+
+def _apply_turn_settings(config_kwargs: Dict[str, Any], ch_cfg: Mapping[str, Any]) -> None:
+    """Fold a channel's debounce and acknowledgement settings into BotConfig.
+
+    Only keys that are written are set, so BotConfig keeps the defaults.
+    """
+    for key in ("ack_emoji", "done_emoji", "ack_scope"):
+        value = ch_cfg.get(key)
+        if value is not None:
+            # YAML reads a bare ``off`` as False.
+            config_kwargs[key] = "off" if key == "ack_scope" and value is False else value
+    raw = ch_cfg.get("debounce_ms")
+    if raw is None:
+        return
+    try:
+        # A ``${VAR}`` arrives as text.
+        debounce_ms = int(raw) if isinstance(raw, str) else raw
+    except ValueError:
+        debounce_ms = None
+    if isinstance(debounce_ms, int) and not isinstance(debounce_ms, bool) and debounce_ms >= 0:
+        config_kwargs["debounce_ms"] = debounce_ms
+    else:
+        logger.warning("Ignoring debounce_ms %r: use a whole number of 0 or more (milliseconds)", raw)
 
 
 def _should_bypass_loopback_auth(
@@ -5659,11 +5690,11 @@ class WebSocketGateway:
         value is ignored.
 
         A turn that a limit or a cancel cut raises ``InterruptedError`` on every
-        model route; LiteLLM alone would return a notice.
+        model route; LiteLLM alone would return a notice. A failed model call raises
+        its error; the agent alone would return ``None``.
         """
-        from praisonaiagents.agent.chat_mixin import raise_if_cut, record_turns
-
         from ..bots._defaults import mark_served_to_others
+        from ..bots._turn_outcome import answer_or_raise, recorded_turn
 
         mark_served_to_others()
         _kw = {"cancel_token": interrupt} if interrupt is not None else {}
@@ -5703,12 +5734,12 @@ class WebSocketGateway:
             return kwargs
 
         async def _call_async(fn: Any) -> Any:
-            with record_turns() as turns:
+            with recorded_turn() as turns:
                 result = await fn(content, **_kwargs_for(fn))
-            # No ``await`` between the turn completing and the snapshot: the
-            # single-threaded loop cannot run another turn in between.
-            _snapshot()
-            return raise_if_cut(turns, agent, result)
+                # No ``await`` between the turn completing and the snapshot: the
+                # single-threaded loop cannot run another turn in between.
+                _snapshot()
+                return answer_or_raise(turns, agent, result)
 
         for _name in ("arun", "achat"):
             _fn = getattr(agent, _name, None)
@@ -5718,13 +5749,13 @@ class WebSocketGateway:
         loop = asyncio.get_running_loop()
 
         def _call_sync() -> Any:
-            with record_turns() as turns:
+            with recorded_turn() as turns:
                 result = agent.chat(content, **_kwargs_for(agent.chat))
-            # Snapshot in *this* worker thread, immediately after the turn
-            # produced its result, before the thread returns to the pool and a
-            # concurrent turn can overwrite the agent's shared metrics.
-            _snapshot()
-            return raise_if_cut(turns, agent, result)
+                # Snapshot in *this* worker thread, immediately after the turn
+                # produced its result, before the thread returns to the pool and a
+                # concurrent turn can overwrite the agent's shared metrics.
+                _snapshot()
+                return answer_or_raise(turns, agent, result)
 
         # Carry the turn's context into the worker so the admission gate's
         # human-wait hook (#5912) reaches a sync agent's approval wait.
@@ -5926,6 +5957,8 @@ class WebSocketGateway:
                 try:
                     return await asyncio.wait_for(task, timeout=timeout)
                 except asyncio.TimeoutError:
+                    if task.done() and not task.cancelled():
+                        raise  # the error of the turn itself, not this limit
                     await self._settle_cancelled_turn(task, controller, "timeout")
                     return self._finalise_aborted_turn(controller, "timeout")
             return await task
@@ -6193,6 +6226,8 @@ class WebSocketGateway:
                     outcome_status = "error"
                     try:
                         turn_error = _turn_error_payload(e)
+                        if not isinstance(e, InterruptedError):
+                            response = f"Error: {turn_error['message']}"
                     except Exception:  # pragma: no cover - never mask the turn failure
                         turn_error = None
                 else:
@@ -8080,10 +8115,15 @@ class WebSocketGateway:
         except Exception as e:
             if policy is not None:
                 raise  # Don't log a possible payload or infer that no effect occurred.
-            logger.error("Hook '%s' agent run failed: %s", hook.path, e)
-            return {"ok": False, "error": str(e), "session": session_key}
+            from ..bots._turn_outcome import may_repeat
 
-        reply_text = reply if isinstance(reply, str) else str(reply)
+            logger.error("Hook '%s' agent run failed: %s", hook.path, e, exc_info=True)
+            return {
+                "ok": False, "error": _turn_error_payload(e)["message"], "session": session_key,
+                **({} if may_repeat(e) else {"state": "uncertain"}),
+            }
+
+        reply_text = "" if reply is None else str(reply)
 
         delivered = None
         if hook.deliver_to and reply_text:
@@ -9805,9 +9845,11 @@ class WebSocketGateway:
         # lost. Fall back to the row's ``target`` for any legacy payload written
         # before this field existed.
         async def _send(target: str, payload: Dict[str, Any], checkpoint) -> bool:
+            origin = kept_origin(router, target, payload)
             return await router.deliver(
-                target,
+                "origin" if origin else target,
                 payload.get("text", ""),
+                origin,
                 idempotency_key=payload.get("idempotency_key") or target,
                 category=payload.get("category"),
                 identity=payload.get("identity"),
@@ -9816,6 +9858,7 @@ class WebSocketGateway:
             )
 
         from praisonai_bot.bots._delivery import _annotate_recovered_payload
+        from praisonai_bot.scheduler._handoff import kept_origin
 
         # A send that a crash cut off may have arrived, so its repeat says so.
         await outbox.drain(
@@ -9828,9 +9871,10 @@ class WebSocketGateway:
 
         Channels are drained side by side, so a slow one holds up only itself.
         One that an earlier call still drains is skipped. The router logs failed
-        sends.
+        sends. A result that another process keeps for a channel this gateway
+        does not have, or has not started, is left alone, with all its attempts.
         """
-        from praisonai_bot.scheduler._handoff import outbox_path
+        from praisonai_bot.scheduler._handoff import kept_target, outbox_path
 
         def channel_of(row: Any) -> str:
             return row.target.split(":", 1)[0].lower()
@@ -9843,7 +9887,9 @@ class WebSocketGateway:
                 await self._drain_outbox(
                     outbox, router,
                     lambda row: channel_of(row) == channel
-                    and row.idempotency_key not in self._outbox_own_keys,
+                    and row.idempotency_key not in self._outbox_own_keys
+                    and (kept_target(row.payload) is None
+                         or getattr(self._resolve_channel_bot(channel), "is_running", False)),
                 )
             except Exception:
                 logger.exception("Could not send queued scheduled results to %s", channel)
@@ -11388,6 +11434,7 @@ class WebSocketGateway:
             # accepts bot-authored messages, the core BotLoopGuard auto-breaks a
             # runaway A<->B reply loop using the per-pair sliding-window budget.
             _apply_bot_loop_config(config_kwargs, ch_cfg)
+            _apply_turn_settings(config_kwargs, ch_cfg)
 
             # Only pass default_tools when the channel explicitly overrides it,
             # so BotConfig's own default_factory stays the single source of truth.
@@ -12717,7 +12764,7 @@ class WebSocketGateway:
                 # binds the core predicate when the installed core has it and a
                 # dependency-free mirror otherwise, so this handler cannot fail
                 # to import on an older core.
-                from praisonai_bot.bots._debounce import should_debounce_inbound
+                from praisonai_bot.bots._debounce import join_burst, should_debounce_inbound
 
                 # Media eligibility comes from the native update: this
                 # handler also serves voice/audio delegations whose
@@ -12744,7 +12791,11 @@ class WebSocketGateway:
                     # A reset starts a fresh window, even while the previous
                     # window for this topic is still waiting to flush.
                     key = (user_id, chat_id, thread_id, generation)
-                    batch = await bot._debouncer.debounce(key, message_text)
+                    batch = await join_burst(
+                        bot._debouncer, getattr(bot, "_session", None),
+                        key, message_text, user_id=user_id,
+                        **{k: _session_ids[k] for k in ("chat_id", "message_id", "account")},
+                    )
                     if batch is None:
                         # Superseded by a later message in the same burst:
                         # that caller's single turn already carries this
@@ -12891,9 +12942,12 @@ class WebSocketGateway:
                 if ack_ctx:
                     await bot._ack.done(ack_ctx, react_fn=_tg_react, unreact_fn=_tg_unreact)
             except Exception as e:
+                from praisonai_bot.bots._failure import failure_reply_text
+
                 logger.error(f"Agent error in {name}: {safe_log_message(e)}")
-                user_error = extract_root_cause_from_error(str(e))
-                await update.message.reply_text(f"Error: {safe_error_message(user_error)}")
+                if ack_ctx:
+                    await bot._ack.clear(ack_ctx, unreact_fn=_tg_unreact)
+                await update.message.reply_text(failure_reply_text(e))
             finally:
                 if streamer is not None and streamer.is_streaming:
                     await streamer.abort()
@@ -13234,7 +13288,8 @@ class WebSocketGateway:
                     return True
                 if sent_to and not channel._respond_to_all:
                     return False
-                return access.is_web_sender_allowed(channel, ids[0], sent_to or chat)
+                # For its own message, the chat decides, as when it comes in.
+                return access.is_web_sender_allowed(channel, "" if sent_to else ids[0], sent_to or chat)
             if platform == "whatsapp":
                 return access.is_open_channel_sender_allowed(channel, ids[0], ids[0])
             if platform in ("telegram", "discord", "slack", "email", "agentmail"):
@@ -13534,6 +13589,7 @@ class WebSocketGateway:
 
         # Issue #5062: honour bot-to-bot opt-in + loop guard on hot-reload too.
         _apply_bot_loop_config(config_kwargs, ch_cfg)
+        _apply_turn_settings(config_kwargs, ch_cfg)
 
         # Only pass default_tools when the channel explicitly overrides it
         _raw_yaml_tools = ch_cfg.get("default_tools")

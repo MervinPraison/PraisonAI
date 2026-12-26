@@ -5,7 +5,7 @@ Wraps existing ACP functionality from features/acp.py.
 Provides Agent Client Protocol server for IDE integration.
 """
 
-from typing import Optional
+from typing import List, Optional
 
 import typer
 
@@ -30,6 +30,11 @@ def acp_main(
     allow_network: bool = typer.Option(False, "--allow-network", help="Allow network requests"),
     debug: bool = typer.Option(False, "--debug", help="Enable debug logging"),
     profile: Optional[str] = typer.Option(None, "--profile", help="Use named profile from config"),
+    allow: Optional[List[str]] = typer.Option(None, "--allow", help="Permission pattern to allow (e.g., 'read:*', 'bash:git *'). Can be repeated."),
+    deny: Optional[List[str]] = typer.Option(None, "--deny", help="Permission pattern to deny (e.g., 'bash:rm *'). Can be repeated."),
+    permissions: Optional[str] = typer.Option(None, "--permissions", help="Permission file path (YAML or JSON) with allow/deny rules"),
+    permission_default: Optional[str] = typer.Option(None, "--permission-default", help="Default action for unmatched patterns: allow, deny, ask (default: ask)"),
+    max_tool_calls: Optional[int] = typer.Option(None, "--max-tool-calls", min=1, help="Maximum tool calls per prompt (default: 10)"),
 ):
     """Start ACP server for IDE integration.
     
@@ -42,6 +47,12 @@ def acp_main(
     print("\033[93m'praisonai acp' is deprecated and will be removed in a future version.\033[0m", file=sys.stderr)
     print("\033[93mPlease use 'praisonai serve acp' instead.\033[0m\n", file=sys.stderr)
     
+    if allow or deny or permissions or permission_default:
+        from praisonai_code.cli.commands.run import _parse_permissions
+        from praisonai_code.cli.features._approval_bridge import apply_user_permissions
+        # "json": warnings go to stderr, because stdout carries the protocol
+        apply_user_permissions(_parse_permissions(allow, deny, permissions, permission_default, "json"), ctx)
+
     # Build args for existing handler
     args = [
         "--workspace", workspace,
@@ -69,6 +80,8 @@ def acp_main(
         args.append("--debug")
     if profile:
         args.extend(["--profile", profile])
+    if max_tool_calls is not None:
+        args.extend(["--max-tool-calls", str(max_tool_calls)])
     
     try:
         # The ACP handler stays in the praisonai wrapper (its dependency

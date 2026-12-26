@@ -152,6 +152,22 @@ jobs:
       - name: Typecheck
         if: ${{ !cancelled() && steps.pack.outcome != 'skipped' }}
         run: npx tsc -p tsconfig.test.json
+      # The samples on praison.ai/docs/js, against the dist/ that packing built:
+      # shows which pages a renamed option breaks. Only a warning, because the
+      # pages are in another repository and may be ahead of the package or
+      # behind it. The samples of README.md block: packing compiles them.
+      - name: Compile the samples of the documentation
+        if: ${{ !cancelled() && steps.pack.outcome != 'skipped' }}
+        run: |
+          package="$PWD" docs="$RUNNER_TEMP/docs" report="$RUNNER_TEMP/samples.txt"
+          { git clone --quiet --depth 1 --filter=blob:none --sparse https://github.com/MervinPraison/PraisonAIDocs "$docs" &&
+            git -C "$docs" sparse-checkout set docs/js && cd "$docs" &&
+            node "$package/scripts/check-doc-samples.mjs" "$package" docs/js; } > "$report" 2>&1 && ok=yes || ok=no
+          cat "$report"
+          if [ "$ok" = no ]; then
+            echo "::warning title=Samples of the documentation::$(tail -n 1 "$report"). See the summary of this run. If a page is wrong, change it in PraisonAIDocs, or keep the old name working."
+            { echo '### Samples of the documentation'; echo '```'; cat "$report"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
       - uses: actions/setup-node@v4
         with:
           node-version: '18'
