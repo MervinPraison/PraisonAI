@@ -8,16 +8,19 @@ session management, and real-time communication.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextvars
 import copy
 import hashlib
 import inspect
 import logging
 import math
+import mimetypes
 import os
 import re
 import secrets
 import sqlite3
+import sys
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -786,7 +789,7 @@ class _ClientConn:
 
 
 class _QueuedTurn(str):
-    """Inbox text that remembers the client's ``request_id`` (Issue #7076).
+    """Inbox text with the client's ``request_id`` (Issue #7076) and files (#7100).
 
     Stays a plain ``str`` for every existing inbox consumer, so the final
     frame can be tagged and cached for replay on a deduped resend.
@@ -794,6 +797,161 @@ class _QueuedTurn(str):
 
     request_id: Optional[str] = None
     receipt: Optional["_RequestReceipt"] = None
+    # Issue #7100: a snapshot saves only the text, so a restart drops these.
+    attachments: Optional[List["_InlineFile"]] = None
+
+
+@dataclass(frozen=True)
+class _InlineFile:
+    """A checked file from a ``message`` frame (Issue #7100)."""
+
+    label: str  # the client's name, cleaned for the message text; never a path
+    suffix: str
+    data: bytes = field(repr=False)
+
+    def digest(self) -> bytes:
+        head = f"{self.label}\n{self.suffix}\n".encode("utf-8", "replace")
+        return hashlib.sha256(head + self.data).digest()
+
+
+class _AttachmentRefused(ValueError):
+    """The files of a ``message`` frame cannot be accepted."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def _async_turn_entry(agent: Any) -> Any:
+    """Return the agent's native async entry point, or ``None`` if it has none."""
+    for name in ("arun", "achat"):
+        fn = getattr(agent, name, None)
+        if fn is not None and asyncio.iscoroutinefunction(fn):
+            return fn
+    return None
+
+
+def _takes_attachments(agent: Any) -> bool:
+    """Whether the entry point that runs this agent's turns accepts files."""
+    from ..bots._outbound_media import _accepts_kwarg
+
+    fn = _async_turn_entry(agent) or getattr(agent, "chat", None)
+    if fn is None or not _accepts_kwarg(fn, "attachments"):
+        return False
+    # Two kinds accept any keyword but would lose the files: an agent that runs
+    # on a managed backend, and a team. A team's module is loaded if one exists.
+    if getattr(agent, "backend", None) is not None:
+        return False
+    team = getattr(sys.modules.get("praisonaiagents.agents.agents"), "AgentTeam", None)
+    return team is None or not isinstance(agent, team)
+
+
+def _mime_allowed(mime: Optional[str], allowed: List[str]) -> bool:
+    """Match an exact type (``application/pdf``) or a prefix (``image/``).
+
+    ``audio/x-wav`` and ``audio/wav`` are the same type.
+    """
+    if not allowed:
+        return True
+    mime = (mime or "").lower().replace("/x-", "/")
+    return any(
+        mime == entry or (entry.endswith("/") and mime.startswith(entry))
+        for entry in (item.strip().lower().replace("/x-", "/") for item in allowed)
+    )
+
+
+def _inline_suffix(filename: str, mime: str, allowed: List[str]) -> str:
+    """Pick the extension, by which the agent decides how to read the file.
+
+    The client's own is used if it is plain and does not get around the list of
+    allowed types; otherwise the one of the declared type.
+    """
+    suffix = os.path.splitext(filename[-20:])[1].lower()
+    if not re.fullmatch(r"\.[a-z0-9]{1,16}", suffix):
+        return mimetypes.guess_extension(mime, strict=False) or ".bin"
+    guessed = mimetypes.guess_type(f"file{suffix}", strict=False)[0]
+    if _mime_allowed(guessed, allowed):
+        return suffix
+    # Older Pythons know neither the type nor the extension of some formats.
+    return mimetypes.guess_extension(mime, strict=False) or (".bin" if guessed else suffix)
+
+
+def _read_inline_files(raw: Any, config: Any, max_bytes: int) -> List[_InlineFile]:
+    """Check and decode the ``attachments`` of a ``message`` frame.
+
+    ``max_bytes`` is 0 when the agent takes no files. Raises
+    :class:`_AttachmentRefused`.
+    """
+    if not max_bytes:
+        raise _AttachmentRefused(
+            "attachments_unsupported",
+            "This gateway does not accept attachments. Send the message again without them.",
+        )
+    from praisonaiagents.gateway.protocols import AttachmentRef, FrameDecodeError
+
+    from ..bots._media import sticker_label_part
+
+    if not isinstance(raw, list):
+        raise _AttachmentRefused("attachment_invalid", "attachments must be a list")
+    if len(raw) > config.max_attachments:
+        raise _AttachmentRefused(
+            "too_many_attachments", f"At most {config.max_attachments} attachments per message"
+        )
+    files = []
+    for item in raw:
+        try:
+            ref = AttachmentRef.from_dict(item)
+        except FrameDecodeError as exc:
+            raise _AttachmentRefused("attachment_invalid", str(exc)[:200]) from None
+        # Cut first: the cleaning goes through a name character by character.
+        label = sticker_label_part(ref.filename[:1000], limit=100) or "file"
+        if ref.ref_id is not None:
+            raise _AttachmentRefused(
+                "attachment_ref_unsupported",
+                f"{label}: this gateway stores no files; send 'data' instead of 'ref_id'",
+            )
+        mime = ref.mime.split(";", 1)[0].strip().lower()
+        if not _mime_allowed(mime, config.allowed_types):
+            raise _AttachmentRefused(
+                "attachment_type_not_allowed", f"{label}: this file type is not allowed"
+            )
+        try:
+            # Not ``ref.data``, which turns a number into a string.
+            data = base64.b64decode(item["data"], validate=True)
+        except (TypeError, ValueError):
+            raise _AttachmentRefused(
+                "attachment_invalid", f"{label}: 'data' is not valid base64"
+            ) from None
+        if not data:
+            raise _AttachmentRefused("attachment_invalid", f"{label}: the file is empty")
+        if len(data) > max_bytes:
+            raise _AttachmentRefused(
+                "attachment_too_large", f"{label}: a file may have at most {max_bytes} bytes"
+            )
+        files.append(
+            _InlineFile(label, _inline_suffix(ref.filename, mime, config.allowed_types), data)
+        )
+    return files
+
+
+def _write_inline_files(files: List[_InlineFile], paths: List[str]) -> None:
+    from ..bots._media import cache_inbound_media
+
+    for file in files:
+        # The size was checked on arrival, against the limit of that time.
+        paths.append(cache_inbound_media(
+            file.data, kind="document", max_bytes=len(file.data), filename=f"file{file.suffix}",
+        ))
+
+
+def _remove_inline_files(paths: List[str]) -> None:
+    for path in paths:
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass  # the agent has moved or deleted it
+        except OSError as exc:
+            logger.warning("Could not delete the temporary file %s: %s", path, exc)
 
 
 @dataclass
@@ -4994,14 +5152,16 @@ class WebSocketGateway:
                 "max_queued_frames": getattr(self.config, 'max_queued_frames', 1000),
                 "heartbeat_ms": heartbeat_ms,
             }
-            # Issue #7100: attachment ceilings (``config.attachments.to_policy()``,
-            # Issue #5207) are deliberately NOT advertised. This gateway has no
-            # attachment store, no reserve/put_chunk/close handlers, and the
-            # ``message`` handler does not forward attachments to the agent, so
-            # advertising capacity would tell clients to send files that are
-            # then silently dropped. Fold the policy back in only together with
-            # a wired store and ingestion path.
-            
+            # Issue #7100: attachment ceilings (Issue #5207) are advertised only
+            # when this session's agent takes files, and only for files inline in
+            # a ``message`` frame. ``chunk_bytes`` stays out: this gateway has no
+            # attachment store and no reserve/put_chunk/close handlers.
+            inline_limit = self._inline_file_limit(self._agents.get(agent_id))
+            if inline_limit:
+                policy.update(self.config.attachments.to_policy())
+                policy["max_attachment_bytes"] = inline_limit
+                policy.pop("chunk_bytes", None)
+
             # Send successful handshake response
             result = HelloResult(
                 protocol=negotiated_version,
@@ -5272,18 +5432,25 @@ class WebSocketGateway:
                 session = self._sessions.get(session_id)
                 if session:
                     content = data.get("content", "")
+                    files: List[_InlineFile] = []
                     if data.get("attachments"):
-                        # No attachment store is wired (Issue #7100). Running the
-                        # turn without the files would lose them silently.
-                        request_id = data.get("request_id")
-                        await self._send_to_client(client_id, {
-                            "type": "error", "code": "attachments_unsupported",
-                            "message": "This gateway does not accept attachments. "
-                                       "Send the message again without them.",
-                            "session_id": session_id,
-                            **({"request_id": request_id} if isinstance(request_id, str) else {}),
-                        })
-                        return False  # not an unauthorized frame
+                        # Issue #7100: running the turn without the files would
+                        # lose them silently, so one bad file refuses the message.
+                        try:
+                            files = _read_inline_files(
+                                data["attachments"],
+                                getattr(self.config, "attachments", None),
+                                self._inline_file_limit(self._agents.get(session.agent_id)),
+                            )
+                        except _AttachmentRefused as refused:
+                            request_id = data.get("request_id")
+                            await self._send_to_client(client_id, {
+                                "type": "error", "code": refused.code,
+                                "message": str(refused),
+                                "session_id": session_id,
+                                **({"request_id": request_id} if isinstance(request_id, str) else {}),
+                            })
+                            return False  # not an unauthorized frame
                     # Issue #5193: optional client-supplied request idempotency
                     # key. A client that queues a request while reconnecting and
                     # flushes it on reconnect resends the SAME ``request_id``; the
@@ -5300,9 +5467,10 @@ class WebSocketGateway:
                             })
                             return True
                         rid_key = f"op:{session_id}:{request_id}"
-                        fingerprint = hashlib.sha256(
-                            str(content).encode("utf-8", "replace")
-                        ).hexdigest()
+                        digest = hashlib.sha256(str(content).encode("utf-8", "replace"))
+                        for file in files:
+                            digest.update(file.digest())
+                        fingerprint = digest.hexdigest()
                         # Enqueue can suspend while HTTP intake recovers SQLite.
                         # Resolve this claim on the store that granted it.
                         principal = self._client_principals.get(client_id)
@@ -5387,6 +5555,12 @@ class WebSocketGateway:
                                 pass
                         await self._send_to_client(client_id, payload)
                         return True
+                    if files:
+                        # The files last for one turn; the history keeps their names.
+                        content = "\n".join([
+                            *([str(content)] if content else []),
+                            *(f"[Attached file: {file.label}]" for file in files),
+                        ])
                     message = GatewayMessage(
                         content=content,
                         sender_id=client_id,
@@ -5421,7 +5595,9 @@ class WebSocketGateway:
                         return True
 
                     try:
-                        response = await self._process_agent_message(session, message)
+                        response = await self._process_agent_message(
+                            session, message, **({"attachments": files} if files else {})
+                        )
                     except BaseException:
                         # The turn failed to be accepted/enqueued: release the
                         # reservation so a legitimate retry of the same
@@ -5575,10 +5751,23 @@ class WebSocketGateway:
                     "session_id": session_id,
                 })
     
+    def _inline_file_limit(self, agent: Any) -> int:
+        """Largest file ``agent`` gets inline, in bytes; 0 when it takes none.
+
+        Base64 grows a file by a third, so a larger one cannot fit in a frame.
+        """
+        attachments = getattr(self.config, "attachments", None)
+        if attachments is None or not attachments.enabled or not _takes_attachments(agent):
+            return 0
+        max_payload = getattr(self.config, "max_payload", None) or 1048576
+        return min(attachments.max_attachment_bytes, max_payload * 3 // 4)
+
     async def _process_agent_message(
         self,
         session: GatewaySession,
         message: GatewayMessage,
+        *,
+        attachments: Optional[List[_InlineFile]] = None,
     ) -> str:
         """Process a message through the agent.
         
@@ -5594,8 +5783,10 @@ class WebSocketGateway:
         client_id = session.client_id
         content = message.content if isinstance(message.content, str) else str(message.content)
         request_id = (getattr(message, "metadata", None) or {}).get("request_id")
-        if request_id is not None:
+        if request_id is not None or attachments:
             content = _QueuedTurn(content)
+            content.attachments = attachments
+        if request_id is not None:
             content.request_id = request_id
             content.receipt = session._request_receipts.get(request_id)
 
@@ -5634,6 +5825,7 @@ class WebSocketGateway:
         *,
         session_id: Optional[str] = None,
         settle_sync: bool = False,
+        attachments: Optional[List[str]] = None,
     ) -> Any:
         """Execute a single agent turn.
 
@@ -5665,6 +5857,10 @@ class WebSocketGateway:
         P1). The callback must be non-blocking and must not raise; its return
         value is ignored.
 
+        Issue #7100: ``attachments`` (local file paths) reach the entry point as
+        given. The caller checks :func:`_takes_attachments` first, so an agent
+        that cannot take them fails loudly instead of losing the files.
+
         A turn that a limit or a cancel cut raises ``InterruptedError`` on every
         model route; LiteLLM alone would return a notice. A failed model call raises
         its error; the agent alone would return ``None``.
@@ -5674,6 +5870,8 @@ class WebSocketGateway:
 
         mark_served_to_others()
         _kw = {"cancel_token": interrupt} if interrupt is not None else {}
+        if attachments:
+            _kw["attachments"] = attachments
 
         def _snapshot() -> None:
             if on_complete is not None:
@@ -5717,10 +5915,9 @@ class WebSocketGateway:
                 _snapshot()
                 return answer_or_raise(turns, agent, result)
 
-        for _name in ("arun", "achat"):
-            _fn = getattr(agent, _name, None)
-            if _fn is not None and asyncio.iscoroutinefunction(_fn):
-                return await _call_async(_fn)
+        _fn = _async_turn_entry(agent)
+        if _fn is not None:
+            return await _call_async(_fn)
 
         loop = asyncio.get_running_loop()
 
@@ -5846,6 +6043,7 @@ class WebSocketGateway:
         timeout: float,
         *,
         hook_turn: Optional[_QueuedHookTurn] = None,
+        attachments: Optional[List[str]] = None,
     ) -> Any:  # noqa: D401 - see _TerminalTurn for the outcome-carrying return
         """Run one agent turn cancellably and under an optional per-turn timeout.
 
@@ -5893,7 +6091,10 @@ class WebSocketGateway:
         async def _invoke() -> Any:
             if hook_turn is not None:
                 return await hook_turn.invoke(controller)
-            return await self._dispatch_agent_turn(agent, content, interrupt=controller)
+            return await self._dispatch_agent_turn(
+                agent, content, interrupt=controller,
+                **({"attachments": attachments} if attachments else {}),
+            )
 
         async def _turn() -> Any:
             if not trace_enabled:
@@ -6100,6 +6301,21 @@ class WebSocketGateway:
                 await self._wait_for_hook_settlement(item.task)
             raise
 
+    async def _store_inline_files(self, files: List[_InlineFile], paths: List[str]) -> None:
+        """Write ``files`` off the loop, adding each path to ``paths``.
+
+        A cancel cannot stop the writing thread, so wait for it: the caller then
+        knows every path it has to delete.
+        """
+        writer = asyncio.get_running_loop().run_in_executor(
+            None, _write_inline_files, files, paths
+        )
+        try:
+            await asyncio.shield(writer)
+        except asyncio.CancelledError:
+            await self._wait_for_hook_settlement(writer)
+            raise
+
     async def _run_session_queue(self, session: GatewaySession, agent: Any, client_id: Optional[str]) -> None:
         """Background task loop that constantly pulls from `_inbox` and executes the agent task."""
         session._queue_running = True
@@ -6114,6 +6330,9 @@ class WebSocketGateway:
                 # Issue #7076: carry the client's request_id to the final frame.
                 turn_request_id = getattr(content, "request_id", None)
                 receipt = getattr(content, "receipt", None)
+                # Issue #7100: files of this turn, on disk only while it runs.
+                files = getattr(content, "attachments", None)
+                file_paths: List[str] = []
                 content = str(content)
 
                 # Issue #5129: snapshot the session stop epoch the instant this
@@ -6179,23 +6398,30 @@ class WebSocketGateway:
                                 else {}
                             )
                             async with gate.admit(session_id=session.session_id, **_rk):
+                                if files:
+                                    await self._store_inline_files(files, file_paths)
                                 if getattr(session, "_stop_epoch", 0) != dequeued_stop_epoch:
                                     response = _stop_sentinel
                                 else:
                                     session._inflight_unstarted = False
                                     response = await self._drive_turn(
-                                        session, agent, content, controller, timeout
+                                        session, agent, content, controller, timeout,
+                                        **({"attachments": list(file_paths)} if files else {}),
                                     )
                         except AdmissionRejected as rej:
                             response = rej.message
                             outcome_status = "rejected"
-                    elif getattr(session, "_stop_epoch", 0) != dequeued_stop_epoch:
-                        response = _stop_sentinel
                     else:
-                        session._inflight_unstarted = False
-                        response = await self._drive_turn(
-                            session, agent, content, controller, timeout
-                        )
+                        if files:
+                            await self._store_inline_files(files, file_paths)
+                        if getattr(session, "_stop_epoch", 0) != dequeued_stop_epoch:
+                            response = _stop_sentinel
+                        else:
+                            session._inflight_unstarted = False
+                            response = await self._drive_turn(
+                                session, agent, content, controller, timeout,
+                                **({"attachments": list(file_paths)} if files else {}),
+                            )
                 except Exception as e:
                     logger.error(f"Agent error in queue processor: {e}")
                     response = f"Error: {str(e)}"
@@ -6217,6 +6443,7 @@ class WebSocketGateway:
                         turn_error = getattr(response, "error", None)
                 finally:
                     _active_stream_turn.reset(stream_token)
+                    _remove_inline_files(file_paths)
                     # Always clean up the relay callback
                     if relay_callback and emitter is not None:
                         try:
