@@ -2053,7 +2053,8 @@ export class Agent {
    *
    * A run that ends in another way (limit of turns, time, money, a loop, an
    * error) resolves with `success: false` and a `completionReason`. A cancelled
-   * one rejects; `lastAutonomyResult` then says how far it got.
+   * one rejects; `lastAutonomyResult` then says how far it got. So does one that
+   * waits for a person, with `onApproval: 'suspend'`.
    *
    * @example
    * const agent = new Agent({ instructions: 'You fix bugs', tools, autonomy: 'full_auto' });

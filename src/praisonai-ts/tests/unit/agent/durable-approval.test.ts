@@ -299,6 +299,16 @@ it('lets the level of `autonomy` through', async () => {
   expect(pendingApprovals).toHaveLength(1);
 });
 
+it.each([
+  ['runAutonomous', (agent: Agent) => agent.runAutonomous('Go')], ['runGoal', (agent: Agent) => agent.runGoal('Go', 'It is paid')],
+])('gives the open questions to the caller of %s', async (_, run) => {
+  const agent = make([call('c1', 'pay', { n: 1 }), 'Done.'], { approval: undefined, autonomy: 'suggest' });
+  const { runId, pendingApprovals: [{ id }] } = await suspended(run(agent));
+  await agent.resolveApproval(runId, id, { approved: true });
+  await expect(agent.start('Go', { resumeRunId: runId })).resolves.toBe('Done.');
+  expect(paid).toEqual([{ n: 1 }]);
+});
+
 it('does not ask the backend that is set for the program', async () => {
   const before = getApprovalManager();
   const shared = new ApprovalManager();
