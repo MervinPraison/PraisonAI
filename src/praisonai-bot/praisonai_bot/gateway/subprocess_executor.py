@@ -27,7 +27,7 @@ def session_history(session: Any, content: str) -> List[Dict[str, str]]:
     """Return the messages before the current one (``content``) as chat history.
 
     A message that arrived later is still queued, so it is left out. An answer
-    that was given later belongs to an earlier message, so it is kept.
+    that was given while other messages waited follows the message it answers.
     """
     agents = {session.agent_id, "assistant"}
     messages = session.get_messages()
@@ -37,13 +37,25 @@ def session_history(session: Any, content: str) -> List[Dict[str, str]]:
             m.message_id for m in reversed(messages)
             if m.sender_id not in agents and str(m.content) == content
         ), None)
-    history, reached = [], False
+    asked = {m.message_id for m in messages if m.sender_id not in agents}
+    answers: Dict[str, List[Any]] = {}
     for message in messages:
-        role = "assistant" if message.sender_id in agents else "user"
+        if message.sender_id in agents and message.reply_to in asked:
+            answers.setdefault(message.reply_to, []).append(message)
+
+    ordered, reached = [], False
+    for message in messages:
+        if message.sender_id in agents:
+            if message.reply_to not in asked:
+                ordered.append(message)
+            continue
         reached = reached or (current is not None and message.message_id == current)
-        if role == "assistant" or not reached:
-            history.append({"role": role, "content": str(message.content)})
-    return history
+        if not reached:
+            ordered += [message, *answers.get(message.message_id, ())]
+    return [
+        {"role": "assistant" if m.sender_id in agents else "user", "content": str(m.content)}
+        for m in ordered
+    ]
 
 
 async def _exchange(process: asyncio.subprocess.Process, payload: bytes) -> bytes:

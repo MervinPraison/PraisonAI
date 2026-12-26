@@ -303,7 +303,7 @@ async def test_history_leaves_out_messages_that_are_still_queued(gateway):
         if frame.get("status") == "final":
             answers.append(frame["content"])
     assert answers[:2] == ["re:", "re:one|re:"]
-    assert answers[2] == "re:one|same|re:|re:one|re:"
+    assert answers[2] == "re:one|re:|same|re:one|re:"
 
 
 async def test_history_of_a_queue_restored_after_a_restart(gateway):

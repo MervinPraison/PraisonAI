@@ -6745,6 +6745,7 @@ class WebSocketGateway:
                     content=response,
                     sender_id=session.agent_id,
                     session_id=session.session_id,
+                    reply_to=session._turn_message_id,
                 )
                 session.add_message(response_message)
                 
