@@ -101,6 +101,8 @@ export class DurableRun {
   /** The calls of that last round. */
   private readonly cutOff = new Map<string, EarlierCall>();
   private unanswered?: LoopToolCall[];
+  /** The ids of all calls. Some servers begin again with `call_0` in each round, and Python finds a result by its id alone. */
+  readonly usedIds = new Set<string>();
   /** The calls that have their result from before, for who reports the steps of the run. */
   readonly restored: RunToolCall[] = [];
 
@@ -159,8 +161,10 @@ export class DurableRun {
    */
   restore(messages: LoopMessage[], replies?: ModelReply[]): number {
     const rounds = this.earlier?.splice(0) ?? [];
+    const ended = this.round;
     for (const { text, calls } of rounds) {
       const toolCalls = calls.map(({ call }) => call);
+      for (const { id } of toolCalls) this.usedIds.add(id);
       messages.push({ role: 'assistant', content: text as string, tool_calls: toolCalls });
       replies?.push({ text: String(text ?? ''), toolCalls, finishReason: 'tool_calls' });
       const done = calls.flatMap((one) => doneOf(one) ?? []);
@@ -176,7 +180,8 @@ export class DurableRun {
         if (!isAnswered(one)) this.open.set(one.call.id, one.seq);
       }
     }
-    return rounds.length;
+    // Python's rows do not tell which calls were one round, but how many rounds have ended.
+    return Math.min(rounds.length, ended + (this.unanswered ? 1 : 0));
   }
 
   /** The calls at the end of the restored conversation that still need an answer. Given once. */
@@ -217,12 +222,11 @@ export class DurableRun {
   async savedAnswer(db: DbAdapter, sessionId: string): Promise<string | undefined> {
     if (!this.resumed) return undefined;
     const rows = await db.getMessages(sessionId).catch(() => []);
-    const last = rows.filter(({ id }) => String(id).startsWith(this.rowId(''))).pop();
-    return last?.role === 'assistant' && !(last.toolCalls as unknown[] | undefined)?.length ? last.content ?? undefined : undefined;
+    return rows.find(({ id }) => id === this.rowId('answer'))?.content ?? undefined;
   }
 
-  /** The id of a message of this run in the `db`, the same after a resume, so that it is not kept twice. */
-  rowId(at: number | ''): string {
+  /** The id of a message of this run in the `db`, the same after a resume, so that it is not kept twice. The answer is written last. */
+  rowId(at: number | 'answer'): string {
     return `durable:${this.runId}:${at}`;
   }
 

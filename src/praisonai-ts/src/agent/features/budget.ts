@@ -26,6 +26,7 @@ import { BudgetExceededError } from '../../tools/registry/types';
 import { costOf, pricingOf } from '../../cli/features/model-prices';
 import { estimateTokensHeuristic } from '../../context/token-estimate';
 import { withPartialText } from '../../llm/answer-outcome';
+import { checkBeforeRetry } from '../../llm/retry';
 import { Logger } from '../../utils/logger';
 
 /** What to do once the budget is reached: throw, log, or call back. */
@@ -105,6 +106,7 @@ let watcher: CallWatcher | undefined;
 
 export function watchModelCalls(one: CallWatcher): void {
   watcher = one;
+  checkBeforeRetry(() => one.beforeCall());
 }
 
 /** Refuses a model call once a limit that this agent shares with others is spent. */
@@ -196,7 +198,8 @@ export class AgentBudget {
   /** Add one call's provider usage (OpenAI or AI SDK field names), or note that there is none. */
   add(model: string, usage: unknown): void {
     // A provider that chooses between models says which one it was (`RouterAgent`).
-    const { model: chosen } = (usage ?? {}) as { model?: unknown };
+    const { model: chosen, alsoPaid } = (usage ?? {}) as { model?: unknown; alsoPaid?: unknown[] };
+    for (const one of alsoPaid ?? []) this.add(model, one);
     if (typeof chosen === 'string') model = chosen;
     const input = tokens(usage, 'promptTokens', 'prompt_tokens', 'inputTokens', 'input_tokens');
     const output = tokens(usage, 'completionTokens', 'completion_tokens', 'outputTokens', 'output_tokens');
@@ -254,7 +257,11 @@ export class AgentBudget {
           } catch (error) {
             // An answer that was of no use, such as one that misses its schema, is paid for too.
             const usage = (error as { usage?: unknown } | null)?.usage;
-            if (readUsage && usage) this.add(model, usage);
+            if (readUsage && usage) {
+              this.add(model, usage);
+              // To warn, or to call the caller's function. The caller gets the error of the model.
+              try { this.settle(); } catch { /* the next call is refused */ }
+            }
             throw error;
           }
           if (prop === 'streamText' && result && typeof result[Symbol.asyncIterator] === 'function') {

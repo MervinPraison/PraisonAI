@@ -86,18 +86,13 @@ export function completeToolRounds(messages: readonly any[]): any[] {
  * whole when the run is resumed. Of rows with one id, which not every store replaces, the last counts.
  */
 function wholeRuns(rows: readonly DbMessage[]): readonly DbMessage[] {
-  const runOf = ({ id }: DbMessage) => /^durable:(.+):\d+$/.exec(String(id))?.[1];
-  const last = new Map<string, DbMessage>();
-  const byId = new Map<string, DbMessage>();
-  for (const row of rows) {
-    const run = runOf(row);
-    if (run) last.set(run, row);
-    byId.set(row.id, row);
-  }
-  if (!last.size) return rows;
+  // The ids are those of `DurableRun.rowId`.
+  const runOf = ({ id }: DbMessage) => /^(durable:.+):(\d+|answer)$/.exec(String(id))?.[1];
+  if (!rows.some(runOf)) return rows;
+  const byId = new Map(rows.map((row) => [row.id, row]));
   return rows.filter((row) => {
-    const end = last.get(runOf(row) ?? '');
-    return !end || (byId.get(row.id) === row && end.role === 'assistant' && !(end.toolCalls as unknown[] | undefined)?.length);
+    const run = runOf(row);
+    return !run || (byId.get(row.id) === row && byId.has(`${run}:answer`));
   });
 }
 

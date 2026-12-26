@@ -69,6 +69,12 @@ describe('outputContinuation', () => {
   });
 });
 
+it('goes to the built-in runtime too', async () => {
+  const agent = agentWith(() => ({ text: 'a ', finish: 'length' }), { runtime: true, outputContinuation: false });
+  await agent.chat('hi');
+  expect(server.requests).toHaveLength(1);
+});
+
 it('streams each part as it arrives', async () => {
   const agent = agentWith([{ chunks: ['one ', 'two '], finish: 'length' }, { chunks: ['three ', 'four'] }]);
   const parts: string[] = [];

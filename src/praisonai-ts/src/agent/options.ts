@@ -360,7 +360,9 @@ export interface RunOptions {
    * be the one of that run. A tool that had finished does not run again. One that was at work runs again only when it is
    * a `tool({ restartSafe: true })`, or says nothing and its name begins with `get`, `read`, `list` or `search` and has no
    * word such as `update`; else the model is told that it may have done its work. The conversation before the run comes from
-   * the `sessionId`; give images again; `maxBudget` counts from zero. Turns `durable` on for this call. Default: none.
+   * the `sessionId`; give images again; `maxBudget` counts from zero. A run that was cancelled or ran out of time has ended
+   * and cannot go on. Do not go on with a run that a Python program is still working on: Python does not see that it is taken.
+   * Turns `durable` on for this call. Default: none.
    *
    * @example
    * const journal = new RunJournal();

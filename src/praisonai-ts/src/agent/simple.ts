@@ -2147,6 +2147,7 @@ export class Agent {
       await saved!.keep([], 0, 0);
       log?.turns.push({ prompt, answer: before, stopReason: 'completed', calls: [], cached: true });
       this.lastStopReason = 'completed';
+      if (before) onToken?.(before);
       return (this._lastResult = before);
     }
     let response: string;
@@ -2165,7 +2166,7 @@ export class Agent {
       // rows share a time: not every store keeps such rows in the order they came.
       const questionAt = Math.max(askedAt, this._lastSavedAt + 1);
       const answerAt = (this._lastSavedAt = Math.max(Date.now(), questionAt + toolRounds.length + 1));
-      await saved.keep(kept, questionAt, answerAt, scope ? undefined : this._savedUnrestored, durable && ((at) => durable.rowId(at)));
+      await saved.keep(kept, questionAt, answerAt, scope ? undefined : this._savedUnrestored, durable && ((at) => durable.rowId(at === kept.length - 1 ? 'answer' : at)));
     }
     return response;
   }
@@ -2516,6 +2517,7 @@ export class Agent {
         repeats: turn.repeats,
         replies: turn.replies,
         unanswered: turn.durable?.takeUnanswered(),
+        usedIds: turn.durable?.usedIds,
         runTools: (calls) => {
           const run = () => this.processToolCalls(calls, signal, onEvent, turn);
           return turn.durable ? turn.durable.decided(messages[messages.length - 1].content, calls).then(run) : run();

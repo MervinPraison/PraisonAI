@@ -27,7 +27,8 @@ What changed in each release of the `praisonai` npm package.
   together, with every provider. `outputContinuation` of an Agent, or `output_continuation` under
   `execution:` in YAML, says how often: 3 times unless you set a number. When that is not
   enough, or the rest cannot be had, `lastStopReason` is `length_truncated` as before. With
-  `maxBudget`, the rest is asked for only when there is room for it.
+  `maxBudget`, the rest is asked for only when there seems to be room for it; when a part spends the
+  budget, the run throws the `BudgetExceededError`, with the text so far as `partialText`.
 - `new AgentTeam({ agents, tasks, execution: { maxBudget: 0.5 } })` stops the whole team at half a
   dollar and keeps what was finished; until now the setting was ignored. All model calls of the run
   count together, also those of the manager, the planner, guardrail judges, handoffs and teams inside
@@ -37,9 +38,9 @@ What changed in each release of the `praisonai` npm package.
 - With `maxBudget`, a blocking guardrail of an agent or a task that cannot be judged because the budget is
   spent ends the run with the `BudgetExceededError`, no longer with a rejected answer.
 - `maxBudget`, `agent.costSummary` and the `usage` of a run now also count an answer of Claude, Gemini or the
-  AI SDK that does not fit its schema, and the judge of an `LLMGuardrail` with a model of its own (in the run
-  that it judges for). An agent of a `RouterAgent` counts at the price of the model that answered, not of the
-  first one in its list.
+  AI SDK that does not fit its schema. The `usage` of a run and the `maxBudget` of a team also count the judge
+  of an `LLMGuardrail` with a model of its own; the `maxBudget` of the agent that it judges does not. An agent
+  of a `RouterAgent` counts at the price of the model that answered, not of the first one in its list.
 - `agent.streamEvents(prompt, { output: Person })` shows the object while the model writes it: `partial` events have
   what is written so far in `event.partial`, with its type (`PartialAnswer`). Nothing in it is checked; the
   checked answer is still `event.output` of `finish`. Each one replaces the one before. OpenAI and compatible
@@ -58,6 +59,10 @@ What changed in each release of the `praisonai` npm package.
 
 ### Behaviour changes in 1.15.0
 
+- **An answer that the token limit cut off costs up to three more requests**, as in Python, and so does
+  each text before a tool call. Before, the first part came back as the answer. `maxTokens` limits
+  each request, not the whole answer. For one request and the first part, use
+  `outputContinuation: false`. An answer that has to fit a schema is never continued.
 - **An answer that the token limit cut off costs up to three more requests**, as in Python. Before,
   the first part came back as the answer. `maxTokens` limits each request, not the whole
   answer. For one request and the first part, use `outputContinuation: false`. An answer that has

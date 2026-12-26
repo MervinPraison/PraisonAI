@@ -6,6 +6,7 @@ import { resolveBackend } from './backend-resolver';
 import { connectionOf, getEnv } from './openaiClientOptions';
 import { PROVIDER_DEFAULT_MODELS, resolveDefaultModel } from './default-model';
 import { ModelRouter, type ModelRouterOptions } from './model-router';
+import { withUsage } from './answer-outcome';
 import { Logger } from '../utils/logger';
 import type {
   GenerateObjectOptions, GenerateObjectResult, GenerateTextOptions, GenerateTextResult, LLMProvider, StreamChunk, StreamTextOptions, TokenUsage,
@@ -175,10 +176,23 @@ export class RoutedModel {
   }
 
   generateObject<T>(options: GenerateObjectOptions<T>, maxRetries?: number): Promise<GenerateObjectResult<T>> {
+    // What the models before cost whose answers did not fit.
+    const alsoPaid: object[] = [];
     return this.withModel(options, maxRetries, async (client, own, model) => {
-      const result = await client.generateObject<T>(own);
-      this.count(model, result.usage);
-      return answeredBy(model, result);
+      try {
+        const result = await client.generateObject<T>(own);
+        this.count(model, result.usage);
+        const answer = answeredBy(model, result);
+        return alsoPaid.length ? { ...answer, usage: { ...answer.usage, alsoPaid } } : answer;
+      } catch (error: any) {
+        if (error?.usage) {
+          this.count(model, error.usage);
+          const paid = { ...error.usage, model };
+          withUsage(error, { ...paid, alsoPaid: [...alsoPaid] });
+          alsoPaid.push(paid);
+        }
+        throw error;
+      }
     });
   }
 

@@ -152,6 +152,9 @@ export async function runTurnOnRuntime(
     ...options,
   });
   if (result.error) {
+    const { cause } = result;
+    // The run that this turn belongs to has to stop, too.
+    if ((cause as Error | undefined)?.name === 'BudgetExceededError') throw cause;
     throw new Error(`Runtime '${resolved.runtime.runtimeName}' failed: ${result.error}`);
   }
   return result.content ?? '';

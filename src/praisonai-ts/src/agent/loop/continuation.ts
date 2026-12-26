@@ -43,8 +43,12 @@ export async function withRest(
     messages.push({ role: 'assistant', content: last.text }, { role: 'user', content: CONTINUE_PROMPT });
     const seen = transcript.shownText.length;
     try {
-      budget.ensureAffordable(parseModelString(agent['llm']).modelId, messages, agent['defaultMaxTokens']);
-      last = await withRetry(agent, () => ask({ ...request, messages: [...messages] }), () => transcript.shownText.length === seen, request.signal);
+      const askOn = async () => {
+        // Before each try: one that broke off is paid for too.
+        budget.ensureAffordable(parseModelString(agent['llm']).modelId, messages, agent['defaultMaxTokens']);
+        return ask({ ...request, messages: [...messages] });
+      };
+      last = await withRetry(agent, askOn, () => transcript.shownText.length === seen, request.signal);
     } catch (error) {
       const text = whole.text + (transcript.shownText.slice(seen) || (error as { partialText?: string } | undefined)?.partialText || '');
       if (request.signal?.aborted || (error instanceof BudgetExceededError && budget.totalCost >= budget.maxBudget)) {

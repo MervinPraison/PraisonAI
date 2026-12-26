@@ -56,6 +56,7 @@ export async function turnOnBackend(agent: Agent, backend: ManagedBackendLike, t
   };
   let response: string;
   try {
+    ensureSharedBudget(); // a hook may have asked an agent
     response = await delegateToBackend(backend, withPrevious(asked, previousResult), delegation, onToken);
     if (signal?.aborted) throw cancelledOr(undefined, signal, response);
   } catch (error) {
@@ -82,6 +83,7 @@ export async function turnOnRuntime(agent: Agent, resolved: ResolvedAgentRuntime
     const { outputSchema, answerSchema } = agent['schemasOf'](opts);
     const maxTokens = agent['defaultMaxTokens'];
     const found = opts.skipRetrieval ? [] : await retrieveFor({ agent, knowledge: agent['_knowledgeInput'], memory: agent['_memorySource'] }, asked);
+    ensureSharedBudget(); // a hook may have asked an agent
     const response = await runTurnOnRuntime(resolved, promptInTemplate(agent['_templates'], asked), {
       temperature: agent['defaultTemperature'],
       ...(maxTokens !== undefined && { maxTokens }),
@@ -90,6 +92,7 @@ export async function turnOnRuntime(agent: Agent, resolved: ResolvedAgentRuntime
       agentConfig: setHidden({}, {
         model: agent['_modelInput'], llm: agent['_llmConfig'], apiKey: agent['_apiKey'], baseURL: agent['_baseURL'],
         fetch: agent['attributedFetch'](), reasoningEffort: agent['reasoningEffort'], stream: opts.stream ?? agent['streamEnabled'],
+        outputContinuation: agent['outputContinuation'],
       }),
       systemPrompt: agent['systemMessages'](found)[0]?.content ?? null,
       modelRef: agent['llm'],
