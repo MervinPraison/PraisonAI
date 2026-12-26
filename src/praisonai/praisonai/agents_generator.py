@@ -2000,7 +2000,7 @@ class AgentsGenerator:
             (
                 name
                 for name, details in workflow_entities.items()
-                if isinstance(details, dict) and details.get('cli_backend')
+                if isinstance(details, dict) and details.get('cli_backend') is not None
             ),
             key=str,
         )

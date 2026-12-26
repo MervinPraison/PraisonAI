@@ -23,7 +23,7 @@ _approve = True
 
 
 def get_operator_rules() -> Dict[str, Any]:
-    """Return the ``deny`` rules of the operator, which nothing in this process lifts.
+    """Return the ``deny`` rules of the operator, which no rule, saved answer or mode of an agent lifts.
 
     They come from ``/etc/praisonai/policy.yml`` and the file that
     ``PRAISONAI_SYSTEM_POLICY`` names, read once per process. Where both have a
@@ -52,7 +52,10 @@ def _read_policy(path: str, optional: bool = False) -> Dict[str, Any]:
         with open(path, "rb") as file:
             text = file.read()
     except (OSError, ValueError) as e:
-        if optional and isinstance(e, (FileNotFoundError, NotADirectoryError)) and not os.path.islink(path):
+        folder = os.path.dirname(path)
+        # In this order: a link's target may appear at any time, and a file that is there now is not absent.
+        present = (os.path.islink(folder) and not os.path.exists(folder)) or os.path.lexists(path)
+        if optional and isinstance(e, (FileNotFoundError, NotADirectoryError)) and not present:
             return {}
         raise ValueError(f"The operator policy {path} cannot be read: {e}") from e
 
