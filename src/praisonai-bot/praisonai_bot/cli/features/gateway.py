@@ -395,6 +395,12 @@ class GatewayHandler:
         if _root.level > logging.INFO or _root.level == logging.NOTSET:
             _root.setLevel(logging.INFO)
 
+        # Load ~/.praisonai/.env BEFORE any config parsing or ${VAR}
+        # substitution — daemons don't inherit shell env. Before the
+        # tunnel lookup too: it may supply the PATH the tunnel program
+        # is installed on.
+        _load_praisonai_env_file()
+
         # Validate --tunnel before anything is saved (#8519): an invalid
         # or unavailable provider must not overwrite a running gateway's
         # restart flags, and it is a fatal config error, not a transient
@@ -416,10 +422,6 @@ class GatewayHandler:
                     f"or not on PATH; install {tunnel} first"
                 )
                 return GATEWAY_FATAL_CONFIG_EXIT_CODE
-
-        # Load ~/.praisonai/.env BEFORE any config parsing or ${VAR}
-        # substitution — daemons don't inherit shell env.
-        _load_praisonai_env_file()
 
         # --pure / --no-plugins / --safe-mode: the gateway is one long-lived
         # process, so set PRAISONAI_NO_PLUGINS for its lifetime. The core

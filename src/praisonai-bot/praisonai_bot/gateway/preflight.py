@@ -678,9 +678,13 @@ def check_runtime(
 ) -> RuntimeCheckResult:
     """Probe gateway runtime endpoints: ``/info``, ``/health``, ``/ready``, ``/live``."""
     host, port = resolve_gateway_endpoint(config_path)
+    # Authenticate the detail endpoints: unauthenticated /health and
+    # /ready (with a tunnel) return only a status, and this operator
+    # probe is where the channel details are read. The header is only
+    # attached over loopback or HTTPS (``_gateway_auth_headers``).
     info = _http_get_json(host, port, "/info", timeout=timeout, auth=True)
-    health = _http_get_json(host, port, "/health", timeout=timeout)
-    ready = _http_get_json(host, port, "/ready", timeout=timeout)
+    health = _http_get_json(host, port, "/health", timeout=timeout, auth=True)
+    ready = _http_get_json(host, port, "/ready", timeout=timeout, auth=True)
     live = _http_get_json(host, port, "/live", timeout=timeout)
     ok = info.ok and health.ok and ready.ok and live.ok
     return RuntimeCheckResult(

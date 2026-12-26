@@ -524,7 +524,10 @@ def test_metrics_inbound_delta(tmp_path, monkeypatch):
 def test_check_runtime_success(monkeypatch, tmp_path):
     from praisonai_bot.gateway.preflight import RuntimeProbeResult, check_runtime
 
+    auth_by_path = {}
+
     def fake_get(host, port, path, timeout=5.0, auth=False):
+        auth_by_path[path] = auth
         if path == "/info":
             body = {"name": "PraisonAI Gateway", "version": "1.0.0"}
         elif path == "/ready":
@@ -542,6 +545,10 @@ def test_check_runtime_success(monkeypatch, tmp_path):
     result = check_runtime(str(cfg))
     assert result.ok is True
     assert result.health.ok is True
+    # The operator probe authenticates where details need a token.
+    assert auth_by_path == {
+        "/info": True, "/health": True, "/ready": True, "/live": False,
+    }
 
 
 def test_check_duplicates_shared_token(tmp_path, monkeypatch):

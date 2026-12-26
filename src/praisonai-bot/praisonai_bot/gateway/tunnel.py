@@ -70,11 +70,15 @@ def _is_loopback_host(host: str) -> bool:
 def tunnel_target_host(bind_host: str) -> str:
     """The local address the tunnel program should forward to.
 
-    A wildcard bind listens on loopback too; any other accepted bind is
-    forwarded to as bound, so ``127.0.0.2`` and ``::1`` listeners are
-    reachable instead of a ``127.0.0.1`` address nothing listens on.
+    A wildcard bind listens on loopback too, in its own family: ``::``
+    can be an IPv6-only listener, so it forwards to ``::1``, not
+    ``127.0.0.1``. Any other accepted bind is forwarded to as bound, so
+    ``127.0.0.2`` and ``::1`` listeners are reachable instead of a
+    ``127.0.0.1`` address nothing listens on.
     """
-    return "127.0.0.1" if bind_host in ("", "0.0.0.0", "::", "*") else bind_host
+    if bind_host == "::":
+        return "::1"
+    return "127.0.0.1" if bind_host in ("", "0.0.0.0", "*") else bind_host
 
 
 def assert_tunnel_safe(provider: str, config: GatewayConfig) -> None:

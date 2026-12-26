@@ -2312,10 +2312,13 @@ class WebSocketGateway:
             readiness; they never change the status code.
             """
             failing = await self._readiness_failures()
-            # A probe needs only the status; failure reasons name
+            # With a tunnel this is reachable remotely (#8519), and a
+            # remote probe needs only the status; failure reasons name
             # configured channels, so they are for an authenticated
-            # operator — a tunnel makes this reachable remotely (#8519).
-            if await _check_auth(request) is not None:
+            # operator. Without a tunnel, keep the details an
+            # unauthenticated local probe (``gateway doctor``) has
+            # always read.
+            if self._tunnel_provider and await _check_auth(request) is not None:
                 return JSONResponse(
                     {"ready": not failing},
                     status_code=200 if not failing else 503,

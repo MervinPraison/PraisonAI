@@ -25,7 +25,7 @@ uvicorn = pytest.importorskip("uvicorn")
 from praisonai_bot.gateway import tunnel as tunnel_module
 from praisonai_bot.gateway.auth import GatewayStartupError
 from praisonai_bot.gateway.server import WebSocketGateway
-from praisonai_bot.gateway.tunnel import GatewayTunnel, assert_tunnel_safe
+from praisonai_bot.gateway.tunnel import GatewayTunnel, assert_tunnel_safe, tunnel_target_host
 from praisonaiagents.gateway.config import GatewayConfig, SessionConfig
 
 TOKEN = "tunnel-test-token-0123456789"
@@ -735,6 +735,35 @@ async def test_address_is_not_published_when_shutdown_wins_the_race(
     assert "Public URL" not in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("bind_host, expected", [
+    ("", "127.0.0.1"),
+    ("0.0.0.0", "127.0.0.1"),
+    ("*", "127.0.0.1"),
+    ("::", "::1"),  # an IPv6 wildcard listener may not accept IPv4
+    ("127.0.0.2", "127.0.0.2"),
+    ("::1", "::1"),
+    ("localhost", "localhost"),
+])
+def test_tunnel_target_host(bind_host, expected):
+    assert tunnel_target_host(bind_host) == expected
+
+
+async def test_ready_details_stay_without_a_tunnel(programs, monkeypatch):
+    # ``gateway doctor`` probes /ready without credentials; with no
+    # tunnel the details it has always read stay, even when loopback
+    # bypass is off and the request is unauthenticated.
+    monkeypatch.setenv("ALLOW_LOOPBACK_BYPASS", "false")
+    async with _running() as gateway:
+        transport = httpx.ASGITransport(
+            app=gateway._server.config.app, client=("127.0.0.1", 50000)
+        )
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://127.0.0.1:8765"
+        ) as client:
+            public = await client.get("/ready")
+            assert {"ready", "failing", "degraded", "uptime"} <= set(public.json())
+
+
 async def test_ready_details_need_a_token_with_a_tunnel(programs):
     async with _running("cloudflared") as gateway:
         transport = httpx.ASGITransport(
@@ -825,9 +854,19 @@ def test_cli_rejects_an_invalid_tunnel_before_saving_flags(monkeypatch):
         gateway_feature, "_persist_start_flags",
         lambda *args, **kwargs: saved.append(args),
     )
+    # The env file may supply the PATH the tunnel program is on, so it
+    # loads before the executable lookup.
+    order = []
+    monkeypatch.setattr(
+        gateway_feature, "_load_praisonai_env_file",
+        lambda: order.append("env"),
+    )
     handler = gateway_feature.GatewayHandler()
     for bad in ("", "tailscale"):
         assert handler.start(tunnel=bad) == GATEWAY_FATAL_CONFIG_EXIT_CODE
-    monkeypatch.setattr(shutil, "which", lambda name: None)
+    monkeypatch.setattr(
+        shutil, "which", lambda name: order.append("which") or None
+    )
     assert handler.start(tunnel="ngrok") == GATEWAY_FATAL_CONFIG_EXIT_CODE
     assert saved == []
+    assert order[-2:] == ["env", "which"]
