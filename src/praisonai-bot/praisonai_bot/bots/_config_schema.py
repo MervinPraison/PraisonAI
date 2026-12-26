@@ -1074,6 +1074,9 @@ class GatewayServerSchema(BaseModel):
     watchdog: Optional[Union[bool, str, Dict[str, Any]]] = None
     lifecycle: Optional[Dict[str, Any]] = None
     logging: Optional[Dict[str, Any]] = None
+    # Publish trace events of each WebSocket and channel turn on the default
+    # EventBus (#8577). Read at start: a change needs a restart.
+    tracing: Optional[bool] = None
     hooks_idempotency: Optional[Union[str, Dict[str, Any]]] = None
     max_concurrent_runs_per_scope: Optional[int] = Field(None, ge=0)
     revoke_on_secret_rotation: Optional[bool] = None
