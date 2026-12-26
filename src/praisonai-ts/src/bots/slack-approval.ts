@@ -22,8 +22,8 @@ export class SlackQuestions implements ApprovalPlatform {
 
   private body(parts: Part[], buttons: ApprovalButton[] = []): Record<string, unknown> {
     return {
-      // For notifications: what is asked, and about which tool.
-      text: this.render(parts.slice(0, 3)),
+      // For notifications and screen readers, which read this in place of the blocks.
+      text: this.render(parts),
       blocks: [
         // `expand`, so that the end is not hidden behind "See more".
         { type: 'section', expand: true, text: { type: 'mrkdwn', text: this.render(parts), verbatim: true } },

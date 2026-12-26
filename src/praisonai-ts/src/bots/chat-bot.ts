@@ -13,7 +13,7 @@ import { redactError } from '../observability/redact';
 import { setHidden } from '../utils/hidden';
 import { Logger } from '../utils/logger';
 import { BasePlatformAdapter, classifySendError, type SendResult } from './base';
-import { APPROVAL_DATA, approversOf, NOT_AUTHORIZED, NOT_OPEN } from './approvals';
+import { APPROVAL_DATA, approversOf, handlersFor, NOT_AUTHORIZED, NOT_OPEN } from './approvals';
 import type { ApprovalPlatform } from './chat-approval';
 import { BotConfig, type BotConfigOptions } from './config';
 import { startWebhookServer, type WebhookContext, type WebhookHandler, type WebhookServer } from './http';
@@ -68,16 +68,24 @@ export interface ChatAction {
 /**
  * Take a pressed button. Text is shown to the person who pressed it, and to
  * nobody else; '' shows nothing; `undefined` leaves the button to other handlers.
+ *
+ * Everybody who sees a message can press its buttons, also people the bot does not answer:
+ * only the `blocklist` is checked before. Look at `action.userId` when a button is not for all.
+ * Answer quickly, as Discord waits three seconds.
  */
 export type ChatActionHandler = (action: ChatAction) => string | undefined | Promise<string | undefined>;
 
 /** Where a bot asks before a tool runs, and who may answer. */
 export interface BotApprovalOptions {
-  /** One chat for all questions. Default: the chat the message came from. */
+  /**
+   * One chat for all questions. Default: the chat the message came from. In a private chat with
+   * somebody who may not approve, the first of those who may is asked in a private chat instead.
+   */
   chatId?: string;
   /**
    * User ids that may approve. Default: the variable `TELEGRAM_APPROVERS` (or the name of the other
-   * platform), else the owner of the bot, else `allowedUsers`.
+   * platform), else `ownerUserId`, else the person whose private chat `chatId` is. Those in
+   * `allowedUsers` may write to the bot, which does not mean that they may approve.
    */
   allowedApprovers?: string[];
   /** Seconds until a question without an answer counts as no. Default: 300. */
@@ -106,6 +114,8 @@ export interface ChatBotOptions extends BotConfigOptions {
   /**
    * Ask in the chat, with buttons, before a tool runs that needs an approval. With
    * `autoApproveTools: false` that is every tool. An agent with an `ApprovalManager` keeps it.
+   * Without this setting, `autoApproveTools: false` asks the owner of the bot, unless the program
+   * has a backend or handler for approvals.
    */
   approvals?: BotApprovalOptions;
   /** Where approved users are kept. Default: the file the Python gateway uses. */
@@ -331,9 +341,13 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
 
   private async takeAction(action: ChatAction): Promise<string> {
     if (!action.userId || this.isListed(action.userId, this.options.blocklist ?? [])) return NOT_AUTHORIZED;
-    for (const handler of this.actionHandlers) {
-      const said = await handler(action);
-      if (said !== undefined) return said;
+    for (const handler of handlersFor(action.data, this.actionHandlers)) {
+      try {
+        const said = await handler(action);
+        if (said !== undefined) return said;
+      } catch (error) {
+        void Logger.error(`${this.platform} bot: a handler for buttons failed:`, redactError(error));
+      }
     }
     return APPROVAL_DATA.test(action.data) ? NOT_OPEN : '';
   }

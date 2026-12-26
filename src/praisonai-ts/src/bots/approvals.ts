@@ -20,7 +20,7 @@ import { setHidden } from '../utils/hidden';
 import { Logger } from '../utils/logger';
 import type { Bot } from './bot';
 import type { ApprovalDesk, ApprovalPlatform } from './chat-approval';
-import type { BotApprovalOptions, ChatBot } from './chat-bot';
+import type { BotApprovalOptions, ChatActionHandler, ChatBot } from './chat-bot';
 import type { BotConfigOptions } from './config';
 import type { DiscordBot } from './discord';
 import type { SlackChatBot } from './slack';
@@ -31,6 +31,18 @@ export const APPROVAL_DATA = /^(approve|deny):([0-9a-f]{32})$/;
 export const NOT_AUTHORIZED = 'You are not authorized to approve this action.';
 export const NOT_OPEN = 'This request is no longer open.';
 export const DEFAULT_TIMEOUT = 300;
+
+const approvalHandlers = new WeakSet<ChatActionHandler>();
+/** Marks `handler` as the one that answers questions for approval: a press on one reaches it before the handlers of the program. */
+export function forApprovals(handler: ChatActionHandler): ChatActionHandler {
+  approvalHandlers.add(handler);
+  return handler;
+}
+/** Those that `action` goes to, the first one first. */
+export function handlersFor(data: string, handlers: ChatActionHandler[]): ChatActionHandler[] {
+  if (!APPROVAL_DATA.test(data)) return handlers;
+  return [...handlers.filter((one) => approvalHandlers.has(one)), ...handlers.filter((one) => !approvalHandlers.has(one))];
+}
 
 /**
  * The ids of a list or of an environment variable, or undefined when neither is
@@ -64,12 +76,12 @@ function ownerOfChat(platform: string, chatId = ''): string[] | undefined {
  * Nobody means that it does not or cannot ask.
  */
 export function approversOf(platform: string | undefined, { config, approvals, ...own }: {
-  config?: BotConfigOptions; approvals?: BotApprovalOptions; autoApproveTools?: boolean; ownerUserId?: string | null; allowedUsers?: string[];
+  config?: BotConfigOptions; approvals?: BotApprovalOptions; autoApproveTools?: boolean; ownerUserId?: string | null;
 }): string[] {
-  const { autoApproveTools = config?.autoApproveTools ?? true, ownerUserId = config?.ownerUserId, allowedUsers = config?.allowedUsers ?? [] } = own;
+  const { autoApproveTools = config?.autoApproveTools ?? true, ownerUserId = config?.ownerUserId } = own;
   if (!platform || !ASK_IN_CHAT.includes(platform) || (!approvals && autoApproveTools === true)) return [];
   return readApprovers(approvals?.allowedApprovers, `${platform.toUpperCase()}_APPROVERS`, `The ${platform} bot`)
-    ?? ownerOfChat(platform, approvals?.chatId) ?? (ownerUserId ? [ownerUserId] : allowedUsers);
+    ?? (ownerUserId ? [ownerUserId] : ownerOfChat(platform, approvals?.chatId) ?? []);
 }
 
 export function checkTimeout(seconds: number, who: string): number {
@@ -97,7 +109,7 @@ abstract class ChatApproval implements ApprovalBackend {
     checkTimeout(timeout, name);
     if (bot && bot.platform !== platform) throw new Error(`${name} needs a ${platform} bot, not ${bot.platform}.`);
     setHidden(this, { settings, desk: undefined });
-    bot?.onAction(async (action) => (await this.desk)?.press(action));
+    bot?.onAction(forApprovals(async (action) => (await this.desk)?.press(action)));
   }
 
   /** The platform to ask on: over the bot that runs already, or over a connection of its own. */

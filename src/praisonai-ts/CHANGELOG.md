@@ -11,11 +11,16 @@ What changed in each release of the `praisonai` npm package.
   `DiscordApproval` do the same in Slack and Discord. For Slack, turn on "Interactivity" in the
   settings of your app; for Discord, leave its "Interactions Endpoint URL" empty.
 - `approvals: { chatId, allowedApprovers }` does the same for the agents of one Telegram, Slack or Discord bot, and
-  `autoApproveTools: false` asks about every tool, in the chat where the message came from. A bot that
+  `autoApproveTools: false` asks about every tool, in the chat where the message came from. Those who may
+  approve are `allowedApprovers`, else the `ownerUserId` of the bot; being in `allowedUsers` is not enough.
+  **Changed:** a bot with `autoApproveTools: false` and an `ownerUserId` asks its owner in the chat, also for an
+  agent with `approval: true` that was asked about on the terminal until now. A backend or handler for approvals
+  that your program has set still answers, unless the bot has `approvals`. A bot that
   cannot ask, or has nobody who may approve, takes only agents that ask by themselves (`approval`), and
   no bot takes an agent whose tools run elsewhere, such as in a managed backend. In `gateway.yaml`:
   `auto_approve_tools: false`, `approval_users` and `approval_channel`.
-- `bot.onAction(handler)` tells you when somebody presses a button that your bot sent. A Telegram bot
+- `bot.onAction(handler)` tells you when somebody presses a button that your bot sent. Everybody who sees the
+  message can press it, so look at `action.userId`. A Telegram bot
   now asks for presses as well as messages. If you register its webhook yourself, call `setWebhook()` once more.
 
 ## 1.14.0 (December 2026)

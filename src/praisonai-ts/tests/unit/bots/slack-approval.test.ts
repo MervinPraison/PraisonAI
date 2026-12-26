@@ -168,7 +168,7 @@ it('a bot asks in the thread the message came from', async () => {
   await makeBot({ agent, appToken: 'xapp-1', autoApproveTools: false, approvals: { allowedApprovers: [APPROVER] } }).start();
   ws.connections[0].send({ type: 'events_api', envelope_id: 'm', payload: { type: 'event_callback', event: { type: 'app_mention', user: 'U1', text: '<@UBOT> go', channel: 'C1', ts: '5.1', thread_ts: '5.0' } } });
   const [question] = await common.questions();
-  expect(api.to('/chat.postMessage')[0].body).toMatchObject({ channel: 'C1', thread_ts: '5.0', text: expect.stringContaining('delete_file') });
+  expect(api.to('/chat.postMessage')[0].body).toMatchObject({ channel: 'C1', thread_ts: '5.0', text: expect.stringMatching(/delete_file[^]*HIGH[^]*\/tmp\/a/) });
   expect(ran).toEqual([]);
   await press(question, question.approve);
   await until(() => api.to('/chat.postMessage'), (all) => all.length === 2);

@@ -293,9 +293,9 @@ function readChannel(name: string, from: Fields, { agents, groups, anyTools }: A
     chatId: from.approval_channel == null ? undefined : String(from.approval_channel).trim(),
     allowedApprovers: from.approval_users == null ? undefined : ids('approval_users'),
   };
-  if ((approvals || (askFirst && anyTools)) && !approversOf(platform, { autoApproveTools: !askFirst, approvals, ownerUserId, allowedUsers }).length) {
+  if ((approvals || (askFirst && anyTools)) && !approversOf(platform, { autoApproveTools: !askFirst, approvals, ownerUserId }).length) {
     throw new Error(`${place}.${approvals ? 'approval_users and approval_channel' : 'auto_approve_tools: false'}: the ${platform} bot asks in the chat before it runs a tool, `
-      + 'and that takes Telegram, Slack or Discord and somebody who may approve (approval_users, owner_user_id or allowed_users). Set them, take the tools from the agents, or remove the field.');
+      + 'and that takes Telegram, Slack or Discord and somebody who may approve (approval_users or owner_user_id). Set them, take the tools from the agents, or remove the field.');
   }
 
   const routes = reader.map(isUnset(from.routing) ? from.routes : from.routing, `${place}.routes`);

@@ -224,6 +224,8 @@ export class ApprovalManager extends SimpleEventEmitter {
   
   /** @internal Set by `setApprovalBackend()`: true while a backend answers for this manager. */
   hasBackend = false;
+  /** @internal Stays among the handlers when the backend is taken away, and then answers nothing. */
+  backendHandler?: ApprovalHandler;
 
   private handlers: ApprovalHandler[] = [];
   private defaultTimeout: number;
@@ -312,7 +314,9 @@ export class ApprovalManager extends SimpleEventEmitter {
     };
 
     // If we have handlers, use them
-    const inTurn = this === globalApprovalManager ? turnApproval()?.ask : undefined;
+    const turn = this === globalApprovalManager ? turnApproval() : undefined;
+    const hasOwn = this.hasBackend || this.handlers.some((one) => one !== this.backendHandler) || this.listeners.has('approval-request');
+    const inTurn = turn?.isDefault && hasOwn ? undefined : turn?.ask;
     const handlers = inTurn ? [inTurn]
       : this.handlers.length === 0 && fallback && !this.listeners.has('approval-request')
         ? [fallback]
@@ -423,6 +427,8 @@ let globalApprovalManager: ApprovalManager | null = null;
 export interface TurnApproval {
   /** Answers in place of the handlers of the shared manager. Its rules still count. */
   ask?: ApprovalHandler;
+  /** The program's own handlers, listeners and backend come first: nobody wrote down that this bot is to ask in their place. */
+  isDefault?: boolean;
   /** Asked about every tool of agents without an `approval` of their own. */
   gate?: ApprovalManager;
 }

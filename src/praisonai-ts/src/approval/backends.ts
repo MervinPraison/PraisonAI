@@ -983,7 +983,8 @@ export function setApprovalBackend(
     slot = { backend, options };
     backendSlots.set(manager, slot);
     const current = slot;
-    manager.onApprovalRequest(backendHandler(() => current));
+    manager.backendHandler = backendHandler(() => current);
+    manager.onApprovalRequest(manager.backendHandler);
     return;
   }
   slot.backend = backend;

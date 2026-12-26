@@ -3,6 +3,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { Agent, AgentTeam, ApprovalManager, Bot, getApprovalManager, handoff, setApprovalBackend, setApprovalManager, Task, TelegramApproval } from '../../../src/index';
+import { approversOf } from '../../../src/bots/approvals';
 import { BotConfig } from '../../../src/bots/config';
 import { PairingStore } from '../../../src/bots/pairing';
 import { TelegramBot } from '../../../src/bots/telegram';
@@ -274,13 +275,13 @@ describe('approvals of a bot', () => {
     const { agent } = deletingAgent();
     const { agent: asks } = deletingAgent({ approval: true });
     const refused = /^autoApproveTools: false needs an agent that asks .* cannot ask in the chat/;
-    for (const more of [{}, { config: new BotConfig({ autoApproveTools: false }) }, { approvals: { chatId: '-100' } }]) {
+    for (const more of [{}, { config: new BotConfig({ autoApproveTools: false }) }, { approvals: { chatId: '-100' } }, { allowedUsers: ['9'] }]) {
       expect(() => makeBot({ agent, autoApproveTools: false, ...more })).toThrow(refused);
       expect(() => new TelegramBot({ token: 'T', agent, autoApproveTools: false, ...more })).toThrow(refused);
       expect(() => makeBot({ agent: asks, autoApproveTools: false, ...more })).not.toThrow();
     }
     await expect(makeBot({ agent, approvals: {} }).start()).rejects.toThrow('needs somebody who may approve');
-    for (const more of [{ approvals: { allowedApprovers: ['1'] } }, { approvals: { chatId: '9' } }, { ownerUserId: '9' }, { config: { ownerUserId: '9' } }, { allowedUsers: ['9'] }]) {
+    for (const more of [{ approvals: { allowedApprovers: ['1'] } }, { approvals: { chatId: '9' } }, { ownerUserId: '9' }, { config: { ownerUserId: '9' } }]) {
       expect(() => makeBot({ agent, autoApproveTools: false, ...more })).not.toThrow();
       expect(() => new TelegramBot({ token: 'T', agent, autoApproveTools: false, ...more })).not.toThrow();
     }
@@ -423,6 +424,51 @@ describe('approvals of a bot', () => {
     await waitForText('Finished.');
     expect([ran, asked()]).toEqual([[], []]);
     expect(toolAnswer()).toContain('not now');
+  });
+
+  it.each([[true, {}], [false, { approvals: { allowedApprovers: [APPROVER] } }]])('leave a handler of the program in its place, unless the bot has settings of its own: %s', async (isAsked, more) => {
+    const before = getApprovalManager();
+    try {
+      const own = new ApprovalManager();
+      const handler = jest.fn(async () => true);
+      own.onApprovalRequest(handler);
+      setApprovalManager(own);
+      const { agent, ran } = deletingAgent({ approval: true });
+      await makeBot({ agent, autoApproveTools: false, ownerUserId: APPROVER, ...more }).start();
+      say(9, 'go');
+      if (!isAsked) {
+        const [question] = await common.questions();
+        await press(question, question.approve);
+      }
+      await waitForText('Finished.');
+      expect([ran.length, handler.mock.calls.length, asked().length]).toEqual(isAsked ? [1, 1, 0] : [1, 0, 1]);
+    } finally {
+      setApprovalManager(before);
+    }
+  });
+
+  it('belong to the owner of the bot, also when they are asked in the private chat of somebody else', () => {
+    const settings = { approvals: { chatId: '5' }, ownerUserId: '9' };
+    expect(approversOf('telegram', settings)).toEqual(['9']);
+    expect(approversOf('telegram', { ...settings, ownerUserId: null })).toEqual(['5']);
+  });
+
+  it('get their presses before a handler that takes all, or one that fails', async () => {
+    const error = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const { agent, ran } = deletingAgent();
+    const bot = makeBot({ agent, autoApproveTools: false, ownerUserId: APPROVER });
+    bot.onAction(() => { throw new Error('broken'); }).onAction(() => 'Thanks');
+    await bot.start();
+    say(9, 'go');
+    const [question] = await common.questions();
+    await press(question, question.approve);
+    await waitForText('Finished.');
+    expect(ran).toHaveLength(1);
+    expect(error).not.toHaveBeenCalled();
+    await press(question, 'other');
+    expect((await common.told()).at(-1)).toBe('Thanks');
+    expect(String(error.mock.calls[0])).toContain('a handler for buttons failed');
+    error.mockRestore();
   });
 });
 

@@ -5,11 +5,11 @@
  */
 import { AsyncLocalStorage } from 'async_hooks';
 import { createDefaultApprovalManager } from '../agent/features/approval-gate';
-import { getApprovalManager, openTurns, type TurnApproval } from '../ai/tool-approval';
+import { openTurns, type TurnApproval } from '../ai/tool-approval';
 import { approvalHandlerFromBackend, type ApprovalBackendDecision, type ApprovalBackendRequest } from '../approval/backends';
 import { redactError } from '../observability/redact';
 import { Logger } from '../utils/logger';
-import { checkTimeout, DEFAULT_TIMEOUT, isApprover } from './approvals';
+import { checkTimeout, DEFAULT_TIMEOUT, forApprovals, isApprover } from './approvals';
 import { ApprovalDesk, refused, type ApprovalPlace, type ApprovalPlatform } from './chat-approval';
 import type { BotApprovalOptions, ChatBot, IncomingChatMessage } from './chat-bot';
 
@@ -29,22 +29,20 @@ export class BotApprovals {
     this.name = bot.platform;
     const desk = new ApprovalDesk(platform, checkTimeout(settings.approvals?.timeout ?? DEFAULT_TIMEOUT, `The ${this.name} bot`));
     this.desk = desk;
-    bot.onAction((action) => desk.press(action));
+    bot.onAction(forApprovals((action) => desk.press(action)));
   }
 
   /** Run a turn whose tools ask in the chat of `message`; with `askAll`, every tool does. */
   async during<T>(message: IncomingChatMessage, askAll: boolean, run: () => Promise<T>, signal: AbortSignal): Promise<T> {
     let over = false;
     const live = () => !over && !signal.aborted;
-    // A backend for the whole program answers, unless this bot has settings of its own.
-    const elsewhere = !this.settings.approvals && getApprovalManager().hasBackend;
-    const ask = elsewhere ? undefined : approvalHandlerFromBackend({
+    const ask = approvalHandlerFromBackend({
       requestApproval: (request) => this.ask(request, message, live),
       requestApprovalSync: () => refused('A chat cannot be asked synchronously.'),
     });
     try {
       // Stays on after the turn, unlike `createAsyncStore()`: what a tool left running has to find that its turn is over.
-      return await openTurns(() => new AsyncLocalStorage<TurnApproval>()).run({ ask, gate: askAll ? this.gate : undefined }, run);
+      return await openTurns(() => new AsyncLocalStorage<TurnApproval>()).run({ ask, isDefault: !this.settings.approvals, gate: askAll ? this.gate : undefined }, run);
     } finally {
       over = true;
     }
