@@ -12,7 +12,7 @@ import type { Agent } from '../simple';
 import { untilAnswered } from './try-again';
 import type { ModelReply, ModelRequest } from './types';
 
-export interface SideRequest extends Omit<ModelRequest, 'onToken' | 'wrapUp' | 'mayBeEmpty'> {
+export interface SideRequest extends Omit<ModelRequest, 'onToken' | 'watchObject' | 'wrapUp' | 'mayBeEmpty'> {
   /** Another model than the agent's own (Python's `reflect_llm` and the `llm` of a feature), by name or as an object. */
   model?: string | LLMProvider;
   /** Where to ask `model`, when the agent's own rules are not to decide that. */

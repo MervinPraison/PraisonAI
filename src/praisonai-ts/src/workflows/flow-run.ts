@@ -41,7 +41,7 @@ export type FlowEvent =
   /** The step starts. */
   | ({ type: 'step_start' } & FlowEventSource)
   /** What the agent says or does while it works on the step. */
-  | (Exclude<AgentEvent, { type: 'finish' | 'error' }> & FlowEventSource)
+  | (Exclude<AgentEvent, { type: 'partial' | 'finish' | 'error' }> & FlowEventSource)
   /** The step runs again: drop the text it wrote so far. */
   | ({ type: 'step_retry'; attempt: number; reason: string } & FlowEventSource)
   /** The step has ended. `text` is its output as text, and `value` the checked answer of a `Task` with a schema. */

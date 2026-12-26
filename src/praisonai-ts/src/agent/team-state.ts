@@ -10,7 +10,7 @@ import type { Agent } from './simple';
 import type { Task, TaskOutput } from './types';
 import type { TeamTaskStatus } from './team-options';
 import type { SavedTask, SavedTeam } from './team-session';
-import type { AgentUsageDetails } from './features/budget';
+import type { AgentCostSummary, AgentUsageDetails } from './features/budget';
 import type { ContextManager } from '../context/manager';
 import { checkedTaskOutput } from './engine/task-output';
 import { UsageTotals, renderTeamUsage, reportTeamUsage, summariseTeamUsage, type TeamUsageReport, type TeamUsageSummary } from './team-usage';
@@ -49,6 +49,7 @@ interface TeamFields {
   contextManager?: ContextManager;
   _hasRun: boolean;
   _active: number;
+  _run: { usage?: AgentCostSummary };
 }
 
 /** A deep copy that is safe to write as JSON. Throws on what JSON would lose or empty without a word. */
@@ -176,8 +177,10 @@ export abstract class TeamState {
         userId: team.userId,
         process: team.process,
         state: this.getAllState(),
-        content: team.runContent,
-        variables: team.runVariables,
+        // Restored, and not started yet: the input and the cost are still those of the saved run.
+        ...(this._resume
+          ? { content: this._resume.content, variables: this._resume.variables, usage: this._resume.usage }
+          : { content: team.runContent, variables: team.runVariables, usage: team._run.usage }),
         tasks: team.givenTasks.map((entry): SavedTask => ({
           name: entry.name,
           status: entry.status,
@@ -241,6 +244,11 @@ export abstract class TeamState {
     const saved = this._resume;
     this._resume = undefined;
     if (!saved) return content;
+    const { usage } = this.team._run;
+    // The same run goes on, so what it has cost before counts toward its limit.
+    if (usage && !rerun && (content === undefined || content === saved.content)) {
+      for (const key of ['tokensIn', 'tokensOut', 'cost', 'llmCalls'] as const) usage[key] = Number(saved.usage?.[key]) || 0;
+    }
     const finished = saved.tasks.map((task) => (task.status === 'completed' ? task : undefined));
     if (rerun || !finished.some(Boolean)) return content ?? saved.content;
     if (content !== undefined && content !== saved.content) {

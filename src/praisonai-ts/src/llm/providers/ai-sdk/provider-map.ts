@@ -19,6 +19,7 @@ import { withFinishReasons } from '../../sse';
 import { getAISDKVersion } from './version';
 import { createNvidiaNimProvider, toNvidiaNimModelId } from './nvidia-nim';
 import { withStreamUsage } from './stream-usage';
+import { withEarlierTools } from './earlier-tools';
 
 /**
  * Parsed model string result
@@ -205,7 +206,8 @@ export async function createAISDKProvider(
   
   // Other packages may not take a fetch option.
   if (/^@(?:ai-sdk|openrouter)\//.test(providerInfo.package)) {
-    options = { ...options, fetch: withFinishReasons(options?.fetch) };
+    const fetchImpl = withFinishReasons(options?.fetch);
+    options = { ...options, fetch: resolved === 'anthropic' ? withEarlierTools(fetchImpl) : fetchImpl };
   }
   // The only one of them that has to be asked for the tokens of a stream.
   const counted = providerInfo.package === '@ai-sdk/openai-compatible' && { includeUsage: true, fetch: withStreamUsage(options?.fetch) };
