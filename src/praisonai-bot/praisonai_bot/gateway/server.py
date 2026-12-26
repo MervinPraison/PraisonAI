@@ -537,6 +537,19 @@ def _apply_bot_loop_config(config_kwargs: Dict[str, Any], ch_cfg: Mapping[str, A
         config_kwargs["bot_loop_protection"] = dict(_raw_loop)
 
 
+def _apply_outbound_resilience(config: Any, ch_cfg: Mapping[str, Any]) -> None:
+    """Put a channel's validated ``outbound_resilience:`` block on its BotConfig.
+
+    The adapters read the attribute; it is not a BotConfig field, so it is set
+    after construction. A channel without the block keeps the defaults.
+    """
+    raw = ch_cfg.get("outbound_resilience")
+    if raw is not None:
+        from praisonai_bot.bots._config_schema import OutboundResilienceSchema
+
+        config.outbound_resilience = OutboundResilienceSchema.model_validate(raw)
+
+
 def _apply_turn_settings(config_kwargs: Dict[str, Any], ch_cfg: Mapping[str, Any]) -> None:
     """Fold a channel's debounce and acknowledgement settings into BotConfig.
 
@@ -8631,6 +8644,7 @@ class WebSocketGateway:
         text the room's primary reply must still carry, so chunks already
         accepted are never sent twice.
         """
+        from praisonai_bot.bots._resilience import _outbox_managed_send
         from praisonai_bot.bots._room import _VOICE_POST_TIMEOUT, VoicePost
 
         bot = self._resolve_channel_bot(channel)
@@ -8657,17 +8671,22 @@ class WebSocketGateway:
         target = f"{channel}:{chat_id}" + (f":{thread_id}" if thread_id else "")
         loop = asyncio.get_running_loop()
         deadline = loop.time() + _VOICE_POST_TIMEOUT
+
+        async def post(chunk: str) -> bool:
+            # The primary reply carries what fails here, so the bot must not
+            # store it for a resend too. Set in this task only.
+            _outbox_managed_send.set(True)
+            if router is not None:
+                return await router.deliver(target, chunk)
+            await bot.send_message(chat_id, chunk, **({"thread_id": thread_id} if thread_id else {}))
+            return True
+
         for i, chunk in enumerate(chunks):
             remaining = deadline - loop.time()
             if remaining <= 0:
                 return VoicePost(shown=i > 0, rest="\n".join(chunks[i:]))
             try:
-                if router is not None:
-                    ok = await asyncio.wait_for(router.deliver(target, chunk), remaining)
-                else:
-                    kwargs = {"thread_id": thread_id} if thread_id else {}
-                    await asyncio.wait_for(bot.send_message(chat_id, chunk, **kwargs), remaining)
-                    ok = True
+                ok = await asyncio.wait_for(asyncio.create_task(post(chunk)), remaining)
             except Exception:
                 logger.warning("Room voice post via '%s' failed", channel, exc_info=True)
                 ok = False
@@ -11849,6 +11868,7 @@ class WebSocketGateway:
                 config_kwargs["default_tools"] = _raw_yaml_tools
             
             config = BotConfig(**config_kwargs)
+            _apply_outbound_resilience(config, ch_cfg)
 
             # Carry the inbound STT policy (Issue #2721) through the config's
             # metadata passthrough (BotConfig has no native ``stt`` field),
@@ -12166,6 +12186,10 @@ class WebSocketGateway:
         until an operator manually replayed it, unlike the inbound journal which
         is swept automatically on start.
 
+        The store also holds every reply from before its first send until the
+        platform took it, so the sweep finds the replies of a killed process.
+        Replies that are being sent right now are skipped.
+
         This sweep redelivers those parked replies through the adapter's own
         ``send_message`` (which keeps the platform's normal retry/backoff), with
         a visible "recovered — this reply may be a duplicate" marker so an
@@ -12198,28 +12222,33 @@ class WebSocketGateway:
             return
 
         from praisonai_bot.bots._chunk import _calculate_length
+        from praisonai_bot.bots._dlq import RECOVERED_NOTE
 
         capabilities = getattr(bot, "platform_capabilities", None)
         limit = getattr(capabilities, "max_message_length", 0)
         unit = getattr(capabilities, "length_unit", "codepoints")
-        marker = "\u267b\ufe0f Recovered after restart — this reply may be a duplicate.\n\n"
 
         async def _send(entry: Any) -> Any:
             text = entry.reply_text
-            if not text.startswith(marker):
-                labelled = marker + text
+            if not text.startswith(RECOVERED_NOTE):
+                labelled = RECOVERED_NOTE + text
                 if (
                     not isinstance(limit, int)
                     or limit <= 0
                     or _calculate_length(labelled, unit) <= limit
                 ):
                     text = labelled
-            return await send_message(
+            sent = await send_message(
                 entry.channel_id,
                 text,
                 reply_to=entry.reply_to or None,
                 thread_id=entry.thread_id or None,
             )
+            # Linear reports a failed send in the message instead of raising.
+            metadata = getattr(sent, "metadata", None)
+            if isinstance(metadata, dict) and "error" in metadata:
+                raise RuntimeError(metadata["error"] or "the adapter could not send it")
+            return sent
 
         try:
             redelivered = await dlq.redeliver(_send)
@@ -14007,6 +14036,7 @@ class WebSocketGateway:
             config_kwargs["default_tools"] = _raw_yaml_tools
         
         config = BotConfig(**config_kwargs)
+        _apply_outbound_resilience(config, ch_cfg)
 
         # Issue #2721: carry the inbound STT policy through metadata (same as
         # start_channels) so a hot-reloaded channel still transcribes voice.

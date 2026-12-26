@@ -283,3 +283,115 @@ class TestOutboundRedeliver:
             raise AssertionError("send must not run for an empty DLQ")
 
         assert await dlq.redeliver(send) == 0
+
+
+# ─── Rows of replies that are being sent ─────────────────────────────
+class TestOutboundRowInFlight:
+    """``begin_outbound`` stores a reply before its send; a replay must not send it twice."""
+
+    @staticmethod
+    async def _replay(dlq):
+        sent = []
+
+        async def send(entry):
+            sent.append(entry.reply_text)
+
+        await dlq.redeliver(send)
+        return sent
+
+    @pytest.mark.asyncio
+    async def test_replay_skips_a_row_until_it_is_released(self, tmp_path):
+        from praisonai_bot.bots._dlq import OutboundDLQ
+
+        first = OutboundDLQ(path=tmp_path / "outbound.sqlite")
+        second = OutboundDLQ(path=tmp_path / "outbound.sqlite")  # another bot, same file
+        row = await first.begin_outbound(platform="slack", channel_id="C1", reply_text="answer")
+        assert await self._replay(first) == await self._replay(second) == []
+        assert first.list()[0].attempts == 0
+
+        await first.release_outbound(row, "HTTP 503")
+        assert [e.error for e in first.list()] == ["HTTP 503"]
+        assert await self._replay(second) == ["answer"]
+        assert first.size() == 0
+
+    @pytest.mark.asyncio
+    async def test_replay_does_not_send_a_row_that_was_sent_meanwhile(self, tmp_path):
+        from praisonai_bot.bots._dlq import OutboundDLQ
+
+        dlq = OutboundDLQ(path=tmp_path / "outbound.sqlite")
+        await dlq.enqueue_outbound(platform="slack", channel_id="C1", reply_text="old", error="e")
+        row = await dlq.begin_outbound(platform="slack", channel_id="C1", reply_text="live")
+        sent = []
+
+        async def send(entry):
+            sent.append(entry.reply_text)
+            await dlq.finish_outbound(row)  # both rows are listed already
+
+        await dlq.redeliver(send)
+        assert sent == ["old"]
+        assert dlq.size() == 0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("owner", "age", "resent"), [
+        ("own", 0, True),      # left by a crash: a container starts with the same pid
+        ("dead", 0, True),
+        ("running", 0, False),
+        ("running", 601, True),  # the pid may belong to another program by now
+    ])
+    async def test_replay_of_a_row_with_an_owner(self, monkeypatch, tmp_path, owner, age, resent):
+        import os
+        import sqlite3
+
+        from praisonai_bot.bots._dlq import OutboundDLQ
+        from praisonai_bot.gateway import port_utils
+
+        pids = {"own": os.getpid(), "dead": os.getpid() + 1, "running": os.getpid() + 2}
+        monkeypatch.setattr(port_utils, "is_process_running", lambda pid: pid == pids["running"])
+        dlq = OutboundDLQ(path=tmp_path / "outbound.sqlite")
+        await dlq.enqueue_outbound(platform="slack", channel_id="C1", reply_text="answer", error="")
+        with sqlite3.connect(dlq.path) as conn:
+            conn.execute("UPDATE outbound_entries SET owner_pid = ?, ts = ts - ?", (pids[owner], age))
+
+        assert await self._replay(dlq) == (["answer"] if resent else [])
+        assert dlq.size() == (0 if resent else 1)
+
+    @pytest.mark.asyncio
+    async def test_cancel_before_the_row_id_is_known_releases_the_row(self, tmp_path):
+        import asyncio
+
+        from praisonai_bot.bots._dlq import OutboundDLQ
+
+        dlq = OutboundDLQ(path=tmp_path / "outbound.sqlite")
+        with dlq._lock:  # the insert waits
+            storing = asyncio.create_task(
+                dlq.begin_outbound(platform="slack", channel_id="C1", reply_text="answer"))
+            await asyncio.sleep(0)
+            storing.cancel()
+            await asyncio.sleep(0)
+        with pytest.raises(asyncio.CancelledError):
+            await storing
+        assert await self._replay(dlq) == ["answer"]
+
+    @pytest.mark.asyncio
+    async def test_old_database_file_opens(self, tmp_path):
+        import sqlite3
+
+        from praisonai_bot.bots._dlq import OutboundDLQ
+
+        path = tmp_path / "outbound.sqlite"
+        with sqlite3.connect(path) as conn:
+            conn.execute(
+                "CREATE TABLE outbound_entries (id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, "
+                "platform TEXT NOT NULL, channel_id TEXT NOT NULL, reply_text TEXT NOT NULL, "
+                "thread_id TEXT DEFAULT '', reply_to TEXT DEFAULT '', error TEXT DEFAULT '', "
+                "attempts INTEGER DEFAULT 0)")
+            conn.execute(
+                "INSERT INTO outbound_entries(ts, platform, channel_id, reply_text) "
+                "VALUES (strftime('%s', 'now'), 'slack', 'C1', 'old')")
+
+        dlq = OutboundDLQ(path=path)
+        OutboundDLQ(path=path)  # migrated only once
+        row = await dlq.begin_outbound(platform="slack", channel_id="C1", reply_text="new")
+        assert await self._replay(dlq) == ["old"]
+        await dlq.finish_outbound(row)
+        assert dlq.size() == 0

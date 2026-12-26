@@ -35,11 +35,15 @@ Public API:
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import os
 import sqlite3
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Generic, List, Optional, Type, TypeVar, Union
 
@@ -50,6 +54,19 @@ logger = logging.getLogger(__name__)
 # not to blow up disk on chronic LLM failures.
 _DEFAULT_TTL_SECONDS = 7 * 86400
 _DEFAULT_MAX_SIZE = 10_000
+
+# Starts a reply that is sent again after a restart.
+RECOVERED_NOTE = "\u267b\ufe0f Recovered after restart — this reply may be a duplicate.\n\n"
+
+# (file, row id) of the outbound rows this process is sending. Shared, because
+# two bots can open the same file.
+_sending: set[tuple[str, int]] = set()
+_sending_lock = threading.Lock()
+# A row of another running process counts as being sent for this long. After
+# that its pid may belong to an unrelated program.
+_OWNER_TRUST_SECONDS = 600
+# Own threads: the default pool can be full of agent turns that wait for a send.
+_store_threads = ThreadPoolExecutor(max_workers=4, thread_name_prefix="outbound-store")
 
 _EntryT = TypeVar("_EntryT")
 
@@ -353,17 +370,19 @@ class OutboundDLQEntry:
 
 
 class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
-    """SQLite-backed dead-letter queue for failed outbound bot messages.
+    """SQLite-backed store for outbound bot messages that are not delivered yet.
 
     When a bot fails to send a response after exhausting retries (due to
     platform errors, rate limits, etc.), this queue preserves the message
     for later replay. This ensures expensive LLM work is never wasted.
+    With ``begin_outbound()`` a message is also stored while it is being sent,
+    so it outlives a killed process.
 
     Args:
         path: SQLite file path. Created if missing; parent dirs created.
         max_size: Maximum entries kept; oldest evicted when exceeded.
-        ttl_seconds: Entries older than this are evicted on the next
-            ``enqueue_outbound()`` or ``evict_expired()`` call.
+        ttl_seconds: Entries older than this are evicted when the next one
+            is stored, or by ``evict_expired()``.
 
     Example::
 
@@ -410,8 +429,11 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
         platform: str, channel_id: str, reply_text: str, thread_id: str, reply_to: str,
     ) -> tuple[str, str, str, str]:
         # error/ts are intentionally excluded: the same obligation re-parks with
-        # a fresh error string and time on each failed redelivery attempt.
-        return (platform, channel_id, reply_text, f"{thread_id}\x00{reply_to}")
+        # a fresh error string and time on each failed redelivery attempt. So is
+        # the note that the gateway puts before a redelivered reply.
+        return (
+            platform, channel_id, reply_text.removeprefix(RECOVERED_NOTE), f"{thread_id}\x00{reply_to}",
+        )
 
     def _init_schema(self) -> None:
         with self._lock, self._connect() as conn:
@@ -426,11 +448,116 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
                     thread_id TEXT DEFAULT '',
                     reply_to TEXT DEFAULT '',
                     error TEXT DEFAULT '',
-                    attempts INTEGER DEFAULT 0
+                    attempts INTEGER DEFAULT 0,
+                    owner_pid INTEGER DEFAULT 0
                 )
                 """
             )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_outbound_ts ON outbound_entries(ts)")
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(outbound_entries)")}
+            if "owner_pid" not in cols:  # migrate databases that only held failed replies
+                try:
+                    conn.execute("ALTER TABLE outbound_entries ADD COLUMN owner_pid INTEGER DEFAULT 0")
+                except sqlite3.OperationalError as e:  # another process migrated first
+                    if "duplicate column" not in str(e).lower():
+                        raise
+
+    def _key(self, row_id: int) -> tuple[str, int]:
+        return (str(self.path.resolve()), row_id)
+
+    async def begin_outbound(
+        self,
+        *,
+        platform: str,
+        channel_id: str,
+        reply_text: str,
+        thread_id: str = "",
+        reply_to: str = "",
+    ) -> int:
+        """Store a reply before its first send. Returns its row id.
+
+        :meth:`replay` leaves the row alone while this process sends it. End
+        with :meth:`finish_outbound` or :meth:`release_outbound`; if the process
+        dies first, the next start sends the reply again.
+
+        Returns ``-1`` without a row for the nested send of a redelivery, whose
+        row :meth:`redeliver` already keeps (see :meth:`enqueue_outbound`).
+        """
+        if self._redelivering == self._park_signature(
+            platform, channel_id, reply_text, thread_id, reply_to
+        ):
+            return -1
+        insert = asyncio.get_running_loop().run_in_executor(_store_threads, partial(
+            self._enqueue_outbound_sync, platform=platform, channel_id=channel_id,
+            reply_text=reply_text, error="", thread_id=thread_id, reply_to=reply_to,
+            owner_pid=os.getpid(),
+        ))
+        try:
+            return await asyncio.shield(insert)
+        except asyncio.CancelledError:
+            # The caller never learns the row id, so nobody else can release it.
+            try:
+                row_id = await asyncio.shield(insert)
+                await self.release_outbound(row_id, "Cancelled before the send")
+            except Exception as e:  # noqa: BLE001 — the cancellation must go on
+                logger.warning("Could not release a reply cancelled before its send: %s", e)
+            raise
+
+    async def finish_outbound(self, row_id: int) -> None:
+        """Delete the row of a reply that was sent."""
+        # Shielded: a caller cancelled now must not leave a sent reply stored.
+        await asyncio.shield(asyncio.get_running_loop().run_in_executor(
+            _store_threads, self._finish_sync, row_id))
+
+    async def release_outbound(self, row_id: int, error: str) -> None:
+        """Keep the row of a reply that was not sent, with its error, for :meth:`replay`."""
+        await asyncio.shield(asyncio.get_running_loop().run_in_executor(
+            _store_threads, self._release_sync, row_id, error))
+
+    def _finish_sync(self, row_id: int) -> None:
+        # If the delete fails the key stays, so this process does not resend it.
+        self._delete(row_id)
+        _sending.discard(self._key(row_id))
+
+    def _release_sync(self, row_id: int, error: str) -> None:
+        try:
+            with self._lock, self._connect() as conn:
+                conn.execute(
+                    "UPDATE outbound_entries SET owner_pid = 0, error = ? WHERE id = ?",
+                    (error, row_id),
+                )
+        finally:
+            _sending.discard(self._key(row_id))
+
+    def _claim(self, row_id: int) -> bool:
+        """Reserve a row for a resend; ``False`` if it is being sent or gone."""
+        key = self._key(row_id)
+        with _sending_lock:
+            if key in _sending:
+                return False
+            _sending.add(key)
+        claimed = False
+        try:
+            # Read again: the row may have been sent since it was listed.
+            with self._lock, self._connect() as conn:
+                row = conn.execute(
+                    "SELECT ts, COALESCE(owner_pid, 0) FROM outbound_entries WHERE id = ?", (row_id,)
+                ).fetchone()
+            claimed = row is not None and not self._sent_by_another_process(*row)
+        finally:
+            if not claimed:
+                _sending.discard(key)
+        return claimed
+
+    @staticmethod
+    def _sent_by_another_process(ts: float, owner_pid: int) -> bool:
+        # Our own pid is a leftover here: containers reuse pids, and a row that
+        # this process is sending is in ``_sending``.
+        if owner_pid in (0, os.getpid()) or time.time() - ts >= _OWNER_TRUST_SECONDS:
+            return False
+        from ..gateway.port_utils import is_process_running
+
+        return is_process_running(owner_pid)
 
     async def enqueue_outbound(
         self,
@@ -457,7 +584,6 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
         ):
             return -1
         # Run synchronous SQLite operations in thread pool to avoid blocking
-        import asyncio
         return await asyncio.to_thread(
             self._enqueue_outbound_sync,
             platform=platform,
@@ -477,8 +603,10 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
         error: str,
         thread_id: str = "",
         reply_to: str = "",
+        owner_pid: int = 0,
     ) -> int:
         """Synchronous version of enqueue_outbound for thread pool execution."""
+        key = None
         with self._lock, self._connect() as conn:
             try:
                 conn.execute("BEGIN IMMEDIATE")
@@ -486,18 +614,22 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
                 cur = conn.execute(
                     """
                     INSERT INTO outbound_entries(ts, platform, channel_id, reply_text,
-                                                 thread_id, reply_to, error)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                                                 thread_id, reply_to, error, owner_pid)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         time.time(), platform, channel_id, reply_text,
-                        thread_id, reply_to, error,
+                        thread_id, reply_to, error, owner_pid,
                     ),
                 )
                 self._evict_overflow_locked(conn)
+                if owner_pid:  # before the commit, or a replay could take the row for a leftover
+                    key = self._key(int(cur.lastrowid))
+                    _sending.add(key)
                 conn.commit()
                 return int(cur.lastrowid)
             except Exception:
+                _sending.discard(key)  # before the rollback, which frees the row id
                 conn.rollback()
                 raise
 
@@ -511,14 +643,16 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
 
         Calls ``handler(entry)`` for each; if it returns ``True``,
         the entry is deleted. Otherwise increments ``attempts`` for retry.
+        Entries that are being sent right now are skipped.
 
         Returns the number of successfully replayed (deleted) entries.
         """
-        import asyncio
         entries = self._list_oldest_first(limit)
         success_count = 0
 
         for entry in entries:
+            if not self._claim(entry.id):
+                continue
             try:
                 success = await handler(entry)
                 if success:
@@ -529,6 +663,8 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
             except Exception as e:
                 logger.warning(f"Replay handler error for entry {entry.id}: {e}")
                 self._increment_attempts(entry.id)
+            finally:
+                _sending.discard(self._key(entry.id))
 
         return success_count
 
