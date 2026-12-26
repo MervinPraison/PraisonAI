@@ -33,6 +33,7 @@ import {
   type TeamCompletionChecker,
   type TeamContextInput,
   type TeamExecutionInput,
+  type TeamExecutionSettings,
   type TeamHooksInput,
   type TeamTaskCompleteHook,
   type TeamTaskRef,
@@ -43,6 +44,7 @@ import { createTeamMemory, type TeamMemory, type TeamMemoryInput, type TeamMemor
 import type { ManagerTaskView } from './team-manager';
 import { coordinatorModel } from './team-model';
 import type { AgentModelInput } from './features/model-input';
+import type { TeamBudget } from './features/team-budget';
 import { setHidden } from '../utils/hidden';
 import { TeamState } from './team-state';
 import {
@@ -184,7 +186,8 @@ export interface AgentTeamConfig {
   /**
    * Python parity: execution (Optional[Any]). Iteration and retry limits, as a
    * preset ("fast" | "balanced" | "thorough" | "unlimited"), an object
-   * (`{ maxIter, maxRetries }`) or `[preset, overrides]`.
+   * (`{ maxIter, maxRetries }`) or `[preset, overrides]`. `maxBudget`, in USD,
+   * stops the whole team at a cost (see {@link TeamExecutionSettings.maxBudget}).
    */
   execution?: TeamExecutionInput;
   /**
@@ -440,6 +443,8 @@ export class AgentTeam extends TeamState {
   private runVariables: Record<string, unknown> = {};
   /** Set when a handler returned `stopWorkflow`: the run ends after that task. */
   private stopRequested = false;
+  /** `execution` as resolved, when it limits what a run may cost. */
+  private readonly _limited?: TeamExecutionSettings;
   /** The task whose rejected answer ended the run; only tasks that depend on it are still looked at. */
   private failedStop?: TeamTask;
   /** True once a run has finished, so the next one starts its Tasks afresh. */
@@ -523,6 +528,7 @@ export class AgentTeam extends TeamState {
     const execution = resolveTeamExecution(config.execution);
     this.maxIter = execution.maxIter;
     this.maxRetries = execution.maxRetries;
+    if (execution.maxBudget) this._limited = execution;
 
     // hooks -> the three team lifecycle callbacks.
     const hooks = resolveTeamHooks(config.hooks);
@@ -1588,7 +1594,10 @@ export class AgentTeam extends TeamState {
     if (content && typeof content !== 'string') content = JSON.stringify(content);
     if (this._active > 0 || tasksInUse(this.givenTasks)) return this.forOverlappingRun().runOnce(content, options, emit);
     const link = options.signal && linkAbortSignal(options.signal);
-    const run: TeamRun<TeamTask> = { tasks: this.tasks, signal: link?.signal, emit };
+    const run: TeamRun<TeamTask> = {
+      tasks: this.tasks, signal: link?.signal, emit,
+      ...(this._limited && { usage: { tokensIn: 0, tokensOut: 0, cost: 0, llmCalls: 0 } }),
+    };
     this._run = run;
     try {
       const running = traced('workflow', this.name ?? 'AgentTeam', () => ({
@@ -1610,6 +1619,7 @@ export class AgentTeam extends TeamState {
     const release = holdTasks(this.givenTasks);
     this._active++;
     let planned = false;
+    let budget: TeamBudget | undefined;
 
     try {
       // Fresh run: clear stale status/results so a reused team does not skip
@@ -1630,12 +1640,18 @@ export class AgentTeam extends TeamState {
       if (!this._linked) this.taskList.link(this.tasks);
       throwIfCancelled(this._run.signal);
 
+      const { usage } = this._run;
+      if (this._limited && usage) {
+        budget = await (await import('./features/team-budget')).openTeamBudget(this.name ?? 'AgentTeam', this._limited, usage);
+      }
+      const work = <T>(run: () => Promise<T>): Promise<T> => (budget ? budget.spend(run) : run());
+
       await Logger.debug('Starting AgentTeam execution...');
       await Logger.debug('Process mode:', this.process);
       await Logger.debug('Tasks:', this.tasks.map((t) => t.prompt));
 
       if (this.planningSettings.enabled) {
-        const outcome = await this.applyPlanning(content);
+        const outcome = await work(() => this.applyPlanning(content));
         planned = outcome === 'planned';
         if (outcome === 'aborted') {
           this._run.tasks = [];
@@ -1649,18 +1665,18 @@ export class AgentTeam extends TeamState {
 
       if (planned) {
         // The steps of a plan build on each other, whatever the process (as in Python).
-        results = await this.executeSequential(content);
+        results = await work(() => this.executeSequential(content));
       } else if (this.process === 'parallel') {
-        results = await this.executeParallel(content);
+        results = await work(() => this.executeParallel(content));
       } else if (this.process === 'hierarchical') {
-        results = await this.executeHierarchical(content);
+        results = await work(() => this.executeHierarchical(content));
       } else if (this.process === 'workflow' && declaresRouting(this.tasks)) {
         // `workflow` follows the graph only when the tasks actually declare one;
         // a workflow team whose tasks name no edges runs in order, as before.
-        results = await this.executeWorkflow(content);
+        results = await work(() => this.executeWorkflow(content));
       } else {
         // sequential (default), and workflow over a list with no edges
-        results = await this.executeSequential(content);
+        results = await work(() => this.executeSequential(content));
       }
 
       if (printResults) {
@@ -1672,6 +1688,7 @@ export class AgentTeam extends TeamState {
         }
       }
     } finally {
+      budget?.close();
       if (planned) recordPlanProgress(this.currentPlan!, this.todoList, this.tasks);
       // Planning replaces the tasks for one run only; restore the configured
       // tasks so the next run re-plans from the originals (Python parity:

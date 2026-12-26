@@ -25,6 +25,8 @@
  * ```
  */
 
+import { ignoreResult } from '../utils/callback';
+import { Logger } from '../utils/logger';
 import { randomUUID } from '../utils/uuid';
 import { chatInScope, effectiveWorkers, forkContext, isTeamTask, mergeForks, runPool, valueOf } from './loop-scope';
 import type { WorkflowContext } from './index';
@@ -236,13 +238,13 @@ export class Loop<TStep = any, TItem = any, TOutput = string> {
         const stopped = (): boolean => errors.length > 0 && !this.config.continueOnError;
 
         const runItem = async (i: number, scope: WorkflowContext): Promise<void> => {
-            this.config.onIteration(items[i], i, total);
+            notAwaited('onIteration', this.config.onIteration(items[i], i, total));
             try {
                 outputs.set(i, await this.executeStep(items[i], i, scope));
             } catch (error) {
                 const err = error instanceof Error ? error : new Error(String(error));
                 errors.push({ index: i, error: err });
-                this.config.onError(err, items[i]);
+                notAwaited('onError', this.config.onError(err, items[i]));
             }
         };
 
@@ -265,6 +267,11 @@ export class Loop<TStep = any, TItem = any, TOutput = string> {
             success: errors.length === 0,
         };
     }
+}
+
+/** What a callback of a loop or repeat returned. Nobody waits for it, so an async one that fails is told to the user here. */
+export function notAwaited(name: string, result: unknown): void {
+    ignoreResult(result, (error) => void Logger.warnAlways(`${name} of a loop or repeat failed:`, error));
 }
 
 /** The context of a `loop()` or `repeat()` that runs outside a flow. */

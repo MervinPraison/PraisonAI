@@ -5,9 +5,9 @@
 import { randomUUID } from '../utils/uuid';
 import { timerDelay } from '../utils/timers';
 import { ranOutOfTime } from '../agent/features/turn-end';
-import { Loop, type LoopConfig } from './loop';
+import { Loop, notAwaited, type LoopConfig } from './loop';
 import {
-  agentOfStep, chatInScope, effectiveWorkers, forkContext, isTeamTask, keepResult, mergeForks, mergeIncluded, noteRetry, noteStepAgent, noteWrite,
+  agentOfStep, chatInScope, effectiveWorkers, forkContext, isTeamTask, keepResult, mergeForks, mergeIncluded, noteContents, noteRetry, noteStepAgent, noteWrite,
   runPool, setWatch, shareFork, sharedAgents, valueOf, watchOf, watchedStep, withStepSignal,
 } from './loop-scope';
 import { throwIfCancelled, untilAborted } from '../agent/cancelled';
@@ -20,6 +20,7 @@ import { expectAbort } from '../utils/log-once';
 import type { FlowCheckpoint } from './flow-checkpoint';
 import type { FlowEvent, FlowHistoryEntry, FlowHooks, FlowResult } from './flow-run';
 import type { WorkflowGraph } from './flow-graph';
+import type { CachedRun, CacheScope, StepCacheProtocol } from './step-cache';
 import { agentStepPrompt, flowCondition, inputPrompt, textOf, withChoice, withItem } from './step-prompt';
 import { Repeat, type RepeatConfig } from './repeat';
 import { tracedStep } from './step-trace';
@@ -51,6 +52,7 @@ export {
 
 export type { FlowEvent, FlowEventSource, FlowHistoryEntry, FlowResult } from './flow-run';
 export type { WorkflowGraph, WorkflowGraphEdge, WorkflowGraphNode } from './flow-graph';
+export type { StepCacheEntry, StepCacheProtocol } from './step-cache';
 
 export type StepStatus = 'pending' | 'running' | 'completed' | 'failed' | 'skipped';
 
@@ -65,6 +67,8 @@ export interface StepResult<T = any> {
   duration: number;
   startedAt: number;
   completedAt?: number;
+  /** The step did not run: its output came from the `cache` of the flow. */
+  cached?: true;
 }
 
 export interface WorkflowContext {
@@ -288,7 +292,8 @@ export class Task<TInput = any, TOutput = any> {
     return this.routingConfig.skipTo ? [this.routingConfig.skipTo] : null;
   }
 
-  async run(input: TInput, context: WorkflowContext): Promise<StepResult<TOutput>> {
+  /** @param execute - @internal What to run in place of `execute`. */
+  async run(input: TInput, context: WorkflowContext, execute?: StepFunction<TInput, TOutput>): Promise<StepResult<TOutput>> {
     const startedAt = Date.now();
 
     // Check condition
@@ -316,7 +321,7 @@ export class Task<TInput = any, TOutput = any> {
     while (attempts <= maxAttempts) {
       attempts++;
       try {
-        const output = await this.executeWithTimeout(actualInput, context);
+        const output = await this.executeWithTimeout(actualInput, context, execute);
 
         // Quality check if configured
         if (this.executionConfig?.qualityCheck) {
@@ -380,9 +385,11 @@ export class Task<TInput = any, TOutput = any> {
     };
   }
 
-  private async executeWithTimeout(input: TInput, context: WorkflowContext): Promise<TOutput> {
+  private async executeWithTimeout(
+    input: TInput, context: WorkflowContext, execute: StepFunction<TInput, TOutput> = (given, scope) => this.execute(given, scope),
+  ): Promise<TOutput> {
     if (!this.timeout) {
-      return this.execute(input, context);
+      return execute(input, context);
     }
 
     const link = linkAbortSignal(context.signal);
@@ -394,7 +401,7 @@ export class Task<TInput = any, TOutput = any> {
       return error;
     };
     try {
-      return await withinTime(Promise.resolve(this.execute(input, withStepSignal(context, link.signal))), this.timeout, late);
+      return await withinTime(Promise.resolve(execute(input, withStepSignal(context, link.signal))), this.timeout, late);
     } finally {
       link.unlink();
     }
@@ -468,6 +475,31 @@ export interface AgentFlowConfig {
   hooks?: WorkflowHooksConfig;
   /** Keep a record of every step of the last run for `getHistory()` (Python: `history`). */
   history?: boolean;
+  /**
+   * Keep what each step returned, so that a later run does not pay again for the steps
+   * whose input is the same: mend what stopped the flow and call `run()` again. `true`
+   * keeps it in memory, for this flow. For more than 128 steps, or several flows, give
+   * `new InMemoryStepCache(size)`; to go on after a crash or a new start of the program,
+   * `new FileStepCache('run.json')`; for a cache of your own, an object with `get()` and
+   * `set()` (Python: `cache`). Default: off.
+   *
+   * A step is the same when its place in the flow, its name and what it does are the same
+   * (the text of a function; the role, goal, instructions, model, tool names, `sessionId`
+   * and `memory.userId` of an agent; the task), and so are its input, the input of the flow, the variables, the
+   * outputs of the steps before it and what its agent was told before. The flow itself is
+   * known by its `name`. Then its output, the variables it wrote and its turn in the
+   * conversation of its agent are put back. **What else it did is not done again**: an
+   * e-mail that a tool sent is not sent a second time. A `condition` is asked every time.
+   * Only steps that completed are kept, and only results that JSON can hold. A step that
+   * changes a list or object which other branches use too is not kept: let each branch
+   * return what it adds.
+   *
+   * What a function reads from outside is not seen: two functions with the same name, text
+   * and place but another captured value, or a changed agent that a function calls, count
+   * as the same step. Give the step or the flow another name, or clear the cache. What the
+   * answer depends on belongs into `variables`: for a flow that serves several people, who asks.
+   */
+  cache?: boolean | StepCacheProtocol;
 }
 
 /** What {@link AgentFlow} keeps of a run while it works. */
@@ -502,7 +534,12 @@ interface RunState {
   visitedIncludes: Set<unknown>;
   /** Position of the step at work among the flow's own steps. */
   position: number;
+  /** What the `cache` of the flow has for this run. */
+  cached?: Promise<CachedRun>;
 }
+
+/** What an included flow uses of the cache around it, by the include chain it is given. */
+const cachesAround = new WeakMap<Set<unknown>, CacheScope>();
 
 /**
  * AgentFlow - Sequential pipeline execution (renamed from Workflow for Python parity)
@@ -547,6 +584,9 @@ export class AgentFlow<TInput = any, TOutput = any> {
   private readonly hooks?: WorkflowHooksConfig;
   private readonly keepsHistory: boolean = false;
   private lastHistory: FlowHistoryEntry[] = [];
+  private cache?: boolean | StepCacheProtocol;
+  /** What the user was told about the cache. */
+  private readonly cacheWarnings = new Set<string>();
   private steps: FlowStep[] = [];
 
   constructor(nameOrConfig: string | AgentFlowConfig = 'AgentFlow') {
@@ -562,6 +602,7 @@ export class AgentFlow<TInput = any, TOutput = any> {
       this.defaultInput = nameOrConfig.defaultInput;
       this.hooks = nameOrConfig.hooks;
       this.keepsHistory = nameOrConfig.history ?? false;
+      this.cache = checkedCache(nameOrConfig.cache);
       for (const step of nameOrConfig.steps ?? []) {
         this.addStep(step);
       }
@@ -658,12 +699,12 @@ export class AgentFlow<TInput = any, TOutput = any> {
 
     const step = new Task({
       name: stepName,
-      execute: async (input: any, context: WorkflowContext) => {
+      execute: noteContents(async (input: any, context: WorkflowContext) => {
         // Build prompt from task and previous step output
         const prompt = task ? agentStepPrompt(task, input, context) : textOf(input);
 
         return chatInScope(agentInstance, prompt, context);
-      }
+      }, { task }),
     });
     noteStepAgent(step, agentInstance);
     return this.addStep(step);
@@ -965,8 +1006,10 @@ export class AgentFlow<TInput = any, TOutput = any> {
     let checked: { value: unknown } | undefined;
     const task = this.normalizeLeaf(step, index, (value) => { checked = { value }; });
     const place = { index: state.position, total: this.steps.length, input };
+    const loading = this.cachedRun(state);
+    const cached = loading && await loading;
     const result = await watchedStep(context, place, task.name, agentOfStep(step), async () => {
-      const ended = await task.run(input, context);
+      const ended = await (cached ? cached.run(step, task, input, context, (value) => { checked = { value }; }) : task.run(input, context));
       if (ended.status === 'completed') Object.assign(ended, checked);
       return isTeamTask(step) ? answerOf(step, ended) : ended;
     });
@@ -991,6 +1034,16 @@ export class AgentFlow<TInput = any, TOutput = any> {
     }
 
     return { output: result.output, results: [result], stop: false, passthrough: false };
+  }
+
+  /** The cache of this run: that of the flow, else that of the flow that includes it. */
+  private cachedRun(state: RunState): Promise<CachedRun> | undefined {
+    const around = this.cache ? undefined : cachesAround.get(state.visitedIncludes);
+    if (!this.cache && !around) return undefined;
+    return (state.cached ??= import('./step-cache').then(({ CachedRun, InMemoryStepCache }) => {
+      if (this.cache === true) this.cache = new InMemoryStepCache();
+      return new CachedRun(this.name, this.steps, this.cacheWarnings, around ?? { store: this.cache as StepCacheProtocol });
+    }));
   }
 
   private normalizeLeaf(step: FlowStep, index: number, onValue: (value: unknown) => void): Task {
@@ -1183,7 +1236,7 @@ export class AgentFlow<TInput = any, TOutput = any> {
 
     const runIteration = async (i: number, scope: WorkflowContext): Promise<void> => {
       const item = items[i];
-      loopStep.config.onIteration(item, i, total);
+      notAwaited('onIteration', loopStep.config.onIteration(item, i, total));
       scope.metadata[varName] = item;
       scope.metadata['loopIndex'] = i;
       scope.metadata['loop_index'] = i;
@@ -1191,7 +1244,7 @@ export class AgentFlow<TInput = any, TOutput = any> {
       outcomes[i] = outcome;
       if (outcome.error !== undefined) {
         if (firstError === undefined) firstError = outcome.error;
-        loopStep.config.onError(outcome.error instanceof Error ? outcome.error : new Error(String(outcome.error)), item);
+        notAwaited('onError', loopStep.config.onError(outcome.error instanceof Error ? outcome.error : new Error(String(outcome.error)), item));
       }
       if (outcome.stop) stop = true;
     };
@@ -1270,7 +1323,7 @@ export class AgentFlow<TInput = any, TOutput = any> {
       const text = textOf(current);
       allResults.push(text);
       context.metadata['repeat_iterations'] = i + 1;
-      repeatStep.config.onIteration(text, i);
+      notAwaited('onIteration', repeatStep.config.onIteration(text, i));
 
       const shouldStop = await repeatStep.config.until({
         lastResult: text,
@@ -1330,6 +1383,8 @@ export class AgentFlow<TInput = any, TOutput = any> {
       signal: context.signal,
     };
     shareFork(context, nestedOptions);
+    const cached = this.cachedRun(state);
+    if (cached) cachesAround.set(includeChain, (await cached).inside(includeStep));
     const nested = await workflow.run(recipeInput ?? '', nestedOptions);
 
     // Merge nested variables back into the parent (Python: {**all_variables, **result.variables}).
@@ -1355,6 +1410,14 @@ const MAX_JUMPS = 1000;
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function checkedCache(cache: unknown): boolean | StepCacheProtocol {
+  const { get, set } = (cache ?? {}) as Partial<StepCacheProtocol>;
+  if (cache && cache !== true && (typeof get !== 'function' || typeof set !== 'function')) {
+    throw new TypeError('cache must be true, or an object with get() and set().');
+  }
+  return (cache ?? false) as boolean | StepCacheProtocol;
 }
 
 const toError = (error: unknown): Error => (error instanceof Error ? error : new Error(String(error)));
