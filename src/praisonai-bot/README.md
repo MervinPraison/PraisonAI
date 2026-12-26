@@ -51,6 +51,12 @@ Retry with the same event ID to check the receipt:
   unreadable, even a retry without a grouping key may need to wait: the
   gateway cannot tell whether that event was already accepted.
 
+A repeat of an event without a group returns **200** with `ok: true` and
+`deduplicated: true` in every state, so read `state` for the outcome of the
+first request: `executing`, `completed` or `uncertain`. The gateway remembers
+the latest 1,000 requests in memory. After a restart or a change of
+`hooks_idempotency`, a repeat has no `state`.
+
 Include only needed fields in templates. SQLite retains the rendered message
 and session key until execution starts. The default limits are 64 MiB of
 pending and executing input, 10,000 groups and 10,000 event receipts. Each
@@ -146,8 +152,10 @@ usual `speaker: text` format.
 ### Run a schedule with conversation context and no notification
 
 In `gateway.yaml`, name the conversation on the job itself and omit
-`deliver` to keep the run silent. The agent must already be configured for
-that session or support selecting it at call time.
+`deliver` to keep the run silent. An agent configured for another session, or
+for none, runs the job on a copy bound to the named session. An agent that
+cannot be copied, for example one with its own `backend` or a `RouterAgent`,
+must already be configured for that session; otherwise the job fails.
 
 ```yaml
 schedules:

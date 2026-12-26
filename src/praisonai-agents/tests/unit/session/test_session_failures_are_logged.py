@@ -43,6 +43,7 @@ class _RollbackFailsConnection:
 
 
 def test_failed_rollback_after_failed_append_is_logged(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))  # the lost message is salvaged there
     store = SqliteTranscriptStore(session_dir=str(tmp_path), db_path=":memory:")
     real = store._connect()
     monkeypatch.setattr(store, "_connect", lambda: _RollbackFailsConnection(real))
