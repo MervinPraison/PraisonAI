@@ -77,7 +77,10 @@ export async function runSocket(
     const silent = setTimeout(() => own.end(), FIRST_MESSAGE_MS);
     if (signal.aborted) return stop();
     signal.addEventListener('abort', stop);
-    socket.onerror = () => undefined; // A close event always follows.
+    // No close event follows when the connection could not be opened, at least up to Node 22.20.
+    socket.onerror = () => {
+      if (socket.readyState !== 1) finish(1006);
+    };
     socket.onclose = (event: { code?: number }) => finish(event?.code ?? 1006);
     socket.onmessage = (event: { data: unknown }) => {
       clearTimeout(silent);
