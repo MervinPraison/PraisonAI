@@ -1654,6 +1654,8 @@ class AgentsGenerator:
             from praisonaiagents.utils.text_file import open_text
             with open_text(self.agent_file) as f:
                 config = _yaml_safe_load(f)
+        from praisonaiagents.config.trust import check_file_model_addresses
+        check_file_model_addresses(config)  # here for every framework adapter
 
         # Pass the per-run strictness so YAML normalization and the downstream
         # ConfigValidator agree within one run (multi-tenant isolation). See

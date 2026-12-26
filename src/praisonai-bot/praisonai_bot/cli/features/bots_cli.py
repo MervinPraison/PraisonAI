@@ -1226,6 +1226,7 @@ class BotHandler:
     def _read_agent_file(file_path: str) -> Dict[str, Any]:
         """Return the settings of the first agent in ``file_path``, or exit with a message."""
         from ...bots._config_compose import load_composed_yaml
+        from praisonaiagents.config.trust import check_file_model_addresses
 
         if not os.path.exists(file_path):
             _fail(f"Error: Agent file not found: {file_path}")
@@ -1233,6 +1234,10 @@ class BotHandler:
             config = load_composed_yaml(file_path)
         except Exception as e:
             _fail(f"Error: Could not read agent file {file_path}: {' '.join(str(e).split())}")
+        try:
+            check_file_model_addresses(config)
+        except ValueError as e:
+            _fail(f"Error: {file_path}: {e}")
         nested = isinstance(config, dict) and "agents" in config
         agent = config["agents"] if nested else config
         if nested and isinstance(agent, dict):
