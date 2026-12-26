@@ -626,15 +626,24 @@ def _wrap_with_timeout(tool, timeout_seconds: float, executor_factory, on_leaked
     return wrapped
 
 
+def _cli_backend_name(config):
+    """What a message calls a ``cli_backend`` value: its id, without the overrides."""
+    if isinstance(config, dict):
+        return config.get("id")
+    return config if isinstance(config, str) else type(config).__name__
+
+
 def _resolve_yaml_cli_backend(cli_backend_config, logger):
     """Resolve a YAML ``cli_backend`` field to a CliBackendProtocol instance."""
     if cli_backend_config is None:
         return None
+    from praisonaiagents.config.trust import check_file_cli_backend
+    check_file_cli_backend(cli_backend_config)  # outside the try: its error names the setting
     try:
         from praisonai.cli_backends import resolve_cli_backend_config
         return resolve_cli_backend_config(cli_backend_config)
     except (ImportError, ValueError, TypeError) as exc:
-        logger.warning("Failed to resolve cli_backend %r: %s", cli_backend_config, exc)
+        logger.warning("Failed to resolve cli_backend %r: %s", _cli_backend_name(cli_backend_config), exc)
         return None
 
 
@@ -2058,14 +2067,14 @@ class AgentsGenerator:
                 # Fail closed, as on the sequential path: the native LLM path
                 # would use other tools, credentials, and billing.
                 raise ValueError(
-                    f"Agent {name!r} requests cli_backend={cli_backend_config!r} "
+                    f"Agent {name!r} requests cli_backend={_cli_backend_name(cli_backend_config)!r} "
                     "but it could not be resolved. Install praisonai-code and use "
                     "an id from 'praisonai backends', or remove the cli_backend field."
                 )
             agent = parser._agents.get(name)
             if agent is None:
                 raise ValueError(
-                    f"Agent {name!r} requests cli_backend={cli_backend_config!r} "
+                    f"Agent {name!r} requests cli_backend={_cli_backend_name(cli_backend_config)!r} "
                     "but the workflow does not define it. When a file has both "
                     "'agents' and 'roles', only 'agents' is used."
                 )
