@@ -685,8 +685,9 @@ class ApprovalRegistry:
             return  # answered after the agent was closed
         if decision.approved is True and _answered_all_uses(backend, decision, tool_name, agent_name):
             with self._scope_lock:
-                self._session_scoped_targets.add(
-                    (scope_id if scope_id is not None else agent_name, f"{tool_name}:*"))
+                if not self._handoff_released(scope_id):  # closed since the check above
+                    self._session_scoped_targets.add(
+                        (scope_id if scope_id is not None else agent_name, f"{tool_name}:*"))
 
         scope = getattr(decision, "scope", "once")
         if scope not in ("session", "always"):
@@ -708,7 +709,8 @@ class ApprovalRegistry:
         try:
             target = _session_target(tool_name, arguments)
             with self._scope_lock:
-                self._session_scoped_targets.add((session_key, target))
+                if not self._handoff_released(scope_id):
+                    self._session_scoped_targets.add((session_key, target))
         except Exception as e:  # noqa: BLE001 — best-effort, in-memory only
             logger.debug(
                 "Could not record %s approval for tool '%s': %s", scope, tool_name, e,
