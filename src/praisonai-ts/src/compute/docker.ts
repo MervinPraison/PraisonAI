@@ -14,28 +14,34 @@ import {
   ComputeProvider,
   ExecResult,
   prepareInstance,
-  shellQuote,
   stoppedByTimeout,
   withTimeout,
 } from './types';
-import { LocalCompute } from './local';
 import { nodeBuiltin } from '../utils/node-builtin';
 
 const DEFAULT_IMAGE = 'python:3.11-slim';
 
+const envFlags = (config: ComputeConfig): string[] =>
+  Object.entries(config.env ?? {}).flatMap(([key, value]) => ['-e', `${key}=${value}`]);
+
 export class DockerCompute implements ComputeProvider {
   readonly name = 'docker';
   readonly needs = 'the docker command and a running Docker daemon';
-  private host = new LocalCompute();
-  private hostInstance: string | null = null;
   private containers = new Map<string, ComputeInstance>();
   private exitHook = false;
 
-  private async runOnHost(command: string, timeoutSeconds = 60): Promise<ExecResult> {
-    if (!this.hostInstance) {
-      this.hostInstance = (await this.host.provision()).id;
+  /** Without a shell, so that every argument arrives as it is: the shell of Windows keeps single quotes. */
+  private async runOnHost(args: string[], timeoutSeconds = 60): Promise<ExecResult> {
+    const { runProcess } = await import('../tools/local/run-process');
+    const started = Date.now();
+    try {
+      const { stdout, stderr, exitCode, stopped } = await runProcess('docker', args, {
+        fullEnv: process.env, timeoutMs: timeoutSeconds * 1000, maxOutput: 10 * 1024 * 1024,
+      });
+      return { stdout, stderr, exitCode: stopped ? null : exitCode, timedOut: !!stopped, durationMs: Date.now() - started };
+    } catch (error) {
+      return { stdout: '', stderr: (error as Error).message, exitCode: null, timedOut: false, durationMs: Date.now() - started };
     }
-    return this.host.execute(this.hostInstance, command, { timeoutSeconds });
   }
 
   async isAvailable(): Promise<boolean> {
@@ -43,7 +49,7 @@ export class DockerCompute implements ComputeProvider {
       // `docker info` rather than `docker --version`: the CLI can be installed
       // while the daemon is down, and a provider that reports available and
       // then fails on provision is worse than one that says no.
-      const result = await this.runOnHost('docker info --format "{{.ServerVersion}}"', 15);
+      const result = await this.runOnHost(['info', '--format', '{{.ServerVersion}}'], 15);
       return result.exitCode === 0;
     } catch {
       return false;
@@ -53,21 +59,14 @@ export class DockerCompute implements ComputeProvider {
   async provision(config: ComputeConfig = {}): Promise<ComputeInstance> {
     const image = config.image ?? DEFAULT_IMAGE;
     const workdir = config.workdir ?? '/workspace';
-    const envFlags = Object.entries(config.env ?? {})
-      .map(([key, value]) => `-e ${shellQuote(`${key}=${value}`)}`)
-      .join(' ');
-
     const limits = [
-      config.cpu ? `--cpus ${Number(config.cpu)}` : '',
-      config.memoryMb ? `--memory ${Number(config.memoryMb)}m` : '',
-      config.networking?.type === 'none' ? '--network none' : '',
-      config.options?.pidsLimit ? `--pids-limit ${Number(config.options.pidsLimit)}` : '',
-    ].filter(Boolean).join(' ');
-
-    const command =
-      `docker run -d --rm -w ${shellQuote(workdir)} ${limits} ${envFlags} ` +
-      `${shellQuote(image)} sh -c 'sleep infinity'`;
-    const result = await this.runOnHost(command, 300);
+      ...(config.cpu ? ['--cpus', `${Number(config.cpu)}`] : []),
+      ...(config.memoryMb ? ['--memory', `${Number(config.memoryMb)}m`] : []),
+      ...(config.networking?.type === 'none' ? ['--network', 'none'] : []),
+      ...(config.options?.pidsLimit ? ['--pids-limit', `${Number(config.options.pidsLimit)}`] : []),
+    ];
+    const args = ['run', '-d', '--rm', '-w', workdir, ...limits, ...envFlags(config), image, 'sh', '-c', 'sleep infinity'];
+    const result = await this.runOnHost(args, 300);
 
     if (result.exitCode !== 0 || !result.stdout.trim()) {
       throw new ComputeError(
@@ -114,17 +113,12 @@ export class DockerCompute implements ComputeProvider {
       );
     }
     const workdir = config.workdir ?? (instance.metadata?.workdir as string) ?? '/workspace';
-    const envFlags = Object.entries(config.env ?? {})
-      .map(([key, value]) => `-e ${shellQuote(`${key}=${value}`)}`)
-      .join(' ');
     const timeoutSeconds = config.timeoutSeconds ?? 60;
     // Enforce the timeout INSIDE the container, not just on the host-side
     // `docker exec` client: killing the client would leave the command running.
     // The host client gets a margin so the in-container timeout fires first.
-    const wrapped =
-      `docker exec -w ${shellQuote(workdir)} ${envFlags} ${shellQuote(instanceId)} ` +
-      `sh -c ${shellQuote(withTimeout(command, timeoutSeconds))}`;
-    const result = await this.runOnHost(wrapped, timeoutSeconds + 10);
+    const args = ['exec', '-w', workdir, ...envFlags(config), instanceId, 'sh', '-c', withTimeout(command, timeoutSeconds)];
+    const result = await this.runOnHost(args, timeoutSeconds + 10);
     if (!result.timedOut && stoppedByTimeout(result.exitCode, result.durationMs, timeoutSeconds)) {
       return { ...result, exitCode: null, timedOut: true };
     }
@@ -138,7 +132,7 @@ export class DockerCompute implements ComputeProvider {
     // container as stopped when it may still be running would leak the resource
     // and hand the caller wrong lifecycle state, so a failed removal marks the
     // instance errored and throws rather than resolving as success.
-    const result = await this.runOnHost(`docker rm -f ${shellQuote(instanceId)}`, 60);
+    const result = await this.runOnHost(['rm', '-f', instanceId], 60);
     if (result.exitCode !== 0) {
       // A failed removal that reports success leaves the container -- and its
       // processes -- running while `getStatus` claims 'stopped'. Mark the error

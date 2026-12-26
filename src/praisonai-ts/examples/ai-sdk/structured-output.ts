@@ -4,7 +4,7 @@
  * Demonstrates generating structured JSON output using schemas.
  * 
  * Usage:
- *   npm install ai @ai-sdk/openai        (Node 18 and 20: ai@6 @ai-sdk/openai@3)
+ *   npm install ai @ai-sdk/openai        # Node 18 and 20: ai@6 @ai-sdk/openai@3
  *   npx tsx examples/ai-sdk/structured-output.ts
  * 
  * Required environment variables:
