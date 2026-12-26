@@ -493,6 +493,20 @@ describe('an agent of another agent', () => {
     expect((await journal.events(top.lastDurableRunId!)).filter(({ kind }) => kind === 'approval')).toEqual([]);
   });
 
+  it('goes on when a hook changes the prompt each time, which a handoff passes on', async () => {
+    let time = 0;
+    const hooks = { pre_user_prompt: async (context: any) => ({ ...context, prompt: `${context.prompt} (at ${++time})` }) };
+    const hand = (from: Agent) => ({ tools: [], handoffs: [new Handoff({ agent: from })], hooks });
+    const child = payer([call('p1', 'pay', { n: 7 })]);
+    const first = await suspended(boss([call('b1', 'transfer_to_payer')], child, hand(child)).start('Go'));
+    const next = payer(['Paid.']);
+    const agent = boss(['All done.'], next, hand(next));
+    await agent.resolveApproval(first.runId, first.pendingApprovals[0].id, { approved: true });
+    await agent.start('Go', { resumeRunId: first.runId });
+    expect(toolTexts(agent)).toEqual(['Paid.']);
+    expect(paid).toEqual([{ n: 7 }]);
+  });
+
   it.each([
     ['cannot wait itself', { onApproval: undefined }], ['keeps no journal', { onApproval: undefined, durable: false }],
   ])('tells the model of an agent that %s, and the tool does not run', async (_, more) => {
