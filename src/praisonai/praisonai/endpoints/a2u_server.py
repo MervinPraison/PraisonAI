@@ -510,10 +510,11 @@ def create_a2u_routes(app: Any, event_bus: Optional[A2UEventBus] = None) -> None
             body = {}
         
         stream_name = body.get("stream", "events") if isinstance(body, dict) else None
-        filters = isinstance(stream_name, str) and (body.get("filters") or [])
-        if not isinstance(filters, list):
+        filters = body.get("filters", []) if isinstance(body, dict) else None
+        if (not isinstance(stream_name, str) or not isinstance(filters, list)
+                or any(not isinstance(value, str) for value in filters)):
             return JSONResponse(
-                {"error": "Send a JSON object: 'stream' is text, 'filters' is a list"},
+                {"error": "Send a JSON object: 'stream' is text, 'filters' is a list of text values"},
                 status_code=400,
             )
         

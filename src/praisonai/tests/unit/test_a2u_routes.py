@@ -85,7 +85,10 @@ def test_client_lists_the_streams(base_url):
     assert "events" in names
 
 
-@pytest.mark.parametrize("body", [[], "events", {"stream": 5}, {"filters": 5}])
+@pytest.mark.parametrize("body", [
+    [], "events", {"stream": 5}, {"filters": 5}, {"filters": [5]},
+    *({"filters": value} for value in (False, 0, "", {}, None)),
+])
 def test_a_wrong_subscribe_body_gives_400(base_url, body):
     with pytest.raises(urllib.error.HTTPError) as error:
         _json(f"{base_url}/a2u/subscribe", body)
