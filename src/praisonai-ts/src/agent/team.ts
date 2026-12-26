@@ -1095,7 +1095,10 @@ export class AgentTeam extends TeamState {
       ? `Task "${entry.name}" failed: its last answer did not pass the completion check.`
       : `Task "${entry.name}" failed: its ${task.guardrail === undefined ? 'reviewer' : 'guardrail'} rejected ${attempts === 1 ? 'the answer' : `all ${attempts} answers`}. Last reason: ${reason}`;
     entry.error = message;
-    if (reason !== undefined && task.maxRetries === 0 && !task.continuesOnDependencyFailure()) throw new Error(message);
+    if (reason !== undefined && task.maxRetries === 0 && !task.continuesOnDependencyFailure()) {
+      this._run.rejected = true;
+      throw new Error(message);
+    }
     await Logger.error(message);
     this.stopAfter(entry, task);
     return '';
@@ -1706,7 +1709,7 @@ export class AgentTeam extends TeamState {
       return { result };
     } catch (error) {
       if (run.signal?.aborted) this.markCancelled();
-      await run.durable?.close(run.durable.outcomeOf(error));
+      await run.durable?.close(run.durable.outcomeOf(error) ?? (run.rejected ? 'failed' : undefined));
       return { result: teamResultOf(run, messageOf(error)), error };
     }
   }
