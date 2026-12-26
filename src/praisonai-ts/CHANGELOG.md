@@ -7,6 +7,18 @@ What changed in each release of the `praisonai` npm package.
 - `retry` asks again when the stream of an answer broke off before the caller saw a part of it.
   Before, the run failed with the code `INCOMPLETE`. A tool that ran does not run again. With
   version 6 of the `ai` package such an error also has this code now, and not `UNKNOWN`.
+- Windows:
+  - A command that is stopped ends with everything it started, and keeps its quotes.
+  - `npm`, `npx` and other batch files get each word as it was written. A word with a line
+    break gives an error.
+  - Python code runs with `python`, external agents (`.exe`) are found, and Docker containers
+    start.
+  - A file check keeps the words of its command apart.
+  - `registerLocalTool()` works in ES modules, on all systems also in a folder with `#` or `%`.
+  - Documents are titled by their file name, and the paragraph strategy of chunking works with
+    Windows line endings.
+- The offsets of a paragraph chunk select exactly its content.
+- Code in a compute sandbox runs where `base64` is the one of macOS.
 
 ## 1.14.0 (December 2026)
 
