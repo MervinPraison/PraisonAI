@@ -1673,6 +1673,22 @@ class DefaultSessionStore:
         self, session_id: str, messages: List[Dict[str, Any]], metadata: Dict[str, Any]
     ) -> bool:
         """Append message dicts and merge run stats in one write; False if nothing was written."""
+        if len(messages) == 1 and "_staged_at" in messages[0]:
+            # A shared wake can finish while this prompt is awaiting its reply.
+            message = messages[0]
+            prompt = SessionMessage(role="user", content=message["content"], timestamp=message["_staged_at"])
+
+            def insert_prompt(session: SessionData) -> None:
+                index = len(session.messages)
+                while index and session.messages[index - 1].timestamp > prompt.timestamp:
+                    index -= 1
+                session.messages.insert(index, prompt)
+                self._merge_metadata(session, metadata)
+
+            if not self._modify_session_locked(session_id, insert_prompt, error_label="save session prompt"):
+                return False
+            self._mirror_append(session_id, [prompt])
+            return True
         now = time.time()
         rows = [
             SessionMessage(

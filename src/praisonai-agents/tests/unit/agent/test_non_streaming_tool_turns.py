@@ -133,6 +133,47 @@ def test_sync_tool_preserves_normalized_caller_key(decorated):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("as_async", [False, True], ids=["sync", "async"])
+async def test_repeat_after_tool_error_saves_the_prompt_once(tmp_path, as_async):
+    from praisonaiagents.errors import ToolExecutionError
+
+    class FailingClient(_ScriptedClient):
+        async def acreate_completion(self, messages, **kwargs):
+            if not self.requests:
+                self.requests.append(list(messages))
+                raise ToolExecutionError("tool failed")
+            return await super().acreate_completion(messages, **kwargs)
+
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    agent = _agent(FailingClient(_response("Done")), "retry", store)
+    with pytest.raises(ToolExecutionError):
+        await _chat(agent, "Try this", as_async)
+    assert await _chat(agent, "Try this", as_async) == "Done"
+    for history in (agent.chat_history, store.get_chat_history("retry")):
+        assert [m["content"] for m in history] == ["Try this", "Done"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["plain", "tools", "json"])
+async def test_legacy_achat_persists_completed_turn(tmp_path, monkeypatch, mode):
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    agent = _agent(_ScriptedClient(), "legacy", store)
+    agent._use_unified_llm_dispatch = False
+    if mode != "tools":
+        agent.tools = []
+    answer = '{"answer":"Done"}' if mode == "json" else "Done"
+
+    async def complete(**kwargs):
+        return _response(answer)
+
+    monkeypatch.setattr(agent, "_anative_request", complete)
+    reply = await agent.achat("Try this", stream=False, output_json=dict if mode == "json" else None)
+    assert reply == answer
+    for history in (agent.chat_history, store.get_chat_history("legacy")):
+        assert [m["content"] for m in history] == ["Try this", answer]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["sync-error", "async-error", "cancel"])
 async def test_unanswered_prompt_is_not_replayed_on_resume(tmp_path, outcome):
     entered = asyncio.Event()

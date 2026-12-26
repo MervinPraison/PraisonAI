@@ -1783,12 +1783,19 @@ class ChatMixin:
             normalized["content"] = MEDIA_DROPPED_NOTE
         return normalized
 
+    def _rollback_unanswered_prompt(self):
+        """A tool or budget error may propagate before the staged prompt is saved."""
+        from .memory_mixin import _active_turn_owned
+        owned = _active_turn_owned.get()
+        if owned and owned[-1].get("role") == "user":
+            self._remove_unanswered_prompt(owned[-1])
+
     def _stage_prompt(self, content, stored):
         """Make the prompt visible to handoffs now, but save it with the approved reply."""
         message = self._add_to_chat_history_if_not_duplicate("user", content)
         if message and not stored:  # a retried stream may have stored it already
             if self._db is None and self._session_store is not None:
-                return partial(self._commit_assistant_reply, session_prompt=message)
+                return partial(self._commit_assistant_reply, session_prompt=(message, time.time()))
             self._persist_message("user", content)
         return self._commit_assistant_reply
 
@@ -1797,7 +1804,7 @@ class ChatMixin:
         message = self._add_to_chat_history_if_not_duplicate("user", content)
         if message:
             if self._db is None and self._session_store is not None:
-                return partial(self._acommit_assistant_reply, session_prompt=message)
+                return partial(self._acommit_assistant_reply, session_prompt=(message, time.time()))
             await self._apersist_message("user", content)
         return self._acommit_assistant_reply
 
@@ -1809,10 +1816,18 @@ class ChatMixin:
         ``deferred`` holds the deferred tool results that came before their calls.
         """
         if session_prompt is not None:
+            prompt, staged_at = session_prompt
             if not tool_turns and self._turn_has_stop_notice():
-                self._remove_unanswered_prompt(session_prompt)
+                self._remove_unanswered_prompt(prompt)
                 return
-            self._persist_message("user", session_prompt["content"])
+            # Only a turn that already has later messages in its own history
+            # needs insertion. A filtered wake is invisible until its fork commits.
+            with self._history_lock:
+                interleaved = self.chat_history and self.chat_history[-1] is not prompt
+            if interleaved:
+                self._persist_messages([{**prompt, "_staged_at": staged_at}])
+            else:
+                self._persist_message("user", prompt["content"])
         turns = [self._normalize_tool_turn(turn) for turn in tool_turns or ()]
         self._append_to_chat_history(*turns)
         if deferred is not None:
@@ -6095,6 +6110,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                         raise
                     return self._none_after_failed_turn(e)
             except (ToolExecutionError, BudgetExceededError):
+                self._rollback_unanswered_prompt()
                 raise
             except Exception as e:
                 self._last_stop_reason = "error"
@@ -6384,6 +6400,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             except (ToolExecutionError, BudgetExceededError):
                 # Parity with the custom-LLM and async paths: a budget stop must
                 # reach the caller, not turn into a ``None`` reply.
+                self._rollback_unanswered_prompt()
                 raise
             except Exception as e:
                 self._last_stop_reason = "error"
@@ -7259,6 +7276,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             if get_logger().getEffectiveLevel() == logging.DEBUG:
                                 total_time = time.time() - start_time
                                 logger.debug(f"Agent.achat completed in {total_time:.2f} seconds")
+                            if result is not None:
+                                await commit_reply(result)
                             # Execute callback after tool completion
                             self._execute_callback_and_display(original_prompt, result, time.time() - start_time, task_name, task_description, task_id)
                             return await self._atrigger_after_agent_hook(original_prompt, result, start_time)
@@ -7281,6 +7300,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             # output_json intentionally stays a string (backward compat).
                             if output_pydantic:
                                 response_text = self._coerce_structured_output(response_text, output_pydantic)
+                            await commit_reply(response_text)
                             # Execute callback after JSON/Pydantic completion
                             self._execute_callback_and_display(original_prompt, response_text, time.time() - start_time, task_name, task_description, task_id)
                             return await self._atrigger_after_agent_hook(original_prompt, response_text, start_time)
@@ -7321,8 +7341,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                         if self.verbose:
                                             _get_display_functions()['display_self_reflection'](f"Agent {self.name}: Self-reflection with structured output is not supported for custom LLM providers. Skipping reflection.", console=self.console)
                                         # Return the original response without reflection
-                                        self._append_to_chat_history({"role": "user", "content": original_prompt})
-                                        self._append_to_chat_history({"role": "assistant", "content": response_text})
+                                        await commit_reply(response_text)
                                         if get_logger().getEffectiveLevel() == logging.DEBUG:
                                             total_time = time.time() - start_time
                                             logger.debug(f"Agent.achat completed in {total_time:.2f} seconds")
@@ -7383,6 +7402,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         # Apply guardrail validation for OpenAI client response
                         try:
                             validated_response = await self._aapply_guardrail_with_retry(response_text, original_prompt, temperature, tools, task_name, task_description, task_id, messages=messages)
+                            await commit_reply(validated_response)
                             # Execute callback after validation
                             self._execute_callback_and_display(original_prompt, validated_response, time.time() - start_time, task_name, task_description, task_id)
                             return await self._atrigger_after_agent_hook(original_prompt, validated_response, start_time)
@@ -7410,18 +7430,15 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             if chat_history_length is not None:
                 self._rollback_chat_history_to(chat_history_length)
             raise
-        except asyncio.CancelledError:
-            # Keep a complete exchange, but no unanswered user message.
-            from .memory_mixin import _active_turn_owned
-            owned = _active_turn_owned.get()
-            if chat_history_length is not None and owned and owned[-1].get("role") == "user":
-                self._rollback_chat_history_to(chat_history_length)
-            raise
-        except ToolExecutionError:
+        except (asyncio.CancelledError, ToolExecutionError):
+            if chat_history_length is not None:
+                self._rollback_unanswered_prompt()
             raise
         except Exception as e:
             # The custom-LLM path raises on an exhausted budget (sync parity).
             if isinstance(e, BudgetExceededError) and self._using_custom_llm:
+                if chat_history_length is not None:
+                    self._rollback_unanswered_prompt()
                 raise
             self._last_stop_reason = "error"
             _get_display_functions()['display_error'](f"Error in achat: {e}")
