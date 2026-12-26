@@ -9,3 +9,4 @@
  */
 
 export * from './backends';
+export type { ApprovalStoreProtocol, StoredApproval } from './store';

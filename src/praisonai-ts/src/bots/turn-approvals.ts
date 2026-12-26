@@ -18,6 +18,8 @@ export interface BotApprovalSettings {
   /** Who may answer; at least one. */
   approvers: string[];
   directChat(userId: string): Promise<string>;
+  /** False for somebody whom changed settings no longer name, while this bot runs on because its successor cannot start. */
+  mayStill(userId: string): boolean;
 }
 
 export class BotApprovals {
@@ -50,7 +52,7 @@ export class BotApprovals {
 
   private async ask(request: ApprovalBackendRequest, message: IncomingChatMessage, live: () => boolean): Promise<ApprovalBackendDecision> {
     const { approvers } = this.settings;
-    const mayDecide = (userId: string) => isApprover(this.name, userId, approvers);
+    const mayDecide = (userId: string) => isApprover(this.name, userId, approvers) && this.settings.mayStill(userId);
     let place: Pick<ApprovalPlace, 'chatId' | 'threadId'>;
     if (this.settings.approvals?.chatId) place = { chatId: String(this.settings.approvals.chatId) };
     else if (message.isGroup || mayDecide(message.userId)) place = { chatId: message.chatId, threadId: message.threadId };

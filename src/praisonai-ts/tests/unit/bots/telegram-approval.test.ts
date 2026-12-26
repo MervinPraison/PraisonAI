@@ -453,6 +453,20 @@ describe('approvals of a bot', () => {
     expect(approversOf('telegram', { ...settings, ownerUserId: null })).toEqual(['5']);
   });
 
+  it('take no press of somebody whom new settings do not name, while the bot runs on because they cannot be used yet', async () => {
+    const { agent, ran } = deletingAgent();
+    const bot = makeBot({ agent, autoApproveTools: false, approvals: { allowedApprovers: [APPROVER, '8'] } });
+    await bot.start();
+    say(9, 'go');
+    const [question] = await common.questions();
+    bot.limitTo(makeBot({ autoApproveTools: false, approvals: { allowedApprovers: ['8'] } }));
+    await press(question, question.approve);
+    expect(await common.told()).toEqual([NOT_AUTHORIZED]);
+    await press(question, question.approve, '8');
+    await waitForText('Finished.');
+    expect(ran).toHaveLength(1);
+  });
+
   it('get their presses before a handler that takes all, or one that fails', async () => {
     const error = jest.spyOn(console, 'error').mockImplementation(() => undefined);
     const { agent, ran } = deletingAgent();
