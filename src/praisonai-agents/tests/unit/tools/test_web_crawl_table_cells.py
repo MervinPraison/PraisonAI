@@ -42,9 +42,7 @@ def test_block_tags_in_later_cells_stay_on_the_row():
 
 def test_code_block_in_cell_keeps_closing_fence_on_its_own_line():
     out = md("<table><tr><td><pre>x</pre></td><td>y</td></tr></table>")
-    lines = out.split("\n")
-    assert "```" in lines
-    assert lines[-1] == "| y"
+    assert out.split("\n") == ["```", "x", "```", "| y"]
 
 
 def test_tables_without_tr_stay_separate():
@@ -59,3 +57,12 @@ def test_nested_table_does_not_reset_outer_row():
         "<td>second</td></tr></table>"
     )
     assert md(html) == "first | second"
+
+
+def test_rows_with_omitted_cell_end_tags_stay_separate():
+    html = "<table><tr><td>A<td>1</tr><tr><td>B<td>2</tr></table>"
+    lines = [line for line in md(html).split("\n") if line]
+    assert lines == ["A | 1", "B | 2"]
+    html = "<table><tr><td>a<tr><td>b</table>"
+    lines = [line for line in md(html).split("\n") if line]
+    assert lines == ["a", "b"]

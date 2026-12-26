@@ -303,6 +303,9 @@ def _html_to_markdown(html: str, base_url: Optional[str] = None) -> tuple:
                 # must not split the bullet/row from its text; keep them on the
                 # same line. Only insert a separating space when the line already
                 # has content so we don't produce a double space.
+                if tag == "tr":
+                    # </td> may be omitted; a new row always closes the cell.
+                    self._tables[-1][2] = False
                 if self._li_depth or self._tables[-1][2]:
                     if self.parts and not self.parts[-1].endswith((" ", "\n")):
                         self.parts.append(" ")
@@ -367,6 +370,8 @@ def _html_to_markdown(html: str, base_url: Optional[str] = None) -> tuple:
             elif tag in self._BLOCK_TAGS:
                 if tag == "table" and len(self._tables) > 1:
                     self._tables.pop()
+                elif tag == "tr":
+                    self._tables[-1][2] = False
                 if self._tables[-1][2]:
                     if self.parts and not self.parts[-1].endswith((" ", "\n")):
                         self.parts.append(" ")
