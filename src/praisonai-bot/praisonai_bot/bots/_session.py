@@ -2888,7 +2888,10 @@ class BotSessionManager:
                                     is controller
                                 ):
                                     self._active_runs.pop(storage_key, None)
-                                if getattr(controller, "superseded", False):
+                                if getattr(controller, "superseded", False) and (
+                                    # else ``/new`` cleared this conversation
+                                    self._last_reset.get(_inflight_key) == controller.last_reset
+                                ):
                                     # The next message is often about this one.
                                     try:
                                         await loop.run_in_executor(None, partial(
