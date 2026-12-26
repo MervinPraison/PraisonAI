@@ -219,6 +219,15 @@ describe('a journal that cannot be written', () => {
     expect(await status(other)).toBe('running');
   });
 
+  it('and does not ask again, whatever `shouldRetry` says', async () => {
+    const append = jest.spyOn(RunJournal.prototype, 'append').mockRejectedValueOnce(new Error('database is locked'));
+    const model = mockModel([call('call_0', 'add', { a: 1, b: 1 }), call('call_0', 'add', { a: 1, b: 1 }), 'Two.']);
+    const agent = make([], { tools: [add], llm: model, retry: { maxRetries: 2, baseDelay: 0.001, shouldRetry: () => true } });
+    await expect(agent.start('Go')).rejects.toMatchObject({ code: 'JOURNAL_NOT_WRITTEN' });
+    append.mockRestore();
+    expect(model.requests).toHaveLength(1);
+  });
+
   it('stops it after a tool whose result it could not keep', async () => {
     const { append: write } = RunJournal.prototype;
     const spy = jest.spyOn(RunJournal.prototype, 'append').mockImplementation(function (this: RunJournal, event, added) {
