@@ -671,7 +671,12 @@ class ToolCall:
     function: Dict[str, Any]
 
 def parse_tool_arguments(raw: Any) -> Dict[str, Any]:
-    """Decode a tool call's JSON arguments. JSON that is not an object raises, as broken JSON does."""
+    """Decode a tool call's JSON arguments. JSON that is not an object raises, as broken JSON does.
+
+    Empty or null arguments (a parameterless call) decode to ``{}``.
+    """
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return {}
     arguments = json.loads(raw)
     if not isinstance(arguments, dict):
         raise TypeError(f"tool arguments must be a JSON object, got {type(arguments).__name__}")
