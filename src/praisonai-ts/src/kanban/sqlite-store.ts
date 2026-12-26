@@ -38,7 +38,11 @@ import { createTables } from './schema';
 export interface SQLiteKanbanStoreOptions {
   /** The file. Default: PRAISONAI_KANBAN_DB, else the file of the board in `~/.praisonai`. */
   path?: string;
-  /** Default: PRAISONAI_KANBAN_BOARD, else the board that `praisonai kanban boards switch` chose, else `default`. */
+  /**
+   * A board with a file of its own; its tasks carry this name too. Default: the file of PRAISONAI_KANBAN_BOARD,
+   * else of the board that `praisonai kanban boards switch` chose, else `~/.praisonai/kanban.db`. As in Python,
+   * tasks made without a name of a board are on `default` there, whichever file it is.
+   */
   board?: string;
 }
 
@@ -72,6 +76,9 @@ const NO_CLAIM = 'claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, la
 /** For a statement on `tasks`: a parent of the task is not finished. */
 const WAITS_FOR_PARENT = `EXISTS (SELECT 1 FROM task_links JOIN tasks AS parent ON parent.id = task_links.parent_id
   WHERE task_links.child_id = tasks.id AND parent.status NOT IN ('done', 'archived'))`;
+
+/** Where a task goes that is given back. A parent may have been linked, or opened again, while a worker had it. */
+const READY_OR_TODO = `CASE WHEN ${WAITS_FOR_PARENT} THEN 'todo' ELSE 'ready' END`;
 
 const newId = (kind: string) => `${kind}_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
 
@@ -322,7 +329,7 @@ export class SQLiteKanbanStore implements KanbanStoreProtocol, KanbanReclaimProt
       where.push(`${name} = ?`);
       values.push(value);
     }
-    if (claimable) where.push("status = 'ready' AND COALESCE(claim_lock, '') = ''");
+    if (claimable) where.push(`status = 'ready' AND COALESCE(claim_lock, '') = '' AND NOT ${WAITS_FOR_PARENT}`);
     return this.read((db) => db.prepare(`SELECT * FROM tasks ${where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''}
       ORDER BY priority DESC, created_at, rowid`).all(...values).map(readTask));
   }
@@ -410,7 +417,8 @@ export class SQLiteKanbanStore implements KanbanStoreProtocol, KanbanReclaimProt
       const now = timeText();
       const claim_expires = leaseEnd(ttlSeconds);
       const claimed = change(db, `UPDATE tasks SET claim_lock = ?, claim_expires = ?, worker_pid = ?, last_heartbeat_at = ?, updated_at = ?,
-        status = 'running', version = version + 1 WHERE id = ? AND status = 'ready' AND (claim_lock IS NULL OR claim_lock = '')`,
+        status = 'running', version = version + 1 WHERE id = ? AND status = 'ready' AND (claim_lock IS NULL OR claim_lock = '')
+        AND NOT ${WAITS_FOR_PARENT}`,
       workerId, claim_expires, workerPid, now, now, id) > 0;
       if (claimed) log(db, id, 'claimed', { worker_id: workerId, worker_pid: workerPid, claim_expires });
       return claimed;
@@ -425,14 +433,14 @@ export class SQLiteKanbanStore implements KanbanStoreProtocol, KanbanReclaimProt
   releaseClaim(id: string, workerId: string): Promise<boolean> {
     return this.write((db) => {
       const released = change(db, `UPDATE tasks SET ${NO_CLAIM}, updated_at = ?, version = version + 1,
-        status = CASE WHEN status = 'running' THEN 'ready' ELSE status END WHERE id = ? AND claim_lock = ?`, timeText(), id, workerId) > 0;
+        status = CASE WHEN status = 'running' THEN ${READY_OR_TODO} ELSE status END WHERE id = ? AND claim_lock = ?`, timeText(), id, workerId) > 0;
       if (released) log(db, id, 'released', { worker_id: workerId });
       return released;
     });
   }
 
   /**
-   * A task goes back to `ready` when its time is over, unless its worker is still
+   * A task goes back to `ready`, or to `todo` when a parent is not finished, when its time is over, unless its worker is still
    * there: the process runs, and gave a sign of life within `staleTimeoutSeconds`.
    */
   reclaimStaleClaims({ staleTimeoutSeconds = 1800 }: { staleTimeoutSeconds?: number } = {}): Promise<string[]> {
@@ -445,7 +453,7 @@ export class SQLiteKanbanStore implements KanbanStoreProtocol, KanbanReclaimProt
         const alive = isRunning(row.worker_pid);
         if (alive && age(row.last_heartbeat_at) < staleTimeoutSeconds * 1000) continue;
         const reason = alive ? 'stale_heartbeat' : 'dead';
-        change(db, `UPDATE tasks SET ${NO_CLAIM}, status = 'ready', current_run_id = NULL, updated_at = ?, version = version + 1 WHERE id = ?`, timeText(now), row.id);
+        change(db, `UPDATE tasks SET ${NO_CLAIM}, status = ${READY_OR_TODO}, current_run_id = NULL, updated_at = ?, version = version + 1 WHERE id = ?`, timeText(now), row.id);
         if (row.current_run_id !== null) finishRun(db, row.current_run_id, 'crashed', { error: `Worker ${reason}; claim reclaimed` });
         log(db, row.id, 'reclaimed', { worker_id: row.claim_lock, worker_pid: row.worker_pid, reason });
         reclaimed.push(row.id);
@@ -482,6 +490,8 @@ export class SQLiteKanbanStore implements KanbanStoreProtocol, KanbanReclaimProt
         log(db, childId, 'linked', { parent_id: parentId, child_id: childId });
         // Nobody may take the child before the parent is finished.
         if (child.status === 'ready' && !['done', 'archived'].includes(parent.status)) setStatus(db, childId, 'todo', 'moved', { reason: 'linked' });
+        // The last parent may have been finished before the link was made.
+        if (child.status === 'todo') promote(db, ['todo'], parentId);
       }
       const link = db.prepare('SELECT * FROM task_links WHERE parent_id = ? AND child_id = ?').get(parentId, childId);
       return { ...link, created_at: readTime(link.created_at) };
@@ -496,6 +506,10 @@ export class SQLiteKanbanStore implements KanbanStoreProtocol, KanbanReclaimProt
     });
   }
 
+  /**
+   * Make tasks `ready` that have parents, all of them finished. As in Python that includes tasks that are
+   * `blocked`, whoever blocked them; those without a parent stay as they are.
+   */
   recomputeReady(): Promise<string[]> {
     return this.write((db) => promote(db, ['todo', 'blocked']));
   }

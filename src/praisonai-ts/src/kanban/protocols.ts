@@ -92,7 +92,8 @@ export interface KanbanStoreProtocol {
   /** With an `idempotencyKey` that the board knows, the task that was made with it, unchanged. */
   createTask(task: NewKanbanTask, options?: { idempotencyKey?: string }): Promise<KanbanTask>;
   updateTask(id: string, changes: KanbanTaskChanges): Promise<KanbanTask>;
-  moveTask(id: string, status: KanbanStatus): Promise<KanbanTask>;
+  /** With `workerId` only while that worker has the task; else it throws. */
+  moveTask(id: string, status: KanbanStatus, options?: { workerId?: string }): Promise<KanbanTask>;
   /** False when there is no such task. */
   deleteTask(id: string): Promise<boolean>;
   /** The newest 100, newest first. `since` is in seconds since 1970. */

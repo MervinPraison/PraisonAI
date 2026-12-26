@@ -106,12 +106,36 @@ it('the other tools do what they say', async () => {
   expect(await call('kanban_heartbeat', { task_id: task.id, status: 'testing' })).toMatchObject({ recorded: true });
   process.env.PRAISONAI_KANBAN_WORKER = 'w2';
   expect(await call('kanban_heartbeat', { task_id: task.id })).toMatchObject({ recorded: false });
+  delete process.env.PRAISONAI_KANBAN_WORKER;
   expect(await call('kanban_block', { task_id: task.id, reason: 'no key' })).toMatchObject({ status: 'blocked', reason: 'no key', task: { status: 'blocked' } });
   expect(await call('kanban_comment', { task_id: task.id, text: 'hi' })).toMatchObject({ task_id: task.id, comment: { author: 'agent', text: 'hi' } });
   const shown: any = await call('kanban_show', { task_id: task.id });
   expect(shown).toMatchObject({ task: { id: task.id }, comment_count: 5 });
   expect(shown.comments[1].text).toMatch(/^Heartbeat: testing at \d\d:\d\d:\d\d$/);
   expect(await call('kanban_show', { task_id: 'x' })).toEqual({ error: 'Task x not found' });
+});
+
+it('a worker does not finish or block a task that went to another one', async () => {
+  const { id } = await board.createTask({ title: 'a', status: 'ready' });
+  await board.claimTask(id, 'w2');
+  const run = await board.startRun(id);
+  process.env.PRAISONAI_KANBAN_WORKER = 'w1';
+  const refused = { error: `Task ${id} is no longer with worker w1` };
+  expect(await call('kanban_complete', { task_id: id, summary: 'late' })).toEqual(refused);
+  expect(await call('kanban_block', { task_id: id, reason: 'late' })).toEqual(refused);
+  expect(await board.getTask(id)).toMatchObject({ status: 'running', claim_lock: 'w2', current_run_id: run });
+  process.env.PRAISONAI_KANBAN_WORKER = 'w2';
+  expect(await call('kanban_complete', { task_id: id })).toMatchObject({ completed: true });
+  // A task that no worker has can be finished by all.
+  const free = await board.createTask({ title: 'b' });
+  expect(await call('kanban_complete', { task_id: free.id })).toMatchObject({ completed: true });
+});
+
+it('null counts as left out', async () => {
+  const { id } = await board.createTask({ title: 'a' });
+  expect(await call('kanban_list', { status: null, assignee: null, board: null, limit: null })).toMatchObject({ count: 1 });
+  expect(await call('kanban_heartbeat', { task_id: id, status: null })).toMatchObject({ status: 'working' });
+  expect(await call('kanban_complete', { task_id: id, summary: null, metadata: null, comment: null })).toMatchObject({ completed: true });
 });
 
 it('tasks go to the board that the tools were made for', async () => {

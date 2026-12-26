@@ -11,6 +11,7 @@ import type {
   KanbanReclaimProtocol,
   KanbanRun,
   KanbanRunsProtocol,
+  KanbanStatus,
   KanbanStoreProtocol,
   KanbanTask,
 } from './protocols';
@@ -23,7 +24,11 @@ export type KanbanToolStore = KanbanStoreProtocol & KanbanCommentingProtocol & K
 export interface KanbanToolsOptions {
   /** Default: the file that Python's kanban tools and `praisonai-ts kanban` use. */
   store?: KanbanToolStore;
-  /** Where tasks go, and which are listed, when the model names no board. Default: that of the store. */
+  /**
+   * The name that tasks get, and which are listed, when the model names no board. Default: that of the store.
+   * This is a group of tasks in the file of the store. For a board with a file of its own pass
+   * `store: new SQLiteKanbanStore({ board })`.
+   */
   board?: string;
 }
 
@@ -32,6 +37,15 @@ type Args = Record<string, any>;
 /** A task as Python gives it: with the metadata as JSON text. */
 export function taskRecord({ metadata, ...task }: KanbanTask) {
   return { ...task, metadata: Object.keys(metadata).length > 0 ? JSON.stringify(metadata) : null };
+}
+
+/**
+ * Give a task that a worker has another status. The process of a worker says in PRAISONAI_KANBAN_WORKER who
+ * it is: when its task went to another worker in the meantime, that one's work is left alone.
+ */
+function moveOwn(store: KanbanToolStore, { id, claim_lock }: KanbanTask, status: KanbanStatus): Promise<KanbanTask> {
+  const workerId = process.env.PRAISONAI_KANBAN_WORKER;
+  return store.moveTask(id, status, workerId && claim_lock ? { workerId } : {});
 }
 
 /**
@@ -46,7 +60,7 @@ export async function completeTask(
 ): Promise<{ task: KanbanTask; run: KanbanRun | undefined }> {
   const before = await store.getTask(id);
   if (!before) throw new Error(`Task ${id} not found; create it before completing it`);
-  const task = await store.moveTask(id, 'done');
+  const task = await moveOwn(store, before, 'done');
   const run = before.current_run_id
     ? await store.closeRun(before.current_run_id, 'completed', { summary, metadata })
     : await store.recordRun(id, 'completed', { summary, metadata });
@@ -124,10 +138,10 @@ export function getKanbanTools(options: KanbanToolsOptions = {}): FunctionTool[]
       assignee: text('Filter by assignee username'),
       board: text('Board name to list from'),
       limit: whole('Maximum number of tasks to return'),
-    }, [], async ({ status, assignee, board, limit = 50 }) => {
+    }, [], async ({ status, assignee, board, limit }) => {
       const filters = { board: boardOf(board), ...(status ? { status } : {}), ...(assignee ? { assignee } : {}) };
       const found = await store().listTasks(filters);
-      const tasks = found.slice(0, Math.max(0, limit)).map(taskRecord);
+      const tasks = found.slice(0, Math.max(0, limit ?? 50)).map(taskRecord);
       return { tasks, count: tasks.length, filters, limited: found.length > tasks.length };
     }, { restartSafe: true }),
 
@@ -161,7 +175,9 @@ export function getKanbanTools(options: KanbanToolsOptions = {}): FunctionTool[]
       task_id: text('The task ID to block'),
       reason: text('Reason why the task is blocked'),
     }, ['task_id', 'reason'], async ({ task_id, reason }) => {
-      const task = await store().moveTask(task_id, 'blocked');
+      const before = await store().getTask(task_id);
+      if (!before) throw new Error(`Task ${task_id} not found`);
+      const task = await moveOwn(store(), before, 'blocked');
       await store().addComment(task_id, `Blocked: ${reason}`);
       return { task: taskRecord(task), status: 'blocked', reason };
     }, { restartSafe: false }),
@@ -184,7 +200,8 @@ export function getKanbanTools(options: KanbanToolsOptions = {}): FunctionTool[]
     kanbanTool('kanban_heartbeat', 'Send a heartbeat signal while working on a task.', {
       task_id: text('The task ID being worked on'),
       status: text('Status message (e.g., "working", "testing", "debugging")'),
-    }, ['task_id'], async ({ task_id, status = 'working' }) => {
+    }, ['task_id'], async ({ task_id, status: given }) => {
+      const status = given || 'working';
       const task = await store().getTask(task_id);
       if (!task) throw new Error(`Task ${task_id} not found`);
       const worker = process.env.PRAISONAI_KANBAN_WORKER || task.claim_lock;

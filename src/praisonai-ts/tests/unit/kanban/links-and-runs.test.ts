@@ -41,6 +41,36 @@ describe('links', () => {
     expect((await board.listTasks({ claimable: true })).map(({ id }) => id)).toEqual([parent]);
   });
 
+  it('a task that is linked after its parents were finished goes on', async () => {
+    const [one, two, child] = [await add('one', 'done'), await add('two', 'ready'), await add('child')];
+    await board.linkTasks(two, child);
+    await board.linkTasks(one, child);
+    expect(await statusOf(child)).toBe('todo');
+    const late = await add('late');
+    await board.linkTasks(one, late);
+    expect(await statusOf(late)).toBe('ready');
+  });
+
+  it('a task that a worker has waits once it is given back, or its worker is gone', async () => {
+    const [parent, released, reclaimed] = [await add('parent', 'ready'), await add('released', 'ready'), await add('reclaimed', 'ready')];
+    await board.claimTask(released, 'w1');
+    await board.claimTask(reclaimed, 'w1', { workerPid: null, ttlSeconds: 0.001 });
+    for (const id of [released, reclaimed]) await board.linkTasks(parent, id);
+    expect(await statusOf(released)).toBe('running');
+    await board.releaseClaim(released, 'w1');
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(await board.reclaimStaleClaims()).toEqual([reclaimed]);
+    expect([await statusOf(released), await statusOf(reclaimed)]).toEqual(['todo', 'todo']);
+    await board.moveTask(parent, 'done');
+    expect([await statusOf(released), await statusOf(reclaimed)]).toEqual(['ready', 'ready']);
+    // Somebody opens the parent again.
+    await board.moveTask(parent, 'todo');
+    expect(await board.claimTask(released, 'w2')).toBe(false);
+    expect(await board.listTasks({ claimable: true })).toEqual([]);
+    await board.moveTask(parent, 'done');
+    expect(await board.claimTask(released, 'w2')).toBe(true);
+  });
+
   it('a circle is refused, however long it is', async () => {
     const ids: string[] = [];
     for (let i = 0; i < 15; i++) ids.push(await add(`${i}`));
