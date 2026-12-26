@@ -27,6 +27,7 @@ import time
 import weakref
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from functools import partial
 from typing import Any, Callable, Dict, List, Optional, Tuple, TYPE_CHECKING
 from .._lockmap import LockMap
@@ -238,6 +239,24 @@ def strip_leading_timestamps(content: str) -> str:
     if not content:
         return content
     return _TIMESTAMP_PREFIX_RE.sub("", content, count=1)
+
+
+def _is_later_message(message_id: str, than: str) -> bool:
+    """Whether a message was sent after another one of its chat, by their ids.
+
+    Telegram, Slack and Discord ids grow. Any others only tell a repeated message.
+    """
+    try:
+        return Decimal(str(message_id)) > Decimal(str(than))
+    except InvalidOperation:
+        return message_id != than
+
+
+# Stands for the answer of a turn that ``supersede_run()`` cut.
+_REPLACED_TURN_NOTE = (
+    "[Stopped before an answer, because the user sent another message. "
+    "Tools may already have run, so check before you repeat a step.]"
+)
 
 
 def _run_timed_out(seconds: float, record: list) -> "BotRunTimeout":
@@ -490,6 +509,8 @@ class BotSessionManager:
         self._run_origins: Dict[int, Tuple[Any, str, str]] = {}
         # The last ``cancel_runs_where()`` check: a turn that still waits is dropped too.
         self._drop_turn: Optional[Callable[[str, str], bool]] = None
+        # "queue" or "interrupt": what a new message does to its sender's running turn.
+        self._busy_mode = "queue"
         # In-run progress liveness (Issue #2393): wall-clock timestamp of the
         # most recent real run progress (run start, streamed token/draft edit,
         # tool event). Channel health reads this via ``last_run_progress`` so a
@@ -2034,6 +2055,9 @@ class BotSessionManager:
                 return ""
             tool_policy = self._readmit_tool_policy(journal_key, agent, tool_policy)
 
+        if message_id:  # a scheduled call has none, and never cancels a turn
+            self.supersede_run(user_id, chat_id, message_id, prompt)
+
         # Resolve the routing context once so per_chat scope (Issue #2376)
         # keys the session and locks by the shared chat — not the sender —
         # for group/channel chats, while DMs and per_user stay sender-keyed.
@@ -2331,6 +2355,7 @@ class BotSessionManager:
                         saved_history = agent.chat_history
                         storage_key = self._storage_key(user_id)
                         controller = None
+                        _lent = None
                         _restore_tools = None
                         _restore_model = None
                         _clarify_token = None
@@ -2347,6 +2372,7 @@ class BotSessionManager:
                             agent.chat_history, turn_prompt = fold_trailing_user_mirror(
                                 coalesce_mirror_turns(user_history), prompt
                             )
+                            _history_before = list(agent.chat_history)
 
                             # Per-route toolset scope (Issue #2298): swap the
                             # agent's tools to the policy-allowed subset for this
@@ -2413,6 +2439,16 @@ class BotSessionManager:
                                     self._start_remote_stop_task(
                                         self._watch_remote_stop(controller, user_id)
                                     )
+                                controller.message_id = message_id
+                                if self._busy_mode == "interrupt":
+                                    # The core marks a subagent run or a compaction as
+                                    # protected on the agent's own controller, not on this
+                                    # turn's token. A lent one is never cancelled itself.
+                                    own = getattr(agent, "interrupt_controller", controller)
+                                    if own is None:
+                                        own = _lent = agent.interrupt_controller = InterruptController()
+                                    if hasattr(own, "is_protected"):
+                                        controller.is_protected = own.is_protected
                             # Prompt-cache-stability contract (Issue #3352): now
                             # that the per-turn tool/model swaps are applied, meter
                             # whether this turn's cached prompt prefix drifted from
@@ -2677,6 +2713,8 @@ class BotSessionManager:
                                             _d_admission,
                                         ) = deferred_state
                                         agent.chat_history = d_saved_history
+                                        if _lent is not None and agent.interrupt_controller is _lent:
+                                            agent.interrupt_controller = None
                                         if d_restore_tools is not None:
                                             d_restore_tools()
                                         if d_restore_model is not None:
@@ -2715,6 +2753,8 @@ class BotSessionManager:
                                 _worker_future.add_done_callback(_schedule_deferred_cleanup)
                             else:
                                 agent.chat_history = saved_history
+                                if _lent is not None and agent.interrupt_controller is _lent:
+                                    agent.interrupt_controller = None
                                 # Restore the agent's original toolset if a
                                 # per-route policy scoped it for this turn.
                                 if _restore_tools is not None:
@@ -2723,8 +2763,8 @@ class BotSessionManager:
                                 # applied a per-user override for this turn.
                                 if _restore_model is not None:
                                     _restore_model()
-                                # cancel_runs_where() takes the entry of a run whose
-                                # answer must not be sent.
+                                # cancel_runs_where() and supersede_run() take the entry
+                                # of a run whose answer must not be sent.
                                 _answer_dropped = bool(controller) and (
                                     self._run_origins.pop(id(controller), None) is None
                                 )
@@ -2736,6 +2776,18 @@ class BotSessionManager:
                                     is controller
                                 ):
                                     self._active_runs.pop(storage_key, None)
+                                if getattr(controller, "superseded", False):
+                                    # The next message is often about this one.
+                                    try:
+                                        await loop.run_in_executor(None, partial(
+                                            contextvars.copy_context().run, self._save_history,
+                                            user_id, _history_before + [
+                                                {"role": "user", "content": turn_prompt},
+                                                {"role": "assistant", "content": _REPLACED_TURN_NOTE},
+                                            ], **route,
+                                        ))
+                                    except Exception as e:  # pragma: no cover — defensive
+                                        logger.warning("Could not keep a replaced message: %s", e)
                     finally:
                         if not _deferred_agent_cleanup:
                             agent_lock.release()
@@ -3566,6 +3618,39 @@ class BotSessionManager:
                 cancelled += 1
         return cancelled
 
+    def supersede_run(
+        self, user_id: str, chat_id: str, message_id: str = "", text: str = ""
+    ) -> bool:
+        """With ``busy_mode: interrupt``, cancel the sender's run in this chat.
+
+        For a new message, before it waits for that run. ``chat()`` raises
+        ``InterruptedError`` for the cancelled run, so its answer is not sent;
+        the history keeps its message, with a note in place of the answer. A
+        protected run (a subagent, a compaction) goes on, and the message waits.
+        So does the run of the same or a later message, and one whose approval
+        request *text* may answer. Returns whether a run was cancelled.
+        """
+        # Without a chat or a sender, unrelated events would cancel each other.
+        if self._busy_mode != "interrupt" or self._draining or not chat_id or user_id in ("", "unknown"):
+            return False
+        runs = [
+            (key, run) for key, (run, sender, chat) in list(self._run_origins.items())
+            if (sender, chat) == (str(user_id), str(chat_id))
+            and not getattr(run, "is_protected", lambda: False)()
+            and _is_later_message(message_id, getattr(run, "message_id", ""))
+        ]
+        if runs:
+            from ._approval_base import classify_keyword
+
+            answer = str(text).rsplit("]\n", 1)[-1]  # below the message it quotes
+            if classify_keyword(answer) and answer.strip().lower() not in ("stop", "cancel"):
+                return False
+        for key, run in runs:
+            self._run_origins.pop(key, None)
+            run.superseded = True
+            run.request("user_new_message")
+        return bool(runs)
+
     def get_active_runs(self) -> List[str]:
         """Get list of user IDs with active runs."""
         return list(self._active_runs.keys())
@@ -3926,7 +4011,7 @@ def build_session_manager(
     Args:
         config: BotConfig instance with session configuration
         platform: Platform identifier (e.g., "telegram", "slack")
-        run_control: Optional run control for Telegram (keyword-only)
+        run_control: Optional run control for a custom bot (keyword-only)
         relayed: The channel's messages come through a relay (keyword-only)
         opened: The adapter's own arguments name who may write (keyword-only)
         everyone: Whether they admit everyone; ``None`` when *config* decides (keyword-only)
@@ -4031,6 +4116,14 @@ def build_session_manager(
     )
     if token := str(getattr(config, "token", "") or ""):
         manager._bot_key = hashlib.sha256(token.encode()).hexdigest()[:12]
+    busy_mode = getattr(config, "busy_mode", "queue")
+    if busy_mode == "interrupt":
+        manager._busy_mode = busy_mode
+    elif busy_mode != "queue" and run_control is None:
+        logger.warning(
+            "%s: busy_mode %r has no effect here, a new message waits for the running turn (queue)",
+            platform, busy_mode,
+        )
     return manager
 
 

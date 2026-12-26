@@ -185,6 +185,7 @@ class AsyncTUIConfig:
     # default interactive tools load unchanged.
     tools: Optional[Any] = None
     toolset: Optional[Any] = None
+    approval: Optional[Any] = None  # Backend of --approval; the registry holds the same object
 
 
 # ============================================================================
@@ -858,6 +859,12 @@ class AsyncTUI:
                 # agent's cancellation wiring (set above) is preserved.
                 _apply_capability_options(agent_config, self.config)
 
+                # The agent asks its own backend instead of the one in the registry.
+                # It has to be the same object, because /plan changes its mode.
+                # A review keeps the default policy, whatever the session may do.
+                if self.config.approval is not None and not read_only:
+                    agent_config["approval"] = self.config.approval
+
                 logger.debug(f"Agent config: model={self.config.model}, tools={len(tools) if tools else 0}")
                 agent = Agent(**agent_config)
                 logger.debug("Agent created successfully")
@@ -1127,6 +1134,8 @@ class AsyncTUI:
         must not discard the approval mode).
         """
         from praisonaiagents.permissions import PermissionMode
+        if not enabled and not self.config.plan_mode:
+            return False  # nothing to leave: keep the chosen mode
         if enabled:
             # Remember whatever mode is currently active so we can restore it.
             backend = self._get_live_backend()
@@ -1705,8 +1714,14 @@ Tips:
             # the approval backend (PLAN denies write/edit/delete/bash/shell),
             # not just a one-shot prompt. Reuses set_permission_mode so the very
             # next turn is actually blocked from mutating the workspace.
+            backend = self.config.approval
             sub = args.strip().lower() if args else ""
-            if sub == "off":
+            if sub != "off" and backend is not None and not hasattr(backend, "set_permission_mode"):
+                self.messages.append(ChatMessage(role="system", content=(
+                    "Plan mode is not available, because the backend chosen with --approval has no read-only mode. "
+                    "No task was sent. Start with --approval console or bypass to use /plan."
+                )))
+            elif sub == "off":
                 # Explicit exit — flip enforcement back to normal.
                 self._set_plan_mode(False)
                 self.messages.append(ChatMessage(
