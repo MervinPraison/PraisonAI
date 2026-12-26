@@ -9821,9 +9821,11 @@ class WebSocketGateway:
         # lost. Fall back to the row's ``target`` for any legacy payload written
         # before this field existed.
         async def _send(target: str, payload: Dict[str, Any], checkpoint) -> bool:
+            origin = kept_origin(router, target, payload)
             return await router.deliver(
-                target,
+                "origin" if origin else target,
                 payload.get("text", ""),
+                origin,
                 idempotency_key=payload.get("idempotency_key") or target,
                 category=payload.get("category"),
                 identity=payload.get("identity"),
@@ -9832,6 +9834,7 @@ class WebSocketGateway:
             )
 
         from praisonai_bot.bots._delivery import _annotate_recovered_payload
+        from praisonai_bot.scheduler._handoff import kept_origin
 
         # A send that a crash cut off may have arrived, so its repeat says so.
         await outbox.drain(
@@ -9844,9 +9847,10 @@ class WebSocketGateway:
 
         Channels are drained side by side, so a slow one holds up only itself.
         One that an earlier call still drains is skipped. The router logs failed
-        sends.
+        sends. A result that another process keeps for a channel this gateway
+        does not have, or has not started, is left alone, with all its attempts.
         """
-        from praisonai_bot.scheduler._handoff import outbox_path
+        from praisonai_bot.scheduler._handoff import kept_target, outbox_path
 
         def channel_of(row: Any) -> str:
             return row.target.split(":", 1)[0].lower()
@@ -9859,7 +9863,9 @@ class WebSocketGateway:
                 await self._drain_outbox(
                     outbox, router,
                     lambda row: channel_of(row) == channel
-                    and row.idempotency_key not in self._outbox_own_keys,
+                    and row.idempotency_key not in self._outbox_own_keys
+                    and (kept_target(row.payload) is None
+                         or getattr(self._resolve_channel_bot(channel), "is_running", False)),
                 )
             except Exception:
                 logger.exception("Could not send queued scheduled results to %s", channel)
