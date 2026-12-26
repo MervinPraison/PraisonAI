@@ -7,6 +7,9 @@ What changed in each release of the `praisonai` npm package.
 - `retry` asks again when the stream of an answer broke off before the caller saw a part of it.
   Before, the run failed with the code `INCOMPLETE`. A tool that ran does not run again. With
   version 6 of the `ai` package such an error also has this code now, and not `UNKNOWN`.
+- With `PRAISONAI_BACKEND=ai-sdk`, an agent on Claude with tools can give its answer as an
+  object. The request that asked for the object left out the tools of earlier steps, which
+  Claude refuses.
 - `RunJournal` keeps what a run decided and did in `~/.praisonai/runs/journal.db`, step by step, so that a
   new process can read how far a run came that was killed. It is the file of Python's `RunJournal`: each
   language reads what the other wrote. `deleteEndedRuns()` removes the runs that have ended.
