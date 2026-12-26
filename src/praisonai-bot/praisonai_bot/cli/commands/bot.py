@@ -686,7 +686,9 @@ def dlq_replay(
     cfg = load_composed_yaml(config) or {}
 
     agent_config_dict = _fill_env(cfg["agent"]) if isinstance(cfg.get("agent"), dict) else None
-    agent = BotHandler()._load_agent(config, agent_config_dict=agent_config_dict)
+    # A bot file without an agent block runs the default assistant, as `bot start` does.
+    agent_file = None if "platform" in cfg else config
+    agent = BotHandler()._load_agent(agent_file, agent_config_dict=agent_config_dict)
     platform = cfg.get("platform", "")
 
     dlq = InboundDLQ(path=_resolve_dlq_path(path))

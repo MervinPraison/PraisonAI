@@ -582,6 +582,7 @@ class TestAgentFile:
         ("tools: {}", "must be a list"),
         ("tools: [1]", "must be a list"),
         ("knowledge: {path: a.pdf}", "`knowledge`"),
+        ("knowledge: [null]", "`knowledge`"),
         ("max_steps: 0", "`max_steps`"),
         ("max_budget: '0.5'", "`max_budget`"),
         ("max_execution_time: 30s", "`max_execution_time`"),
@@ -595,3 +596,14 @@ class TestAgentFile:
         assert message in stopped.value.message and "\n" not in stopped.value.message
         assert stopped.value.code == 1
         agent_class.assert_not_called()
+
+    @pytest.mark.parametrize("block", ["", "agent: {}\n"])
+    def test_dlq_replay_takes_a_bot_file_without_an_agent(self, tmp_path, block):
+        from typer.testing import CliRunner
+        from praisonai_bot.cli.commands.bot import app
+
+        path = self._write(tmp_path, "platform: telegram\n" + block)
+        with patch("praisonaiagents.Agent") as agent_class:
+            result = CliRunner().invoke(app, ["dlq", "replay", "--config", path, "--path", str(tmp_path / "dlq.sqlite")])
+        assert result.exit_code == 0, result.output
+        assert agent_class.call_args.kwargs["name"] == "assistant"

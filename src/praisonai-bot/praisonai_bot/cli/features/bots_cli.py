@@ -1244,9 +1244,11 @@ class BotHandler:
 
         if config.get("memory"):
             agent_kwargs.setdefault("memory", True)
-        if config.get("knowledge"):
-            knowledge = [config["knowledge"]] if isinstance(config["knowledge"], str) else config["knowledge"]
-            if knowledge is not True and not isinstance(knowledge, list):
+        knowledge = config.get("knowledge") or None
+        if isinstance(knowledge, str):
+            knowledge = [knowledge]
+        if knowledge:
+            if knowledge is not True and not (isinstance(knowledge, list) and all(isinstance(k, str) for k in knowledge)):
                 _fail("Error: `knowledge` in the agent settings must be true or a list of files")
             agent_kwargs.setdefault("knowledge", knowledge)
         llm = config.get("model") or config.get("llm")
