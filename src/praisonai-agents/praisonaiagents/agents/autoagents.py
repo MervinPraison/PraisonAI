@@ -72,8 +72,8 @@ class AutoAgents(AgentManager):
         memory: bool = True,
         markdown: bool = True,
         self_reflect: Optional[bool] = None,
-        max_reflect: int = 3,
-        min_reflect: int = 1,
+        max_reflect: Optional[int] = None,
+        min_reflect: Optional[int] = None,
         llm: Optional[str] = None,
         code_execution_mode: str = "safe",
         embedder_config: Optional[Dict[str, Any]] = None,
@@ -528,11 +528,15 @@ DO NOT use strings for tasks. Each task MUST be a complete object with all four 
         if self.self_reflect is not True:
             return None if self.self_reflect is None else False
         from ..config.feature_configs import ReflectionConfig
-        return ReflectionConfig(
-            min_iterations=self.min_reflect,
-            max_iterations=self.max_reflect,
-            llm=self.reflect_llm,
-        )
+        from ..config.loader import apply_config_defaults
+        settings = apply_config_defaults("reflection", None, dict) or {}
+        if self.min_reflect is not None:
+            settings["min_iterations"] = self.min_reflect
+        if self.max_reflect is not None:
+            settings["max_iterations"] = self.max_reflect
+        if self.reflect_llm is not None:
+            settings["llm"] = self.reflect_llm
+        return ReflectionConfig(**settings)
 
     def _create_agents_and_tasks(self, config: AutoAgentsConfig) -> Tuple[List[Agent], List[Task]]:
         """Create agents and tasks from configuration"""

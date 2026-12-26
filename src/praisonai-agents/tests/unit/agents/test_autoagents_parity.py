@@ -131,6 +131,27 @@ class TestAutoAgentsAgentCreation:
         for agent in team.agents:
             assert (agent.self_reflect, agent.min_reflect, agent.max_reflect, agent.reflect_llm) == expected
 
+    @pytest.mark.parametrize("options, expected", [
+        ({}, (2, 5, "gpt-4o-mini")),
+        ({"min_reflect": 1, "max_reflect": 3}, (1, 3, "gpt-4o-mini")),
+        ({"reflect_llm": "gpt-4o"}, (2, 5, "gpt-4o")),
+    ])
+    def test_self_reflect_keeps_unspecified_project_settings(self, build, tmp_path, options, expected):
+        from praisonaiagents.config.loader import clear_config_cache
+
+        (tmp_path / "praisonai.toml").write_text(
+            '[defaults.reflection]\nenabled = true\nllm = "gpt-4o-mini"\n'
+            'prompt = "Check the sources"\nmin_iterations = 2\nmax_iterations = 5\n'
+        )
+        clear_config_cache()
+        try:
+            for agent in build(self_reflect=True, **options).agents:
+                assert agent.self_reflect
+                assert (agent.min_reflect, agent.max_reflect, agent.reflect_llm) == expected
+                assert agent.reflect_prompt == "Check the sources"
+        finally:
+            clear_config_cache()
+
     def test_legacy_limits_apply_to_each_member(self, build):
         team = build(max_iter=3, max_rpm=5, max_execution_time=9)
         assert len(team.agents) == 2
