@@ -4,7 +4,7 @@ import asyncio
 import json
 import time
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 import pytest_asyncio
@@ -13,7 +13,7 @@ from praisonai_browser.launcher import BrowserLauncher, count_extensions, extens
 
 websockets = pytest.importorskip("websockets")
 uvicorn = pytest.importorskip("uvicorn")
-pytest.importorskip("aiohttp")
+aiohttp = pytest.importorskip("aiohttp")
 
 GOAL = 'Search for "PraisonAI"\nthen open the first result'
 
@@ -140,6 +140,46 @@ async def test_progress_runner_does_not_take_a_cli_for_the_extension(bridge_port
         result = await run_browser_agent_with_progress(GOAL, port=bridge_port, timeout=0.5)
     assert result["success"] is False
     assert "Extension did not connect" in result["error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("origin", [None, "http://localhost:3000"])  # command line, web page
+@pytest.mark.parametrize("finished, expected", [(True, "completed"), (False, "cancelled")])
+async def test_status_after_the_caller_leaves(bridge_port, monkeypatch, tmp_path, origin, finished, expected):
+    from praisonai_browser.sessions import SessionManager
+
+    for name in ("HOME", "USERPROFILE"):  # the bridge stores its sessions in the home directory
+        monkeypatch.setenv(name, str(tmp_path))
+
+    async def receive(ws, key, value):
+        while (message := json.loads(await asyncio.wait_for(ws.recv(), 10))).get(key) != value:
+            pass
+        return message
+
+    url = f"ws://127.0.0.1:{bridge_port}/ws"
+    extension = await _connect_extension(url)
+    with patch("praisonai_browser.agent.BrowserAgent") as agent:
+        agent.return_value.max_steps = 5
+        agent.return_value.aprocess_observation = AsyncMock(return_value={"action": "done", "done": True})
+        caller = await websockets.connect(url, origin=origin)
+        await caller.send(json.dumps({"type": "start_session", "goal": GOAL}))
+        session_id = (await receive(extension, "type", "start_automation"))["session_id"]
+        if finished:
+            await extension.send(json.dumps(
+                {"type": "observation", "session_id": session_id, "step_number": 1}))
+            await receive(caller, "status", "completed")
+        await caller.close()
+    # The bridge has handled the disconnect once the extension is free again.
+    async with aiohttp.ClientSession() as http:
+        for _ in range(100):
+            async with http.get(f"http://127.0.0.1:{bridge_port}/health") as reply:
+                if not (await reply.json())["extension_busy"]:
+                    break
+            await asyncio.sleep(0.02)
+        else:
+            pytest.fail("the extension is still claimed")
+    await extension.close()
+    assert SessionManager().get_session(session_id)["status"] == expected
 
 
 @pytest.mark.parametrize("states, expected", [

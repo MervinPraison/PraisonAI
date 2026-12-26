@@ -27,6 +27,8 @@ export interface LoopInput extends Pick<ModelRequest, 'tools' | 'toolChoice' | '
   rest?(cut: ModelReply, request: ModelRequest, ask: (request: ModelRequest) => Promise<ModelReply>): Promise<ModelReply>;
   /** Given when somebody wants to know every reply, not only the last one. Added to as they arrive. */
   replies?: ModelReply[];
+  /** Calls at the end of `messages` that have no result yet. They run before the model is asked. */
+  unanswered?: LoopToolCall[];
 }
 
 /** The answer, and how the run came to it. */
@@ -58,6 +60,11 @@ export async function runLoop(run: LoopInput): Promise<LoopEnd> {
     if (signal?.aborted) throw cancelledOr(undefined, signal, reply.text);
     return reply;
   };
+
+  if (run.unanswered) {
+    messages.push(...await run.runTools(run.unanswered).catch((error) => { throw cancelledOr(error, signal); }));
+    await run.afterRound?.();
+  }
 
   for (let round = (run.roundsDone ?? 0) + 1; ; round++) {
     // Set when no tool may run any more: this request asks for the answer.
@@ -91,7 +98,7 @@ export async function runLoop(run: LoopInput): Promise<LoopEnd> {
 }
 
 /** Some servers send calls without an id, or all with the same one: neither the model nor a listener could tell their results apart. */
-function withOwnIds(calls: LoopToolCall[]): LoopToolCall[] {
+export function withOwnIds(calls: LoopToolCall[]): LoopToolCall[] {
   const seen = new Set<string>();
   return calls.map((call) => {
     // At most 40 characters: OpenAI refuses a longer id. A call that has its own stays the same object, which providers remember it by.
