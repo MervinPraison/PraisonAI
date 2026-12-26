@@ -281,9 +281,17 @@ class JsonReader {
   private schemasOfNext(): Json[] {
     const { isList, schemas, name } = this.open[this.open.length - 1];
     if (!isList) {
-      return choicesOf(this.root, schemas.map((schema) => (has(schema.properties, name) ? schema.properties[name] : schema.additionalProperties)));
+      return choicesOf(this.root, schemas.flatMap(({ properties, patternProperties, additionalProperties }) =>
+        (has(properties, name) ? [properties[name]] : [...Object.values(patternProperties ?? {}), additionalProperties])));
     }
-    return this.open[this.open.length - 1].items ??= choicesOf(this.root, schemas.flatMap((schema) => [schema.items, schema.prefixItems, schema.additionalItems]).flat());
+    const top = this.open[this.open.length - 1];
+    // A tuple has a schema for each place; what comes after them is all alike.
+    const place = top.value.length;
+    const first = ({ prefixItems, items }: Json): unknown[] => prefixItems ?? (Array.isArray(items) ? items : []);
+    if (schemas.some((schema) => place < first(schema).length)) {
+      return choicesOf(this.root, schemas.map((schema) => first(schema)[place] ?? restOf(schema)));
+    }
+    return top.items ??= choicesOf(this.root, schemas.map(restOf));
   }
 
   /** The value so far. What is closed is shared: it does not change any more. */
@@ -313,6 +321,9 @@ function matchAt(pattern: RegExp, text: string, at: number): string {
   pattern.lastIndex = at;
   return pattern.exec(text)?.[0] ?? '';
 }
+
+/** The schema of the items of a list that have none for their own place. */
+const restOf = ({ items, additionalItems }: Json): unknown => (Array.isArray(items) ? additionalItems : items);
 
 const has = (object: unknown, name: string): boolean => Boolean(object) && Object.prototype.hasOwnProperty.call(object, name);
 

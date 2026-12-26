@@ -120,6 +120,16 @@ it('leaves half of an enum word out, wherever the schema says it', () => {
   expect(last('{"list":["open","open', schema)).toEqual({ list: ['open'] });
 });
 
+it('has a schema for each place of a tuple, and for names that fit a pattern', () => {
+  const word = { enum: ['open', 'open late'] };
+  for (const tuple of [{ type: 'array', prefixItems: [word], items: { type: 'string' } }, { type: 'array', items: [word], additionalItems: { type: 'string' } }]) {
+    expect(last('["op', tuple)).toBeUndefined();
+    expect(last('["open","a long te', tuple)).toEqual(['open', 'a long te']);
+    expect(last('["open","a","b', tuple)).toEqual(['open', 'a', 'b']);
+  }
+  expect(last('{"x-a":"op', { type: 'object', patternProperties: { '^x-': word } })).toEqual({});
+});
+
 it('reads a schema that refers to itself, and one with a name that every object has', () => {
   const tree = { type: 'object', properties: { word: { enum: ['leaf'] }, inside: { $ref: '#' }, loop: { $ref: '#/$defs/a' }, lost: { $ref: '#/$defs/none' } }, $defs: { a: { $ref: '#/$defs/a' } } };
   expect(last('{"inside":{"inside":{"word":"le', tree)).toEqual({ inside: { inside: {} } });
