@@ -471,6 +471,17 @@ class TestAgentFile:
         path.write_text(data if isinstance(data, str) else yaml.safe_dump(data))
         return str(path)
 
+    def test_memory_in_a_file_is_named_and_left_out(self, tmp_path, caplog):
+        from praisonai_bot.cli.features.bots_cli import BotCapabilities
+
+        block = {"name": "helper", "memory": True}
+        with patch("praisonaiagents.Agent") as agent_class:
+            self._handler()._load_agent(self._write(tmp_path, block), BotCapabilities())
+            self._handler()._load_agent(None, BotCapabilities(), block)
+        from_file, from_block = (call.kwargs for call in agent_class.call_args_list)
+        assert "memory" not in from_file and from_block["memory"] is True
+        assert "--memory" in caplog.text
+
     @pytest.mark.parametrize("shape", ["mapping", "list", "single"])
     @pytest.mark.parametrize("settings, expected", [
         ({"model": "m1"}, {"llm": "m1"}),
@@ -478,7 +489,6 @@ class TestAgentFile:
         ({"model": "m1", "llm": "m2"}, {"llm": "m1"}),
         ({"model": "Auto"}, {}),
         ({"model": "${BOT_MODEL}"}, {"llm": "m3"}),
-        ({"memory": True}, {"memory": True}),
         ({"knowledge": ["a.pdf"]}, {"knowledge": ["a.pdf"]}),
         ({"knowledge": True}, {"knowledge": True}),
         ({"tools": ["search_web"]}, {"tools": ["search_web"]}),

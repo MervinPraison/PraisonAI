@@ -1207,7 +1207,9 @@ class BotHandler:
         agent = agents[0] if isinstance(agents, list) and agents else agents or config
         if not agent or not isinstance(agent, dict):
             _fail(f"Error: Agent file {file_path} has no agent settings")
-        return agent
+        if agent.get("memory"):
+            logger.warning("`memory` in %s is not used. Start the bot with --memory instead.", file_path)
+        return {k: v for k, v in agent.items() if k != "memory"}
 
     def _agent_from(self, config: Dict[str, Any], tools: List, agent_kwargs: Dict[str, Any]):
         """Build the agent that ``config`` describes. Command line options in ``agent_kwargs`` win."""
