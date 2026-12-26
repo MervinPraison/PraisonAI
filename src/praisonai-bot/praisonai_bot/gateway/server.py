@@ -1865,6 +1865,10 @@ class WebSocketGateway:
         self._tunnel = None
         self._tunnel_provider: Optional[str] = None
         self._tunnel_override: Optional[str] = None
+        # Origin the tunnel itself added to allowed_origins, removed
+        # again when the tunnel closes (#8519).
+        self._tunnel_origin: Optional[str] = None
+        self._tunnel_close_task: Optional[asyncio.Task] = None
         # Issue #2798/#3911: application-level connection-liveness heartbeat +
         # half-open reaper. The background task emits ``PING`` at the configured
         # interval and closes any session whose ``last_activity`` exceeds the
@@ -2308,6 +2312,17 @@ class WebSocketGateway:
             readiness; they never change the status code.
             """
             failing = await self._readiness_failures()
+            # With a tunnel this is reachable remotely (#8519), and a
+            # remote probe needs only the status; failure reasons name
+            # configured channels, so they are for an authenticated
+            # operator. Without a tunnel, keep the details an
+            # unauthenticated local probe (``gateway doctor``) has
+            # always read.
+            if self._tunnel_provider and await _check_auth(request) is not None:
+                return JSONResponse(
+                    {"ready": not failing},
+                    status_code=200 if not failing else 503,
+                )
             degraded = self._channel_readiness()[1]
             uptime = time.time() - self._started_at if self._started_at else 0
             return JSONResponse(
@@ -2382,7 +2397,13 @@ class WebSocketGateway:
             out and the token was not compared. Only failures are counted. A
             direct loopback peer (no forwarding headers) is never gated.
             """
-            direct_local = is_loopback(peer_ip or "") and not _has_forwarding_headers(headers)
+            # With a tunnel, the loopback peer may be relaying a public
+            # client, so it gets no direct-local exemption (#8519).
+            direct_local = (
+                is_loopback(peer_ip or "")
+                and not _has_forwarding_headers(headers)
+                and not getattr(self, "_tunnel_provider", None)
+            )
             if direct_local:
                 return token_matches(token, self.config.auth_token), 0.0
             key = _client_subject(peer_ip, headers)
@@ -2561,7 +2582,21 @@ class WebSocketGateway:
             configured, this returns the raw socket peer — today's behaviour.
             """
             peer = peer_ip or "unknown"
-            return _attribute(peer, headers, _trusted_proxy_list())
+            trusted = _trusted_proxy_list()
+            if getattr(self, "_tunnel_provider", None) and is_loopback(peer):
+                # The gateway's own tunnel program is the loopback hop
+                # relaying public clients; cloudflared/ngrok append the
+                # real client to X-Forwarded-For, so trusting that one
+                # hop for attribution gives each tunnel client its own
+                # rate-limit/budget bucket instead of collapsing
+                # everyone onto the tunnel peer. The resolver walks the
+                # chain right-to-left, so a spoofed prefix is never
+                # believed. Scoped to attribution only: the trusted
+                # list itself is unchanged, so X-Operator-Id trust is
+                # not extended to tunnel traffic, and a non-loopback
+                # peer gains nothing (#8519).
+                trusted = [*trusted, peer]
+            return _attribute(peer, headers, trusted)
 
         def _trusted_proxy_list() -> list:
             """Return the live declared trusted-proxy set (IPs / CIDRs)."""
@@ -2593,11 +2628,22 @@ class WebSocketGateway:
         def _attribute(peer, headers, trusted) -> str:
             if resolve_ingress_attribution is None or not trusted:
                 return peer
+            # A proxy may append its verified client as a separate
+            # X-Forwarded-For field instead of extending the client's
+            # field; headers.get() would return only the first
+            # (possibly spoofed) one. Join every field in order and
+            # let the resolver walk right-to-left (#8519).
+            get_list = getattr(headers, "get_list", None) or getattr(
+                headers, "getlist", None
+            )
+            forwarded = (
+                ", ".join(get_list("x-forwarded-for"))
+                if get_list is not None
+                else headers.get("x-forwarded-for")
+            )
             attr = resolve_ingress_attribution(
                 peer_ip=peer,
-                forwarded_for=parse_forwarded_for(
-                    headers.get("x-forwarded-for")
-                ),
+                forwarded_for=parse_forwarded_for(forwarded),
                 real_ip=headers.get("x-real-ip"),
                 trusted_proxies=trusted,
             )
@@ -2721,8 +2767,10 @@ class WebSocketGateway:
             # Only a *direct* local connection is exempt: a loopback peer that
             # carries forwarding headers is a local proxy relaying remote
             # clients (uvicorn proxy_headers is off, #6428).
-            _direct_local = is_loopback(peer_ip) and not _has_forwarding_headers(
-                websocket.headers
+            _direct_local = (
+                is_loopback(peer_ip)
+                and not _has_forwarding_headers(websocket.headers)
+                and not self._tunnel_provider
             )
             # With a tunnel, a loopback bind serves remote clients as well.
             _local_bind = is_loopback(self._host) and not self._tunnel_provider
@@ -3735,10 +3783,14 @@ class WebSocketGateway:
 
         async def announce_and_shutdown(sockets: Any = None) -> None:
             # SIGTERM and SIGINT end here without ``stop()`` (Issue #8066).
+            # Flip draining first: if the tunnel opener has not created
+            # its handle yet, its draining check must reject a late
+            # startup instead of publishing during shutdown (#8519).
+            self._draining = True
             await self._announce_drain()
             # Not only in the ``finally`` of ``serve()``: uvicorn then raises the
             # signal again, and an unhandled SIGTERM ends the process at once.
-            await self._close_tunnel()
+            await self._close_tunnel(wait_for_startup=True)
             await uvicorn.Server.shutdown(server, sockets)
 
         server.shutdown = announce_and_shutdown
@@ -3857,7 +3909,7 @@ class WebSocketGateway:
             # Uvicorn leaves the port open when ``serve()`` is cancelled.
             for listener in getattr(server, "servers", ()):
                 listener.close()
-            await self._close_tunnel()
+            await self._close_tunnel(wait_for_startup=True)
             self._disarm_watchdog()
             self._vitals.stop()
             if self._hook_coalescer is not None:
@@ -3895,17 +3947,24 @@ class WebSocketGateway:
 
     async def _open_tunnel(self) -> None:
         """Open the tunnel and print its address; without one, serve locally."""
-        from .tunnel import GatewayTunnel
+        from .tunnel import GatewayTunnel, tunnel_target_host
 
         loaded = self._loaded_config
         if loaded and not self._tunnel_override and not (loaded.get("gateway") or {}).get("tunnel"):
             return  # a reload removed it during the start
-        tunnel = self._tunnel = GatewayTunnel(self._tunnel_provider, self._port)
+        if getattr(self, "_draining", False):
+            return  # shutdown began before the tunnel was created
+        tunnel = self._tunnel = GatewayTunnel(
+            self._tunnel_provider, self._port, host=tunnel_target_host(self._host)
+        )
         starting = asyncio.create_task(tunnel.start())
         try:
-            # A stop request only sets ``should_exit``, and a reload that removes the
-            # tunnel only takes it from ``self``, so look at both meanwhile.
-            while not starting.done() and not self._server.should_exit and self._tunnel is tunnel:
+            # A stop request only sets ``should_exit``/``_draining``, and a
+            # reload that removes the tunnel only takes it from ``self``,
+            # so look at all of them meanwhile.
+            while (not starting.done() and not self._server.should_exit
+                   and not getattr(self, "_draining", False)
+                   and self._tunnel is tunnel):
                 await asyncio.wait({starting}, timeout=0.2)
         finally:
             if not starting.done():
@@ -3921,21 +3980,69 @@ class WebSocketGateway:
                 "No public address, serving locally only: %s", str(exc) or type(exc).__name__
             )
             return
-        if self._tunnel is not tunnel:
+        if (self._tunnel is not tunnel or getattr(self, "_draining", False)
+                or self._server.should_exit):
+            # Shutdown (or a reload) won the race while the program was
+            # starting: never publish the address late.
             await tunnel.close()
+            if self._tunnel is tunnel:
+                self._tunnel = None
             return
         # A browser page served from the public address sends it as its Origin.
-        self.config.allowed_origins = [*(self.config.allowed_origins or []), address]
-        print(f"Public URL: {address}", flush=True)
+        if address not in (self.config.allowed_origins or []):
+            self.config.allowed_origins = [*(self.config.allowed_origins or []), address]
+            self._tunnel_origin = address
+        try:
+            print(f"Public URL: {address}", flush=True)
+        except Exception as exc:
+            # The address could not be published (e.g. a broken pipe):
+            # do not leave a public route running behind a gateway the
+            # operator was told is local-only.
+            await self._close_tunnel()
+            logger.error(
+                "No public address, serving locally only: %s", str(exc) or type(exc).__name__
+            )
 
-    async def _close_tunnel(self) -> None:
-        """End the tunnel program, if one runs (idempotent)."""
-        tunnel, self._tunnel = self._tunnel, None
-        if tunnel is not None:
-            try:
-                await tunnel.close()
-            except Exception as exc:
-                logger.warning("Could not close the tunnel: %s", exc)
+    async def _close_tunnel(self, *, wait_for_startup: bool = False) -> None:
+        """End the tunnel program, if one runs (idempotent).
+
+        Ownership is released only after close settles: if shutdown
+        begins while the tunnel is still starting (or this call is
+        cancelled), the handle stays so a later cleanup can still stop
+        the child instead of losing it. The origin startup itself
+        added is removed at the same point, so a restart of this
+        gateway object does not keep accepting the dead address.
+
+        A reload that removes the tunnel does not block on a pending
+        spawn: the close settles in the background and the opener
+        joins it. Shutdown paths pass ``wait_for_startup=True`` so
+        the child is gone before the process can exit.
+        """
+        tunnel = getattr(self, "_tunnel", None)
+        if tunnel is None:
+            return
+        start_task = getattr(tunnel, "_start_task", None)
+        if (not wait_for_startup and start_task is not None
+                and not start_task.done()):
+            pending = getattr(self, "_tunnel_close_task", None)
+            if pending is None or pending.done():
+                self._tunnel_close_task = asyncio.create_task(
+                    self._close_tunnel(wait_for_startup=True)
+                )
+            return
+        try:
+            await tunnel.close()
+        except Exception as exc:
+            logger.warning("Could not close the tunnel: %s", exc)
+            return
+        if getattr(self, "_tunnel", None) is tunnel:
+            self._tunnel = None
+            origin = getattr(self, "_tunnel_origin", None)
+            self._tunnel_origin = None
+            if origin is not None:
+                self.config.allowed_origins = [
+                    o for o in (self.config.allowed_origins or []) if o != origin
+                ]
 
     async def _cancel_liveness_task(self) -> None:
         """Stop the connection-liveness heartbeat/reaper task (idempotent)."""
