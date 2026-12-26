@@ -3854,11 +3854,16 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
 
     @staticmethod
     def _prompt_with_steering(prompt, notes):
-        """Fold steering notes into the prompt; a list keeps its image parts."""
+        """Fold steering notes into the prompt; in a list, into the first text part: the history keeps that one."""
         if not notes:
             return prompt
         text = "\n\n".join(note["content"] for note in notes)
-        return [*prompt, {"type": "text", "text": text}] if isinstance(prompt, list) else f"{prompt}\n\n{text}"
+        if not isinstance(prompt, list):
+            return f"{prompt}\n\n{text}"
+        for i, part in enumerate(prompt):
+            if part.get("type") == "text":
+                return [*prompt[:i], {**part, "text": f"{part['text']}\n\n{text}"}, *prompt[i + 1:]]
+        return [*prompt, {"type": "text", "text": text}]
 
     def _notify_llm(self, event, **metrics):
         """Fire the ``llm_start``/``llm_end`` display callback for one streamed request."""

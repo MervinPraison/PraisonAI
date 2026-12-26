@@ -197,6 +197,22 @@ def test_only_the_events_of_this_turn_are_taken_out_of_a_text():
     assert without_events(s, f"{quoted}\n\n{event}") == quoted.strip()
 
 
+def test_a_turn_remembers_all_its_events_and_drops_them_at_its_end(monkeypatch):
+    from praisonaiagents.agent.turn_lock import _bind_turn_id
+
+    s = _Steerable()
+    monkeypatch.setattr(s._message_steering, "_check_interval", 0)
+    with _bind_turn_id(s):
+        events = []
+        for n in range(1001):
+            s.steer(f"event {n}.", source="ci")
+            events.append(s._check_steering_messages())
+        with _bind_turn_id(s):  # a nested turn
+            pass
+        assert without_events(s, "\n\n".join(["go", events[0], events[-1]])) == "go"
+    assert s._external_events == {}
+
+
 def test_learning_leaves_events_out():
     from praisonaiagents.agent.memory_mixin import MemoryMixin
 

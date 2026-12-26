@@ -6,7 +6,7 @@ Integrates with existing message queue infrastructure.
 """
 import time
 import logging
-from typing import List, Optional, Dict, Any, Tuple
+from typing import List, Optional, Dict, Any
 from .message_queue import AgentMessageQueue, MessagePriority
 from .protocols import (
     MessageSteeringProtocol, 
@@ -14,6 +14,7 @@ from .protocols import (
     SteeringPriority,
     AgentSteeringProtocol
 )
+from .turn_lock import _current_turn_id
 
 logger = logging.getLogger(__name__)
 
@@ -27,10 +28,14 @@ class _ExternalEvent(str):
 
 
 def without_events(agent: Any, text: str) -> str:
-    """``text`` without the events this turn of ``agent`` added to it: they are not the user's words."""
+    """``text`` without the events that running turns of ``agent`` got: they are not the user's words.
+
+    Turns that overlap share the chat history, so each one also leaves out the events of the others.
+    """
     own = text
-    for event in getattr(agent, "_external_events", ()):
-        own = own.replace(event, "")
+    for events in list(getattr(agent, "_external_events", {}).values()):
+        for event in events:
+            own = own.replace(event, "")
     return text if own == text else own.strip()
 
 
@@ -201,10 +206,6 @@ class SteeringMixin:
     delegating implementation to MessageSteering.
     """
 
-    # Events given to the model since the last finished turn. Replaced, never
-    # changed in place: a fork of the agent starts with the same tuple.
-    _external_events: Tuple[str, ...] = ()
-
     def _init_message_steering(self, message_steering=False):
         """Initialize message steering if enabled."""
         if message_steering is True:
@@ -298,7 +299,8 @@ class SteeringMixin:
         preserved consistently on every injection path.
         """
         if isinstance(content, _ExternalEvent):
-            self._external_events = (*self._external_events, str(content))[-1000:]
+            turns = self.__dict__.setdefault("_external_events", {})  # turn id -> events, until that turn ends
+            turns.setdefault(_current_turn_id(self), []).append(str(content))
             return str(content)
         if priority == "INTERRUPT":
             return f"\n[INTERRUPT USER GUIDANCE]: {content}\nPlease stop current work and follow this guidance immediately."

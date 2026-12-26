@@ -2827,7 +2827,6 @@ class ToolExecutionMixin:
 
         # Auto-learning extraction (opt-in via LearnConfig(mode=LearnMode.AGENTIC))
         self._process_auto_learning()
-        self._external_events = ()
 
         # Periodic nudge (opt-in via LearnConfig(nudge_interval>0)).
         # Appends a system note to chat_history so it is visible on the NEXT

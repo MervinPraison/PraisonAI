@@ -156,7 +156,69 @@ def test_memory_and_learning_get_what_the_user_wrote(stub, monkeypatch, mode, ro
     assert _carriers(1) == ["user"]
     assert stored == [prompt]
     assert [message["content"] for message in learned[0]] == [prompt, "hello"]
-    assert agent._external_events == ()
+    assert agent._external_events == {}
+
+
+@every_path
+def test_a_turn_that_ends_leaves_the_events_of_a_running_one(stub, monkeypatch, mode, route):
+    """A sync and an async turn may overlap: neither saves the events of the other as words of the user."""
+    stored, learned = [], []
+    agent = _steered_agent(route, stub, [lambda query: "found it"])
+    agent.tools[0].__name__ = "lookup"
+    agent._memory_instance = object()
+    monkeypatch.setattr(agent, "_persist_memory_turn", lambda user, answer: stored.append(user))
+    monkeypatch.setattr(agent, "_process_auto_learning", lambda: learned.append(agent._recent_learning_messages()))
+    agent.steer(NOTE, source="ci")
+
+    def another_turn():
+        STATE["tool_rounds"] = 0
+        assert _run(agent, "chat" if "achat" in mode else "achat", "other") == "hello"
+        STATE["tool_rounds"] = 1
+        agent.steer(f"later {NOTE}", source="ci")
+
+    _during_reply(monkeypatch, 1, another_turn)
+    assert _run(agent, mode) == "hello"
+    assert _carriers(3) == ["user", "user"]
+    assert stored == ["other", "go"]
+    assert len(learned) == 2 and NOTE not in str(learned)
+    assert agent._external_events == {}
+
+
+@every_path
+@pytest.mark.parametrize("text_parts", [1, 0])
+def test_guidance_for_an_image_prompt_stays_in_the_history(stub, mode, route, text_parts):
+    agent = _steered_agent(route, stub, [])
+    agent.steer(NOTE)
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
+    prompt = [image, *[{"type": "text", "text": "what is this"}] * text_parts]
+    assert _run(agent, mode, prompt) == "hello"
+    assert _run(agent, mode, "and now") == "hello"
+    assert _carriers(1) == ["user"]
+    if mode != "stream" or route == "openai_client":  # a LiteLLM stream takes the note itself, for a text prompt too
+        assert _carriers(2) == ["user"]
+    assert prompt == [image, *[{"type": "text", "text": "what is this"}] * text_parts]
+
+
+@pytest.mark.parametrize("way", ["filter", "terminal"])
+def test_an_event_taken_outside_chat_belongs_to_its_turn(stub, monkeypatch, way):
+    from praisonaiagents.agent.agent import Agent
+    from praisonaiagents.agent.turn_history import chat_with_transcript_filter
+
+    stored = []
+    monkeypatch.setattr(Agent, "_persist_memory_turn", lambda self, user, answer: stored.append(user))
+    agent = _steered_agent("openai_client", stub, [])
+    agent._memory_instance = object()
+    agent.steer(NOTE, source="ci")
+    _during_reply(monkeypatch, 1, lambda: asyncio.run(agent.achat("other")))
+    if way == "filter":
+        assert chat_with_transcript_filter(agent, "go", should_commit=lambda reply: True) == "hello"
+    else:
+        monkeypatch.setattr("sys.stdout.isatty", lambda: True, raising=False)
+        agent.verbose = True
+        assert agent.start("go", output="verbose") == "hello"
+    assert _carriers(1) == ["user"]
+    assert stored == ["other", "go"]
+    assert not getattr(agent, "_external_events", None)
 
 
 @every_path
