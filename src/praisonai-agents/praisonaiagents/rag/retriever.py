@@ -240,8 +240,8 @@ class SmartRetriever:
                 metadata = item.get('metadata') or {}
                 metadata = dict(metadata) if isinstance(metadata, dict) else {}
                 for key in ('source', 'filename'):  # typed items have them outside the metadata
-                    if item.get(key):
-                        metadata.setdefault(key, item[key])
+                    if item.get(key) and metadata.get(key) is None:
+                        metadata[key] = item[key]
                 normalized.append({
                     'text': str(text),
                     'metadata': metadata,
