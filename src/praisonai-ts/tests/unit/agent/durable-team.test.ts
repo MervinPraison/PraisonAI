@@ -212,6 +212,17 @@ it('ends a cancelled run and one with a failed task, and leaves one open that an
   expect(await journal.interruptedRuns()).toEqual([id]);
 });
 
+it('runs a task later that was not run because an error of the model had ended the one before it', async () => {
+  const team = (script: Parameters<typeof mockModel>[0]) => {
+    const members = [agent('A', script), agent('B', ['two'])];
+    const one = new Task({ name: 'one', description: 'x', agent: members[0] });
+    return make(members, { process: 'parallel', tasks: [one, new Task({ name: 'two', description: 'y', agent: members[1], context: [one] })] });
+  };
+  const first = team([modelError(503)]);
+  await expect(first.start('Go')).rejects.toThrow('503');
+  expect(await team(['one']).start('Go', { resumeRunId: first.lastDurableRunId })).toEqual(['one', 'two']);
+});
+
 it('is cancelled while the journal is opened', async () => {
   const stop = new AbortController();
   const team = make([agent('A', [])]);
