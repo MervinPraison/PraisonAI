@@ -3015,10 +3015,9 @@ class OpenAIClient:
                     # Return every truncated piece gathered so far, not just the last.
                     final_response.choices[0].message.content = _continuation.text
                 break
-            # Charge the previous round before acquiring more tokens. Do this
+            # Charge the previous round before paying for the next one. Do this
             # outside the transport fallback so a budget stop ends the turn.
-            if (getattr(rate_limiter, "tokens_per_minute", None) is not None
-                    and usage_callback is not None and _unreported_usage is not None):
+            if usage_callback is not None and _unreported_usage is not None:
                 preceding, _unreported_usage = _unreported_usage, None
                 usage_callback(preceding)
 
@@ -3137,9 +3136,6 @@ class OpenAIClient:
                     cost=None,
                     latency_ms=(time.time() - iteration_start_time) * 1000
                 )
-                # The agent records nothing on None; report the earlier billed call.
-                if usage_callback is not None and _unreported_usage is not None:
-                    usage_callback(_unreported_usage)
                 return None
 
             # Record usage for THIS billed completion. Every tool-loop iteration
@@ -3147,10 +3143,7 @@ class OpenAIClient:
             # not once after the loop — or intermediate completions are dropped
             # from session totals and by_model/by_agent rollups (Issue #3933).
             self._track_token_usage(final_response, model, *usage_agent)
-            if usage_callback is not None:
-                if _unreported_usage is not None:
-                    usage_callback(_unreported_usage)
-                _unreported_usage = final_response
+            _unreported_usage = final_response
 
             # Trigger llm_end callback with cost/latency metrics — mirrors the
             # sync tool-loop so async agents also emit LLM spans and cost figures
