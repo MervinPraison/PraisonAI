@@ -24,7 +24,7 @@ import sys
 import time
 import uuid
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from enum import Enum
 from itertools import chain
 from types import SimpleNamespace
@@ -40,6 +40,7 @@ if TYPE_CHECKING:
 from praisonaiagents.agent.launch_security import token_matches
 from praisonaiagents.gateway import (
     GatewayConfig,
+    MultiChannelGatewayConfig,
     SessionConfig,
     GatewayEvent,
     GatewayMessage,
@@ -1420,6 +1421,48 @@ class _GatewayRequestChannel:
         return list(gw_reqs.values()) if (
             gw_reqs := self._gateway._open_requests.get(session_id)
         ) else []
+
+
+def _typed_config_to_mapping(cfg: MultiChannelGatewayConfig) -> Dict[str, Any]:
+    """Return ``cfg`` as a new mapping in the shape of ``gateway.yaml``.
+
+    Of ``cfg.gateway`` it holds only the limits that ``start_with_config``
+    reads from the mapping; the gateway constructor owns the other settings.
+    Do not use ``to_dict()`` here: it masks secrets.
+    """
+    agents = dict(cfg.agents or {})
+    channels: Dict[str, Any] = {}
+    for name, ch in (cfg.channels or {}).items():
+        entry = dict(ch.metadata or {})
+        entry.setdefault("platform", ch.channel_type or name)
+        routes = dict(ch.routes or {"default": "default"})
+        if routes == {"default": "default"} and "default" not in agents:
+            # The dataclass default names an agent that does not exist.
+            routes = {"default": next(iter(agents), "default")}
+        entry.update(routes=routes, enabled=ch.enabled)
+        for key, value in (("token", ch.token_env), ("app_token", ch.app_token_env)):
+            # An upper-case name is an environment variable. The rest is kept as
+            # written: ``from_dict`` stores literals and ``${VAR}`` here too.
+            if isinstance(value, str) and re.fullmatch(r"[A-Z_][A-Z0-9_]*", value):
+                value = f"${{{value}}}"
+            if value:
+                entry[key] = value
+        channels[name] = entry
+
+    mapping: Dict[str, Any] = {"agents": agents, "channels": channels}
+    defaults, limits = GatewayConfig(), {}
+    for key in ("max_concurrent_runs", "queue_depth", "overflow_policy",
+                "max_concurrent_runs_per_scope"):
+        if getattr(cfg.gateway, key) != getattr(defaults, key):
+            limits[key] = getattr(cfg.gateway, key)
+    if limits:
+        mapping["gateway"] = limits
+    if cfg.hooks:
+        entries = [dict(h) if isinstance(h, Mapping) else asdict(h) for h in cfg.hooks]
+        mapping["hooks"] = [
+            {k: v for k, v in entry.items() if v is not None} for entry in entries
+        ]
+    return mapping
 
 
 class WebSocketGateway:
@@ -10971,20 +11014,24 @@ class WebSocketGateway:
 
     @classmethod
     def load_gateway_config(
-        cls, config_path: Union[str, Mapping[str, Any]]
+        cls, config_path: Union[str, Mapping[str, Any], MultiChannelGatewayConfig]
     ) -> Dict[str, Any]:
         """Load and parse a gateway configuration.
 
         Performs environment variable substitution on all string values.
 
         Args:
-            config_path: Path to a gateway.yaml file, or an in-memory mapping
-                with the same shape. A mapping runs the same migration and
-                validation as a file and is not modified.
+            config_path: Path to a gateway.yaml file, an in-memory mapping
+                with the same shape, or a ``MultiChannelGatewayConfig``. The
+                in-memory forms run the same migration and validation as a
+                file and are not modified. Of a typed config's ``gateway``,
+                the result holds only the run limits that are not defaults.
 
         Returns:
             Parsed configuration dictionary with env vars resolved.
         """
+        if isinstance(config_path, MultiChannelGatewayConfig):
+            config_path = _typed_config_to_mapping(config_path)
         if isinstance(config_path, Mapping):
             import copy
 
@@ -15008,7 +15055,7 @@ class WebSocketGateway:
         self.apply_hot_reload({"gateway.logging.level"}, {"gateway": gw_cfg})
 
     async def start_with_config(
-        self, config_path: Union[str, Mapping[str, Any]]
+        self, config_path: Union[str, Mapping[str, Any], MultiChannelGatewayConfig]
     ) -> None:
         """Start the gateway with a gateway.yaml configuration.
 
@@ -15019,8 +15066,25 @@ class WebSocketGateway:
             config_path: Path to gateway.yaml, or an in-memory mapping with
                 the same shape. A mapping gets the same validation, migration
                 and ``identity:`` handling; file watching and SIGHUP reload
-                apply only to a path.
+                apply only to a path. Also takes a ``MultiChannelGatewayConfig``
+                ``cfg``, on a ``WebSocketGateway(config=cfg.gateway)``. Any
+                other gateway raises ``ValueError`` if ``cfg.gateway`` is set.
         """
+        if isinstance(config_path, MultiChannelGatewayConfig):
+            typed = config_path.gateway
+            # The constructor owns the token, session store and executor, so
+            # copying some of the settings here would be wrong.
+            if typed is not self.config and typed != GatewayConfig():
+                raise ValueError(
+                    "This gateway was not built with the 'gateway' settings of the typed "
+                    "config. Build it as WebSocketGateway(config=cfg.gateway)."
+                )
+            if any("${" in str(t) for t in (typed.auth_token, *(typed.auth_scopes or ()))):
+                raise ValueError(
+                    "Typed gateway settings take real tokens, not ${VAR}. Resolve auth_token "
+                    "and auth_scopes first, or leave auth_token unset for GATEWAY_AUTH_TOKEN."
+                )
+            config_path = _typed_config_to_mapping(config_path)
         cfg = self.load_gateway_config(config_path)
         # In-memory config has no file to watch or reload from.
         if isinstance(config_path, Mapping):
