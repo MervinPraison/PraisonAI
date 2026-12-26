@@ -3,6 +3,7 @@
 import * as http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
+import { until } from '../../helpers/wait';
 
 import { Agent } from '../../../src/agent';
 import { FunctionTool } from '../../../src/tools/decorator';
@@ -277,7 +278,7 @@ describe('delivery', () => {
     await out.flush();
     expect(received.map((r) => r.spans.length)).toEqual([2, 2, 1]);
     out.startSpan('later').end();
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    await until(() => received.length > 3);
     expect(received).toHaveLength(4);
 
     const full = new OtlpExporter({ name: 'vendor', url: 'http://127.0.0.1:1/v1/traces', batchSize: 10_000 });

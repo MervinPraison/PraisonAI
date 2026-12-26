@@ -98,7 +98,9 @@ describe('maxExecutionTime', () => {
     const time = holdLimit();
     const agent = agentWith({ maxExecutionTime: LIMIT, retry: { maxRetries: 3, baseDelay: 300, maxDelay: 300 } }, () => ({ status: 503 }));
     const run = expect(agent.chat('go')).rejects.toMatchObject(outOfTime);
-    await until(() => (setTimeout as unknown as jest.Mock).mock.calls.some(([, ms]) => ms >= 100_000), 'the wait before a retry');
+    await server.waitForRequests(1);
+    // 300 s and at most half of that on top; a request has 600 s.
+    await until(() => (setTimeout as unknown as jest.Mock).mock.calls.some(([, ms]) => ms >= 300_000 && ms <= 450_000), 'the wait before a retry');
     await time.ring();
     await run;
     expect(server.requests).toHaveLength(1);
