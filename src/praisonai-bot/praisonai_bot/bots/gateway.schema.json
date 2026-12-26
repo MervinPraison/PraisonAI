@@ -1247,6 +1247,72 @@
       "title": "TtsConfigSchema",
       "type": "object"
     },
+    "GatewayExecutorLimitsSchema": {
+      "additionalProperties": false,
+      "description": "Limits of one turn in its own process (``gateway.executor.limits``).",
+      "properties": {
+        "wall_seconds": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "End the process of a turn after this time.",
+          "title": "Wall Seconds"
+        },
+        "memory_mb": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Address space of the process, and of each program it starts. This is more than the memory they use. Not applied on Windows and macOS.",
+          "title": "Memory Mb"
+        }
+      },
+      "title": "GatewayExecutorLimitsSchema",
+      "type": "object"
+    },
+    "GatewayExecutorSchema": {
+      "additionalProperties": false,
+      "description": "Where the turns of WebSocket sessions run (``gateway.executor``).",
+      "properties": {
+        "kind": {
+          "enum": [
+            "in_process",
+            "subprocess"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "limits": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GatewayExecutorLimitsSchema"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "title": "GatewayExecutorSchema",
+      "type": "object"
+    },
     "HealthMonitorSchema": {
       "additionalProperties": false,
       "description": "Schema for the gateway channel health-monitor block (``gateway.health``).\n\nMirrors the knobs read by ``gateway/server.py`` (via\n``HealthMonitorConfig.from_dict``) so a misspelled threshold is caught at\nload time instead of silently falling back to the default.",
@@ -1839,6 +1905,18 @@
           ],
           "default": null,
           "title": "Per Turn Timeout"
+        },
+        "executor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GatewayExecutorSchema"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "With kind subprocess, each turn of a WebSocket session runs in a new process that can be killed alone. Such a turn has no live token stream, denies tools that need approval and does not run hooks added in Python. The limits apply only to it. Set max_concurrent_runs to bound the number of processes. Read when the gateway starts."
         },
         "ssl_cert": {
           "anyOf": [
