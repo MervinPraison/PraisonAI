@@ -596,19 +596,25 @@ class GatewayApiEndpoints:
         old = self._gw.get_session(oldest) if oldest else None
         if old is not None and not getattr(old, "_is_executing", False):
             self._gw.close_session(oldest)
-        # Under a scope policy, bind the session to the API credential so a
-        # WebSocket client with another token cannot resume it.
+        # Under a scope policy or verified trusted-proxy identity, bind the
+        # session to the operator credential so another operator cannot resume it.
         owner = self._rate_key_var.get()
         cfg = getattr(self._gw, "config", None)
-        if getattr(cfg, "has_scope_policy", False) and getattr(session, "_owner", None) is None \
-                and owner and owner.startswith("token:"):
-            session._owner = owner
+        if getattr(session, "_owner", None) is None and owner:
+            if owner.startswith("operator:") or (
+                getattr(cfg, "has_scope_policy", False) and owner.startswith("token:")
+            ):
+                session._owner = owner
         return session
 
     # Per-request stable identity for the per-user request budget (#6215);
     # inherited by the turn's task/stream context like ``_stream_turn_var``.
     _rate_key_var: "contextvars.ContextVar[Optional[str]]" = (
         contextvars.ContextVar("praisonai_gw_rate_key", default=None)
+    )
+    # Verified operator identity asserted by a fronting trusted proxy (#8279).
+    _operator_identity_var: "contextvars.ContextVar[Optional[str]]" = (
+        contextvars.ContextVar("praisonai_gw_operator_identity", default=None)
     )
 
     @staticmethod
@@ -631,11 +637,17 @@ class GatewayApiEndpoints:
         host = getattr(client, "host", None)
         return f"ip:{host}" if host else "ip:unknown"
 
-    def _bind_rate_key(self, request: Any) -> None:
+    def _bind_rate_key(
+        self, request: Any, *, operator_identity: Optional[str] = None
+    ) -> None:
         """Bind this request's per-user budget key for its turn (#6215).
 
         Called by the auth-guarded route wrapper after auth has passed.
         """
+        self._operator_identity_var.set(operator_identity)
+        if operator_identity:
+            self._rate_key_var.set(operator_identity)
+            return
         cfg = getattr(self._gw, "config", None)
         token = getattr(cfg, "auth_token", None)
         self._rate_key_var.set(self._rate_key(request, token))
@@ -645,21 +657,27 @@ class GatewayApiEndpoints:
         """Derive a stable per-caller session key from the request.
 
         Uses an ``OpenAI-Session``/``X-Session-Id`` header when supplied so a
-        client can pin a conversation; otherwise falls back to a hash of the
-        bearer token (shared operator) so repeated calls reuse one agent
-        session. The key is part of the stored session id, so it never holds
-        any of the token itself.
+        client can pin a conversation (scoped by verified trusted-proxy
+        operator identity when present so distinct operators never collide);
+        otherwise falls back to the verified trusted-proxy operator identity or
+        a hash of the bearer token (shared operator) so repeated calls reuse
+        one agent session. The key is part of the stored session id, so it
+        never holds any of the token itself.
 
-        With no session header and no bearer token (e.g. auth disabled), we mint
-        a fresh unique key per request rather than a shared literal so unrelated
-        callers never land in the *same* agent session and silently share memory
-        (Issue #2715 review, Greptile P2). Such callers are stateless by design;
-        they should pass a session header to pin a conversation.
+        With no session header, verified operator identity, or bearer token
+        (e.g. auth disabled), we mint a fresh unique key per request rather
+        than a shared literal so unrelated callers never land in the *same*
+        agent session and silently share memory (Issue #2715 review, Greptile
+        P2). Such callers are stateless by design; they should pass a session
+        header to pin a conversation.
         """
+        verified_operator = GatewayApiEndpoints._operator_identity_var.get()
         for header in ("openai-session", "x-session-id"):
             val = request.headers.get(header)
             if val:
-                return val
+                return f"{verified_operator}:{val}" if verified_operator else val
+        if verified_operator:
+            return verified_operator
         auth = request.headers.get("authorization", "")
         if auth.startswith("Bearer "):
             return "token:" + hashlib.sha256(auth[7:].encode("utf-8")).hexdigest()[:16]

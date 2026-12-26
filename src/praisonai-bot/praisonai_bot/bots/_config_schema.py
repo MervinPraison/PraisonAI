@@ -985,6 +985,53 @@ class OperatorGrantSchema(BaseModel):
     agents: Optional[List[str]] = None
 
 
+class TokenGrantSchema(BaseModel):
+    """Per-token entry under ``gateway.auth.tokens``."""
+    model_config = ConfigDict(extra="forbid")
+
+    token: str
+    scopes: List[str] = Field(default_factory=list)
+    agents: Optional[List[str]] = None
+
+
+class TrustedProxyAuthSchema(BaseModel):
+    """Trusted-proxy operator auth policy under ``gateway.auth.trusted_proxy`` (#8279)."""
+    model_config = ConfigDict(extra="forbid")
+
+    identity_header: str = "X-Operator-Id"
+    scopes_by_user: Dict[str, Union[List[str], OperatorGrantSchema]] = Field(
+        default_factory=dict
+    )
+    allow_unlisted: bool = False
+    default_scopes: List[str] = Field(default_factory=list)
+
+    @field_validator("allow_unlisted", mode="before")
+    @classmethod
+    def _strict_allow_unlisted(cls, v: Any) -> bool:
+        if v is None:
+            return False
+        if not isinstance(v, bool):
+            raise ValueError("trusted_proxy.allow_unlisted must be a boolean")
+        return v
+
+    @field_validator("default_scopes", mode="before")
+    @classmethod
+    def _strict_default_scopes(cls, v: Any) -> Any:
+        if v is None:
+            return []
+        if isinstance(v, str) or not isinstance(v, (list, tuple)):
+            raise ValueError("trusted_proxy.default_scopes must be a list of scope names")
+        return list(v)
+
+
+class GatewayAuthSchema(BaseModel):
+    """Typed schema for ``gateway.auth`` (tokens and trusted_proxy)."""
+    model_config = ConfigDict(extra="forbid")
+
+    tokens: Optional[List[TokenGrantSchema]] = None
+    trusted_proxy: Optional[TrustedProxyAuthSchema] = None
+
+
 class GatewayExecutorLimitsSchema(BaseModel):
     """Limits of one turn in its own process (``gateway.executor.limits``)."""
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
@@ -1031,7 +1078,7 @@ class GatewayServerSchema(BaseModel):
     cors_origins: Optional[List[str]] = None
     allowed_origins: Optional[List[str]] = None
     auth_token: Optional[str] = None
-    auth: Optional[Dict[str, Any]] = None
+    auth: Optional[GatewayAuthSchema] = None
     # Issue #6253: token -> [scopes] or {scopes: [...], agents: [...]}.
     auth_scopes: Optional[Dict[str, Union[List[str], OperatorGrantSchema]]] = None
     max_connections: Optional[int] = Field(None, ge=0)

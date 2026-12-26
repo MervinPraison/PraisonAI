@@ -21,7 +21,7 @@ from typing import (
 )
 
 if TYPE_CHECKING:  # pragma: no cover - typing only, no runtime import cost
-    from .protocols import TurnExecutorProtocol
+    from .protocols import OperatorPrincipal, TurnExecutorProtocol
 
 
 # ---------------------------------------------------------------------------
@@ -149,6 +149,173 @@ def _parse_grant(scopes: Any, agents: Any, path: str) -> Any:
         # ``agents: support`` would otherwise iterate into ['s', 'u', ...].
         raise ValueError(f"{path}: 'agents' must be a list of agent ids")
     return {"scopes": scopes, "agents": [str(a) for a in agents]}
+
+
+_TRUSTED_PROXY_AUTH_KEYS = frozenset({
+    "identity_header",
+    "scopes_by_user",
+    "allow_unlisted",
+    "default_scopes",
+})
+
+
+def _filter_valid_scopes(scopes: Any) -> List[str]:
+    """Return validated ``OperatorScope`` names, warning on unknown entries."""
+    from .protocols import OperatorScope
+
+    valid_scopes = {s.value for s in OperatorScope.all()}
+    resolved: List[str] = []
+    unknown: List[str] = []
+    for s in scopes or ():
+        name = str(s)
+        if name in valid_scopes:
+            resolved.append(name)
+        else:
+            unknown.append(name)
+    if unknown:
+        import logging
+
+        logging.getLogger(__name__).warning(
+            "Ignoring unknown operator scope(s) %s; valid scopes are %s",
+            unknown,
+            sorted(valid_scopes),
+        )
+    return resolved
+
+
+@dataclass
+class TrustedProxyAuthConfig:
+    """Configuration for ``trusted-proxy`` gateway operator authentication (Issue #8279).
+
+    Authenticates operators from an identity header stamped by a declared
+    fronting SSO/forward-auth proxy (``gateway.trusted_proxies``) and maps each
+    identity to an operator scope ceiling (and optional agent confinement).
+
+    Fail-closed by default: ``allow_unlisted`` defaults to ``False`` so any
+    identity missing from ``scopes_by_user`` is rejected.
+    """
+
+    identity_header: str = "X-Operator-Id"
+    scopes_by_user: Dict[str, Any] = field(default_factory=dict)
+    allow_unlisted: bool = False
+    default_scopes: List[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.identity_header, str) or not self.identity_header.strip():
+            raise ValueError("trusted_proxy.identity_header must be a non-empty string")
+        self.identity_header = self.identity_header.strip()
+        if "\r" in self.identity_header or "\n" in self.identity_header:
+            raise ValueError("trusted_proxy.identity_header must not contain CR/LF")
+        if not isinstance(self.scopes_by_user, Mapping):
+            raise ValueError("trusted_proxy.scopes_by_user must be a mapping")
+        normalised: Dict[str, Any] = {}
+        for user_id, grant in self.scopes_by_user.items():
+            key = str(user_id).strip()
+            if not key:
+                raise ValueError("trusted_proxy.scopes_by_user keys must be non-empty")
+            if isinstance(grant, str) or (
+                isinstance(grant, Mapping) and isinstance(grant.get("scopes"), str)
+            ):
+                raise ValueError(
+                    f"gateway.auth.trusted_proxy.scopes_by_user[{key!r}]: scopes must be a list"
+                )
+            normalised[key] = _parse_grant(
+                grant, None, f"gateway.auth.trusted_proxy.scopes_by_user[{key!r}]"
+            )
+        self.scopes_by_user = normalised
+        if not isinstance(self.allow_unlisted, bool):
+            raise ValueError("trusted_proxy.allow_unlisted must be a boolean")
+        if not isinstance(self.default_scopes, (list, tuple)) or any(
+            not isinstance(s, str) or not s.strip() for s in self.default_scopes
+        ):
+            raise ValueError("trusted_proxy.default_scopes must be a list of scope names")
+        self.default_scopes = [s.strip() for s in self.default_scopes]
+
+    def authenticate(self, identity: Optional[str]) -> "Optional[OperatorPrincipal]":
+        """Resolve ``identity`` to an authorized :class:`OperatorPrincipal` or ``None``."""
+        from .protocols import OperatorPrincipal
+
+        if identity is None or not isinstance(identity, str):
+            return None
+        if "\r" in identity or "\n" in identity:
+            return None
+        clean = identity.strip()
+        if not clean:
+            return None
+
+        if clean in self.scopes_by_user:
+            entry = self.scopes_by_user[clean]
+            if isinstance(entry, dict):
+                raw_scopes = entry.get("scopes") or []
+                raw_agents = entry.get("agents")
+                agents = tuple(str(a) for a in raw_agents) if raw_agents is not None else None
+            else:
+                raw_scopes = entry
+                agents = None
+            return OperatorPrincipal(
+                identity=clean,
+                scopes=tuple(_filter_valid_scopes(raw_scopes)),
+                agents=agents,
+            )
+
+        if not self.allow_unlisted:
+            return None
+
+        return OperatorPrincipal(
+            identity=clean,
+            scopes=tuple(_filter_valid_scopes(self.default_scopes)),
+            agents=None,
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "identity_header": self.identity_header,
+            "scopes_by_user": {
+                k: (
+                    {"scopes": list(v["scopes"]), "agents": list(v["agents"])}
+                    if isinstance(v, dict)
+                    else list(v)
+                )
+                for k, v in self.scopes_by_user.items()
+            },
+            "allow_unlisted": self.allow_unlisted,
+            "default_scopes": list(self.default_scopes),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Optional[Mapping[str, Any]]) -> "Optional[TrustedProxyAuthConfig]":
+        if data is None:
+            return None
+        if not isinstance(data, Mapping):
+            raise ValueError("gateway.auth.trusted_proxy must be a mapping")
+        _check_unknown_keys(
+            data, _TRUSTED_PROXY_AUTH_KEYS, "gateway.auth.trusted_proxy", strict=True
+        )
+        raw_scopes_by_user = data.get("scopes_by_user")
+        raw_allow_unlisted = data.get("allow_unlisted", False)
+        raw_default_scopes = data.get("default_scopes")
+        return cls(
+            identity_header=data.get("identity_header", "X-Operator-Id"),
+            scopes_by_user={} if raw_scopes_by_user is None else raw_scopes_by_user,
+            allow_unlisted=False if raw_allow_unlisted is None else raw_allow_unlisted,
+            default_scopes=[] if raw_default_scopes is None else raw_default_scopes,
+        )
+
+
+def parse_trusted_proxy_auth(
+    gw_data: Mapping[str, Any],
+) -> Optional[TrustedProxyAuthConfig]:
+    """Parse ``gateway.auth.trusted_proxy``."""
+    auth_section = gw_data.get("auth")
+    if not isinstance(auth_section, Mapping) or "trusted_proxy" not in auth_section:
+        return None
+    raw = auth_section.get("trusted_proxy")
+    if isinstance(raw, TrustedProxyAuthConfig):
+        return raw
+    return TrustedProxyAuthConfig.from_dict(raw)
+
+
+_parse_trusted_proxy_auth = parse_trusted_proxy_auth
 
 
 def _parse_auth_scopes(gw_data: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
@@ -1352,11 +1519,18 @@ class GatewayConfig:
     # contains a wedged/runaway turn to its own worker instead of forcing the
     # whole-process ``os._exit`` remedy.
     executor: "Optional[TurnExecutorProtocol]" = None
+    # Issue #8279: trusted-proxy operator auth policy (kept last to preserve
+    # positional GatewayConfig(...) call compatibility).
+    trusted_proxy_auth: Optional[TrustedProxyAuthConfig] = None
 
     def __post_init__(self) -> None:
         """Post-initialization to set bind_host from host if not specified and validate values."""
         if self.bind_host is None:
             self.bind_host = self.host
+        if isinstance(self.trusted_proxy_auth, Mapping):
+            self.trusted_proxy_auth = TrustedProxyAuthConfig.from_dict(
+                self.trusted_proxy_auth
+            )
         if self.max_buffered_bytes < 0:
             raise ValueError(
                 "max_buffered_bytes must be >= 0 (use 0 to disable slow-consumer checks)"
@@ -1408,6 +1582,11 @@ class GatewayConfig:
                 "max_unauthorized_frames must be >= 0 (use 0 to disable the "
                 "unauthorized-frame flood guard)"
             )
+
+    @property
+    def is_trusted_proxy_auth(self) -> bool:
+        """Whether ``trusted-proxy`` authentication mode is active."""
+        return self.trusted_proxy_auth is not None
 
     @property
     def has_scope_policy(self) -> bool:
@@ -1480,7 +1659,7 @@ class GatewayConfig:
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary (hides sensitive data)."""
-        return {
+        data: Dict[str, Any] = {
             "host": self.host,
             "port": self.port,
             "trusted_proxies": list(self.trusted_proxies),
@@ -1521,6 +1700,9 @@ class GatewayConfig:
                 else "inprocess"
             ),
         }
+        if self.trusted_proxy_auth is not None:
+            data["auth"] = {"trusted_proxy": self.trusted_proxy_auth.to_dict()}
+        return data
 
     @classmethod
     def from_dict(cls, data: Optional[Dict[str, Any]]) -> "GatewayConfig":
@@ -1594,6 +1776,7 @@ class GatewayConfig:
             turn_lock=TurnLockConfig.from_dict(data.get("turn_lock")),
             control=EmergencyStopConfig.from_dict(data.get("control")),
             attachments=AttachmentConfig.from_dict(data.get("attachments")),
+            trusted_proxy_auth=parse_trusted_proxy_auth(data),
         )
 
     @property

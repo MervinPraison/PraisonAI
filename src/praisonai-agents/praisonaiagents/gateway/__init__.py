@@ -59,11 +59,16 @@ _LAZY_IMPORTS = {
     # Saturation / back-pressure observability (Issue #4265)
     "HealthPressure": ("praisonaiagents.gateway.protocols", "HealthPressure"),
     "evaluate_pressure": ("praisonaiagents.gateway.protocols", "evaluate_pressure"),
-    # Trusted-proxy ingress attribution (Issue #5312)
+    # Trusted-proxy ingress attribution (Issue #5312) and auth (Issue #8279)
     "IngressTrust": ("praisonaiagents.gateway.protocols", "IngressTrust"),
     "IngressAttribution": ("praisonaiagents.gateway.protocols", "IngressAttribution"),
     "resolve_ingress_attribution": ("praisonaiagents.gateway.protocols", "resolve_ingress_attribution"),
     "parse_forwarded_for": ("praisonaiagents.gateway.protocols", "parse_forwarded_for"),
+    "OperatorPrincipal": ("praisonaiagents.gateway.protocols", "OperatorPrincipal"),
+    "resolve_trusted_proxy_auth": ("praisonaiagents.gateway.protocols", "resolve_trusted_proxy_auth"),
+    "AuthMode": ("praisonaiagents.gateway.protocols", "AuthMode"),
+    "is_loopback": ("praisonaiagents.gateway.protocols", "is_loopback"),
+    "resolve_auth_mode": ("praisonaiagents.gateway.protocols", "resolve_auth_mode"),
     # Push protocols and dataclasses
     "PushChannelProtocol": ("praisonaiagents.gateway.protocols", "PushChannelProtocol"),
     "PresenceProtocol": ("praisonaiagents.gateway.protocols", "PresenceProtocol"),
@@ -289,6 +294,8 @@ _LAZY_IMPORTS = {
     "verify_webhook_signature": ("praisonaiagents.gateway.hooks", "verify_webhook_signature"),
     # config.py (always available)
     "GatewayConfig": ("praisonaiagents.gateway.config", "GatewayConfig"),
+    "TrustedProxyAuthConfig": ("praisonaiagents.gateway.config", "TrustedProxyAuthConfig"),
+    "parse_trusted_proxy_auth": ("praisonaiagents.gateway.config", "parse_trusted_proxy_auth"),
     "SessionConfig": ("praisonaiagents.gateway.config", "SessionConfig"),
     "ApiConfig": ("praisonaiagents.gateway.config", "ApiConfig"),
     "EmergencyStopConfig": ("praisonaiagents.gateway.config", "EmergencyStopConfig"),
@@ -439,11 +446,16 @@ __all__ = [
     "compute_config_revision",
     "HealthPressure",
     "evaluate_pressure",
-    # Trusted-proxy ingress attribution (Issue #5312)
+    # Trusted-proxy ingress attribution (Issue #5312) and auth (Issue #8279)
     "IngressTrust",
     "IngressAttribution",
     "resolve_ingress_attribution",
     "parse_forwarded_for",
+    "OperatorPrincipal",
+    "resolve_trusted_proxy_auth",
+    "AuthMode",
+    "is_loopback",
+    "resolve_auth_mode",
     # Push protocols (always available)
     "PushChannelProtocol",
     "PresenceProtocol",
@@ -658,6 +670,8 @@ __all__ = [
     "verify_webhook_signature",
     # Config (always available)
     "GatewayConfig",
+    "TrustedProxyAuthConfig",
+    "parse_trusted_proxy_auth",
     "SessionConfig",
     "ApiConfig",
     "EmergencyStopConfig",

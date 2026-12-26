@@ -1247,6 +1247,40 @@
       "title": "TtsConfigSchema",
       "type": "object"
     },
+    "GatewayAuthSchema": {
+      "additionalProperties": false,
+      "description": "Typed schema for ``gateway.auth`` (tokens and trusted_proxy).",
+      "properties": {
+        "tokens": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/TokenGrantSchema"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tokens"
+        },
+        "trusted_proxy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TrustedProxyAuthSchema"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "title": "GatewayAuthSchema",
+      "type": "object"
+    },
     "GatewayExecutorLimitsSchema": {
       "additionalProperties": false,
       "description": "Limits of one turn in its own process (``gateway.executor.limits``).",
@@ -1679,6 +1713,85 @@
       "title": "OutboundHookSchema",
       "type": "object"
     },
+    "TokenGrantSchema": {
+      "additionalProperties": false,
+      "description": "Per-token entry under ``gateway.auth.tokens``.",
+      "properties": {
+        "token": {
+          "title": "Token",
+          "type": "string"
+        },
+        "scopes": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Scopes",
+          "type": "array"
+        },
+        "agents": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Agents"
+        }
+      },
+      "required": [
+        "token"
+      ],
+      "title": "TokenGrantSchema",
+      "type": "object"
+    },
+    "TrustedProxyAuthSchema": {
+      "additionalProperties": false,
+      "description": "Trusted-proxy operator auth policy under ``gateway.auth.trusted_proxy`` (#8279).",
+      "properties": {
+        "identity_header": {
+          "default": "X-Operator-Id",
+          "title": "Identity Header",
+          "type": "string"
+        },
+        "scopes_by_user": {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "$ref": "#/$defs/OperatorGrantSchema"
+              }
+            ]
+          },
+          "title": "Scopes By User",
+          "type": "object"
+        },
+        "allow_unlisted": {
+          "default": false,
+          "title": "Allow Unlisted",
+          "type": "boolean"
+        },
+        "default_scopes": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Default Scopes",
+          "type": "array"
+        }
+      },
+      "title": "TrustedProxyAuthSchema",
+      "type": "object"
+    },
     "GatewayServerSchema": {
       "additionalProperties": false,
       "description": "Typed schema for the ``gateway:`` server block (issue #3050).\n\nReplaces the previous opaque ``Dict[str, Any]`` so a misspelled or\nmistyped server knob (``drain_timout``, ``\"10s\"`` instead of ``10``) is\nrejected at load time with a friendly, field-named error instead of being\nsilently dropped and running with the default. Field names/types/ranges\nmirror core's ``praisonaiagents.gateway.config.GatewayConfig`` so there is\none definition of a gateway server setting.\n\n``extra=\"forbid\"`` surfaces unknown keys; ``hooks`` is validated as a\nnested list here too since the runtime accepts hooks nested under\n``gateway:``.",
@@ -1793,15 +1906,13 @@
         "auth": {
           "anyOf": [
             {
-              "additionalProperties": true,
-              "type": "object"
+              "$ref": "#/$defs/GatewayAuthSchema"
             },
             {
               "type": "null"
             }
           ],
-          "default": null,
-          "title": "Auth"
+          "default": null
         },
         "auth_scopes": {
           "anyOf": [

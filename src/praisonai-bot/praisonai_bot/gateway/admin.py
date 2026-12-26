@@ -72,6 +72,36 @@ def _check_gateway_secret_strength(config_path: str):
     bind_host = gw.get("bind_host") or gw.get("host") or "127.0.0.1"
     is_local = resolve_auth_mode(str(bind_host)) == "local"
 
+    # Issue #8279: a gateway configured with ``gateway.auth.trusted_proxy`` and
+    # non-empty ``gateway.trusted_proxies`` authenticates operators via the
+    # fronting proxy and does not require a shared ``gateway.auth_token``.
+    auth_block = gw.get("auth")
+    has_trusted_proxy_auth = (
+        isinstance(auth_block, dict) and auth_block.get("trusted_proxy") is not None
+    )
+    if has_trusted_proxy_auth:
+        trusted_proxies = [
+            str(p).strip()
+            for p in (gw.get("trusted_proxies") or [])
+            if str(p).strip()
+        ]
+        if not trusted_proxies:
+            return (
+                "Refusing to start: gateway.auth.trusted_proxy requires "
+                "non-empty gateway.trusted_proxies."
+            )
+        try:
+            from praisonaiagents.gateway.config import parse_trusted_proxy_auth
+        except ImportError:
+            pass
+        else:
+            try:
+                parse_trusted_proxy_auth(gw)
+            except ValueError as exc:
+                return f"Refusing to start: invalid gateway.auth.trusted_proxy: {exc}"
+        if not token:
+            return None
+
     # Absent token: only a concern on an external bind, where startup fails
     # closed for a missing required secret. Doctor must agree (#3259).
     if not token:
