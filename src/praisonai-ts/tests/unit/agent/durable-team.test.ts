@@ -257,6 +257,15 @@ it('has ended when the only answer of a task was rejected', async () => {
   expect(await journal.runMeta(team.lastDurableRunId!)).toMatchObject({ status: 'failed' });
 });
 
+it('keeps the question of an agent only until it has answered: with the answers before it, it grows with each task', async () => {
+  const letter = 'x'.repeat(100_000);
+  const { id } = await cutOff({ agents: [agent('A', [letter]), agent('B', [toolCall('pay', {}), modelError(503)])], context: true });
+  const [first, second] = (await journal.events(id)).filter(({ seq, kind }) => seq % 1e6 === 0 && kind === 'tool_call').map(({ payload }) => payload.turn as any);
+  expect(first).toMatchObject({ attempt: 0, answer: letter });
+  expect(first.text).toBeUndefined();
+  expect(second.text).toContain(letter);
+});
+
 it('is cancelled while the journal is opened', async () => {
   const stop = new AbortController();
   const team = make([agent('A', [])]);

@@ -66,8 +66,8 @@ interface Attempt {
   attempt: number;
   /** How often the task had been sent back by then. */
   retries: number;
-  /** What the agent was asked. */
-  text: string;
+  /** What the agent was asked, until it has answered: with `context` that holds the answers before it, so it grows with each task. */
+  text?: string;
   /** The first number of its rows. */
   from: number;
   answer?: string;
@@ -300,7 +300,8 @@ export class Step {
     }
     const { now } = this;
     if (now.answer !== undefined) return now.answer;
-    const turn = this.turnNow = new MemberTurn(agent, now.text, run.runId, now.from, rows.filter(({ seq }) => seq >= now.from), {
+    const asked = now.text!;
+    const turn = this.turnNow = new MemberTurn(agent, asked, run.runId, now.from, rows.filter(({ seq }) => seq >= now.from), {
       path: run.journal.path,
       append: async (given, added) => {
         const events = [given].flat() as JournalEvent[];
@@ -311,10 +312,11 @@ export class Step {
       },
     });
     try {
-      now.answer = await ask(now.text, withRunMark(options, { durable: turn }));
+      now.answer = await ask(asked, withRunMark(options, { durable: turn }));
     } finally {
       this.stop();
     }
+    now.text = undefined;
     await this.write(`so the run ends here: the answer of the task "${name}" is not on the disk`);
     return now.answer;
   }
