@@ -317,6 +317,32 @@ def _is_yaml_file(target: Optional[str]) -> bool:
     )
 
 
+def _read_prompt_files(files: List[str], output) -> Dict[str, str]:
+    """Return the text of each ``--file``, or exit with 1 when one is unusable.
+
+    ``prepend_attachments`` warns and goes on, which suits a chat. A one-shot run
+    would pay for an answer about a file the model never saw. Each file is read
+    once, so a pipe works too: ``--file <(git diff)``.
+    """
+    from pathlib import Path
+
+    contents: Dict[str, str] = {}
+    for name in files:
+        if name in contents:
+            continue
+        try:
+            contents[name] = Path(name).read_text(encoding="utf-8")
+            problem = None if contents[name].strip() else "the file is empty"
+        except FileNotFoundError:
+            problem = "file not found"
+        except (OSError, ValueError) as exc:  # ValueError: the text is not UTF-8
+            problem = f"cannot read the file: {exc}"
+        if problem:
+            output.print_error(f"--file {name}: {problem}")
+            raise typer.Exit(1)
+    return contents
+
+
 # Structured modes and the core Agent output preset each one uses. Only
 # ``actions`` maps onto a core preset: its status module prints the final content
 # to stdout itself. The others keep the agent display silent because the CLI owns
@@ -1771,6 +1797,8 @@ def run_main(
     append_system_prompt: Optional[str] = typer.Option(None, "--append-system-prompt", help="Append text (or @file) to the system prompt for this invocation only. Env fallback: PRAISONAI_APPEND_SYSTEM_PROMPT"),
     # Multimodal attachment for one-shot runs
     image: Optional[List[str]] = typer.Option(None, "--image", help="Attach an image (local path or http(s):// URL) to a one-shot run so the agent can see it. Repeatable."),
+    # No short form: -f is --framework here.
+    file: Optional[List[str]] = typer.Option(None, "--file", help="Attach a UTF-8 text file to the prompt; without a prompt the file is the prompt. Repeatable."),
     dry_run: bool = typer.Option(False, "--dry-run", "--explain", help="Preview configuration for a new direct prompt without calling the LLM"),
 ):
     """
@@ -1785,6 +1813,7 @@ def run_main(
         praisonai run "What is 2+2?" --profile
         praisonai run "Describe this screenshot" --image bug.png
         praisonai run "Compare these" --image a.png --image b.png
+        praisonai run "Summarise" --file notes.txt
         praisonai run --durable "Migrate the module"
         praisonai run --resume last
         praisonai run --explain --tools github "Fix the failing test"
@@ -1795,7 +1824,7 @@ def run_main(
         # operations, journal locks, plugin discovery or prompt processing.
         if (
             not target or _is_yaml_file(target) or agent or command or interactive
-            or profile or profile_deep or image or attach or worktree or keep
+            or profile or profile_deep or image or file or attach or worktree or keep
             or restore is not None or revert is not None or durable or resume is not None
             or continue_session or session is not None or create_session
             or pick or fork or framework
@@ -1862,6 +1891,17 @@ def run_main(
     if revert is not None:
         _revert_checkpoint(revert, session=session)
         return
+
+    # --file belongs to a direct prompt. Refuse the rest, and a file that cannot
+    # be used, before stdin is read or a journal is opened.
+    if file:
+        if agent or command or resume is not None or _is_yaml_file(target):
+            output.print_error(
+                "--file is only supported for direct prompt runs "
+                "(not with --agent, --command, --resume, or a YAML file)"
+            )
+            raise typer.Exit(1)
+        file_contents = _read_prompt_files(file, output)
 
     # --durable / --resume reuse the core RunJournal + DurableRunContext. They are
     # wired only on the in-process direct-prompt path, so reject every other
@@ -1951,6 +1991,14 @@ def run_main(
     ):
         from ..utils.stdin import resolve_cli_input
         target = resolve_cli_input(target)
+
+    # Attached files go in front of the prompt, as in `chat`. The start event and
+    # the worktree name keep the prompt itself: a whole file is no branch name.
+    run_label = target
+    if file:
+        from praisonai_code.cli.interactive.attachments import prepend_attachments
+        run_label = target or file[0]
+        target = prepend_attachments(target, file, file_contents)
 
     # Validate --thinking and resolve it to the core thinking_budget up front so
     # an unknown value fails closed before any execution (consistent with the
@@ -2371,7 +2419,8 @@ def run_main(
             "  --fork            Fork from specified session\n"
             "  --no-save         Don't auto-save session\n"
             "  --agent, -a       Use a named custom agent\n"
-            "  --command         Execute a named custom command",
+            "  --command         Execute a named custom command\n"
+            "  --file            Attach a text file to the prompt",
             title="Run Command"
         )
         return
@@ -2400,10 +2449,10 @@ def run_main(
     try:
         # Emit start event
         output.emit_start(
-            message=f"Starting run: {target[:50]}..." if len(target) > 50 else f"Starting run: {target}",
+            message=f"Starting run: {run_label[:50]}..." if len(run_label) > 50 else f"Starting run: {run_label}",
             data={
                 "schema_version": SCHEMA_VERSION,
-                "target": target,
+                "target": run_label,
                 "model": model,
                 "framework": framework,
             }
@@ -2533,7 +2582,7 @@ def run_main(
         )
         return
 
-    with _worktree_isolation(worktree, target, keep=keep):
+    with _worktree_isolation(worktree, run_label, keep=keep):
         if worktree:
             resolved_append_prompt = workspace_prompt()
         # Run as prompt
