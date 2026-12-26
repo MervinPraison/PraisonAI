@@ -3152,6 +3152,7 @@ class ToolExecutionMixin:
             from ..approval.backends import AutoApproveBackend
             backends = [source._approval_backend for source in reversed(asking)]
             backend = next((b for b in backends if not isinstance(b, AutoApproveBackend)), backends[0])
+            self._rule_owner_asked = True  # see _grant_scopes
         approve_all = getattr(self, '_approve_all_tools', False)
         
         # Check tool trust level if available
@@ -3216,6 +3217,7 @@ class ToolExecutionMixin:
                 # identical calls), a YAML approval was ignored, and an
                 # "approve for this session" grant was never remembered.
                 agent_name_for_registry = getattr(self, 'name', None)
+                grant_scopes = self._grant_scopes(scope_id)
                 try:
                     standing_grant = (
                         (approval_registry.is_env_auto_approve()
@@ -3237,12 +3239,12 @@ class ToolExecutionMixin:
                         # this check the attached backend re-prompts for a call
                         # the user already blessed for the session -- the exact
                         # re-prompting this PR set out to stop.
-                        or approval_registry._is_session_scoped(
-                            agent_name_for_registry, tool_name, tool_args, scope_id
-                        )
+                        or any(approval_registry._is_session_scoped(
+                            agent_name_for_registry, tool_name, tool_args, one
+                        ) for one in grant_scopes)
                         # "All uses of this tool"; an ``ask`` rule still asks.
                         or (not manager_forces_approval
-                            and approval_registry.allows_all_uses(tool_name, scope_id))
+                            and any(approval_registry.allows_all_uses(tool_name, one) for one in grant_scopes))
                     )
                 except Exception:  # noqa: BLE001 - a grant lookup must never
                     # block the call; fall through and ask, which is the safe
@@ -3485,6 +3487,15 @@ class ToolExecutionMixin:
             return backend, tuple(
                 getattr(one, "_approval_scope_id", None) or getattr(one, "name", None) for one in (self, source))
         return None, None
+
+    def _grant_scopes(self, scope) -> tuple:
+        """The scopes whose answers for the session cover a call that is asked about under *scope*.
+
+        In a handoff, what the user allowed this agent itself counts too. If the approver of another
+        agent was ever asked because of a rule, only the answers under *scope* count.
+        """
+        own = getattr(self, "_approval_scope_id", None) or getattr(self, "name", None)
+        return (scope,) if scope == own or getattr(self, "_rule_owner_asked", False) else (scope, own)
 
     def _in_declared_order(self, tool_name, arguments):
         """*arguments* in the order of the tool's parameters: some rules name the first one."""
@@ -3756,7 +3767,8 @@ class ToolExecutionMixin:
             scope = self._handoff_source_backend()[1] or scope
         return {"read_file": function_name.endswith("read_file"),
                 "contents": function_name in READ_CONTENT_TOOLS,
-                "ask_secrets": not get_approval_registry().allows_all_uses(function_name, scope)}
+                "ask_secrets": not any(get_approval_registry().allows_all_uses(function_name, one)
+                                       for one in self._grant_scopes(scope))}
 
     def _read_refusal_hint(self, function_name, arguments) -> str:
         """Name the paths that made a refused read ask and the rules that permit them.

@@ -1,15 +1,18 @@
 """In a handoff, the approval backend of the agent that handed over answers for a target without one."""
 import asyncio
+import threading
 from types import SimpleNamespace
 
 import pytest
 from pydantic import BaseModel
 
 from praisonaiagents import Agent, AgentTeam, Task
-from praisonaiagents.agent.handoff import Handoff, TypedHandoff, _handoff_sources_var
+from praisonaiagents.agent.handoff import Handoff, HandoffConfig, TypedHandoff, _handoff_sources_var
 from praisonaiagents.approval import ApprovalDecision, get_approval_registry, require_approval
 from praisonaiagents.approval.backends import AgentApproval
 from praisonaiagents.approval.protocols import ApprovalConfig
+from praisonaiagents.errors import HandoffTimeoutError
+from praisonaiagents.model_harness import ScriptedModel
 from praisonaiagents.permissions import PermissionAction, PermissionMode, PermissionRule
 
 MODES = pytest.mark.parametrize("mode", ["sync", "async"])
@@ -324,6 +327,59 @@ def test_an_answer_counts_only_where_the_same_agent_hands_over(scope, mode, monk
 
 
 @MODES
+@pytest.mark.parametrize("given, asked", [("once", True), ("session", False), ("always", False), ("denied", True)])
+def test_what_the_child_was_allowed_for_the_session_counts_in_a_handoff(given, asked, mode, console):
+    """``once`` answers one call. The parent's approver refuses."""
+    ran = []
+
+    @require_approval(risk_level="high")
+    def send_report(text: str) -> str:
+        """Send a report."""
+        ran.append(text)
+        return "sent"
+
+    own = Backend(approved=False) if given == "denied" else Scoped(given)
+    get_approval_registry().set_backend(own, agent_name="child")
+    child, backend = _agent("child"), Backend(approved=False)
+    child.tools.append(send_report)
+    _calls(child, ("send_report", {"text": "a"}))
+    try:
+        child.chat("do it")
+        get_approval_registry().remove_backend("child")
+        assert _handoff(mode, _agent("parent", approval=backend), child).success
+    finally:
+        get_approval_registry().remove_requirement("send_report")
+    assert backend.asked_by == (["child"] if asked else []) and not console.requests
+    assert len(ran) == (given != "denied") + (not asked)
+
+
+@MODES
+def test_all_uses_allowed_to_the_child_itself_count_in_a_handoff(mode):
+    child = _calls(_agent("child", approval=ApprovalConfig(permissions={"read:*": "allow"})),
+                   ("read_file", {"filepath": ".env"}))
+    get_approval_registry().set_backend(AllUses(), agent_name="child")
+    child.chat("do it")
+    get_approval_registry().remove_backend("child")
+    backend = Backend(approved=False)
+    assert _handoff(mode, _agent("parent", approval=backend), child).success
+    assert child.ran == [".env"] * 2 and not backend.requests
+
+
+@MODES
+def test_what_one_parent_allows_by_its_rule_does_not_count_for_another(mode):
+    first, second = Scoped("session"), Backend(approved=False)
+    parents = [_agent("one", approval=ApprovalConfig(backend=first, permissions={"write:*": "ask"})),
+               _agent("two", approval=second)]
+    ran = parents[0].ran  # the child has the same tools, so the rule of the first one holds for it
+    child = Agent(name="child", instructions="x", output="silent", tools=parents[0].tools,
+                  llm=ScriptedModel([ScriptedModel.tool_call(*_write()), "done"] * 2))
+    parents[1].tools = parents[0].tools
+    for parent in parents:
+        assert _handoff(mode, parent, child).success
+    assert ran == ["a"] and first.asked_by == second.asked_by == ["child"]
+
+
+@MODES
 def test_all_uses_allowed_by_the_parent_covers_secret_files_too(mode):
     child = _calls(_agent("child", approval=ApprovalConfig(permissions={"read:*": "allow"})),
                    ("read_file", {"filepath": ".env"}))
@@ -390,6 +446,18 @@ def test_the_answers_of_a_handoff_go_with_either_agent(closed, from_finalizer):
     kept = {(other._approval_scope_id, keeps._approval_scope_id)}
     assert asyncio.run(run()) == kept
     assert {scope for scope, _ in registry._session_scoped_targets} == kept
+
+
+@pytest.mark.parametrize("closed", ["parent", "child"])
+def test_all_uses_allowed_in_a_handoff_go_with_either_agent(closed, monkeypatch):
+    registry = get_approval_registry()
+    monkeypatch.setattr(registry, "_required_tools", {*registry._required_tools, "read_file"})
+    child = _calls(_agent("child"), ("read_file", {"filepath": "a.txt"}))
+    parent = _agent("parent", approval=AllUses())
+    scope = (child._approval_scope_id, parent._approval_scope_id)
+    assert parent.handoff_to(child, "do it").success and registry.allows_all_uses("read_file", scope)
+    (parent if closed == "parent" else child).close()
+    assert not registry.allows_all_uses("read_file", scope)
 
 
 @MODES
@@ -480,3 +548,37 @@ def test_handoffs_at_the_same_time_ask_their_own_parent(console):
     assert all(result.success for result in asyncio.run(run()))
     assert [backend.asked_by for backend in backends] == [["child-0"], ["child-1"]]
     assert [child.ran for child in children] == [["0"], ["1"]] and not console.requests
+
+
+@MODES
+def test_an_approval_after_the_time_limit_of_the_handoff_runs_nothing(mode):
+    answer, answered = threading.Event(), threading.Event()
+
+    class Slow(Scoped):
+        def request_approval_sync(self, request):
+            assert answer.wait(30)
+            answered.set()
+            return super().request_approval_sync(request)
+
+        async def request_approval(self, request):
+            return await asyncio.to_thread(self.request_approval_sync, request)
+
+    parent, config = _agent("parent", approval=Slow("session")), HandoffConfig(timeout_seconds=1)
+    child = Agent(name="child", instructions="x", output="silent", tools=parent.tools,
+                  llm=ScriptedModel([ScriptedModel.tool_call(*_write()), "done"]))
+    before = set(threading.enumerate())
+
+    async def hand_over():
+        try:
+            await parent.handoff_to_async(child, "do it", config=config)
+        finally:
+            answer.set()  # before the loop closes, which waits for the approver's thread
+
+    with pytest.raises(HandoffTimeoutError):
+        parent.handoff_to(child, "do it", config=config) if mode == "sync" else asyncio.run(hand_over())
+    answer.set()
+    assert answered.wait(30)
+    for thread in set(threading.enumerate()) - before:
+        if thread.name.startswith("handoff-"):
+            thread.join(30)  # the turn that got the late answer
+    assert not parent.ran and not get_approval_registry()._session_scoped_targets
