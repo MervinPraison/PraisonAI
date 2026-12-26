@@ -38,6 +38,49 @@ def dropped_stream(monkeypatch, tmp_path):
     return agent, interactions, clock
 
 
+def test_initial_request_does_not_retry_a_stalled_post(dropped_stream):
+    genai = pytest.importorskip("google.genai")
+    pytest.importorskip("google.genai._interactions")
+    import httpx
+
+    agent, _, clock = dropped_stream
+    requests = []
+
+    def stalled(request):
+        requests.append(request)
+        clock.sleep(8)
+        raise httpx.ReadTimeout("no response headers", request=request)
+
+    options = {"client_args": {"transport": httpx.MockTransport(stalled)}}
+    with genai.Client(api_key="test-key", http_options=options) as client:
+        agent._gemini_client = client
+        with pytest.raises(TimeoutError, match="8s"):
+            agent.research("question")
+
+    assert len(requests) == 1
+    assert 0 < requests[0].extensions["timeout"]["read"] <= 8
+
+
+def test_silent_initial_stream_uses_remaining_time_and_closes(dropped_stream):
+    agent, interactions, clock = dropped_stream
+
+    class SilentStream:
+        def __iter__(self):
+            yield SimpleNamespace(event_type="interaction.start", interaction=SimpleNamespace(id="i1"))
+            clock.sleep(interactions.create.call_args.kwargs["timeout"])
+            raise ConnectionError("read timed out")
+
+        close = Mock()
+
+    stream = SilentStream()
+    interactions.create = Mock(return_value=stream)
+    with pytest.raises(TimeoutError, match="8s"):
+        agent.research("question")
+    interactions.get.assert_not_called()
+    assert clock.now == 8
+    stream.close.assert_called_once()
+
+
 def test_initial_stream_stops_at_the_deadline_without_reconnecting(dropped_stream):
     agent, interactions, clock = dropped_stream
     closed = False
@@ -276,7 +319,7 @@ def test_gemini_does_not_retry_a_stalled_recovery_get(dropped_stream, monkeypatc
     else:
         config = dict(api_key="test-key")
     with genai.Client(**config, http_options=options) as client:
-        monkeypatch.setattr(client.interactions, "create", interactions.create)
+        monkeypatch.setattr(type(client.interactions), "create", staticmethod(interactions.create))
         agent._gemini_client = client
         with pytest.raises(TimeoutError, match="8s"):
             agent.research("question")
@@ -314,7 +357,7 @@ def test_gemini_retries_a_temporary_poll_error_with_the_remaining_time(
     options = {"client_args": {"transport": httpx.MockTransport(reply)}}
     with genai.Client(vertexai=True, project="test-project", location="us-central1",
                       credentials=Credentials(token="test-token"), http_options=options) as client:
-        monkeypatch.setattr(client.interactions, "create", interactions.create)
+        monkeypatch.setattr(type(client.interactions), "create", staticmethod(interactions.create))
         agent._gemini_client = client
         if delay is None:
             with pytest.raises(TimeoutError):

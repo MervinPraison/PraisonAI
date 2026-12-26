@@ -967,8 +967,13 @@ You are a professional research analyst. When conducting research:
             print("=" * 60 + "\n")
         
         deadline = time.monotonic() + self.max_wait_time
+        stream = None
+        interactions, _ = self._gemini_stream_interactions()
+        timeout = deadline - time.monotonic()
+        if timeout <= 0:
+            raise TimeoutError(f"Gemini Deep Research timed out after {self.max_wait_time}s")
         try:
-            stream = self.gemini_client.interactions.create(**create_params)
+            stream = interactions.create(timeout=timeout, **create_params)
             
             for chunk in stream:
                 if time.monotonic() >= deadline:
@@ -1044,11 +1049,16 @@ You are a professional research analyst. When conducting research:
                     raise RuntimeError(f"Gemini streaming error: {error_msg}")
         
         except Exception as e:
+            if not is_complete and time.monotonic() >= deadline:
+                self._close_gemini_stream(stream)
+                raise TimeoutError(f"Gemini Deep Research timed out after {self.max_wait_time}s") from e
             # Handle reconnection if needed
             if interaction_id and not is_complete:
                 if self.verbose:
                     print(f"\n⚠️ Connection interrupted, attempting to resume...")
-                return self._resume_gemini_stream(interaction_id, last_event_id, final_text, reasoning_steps, deadline)
+                return self._resume_gemini_stream(
+                    interaction_id, last_event_id, final_text, reasoning_steps, deadline,
+                )
             raise
         
         if time.monotonic() >= deadline:
@@ -1063,6 +1073,26 @@ You are a professional research analyst. When conducting research:
             interaction_id=interaction_id
         )
     
+    def _gemini_stream_interactions(self):
+        from copy import copy
+
+        poll_retries = 0
+        interactions = self.gemini_client.interactions
+        # Disable fixed-timeout retries on a local copy, keeping Vertex routing and the transport.
+        module = type(interactions).__module__
+        if module.startswith("google.genai._interactions."):
+            client = copy(interactions._client)
+            poll_retries = client.max_retries
+            client.max_retries = 0
+            interactions = type(interactions)(client)
+        elif module == "google.genai._gaos.google_genai":
+            interactions = copy(interactions)
+            config = copy(interactions.sdk_configuration)
+            poll_retries = getattr(config.retry_config, "max_retries", 0) or 0
+            config.retry_config = None
+            interactions.sdk_configuration = config
+        return interactions, poll_retries
+
     def _close_gemini_stream(self, stream) -> None:
         if hasattr(stream, "close"):
             try:
@@ -1079,8 +1109,6 @@ You are a professional research analyst. When conducting research:
         deadline: float,
     ) -> DeepResearchResponse:
         """Resume a Gemini stream after connection interruption."""
-        from copy import copy
-
         def remaining() -> float:
             seconds = deadline - time.monotonic()
             if seconds <= 0:
@@ -1092,22 +1120,7 @@ You are a professional research analyst. When conducting research:
             return isinstance(status, int) and 400 <= status < 500 and status not in (408, 409, 429)
 
         max_retries = 3
-        poll_retries = 0
-        interactions = self.gemini_client.interactions
-        # Disable fixed-timeout retries on a local copy, keeping Vertex routing and the transport.
-        module = type(interactions).__module__
-        if module.startswith("google.genai._interactions."):
-            client = copy(interactions._client)
-            poll_retries = min(max_retries, client.max_retries)
-            client.max_retries = 0
-            interactions = type(interactions)(client)
-        elif module == "google.genai._gaos.google_genai":
-            interactions = copy(interactions)
-            config = copy(interactions.sdk_configuration)
-            poll_retries = min(max_retries, getattr(config.retry_config, "max_retries", 0) or 0)
-            config.retry_config = None
-            interactions.sdk_configuration = config
-
+        interactions, poll_retries = self._gemini_stream_interactions()
         saw_completion = False
         for retry_count in range(1, max_retries + 1):
             time.sleep(min(2, remaining()))
@@ -1159,7 +1172,7 @@ You are a professional research analyst. When conducting research:
         if self.verbose and not saw_completion:
             print("\n⚠️ Streaming failed, falling back to polling...")
 
-        retries_left = max_retries - retry_count if saw_completion else poll_retries
+        retries_left = max_retries - retry_count if saw_completion else min(max_retries, poll_retries)
         while True:
             timeout = remaining()
             try:
