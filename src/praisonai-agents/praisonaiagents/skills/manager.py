@@ -1349,6 +1349,10 @@ version: 1.0.0
         import tempfile
         import os
 
+        # Work out the final mode first: the umask probe needs a descriptor
+        # of its own, so it must not run while the staged file is open.
+        final_mode = self._final_file_mode(file_path)
+
         # mkstemp keeps the staged file 0600 while it is being written; the
         # short prefix keeps the temp name valid for long target names.
         temp_fd, temp_path = tempfile.mkstemp(
@@ -1362,7 +1366,7 @@ version: 1.0.0
                 # Set the final mode through the descriptor, otherwise
                 # os.replace carries mkstemp's 0600 over to the target.
                 if hasattr(os, "fchmod"):
-                    os.fchmod(f.fileno(), self._final_file_mode(file_path))
+                    os.fchmod(f.fileno(), final_mode)
             os.replace(temp_path, file_path)
         except Exception:
             try:
@@ -1375,16 +1379,17 @@ version: 1.0.0
     def _final_file_mode(file_path) -> int:
         """Mode for a file written by _write_skill_atomically.
 
-        A file being replaced keeps its permission bits. New internal state
-        files (.pending_skills.json, .skill.bak) stay 0600; other new files,
-        dot-files in a skill included, get what open() would give them.
+        Internal state files (.pending_skills.json, .skill.bak) are always
+        0600, even if an existing copy was loosened. Other files keep the
+        permission bits of the file they replace; new ones, dot-files in a
+        skill included, get what open() would give them.
         """
+        if file_path.name in (".pending_skills.json", ".skill.bak"):
+            return 0o600
         try:
             return file_path.stat().st_mode & 0o777
         except FileNotFoundError:
             pass
-        if file_path.name in (".pending_skills.json", ".skill.bak"):
-            return 0o600
         return SkillManager._new_file_mode(file_path.parent)
 
     @staticmethod
