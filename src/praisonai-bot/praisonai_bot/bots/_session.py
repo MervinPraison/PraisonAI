@@ -207,12 +207,16 @@ _ROUTED_TURN: "contextvars.ContextVar[Optional[tuple]]" = contextvars.ContextVar
     "praisonai_bot_routed_turn", default=None
 )
 
+# The session manager that still takes the message of this task, though it turns new ones away.
+LET_IN: "contextvars.ContextVar[Any]" = contextvars.ContextVar("praisonai_bot_let_in", default=None)
+
 _ACTIVE_STREAM_TURN = contextvars.ContextVar("praisonai_bot_stream_turn", default=None)
 
 
 def clear_routed_turn() -> None:
-    """Forget the route of the previous message handled in this task."""
+    """Forget what was decided for the previous message handled in this task."""
     _ROUTED_TURN.set(None)
+    LET_IN.set(None)
 
 
 # Matches one or more leading arrival-time prefixes of the form
@@ -1936,7 +1940,7 @@ class BotSessionManager:
         and ``message_id`` is provided, the message is journaled with deduplication
         and claim/complete semantics for crash-safe, exactly-once processing.
         """
-        if self._draining:
+        if self._draining and LET_IN.get() is not self:
             return RESTART_NOTICE
 
         from ._defaults import mark_served_to_others

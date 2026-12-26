@@ -773,9 +773,10 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
             is_bot=True,
         )
         
-        # PTB waits for a blocking handler before it reads the next update, so a
-        # turn runs with ``block=False``: /stop, /status and approval taps are
-        # answered while it works. Turns, and commands that change the
+        # PTB waits for a blocking handler before it reads the next update, so
+        # turns and commands run with ``block=False``: /stop, /status and approval
+        # taps are answered during a turn, and a shutdown knows every message
+        # that waits for a hook. Turns, and commands that change the
         # conversation, still run one at a time in the order they arrived.
         order = ArrivalOrder()
         bursts = 0  # a command or a file ends the burst a text may join
@@ -1576,30 +1577,30 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
             response = _automations.create_from_blueprint(name, args)
             await update.message.reply_text(response)
 
-        self._application.add_handler(CommandHandler("status", handle_status))
+        self._application.add_handler(CommandHandler("status", handle_status, block=False))
         self._application.add_handler(CommandHandler("new", in_turn_order(handle_new), block=False))
-        self._application.add_handler(CommandHandler("help", handle_help))
-        self._application.add_handler(CommandHandler("stop", handle_stop))
-        self._application.add_handler(CommandHandler("whoami", handle_whoami))
+        self._application.add_handler(CommandHandler("help", handle_help, block=False))
+        self._application.add_handler(CommandHandler("stop", handle_stop, block=False))
+        self._application.add_handler(CommandHandler("whoami", handle_whoami, block=False))
         self._application.add_handler(CommandHandler("model", in_turn_order(handle_model), block=False))
-        self._application.add_handler(CommandHandler("usage", handle_usage))
+        self._application.add_handler(CommandHandler("usage", handle_usage, block=False))
         self._application.add_handler(CommandHandler("compress", in_turn_order(handle_compress), block=False))
-        self._application.add_handler(CommandHandler("recap", handle_recap))
-        self._application.add_handler(CommandHandler("queue", handle_queue))
+        self._application.add_handler(CommandHandler("recap", handle_recap, block=False))
+        self._application.add_handler(CommandHandler("queue", handle_queue, block=False))
         self._application.add_handler(CommandHandler("learn", in_turn_order(handle_learn), block=False))
         self._application.add_handler(CommandHandler("undo", in_turn_order(handle_undo), block=False))
-        self._application.add_handler(CommandHandler("sessions", handle_sessions))
+        self._application.add_handler(CommandHandler("sessions", handle_sessions, block=False))
         self._application.add_handler(CommandHandler("resume", in_turn_order(handle_resume), block=False))
         self._application.add_handler(CommandHandler("retry", in_turn_order(handle_retry), block=False))
         self._application.add_handler(CommandHandler("reasoning", in_turn_order(handle_reasoning), block=False))
-        self._application.add_handler(CommandHandler("tasks", handle_tasks))
+        self._application.add_handler(CommandHandler("tasks", handle_tasks, block=False))
         # ``automations`` / ``blueprint`` are generic names, so let an existing
         # custom @bot.on_command handler of the same name win instead of being
         # shadowed by these built-ins (the custom loop below registers it).
         if "automations" not in self._command_handlers:
-            self._application.add_handler(CommandHandler("automations", handle_automations))
+            self._application.add_handler(CommandHandler("automations", handle_automations, block=False))
         if "blueprint" not in self._command_handlers:
-            self._application.add_handler(CommandHandler("blueprint", handle_blueprint))
+            self._application.add_handler(CommandHandler("blueprint", handle_blueprint, block=False))
         
         for command in self._command_handlers:
             self._application.add_handler(CommandHandler(command, in_turn_order(handle_command), block=False))

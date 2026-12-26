@@ -532,25 +532,30 @@ class MessageHookMixin:
 
     async def afire_message_received(self, message: Any) -> Dict[str, Any]:
         """:meth:`fire_message_received` for async code: slow hooks do not hold up the event loop."""
-        from ._session import clear_routed_turn
+        from ._session import LET_IN, clear_routed_turn
 
         clear_routed_turn()  # here too: the hooks run in a copy of the context
+        session = getattr(self, "_session", None) or getattr(self, "_session_mgr", None)
+        was_open = not getattr(session, "_draining", True)
         fire = self._fire_off_loop("message_received", message)
         window = (getattr(getattr(self, "_debouncer", None), "_debounce_s", 0)
                   or getattr(getattr(self, "_album", None), "_window_s", 0))
-        if not window or _IN_MESSAGE_HOOK.get():
-            return await fire
-        # Messages of one chat whose hooks wait go on together, or the window would split them.
-        chat = getattr(getattr(message, "channel", None), "channel_id", "")
-        calls = self.__dict__.setdefault("_inbound_hooks", {})
-        calls[call := asyncio.ensure_future(fire)] = chat
-        try:
-            result = await call
-            if others := [other for other, its_chat in calls.items() if its_chat == chat and other is not call]:
-                await asyncio.wait(others)
-            return result
-        finally:
-            del calls[call]
+        if not window:
+            result = await fire
+        else:
+            # Messages of one chat whose hooks wait go on together, or the window would split them.
+            chat = getattr(getattr(message, "channel", None), "channel_id", "")
+            calls = self.__dict__.setdefault("_inbound_hooks", {})
+            calls[call := asyncio.ensure_future(fire)] = chat
+            try:
+                result = await call
+                if others := [other for other, its_chat in calls.items() if its_chat == chat and other is not call]:
+                    await asyncio.wait(others)
+            finally:
+                del calls[call]
+        if was_open and session._draining:
+            LET_IN.set(session)  # a shutdown began during the hook: this message came first
+        return result
 
     async def afire_message_sending(
         self, channel_id: str, content: str, reply_to: Optional[str] = None

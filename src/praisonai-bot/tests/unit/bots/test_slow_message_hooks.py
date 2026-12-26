@@ -6,7 +6,6 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -27,10 +26,19 @@ class _Session:
         return f"answer to {text}"
 
 
+class _Agent:
+    chat_history = ()
+
+    def chat(self, prompt):
+        return f"answer to {prompt}"
+
+
 def _agent(event, hook, **options):
     registry = HookRegistry()
     registry.register_function(event, hook, name="hook", **options)
-    return SimpleNamespace(_hook_runner=HookRunner(registry, default_timeout=1))
+    agent = _Agent()
+    agent._hook_runner = HookRunner(registry, default_timeout=1)
+    return agent
 
 
 def _bot(event, hook, cls=SignalBot, **options):
@@ -73,11 +81,11 @@ def test_the_loop_goes_on_while_a_hook_waits(event):
 
 @pytest.mark.parametrize("event", EVENTS)
 def test_many_chats_of_two_agents_lose_nothing(event):
-    running = []
+    running, side_by_side = [], []
 
     def hook(data):
         running.append(1)
-        assert len(running) == 1  # hooks never ran side by side
+        side_by_side.append(len(running))
         time.sleep(0.01)
         running.pop()
 
@@ -88,26 +96,32 @@ def test_many_chats_of_two_agents_lose_nothing(event):
         return len(first.sent), len(second.sent)
 
     assert asyncio.run(run()) == (10, 10)
+    assert side_by_side == [1] * 20
 
 
-def _whatsapp(hook, debounce_ms):
+def _whatsapp(hook, debounce_ms, event=HookEvent.MESSAGE_RECEIVED):
     from praisonai_bot.bots.whatsapp import WhatsAppBot
 
-    bot = WhatsAppBot(token="t", phone_number_id="1", agent=_agent(HookEvent.MESSAGE_RECEIVED, hook),
+    bot = WhatsAppBot(token="t", phone_number_id="1", agent=_agent(event, hook, timeout=10),
                       config=BotConfig(debounce_ms=debounce_ms))
     bot._session_mgr = _Session()
 
-    async def send_message(*args, **kwargs):
+    async def send_message(chat_id, content, **kwargs):
+        bot.sent.append(content)
         bot.answered.set()
 
-    bot.send_message, bot.answered = send_message, threading.Event()
+    bot.send_message, bot.sent, bot.answered = send_message, [], threading.Event()
     return bot
+
+
+async def _webhook(bot, *messages):
+    await bot._process_webhook_data({"entry": [{"changes": [{"value": {"messages": [
+        {"type": "text", "from": sender, "id": text, "text": {"body": text}} for sender, text in messages]}}]}]})
 
 
 async def _write(bot, *messages):
     """Each message comes in a webhook of its own, one right after the other."""
-    await asyncio.gather(*(bot._process_webhook_data({"entry": [{"changes": [{"value": {"messages": [
-        {"type": "text", "from": sender, "id": text, "text": {"body": text}}]}}]}]}) for sender, text in messages))
+    await asyncio.gather(*(_webhook(bot, message) for message in messages))
 
 
 def test_debounce_joins_messages_that_waited_for_their_hooks():
@@ -177,11 +191,11 @@ def test_a_hook_can_send_a_message_itself(deliver):
     assert checked == ["answer to hi", "note"]
 
 
-def test_a_sent_hook_that_never_ends_holds_up_later_hooks_for_its_time_limit():
+def test_a_sent_hook_that_never_ends_holds_up_later_hooks_for_a_limited_time():
     release = threading.Event()
 
     async def hook(data):
-        release.wait(30)
+        release.wait(30)  # its own limit cannot end this, but the runner gives up on it
 
     async def run():
         bot = _bot(HookEvent.MESSAGE_SENT, hook, timeout=0.1)
@@ -193,7 +207,8 @@ def test_a_sent_hook_that_never_ends_holds_up_later_hooks_for_its_time_limit():
         release.set()
 
 
-def test_a_shutdown_waits_for_a_running_hook(monkeypatch):
+@pytest.mark.parametrize("event", [HookEvent.MESSAGE_RECEIVED, HookEvent.MESSAGE_SENT])
+def test_a_shutdown_waits_for_a_running_hook_and_answers_its_message(monkeypatch, event):
     from praisonai_bot.bots import _session
 
     monkeypatch.setattr(_session, "_REPLY_GRACE_SECONDS", 0)
@@ -204,17 +219,17 @@ def test_a_shutdown_waits_for_a_running_hook(monkeypatch):
         release.wait(5)
 
     async def run():
-        bot = _bot(HookEvent.MESSAGE_SENT, hook, timeout=10)
-        chat, bot._session = bot._session.chat, _session.BotSessionManager(platform="signal", ingress_journal=None)
-        bot._session.chat = chat
-        turn = asyncio.create_task(_receive(bot, "hi"))
+        bot = _whatsapp(hook, 0, event)
+        bot._session_mgr = _session.BotSessionManager(platform="whatsapp", ingress_journal=None)
+        turns = asyncio.create_task(_webhook(bot, ("1", "early"), ("1", "late")))
         await asyncio.to_thread(entered.wait, 5)
-        assert await bot._session.drain(0.3) == 1
+        assert await bot._session_mgr.drain(0.3) == 1
         release.set()
-        assert await bot._session.drain(5) == 0
-        await turn
+        assert await bot._session_mgr.drain(5) == 0
+        await turns
+        return bot.sent
 
-    asyncio.run(run())
+    assert asyncio.run(run()) == ["answer to early", _session.RESTART_NOTICE]
 
 
 def test_hooks_still_block_and_rewrite():
@@ -231,6 +246,19 @@ def test_hooks_still_block_and_rewrite():
 
     assert asyncio.run(run(HookEvent.MESSAGE_RECEIVED))._session.prompts == ["[clean]"]
     assert asyncio.run(run(HookEvent.MESSAGE_SENDING)).sent == [("+1", "[clean]")]
+
+
+def test_a_hook_sees_which_message_is_answered_and_sent():
+    seen = []
+
+    async def run():
+        await _bot(HookEvent.MESSAGE_SENDING, lambda data: seen.append(data.reply_to)).afire_message_sending(
+            "+1", "hi", reply_to="7")
+        await _bot(HookEvent.MESSAGE_SENT, lambda data: seen.append(data.message_id)).afire_message_sent(
+            "+1", "hi", "8")
+
+    asyncio.run(run())
+    assert seen == ["7", "8"]
 
 
 def test_an_adapter_with_its_own_gate_keeps_it():

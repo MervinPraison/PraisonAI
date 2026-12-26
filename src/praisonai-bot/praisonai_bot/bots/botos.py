@@ -1737,9 +1737,14 @@ class BotOS:
         logger.info("BotOS: draining (graceful shutdown, timeout=%.0fs)", timeout)
 
         # Each bot turns new messages away and sends the replies of its last turns.
-        sessions = [self._find_session_manager(bot) for bot in self._bots.values()]
+        # An adapter with a ``drain()`` of its own does it, for example to tell whom it could not answer.
+        drains = [
+            getattr(getattr(bot, "_adapter", None) or bot, "drain", None)
+            or getattr(self._find_session_manager(bot), "drain", None)
+            for bot in self._bots.values()
+        ]
         replies = asyncio.gather(
-            *[s.drain(timeout) for s in sessions if callable(getattr(s, "drain", None))],
+            *[drain(timeout) for drain in drains if callable(drain)],
             return_exceptions=True,
         )
 
@@ -1760,7 +1765,12 @@ class BotOS:
                 seconds_elapsed=time.monotonic() - start,
             )
 
-        await replies
+        cut = 0
+        for result in await replies:
+            if isinstance(result, Exception):
+                logger.warning("BotOS: error draining a bot: %s", result)
+            elif isinstance(result, int):
+                cut += result
 
         # Flush any completed-but-undelivered replies before teardown.
         flush = getattr(self._delivery_router, "flush", None)
@@ -1773,14 +1783,13 @@ class BotOS:
                 logger.warning("BotOS: outbox flush during drain failed: %s", e)
 
         running, _ = self._probe_activity()
-        abandoned = max(0, running)
+        abandoned = max(0, running, cut)
         if abandoned:
             logger.warning(
-                "BotOS: drain timeout — %d turn(s) abandoned (agent_turns=%d, scheduled_runs=%d): %s",
+                "BotOS: drain timeout — %d turn(s) abandoned (agent_turns=%d, scheduled_runs=%d)",
                 abandoned,
                 abandoned - self._running_schedules,
                 self._running_schedules,
-                decision.reason,
             )
         else:
             logger.info("BotOS: drain complete — no turns in flight")

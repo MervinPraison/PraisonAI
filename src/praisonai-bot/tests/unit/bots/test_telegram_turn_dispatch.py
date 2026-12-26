@@ -22,6 +22,7 @@ from praisonaiagents.hooks import HookEvent, HookRegistry, HookResult, HookRunne
 from praisonai_bot.bots import telegram as module
 from praisonai_bot.bots._debounce import ArrivalOrder
 from praisonai_bot.bots._session import RESTART_NOTICE
+from praisonai_bot.bots.botos import BotOS
 from praisonai_bot.gateway.pairing import PairingStore
 from praisonai_bot.gateway.server import WebSocketGateway
 
@@ -405,14 +406,15 @@ async def test_a_shutdown_tells_the_sender_of_a_message_whose_hook_still_runs(st
     api, agent, stop = await start(group_policy="respond_all", unknown_user_policy="deny")
     hook = SlowHook(agent, HookEvent.MESSAGE_RECEIVED)
     try:
-        api.say("/status", user=6, chat=6)
+        api.say("/status", user=8, chat=8)
         await api.until(lambda: hook.entered == ["/status"])
+        api.say("/help", user=6, chat=6)  # its hook runs, the others wait behind it
         api.say("a stranger", user=7, chat=7)
         api.say("a group", chat=-77)
         api.say("hello")
-        await api.until(lambda: api.bot._session._sends == 3)  # one hook runs, two wait
-        assert await api.bot.drain(0.2)
-        assert api.sent == [RESTART_NOTICE] and api.chats == [5]
+        await api.until(lambda: api.bot._session._sends == 4)
+        assert await BotOS(bots=[api.bot]).drain(0.2)
+        assert api.sent == [RESTART_NOTICE] * 2 and sorted(api.chats) == [5, 6]
     finally:
         hook.release.set()
         await stop()
@@ -439,6 +441,25 @@ async def test_a_shutdown_does_not_ask_again_for_an_answered_message(start, text
         assert RESTART_NOTICE not in api.sent
     finally:
         hook.release.set()
+        await stop()
+
+
+@pytest.mark.parametrize("start", ["standalone"], indirect=True)
+@pytest.mark.asyncio
+async def test_an_album_stays_one_turn_when_a_hook_takes_longer_than_its_window(start):
+    api, agent, stop = await start(metadata={"media_group_window_ms": 50, "max_inbound_media_bytes": 0})
+    registry = HookRegistry()
+    registry.register_function(HookEvent.MESSAGE_RECEIVED, lambda data: time.sleep(0.15), name="slow")
+    agent._hook_runner = HookRunner(registry)
+    agent.release.set()
+    try:
+        photo = [{"file_id": "f", "file_unique_id": "u", "width": 1, "height": 1}]
+        for caption in ("two photos", None):
+            api.say("", photo=photo, caption=caption, media_group_id="album")
+        await api.until(lambda: api.sent)
+        await asyncio.sleep(0.3)
+        assert len(agent.calls) == len(api.sent) == 1
+    finally:
         await stop()
 
 

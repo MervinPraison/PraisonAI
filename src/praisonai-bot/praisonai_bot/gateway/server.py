@@ -13418,13 +13418,15 @@ class WebSocketGateway:
             await update.message.reply_text(bot._format_help())
 
         # Register handlers
-        app.add_handler(CommandHandler("status", handle_status))
+        app.add_handler(CommandHandler("status", handle_status, block=False))
         # Non-blocking so an agent turn awaiting tool approval does not stall
         # PTB's sequential dispatch of the button tap that resolves it (#6032);
         # ``turn_lock`` still runs turns and resets one at a time, in order.
+        # The other commands do not hold up the updates behind them either: those
+        # would be lost if a shutdown began while a command waits for its hook.
         app.add_handler(CommandHandler("new", handle_new, block=False))
-        app.add_handler(CommandHandler("help", handle_help))
-        app.add_handler(CommandHandler("stop", handle_stop))
+        app.add_handler(CommandHandler("help", handle_help, block=False))
+        app.add_handler(CommandHandler("stop", handle_stop, block=False))
         # Stickers share the non-blocking text turn handler.
         app.add_handler(MessageHandler(
             (filters.TEXT & ~filters.COMMAND) | filters.Sticker.ALL,
