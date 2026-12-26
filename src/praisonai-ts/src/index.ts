@@ -78,12 +78,14 @@ export {
   // New: Python-parity Loop and Repeat classes
   Loop, loopPattern, Repeat, repeatPattern,
 } from './workflows';
+export { InMemoryStepCache } from './workflows/step-cache';
 // Task - `{ description, agent }` for an AgentTeam, `{ name, execute }` for an AgentFlow
 export { Task, type TeamTask } from './agent/public-task';
 export type {
   WorkflowContext, StepResult, TaskConfig,
   LoopConfig, LoopResult, RepeatConfig, RepeatResult, RepeatContext,
   StepContextConfig, StepOutputConfig, StepExecutionConfig, StepRoutingConfig,
+  StepCacheProtocol, StepCacheEntry,
   AgentFlowConfig, AgentFlowRunOptions, FlowEvent, FlowEventSource, FlowResult, FlowHistoryEntry, WorkflowGraph, WorkflowGraphNode, WorkflowGraphEdge,
 } from './workflows';
 

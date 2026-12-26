@@ -114,10 +114,21 @@ async function ask(agent: any, prompt: string, context: WorkflowContext | undefi
  * @param options - per-call options, for an `Agent`.
  */
 export async function chatInScope(agent: any, prompt: string, context?: WorkflowContext, options?: object): Promise<any> {
+  if (!supportsRunScope(agent)) return agent.chat(prompt);
+  const forked = await forkedHistory(agent, context);
+  if (!forked) return ask(agent, prompt, context, options);
+  const { history, separate } = forked;
+  const toolRounds: any[] = [];
+  const response = await ask(agent, prompt, context, withRunScope(options, { history, branch: !separate, toolRounds }));
+  history.push({ role: 'user', content: prompt }, ...toolRounds, { role: 'assistant', content: response });
+  return response;
+}
+
+/** The conversation of `agent` that belongs to an iteration or branch, or to one caller; `undefined` when it goes on with its own. */
+async function forkedHistory(agent: any, context?: WorkflowContext): Promise<{ history: any[]; separate?: boolean } | undefined> {
   let fork = context && forks.get(context);
   while (fork?.shared && !fork.shared.has(agent)) fork = fork.parent;
-  if (!supportsRunScope(agent)) return agent.chat(prompt);
-  if (!fork) return ask(agent, prompt, context, options);
+  if (!fork) return undefined;
   let root = fork;
   while (root.parent) root = root.parent;
   const { separate } = root;
@@ -130,10 +141,16 @@ export async function chatInScope(agent: any, prompt: string, context?: Workflow
     history = [...(outer?.histories.get(agent) ?? (separate ? [] : agent.getHistory()))];
     fork.histories.set(agent, history);
   }
-  const toolRounds: any[] = [];
-  const response = await ask(agent, prompt, context, withRunScope(options, { history, branch: !separate, toolRounds }));
-  history.push({ role: 'user', content: prompt }, ...toolRounds, { role: 'assistant', content: response });
-  return response;
+  return { history, separate };
+}
+
+/** Reads the messages that the next turn of `agent` in `context` goes on with. The list is the one it uses: what is added to it was said. */
+export async function conversationOf(agent: unknown, context?: WorkflowContext): Promise<(() => any[]) | undefined> {
+  if (!supportsRunScope(agent)) return undefined;
+  const forked = await forkedHistory(agent, context);
+  if (forked) return () => forked.history;
+  await (agent as Agent)['initDbSession']();
+  return () => (agent as Agent)['messages'];
 }
 
 /** Note which agent a step made by `AgentFlow.agent()` runs, for {@link sharedAgents}. */
@@ -147,6 +164,20 @@ export function agentOfStep(step: any): object | undefined {
     : agentsOfTasks.get(step) ?? (typeof step?.agent?.chat === 'function' ? step.agent : undefined);
 }
 
+/** What a function that this package made for a step works with. Its text does not say so: all functions of one maker have the same. */
+export interface StepContents {
+  agent?: object;
+  [name: string]: unknown;
+}
+const contents = new WeakMap<Function, StepContents>();
+
+export function noteContents<F extends Function>(run: F, holds: StepContents): F {
+  contents.set(run, holds);
+  return run;
+}
+
+export const contentsOf = (run: Function): StepContents | undefined => contents.get(run);
+
 /** A `Task({ description, agent })`, which an `AgentTeam` runs too. */
 export function isTeamTask(candidate: unknown): candidate is TeamTask {
   const task = candidate as TeamTask | null;
@@ -159,12 +190,14 @@ function stepAgents(step: any, found = new Set<object>(), seen = new Set<object>
   seen.add(step);
   const agent = agentOfStep(step);
   if (agent) return found.add(agent);
-  const children = Array.isArray(step) ? step : [
-    step.step, step.steps, step.thenSteps, step.elseSteps, step.default, step.workflow, ...Object.values(step.routes ?? {}),
-  ];
-  for (const child of children) stepAgents(child, found, seen);
+  for (const child of childSteps(step)) stepAgents(child, found, seen);
   return found;
 }
+
+/** What a list, a pattern or an included flow is made of. */
+export const childSteps = (step: any): any[] => (Array.isArray(step) ? step : [
+  step.step, step.steps, step.thenSteps, step.elseSteps, step.default, step.workflow, ...Object.values(step.routes ?? {}),
+]);
 
 /** The agents that more than one of `branches` runs on. */
 export function sharedAgents(branches: readonly unknown[]): Set<object> {
@@ -199,6 +232,9 @@ export function separateRun<T extends object>(options: T): T {
 export function noteWrite(context: WorkflowContext, key: string): void {
   forks.get(context)?.written.add(key);
 }
+
+/** The names that {@link noteWrite} noted so far. */
+export const writtenIn = (context: WorkflowContext): ReadonlySet<string> | undefined => forks.get(context)?.written;
 
 /** Write the variables of an included flow that finished back to the context that included it. */
 export function mergeIncluded(context: WorkflowContext, included: WorkflowContext | undefined): void {

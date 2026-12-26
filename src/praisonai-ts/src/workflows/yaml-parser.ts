@@ -7,7 +7,7 @@ import { AgentFlow, Task, TaskConfig, type WorkflowContext } from './index';
 import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
 import * as fs from 'fs';
 import * as path from 'path';
-import { chatInScope, noteNamesake, noteStepAgent } from './loop-scope';
+import { chatInScope, noteContents, noteNamesake, noteStepAgent, type StepContents } from './loop-scope';
 import { actionPrompt, fillTask, flowCondition, flowVariables, inputPrompt } from './step-prompt';
 import { Logger } from '../utils/logger';
 import { functionTool } from '../tools/agent-tools';
@@ -166,6 +166,7 @@ function createStepConfig(
   const { name, type, agent, tool, onError, maxRetries, timeout, condition } = stepDef;
 
   let execute: any;
+  let holds: StepContents | undefined;
 
   switch (type) {
     case 'agent':
@@ -178,6 +179,7 @@ function createStepConfig(
         errors.push(`Step ${name}: agent '${agent}' not found`);
         return null;
       }
+      holds = typeof agentInstance.chat === 'function' ? { agent: agentInstance } : { run: agentInstance };
       execute = async (input: any, context: WorkflowContext) => {
         if (typeof agentInstance.chat === 'function') {
           return chatInScope(agentInstance, typeof input === 'string' ? input : JSON.stringify(input), context);
@@ -196,6 +198,7 @@ function createStepConfig(
         errors.push(`Step ${name}: tool '${tool}' not found`);
         return null;
       }
+      holds = { run: toolInstance.execute ?? toolInstance.run ?? toolInstance };
       execute = async (input: any) => {
         if (typeof toolInstance.execute === 'function') {
           return toolInstance.execute(input);
@@ -230,7 +233,7 @@ function createStepConfig(
 
   return {
     name,
-    execute,
+    execute: noteContents(execute, { ...holds, type, template }),
     onError,
     maxRetries,
     timeout,
@@ -1193,11 +1196,11 @@ export class YAMLWorkflowParser {
 
     const task = new Task({
       name: stepData.name ?? agent.name ?? agentId,
-      execute: async (input: any, context: WorkflowContext) => {
+      execute: noteContents(async (input: any, context: WorkflowContext) => {
         const prompt = action ? actionPrompt(action + expected, input, context) : inputPrompt(input, context) + fillTask(expected, input, context);
         const toolChoice = this._toolChoices.get(agent);
         return chatInScope(agent, prompt, context, toolChoice || schema ? { toolChoice, outputJson: schema } : undefined);
-      },
+      }, { action, expected, schema, toolChoice: this._toolChoices.get(agent) }),
       ...this.stepPolicy(stepData),
       output: stepData.output_variable || stepData.output_file || outputJson ? {
         outputVariable: stepData.output_variable ?? undefined,
@@ -1424,14 +1427,14 @@ export class YAMLWorkflowParser {
 
     return new Task({
       name,
-      execute: async (input: any, context: WorkflowContext) => {
+      execute: noteContents(async (input: any, context: WorkflowContext) => {
         if (tool) {
           return tool(action ? fillTask(action, input, context) : input, context);
         }
         throw new Error(
           `Step '${name}' has no agent, tool or pattern to execute` + (toolName ? `: call registerTool('${toolName}', fn) on the parser` : '')
         );
-      },
+      }, { tool, action }),
       ...this.stepPolicy(stepData),
       output: stepData.output_variable || stepData.output_file ? {
         outputVariable: stepData.output_variable ?? undefined,

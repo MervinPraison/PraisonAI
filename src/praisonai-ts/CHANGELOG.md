@@ -2,6 +2,15 @@
 
 What changed in each release of the `praisonai` npm package.
 
+## 1.15.0 (unreleased)
+
+- `new AgentFlow({ steps, cache: true })` keeps what each step returned. When a flow stopped
+  at step 3, mend the cause and call `run()` again: steps 1 and 2 are not paid for a second
+  time. A step runs again when its input, a variable, its text or its agent has changed. The
+  agents still know what they said in the steps that were skipped. `new InMemoryStepCache(1000)`
+  or an object with `get()` and `set()` may be given in place of `true`. Such a step has
+  `cached: true` in the results and in the events of `streamEvents()`.
+
 ## 1.14.0 (December 2026)
 
 One loop runs every agent, and an answer can be a checked, typed value. Read
