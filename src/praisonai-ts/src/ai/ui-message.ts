@@ -8,6 +8,9 @@
 import { redactError } from '../observability/redact';
 import { randomUUID } from '../utils/uuid';
 import { publicText, toolErrorText } from '../utils/web-server';
+import { calledBy, TaskParts } from './task-parts';
+
+export type { StepDataPart, TaskDataPart } from './task-parts';
 
 // ============================================================================
 // Core Types
@@ -458,6 +461,17 @@ export interface UIMessageStreamErrorOptions {
   onError?: (error: unknown) => string;
 }
 
+export interface UIMessageStreamTaskOptions {
+  /**
+   * Show which task of a team, or step of a flow, is at work, and which agent made a tool
+   * call (default: true). A page gets a `data-task` part for each task, with
+   * {@link TaskDataPart} as its data, or a `data-step` part with {@link StepDataPart}.
+   * They hold names and a status, never what a task says. Names of agents and tasks are
+   * often internal: `false` keeps them from the visitor.
+   */
+  showTasks?: boolean;
+}
+
 function defaultErrorText(error: unknown): string {
   const { code, name } = (error ?? {}) as { code?: unknown; name?: unknown };
   if (code !== 'CANCELLED' && name !== 'AbortError') console.error('Chat stream error:', redactError(error));
@@ -478,13 +492,15 @@ class UIMessageChunks {
   /** The source brings its own chunks. */
   private foreign = false;
 
-  constructor(private readonly errorText: (error: unknown) => string) {}
+  constructor(private readonly errorText: (error: unknown) => string, private readonly tasks?: TaskParts) {}
 
   /** The chunks for one piece of the source. Anything that is not from an agent passes unchanged. */
   next(piece: any): object[] {
     const event = typeof piece === 'string' ? { type: 'text', delta: piece } : piece;
     // From a team or a flow: what each task or step writes is not the answer. That comes with `finish`.
-    if ((typeof event?.taskId === 'number' || typeof event?.stepId === 'number') && !/^tool_/.test(event.type)) return this.begin();
+    if ((typeof event?.taskId === 'number' || typeof event?.stepId === 'number') && !/^tool_/.test(event.type)) {
+      return [...this.begin(), ...this.tasks?.next(event) ?? []];
+    }
     switch (event?.type) {
       case 'text':
         if (typeof event.delta !== 'string') break;
@@ -500,7 +516,7 @@ class UIMessageChunks {
       case 'tool_call':
         return [
           ...this.begin(), ...this.release(), ...this.nextStep(), ...this.closeText(),
-          { type: 'tool-input-available', toolCallId: event.callId, toolName: event.name, input: event.args },
+          { type: 'tool-input-available', toolCallId: event.callId, toolName: event.name, input: event.args, ...(this.tasks && calledBy(event)) },
         ];
       case 'tool_result':
         this.toolsDone = true;
@@ -528,12 +544,13 @@ class UIMessageChunks {
   /** The closing chunks. None when the source brought its own chunks. */
   end(): object[] {
     if (!this.began) return [];
-    return [...this.release(), ...this.closeText(), { type: 'finish-step' }, { type: 'finish' }];
+    return [...this.tasks?.end() ?? [], ...this.release(), ...this.closeText(), { type: 'finish-step' }, { type: 'finish' }];
   }
 
-  /** The last chunk of a failed answer, or `undefined` when the source brought its own chunks. */
-  fail(error: unknown): object | undefined {
-    return this.began || !this.foreign ? { type: 'error', errorText: this.errorText(error) } : undefined;
+  /** The last chunks of a failed answer, or `undefined` when the source brought its own chunks. */
+  fail(error: unknown): object[] | undefined {
+    if (!this.began && this.foreign) return undefined;
+    return [...this.tasks?.end() ?? [], { type: 'error', errorText: this.errorText(error) }];
   }
 
   private begin(): object[] {
@@ -574,10 +591,10 @@ class UIMessageChunks {
 const isIterable = (source: UIMessageStreamSource): source is AsyncIterable<any> => Symbol.asyncIterator in source;
 
 /** The server-sent events for `source`, and a way to stop it at once. */
-function uiMessageEvents(source: UIMessageStreamSource, options?: UIMessageStreamErrorOptions) {
+function uiMessageEvents(source: UIMessageStreamSource, options?: UIMessageStreamErrorOptions & UIMessageStreamTaskOptions) {
   const pieces = (isIterable(source) ? source : source.textStream)[Symbol.asyncIterator]();
   let stopped = false;
-  const chunks = new UIMessageChunks(options?.onError ?? defaultErrorText);
+  const chunks = new UIMessageChunks(options?.onError ?? defaultErrorText, options?.showTasks === false ? undefined : new TaskParts());
   const event = (chunk: unknown) => `data: ${JSON.stringify(chunk)}\n\n`;
   async function* events(): AsyncGenerator<string, void> {
     try {
@@ -590,7 +607,7 @@ function uiMessageEvents(source: UIMessageStreamSource, options?: UIMessageStrea
       if (stopped) return;
       const failure = chunks.fail(error);
       if (!failure) throw error;
-      yield `${event(failure)}data: [DONE]\n\n`;
+      yield `${failure.map(event).join('')}data: [DONE]\n\n`;
     }
   }
   return {
@@ -618,7 +635,7 @@ const UI_MESSAGE_STREAM_HEADERS = {
  *
  * `agent.streamEvents()` also shows tool calls and their results;
  * `agent.stream()` only text. `team.streamEvents()` shows the tool calls of every
- * member, then the answer of the team. Chunks that are already in the `useChat` format
+ * member and which task is at work (see `showTasks`), then the answer of the team. Chunks that are already in the `useChat` format
  * are sent as they are.
  * 
  * @example
@@ -633,7 +650,7 @@ const UI_MESSAGE_STREAM_HEADERS = {
  */
 export function toUIMessageStreamResponse(
   stream: UIMessageStreamSource,
-  options?: UIMessageStreamErrorOptions & {
+  options?: UIMessageStreamErrorOptions & UIMessageStreamTaskOptions & {
     headers?: Record<string, string>;
     status?: number;
   }
@@ -672,7 +689,7 @@ export function toUIMessageStreamResponse(
 export function pipeUIMessageStreamToResponse(
   stream: UIMessageStreamSource,
   response: { write: (chunk: string) => void; end: () => void },
-  options?: UIMessageStreamErrorOptions
+  options?: UIMessageStreamErrorOptions & UIMessageStreamTaskOptions
 ): void {
   if (!isIterable(stream)) {
     const pipe = stream.pipeUIMessageStreamToResponse ?? stream.pipeDataStreamToResponse;

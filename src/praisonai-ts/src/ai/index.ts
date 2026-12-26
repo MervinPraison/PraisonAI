@@ -169,6 +169,8 @@ export {
   type DataUIPart,
   type ModelMessage,
   type UIMessageStreamOptions,
+  type TaskDataPart,
+  type StepDataPart,
 } from './ui-message';
 
 // Re-export tool approval utilities

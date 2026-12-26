@@ -28,6 +28,11 @@ export interface RouteHandlerConfig {
    */
   streaming?: boolean | 'ui-message';
   /**
+   * With `streaming: 'ui-message'`: tell the page which agent and task of a team, or step of a
+   * flow, is at work (default: true). `false` keeps their names from the visitor.
+   */
+  showTasks?: boolean;
+  /**
    * Ends an answer that takes longer than this many seconds: with status 504, or
    * with an error at the end of a stream that has begun. An `Agent` stops
    * working then; a `handler` is no longer waited for, and a stream that the AI
@@ -271,14 +276,14 @@ async function uiMessageResponse(
   if (typeof config.handler !== 'function') {
     const { streamAgentRequest } = await import('./request-agent');
     const events = await limit.race(streamAgentRequest(config.agent!, body, visitor, limit.signal));
-    return toUIMessageStreamResponse(limit.stream(events), { headers });
+    return toUIMessageStreamResponse(limit.stream(events), { headers, showTasks: config.showTasks });
   }
   const result = await limit.race(config.handler(body));
   if (result instanceof Response) return result;
   // An AI SDK result sends itself.
   if (result?.toUIMessageStreamResponse ?? result?.toDataStreamResponse) return toUIMessageStreamResponse(result, { headers });
   const pieces = result?.[Symbol.asyncIterator] ? result : result?.textStream;
-  if (pieces) return toUIMessageStreamResponse(limit.stream(pieces), { headers });
+  if (pieces) return toUIMessageStreamResponse(limit.stream(pieces), { headers, showTasks: config.showTasks });
   const text = typeof result === 'string' ? result : String(await result?.text ?? '');
   return toUIMessageStreamResponse((async function* () { yield text; })(), { headers });
 }

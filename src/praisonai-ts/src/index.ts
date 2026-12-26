@@ -807,6 +807,8 @@ export {
   type DataUIPart,
   type ModelMessage as AIModelMessage,
   type UIMessageStreamOptions,
+  type TaskDataPart,
+  type StepDataPart,
   // Tool Approval (AI SDK v6 parity)
   ApprovalManager,
   getApprovalManager,

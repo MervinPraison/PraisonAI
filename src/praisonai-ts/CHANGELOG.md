@@ -2,6 +2,15 @@
 
 What changed in each release of the `praisonai` npm package.
 
+## 1.15.0 (unreleased)
+
+- A chat page built with `useChat` shows which agent of a team is at work: `team.streamEvents()`
+  through `toUIMessageStreamResponse()`, `pipeUIMessageStreamToResponse()` or a route with
+  `streaming: 'ui-message'` gives a `data-task` part for each task (`running`, `retrying`,
+  `completed`, `failed` or `cancelled`), and a flow a `data-step` part for each step. A tool call
+  names its agent in `callProviderMetadata.praisonai`. The types are `TaskDataPart` and
+  `StepDataPart`. `showTasks: false` keeps the names from the visitor.
+
 ## 1.14.0 (December 2026)
 
 One loop runs every agent, and an answer can be a checked, typed value. Read
