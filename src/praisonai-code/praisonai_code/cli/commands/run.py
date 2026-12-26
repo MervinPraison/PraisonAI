@@ -1995,8 +1995,16 @@ def run_main(
     # Attached files go in front of the prompt, as in `chat`. The start event and
     # the worktree name keep the prompt itself: a whole file is no branch name.
     run_label = target
+    attached_text = None
     if file:
+        if not target and all(map(_is_yaml_file, file)):
+            output.print_error(
+                f"--file {file[0]}: a YAML file alone is no prompt. To run it: "
+                f"praisonai run {file[0]}. To ask about it, add a prompt."
+            )
+            raise typer.Exit(1)
         from praisonai_code.cli.interactive.attachments import prepend_attachments
+        attached_text = prepend_attachments(None, file, file_contents)
         run_label = target or file[0]
         target = prepend_attachments(target, file, file_contents)
 
@@ -2622,6 +2630,7 @@ def run_main(
             image=image,
             durable=durable,
             resume_run_id=resume_run_id,
+            attached_text=attached_text,
         )
 
 
@@ -2914,8 +2923,9 @@ def _run_prompt(
     resume_run_id: Optional[str] = None,
     *,
     create_session: bool = False,
+    attached_text: Optional[str] = None,
 ):
-    """Run a direct prompt."""
+    """Run a direct prompt. ``attached_text`` is the part of it that came from ``--file``."""
     output = get_output_controller()
 
     # `--output stream-json` names the NDJSON wire format, so make the neutral
@@ -3321,6 +3331,7 @@ def _run_prompt(
         args.guardrail = None
         args.metrics = False
         args.image = ",".join(image) if image else None
+        args.attached_text = attached_text
         args.image_generate = False
         args.telemetry = False
         args.mcp = mcp

@@ -56,6 +56,12 @@ _RUN_OUTPUT_MODES = frozenset(
     {"actions", "json", "plain", "silent", "stream", "stream-json", "text", "verbose"}
 )
 _LEGACY_OPTS_WITH_FILE = frozenset({"--framework", "--resume", "--quiet", "-q"})
+# The options of the modern engine that legacy knows too. It ignores any other one.
+_COMMON_OPTS = _LEGACY_OPTS_WITH_FILE | {
+    "--approval", "--approval-timeout", "--approve-all-tools", "--file", "-f", "--image",
+    "--max-tokens", "--memory", "--model", "--no-rules", "--output", "--profile",
+    "--profile-deep", "--stream", "--tools", "-t", "--toolset", "--verbose", "-v",
+}
 
 
 def _introspect_option_names(command):
@@ -394,6 +400,11 @@ def _has_prompt_file(argv):
     )
 
 
+def _count_prompt_files(argv, value_opts):
+    """How often ``argv`` has ``--file``/``-f``. Legacy reads only the last one."""
+    return sum(name in ("--file", "-f") for name in _flag_names(argv, value_opts))
+
+
 def _file_prompt_needs_legacy(argv, value_opts):
     """True when a prompt with a file uses an option as only legacy can serve it.
 
@@ -409,21 +420,33 @@ def _file_prompt_needs_legacy(argv, value_opts):
       - ``--image a.png,b.png``: ``run`` refuses the comma.
       - ``-t=x``: Click reads the value as ``=x``.
 
+    Not when legacy would lose something: a second file, or an option it does not
+    know (``--dry-run``). A YAML file alone goes to ``run`` too, which refuses it.
+
     A test compares the options of both parsers, so a new common one is noticed.
     """
+    if (
+        _count_prompt_files(argv, value_opts) > 1
+        or not _COMMON_OPTS.issuperset(_flag_names(argv, value_opts))
+    ):
+        return False
     options = []
     for arg, name, kind in _iter_argv_tokens(argv, value_opts):
         if kind == "flag":
-            options.append((name, arg.partition("=")[2]))
-            if arg.startswith("-t="):
-                return True
+            options.append([name, arg.partition("=")[2], arg])
         elif kind == "value":
-            options[-1] = (options[-1][0], arg)
-    return sum(name in ("--verbose", "-v") for name, _value in options) > 1 or any(
+            options[-1][1] = arg
+    if _find_first_command(argv, value_opts) is None and any(
+        name in ("--file", "-f") and value.lower().endswith((".yaml", ".yml"))
+        for name, value, _arg in options
+    ):
+        return False
+    return sum(name in ("--verbose", "-v") for name, _value, _arg in options) > 1 or any(
         name in _LEGACY_OPTS_WITH_FILE
         or (name == "--output" and value not in _RUN_OUTPUT_MODES)
         or (name == "--image" and "," in value)
-        for name, value in options
+        or arg.startswith("-t=")
+        for name, value, arg in options
     )
 
 
@@ -803,13 +826,23 @@ def main():
         # implement. Surface a one-line notice so the fallback is never silent —
         # the modern `praisonai run` owns session continuity, --output modes,
         # the credential gate and permissions that legacy lacks.
+        if _count_prompt_files(argv, value_opts) > 1:
+            print(
+                "Error: this command needs the legacy engine, which reads only one --file.",
+                file=sys.stderr,
+            )
+            sys.exit(2)
         if _flag_names(argv):
             shown = first_cmd or "your prompt"
+            # On ``run``, -f is --framework: name the option that attaches a file.
+            attach = " --file FILE" if _has_prompt_file(argv) and not shown.lower().endswith(
+                (".yaml", ".yml")) else ""
             print(
-                "Note: '{}' contains a flag not supported by the modern engine; "
+                "Note: '{}' contains a flag {} the modern engine; "
                 "using the legacy engine. For session continuity, --output modes "
-                "and permissions, try: praisonai run \"{}\" ...".format(
-                    shown, shown
+                "and permissions, try: praisonai run \"{}\"{} ...".format(
+                    shown, "not supported or handled differently by" if attach else "not supported by",
+                    shown, attach,
                 ),
                 file=sys.stderr,
             )

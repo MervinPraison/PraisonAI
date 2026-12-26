@@ -967,6 +967,35 @@ class TestPromptFileRouting(unittest.TestCase):
                 with self.subTest(argv=argv):
                     self.assertEqual(self._dispatch_real_options(argv), "legacy")
 
+    def test_legacy_never_gets_what_it_would_lose(self):
+        """It keeps only the last file, and ignores ``--dry-run``: it would call the model."""
+        for form in self.LEGACY_FORMS:
+            for more in (["-f", "second.txt"], ["--dry-run"], ["--explain"], ["--continue"]):
+                argv = ["read this", "-f", "input.txt", *form, *more]
+                with self.subTest(argv=argv):
+                    self.assertEqual(self._dispatch_real_options(argv), "modern")
+
+    def test_two_files_stop_when_only_legacy_has_an_option(self):
+        for argv in (
+            ["compare", "-f", "a.txt", "-f", "b.txt", "--serve"],
+            ["agents.yaml", "--file", "a.txt", "--file=b.txt"],
+        ):
+            with self.subTest(argv=argv), self.assertRaises(SystemExit) as stopped:
+                self._dispatch(argv)
+            self.assertEqual(stopped.exception.code, 2)
+            self.assertIn("only one --file", self.printed.call_args.args[0])
+
+    def test_yaml_file_alone_reaches_run_which_refuses_it(self):
+        for form in ([], *self.LEGACY_FORMS):
+            with self.subTest(form=form):
+                self.assertEqual(self._dispatch_real_options(["-f", "agents.yaml", *form]), "modern")
+
+    def test_notice_names_the_option_that_attaches_a_file(self):
+        self._dispatch(["read this", "-f", "input.txt", "--serve"])
+        self.assertIn('praisonai run "read this" --file FILE', self.printed.call_args.args[0])
+        self._dispatch(["read this", "--serve"])
+        self.assertNotIn("--file", self.printed.call_args.args[0])
+
     def test_option_with_the_same_meaning_reaches_run(self):
         for form in self.RUN_FORMS:
             argv = ["read this", "-f", "input.txt", *form]
@@ -999,6 +1028,7 @@ class TestPromptFileRouting(unittest.TestCase):
             for token in form
             if token.startswith("-")
         }
+        self.assertEqual(legacy & modern, dispatcher._COMMON_OPTS | {"-s"})
         # ``-s`` always stays on legacy.
         self.assertEqual((legacy & modern) - compared - {"--file", "-f", "-s"}, set())
 

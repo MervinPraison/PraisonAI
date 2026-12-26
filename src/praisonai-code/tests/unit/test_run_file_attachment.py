@@ -152,6 +152,42 @@ def test_the_worktree_is_named_after_the_prompt(env, monkeypatch):
     assert env.prompts == [f"{_attached(NOTES)}\n\nSummarise"]
 
 
+@pytest.mark.parametrize("extra", [["--interactive"], ["--pick"], ["--attach", "s1"], ["--continue"]])
+def test_the_file_is_not_dropped_with_session_options(env, extra):
+    result = _invoke("Summarise", "--file", "notes.txt", *extra)
+
+    assert result.exit_code == 0, (result.output, env.output.errors)
+    assert env.prompts == [f"{_attached(NOTES)}\n\nSummarise"]
+
+
+def test_a_yaml_file_alone_is_no_prompt(env, tmp_path):
+    (tmp_path / "agents.yaml").write_text("roles: {}\n", encoding="utf-8")
+
+    result = _invoke("--file", "agents.yaml")
+
+    assert result.exit_code == 1, result.output
+    assert env.calls == []
+    assert "praisonai run agents.yaml" in env.output.errors[0]
+
+    result = _invoke("Check this", "--file", "agents.yaml")
+
+    assert result.exit_code == 0, (result.output, env.output.errors)
+    assert env.prompts == [f"{_attached(('agents.yaml', 'roles: {}' + chr(10)))}\n\nCheck this"]
+
+
+def test_the_wrapper_learns_which_text_came_from_the_file(env, monkeypatch):
+    """It reads ``@file:`` in the prompt, which must not include the text of the file."""
+    given = {}
+    monkeypatch.setattr(run_cmd, "_run_prompt", lambda prompt, **kw: given.update(kw, prompt=prompt))
+
+    assert _invoke("Summarise", "--file", "notes.txt").exit_code == 0
+    assert given["attached_text"] == _attached(NOTES)
+    assert given["prompt"].startswith(given["attached_text"])
+
+    assert _invoke("Summarise").exit_code == 0
+    assert given["attached_text"] is None
+
+
 def test_short_f_is_still_the_framework(env):
     result = _invoke("Summarise", "-f", "praisonai")
 
