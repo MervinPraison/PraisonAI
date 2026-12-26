@@ -226,9 +226,13 @@ def test_an_unusable_file_stops_before_any_call(env, tmp_path, name, content, me
         ["hi", "--agent", "researcher"],
         ["hi", "--command", "summarize"],
         ["--resume", "last"],
+        ["--restore", "last"],
+        ["--revert", "last"],
     ],
 )
-def test_file_is_refused_outside_a_direct_prompt(env, tmp_path, args):
+def test_file_is_refused_outside_a_direct_prompt(env, monkeypatch, tmp_path, args):
+    for name in ("_restore_checkpoint", "_revert_checkpoint"):
+        monkeypatch.setattr(run_cmd, name, lambda *a, **k: env.calls.append("rewind"))
     (tmp_path / "agents.yaml").write_text("roles: {}\n", encoding="utf-8")
 
     result = _invoke(*args, "--file", "notes.txt")
@@ -236,3 +240,29 @@ def test_file_is_refused_outside_a_direct_prompt(env, tmp_path, args):
     assert result.exit_code == 1, result.output
     assert env.calls == []
     assert env.output.errors and "--file is only supported" in env.output.errors[0]
+
+
+@pytest.mark.parametrize("extra", [[], ["--no-save"], ["--file", "notes.txt"]])
+@pytest.mark.parametrize("mode", ["jsno", "jsonl", "editor", ""])
+def test_an_unknown_output_mode_is_refused_with_a_file(env, mode, extra):
+    result = _invoke("Summarise", "--file", "notes.txt", "--output", mode, *extra)
+
+    assert result.exit_code == 2, result.output
+    assert env.calls == []
+
+
+@pytest.mark.parametrize(
+    "mode", ["actions", "json", "plain", "silent", "stream", "stream-json", "text", "verbose"]
+)
+def test_every_known_output_mode_runs_with_a_file(env, mode):
+    result = _invoke("Summarise", "--file", "notes.txt", "--output", mode)
+
+    assert result.exit_code == 0, (result.output, env.output.errors)
+    assert env.prompts == [f"{_attached(NOTES)}\n\nSummarise"]
+
+
+def test_an_unknown_output_mode_without_a_file_is_unchanged(env):
+    result = _invoke("Summarise", "--output", "jsno")
+
+    assert result.exit_code == 0, (result.output, env.output.errors)
+    assert env.prompts == ["Summarise"]

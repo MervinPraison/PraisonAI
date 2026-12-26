@@ -421,7 +421,8 @@ def _file_prompt_needs_legacy(argv, value_opts):
       - ``-t=x``: Click reads the value as ``=x``.
 
     Not when legacy would lose something: a second file, or an option it does not
-    know (``--dry-run``). A YAML file alone goes to ``run`` too, which refuses it.
+    know (``--dry-run``). There ``run`` refuses an ``--output`` it does not have.
+    A YAML file alone goes to ``run`` too, which refuses it.
 
     A test compares the options of both parsers, so a new common one is noticed.
     """

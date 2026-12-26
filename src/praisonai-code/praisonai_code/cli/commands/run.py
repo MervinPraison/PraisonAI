@@ -1878,6 +1878,29 @@ def run_main(
     # only around tool discovery below, so a later in-process run_main() call
     # without the flag never inherits the authorization to exec local Python.
 
+    # --file belongs to a direct prompt. Refuse the rest, and a file that cannot
+    # be used, before a rewind changes the workspace, stdin is read or a journal
+    # is opened.
+    if file:
+        if (
+            agent or command or resume is not None or restore is not None
+            or revert is not None or _is_yaml_file(target)
+        ):
+            output.print_error(
+                "--file is only supported for direct prompt runs (not with "
+                "--agent, --command, --resume, --restore, --revert, or a YAML file)"
+            )
+            raise typer.Exit(1)
+        # Without --file an unknown mode answers in the default form. The old
+        # parser, which served prompts with a file before, refused it.
+        modes = {*_IN_PROCESS_OUTPUT_MODES, *_TEXT_OUTPUT_MODES, "text"}
+        if output_mode not in modes:
+            raise typer.BadParameter(
+                f"{output_mode!r} is not one of {', '.join(sorted(modes - {None}))}",
+                param_hint="--output",
+            )
+        file_contents = _read_prompt_files(file, output)
+
     # Rewind: restore the workspace to a prior checkpoint and exit. Handled
     # before any execution (and before stdin ingestion) so `praisonai run
     # --restore last` is a pure undo that never drains a pipe it won't use.
@@ -1891,17 +1914,6 @@ def run_main(
     if revert is not None:
         _revert_checkpoint(revert, session=session)
         return
-
-    # --file belongs to a direct prompt. Refuse the rest, and a file that cannot
-    # be used, before stdin is read or a journal is opened.
-    if file:
-        if agent or command or resume is not None or _is_yaml_file(target):
-            output.print_error(
-                "--file is only supported for direct prompt runs "
-                "(not with --agent, --command, --resume, or a YAML file)"
-            )
-            raise typer.Exit(1)
-        file_contents = _read_prompt_files(file, output)
 
     # --durable / --resume reuse the core RunJournal + DurableRunContext. They are
     # wired only on the in-process direct-prompt path, so reject every other
