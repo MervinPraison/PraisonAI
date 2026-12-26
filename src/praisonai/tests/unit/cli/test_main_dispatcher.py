@@ -1340,9 +1340,13 @@ class TestExitTextIsKept(unittest.TestCase):
         return cm.exception.code
 
     def test_serve_agents_on_a_public_host_without_a_key_says_why(self):
-        with mock.patch.dict(os.environ), mock.patch("uvicorn.run") as run:
+        with mock.patch.dict(os.environ), mock.patch("uvicorn.run") as run, tempfile.TemporaryDirectory() as folder:
             os.environ.pop("PRAISONAI_SERVE_API_KEY", None)
-            code = self.run_main(["serve", "agents", "--host", "0.0.0.0"])
+            path = os.path.join(folder, "agents.yaml")
+            with open(path, "w", encoding="utf-8") as file:
+                file.write("roles:\n  helper:\n    role: Helper\n    goal: Help\n    backstory: Helps\n    tasks:\n"
+                           "      answer:\n        description: Answer\n        expected_output: An answer\n")
+            code = self.run_main(["serve", "agents", "--file", path, "--host", "0.0.0.0"])
         run.assert_not_called()
         self.assertIn("--api-key", str(code))
 
