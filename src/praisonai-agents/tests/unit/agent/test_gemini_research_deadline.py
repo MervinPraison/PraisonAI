@@ -38,6 +38,27 @@ def dropped_stream(monkeypatch, tmp_path):
     return agent, interactions, clock
 
 
+def test_initial_stream_stops_at_the_deadline_without_reconnecting(dropped_stream):
+    agent, interactions, clock = dropped_stream
+    closed = False
+
+    def events(**kwargs):
+        nonlocal closed
+        try:
+            yield SimpleNamespace(event_type="interaction.start", interaction=SimpleNamespace(id="i1"))
+            clock.sleep(8)
+            yield SimpleNamespace(event_type="content.delta", delta=SimpleNamespace(type="text", text="late"))
+            pytest.fail("read another event after the deadline")
+        finally:
+            closed = True
+
+    interactions.create = events
+    with pytest.raises(TimeoutError, match="8s"):
+        agent.research("question")
+    interactions.get.assert_not_called()
+    assert closed
+
+
 def test_time_before_disconnect_counts_toward_the_retry_delay(dropped_stream):
     agent, interactions, clock = dropped_stream
     agent.max_wait_time = 3
@@ -142,6 +163,32 @@ def test_completion_get_errors_share_the_remaining_retries(dropped_stream):
     with pytest.raises(ConnectionError, match="still unavailable"):
         agent.research("question")
     assert clock.now == 6
+
+
+def test_reconnect_stops_on_a_permanent_request_error(dropped_stream):
+    agent, interactions, clock = dropped_stream
+    denied = PermissionError("forbidden")
+    denied.status_code = 403
+    interactions.get.side_effect = denied
+
+    with pytest.raises(PermissionError, match="forbidden"):
+        agent.research("question")
+    assert interactions.get.call_count == 1
+    assert clock.now == 2
+
+
+@pytest.mark.parametrize("status", [408, 409, 429])
+def test_reconnect_can_retry_a_transient_client_error(dropped_stream, status):
+    agent, interactions, _ = dropped_stream
+    transient = ConnectionError("retry")
+    transient.status_code = status
+    interactions.get.side_effect = [
+        transient, [SimpleNamespace(event_type="interaction.complete")],
+        SimpleNamespace(id="i1", status="completed"),
+    ]
+
+    assert agent.research("question").report.strip() == "first"
+    assert interactions.get.call_count == 3
 
 
 def test_completion_does_not_retry_a_permanent_request_error(dropped_stream):

@@ -971,6 +971,8 @@ You are a professional research analyst. When conducting research:
             stream = self.gemini_client.interactions.create(**create_params)
             
             for chunk in stream:
+                if time.monotonic() >= deadline:
+                    break
                 # Capture interaction ID for reconnection
                 if chunk.event_type == "interaction.start":
                     interaction_id = chunk.interaction.id
@@ -1049,6 +1051,10 @@ You are a professional research analyst. When conducting research:
                 return self._resume_gemini_stream(interaction_id, last_event_id, final_text, reasoning_steps, deadline)
             raise
         
+        if time.monotonic() >= deadline:
+            self._close_gemini_stream(stream)
+            raise TimeoutError(f"Gemini Deep Research timed out after {self.max_wait_time}s")
+
         # Fallback: construct response from streamed content
         return DeepResearchResponse(
             report=final_text,
@@ -1057,6 +1063,13 @@ You are a professional research analyst. When conducting research:
             interaction_id=interaction_id
         )
     
+    def _close_gemini_stream(self, stream) -> None:
+        if hasattr(stream, "close"):
+            try:
+                stream.close()
+            except Exception as exc:
+                self.logger.warning("Failed to close Gemini stream: %s", type(exc).__name__)
+
     def _resume_gemini_stream(
         self,
         interaction_id: str,
@@ -1073,6 +1086,10 @@ You are a professional research analyst. When conducting research:
             if seconds <= 0:
                 raise TimeoutError(f"Gemini Deep Research timed out after {self.max_wait_time}s")
             return seconds
+
+        def permanent_client_error(exc: Exception) -> bool:
+            status = getattr(exc, "status_code", None)
+            return isinstance(status, int) and 400 <= status < 500 and status not in (408, 409, 429)
 
         max_retries = 3
         poll_retries = 0
@@ -1129,15 +1146,13 @@ You are a professional research analyst. When conducting research:
                         break
             except Exception as e:
                 remaining()
+                if permanent_client_error(e):
+                    raise
                 if self.verbose:
                     from ..secrets import redact_outbound
                     print(f"\n⚠️ Retry {retry_count}/{max_retries} failed: {redact_outbound(str(e))}")
             finally:
-                if hasattr(resume_stream, "close"):
-                    try:
-                        resume_stream.close()
-                    except Exception as exc:
-                        self.logger.warning("Failed to close Gemini recovery stream: %s", type(exc).__name__)
+                self._close_gemini_stream(resume_stream)
             if saw_completion:
                 break
 
@@ -1152,9 +1167,7 @@ You are a professional research analyst. When conducting research:
             except Exception as exc:
                 from ..llm.error_classifier import extract_retry_after
                 budget = remaining()
-                status = getattr(exc, "status_code", None)
-                if not retries_left or (isinstance(status, int) and 400 <= status < 500
-                                        and status not in (408, 409, 429)):
+                if not retries_left or permanent_client_error(exc):
                     raise
                 retries_left -= 1
                 hint = extract_retry_after(exc, cap_seconds=budget)
