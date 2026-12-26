@@ -16,12 +16,13 @@ from .models import (
 )
 
 
-def validate_agents_yaml(file_path: str) -> Optional[DeployConfig]:
+def validate_agents_yaml(file_path: str, cloud_defaults: Optional[dict] = None) -> Optional[DeployConfig]:
     """
     Validate agents.yaml file and extract deploy configuration.
     
     Args:
         file_path: Path to agents.yaml file
+        cloud_defaults: Values for keys that the `cloud` block leaves out
         
     Returns:
         DeployConfig if deploy section exists, None otherwise
@@ -96,6 +97,7 @@ def validate_agents_yaml(file_path: str) -> Optional[DeployConfig]:
         cloud_data = deploy_data.get('cloud', {})
         if not cloud_data:
             raise ValueError("Cloud configuration is required for cloud deployment type")
+        cloud_data = {**(cloud_defaults or {}), **cloud_data}
         
         # Parse provider
         provider_str = cloud_data.get('provider')
