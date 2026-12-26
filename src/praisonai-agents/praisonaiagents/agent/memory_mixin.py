@@ -1188,6 +1188,7 @@ class MemoryMixin:
 
         try:
             from ..memory.auto_memory import AutoMemory
+            from .message_steering import without_external_events
             # Lazy-create AutoMemory wrapper on first use
             with _auto_memory_init_lock:
                 if not hasattr(self, '_auto_memory_instance') or self._auto_memory_instance is None:
@@ -1197,7 +1198,8 @@ class MemoryMixin:
                         verbose=1 if getattr(self, 'verbose', False) else 0,
                     )
             self._auto_memory_instance.process_interaction(
-                user_message=str(user_message),
+                # A pending event is part of the prompt, but states no facts about the user.
+                user_message=without_external_events(str(user_message)),
                 assistant_response=str(assistant_response),
                 # Per turn: one agent can serve several people.
                 metadata=self._turn_memory_metadata(),

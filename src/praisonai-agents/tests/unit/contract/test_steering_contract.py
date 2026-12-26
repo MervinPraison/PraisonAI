@@ -110,6 +110,26 @@ def test_an_interrupt_sent_while_the_model_asks_for_tools(stub, monkeypatch, mod
 
 
 @every_path
+def test_a_note_with_a_source_reaches_the_model_as_external_data(stub, monkeypatch, mode, route):
+    """Outside text is no user guidance, and whatever its priority every tool still runs."""
+    STATE["tool_batch"] = 2
+    ran = []
+
+    def lookup(query: str) -> str:
+        """Look something up."""
+        ran.append(query)
+        return "found it"
+
+    agent = _steered_agent(route, stub, [lookup])
+    _during_reply(monkeypatch, 1, lambda: agent.steer(NOTE, priority=INTERRUPT, source="ci"))
+    assert _run(agent, mode) == "hello"
+    assert len(ran) == 2
+    assert _carriers(2) == ["user"]
+    [note] = [str(message) for message in _messages(2) if NOTE in str(message)]
+    assert "[EXTERNAL EVENT from ci]" in note and "USER GUIDANCE" not in note
+
+
+@every_path
 def test_a_note_sent_during_a_tool(stub, mode, route):
     """The next call of the same reply runs, and the note follows the results."""
     STATE["tool_batch"] = 2
