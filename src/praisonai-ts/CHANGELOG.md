@@ -24,6 +24,7 @@ What changed in each release of the `praisonai` npm package.
   every `process`, with routes and loops, `planning`, `guardrails`, typed answers, `context` and `setState()`; what the
   manager and the planner had decided is not asked again. A `handler` that was at work runs again, and sees
   `context.resumed`. In the journal it is one run, `team.lastDurableRunId`, not one for each member.
+  Not in a YAML workflow, which now says that `durable` there has no effect.
 - `praisonai-ts run --durable`, `run --interrupted` lists the runs that did not end, and `run --resume <id>`
   goes on with one.
 
