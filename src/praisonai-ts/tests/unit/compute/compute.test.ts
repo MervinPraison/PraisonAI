@@ -5,6 +5,10 @@
  * reported as unhonoured. Python has six in a separate package; these are the
  * contract plus the two providers that need no SDK.
  */
+import { ChildProcess } from 'child_process';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import {
   ComputeError,
   DockerCompute,
@@ -14,6 +18,9 @@ import {
   resolveComputeProvider,
 } from '../../../src/compute';
 import { toolPlaceNames } from '../../../src/agent/features/placement';
+
+/** A command that the shell of every system starts: this Node with a script. */
+const node = (script: string) => `"${process.execPath}" -e "${script}"`;
 
 describe('LocalCompute', () => {
   it('runs a command and returns its output', async () => {
@@ -30,43 +37,46 @@ describe('LocalCompute', () => {
     // collapsing them makes a slow command look like a failing one.
     const local = new LocalCompute();
     const instance = await local.provision();
-    const result = await local.execute(instance.id, 'sleep 5', { timeoutSeconds: 0.2 });
+    const result = await local.execute(instance.id, node('setTimeout(() => {}, 5000)'), { timeoutSeconds: 0.2 });
     expect(result.timedOut).toBe(true);
     expect(result.exitCode).toBeNull();
   });
 
+  it('passes the quotes of a command on as they are', async () => {
+    const local = new LocalCompute();
+    const instance = await local.provision();
+    const result = await local.execute(instance.id, node("console.log('two  words')"));
+    expect(result).toMatchObject({ stdout: 'two  words\n', stderr: '', exitCode: 0 });
+  });
+
   it('a timeout terminates descendant processes, not just the shell', async () => {
     // exec's own `timeout` kills only the shell; a child it spawned keeps
-    // running. On POSIX we lead a process group and kill the group. Verify with
-    // a backgrounded descendant that touches a marker once it sees `go`, which
-    // is written only AFTER the timeout: if the group was killed the marker
-    // never appears.
-    if (process.platform === 'win32') return; // POSIX process groups only
-    const os = await import('os');
-    const path = await import('path');
-    const fs = await import('fs');
+    // running. Verify with a descendant that writes a marker once it sees `go`,
+    // which is written only AFTER the timeout: if the descendant was ended too,
+    // the marker never appears.
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'praison-timeout-'));
     const file = (name: string) => path.join(dir, name);
+    // It ends by itself, so a survivor does not outlive the test run.
+    fs.writeFileSync(file('descendant.js'), `
+      const fs = require('fs');
+      fs.writeFileSync('started', '');
+      setInterval(() => { if (fs.existsSync('go')) { fs.writeFileSync('marker', ''); process.exit(); } }, 20);
+      setTimeout(() => process.exit(), 10000);`);
+    // Its output is detached so that a survivor cannot hold execute() open.
+    fs.writeFileSync(file('program.js'), `
+      require('child_process').spawn(process.execPath, ['descendant.js'], { stdio: 'ignore' });
+      setTimeout(() => {}, 10000);`);
     try {
       const local = new LocalCompute();
       const instance = await local.provision({ workdir: dir });
-      // Its output is detached so that a survivor cannot hold execute() open.
-      // The loop ends by itself, so a survivor does not outlive the test run.
-      const descendant =
-        'touch started; i=0; while [ $i -lt 200 ]; do ' +
-        '[ -e go ] && touch marker && exit; i=$((i+1)); sleep 0.05; done';
-      const result = await local.execute(
-        instance.id,
-        `(${descendant}) >/dev/null 2>&1 & sleep 5`,
-        { timeoutSeconds: 1 }
-      );
+      const result = await local.execute(instance.id, `"${process.execPath}" program.js`, { timeoutSeconds: 3 });
       expect(result.timedOut).toBe(true);
       expect(fs.existsSync(file('started'))).toBe(true);
       fs.writeFileSync(file('go'), '');
-      await new Promise((r) => setTimeout(r, 500)); // ten polls of a survivor
+      await new Promise((r) => setTimeout(r, 500)); // many looks of a survivor
       expect(fs.existsSync(file('marker'))).toBe(false);
     } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10 });
     }
   }, 15000);
 
@@ -161,7 +171,7 @@ describe('DockerCompute', () => {
   // by stubbing the one seam every docker command flows through: `runOnHost`.
   function fakeDocker(hostResponses: (cmd: string) => any): DockerCompute {
     const docker = new DockerCompute();
-    (docker as any).runOnHost = async (command: string) => hostResponses(command);
+    (docker as any).runOnHost = async (args: string[]) => hostResponses(['docker', ...args].join(' '));
     return docker;
   }
   const ok = (stdout = '') => ({ stdout, stderr: '', exitCode: 0, timedOut: false, durationMs: 1 });
@@ -215,5 +225,42 @@ describe('DockerCompute', () => {
     const instance = await docker.provision();
     await docker.execute(instance.id, 'echo hi', { timeoutSeconds: 7 });
     expect(seen).toContain('timeout -k 5 7');
+  });
+
+  it('starts docker without a shell, as the one of Windows knows no single quotes', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'docker-args-'));
+    const log = path.join(dir, 'log');
+    // Node under the name of docker, with a script that writes down the arguments and ends it.
+    if (process.platform === 'win32') fs.copyFileSync(process.execPath, path.join(dir, 'docker.exe'));
+    else fs.symlinkSync(process.execPath, path.join(dir, 'docker'));
+    const script = path.join(dir, 'docker.cjs').replace(/\\/g, '/');
+    fs.writeFileSync(script, `require('fs').appendFileSync(${JSON.stringify(log)}, JSON.stringify([require('path').basename(process.argv[1]), ...process.argv.slice(2)]) + '\\n');
+      console.log('box1');
+      process.exit(0);`);
+    const env = { ...process.env };
+    const started = jest.spyOn(ChildProcess.prototype as any, 'spawn');
+    try {
+      Object.assign(process.env, { PATH: `${dir}${path.delimiter}${env.PATH}`, NODE_OPTIONS: `--require ${script}` });
+      const docker = new DockerCompute();
+      expect(await docker.isAvailable()).toBe(true);
+      const { id } = await docker.provision({ image: 'my/image:1', env: { WHO: 'you & me' } });
+      await docker.execute(id, `echo "it's" & echo two`, { timeoutSeconds: 7 });
+      await docker.shutdown(id);
+      expect(started.mock.calls.map(([options]: any) => options.file)).toEqual(['docker', 'docker', 'docker', 'docker']);
+    } finally {
+      started.mockRestore();
+      for (const name of ['PATH', 'NODE_OPTIONS']) {
+        if (env[name] === undefined) delete process.env[name];
+        else process.env[name] = env[name];
+      }
+    }
+    const calls = fs.readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+    expect(calls).toEqual([
+      ['info', '--format', '{{.ServerVersion}}'],
+      ['run', '-d', '--rm', '-w', '/workspace', '-e', 'WHO=you & me', 'my/image:1', 'sh', '-c', 'sleep infinity'],
+      ['exec', '-w', '/workspace', 'box1', 'sh', '-c', `timeout -k 5 7 sh -c 'echo "it'\\''s" & echo two'`],
+      ['rm', '-f', 'box1'],
+    ]);
   });
 });

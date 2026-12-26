@@ -11,6 +11,7 @@ import { ApprovalManager, setApprovalManager } from '../../../src/ai/tool-approv
 import { approvalDecision, setApprovalBackend, type ApprovalBackendRequest } from '../../../src/approval/backends';
 import { tool } from '../../../src/tools/decorator';
 import { startModelServer } from '../../helpers/http-model-server';
+import { writeTimeoutCommand } from '../../helpers/linux-timeout';
 
 type Place = {
   placeName: string;
@@ -85,7 +86,9 @@ describe('a place chosen by name, without importing compute', () => {
 });
 
 /** A `docker` command that writes down its arguments and runs what it is given here, with IN_BOX set. */
-describe('docker, through a stand-in for its command', () => {
+// Windows starts no shell script as `docker`. compute.test.ts checks there what docker is given.
+const describeOnUnix = process.platform === 'win32' ? describe.skip : describe;
+describeOnUnix('docker, through a stand-in for its command', () => {
   const before = process.env.PATH;
   let dir: string;
   const calls = () => fs.readFileSync(path.join(dir, 'log'), 'utf8').trim().split('\n');
@@ -100,6 +103,7 @@ case "$1" in
   exec) shift 4; cd '${dir}'; IN_BOX=1 exec "$@";;
 esac
 `, { mode: 0o755 });
+    if (process.platform === 'darwin') writeTimeoutCommand(dir);
     process.env.PATH = `${dir}${path.delimiter}${before}`;
   });
   afterEach(() => {

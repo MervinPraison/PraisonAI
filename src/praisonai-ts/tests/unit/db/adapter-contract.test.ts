@@ -19,6 +19,7 @@ import { db } from '../../../src/db';
 import { SqlDbAdapter, type SqlConnection } from '../../../src/db/sql-adapter';
 import { openWithAnyDriver, sqliteDialect } from '../../../src/db/sqlite-adapter';
 import type { DbAdapter, DbMessage } from '../../../src/db/types';
+import { removeFolder } from '../../helpers/remove-folder';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'praisonai-contract-'));
 let turso: Server;
@@ -57,7 +58,7 @@ async function startTurso(): Promise<string> {
 
 afterAll(async () => {
   await new Promise((resolve) => (turso ? turso.close(resolve) : resolve(undefined)));
-  fs.rmSync(dir, { recursive: true, force: true });
+  removeFolder(dir);
 });
 
 const databases: Array<[name: string, url: () => string | Promise<string>]> = [
