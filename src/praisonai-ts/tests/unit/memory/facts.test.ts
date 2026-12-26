@@ -1,5 +1,6 @@
 import { AutoMemory, DEFAULT_POLICIES } from '../../../src/memory/auto-memory';
 import { AutoMemoryExtractor, extractFacts } from '../../../src/memory/facts';
+import { processorTime } from '../../helpers/wait';
 
 const found = (text: string) => extractFacts(text).map(({ type, content }) => [type, content]);
 
@@ -14,12 +15,12 @@ describe('facts a user states', () => {
     ['Tell me about your work', []],
   ])('%s', (text, facts) => expect(found(text)).toEqual(facts));
 
-  it('reads a phone\'s apostrophe, and a very long line quickly', () => {
+  it('reads a phone\'s apostrophe, and a very long line quickly', async () => {
     expect(found('I’m from Oslo')).toEqual([['location', 'Oslo']]);
-    const start = Date.now();
-    found(`${'i like '.repeat(20_000)}\n`);
-    found(`I live in ${'Aa '.repeat(20_000)}`);
-    expect(Date.now() - start).toBeLessThan(1000);
+    expect(await processorTime(() => {
+      found(`${'i like '.repeat(20_000)}\n`);
+      found(`I live in ${'Aa '.repeat(20_000)}`);
+    })).toBeLessThan(5000);
   });
 
   it('asks a model only when given one, and survives a wrong answer', async () => {

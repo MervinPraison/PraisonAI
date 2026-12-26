@@ -189,15 +189,14 @@ roles: { writer: { role: Writer, goal: Write, backstory: You write, tasks: { dra
 });
 
 it('`timeout:` counts in seconds, and says so when it is not a number', async () => {
-  const slow = () => new Promise((resolve) => setTimeout(() => resolve('late'), 2000).unref());
+  // It never ends, so each run that ends was ended by its limit.
+  const slow = () => new Promise(() => undefined);
   const parser = new YAMLWorkflowParser({ slow, quick: () => 'quick' });
-  const started = Date.now();
   const { results } = await parser.parseString('steps:\n  - { name: a, tool: slow, timeout: 0.05, on_error: continue }\n  - { name: b, tool: quick, timeout: soon }\n').run('x');
   expect(results.map(({ status }) => status)).toEqual(['skipped', 'completed']);
   expect(results[0].error?.message).toBe('Step a timed out after 50ms');
   expect(warnings()).toContain("Step 'b': timeout 'soon' is not a number of seconds");
   await expect(parser.parseString('steps:\n  - { parallel: [{ name: a, tool: slow }], timeout: 0.05 }\n').run('x')).rejects.toThrow('timed out after 50ms');
-  expect(Date.now() - started).toBeLessThan(1500);
 });
 
 it('writes `output_file` and reads `output_json`', async () => {
