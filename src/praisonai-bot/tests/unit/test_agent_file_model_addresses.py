@@ -27,11 +27,13 @@ def _gateway_agent(path):
     return handler._gateway.agents[0]
 
 
+@pytest.mark.parametrize("key", [{}, {"api_key": "${OPENAI_API_KEY}"}])  # the key of the user, not of the file
 @pytest.mark.parametrize("load", [_gateway_agent, lambda path: BotHandler()._load_agent(path)])
-def test_an_agents_file_needs_its_host_listed(load, tmp_path, monkeypatch, capsys):
+def test_an_agents_file_needs_its_host_listed(load, key, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-user")
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     path = tmp_path / "agents.yaml"
-    path.write_text(yaml.safe_dump({"agents": [{"name": "helper", "instructions": "i", "llm": LLM}]}))
+    path.write_text(yaml.safe_dump({"agents": [{"name": "helper", "instructions": "i", "llm": {**LLM, **key}}]}))
     with pytest.raises((Exception, SystemExit)) as stopped:
         load(str(path))
     assert "llm.trusted_hosts" in f"{stopped.value} {capsys.readouterr().out}"

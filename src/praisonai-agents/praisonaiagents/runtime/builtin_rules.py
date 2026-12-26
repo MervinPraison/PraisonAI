@@ -29,6 +29,10 @@ class CliBackendMigrationRule:
         if "cli_backend" not in config:
             return []
         value = config["cli_backend"]
+        if isinstance(value, dict):
+            if "trusted" in value:  # the user's list for agents files, see config/trust.py
+                return []
+            value = value.get("id")  # names only: an override can hold a secret
         return [Finding(
             rule_id=self.rule_id,
             severity="warning",
