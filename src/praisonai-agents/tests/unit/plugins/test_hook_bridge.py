@@ -5,8 +5,13 @@ Ensures installed/enabled plugins actually fire during runtime hook execution
 (fixes the disconnect where entry-point plugins were discovered but never run).
 """
 
+import asyncio
 import os
 import time
+import warnings
+from unittest.mock import patch
+
+import pytest
 
 from praisonaiagents.plugins.plugin import (
     Plugin,
@@ -23,6 +28,8 @@ from praisonaiagents.hooks.events import (
     AfterLLMInput,
     AfterToolInput,
     BeforeToolInput,
+    MessageReceivedInput,
+    MessageSendingInput,
     SessionStartInput,
     SessionEndInput,
     OnErrorInput,
@@ -863,3 +870,347 @@ class TestGenericLifecycleBridge:
                 pass
 
         assert list(_adapt_plugin_hooks(_Undeclared())) == []
+
+
+class _TextPlugin(Plugin):
+    """Applies ``change`` to the inbound message and to the agent prompt."""
+
+    def __init__(self, name, change):
+        self._name = name
+        self._change = change
+        self.seen = []
+
+    @property
+    def info(self):
+        return PluginInfo(
+            name=self._name,
+            hooks=[PluginHook.MESSAGE_RECEIVED, PluginHook.BEFORE_AGENT],
+        )
+
+    def before_message(self, message):
+        self.seen.append(message["content"])
+        new = self._change(message["content"])
+        return new if isinstance(new, PluginDecision) else {**message, "content": new}
+
+    def before_agent(self, prompt, context):
+        self.seen.append(prompt)
+        return self._change(prompt)
+
+
+def _append(word):
+    return _TextPlugin(word, lambda text: f"{text} {word}")
+
+
+def _passthrough(name="same"):
+    return _TextPlugin(name, lambda text: text)
+
+
+def _wire(*plugins, registry=None):
+    reg = registry if registry is not None else HookRegistry()
+    mgr = PluginManager()
+    for plugin in plugins:
+        mgr.register(plugin)
+    mgr.set_plugin_options({p.info.name: {"allow_conversation": True} for p in plugins})
+    mgr.wire_into_hook_registry(reg)
+    return reg
+
+
+def _receive(reg, content="hi"):
+    data = MessageReceivedInput(
+        session_id="s", cwd=os.getcwd(), event_name=HookEvent.MESSAGE_RECEIVED,
+        timestamp=str(time.time()), content=content,
+    )
+    results = HookRunner(registry=reg, cwd=os.getcwd()).execute_sync(
+        HookEvent.MESSAGE_RECEIVED, data
+    )
+    return data, results
+
+
+class _SpyBackend:
+    def __init__(self):
+        self.prompts = []
+
+    async def execute(self, prompt, **kwargs):
+        from praisonaiagents.cli_backend.protocols import CliBackendResult
+
+        self.prompts.append(prompt)
+        return CliBackendResult(content="ok")
+
+    async def stream(self, prompt, **kwargs):  # pragma: no cover - protocol shape
+        yield None
+
+
+class TestInboundRewrite:
+    """A ``before_message`` / ``before_agent`` rewrite reaches the caller."""
+
+    @pytest.fixture(autouse=True)
+    def _isolate(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / ".praisonai"))
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+        monkeypatch.chdir(tmp_path)
+
+    @staticmethod
+    def _prepare(reg, is_async, prompt="hi"):
+        from praisonaiagents import Agent
+
+        agent = Agent(name="a", role="r", goal="g", hooks=reg)
+        if is_async:
+            return asyncio.run(agent._aprepare_before_agent_prompt(prompt))
+        return agent._prepare_before_agent_prompt(prompt)
+
+    def test_message_rewrite_is_in_the_result(self):
+        data, results = _receive(_wire(_append("one")))
+        assert results[0].output.modified_input["content"] == "hi one"
+        assert data.content == "hi one"
+
+    def test_unchanged_message_reports_no_rewrite(self):
+        data, results = _receive(_wire(_passthrough()))
+        assert len(results) == 1
+        assert results[0].output.modified_input is None
+        assert data.content == "hi"
+
+    def test_non_string_content_does_not_undo_an_earlier_rewrite(self):
+        data, results = _receive(
+            _wire(_append("one"), _TextPlugin("none", lambda text: None))
+        )
+        assert data.content == "hi one"
+        assert results[-1].output.modified_input is None
+
+    def test_message_rewrites_compose(self):
+        second = _append("two")
+        with patch("praisonaiagents.hooks.runner.logger.warning") as warning:
+            _, results = _receive(_wire(_append("one"), second))
+        assert second.seen == ["hi one"]
+        assert results[-1].output.modified_input["content"] == "hi one two"
+        warning.assert_not_called()
+
+    def test_message_denial_after_a_rewrite_blocks(self):
+        last = _append("last")
+        _, results = _receive(_wire(
+            _append("one"), _TextPlugin("deny", lambda text: PluginDecision.deny("no")), last,
+        ))
+        assert HookRunner.is_blocked(results) is True
+        assert last.seen == ["hi one"]  # an observer still sees a refused message
+
+    @pytest.mark.parametrize("is_async", [False, True])
+    def test_prompt_rewrite_is_returned(self, is_async):
+        assert self._prepare(_wire(_append("one")), is_async) == (True, "hi one")
+
+    @pytest.mark.parametrize("is_async", [False, True])
+    def test_prompt_rewrites_compose(self, is_async):
+        second = _append("two")
+        reg = _wire(_append("one"), second)
+        with patch("praisonaiagents.hooks.runner.logger.warning") as warning:
+            assert self._prepare(reg, is_async) == (True, "hi one two")
+        assert second.seen == ["hi one"]
+        warning.assert_not_called()
+
+    @pytest.mark.parametrize("is_async", [False, True])
+    def test_unchanged_prompt_keeps_the_original_object(self, is_async):
+        # The hook sees str(prompt); reporting it back would flatten the list.
+        prompt = [{"type": "text", "text": "hi"}]
+        allowed, result = self._prepare(_wire(_passthrough()), is_async, prompt)
+        assert allowed is True
+        assert result is prompt
+
+    @pytest.mark.parametrize("is_async", [False, True])
+    def test_prompt_denial_after_a_rewrite_blocks(self, is_async):
+        last = _append("last")
+        reg = _wire(
+            _append("one"), _TextPlugin("deny", lambda text: PluginDecision.deny("no")), last,
+        )
+        allowed, _ = self._prepare(reg, is_async)
+        assert allowed is False
+        assert last.seen == ["hi one"]
+
+    @pytest.mark.parametrize("method", ["chat", "achat"])
+    def test_chat_sends_the_rewritten_prompt(self, method):
+        from praisonaiagents import Agent
+
+        backend = _SpyBackend()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            agent = Agent(
+                instructions="x", cli_backend=backend, hooks=_wire(_append("one")),
+            )
+        result = getattr(agent, method)("hi")
+        if method == "achat":
+            result = asyncio.run(result)
+        assert result == "ok"
+        assert backend.prompts == ["hi one"]
+
+
+class TestRewritesOfDirectHooksStay:
+    """A direct hook and a plugin that rewrite the same text both take effect."""
+
+    # Before the plugin, tied with it, and after it.
+    PRIORITIES = [1, 100, 500]
+
+    @staticmethod
+    def _mask(reg, event, priority, field):
+        """A hook registered as documented, without ``sequential=True``."""
+        def mask(data):
+            text = getattr(data, field)
+            return HookResult(modified_input={field: text.replace("4111", "[card]")})
+
+        reg.register_function(event=event, func=mask, name="mask", priority=priority)
+
+    @pytest.mark.parametrize("first", [True, False], ids=["direct-first", "plugin-first"])
+    @pytest.mark.parametrize("priority", PRIORITIES)
+    def test_inbound_message(self, priority, first):
+        plugin = _append("one")
+        reg = HookRegistry() if first else _wire(plugin)
+        self._mask(reg, HookEvent.MESSAGE_RECEIVED, priority, "content")
+        if first:
+            _wire(plugin, registry=reg)
+        with patch("praisonaiagents.hooks.runner.logger.warning") as warning:
+            data, results = _receive(reg, "pay 4111")
+        assert results[-1].output.modified_input["content"] == "pay [card] one"
+        assert data.content == "pay [card] one"
+        warning.assert_not_called()
+
+    @pytest.mark.parametrize("is_async", [False, True])
+    @pytest.mark.parametrize("priority", PRIORITIES)
+    def test_agent_prompt(self, priority, is_async, monkeypatch, tmp_path):
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+        monkeypatch.chdir(tmp_path)
+        reg = _wire(_append("one"))
+        self._mask(reg, HookEvent.BEFORE_AGENT, priority, "prompt")
+        assert TestInboundRewrite._prepare(reg, is_async, "pay 4111") == (
+            True, "pay [card] one",
+        )
+
+    @pytest.mark.parametrize("footer", [" one", None])
+    @pytest.mark.parametrize("priority", PRIORITIES)
+    def test_outbound_message(self, priority, footer):
+        class _Footer(Plugin):
+            @property
+            def info(self):
+                return PluginInfo(name="footer", hooks=[PluginHook.MESSAGE_SENDING])
+
+            def after_message(self, message):
+                return {**message, "content": footer and message["content"] + footer}
+
+        reg = _wire(_Footer())
+        self._mask(reg, HookEvent.MESSAGE_SENDING, priority, "content")
+        data = MessageSendingInput(
+            session_id="s", cwd=os.getcwd(), event_name=HookEvent.MESSAGE_SENDING,
+            timestamp=str(time.time()), content="paid 4111",
+        )
+        results = HookRunner(registry=reg, cwd=os.getcwd()).execute_sync(
+            HookEvent.MESSAGE_SENDING, data
+        )
+        rewrites = [r.output.modified_input for r in results if r.output.modified_input]
+        assert rewrites[-1]["content"] == f"paid [card]{footer or ''}"
+        assert data.content == rewrites[-1]["content"]
+
+    def test_two_direct_hooks(self):
+        reg = HookRegistry()
+        self._mask(reg, HookEvent.MESSAGE_RECEIVED, 100, "content")
+        reg.register_function(
+            event=HookEvent.MESSAGE_RECEIVED, name="upper",
+            func=lambda d: HookResult(modified_input={"content": d.content.upper()}),
+        )
+        data, _ = _receive(reg, "pay 4111")
+        assert data.content == "PAY [CARD]"
+
+    def test_later_direct_hooks_still_run_after_a_denial(self):
+        seen = []
+        reg = HookRegistry()
+        reg.register_function(
+            event=HookEvent.MESSAGE_RECEIVED, func=lambda d: HookResult.deny("no"), name="gate",
+        )
+        reg.register_function(
+            event=HookEvent.MESSAGE_RECEIVED, func=lambda d: seen.append(d.content), name="log",
+        )
+        _, results = _receive(reg)
+        assert HookRunner.is_blocked(results) is True
+        assert seen == ["hi"]
+
+    @pytest.mark.parametrize("bad", [{"content": None}, "text", ["text"]], ids=repr)
+    @pytest.mark.parametrize("priority", [1, 500])
+    def test_an_unusable_rewrite_changes_nothing(self, priority, bad):
+        reg = HookRegistry()
+        self._mask(reg, HookEvent.MESSAGE_RECEIVED, 100, "content")
+        reg.register_function(
+            event=HookEvent.MESSAGE_RECEIVED, name="bad", priority=priority,
+            func=lambda d: HookResult(modified_input=bad),
+        )
+        data, results = _receive(reg, "pay 4111")
+        assert data.content == "pay [card]"
+        assert HookRunner.is_blocked(results) is False
+        rewrites = [r.output.modified_input for r in results if r.output.modified_input]
+        assert rewrites == [{"content": "pay [card]"}]
+
+    def test_a_rewrite_changes_only_the_text_that_later_hooks_see(self):
+        seen = []
+        reg = HookRegistry()
+        reg.register_function(
+            event=HookEvent.MESSAGE_RECEIVED, name="first",
+            func=lambda d: HookResult(modified_input={"content": "new", "sender_id": "other"}),
+        )
+        reg.register_function(
+            event=HookEvent.MESSAGE_RECEIVED, name="second",
+            func=lambda d: seen.append((d.content, d.sender_id)),
+        )
+        _receive(reg)
+        assert seen == [("new", "")]
+
+    def test_a_sequential_hook_can_clear_an_optional_non_text_field(self):
+        from praisonaiagents.hooks.events import BeforeAgentInput
+
+        async def rewrite(data):
+            return HookResult(modified_input={"agent_name": None, "prompt": None})
+
+        seen = []
+
+        async def observe(data):
+            seen.append((data.agent_name, data.prompt))
+
+        event = HookEvent.BEFORE_AGENT
+        registry = HookRegistry()
+        registry.register_function(event, rewrite, sequential=True, is_async=True)
+        registry.register_function(event, observe, sequential=True, is_async=True)
+        data = BeforeAgentInput(
+            session_id="s", cwd=os.getcwd(), event_name=event,
+            timestamp="0", agent_name="test", prompt="hello",
+        )
+        results = asyncio.run(HookRunner(registry).execute(event, data))
+        assert seen == [(None, "hello")]
+        assert results[0].output.modified_input == {"agent_name": None}
+
+    def test_an_unusable_rewrite_keeps_a_denial(self):
+        reg = HookRegistry()
+        for name, result in (
+            ("gate", HookResult.deny("no")), ("bad", HookResult(modified_input="text")),
+        ):
+            reg.register_function(
+                event=HookEvent.MESSAGE_RECEIVED, name=name, func=lambda d, r=result: r,
+            )
+        _, results = _receive(reg)
+        assert HookRunner.is_blocked(results) is True
+
+    @pytest.mark.parametrize("own, total", [
+        (30, 91.0), (None, 4.0), ("30", 4.0), (float("nan"), 4.0), (float("inf"), 259201.0),
+    ])
+    def test_a_chain_may_take_as_long_as_its_hooks_allow(self, own, total):
+        reg = HookRegistry()
+        for name in ("a", "b", "c"):
+            reg.register_function(
+                event=HookEvent.MESSAGE_RECEIVED, name=name, timeout=own, func=lambda d: None,
+            )
+        limits = []
+
+        def bridge(coro, timeout):
+            limits.append(timeout)
+            return asyncio.run(coro)
+
+        runner = HookRunner(registry=reg, default_timeout=1.0, cwd=os.getcwd())
+        with patch("praisonaiagents.utils.async_bridge.run_coroutine_from_any_context", bridge):
+            runner.execute_sync(HookEvent.MESSAGE_RECEIVED, MessageReceivedInput(
+                session_id="s", cwd=os.getcwd(), event_name=HookEvent.MESSAGE_RECEIVED,
+                timestamp="0", content="hi",
+            ))
+        assert limits == [total]
