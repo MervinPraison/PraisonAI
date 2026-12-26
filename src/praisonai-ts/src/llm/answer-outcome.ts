@@ -22,7 +22,10 @@ import { jsonIn } from '../schema/json-in-text';
 
 export type ModelAnswerErrorCode = 'CANCELLED' | 'TIME_LIMIT' | 'INCOMPLETE' | 'TOKEN_LIMIT' | 'INVALID_OUTPUT' | 'REFUSED';
 
-/** Another try can give a whole or a fitting answer. It is never made by itself: the first one was paid for. */
+/**
+ * Another try can give a whole or a fitting answer. No client makes it by itself: the first one was paid for.
+ * An agent with `retry` asks again after `INCOMPLETE`, unless the caller has seen a part of the answer.
+ */
 const WORTH_ANOTHER_TRY = new Set<ModelAnswerErrorCode>(['INCOMPLETE', 'INVALID_OUTPUT']);
 
 /** A model answer that did not finish, or that does not fit the schema it was asked for (`INVALID_OUTPUT`). */

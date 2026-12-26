@@ -256,8 +256,13 @@ class TestLoopDetectionPlugin:
         from praisonaiagents.hooks import registry
 
         monkeypatch.setattr(registry, "_default_registry", registry.HookRegistry())
-        monkeypatch.delitem(sys.modules, "praisonaiagents.plugins.loop_detection_plugin", raising=False)
-        monkeypatch.delattr(plugins, "loop_detection_plugin", raising=False)
+        # Set, then remove: a removal alone would leave the first import behind,
+        # and a later test would find the plugin loaded but without its hook.
+        name = "praisonaiagents.plugins.loop_detection_plugin"
+        monkeypatch.setitem(sys.modules, name, None)
+        monkeypatch.delitem(sys.modules, name)
+        monkeypatch.setattr(plugins, "loop_detection_plugin", None, raising=False)
+        monkeypatch.delattr(plugins, "loop_detection_plugin")
 
     def test_plugin_importable(self):
         from praisonaiagents.plugins import loop_detection_plugin  # noqa
