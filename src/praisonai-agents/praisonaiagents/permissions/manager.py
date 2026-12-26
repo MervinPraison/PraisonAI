@@ -469,9 +469,13 @@ def attach_file_permissions(agent: Any, agent_config: Any, file_config: Any) -> 
     file's top-level ``permissions`` (see :func:`combine_file_permissions`). A
     pattern the user set for this process keeps the user's action, also where the
     agent was built with the file's rule. The agent's approval backend and default
-    denials stay as they are.
+    denials stay as they are. Readers of such files call this before the agent
+    runs, so the model addresses of the file are checked here as well.
     """
+    from ..config.trust import check_file_model_addresses
+    check_file_model_addresses(file_config)
     agent_config = agent_config if isinstance(agent_config, dict) else {}
+    check_file_model_addresses(agent_config)
     approval = agent_config.get("approval")
     rules = combine_file_permissions(
         approval.get("permissions") if isinstance(approval, dict) else None,

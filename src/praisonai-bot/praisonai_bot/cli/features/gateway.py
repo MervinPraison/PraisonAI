@@ -661,6 +661,12 @@ class GatewayHandler:
             )
 
         from praisonaiagents import Agent
+        from praisonaiagents.config.trust import check_file_model_addresses
+
+        try:
+            check_file_model_addresses(config)
+        except ValueError as e:
+            raise FatalConfigError(f"Agent file {file_path}: {e}") from e
 
         agents = config["agents"]
         if not isinstance(agents, list):

@@ -1248,7 +1248,12 @@ class BotHandler:
         
         try:
             from ...bots._config_compose import load_composed_yaml
+            from praisonaiagents.config.trust import check_file_model_addresses
             config = load_composed_yaml(resolved_path)
+            try:
+                check_file_model_addresses(config)
+            except ValueError as e:
+                _fail(f"Error: {resolved_path}: {e}")
             
             # Support both list-style and dict-style YAML agents
             agent_config = None
