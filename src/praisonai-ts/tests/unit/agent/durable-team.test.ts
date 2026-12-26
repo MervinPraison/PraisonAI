@@ -250,6 +250,13 @@ it('asks the manager again whose last answer could not be used', async () => {
   }
 });
 
+it('has ended when the only answer of a task was rejected', async () => {
+  const member = agent('A', ['bad']);
+  const team = make([member], { tasks: [new Task({ name: 'x', description: 'x', agent: member, maxRetries: 0, guardrails: () => [false, 'no'] })] });
+  await expect(team.start('Go')).rejects.toThrow('rejected the answer');
+  expect(await journal.runMeta(team.lastDurableRunId!)).toMatchObject({ status: 'failed' });
+});
+
 it('is cancelled while the journal is opened', async () => {
   const stop = new AbortController();
   const team = make([agent('A', [])]);

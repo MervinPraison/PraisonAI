@@ -97,6 +97,8 @@ export interface TeamRun<Entry> {
   emit?: (event: TeamEvent) => void;
   /** Why the run ended early without an error to throw. */
   problem?: string;
+  /** A task has its last answer, and it was rejected: to go on with the run would not change that. */
+  rejected?: boolean;
   /** Writes the run down, with `durable`. */
   durable?: DurableTeam;
 }
