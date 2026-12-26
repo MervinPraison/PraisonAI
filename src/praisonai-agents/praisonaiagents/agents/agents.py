@@ -5178,13 +5178,12 @@ class AgentTeam(SpawnAnnounceProtocol):
             # Start the sub-agent asynchronously
             import threading
             def _execute_sub_agent():
+                from ..agent.chat_mixin import _chat_or_raise
                 try:
-                    # Execute the task with the sub-agent
-                    if hasattr(task, 'description'):
-                        result = agent.start(task.description)
-                    else:
-                        result = agent.start(str(task))
-                    
+                    # Execute the task with the sub-agent; a failed model call raises
+                    prompt = task.description if hasattr(task, 'description') else str(task)
+                    result = _chat_or_raise(agent, prompt, _method="start")
+
                     # Announce successful completion
                     self.announce_completion(agent_id, task_id, result, success=True)
                 except Exception as e:
@@ -5398,11 +5397,13 @@ class AgentTeam(SpawnAnnounceProtocol):
         
         # Execute sub-agent asynchronously using asyncio.create_task
         async def _aexecute_sub_agent():
+            from ..agent.chat_mixin import _achat_or_raise
             from ..agent.tool_execution import leave_turn
             leave_turn()  # it outlives the turn that spawned it
             try:
-                # Use agent's async start method
-                result = await agent.astart(str(task))
+                # Use agent's async start method; a failed model call raises
+                prompt = task.description if hasattr(task, 'description') else str(task)
+                result = await _achat_or_raise(agent, prompt, _method="astart")
                 await self.aannounce_completion(agent_id, task_id, result, success=True)
             except Exception as e:
                 logger.warning(f"Sub-agent {agent_id} failed: {e}")

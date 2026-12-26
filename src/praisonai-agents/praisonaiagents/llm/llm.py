@@ -9094,7 +9094,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     content_list = item.get("content", [])
                 else:
                     content_list = getattr(item, "content", [])
-                for content_block in content_list:
+                for content_block in content_list or []:  # null from some servers
                     if isinstance(content_block, dict):
                         block_type = content_block.get("type", "")
                         block_text = content_block.get("text", "") or ""
