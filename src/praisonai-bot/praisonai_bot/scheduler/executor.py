@@ -40,6 +40,7 @@ import subprocess
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import partial
 from typing import (
@@ -410,6 +411,28 @@ class ScheduledAgentExecutor:
             if _restore_pin is not None:
                 _restore_pin()
 
+    @staticmethod
+    async def _ask(agent: Any, chat: Callable, message: str, chat_kwargs: Dict[str, Any]) -> Any:
+        """Return the answer of ``chat``, or raise the error of a model call that failed.
+
+        A core agent returns ``None`` then and keeps the error. ``_last_error`` may be
+        that of an overlapping run, so the record of this turn is asked first.
+        """
+        try:
+            from praisonaiagents.agent.chat_mixin import record_turns, turn_error
+        except ImportError:  # older Core has no public record of a turn
+            record_turns = nullcontext
+        with record_turns() as turns:
+            result = await asyncio.to_thread(chat, message, **chat_kwargs)
+        if result is None:
+            if turns:  # of the agent itself, or of the one that a wrapper asked
+                error = turn_error(turns, agent if any(t["agent"] is agent for t in turns) else None)
+            else:
+                error = getattr(agent, "_last_error", None)
+            if isinstance(error, Exception):
+                raise error
+        return result
+
     async def _fail_early(self, job: "ScheduleJob", err: str, started: float) -> JobResult:
         """Record, audit and announce a job that failed before it could run."""
         duration = time.time() - started
@@ -661,8 +684,8 @@ class ScheduledAgentExecutor:
                             agent,
                             should_commit=lambda reply: not is_intentional_silence_response(str(reply)),
                         )
-            result = await asyncio.to_thread(chat, message, **chat_kwargs)
-            result_str = str(result)
+            result = await self._ask(agent, chat, message, chat_kwargs)
+            result_str = "" if result is None else str(result)
         except Exception as e:
             logger.warning("Job '%s' execution failed: %s", job.id, e)
             err = str(e)
@@ -679,7 +702,7 @@ class ScheduledAgentExecutor:
                 job=job, status="failed", error=err, duration=duration,
             )
             await asyncio.to_thread(self._audit_output, job, failed)
-            if held_until is not None:
+            if held_until is not None and self._runs_after(job, held_until):
                 await self._maybe_deliver_hold(job, failed, held_until)
             else:
                 await self._maybe_deliver_failure(job, failed)
@@ -728,6 +751,7 @@ class ScheduledAgentExecutor:
             silent = is_intentional_silence_response(result_str)
         except Exception:  # pragma: no cover - core primitive always present
             silent = False
+        silent = silent or result is None  # no answer, for example a hook stopped the turn
 
         # Deliver to channel bot if delivery target exists
         delivered = False
@@ -735,7 +759,7 @@ class ScheduledAgentExecutor:
         delivery = getattr(job, "delivery", None)
         if silent:
             logger.info(
-                "Job '%s' chose intentional silence; delivery suppressed", job.id,
+                "Job '%s' has nothing to say; delivery suppressed", job.id,
             )
         elif delivery and self._can_deliver(delivery):
             try:
@@ -1022,7 +1046,7 @@ class ScheduledAgentExecutor:
         )
         await asyncio.to_thread(self._audit_output, job, result)
         if not succeeded:
-            if held_until is not None:
+            if held_until is not None and self._runs_after(job, held_until):
                 await self._maybe_deliver_hold(job, result, held_until)
             else:
                 await self._maybe_deliver_failure(job, result)
@@ -1532,6 +1556,11 @@ class ScheduledAgentExecutor:
                 job.hold_until = None
             except Exception:  # pragma: no cover - defensive
                 pass
+
+    @staticmethod
+    def _runs_after(job: "ScheduleJob", instant: float) -> bool:
+        """Whether a job that has just run and failed can still run after ``instant``."""
+        return job.enabled and job.schedule.kind != "at" and not job.should_retire(instant)
 
     async def _maybe_deliver_hold(
         self, job: "ScheduleJob", result: JobResult, held_until: float,
