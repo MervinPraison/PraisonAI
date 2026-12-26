@@ -266,11 +266,16 @@ def chat_main(
     else:
         os.environ["PRAISON_APPROVAL_MODE"] = "auto"
     
-    # Wire --approval backend via global registry (TUI creates agents internally)
+    # Wire --approval backend via global registry; the TUI gives it to its agent too
+    backend = None
     if approval:
         from praisonai_code.cli.features._approval_bridge import resolve_approval_backend
         try:
-            backend = resolve_approval_backend(approval)
+            backend = resolve_approval_backend(approval, project_dir=workspace)
+            if hasattr(backend, "ready_answers_only"):
+                backend.ready_answers_only = True  # deny instead of waiting on a silent stdin
+            if hasattr(backend, "_events"):
+                backend._events = _sys.stdout  # the TUI captures stdout during a turn
             if backend is not None:
                 from praisonaiagents.approval import get_approval_registry
                 get_approval_registry().set_backend(backend)
@@ -321,6 +326,7 @@ def chat_main(
         debug=debug,
         autonomy_mode=autonomy,
         no_rules=no_rules,
+        approval=backend,
         # --no-acp/--no-lsp were parsed and dropped, so there was no way to
         # turn the ACP/LSP runtimes off from `chat` (`code` already passes
         # these through to the same config).
