@@ -324,8 +324,9 @@ class HookRunner:
         """
         modified = result.output.modified_input
         usable = modified if isinstance(modified, Mapping) else {}
-        if event in _TEXT_REWRITE_EVENTS:
-            usable = {k: v for k, v in usable.items() if v is not None}
+        text_field = _TEXT_REWRITE_EVENTS.get(event)
+        if text_field is not None and text_field in usable and usable[text_field] is None:
+            usable = {key: value for key, value in usable.items() if key != text_field}
         if usable != modified:
             logger.warning("Hook '%s' returned a modified_input that cannot be used", hook.name)
             result.output = replace(result.output, modified_input=usable or None)

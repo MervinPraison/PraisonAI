@@ -1158,6 +1158,29 @@ class TestRewritesOfDirectHooksStay:
         _receive(reg)
         assert seen == [("new", "")]
 
+    def test_a_sequential_hook_can_clear_an_optional_non_text_field(self):
+        from praisonaiagents.hooks.events import BeforeAgentInput
+
+        async def rewrite(data):
+            return HookResult(modified_input={"agent_name": None, "prompt": None})
+
+        seen = []
+
+        async def observe(data):
+            seen.append((data.agent_name, data.prompt))
+
+        event = HookEvent.BEFORE_AGENT
+        registry = HookRegistry()
+        registry.register_function(event, rewrite, sequential=True, is_async=True)
+        registry.register_function(event, observe, sequential=True, is_async=True)
+        data = BeforeAgentInput(
+            session_id="s", cwd=os.getcwd(), event_name=event,
+            timestamp="0", agent_name="test", prompt="hello",
+        )
+        results = asyncio.run(HookRunner(registry).execute(event, data))
+        assert seen == [(None, "hello")]
+        assert results[0].output.modified_input == {"agent_name": None}
+
     def test_an_unusable_rewrite_keeps_a_denial(self):
         reg = HookRegistry()
         for name, result in (
