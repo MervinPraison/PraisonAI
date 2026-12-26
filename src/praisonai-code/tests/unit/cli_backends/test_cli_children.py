@@ -6,12 +6,14 @@ reported, and a child that is not ended runs for a minute.
 """
 
 import asyncio
+import contextlib
 import os
 import select
 import shlex
 import signal
 import subprocess
 import sys
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -121,6 +123,89 @@ async def test_a_claude_that_does_not_read_its_prompt_times_out(child, limit_whe
     assert [delta.type for delta in deltas] == ["error"]
     assert f"timed out after {LIMIT * 1000}ms" in deltas[0].content
     assert child.is_gone()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_code", [0, 3])
+async def test_a_claude_with_a_long_error_output_does_not_hang(child, exit_code):
+    code = f"import sys; sys.stderr.write('x' * 1_000_000 + 'why'); print('ok'); sys.exit({exit_code})"
+    child.cli = [sys.executable, "-c", code]
+    backend = _backend(ClaudeCodeBackend, child)
+    backend.config.input = "arg"
+    backend.config.timeout_ms = 30_000
+    deltas = [delta async for delta in backend.stream("hi")]
+    assert deltas[0].content == "ok"
+    if exit_code:
+        error, = deltas[1:]
+        assert error.type == "error"
+        message = error.content.removeprefix("Claude CLI error: ")
+        assert message.endswith("xwhy")
+        assert len(message) <= 100_000
+    else:
+        assert len(deltas) == 1
+
+
+@pytest.mark.asyncio
+async def test_cancellation_while_joining_claude_stderr_still_ends_the_process(monkeypatch):
+    from praisonai_code.cli_backends import claude
+
+    draining = asyncio.Event()
+    drain_cancelled = asyncio.Event()
+    blocked = asyncio.Event()
+
+    async def read_stderr(_size):
+        draining.set()
+        try:
+            await blocked.wait()
+        except asyncio.CancelledError:
+            drain_cancelled.set()
+            await blocked.wait()
+            raise
+
+    stdout = asyncio.StreamReader()
+    stdout.feed_data(b"ready\n")
+    process = Mock(stdout=stdout, stderr=Mock(read=read_stderr), returncode=None)
+    monkeypatch.setattr(claude, "running", set())
+    monkeypatch.setattr(claude.asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
+    monkeypatch.setattr(claude, "ends_with_program", lambda process: contextlib.nullcontext())
+    end_process = AsyncMock()
+    monkeypatch.setattr(claude, "end_async_process", end_process)
+
+    backend = ClaudeCodeBackend()
+    backend.config.input = "arg"
+    stream = backend.stream("hi")
+    assert (await anext(stream)).content == "ready"
+    await asyncio.wait_for(draining.wait(), 5)
+
+    closing = asyncio.create_task(stream.aclose())
+    await asyncio.wait_for(drain_cancelled.wait(), 5)
+    closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+
+    end_process.assert_awaited_once_with(process)
+
+
+@pytest.mark.asyncio
+async def test_a_claude_stream_reads_a_long_line_in_the_given_folder(child, tmp_path):
+    code = "import json, os; print(json.dumps({'content': 'x' * 1_000_000 + os.getcwd()})); print('end')"
+    child.cli = [sys.executable, "-c", code]
+    backend = _backend(ClaudeCodeBackend, child)
+    backend.config.input = "arg"
+    folder = os.path.realpath(tmp_path)
+    contents = [delta.content async for delta in backend.stream("hi", cwd=folder)]
+    assert [len(contents[0]), contents[0].lstrip("x"), *contents[1:]] == [1_000_000 + len(folder), folder, "end"]
+
+
+@pytest.mark.asyncio
+async def test_a_claude_that_ends_without_reading_its_prompt_says_why(child):
+    child.cli = ["sh", "-c", "exec <&-; echo 'Invalid API key' >&2; exit 1"]
+    backend = _backend(ClaudeCodeBackend, child)
+    backend.config.timeout_ms = 30_000
+    # Longer than a pipe holds, so that sending it always fails.
+    deltas = [delta async for delta in backend.stream("hi" * 1_000_000)]
+    assert [delta.type for delta in deltas] == ["error"]
+    assert "Invalid API key" in deltas[0].content
 
 
 @pytest.mark.asyncio

@@ -1,6 +1,7 @@
 """The HTTP transport and protocol session must exit on their owning task."""
 
 import asyncio
+import gc
 from concurrent.futures import Future
 from contextlib import asynccontextmanager
 from threading import Event, Thread, get_ident
@@ -53,7 +54,7 @@ def http_lifecycle(monkeypatch):
                 raise RuntimeError("handshake failed")
 
         async def list_tools():
-            return SimpleNamespace(tools=[])
+            return SimpleNamespace(tools=[SimpleNamespace(name="now", description="Tell the time.", inputSchema={})])
 
         with anyio.CancelScope():
             yield SimpleNamespace(initialize=initialize, list_tools=list_tools)
@@ -109,6 +110,19 @@ def test_stream_cleanup_exits_both_scopes(http_lifecycle, close_mode):
             close.assert_not_called()
         assert stream_closed.wait(3)
 
+    assert exited == ["session", "stream"]
+
+
+def test_the_stream_closes_only_when_nothing_holds_the_tools(http_lifecycle):
+    from praisonaiagents import MCP
+
+    _connect, stream_closed, exited, _, _ = http_lifecycle
+    tools = [*MCP("https://unused.invalid/mcp", oauth=False)]
+    gc.collect()
+    assert not stream_closed.wait(0.3)
+    del tools
+    gc.collect()
+    assert stream_closed.wait(3)
     assert exited == ["session", "stream"]
 
 

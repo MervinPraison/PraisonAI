@@ -132,6 +132,10 @@ def serve_status(
 @app.callback(invoke_without_command=True)
 def serve_callback(ctx: typer.Context):
     """Show all available serve commands."""
+    if ctx.invoked_subcommand not in (None, "acp", "lsp"):  # those two serve the user's own editor
+        from ..features._approval_bridge import mark_served_to_others
+
+        mark_served_to_others()
     if ctx.invoked_subcommand is None:
         help_text = """
 [bold cyan]PraisonAI Serve - Unified Server Management[/bold cyan]
@@ -419,7 +423,8 @@ def _load_gateway_agents(agents_file: str, output):
         output.print_error(f"Agent file not found: {agents_file}")
         raise typer.Exit(2)
     try:
-        with open(agents_file, "r") as f:
+        from praisonaiagents.utils.text_file import open_text
+        with open_text(agents_file) as f:
             config = yaml.safe_load(f)
     except (OSError, yaml.YAMLError) as e:
         output.print_error(f"Could not read agent file {agents_file}: {e}")
@@ -431,6 +436,7 @@ def _load_gateway_agents(agents_file: str, output):
         raise typer.Exit(2)
 
     from praisonaiagents import Agent
+    from ..features._approval_bridge import attach_file_permissions
 
     agents = []
     for entry in agents_cfg:
@@ -439,13 +445,13 @@ def _load_gateway_agents(agents_file: str, output):
                 f"Agent file {agents_file} contains a non-mapping agent entry"
             )
             raise typer.Exit(2)
-        agents.append(
-            Agent(
-                name=entry.get("name", "agent"),
-                instructions=entry.get("instructions", ""),
-                llm=entry.get("llm"),
-            )
+        agent = Agent(
+            name=entry.get("name", "agent"),
+            instructions=entry.get("instructions", ""),
+            llm=entry.get("llm"),
         )
+        attach_file_permissions(agent, entry, config)
+        agents.append(agent)
     return agents
 
 

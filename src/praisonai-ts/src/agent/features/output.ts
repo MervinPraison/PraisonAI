@@ -6,7 +6,9 @@
  */
 import { OUTPUT_PRESETS, type OutputConfig } from '../../config';
 import { getEnv } from '../../llm/openaiClientOptions';
+import { isSchemaObject, looksLikeJsonSchema } from '../../schema/to-json-schema';
 import type { RunLogs } from '../../utils/logger';
+import type { Meter } from '../loop/record';
 
 const MODES = Object.keys(OUTPUT_PRESETS);
 
@@ -38,6 +40,9 @@ function readOutput(output: unknown): OutputConfig | undefined {
     if (MODES.includes(name)) return OUTPUT_PRESETS[name];
     if (FILE.test(output)) return { outputFile: output };
     throw new Error(`Unknown output ${JSON.stringify(output)}. Use ${MODES.join(', ')}, a file name such as "report.md", or a settings object`);
+  }
+  if (isSchemaObject(output) || looksLikeJsonSchema(output)) {
+    throw new Error('output of an Agent says what it prints. Give a schema to the call, agent.start(prompt, { output: schema }), or use outputSchema to get every answer as JSON text');
   }
   if (typeof output !== 'object' || Array.isArray(output)) throw new Error('output must be a preset name, a file name or a settings object');
   const unknown = Object.keys(output).filter((key) => !FIELDS.has(key));
@@ -97,7 +102,7 @@ export function withOutputSettings<T extends Settings & { output?: unknown }>(co
 /** Run one turn with what `output` adds to it: progress lines, and saving the answer. */
 export async function runWithOutput<E>(
   output: AgentOutput,
-  agent: { name: string; model: string; usage: () => { tokensIn: number; tokensOut: number; cost: number } },
+  agent: { name: string; model: string; budget: object; meter?: Meter },
   onEvent: ((event: E) => void) | undefined,
   showAnswer: boolean,
   run: (onEvent?: (event: E) => void) => Promise<string>,

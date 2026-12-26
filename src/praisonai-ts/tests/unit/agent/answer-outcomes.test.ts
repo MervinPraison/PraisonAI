@@ -3,6 +3,8 @@ jest.unmock('openai');
 
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { startModelServer } from '../../helpers/http-model-server';
+import { LLMError } from '../../../src/errors';
 import { Agent } from '../../../src/agent/simple';
 import { ScriptedModel } from '../../../src/model-harness/scripted';
 import { AnthropicProvider } from '../../../src/llm/providers/anthropic';
@@ -109,8 +111,16 @@ it('reports an answer that stopped with an error', async () => {
   const agent = new Agent({ instructions: 'x', llm: new FailingModel(['half', '']), stream: false, verbose: false });
   expect(await agent.chat('hi')).toBe('half');
   expect(agent.lastStopReason).toBe('error');
-  await expect(agent.chat('hi')).rejects.toThrow('stopped with an error');
+  const error = await agent.chat('hi').catch((thrown) => thrown);
+  expect(error).toBeInstanceOf(LLMError);
+  expect(error).toMatchObject({ message: expect.stringContaining('stopped with an error'), provider: expect.any(String), modelName: expect.not.stringMatching(/^unknown$/) });
   expect(agent.lastStopReason).toBe('error');
+});
+
+it.each([true, false])('an empty answer of a model that finished is an empty text (stream: %s)', async (stream) => {
+  const silent = await startModelServer([{ text: '' }]);
+  const agent = new Agent({ instructions: 'x', llm: 'gpt-4o-mini', apiKey: 'test', baseURL: silent.url, stream, verbose: false });
+  expect(await agent.chat('hi').finally(() => silent.close())).toBe('');
 });
 
 /** `ai` 7 throws when a model calls a tool although it was told not to. */

@@ -110,3 +110,21 @@ describe('ai/generate-object helpers send maxTokens as maxOutputTokens', () => {
     expect(calls.streamObject[0].maxOutputTokens).toBe(600);
   });
 });
+
+it('takes out the temperature of 0 that ai 4 adds when none was given', async () => {
+  const sent: any[] = [];
+  const model = { specificationVersion: 'v1', doGenerate: async (options: any) => { sent.push(options.temperature); } };
+  const asked = async (options: object) => {
+    const b = backend();
+    (b as any).model = model;
+    calls.generateText.length = 0;
+    await b.generateText({ messages, ...options } as any);
+    // What ai 4 does with it.
+    const { model: given, temperature } = calls.generateText[0];
+    await given.doGenerate({ temperature: temperature ?? 0 });
+  };
+  await asked({});
+  await asked({ temperature: 0 });
+  await asked({ temperature: 0.3 });
+  expect(sent).toEqual([undefined, 0, 0.3]);
+});

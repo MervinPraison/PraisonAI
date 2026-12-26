@@ -9,7 +9,7 @@ import * as ts from 'typescript';
 const ROOT = path.resolve(__dirname, '..', '..', '..');
 const SRC = path.join(ROOT, 'src');
 const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-const { rewriteDeclaration, esmManifest } = require('../../../scripts/esm-package.js');
+const { rewriteDeclaration, sharedDeclarations, withoutPrivateDocs, esmManifest } = require('../../../scripts/esm-package.js');
 
 const sources = fs.readdirSync(SRC, { recursive: true })
   .map(String)
@@ -137,6 +137,10 @@ describe('bundlers', () => {
 });
 
 describe('types for `import`', () => {
+  it('has an entry for praisonai/index of its own, which TypeScript 7 needs', () => {
+    expect(pkg.exports['./index']).toEqual(pkg.exports['.']);
+  });
+
   it('sit next to the ES module they describe', () => {
     for (const [subpath, target] of Object.entries<any>(pkg.exports)) {
       if (typeof target === 'string') continue;
@@ -161,5 +165,22 @@ describe('types for `import`', () => {
     } finally {
       fs.rmSync(dir, { recursive: true });
     }
+  });
+
+  it('of dist/esm hand on those of dist, but not what names types of another package', () => {
+    const files = new Map([
+      ['a.d.ts', "import type { B } from './b.js';\nexport declare class A { b: B; }\nexport default A;\n"],
+      ['b.d.ts', "/** import x from 'y' in a comment */\nexport interface B { default?: string }\n"],
+      ['client.d.ts', "import type OpenAI from 'openai';\nexport declare const c: OpenAI;\n"],
+      ['uses-client.d.ts', "export type C = typeof import('./client.js').c;\n"],
+      ['unnamed.d.ts', 'declare const _default: { a: 1 };\nexport default _default;\n'],
+      ['script.d.ts', 'declare const x: 1;\n'],
+    ]);
+    expect([...sharedDeclarations(files)]).toEqual([['a.d.ts', 'A'], ['b.d.ts', undefined]]);
+  });
+
+  it('leave out the docs of private members only', () => {
+    expect(withoutPrivateDocs('class A {\n    /** One. */\n    a: 1;\n    /**\n     * Two.\n     */\n    private readonly b;\n    /** Three. */\n    static c: 3;\n}\n'))
+      .toBe('class A {\n    /** One. */\n    a: 1;\n    private readonly b;\n    /** Three. */\n    static c: 3;\n}\n');
   });
 });

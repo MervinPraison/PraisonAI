@@ -4,7 +4,7 @@
  * Python parity with praisonaiagents/agent/code_agent.py
  */
 
-import { Agent, SimpleAgentConfig } from './simple';
+import { Agent } from './simple';
 import { buildChildEnv } from '../utils/child-env';
 import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
 import { connectionOf } from '../llm/openaiClientOptions';

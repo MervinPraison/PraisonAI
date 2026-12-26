@@ -1,5 +1,6 @@
 import { startModelServer, type ModelScript, type ModelServer } from '../../helpers/http-model-server';
 import { Agent } from '../../../src/index';
+import { MemoryDbAdapter } from '../../../src/db';
 
 let server: ModelServer;
 const serve = async (script: ModelScript) => (server = await startModelServer(script));
@@ -22,6 +23,33 @@ describe('start() with planning', () => {
     expect(lastUser(4)).toContain('### Step 1: find the facts\n\nbees fly');
     expect(server.requests).toHaveLength(5);
     expect(a.lastPlan?.steps.map((step) => step.status)).toEqual(['completed', 'completed']);
+  });
+
+  it('answers directly when the plan is empty, as in Python', async () => {
+    await serve([{ text: ' ' }, { text: 'the answer' }]);
+    const a = agent();
+    await expect(a.start('Write')).resolves.toBe('the answer');
+    expect(a.lastPlan?.steps).toEqual([]);
+  });
+
+  it('saves the tokens of the plan with the first run', async () => {
+    const usage = { prompt: 10, completion: 5 };
+    await serve([{ ...PLAN, usage }, { text: 'a', usage }, { text: 'b', usage }, { text: 'c', usage }]);
+    const db = new MemoryDbAdapter();
+    const a = agent({ db, sessionId: 's' });
+    await a.start('Write');
+    const runs = await db.listRuns('s');
+    expect(runs.map((run) => [run.status, run.tokenUsage?.totalTokens]).sort()).toEqual([['completed', 15], ['completed', 15], ['completed', 30]]);
+    expect(a.costSummary.tokensIn + a.costSummary.tokensOut).toBe(60);
+    expect(await db.getMessages('s')).toHaveLength(6);
+  });
+
+  it('saves a run that failed when there is no plan', async () => {
+    await serve([{ status: 401, error: { message: 'bad key' } }]);
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const db = new MemoryDbAdapter();
+    await expect(agent({ db, sessionId: 's' }).start('Write')).rejects.toThrow('bad key');
+    expect(await db.listRuns('s')).toMatchObject([{ status: 'failed', error: expect.stringContaining('bad key') }]);
   });
 
   it('a plan of one step needs no report', async () => {

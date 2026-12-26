@@ -34,6 +34,8 @@ export class InteractiveTUI {
   /** Lines that arrived and are not handled yet: input can be faster than the answers. */
   private lines: string[] = [];
   private inputEnded = false;
+  /** There is a history file that could not be read, so it is not to be replaced. */
+  private historyUnread = false;
   private wake: () => void = () => undefined;
   private answering?: AbortController;
 
@@ -198,8 +200,9 @@ export class InteractiveTUI {
       const fs = await import('fs/promises');
       const content = await fs.readFile(this.config.historyFile, 'utf-8');
       this.state.history = content.trim().split('\n').filter(Boolean);
-    } catch {
-      // Ignore if file doesn't exist
+      this.historyUnread = false;
+    } catch (error) {
+      this.historyUnread = (error as NodeJS.ErrnoException).code !== 'ENOENT';
     }
   }
 
@@ -207,7 +210,7 @@ export class InteractiveTUI {
    * Save history to file
    */
   private async saveHistory(): Promise<void> {
-    if (!this.config.historyFile) return;
+    if (!this.config.historyFile || this.historyUnread) return;
 
     try {
       const fs = await import('fs/promises');
@@ -299,6 +302,8 @@ export class HistoryManager {
   private history: string[] = [];
   private maxSize: number;
   private filePath?: string;
+  /** The file may hold entries that are not here. */
+  private unread = true;
 
   constructor(maxSize: number = 1000, filePath?: string) {
     this.maxSize = maxSize;
@@ -325,20 +330,34 @@ export class HistoryManager {
   }
 
   async load(): Promise<void> {
-    if (!this.filePath) return;
-    
+    const saved = await this.read();
+    if (saved) this.history = saved;
+  }
+
+  /** The entries in the file; `undefined` when there is none or it cannot be read. */
+  private async read(): Promise<string[] | undefined> {
+    if (!this.filePath) return undefined;
     try {
       const fs = await import('fs/promises');
       const content = await fs.readFile(this.filePath, 'utf-8');
-      this.history = content.trim().split('\n').filter(Boolean);
-    } catch {
-      // File doesn't exist yet
+      this.unread = false;
+      return content.trim().split('\n').filter(Boolean);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') this.unread = false;
+      return undefined;
     }
   }
 
+  /** Without `load()`, the entries are added to those of the file. A file that cannot be read is left alone. */
   async save(): Promise<void> {
     if (!this.filePath) return;
-    
+    if (this.unread) {
+      const saved = await this.read();
+      if (this.unread) return;
+      if (saved) this.history = [...saved, ...this.history];
+      this.history.splice(0, this.history.length - this.maxSize);
+    }
+
     try {
       const fs = await import('fs/promises');
       await fs.writeFile(this.filePath, this.history.join('\n'), { mode: 0o600 });
@@ -349,6 +368,7 @@ export class HistoryManager {
 
   clear(): void {
     this.history = [];
+    this.unread = false;
   }
 }
 

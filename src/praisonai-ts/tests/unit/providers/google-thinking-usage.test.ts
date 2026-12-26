@@ -12,7 +12,7 @@ const usageMetadata = {
   thoughtsTokenCount: 20,
   totalTokenCount: 35,
 };
-const expected = { promptTokens: 10, completionTokens: 25, totalTokens: 35 };
+const expected = { promptTokens: 10, completionTokens: 25, totalTokens: 35, reasoningTokens: 20 };
 
 describe('GoogleProvider thinking token usage', () => {
   afterEach(() => {

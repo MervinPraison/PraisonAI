@@ -2,6 +2,170 @@
 
 What changed in each release of the `praisonai` npm package.
 
+## 1.14.0 (December 2026)
+
+One loop runs every agent, and an answer can be a checked, typed value. Read
+[Behaviour changes](#behaviour-changes-in-1140) before you upgrade: the first one changes
+the answers of agents on GPT-4o, older Claude models, Gemini, Ollama and similar models.
+
+### Typed answers
+
+- `const person = await agent.start('Ada Lovelace, 36', { output: Person })` gives the
+  checked value of a zod schema, another Standard Schema or a JSON Schema, and TypeScript
+  knows its type (for a plain JSON Schema, write `start<Person>(...)`). `chat()`, `run()` and
+  `streamEvents()` take a schema as well.
+- A `Task` with `output: Person` has the value in `task.value`, and `task.valueIn(result)`
+  reads it from one run of a team or a flow. `handoff({ agent, output: Person })` gives
+  `result.value`.
+- `agent.run()` is `start()` for programs: it does not print the answer and does not stream.
+- `{ returnOutcome: true }` on `run()`, `start()` and `chat()` gives a `RunOutcome`: how the
+  run ended, the answer, each step with its tool calls, the messages, the tokens and the
+  cost. A run that fails or is cancelled then says so instead of throwing.
+- `AgentOptions` and `RunOptions` are the options of an agent and of one call. An editor
+  shows what each does and its default. The old type names still work.
+- An option of one call that nothing reads is named in a warning, with the right one. So is a
+  `Task` option written as in Python, such as `output_json`.
+- A structured answer may be a list, an enum, a union or a single value with OpenAI too.
+- The answer is found after a model's thoughts, after an example and in a second code fence.
+  Of several objects the last one that fits counts.
+
+### Models
+
+- OpenAI, Claude, Gemini, compatible servers and AI SDK models run through the same loop
+  and take the same options.
+- Every failed model call is an `LLMError` with `provider`, `modelName`, a category and what
+  to do about it. The error classes and fields of before still match.
+- The `usage` of a provider's answer includes `cachedTokens`, `cacheWriteTokens` and `reasoningTokens`, and
+  `maxBudget` counts cached tokens at their lower price.
+- `llm: { model, promptCaching: true }` works for Claude. `model` may be an AI SDK model object
+  or a provider of your own, here and with `temperature`, `maxTokens` and `fallbackModels`.
+- An overload or a rate limit that an OpenAI-compatible server reports inside a stream follows
+  `retry` and `fallbackModels`, as long as no text was shown.
+- Claude keeps its thinking between rounds of tool calls.
+- Claude and Gemini get a schema in their own field for it.
+
+### Smaller and faster
+
+- `import 'praisonai'` loads 140 files instead of 407, and `praisonai/core` 15 instead of
+  142. The package is a quarter smaller on disk.
+- The exports of `require('praisonai')` load when they are first read. Stack traces with
+  `import` point into `dist/esm/joined/`.
+
+### Fixed
+
+- Runs of one agent that overlap no longer mix their reminders to learn, the reason of a
+  `retry` event, their skill review or `lastStopReason`.
+- Sessions saved to a file are found without a call of `load()`. Before, the next save wrote
+  over them. Two programs can share one file.
+- A damaged session or learning file is kept as `<name>.corrupt-<time>`, with a warning. It was
+  overwritten. A file that exists but cannot be read is an error, not an empty store.
+- `FileMemory.compact()` keeps what other programs added to the file.
+- An `Agent` put straight into `tools` works as `agent.asTool()` does. It was asked
+  `[object Object]`.
+- An AI SDK tool whose `execute` is an async generator answers with its last value, not `{}`.
+- A function in `toolFunctions` without a definition gets its values one by one when it has a
+  plain parameter for each, as in `tools`: `(city) => ...` got `[object Object]`.
+- A cached answer keeps its stop reason: one that was cut no longer says `completed`.
+- `generateWithTools` returns the last text or the step-limit message when the model's closing
+  answer is empty.
+- `toolSearch` holds back the tools of every MCP server, not only names with `mcp_`.
+- With `learn`, `selfImprove` or a guardrail in words, a cancelled run or `maxExecutionTime`
+  also ends the helper request. A finished answer is still returned.
+- With `reflection` and a schema, the improved answer is asked for in the schema.
+- Critique, plan, summary and other helper requests use the `fetch`, `maxTokens`, retries and
+  fallback models of the agent, also with another provider.
+- A plan counts toward `maxBudget` and `costSummary`.
+- With `db`, the tokens of a plan made by `start()` are saved, and a plan that failed is saved
+  as a failed run.
+- The token report of a team counts the agents that its members hand off to.
+- `lastStopReason` is right after a cached answer and after a plan that failed.
+- A `selfImprove` policy that throws no longer fails the answer.
+- A tool forced by its name works with models reached through the AI SDK.
+- `OpenAIProvider.generateObject()` takes a JSON Schema with optional fields.
+- `generateWithTools()` counts its rounds right. `EnhancedAgent` uses `outputSchema`, streams
+  with tools, asks for an answer at `maxToolCalls` and adds up the tokens of all requests.
+- The answer is printed once: no plan twice, and no critique or verdict after it. Claude and
+  Gemini print their answer without streaming too. An agent with `verbose: false` no longer
+  silences the others. In a terminal a team prints each answer once.
+- A failed model call prints one line. Its details are printed with `LOGLEVEL=debug`.
+- `switchModel()`, called by a tool, counts from the next request on with every provider.
+- Streamed answers of NVIDIA NIM, Ollama, LM Studio and `openai-compatible/` models that run
+  through the AI SDK packages count toward `costSummary` and `maxBudget`.
+- A model call that is answered with a web page or an error under status 200 fails with an
+  `LLMError` that shows the text, except when an AI SDK model streams. Claude, Gemini and AI SDK errors show the server's own
+  message, and "Connection error" says why.
+- API keys and the password in an address are kept out of errors and printed agents.
+- An error of the OpenAI client keeps its class and its `name`, `Error`: test for
+  `instanceof LLMError` or `errorCategory`, not for the name.
+- `reasoningEffort: 'minimal'` is sent as `low` to GPT-5.1 and later, which refuse `minimal`,
+  also through the AI SDK.
+- `mockModel()` with an answer that is no JSON fails a typed answer with `INVALID_OUTPUT`, as a
+  real model does. `noModelRequests()` counts for `import` and `require()` at once.
+- `jsonSchema()` of the AI SDK works as `outputSchema`, and an autonomous run with a schema
+  notices its `completionPromise`.
+- A task `handler` may return an object: the answer is its JSON, not `[object Object]`.
+- Tool calls that a server sends without an id get one, so that events and results match.
+- `import 'praisonai'` prints no warnings in Vite's dev server. A web page without a connection
+  reports the failed request, not a missing file of the SDK.
+- Without streaming, a model that called a tool nobody offered made the answer `The model
+  wants to use tools ...`. The answer is now the text of the model.
+
+### Behaviour changes in 1.14.0
+
+- **No temperature is sent unless you set one**, as in Python, so the default of the model
+  counts: 1 for most. It was 0.7 for GPT-4o, Claude before 4.7, Gemini, Ollama and other
+  compatible servers. To keep that, use `llm: { model, temperature: 0.7 }`, or
+  `{ temperature: 0.7 }` in one call. Nothing changes for GPT-5, GPT-6 (also `gpt-6-luna`, the
+  default), the o models, Claude 4.7 and later, and AI SDK model objects: they got none.
+- `temperature: 0.7` on `gpt-6-luna` is sent now, as every other value was. This model takes a
+  temperature only without reasoning, so its reasoning is then off, and a warning says so.
+  Remove the temperature to let it reason.
+- A provider or `wrapModel` middleware of your own gets `temperature: undefined` when nobody
+  set one. It was always 0.7.
+- Visitors of a server (AgentOS, A2A, AG-UI, MCP and the route and server handlers) read only
+  the kind and status of a failed model call, such as `The model call failed: rate limit
+  (status 429).` The provider's message, the address and the advice are in the log. The text of
+  any other error, such as a tool's own, is shown whole.
+- An AI SDK tool with `needsApproval` asks before it runs, as `tool({ approval: true })` does:
+  the handler of the shared `ApprovalManager`, else the terminal. Without either the call is
+  refused.
+- A task whose `handler` throws ends the run of its team, as in Python. `onError: 'continue'` or
+  `skipOnFailure: true` on that task goes on as before. `start()` does not throw for it:
+  `returnResult: true` says what failed.
+- In `toolFunctions` without a definition, `(query) => find(query)` hands `find` the value, not
+  `{ query }`. Write `({ query }) => find({ query })` for the object.
+- An `Agent` in a list of `tools` is offered to the model as `invoke_<name>`.
+- For Claude, `promptTokens` and `costSummary.tokensIn` include the tokens read from the cache
+  and written to it, as for other models. They were left out.
+- Without streaming, an answer that is cut off, and a server error reported under status 200,
+  are asked for again. They failed at once or gave an empty answer.
+- An empty answer of an OpenAI model is an empty text without streaming too. It was an error.
+- A run that is cancelled between two requests or while a tool works rejects with a
+  `ModelAnswerError` with the code `CANCELLED`, as one cancelled during a request does. Your
+  own reason is in `error.cause`, no longer the error itself. The `name` is `AbortError`.
+- An answer that a model refused to give in a schema has the code `REFUSED`, not
+  `INVALID_OUTPUT`. The text of model errors is longer.
+- `lastStopReason` is `max_steps` after an `autonomy` run that was stopped before it was done.
+  It was `completed`.
+- A plan is printed when it is complete, not word by word. It follows the agent's
+  `temperature` and `maxTokens`, so a low `maxTokens` can cut it.
+- When the built-in Claude or Gemini client is refused the field for a schema, the request is
+  sent once more without it. Claude's thinking is left out when the instructions, tools or history changed.
+- With `maxBudget`, streamed answers of a model on your own machine count at the default
+  price, as they did without streaming.
+- A guardrail's own answer for a task has to fit the schema of the task. As before, it has to be
+  JSON alone, without words around it.
+- An answer that fits more than one form of a JSON Schema `oneOf` has the code
+  `INVALID_OUTPUT`. Use `anyOf` if several may fit.
+- `generateWithTools()` runs the calls of one reply together where that is safe, and rejects
+  at once when it is cancelled. Its last request, at the limit, has no `tool_choice`.
+- `EnhancedAgent.usage` is the sum of all requests of a chat. It was the last one. It runs the
+  tool calls of one reply together where that is safe, sends `tool_choice: 'auto'` with its
+  tools, and throws `INVALID_OUTPUT` when an answer does not fit `outputSchema`.
+- In TypeScript, a subclass of `Agent` that has its own `run()` no longer compiles unless it fits
+  `run(prompt?, options?): Promise<string>`. Rename it if it does something else.
+- `declare module` that adds fields to `SimpleAgentConfig` has to name `AgentOptions` now.
+
 ## 1.13.0 (December 2026)
 
 The features that Python had and JavaScript did not. Read

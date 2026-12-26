@@ -112,6 +112,19 @@ class AsyncSQLiteConversationStore(AsyncConversationStore):
         """)
         
         await self._conn.commit()
+        
+        # Same names as the sync SQLite store, which may open the same file.
+        # Indexes only add speed: a read-only or busy file still opens.
+        try:
+            for index, target in (
+                (f"idx_{sessions_table}_user", f"{sessions_table}(user_id)"),
+                (f"idx_{sessions_table}_agent", f"{sessions_table}(agent_id)"),
+                (f"idx_{sessions_table}_updated", f"{sessions_table}(updated_at DESC)"),
+                (f"idx_{messages_table}_created", f"{messages_table}(session_id, created_at)"),
+            ):
+                await self._conn.execute(f"CREATE INDEX IF NOT EXISTS {index} ON {target}")
+        except aiosqlite.OperationalError as e:
+            logger.info("Not all indexes exist on %s: %s", self.path, e)
     
     async def create_session(self, session: ConversationSession) -> ConversationSession:
         """Create a new session asynchronously."""

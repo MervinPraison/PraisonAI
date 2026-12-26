@@ -1,3 +1,4 @@
+import { LLMError } from '../errors-base';
 import { refusedError, tokenLimitError } from '../llm/answer-outcome';
 import type { StopReason } from './simple';
 
@@ -16,7 +17,7 @@ export function stopReasonFor(finishReason: string | undefined, text: string): S
     return 'content_filtered';
   }
   if (finishReason === 'error') {
-    if (!text) throw new Error('The model stopped with an error before answering.');
+    if (!text) throw new LLMError('The model stopped with an error before answering.');
     return 'error';
   }
   return 'completed';

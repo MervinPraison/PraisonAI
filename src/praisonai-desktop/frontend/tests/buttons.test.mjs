@@ -436,6 +436,31 @@ test('a successful DELETE clears the open transcript', async () => {
     'a successful delete left the deleted conversation on screen');
 });
 
+// ---- forgetting remembered facts ----------------------------------------
+async function forget(deleteOk) {
+  const booted = await bootWithDelete(deleteOk);
+  const { doc } = booted;
+  click(doc.getElementById('settings'));
+  await settle();
+  click([...doc.querySelectorAll('#setside button')].find((b) => b.textContent.includes('Data')));
+  await settle();
+  click(doc.querySelector('#setting-clear_memory button'));
+  await settle();
+  return booted;
+}
+
+test('Forget what it remembers sends DELETE /memory and says so', async () => {
+  const { doc, calls } = await forget(true);
+  assert.equal(calls.filter((c) => c === 'DELETE /memory').length, 1, `got ${calls}`);
+  assert.match(doc.getElementById('toast').textContent, /Remembered facts deleted/);
+});
+
+test('a refused DELETE /memory is reported, not called done', async () => {
+  const { doc, calls } = await forget(false);
+  assert.ok(calls.includes('DELETE /memory'), `got ${calls}`);
+  assert.match(doc.getElementById('toast').textContent, /That did not run/);
+});
+
 // ---- Clear-all with a partial failure ------------------------------------
 // The open transcript must follow storage, not the batch result: if the active
 // conversation was deleted but another one failed, the transcript must still be

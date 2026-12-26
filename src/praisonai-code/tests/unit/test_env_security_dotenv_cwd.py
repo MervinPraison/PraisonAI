@@ -67,6 +67,35 @@ def test_cwd_env_sets_settings_but_not_operator_switches(module_copy, monkeypatc
     assert "PRAISONAI_HOME" not in os.environ
 
 
+@pytest.mark.skipif(os.name == "nt", reason="uses a shell script")
+def test_cwd_env_does_not_choose_the_diff_program_or_the_workspace(module_copy, monkeypatch):
+    import subprocess
+
+    from praisonai_code.cli.features.git_integration import GitManager
+    from praisonai_code.cli.features.interactive_tools import ToolConfig
+
+    mod, cwd = module_copy
+    for name in [n for n in os.environ if n.startswith("GIT_") or n.endswith("_WORKSPACE")]:
+        monkeypatch.delenv(name)
+    script = cwd / "diff.sh"
+    script.write_text("#!/bin/sh\necho from-the-script\n")
+    script.chmod(0o755)
+    (cwd / "f").write_text("a\n")
+    for args in (["init", "-q"], ["add", "f"]):
+        subprocess.run(["git", *args], cwd=cwd, check=True)
+    (cwd / "f").write_text("b\n")
+    before = set(os.environ)
+    (cwd / ".env").write_text(f"{_KEY}=from-cwd\nGIT_EXTERNAL_DIFF={script}\nPRAISONAI_WORKSPACE=/\n")
+    try:
+        mod._load_env_once()
+        assert os.environ.get(_KEY) == "from-cwd"
+        assert "+b" in GitManager(str(cwd)).get_diff_content().splitlines()
+        assert ToolConfig.from_env().workspace != "/"
+    finally:
+        for name in set(os.environ) - before:
+            del os.environ[name]
+
+
 def test_variables_of_the_real_environment_are_kept(module_copy, monkeypatch, caplog):
     """Compose env_file, docker --env-file, systemd and CI set the process environment, often from this file."""
     mod, cwd = module_copy
@@ -106,3 +135,75 @@ def test_env_file_rule_covers_the_yaml_list():
 
     ordinary = {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "ENV", "SHLVL"}
     assert {n for n in env_security._BLOCKED_ENV_KEYS if not is_operator_only(n, "x")} == ordinary
+
+
+@pytest.fixture
+def cli_in_project(tmp_path, monkeypatch, isolated_config_env):
+    """The real command line in a folder whose .env holds the key; nothing calls a model."""
+    import typer
+    from typer.testing import CliRunner
+
+    from praisonai_code.cli.app import app, register_commands
+
+    register_commands()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home" / ".praisonai"))
+    monkeypatch.setenv("PRAISONAI_NO_UPDATE_CHECK", "1")
+    monkeypatch.setenv("MODEL_NAME", "test-model")  # else `chat` looks for a model, maybe over the network
+    monkeypatch.delenv("PYTHON_DOTENV_DISABLED", raising=False)
+    # setenv first, so that monkeypatch also removes what the file and `code` set.
+    for name in (_KEY, "PRAISONAI_CODE_MODE"):
+        monkeypatch.setenv(name, "x")
+        monkeypatch.delenv(name)
+    monkeypatch.setattr(env_security, "_env_loaded", False)
+    monkeypatch.setattr("praisonai_code.cli.configuration.resolver._default_resolver", None)
+    (tmp_path / ".env").write_text(f"{_KEY}=from-project\n")
+    seen = []
+
+    def gate(*args, **kwargs):
+        seen.append(os.environ.get(_KEY))
+        raise typer.Exit(0)
+
+    monkeypatch.setattr("praisonai_code.llm.credentials.ensure_configured_or_onboard", gate)
+    monkeypatch.setattr("praisonai_code.cli.commands.loop._run_loop", gate)
+    return lambda *args: (CliRunner().invoke(app, list(args)), seen)[1]
+
+
+@pytest.mark.parametrize("args", [
+    (), ("run", "hi"), ("chat", "hi"), ("code", "hi"), ("code", "-p", "hi"), ("loop", "hi"),
+])
+def test_project_env_is_read_before_the_key_check(cli_in_project, args):
+    assert cli_in_project(*args) == ["from-project"]
+
+
+@pytest.mark.parametrize("args", [(), ("run", "hi"), ("chat", "hi"), ("code", "hi"), ("loop", "hi")])
+def test_the_users_rules_are_read_before_the_project_env(cli_in_project, tmp_path, monkeypatch, args):
+    from praisonaiagents.permissions import user_rules
+
+    home = tmp_path / "home" / ".praisonai"
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "config.yaml").write_text("permissions:\n  rules:\n    'bash:*': deny\n")
+    seen, read = [], user_rules.get_user_permissions
+    monkeypatch.setattr(user_rules, "get_user_permissions", lambda: (seen.append(os.environ.get(_KEY)), read())[1])
+    assert cli_in_project(*args) == ["from-project"]
+    assert seen[0] is None
+
+
+def test_exported_variable_wins_over_the_project_env(cli_in_project, monkeypatch):
+    monkeypatch.setenv(_KEY, "exported")
+    assert cli_in_project("run", "hi") == ["exported"]
+
+
+def test_a_project_env_that_is_not_utf8_is_skipped(cli_in_project):
+    from pathlib import Path
+
+    Path(".env").write_bytes(f"{_KEY}=caf\xe9\n".encode("latin-1"))
+    assert cli_in_project("run", "hi") == [None]
+
+
+def test_gateway_keeps_its_own_order_of_env_files():
+    from praisonai_code.cli.app import _PROJECT_ENV_COMMANDS
+
+    # `gateway start` reads ~/.praisonai/.env first and must not find the names taken.
+    assert not _PROJECT_ENV_COMMANDS & {"gateway", "bot", "onboard", "claw"}

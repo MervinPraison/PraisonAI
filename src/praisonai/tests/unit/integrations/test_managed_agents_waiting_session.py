@@ -112,3 +112,15 @@ def test_error_the_service_retries_does_not_end_the_run(how):
     retrying = Event(type="session.error", error=Event(message="busy", retry_status=Event(type="retrying")))
     text, _ = _run(how, [retrying, _message("done"), _idle("end_turn")])
     assert text == "done"
+
+
+@both
+def test_an_async_confirmation_function_does_not_run_the_tool(how, caplog):
+    async def confirm(info):
+        return True
+
+    _, sent = _run(how, [
+        _tool(evaluated_permission="ask"), _idle("requires_action", "tool_1"), _idle("end_turn"),
+    ], on_tool_confirmation=confirm)
+    assert [event["result"] for event in sent] == ["deny"]
+    assert "must be a plain function" in caplog.text

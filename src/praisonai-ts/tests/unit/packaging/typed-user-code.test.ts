@@ -1,13 +1,35 @@
 /**
- * Code that compiled against 1.10.0 and must keep compiling. ts-jest reports a
- * type error in this file as a failure.
+ * Code that compiled against an earlier version and must keep compiling:
+ * `tsc -p tsconfig.test.json` reads this file.
  */
-import { Agent, AgentTeam, Task, type AgentTeamConfig, type KnowledgeBase, type TeamTask } from '../../../src';
+import {
+  Agent, AgentTeam, Task,
+  type AgentChatOptions, type AgentEvent, type AgentStreamOptions, type AgentTeamConfig, type KnowledgeBase, type TeamTask,
+} from '../../../src';
+import { mockModel } from '../../../src/testing';
 
 class Librarian extends Agent {
   override getKnowledge(): KnowledgeBase | undefined {
     return undefined;
   }
+}
+
+/** Written for 1.13.0: each method takes what `Agent` took, and passes it on. */
+class Polite extends Agent {
+  override async start(
+    prompt?: string, previousResult?: string | AgentStreamOptions, onToken?: (token: string) => void,
+    signal?: AbortSignal, onEvent?: (event: AgentEvent) => void, options?: AgentChatOptions,
+  ): Promise<string> {
+    return super.start(`Please: ${prompt}`, previousResult, onToken, signal, onEvent, options);
+  }
+  override async chat(prompt: any, previousResult?: any, signal?: AbortSignal, options?: AgentChatOptions): Promise<any> {
+    return super.chat(`Please: ${prompt}`, previousResult, signal, options);
+  }
+  override stream(prompt: string, opts?: AgentStreamOptions): AsyncIterable<string> { return super.stream(prompt, opts); }
+  override streamEvents(prompt: string, opts?: AgentStreamOptions): AsyncIterable<AgentEvent> { return super.streamEvents(prompt, opts); }
+}
+class Starter extends Agent {
+  override async start(...args: Parameters<Agent['start']>): Promise<string> { return super.start(...args); }
 }
 
 class AnyTask extends Task {}
@@ -43,5 +65,22 @@ describe('user code written for 1.10.0', () => {
     const typed: Task<string, number> = step;
     const task: TeamTask = new Task({ description: 'write', agent });
     expect([typed.onError, task.description]).toEqual(['fail', 'write']);
+  });
+});
+
+describe('a subclass written for 1.13.0', () => {
+  it('has its method called once with returnOutcome', async () => {
+    const agent: Agent = new Polite({ instructions: 'x', llm: mockModel(['1', '2', '3']), verbose: false, rules: false });
+    const outcomes = [
+      await agent.start('greet me', { returnOutcome: true }),
+      await agent.chat('greet me', { returnOutcome: true }),
+      await agent.run('greet me', { returnOutcome: true }),
+    ];
+    expect(outcomes.map((run) => [run.output, run.messages[0].content])).toEqual(['1', '2', '3'].map((text) => [text, 'Please: greet me']));
+  });
+
+  it('may take the parameters of the method it replaces', async () => {
+    const agent = new Starter({ instructions: 'x', llm: mockModel(['Hello']), verbose: false, rules: false });
+    expect(await agent.start('Hi')).toBe('Hello');
   });
 });

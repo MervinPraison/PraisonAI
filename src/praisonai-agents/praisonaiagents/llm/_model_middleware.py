@@ -184,6 +184,7 @@ class ModelMiddleware:
 
     helper = False
     caller = None
+    context = None  # of the last request prepared, for a reply that is only observed
 
     def __init__(self, agent, manager, *, live=False, model=None, unused=None):
         self.agent, self.manager, self.live = agent, manager, live
@@ -228,15 +229,19 @@ class ModelMiddleware:
                     else m for m in request.messages]
         return {**params, "messages": messages, **changed}
 
-    def _reply(self, raw, shape):
+    def _reply(self, raw, shape, context):
         from ..hooks import ModelResponse
         text = shape.read(raw)
-        return ModelResponse(content=text, model=self.model, extra={"raw": raw, "_text": text})
+        return ModelResponse(content=text, model=self.model, context=context, extra={"raw": raw, "_text": text})
 
     def prepare(self, params):
         """The request as ``before_model`` leaves it."""
         with _hooks(self.failures):
-            return self._sent(params, self.manager.run_before_model(self._request(params)))
+            request = self._request(params)
+            context = request.context  # a hook may change the request itself
+            sent = self.manager.run_before_model(request)
+            self.context = sent.context or context
+            return self._sent(params, sent)
 
     def _settle(self, response, last, shape):
         """The provider-shaped reply for what the hooks returned; ``last`` is the last real one."""
@@ -268,7 +273,7 @@ class ModelMiddleware:
         spends the budget.
         """
         last = failed = failed_after = None
-        reported = []
+        context, reported = None, []
         unused = unused or self.unused
 
         def drop_last():
@@ -290,7 +295,7 @@ class ModelMiddleware:
             except BaseException as error:
                 failed = error
                 raise
-            last, failed = self._reply(raw, shape), None
+            last, failed = self._reply(raw, shape, request.context or context), None
             return last
 
         def after(response):
@@ -302,7 +307,9 @@ class ModelMiddleware:
                 raise
         try:
             with bind(None, None):  # a hook's own requests do not pass through hooks
-                response = self.manager.execute_model_call(self._request(params), call, after)
+                first = self._request(params)
+                context = first.context
+                response = self.manager.execute_model_call(first, call, after)
             if failed_after is not None:  # a wrapper may not answer in its place
                 raise failed_after
         except Exception as error:
@@ -347,7 +354,7 @@ class ModelMiddleware:
 
     def observe(self, raw, shape=_Chat, unused=None):
         """Show ``after_model`` a reply the caller already has."""
-        reply, unused = self._reply(raw, shape), unused or self.unused
+        reply, unused = self._reply(raw, shape, self.context), unused or self.unused
         try:
             with _hooks(self.failures):
                 response = self.manager.run_after_model(reply)

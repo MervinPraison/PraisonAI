@@ -25,7 +25,7 @@ from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING, Union
 if TYPE_CHECKING:
     from praisonaiagents import Agent
 
-from praisonai_bot.bots._protocol_mixin import ChatCommandMixin, MessageHookMixin
+from praisonai_bot.bots._protocol_mixin import ChatAdapterMixin, ChatCommandMixin, MessageHookMixin
 from praisonaiagents.bots import (
     BotConfig,
     BotMessage,
@@ -44,7 +44,7 @@ from ._outbound_resilience import OutboundResilienceMixin
 logger = logging.getLogger(__name__)
 
 
-class EmailBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
+class EmailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
     """Email bot runtime for PraisonAI agents.
     
     Connects an agent to email via IMAP/SMTP, handling incoming emails
@@ -135,16 +135,8 @@ class EmailBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         self._poll_task: Optional[asyncio.Task] = None
     
     @property
-    def is_running(self) -> bool:
-        return self._is_running
-    
-    @property
     def platform(self) -> str:
         return "email"
-    
-    @property
-    def bot_user(self) -> Optional[BotUser]:
-        return self._bot_user
     
     @property
     def capabilities(self) -> Dict[str, Any]:
@@ -157,14 +149,6 @@ class EmailBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             "edit_rate_limit": 0,
             "reaction_rate_limit": 0,
         }
-    
-    def set_agent(self, agent: "Agent") -> None:
-        """Set the agent that handles messages."""
-        self._agent = agent
-    
-    def get_agent(self) -> Optional["Agent"]:
-        """Get the current agent."""
-        return self._agent
     
     async def start(self) -> None:
         """Start the Email bot (begin IMAP polling)."""
@@ -590,11 +574,6 @@ class EmailBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         """Delete a message (not supported for email)."""
         logger.warning("Email does not support message deletion.")
         return False
-    
-    def on_message(self, handler: Callable[[BotMessage], Any]) -> Callable:
-        """Register a message handler."""
-        self._message_handlers.append(handler)
-        return handler
     
     def on_command(self, command: str) -> Callable:
         """Decorator to register a command handler.

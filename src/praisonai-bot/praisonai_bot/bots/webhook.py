@@ -508,12 +508,16 @@ class WebhookBot:
         prompt = render_prompt(route.prompt, event, route_name=self._path)
         message_id = self._message_id_for(event, raw_body)
         user_id = f"webhook:{self._path}"
-        await self._session_mgr.chat(
+        from ._session import RESTART_NOTICE
+
+        reply = await self._session_mgr.chat(
             self._agent,
             user_id,
             prompt,
             message_id=message_id,
         )
+        if reply == RESTART_NOTICE:
+            raise RuntimeError("The bot is restarting; the event was not handled")
 
     def _message_id_for(
         self, event: Mapping[str, Any], raw_body: bytes

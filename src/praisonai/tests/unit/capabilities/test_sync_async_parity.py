@@ -117,7 +117,10 @@ def _call(monkeypatch, function, arguments, reply):
         async def send(self, *args, **options):
             return super().send(*args, **options)
 
-    monkeypatch.setitem(sys.modules, "litellm", Litellm("litellm"))
+    litellm, vector_stores = Litellm("litellm"), Litellm("litellm.vector_stores")
+    litellm.vector_stores = vector_stores
+    monkeypatch.setitem(sys.modules, "litellm", litellm)
+    monkeypatch.setitem(sys.modules, "litellm.vector_stores", vector_stores)
     monkeypatch.setitem(function.__globals__, "_get_sync_client", Client)
     monkeypatch.setitem(function.__globals__, "_get_async_client", AsyncClient)
     try:

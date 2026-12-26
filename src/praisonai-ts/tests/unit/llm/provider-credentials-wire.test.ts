@@ -200,10 +200,10 @@ describe('explicit apiKey and baseURL', () => {
   it.each([
     ['deepseek/deepseek-flash', {}, undefined],
     ['deepseek/deepseek-flash', { temperature: 0.2 }, 0.2],
-    ['deepseek/deepseek-chat', {}, 0.7],
+    ['deepseek/deepseek-chat', { temperature: 0.7 }, 0.7],
     ['deepseek-reasoner', {}, undefined],
-    ['mistral/mistral-large-latest', {}, 0.7],
-  ])('sends %s with %j the temperature %s, the default only where it has an effect', async (model, settings, temperature) => {
+    ['mistral/mistral-large-latest', {}, undefined],
+  ])('sends %s with %j the temperature %s', async (model, settings, temperature) => {
     const sent: any[] = [];
     const watched = ((url: string, init: RequestInit) => { sent.push(JSON.parse(String(init.body))); return fetch(`${origin}/v1/chat/completions`, init); }) as typeof fetch;
     await expect(chat({ llm: { model, ...settings }, apiKey: 'k', fetch: watched })).resolves.toBe('hello');

@@ -4,7 +4,9 @@ Run command group for PraisonAI CLI.
 Provides agent execution commands.
 """
 
+import logging
 from contextlib import contextmanager
+from functools import lru_cache
 from typing import Any, Dict, Optional, List
 
 import typer
@@ -118,6 +120,13 @@ def _run_succeeded(result: Any) -> bool:
         # may produce exactly the same text, so use the workflow status.
         return getattr(result, "workflow_status", None) != "failed" and bool(result.strip())
     return True
+
+
+def _start_agent(agent: Any, prompt: str) -> Any:
+    """``agent.start(prompt)``; a turn that a limit or a cancel cut raises on every model route."""
+    from praisonaiagents.agent.chat_mixin import chat_or_raise_if_cut
+
+    return chat_or_raise_if_cut(agent, prompt, _method="start")
 
 
 def _run_was_truncated(agent: Any) -> bool:
@@ -490,27 +499,12 @@ def _wire_run_agent_config(
         agent_config.get("llm") or model, model, max_tokens
     )
 
-    # Resolve approval backend if specified. A permission policy
-    # (--allow/--deny/--permissions) with no explicit --approval derives the
-    # console backend so the patterns are enforced instead of silently dropped
-    # (same derivation the YAML path makes).
-    effective_approval = approval
-    implicit_console = False
-    if effective_approval is None and permissions_config:
-        effective_approval = "console"
-        implicit_console = True
-    if effective_approval:
-        import sys as _sys
-        from praisonai_code.cli.features._approval_bridge import resolve_approval_config
-        # When the console backend is derived implicitly (no explicit
-        # --approval) on a non-TTY, fail closed: an unmatched ``ask`` rule must
-        # deny rather than block on input()/read a piped stdin as if it were
-        # operator consent. An explicit --approval is left to the backend's own
-        # interactive handling.
-        non_interactive = implicit_console and not _sys.stdin.isatty()
-        agent_config["approval"] = resolve_approval_config(
-            effective_approval, all_tools=approve_all_tools, timeout=approval_timeout,
-            non_interactive=non_interactive,
+    if approval or permissions_config:
+        from praisonai_code.cli.features._approval_bridge import resolve_run_approval
+        agent_config["approval"] = resolve_run_approval(
+            approval,
+            all_tools=approve_all_tools,
+            timeout=approval_timeout,
             permissions_config=permissions_config,
         )
 
@@ -545,7 +539,7 @@ def _wire_run_agent_config(
     )
 
 
-def _parse_permissions(allow: Optional[List[str]], deny: Optional[List[str]], permissions_file: Optional[str], default: Optional[str]) -> Optional[dict]:
+def _parse_permissions(allow: Optional[List[str]], deny: Optional[List[str]], permissions_file: Optional[str], default: Optional[str], output_mode: Optional[str] = None) -> Optional[dict]:
     """Parse permission flags into a config dict.
     
     Args:
@@ -553,6 +547,8 @@ def _parse_permissions(allow: Optional[List[str]], deny: Optional[List[str]], pe
         deny: Pattern to deny
         permissions_file: Path to permissions file (YAML or JSON)
         default: Default action (allow/deny/ask)
+        output_mode: The command's ``--output`` value. Warnings go to stderr
+            when it, or the global mode, reserves stdout for JSON.
         
     Returns:
         Dict mapping patterns to actions, or None if no permissions specified
@@ -575,9 +571,16 @@ def _parse_permissions(allow: Optional[List[str]], deny: Optional[List[str]], pe
                     file_config = yaml.safe_load(f)
                 if isinstance(file_config, dict):
                     config.update(file_config)
-        except (IOError, json.JSONDecodeError, yaml.YAMLError) as e:
+                elif file_config is not None:
+                    raise ValueError("it must map patterns to allow, deny or ask")
+        except (IOError, ValueError, yaml.YAMLError) as e:
             from ..output.console import get_output_controller
-            get_output_controller().print_warning(f"Failed to load permissions file: {e}")
+            output = get_output_controller()
+            message = f"Failed to load permissions file: {e}"
+            if output.is_json_mode or (output_mode in ("json", "stream-json") and not output.is_quiet):
+                typer.echo(f"WARNING: {message}", err=True)
+            else:
+                output.print_warning(message)
     
     # Add CLI patterns (override file config)
     if allow:
@@ -588,8 +591,11 @@ def _parse_permissions(allow: Optional[List[str]], deny: Optional[List[str]], pe
             config[pattern] = "deny"
     
     # Add default pattern if specified
-    if default and default in ("allow", "deny", "ask"):
-        config["*"] = default
+    if default:
+        action = default.strip().lower()
+        if action not in _RULE_ACTIONS:
+            raise typer.BadParameter(f"--permission-default must be allow, deny or ask, got {default!r}")
+        config["*"] = action
     
     return config if config else None
 
@@ -894,6 +900,29 @@ def _auto_discover_project_tools(existing: list, verbose: bool = False) -> list:
     return merged
 
 
+_RULE_ACTIONS = ("allow", "deny", "ask")
+
+
+@lru_cache(maxsize=None)  # a command reads its config several times
+def _warn_ignored_rule(pattern: str, action: str) -> None:
+    logging.getLogger(__name__).warning(
+        "Ignoring the permission rule for %r in the config: the action must be allow, deny or ask, got %s.",
+        pattern, action)
+
+
+@lru_cache(maxsize=None)
+def _warn_unread_field(pattern: str, field: str, ignored: bool) -> None:
+    logging.getLogger(__name__).warning(
+        "%s the permission rule for %r in the config: '%s' is not supported there.",
+        "Ignoring" if ignored else "Reading as plain text with wildcards", pattern, field)
+
+
+@lru_cache(maxsize=None)
+def _warn_policy_first(pattern: str) -> None:
+    logging.getLogger(__name__).warning(
+        "The permission option for %r is not used: the managed policy decides about these calls.", pattern)
+
+
 def _permissions_from_config(config) -> Optional[dict]:
     """Convert a resolved ``permissions`` config section to a pattern->action dict.
 
@@ -904,7 +933,8 @@ def _permissions_from_config(config) -> Optional[dict]:
           rules:
             - { pattern: "bash:git *", action: allow }
 
-    and a flat ``pattern: action`` mapping. The flat mapping mirrors the format
+    and a flat ``pattern: action`` mapping. Actions may be in any case; a rule with
+    an unknown one is reported and left out. The flat mapping mirrors the format
     produced by ``_parse_permissions`` (used by ``--allow``/``--deny`` and
     ``--permissions``), so both paths converge on the same structure.
     """
@@ -914,27 +944,135 @@ def _permissions_from_config(config) -> Optional[dict]:
 
     result: dict = {}
 
+    def add(pattern, value) -> None:
+        action = value.strip().lower() if isinstance(value, str) else value
+        if action in _RULE_ACTIONS:
+            result[pattern] = action
+        elif value is not None:
+            _warn_ignored_rule(str(pattern), repr(value))
+
     rules = permissions.get("rules")
     if isinstance(rules, list):
         for rule in rules:
-            if isinstance(rule, dict):
-                pattern = rule.get("pattern")
-                action = rule.get("action")
-                if pattern and action in ("allow", "deny", "ask"):
-                    result[pattern] = action
-
-    default = permissions.get("default")
-    if default in ("allow", "deny", "ask"):
-        result["*"] = default
+            if not (isinstance(rule, dict) and rule.get("pattern") and rule.get("enabled", True)):
+                continue
+            # A rule here is only pattern and action: an allow meant for one agent is not one for all.
+            allows = str(rule.get("action")).strip().lower() == "allow"
+            narrowed = "is_regex" if rule.get("is_regex") else "agent_name" if allows and rule.get("agent_name") else None
+            if narrowed:
+                _warn_unread_field(str(rule["pattern"]), narrowed, allows)
+            if not (narrowed and allows):  # a deny or ask still stops what its text names
+                add(rule["pattern"], rule.get("action"))
 
     # Allow a flat pattern->action mapping alongside the structured form.
     for key, value in permissions.items():
-        if key in ("rules", "default"):
-            continue
-        if isinstance(value, str) and value in ("allow", "deny", "ask"):
-            result[key] = value
+        if key not in ("rules", "default"):
+            add(key, value)
+
+    if "*" not in result:  # last: the first matching rule decides
+        add("*", permissions.get("default"))
 
     return result or None
+
+
+def _layer_flag_rules(config, flag_rules: Optional[dict]) -> Optional[dict]:
+    """The config's permission rules under those of the command line.
+
+    A flag comes before the config's rules and replaces the one for the same
+    pattern. The rules of a managed policy come first, and a flag does not allow
+    what the policy asks about. ``*_file`` still counts for the other tools.
+    """
+    config_rules, flags = _permissions_from_config(config) or {}, dict(flag_rules or {})
+    if getattr(config, "permissions_enforced", False):
+        for pattern in [p for p, a in flags.items() if p in config_rules or _policy_asks(config_rules, p, a)]:
+            if flags.pop(pattern) != config_rules.get(pattern):
+                _warn_policy_first(pattern)
+        asks = _asks_before(config_rules, [p for p, a in flags.items() if _is_allow(a) and _is_name_ending(p)])
+        return {**config_rules, **{p: "ask" for p in asks if p not in config_rules}, **flags} or None
+    rules = {**flags, **{p: a for p, a in config_rules.items() if p not in flags}}
+    if "*" in flags:
+        rules["*"] = rules.pop("*")  # covers what no other rule does
+    return rules or None
+
+
+def _is_allow(action: Any) -> bool:
+    return str(getattr(action, "get", lambda *_: action)("action", action)).strip().lower() == "allow"
+
+
+def _is_name_ending(pattern: str) -> bool:
+    """Whether *pattern* is a ``*`` and then only text, or more ``*``: ``*_file``."""
+    return pattern.startswith("*") and pattern != "*" and not any(c in pattern for c in "?[:")
+
+
+def _asks_before(policy: dict, patterns: List[str]) -> List[str]:
+    """Patterns that keep the *policy* asking next to an allow for ``*_file``.
+
+    That one also matches the arguments of a tool the policy asks about by name:
+    ``bash:cat my_file``.
+    """
+    import fnmatch
+
+    from praisonaiagents.approval.registry import DEFAULT_DANGEROUS_TOOLS
+
+    try:
+        from praisonaiagents.approval.utils import target_prefixes
+    except ImportError:  # older core
+        return []
+    asked = [n.removeprefix("tool:") for n, action in policy.items() if action == "ask" and n != "*"]
+    asks: dict = {}
+    for name in [n for n in asked if ":" not in n] if patterns else []:
+        asks.update({f"{name}:*": 0, f"tool:{name}:*": 0})
+        for tool in sorted({*DEFAULT_DANGEROUS_TOOLS, "read_file", name}):
+            if fnmatch.fnmatch(tool, name):
+                # Other tools share ``read:`` and ``write:``: ask about no more than the flags
+                # allow. ``bash:*`` leaves the ``bash:git *`` that the policy allows alone.
+                asks.update({f"{kind}{end}": 0 for kind in target_prefixes(tool)
+                             for end in (["*"] if kind == "bash:" else patterns)})
+    return list(asks)
+
+
+def _policy_asks(policy: dict, pattern: str, action: Any) -> bool:
+    """Whether *pattern* allows calls that *policy* asks about, by the tool's name or its arguments."""
+    import fnmatch
+    import re
+
+    from praisonaiagents.approval.registry import DEFAULT_DANGEROUS_TOOLS
+    from praisonaiagents.approval.utils import READ_CONTENT_TOOLS
+
+    if pattern == "*" or not _is_allow(action):
+        return False
+    try:
+        from praisonaiagents.approval.utils import READ_LISTING_TOOLS, target_prefixes
+    except ImportError:  # older core
+        return False
+    start = re.split(r"[*?\[]", pattern, maxsplit=1)[0]  # the text before the first wildcard
+
+    def reaches(tool: str) -> bool:
+        names, prefixes = (tool, f"tool:{tool}"), (f"{tool}:", f"tool:{tool}:", *target_prefixes(tool))
+        if _is_name_ending(pattern):  # what it matches of the arguments: see _asks_before
+            return any(fnmatch.fnmatch(n, pattern) for n in names)
+        return any(start.startswith(p) for p in prefixes) or pattern in names or start != pattern and any(
+            n.startswith(start) for n in names + prefixes)
+
+    asked = [n.removeprefix("tool:") for n, act in policy.items() if act == "ask" and n != "*"]
+    if isinstance(action, dict) and action.get("is_regex"):
+        return bool(asked)  # what a regular expression matches is not compared with the policy
+    tools = {*DEFAULT_DANGEROUS_TOOLS, *READ_CONTENT_TOOLS, *asked, pattern.removeprefix("tool:").split(":")[0]}
+    if any(":" not in name and fnmatch.fnmatch(tool, name) and reaches(tool) for name in asked for tool in tools):
+        return True
+    head, _, rest = pattern.removeprefix("tool:").partition(":")
+
+    def meets(tool: str, name: str) -> bool:
+        """``execute_command:git *`` names the calls of a policy rule ``bash:git *`` in another way."""
+        kind, _, argument = name.partition(":")
+        if not argument or f"{kind}:" not in target_prefixes(tool) or not fnmatch.fnmatch(tool, head):
+            return False
+        if kind == "read" and not tool.endswith("read_file"):  # the first argument may not be the path
+            return bool(rest) or head != tool
+        a, b = (re.split(r"[*?\[]", text, maxsplit=1)[0] for text in (argument, rest))
+        return bool(rest) and (a.startswith(b) or b.startswith(a))
+
+    return any(meets(tool, name) for name in asked for tool in tools | READ_LISTING_TOOLS)
 
 
 def _apply_config_defaults(
@@ -976,16 +1114,7 @@ def _resolve_run_defaults(config, permissions_config):
     mcp_servers = _collect_mcp_servers_from_config(config)
 
     # Permissions: merge config rules underneath CLI-provided rules.
-    config_perms = _permissions_from_config(config)
-    if config_perms:
-        if permissions_config:
-            merged = dict(config_perms)
-            merged.update(permissions_config)  # CLI flags override config
-            permissions_config = merged
-        else:
-            permissions_config = config_perms
-
-    return permissions_config, mcp_servers
+    return _layer_flag_rules(config, permissions_config), mcp_servers
 
 
 def _resolve_config_instructions() -> List[str]:
@@ -1290,7 +1419,9 @@ def _try_attach_runtime(
 
     Returns True when the request was handled by the warm runtime (so the caller
     should skip in-process execution), or False to fall back to the normal
-    in-process path. Any runtime error is treated as a transparent fall-back.
+    in-process path. Any runtime error is treated as a transparent fall-back,
+    except ``InterruptedError``: a limit or a cancel ended the turn, and its
+    tools may have run.
 
     Text modes and the ``--output json`` envelope (``json_stdout``) attach, as do
     session-continuity runs (``session_id``). The outcome contract matches the
@@ -1359,7 +1490,7 @@ def _try_attach_runtime(
 _DAEMON_AUTOSTART_ENV = "PRAISONAI_DAEMON_AUTOSTART"
 
 
-def _maybe_autostart_runtime(output_mode: Optional[str]) -> bool:
+def _maybe_autostart_runtime(output_mode: Optional[str], *, json_stdout: bool = False) -> bool:
     """Spawn a detached loopback warm runtime so *later* runs attach warm.
 
     Opt-in via ``PRAISONAI_DAEMON_AUTOSTART=1``: the runtime keeps the
@@ -1373,8 +1504,10 @@ def _maybe_autostart_runtime(output_mode: Optional[str]) -> bool:
 
     if os.environ.get(_DAEMON_AUTOSTART_ENV, "").strip().lower() not in ("1", "true", "yes", "on"):
         return False
-    if output_mode in ("actions", "json", "stream", "stream-json"):
-        return False  # these modes never attach, so a runtime would be unused
+    if output_mode in _IN_PROCESS_OUTPUT_MODES and not (
+        output_mode == "json" and json_stdout
+    ):
+        return False  # these runs never attach (see _try_attach_runtime)
     try:
         from praisonai_code.runtime import get_runtime_descriptor
         from praisonai_code.runtime.descriptor import get_runtime_lock_path
@@ -1411,6 +1544,40 @@ def _maybe_autostart_runtime(output_mode: Optional[str]) -> bool:
     except OSError:
         return False
     return True
+
+
+# Options of ``run`` that the legacy parser spells the same but reads as something
+# else: it accepts three ``--output`` values only, ``-f`` is ``--file`` and ``-s``
+# is ``--save``.
+_LEGACY_ARGV_COLLISIONS = ("--output", "-f", "-s")
+
+
+@contextmanager
+def _legacy_argv():
+    """Hide ``run``'s colliding options while ``PraisonAI.run()`` re-reads argv.
+
+    Their values already reach the legacy path through ``praison.args`` and the
+    constructor, so nothing is lost by hiding them.
+    """
+    import sys
+
+    original = sys.argv
+    kept, tokens = [], iter(original)
+    for token in tokens:
+        if token == "--":
+            kept += [token, *tokens]
+        elif token in _LEGACY_ARGV_COLLISIONS:
+            next(tokens, None)
+        elif not (
+            token.startswith("--output=")
+            or (token[:2] in ("-f", "-s") and len(token) > 2)
+        ):
+            kept.append(token)
+    sys.argv = kept
+    try:
+        yield
+    finally:
+        sys.argv = original
 
 
 @contextmanager
@@ -1543,7 +1710,7 @@ def _worktree_isolation(enabled: bool, name: str, *, keep: bool = False):
             adapter.remove(unique_name)
 
 
-@app.callback(invoke_without_command=True)
+@app.callback(invoke_without_command=True, context_settings={"allow_interspersed_args": True})
 @scopes_no_plugins
 def run_main(
     ctx: typer.Context,
@@ -1637,6 +1804,8 @@ def run_main(
             raise typer.BadParameter("--dry-run supports a new direct prompt only")
         if plan and _plan_permission_conflicts(approval, allow, deny, permission_default):
             raise typer.BadParameter("--plan conflicts with explicit permission flags")
+        from praisonai_code.cli.legacy.env_security import load_env_after_rules
+        load_env_after_rules()  # the .env can name the model
         _print_effective_config(
             output, output_mode, target, model=model, tools=tools, toolset=toolset,
             approval="plan" if plan else approval, allow=allow, deny=deny,
@@ -1645,6 +1814,20 @@ def run_main(
         return
 
     _ = get_current_context()  # Initialize context
+
+    # `--approval stream` reserves stdin for approval replies.
+    stream_approval = str(approval).strip().lower() == "stream"
+
+    # Config and flag permission rules hold on every branch below.
+    from praisonai_code.cli.features._approval_bridge import apply_user_permissions
+    flag_rules = _parse_permissions(
+        allow, deny, permissions, permission_default,
+        output_mode="stream-json" if stream_approval else output_mode,
+    )
+    apply_user_permissions(flag_rules, ctx)
+    # The key of a project's .env counts for the checks below.
+    from praisonai_code.cli.legacy.env_security import load_env_after_rules
+    load_env_after_rules()
 
     # Per-tool usage tally for `praisonai usage --by tool` (Issue #6158).
     try:
@@ -1755,8 +1938,6 @@ def run_main(
     # so an interactive TTY is never stalled; isatty()-based mode detection below
     # is preserved. Skipped for file/agent/command flows where merging a piped
     # body into a YAML path or named definition would be meaningless.
-    # `--approval stream` reserves stdin for approval replies.
-    stream_approval = str(approval).strip().lower() == "stream"
     if stream_approval:
         if output_mode not in (None, "stream-json") or output.mode not in (
             OutputMode.TEXT, OutputMode.STREAM_JSON
@@ -1798,6 +1979,10 @@ def run_main(
                 + " (it already selects the read-only planning mode)"
             )
             raise typer.Exit(1)
+        if target and _is_yaml_file(target) and not (agent or command):
+            raise typer.BadParameter(
+                "--plan works with a prompt or --agent, not with a YAML file"
+            )
         approval = "plan"
 
     _require_wrapper_for_default_run(
@@ -2081,10 +2266,8 @@ def run_main(
             output.print_error(f"Agent '{agent}' not found")
             raise typer.Exit(1)
         
-        # Invocation-level permission flags override per-agent definition.
-        invocation_permissions = _parse_permissions(allow, deny, permissions, permission_default)
-
-        # Run with custom agent
+        # Run with custom agent. Invocation-level permission flags override
+        # its definition.
         _run_custom_agent(
             agent_config,
             target or "",  # Use target as the prompt if provided
@@ -2100,7 +2283,8 @@ def run_main(
             approval=approval,
             approve_all_tools=approve_all_tools,
             approval_timeout=approval_timeout,
-            invocation_permissions=invocation_permissions,
+            invocation_permissions=flag_rules,
+            config_permissions=_apply_config_defaults(None, None, flag_rules)[2],
             continue_session=continue_session,
             session=session,
             create_session=create_session,
@@ -2128,9 +2312,8 @@ def run_main(
             raise typer.Exit(1)
         
         # Run the interpolated command as a prompt
-        permissions_config = _parse_permissions(allow, deny, permissions, permission_default)
         mcp_command, mcp_env, permissions_config, mcp_servers = _apply_config_defaults(
-            None, None, permissions_config
+            None, None, flag_rules
         )
         _run_prompt(
             prompt,
@@ -2204,12 +2387,11 @@ def run_main(
     # restore immediately so ``_run_prompt`` owns the mode for the run itself
     # (and its own restore). The guard mirrors ``_run_prompt``'s — only the
     # neutral TEXT controller is upgraded, so an explicit global
-    # quiet/verbose/screen-reader/json keeps winning, and only the direct-prompt
-    # path (which reaches ``_run_prompt``) is affected.
+    # quiet/verbose/screen-reader/json keeps winning. A YAML target does the same
+    # switch in ``_run_yaml_with_output``.
     from ..output.event_bridge import SCHEMA_VERSION
     _frame_start_as_ndjson = (
         output_mode == "stream-json"
-        and not _is_yaml_file(target)
         and not (agent or command)
         and output.mode == OutputMode.TEXT
     )
@@ -2266,8 +2448,7 @@ def run_main(
         if is_file:
             # Profiling for YAML file execution
             def run_profiled_yaml(file_path, **kwargs):
-                file_permissions = _parse_permissions(allow, deny, permissions, permission_default)
-                _, _, file_permissions, _ = _apply_config_defaults(None, None, file_permissions)
+                _, _, file_permissions, _ = _apply_config_defaults(None, None, flag_rules)
                 return _run_from_file_profiled(file_path, permissions_config=file_permissions, **kwargs)
 
             _run_yaml_with_output(
@@ -2324,8 +2505,7 @@ def run_main(
             with _worktree_isolation(worktree, target, keep=keep):
                 if worktree:
                     workspace_prompt()
-                file_permissions = _parse_permissions(allow, deny, permissions, permission_default)
-                _, _, file_permissions, _ = _apply_config_defaults(None, None, file_permissions)
+                _, _, file_permissions, _ = _apply_config_defaults(None, None, flag_rules)
                 return _run_from_file(file_path, permissions_config=file_permissions, **kwargs)
 
         _run_yaml_with_output(
@@ -2357,9 +2537,8 @@ def run_main(
         if worktree:
             resolved_append_prompt = workspace_prompt()
         # Run as prompt
-        permissions_config = _parse_permissions(allow, deny, permissions, permission_default)
         mcp_command, mcp_env, permissions_config, mcp_servers = _apply_config_defaults(
-            None, None, permissions_config
+            None, None, flag_rules
         )
         _run_prompt(
             target,
@@ -2401,7 +2580,7 @@ def _print_effective_config(output, output_mode: Optional[str], target, **option
     """Print the ``--dry-run``/``--explain`` report (JSON or human-readable)."""
     from ..configuration.effective import resolve_effective_config
 
-    report = resolve_effective_config(target, **options)
+    report = resolve_effective_config(target, output_mode=output_mode, **options)
     if output_mode == "json" or output.is_json_mode:
         import json
 
@@ -2437,12 +2616,26 @@ def _yaml_json_stdout(output_mode, output):
 
 
 def _run_yaml_with_output(runner, file_path: str, *, output_mode: Optional[str], **kwargs):
-    """Reserve stdout for one JSON outcome while the legacy YAML runner prints."""
-    if not _yaml_json_stdout(output_mode, get_output_controller()):
-        return runner(file_path, output_mode=output_mode, **kwargs)
-
+    """Reserve stdout for JSON while the legacy YAML runner prints to stderr."""
     import sys
     from contextlib import redirect_stdout
+
+    output = get_output_controller()
+    previous_mode = getattr(output, "mode", None)
+    if previous_mode == OutputMode.STREAM_JSON or (
+        output_mode == "stream-json" and previous_mode == OutputMode.TEXT
+    ):
+        output.mode = OutputMode.STREAM_JSON
+        output.event_stream = sys.stdout
+        try:
+            with redirect_stdout(sys.stderr):
+                return runner(file_path, output_mode=output_mode, **kwargs)
+        finally:
+            output.event_stream = None
+            output.mode = previous_mode
+
+    if not _yaml_json_stdout(output_mode, output):
+        return runner(file_path, output_mode=output_mode, **kwargs)
 
     try:
         with redirect_stdout(sys.stderr):
@@ -2590,6 +2783,7 @@ def _run_from_file(
             args._max_tokens_explicit = max_tokens is not None
             if effective_approval:
                 args.approval = effective_approval
+                args.approval_implied = approval is None
             if permissions_config:
                 args.permissions_config = permissions_config
             if approve_all_tools:
@@ -2600,7 +2794,8 @@ def _run_from_file(
             praison.args = args
         
         # Run
-        result = praison.run()
+        with _legacy_argv():
+            result = praison.run()
         
         _record_session_usage(
             session_id or auto_save_name, model, output, agent_saves_totals=False
@@ -2861,7 +3056,7 @@ def _run_prompt(
         if runtime_eligible:
             # Opt-in (PRAISONAI_DAEMON_AUTOSTART): leave a warm runtime ready
             # for the next eligible run; this run continues in-process.
-            _maybe_autostart_runtime(output_mode)
+            _maybe_autostart_runtime(output_mode, json_stdout=_json_stdout)
 
         # An --image attachment is handled by the vision path in
         # handle_direct_prompt (ImageHandler); the in-process path builds a
@@ -2952,7 +3147,7 @@ def _run_prompt(
             if bridge is not None:
                 bridge.emit_agent_message(agent_config.get("name"))
             try:
-                result = agent.start(prompt)
+                result = _start_agent(agent, prompt)
             finally:
                 detach_bridge(agent, bridge)
 
@@ -3069,8 +3264,8 @@ def _run_prompt(
         args.history = None
         args.resume_session = session_id
         args.cli_project_sessions = bool(session_id or auto_save_name)
-        args.include_rules = None if no_rules else "auto"
-        args.no_rules = no_rules
+        args.no_rules = _rules_disabled(no_rules)
+        args.include_rules = None  # follow ``[rules]`` in the config file
         args.workflow = None
         args.workflow_var = None
         args.claude_memory = False
@@ -3361,6 +3556,7 @@ def _run_from_file_profiled(
         args._max_tokens_explicit = max_tokens is not None
         if effective_approval:
             args.approval = effective_approval
+            args.approval_implied = approval is None
         if permissions_config:
             args.permissions_config = permissions_config
         if approve_all_tools:
@@ -3385,7 +3581,8 @@ def _run_from_file_profiled(
     try:
         profiler.mark_exec_start()
         try:
-            result = praison.run()
+            with _legacy_argv():
+                result = praison.run()
         finally:
             profiler.mark_exec_end()
     finally:
@@ -3418,6 +3615,7 @@ def _run_from_file_profiled(
 def _wire_subagent_delegation(
     agent_config: Dict[str, Any],
     subagents: Optional[str],
+    plan: bool = False,
 ) -> None:
     """Attach Agent-compatible tools for named delegation and result collection.
 
@@ -3428,6 +3626,7 @@ def _wire_subagent_delegation(
 
     ``subagents`` is the raw ``--subagents`` string (comma-separated names);
     when None, agents marked ``mode: subagent`` are exposed instead.
+    With ``plan`` they run in plan mode, like the agent that delegates.
     """
     allow_list = None
     if subagents:
@@ -3438,7 +3637,7 @@ def _wire_subagent_delegation(
             build_subagent_resolver,
         )
 
-        resolver, descriptions = build_subagent_resolver(allow_list)
+        resolver, descriptions = build_subagent_resolver(allow_list, plan=plan)
     except Exception:
         return
 
@@ -3507,6 +3706,16 @@ def _rules_disabled(no_rules: bool) -> bool:
     )
 
 
+def _auto_rules_off_in_config() -> bool:
+    """True when the config file has ``[rules] auto = false``."""
+    try:
+        from ..configuration.loader import load_config
+
+        return not load_config().rules.auto
+    except Exception:
+        return False
+
+
 def _wire_subtree_context_hook(
     agent_config: Dict[str, Any],
     *,
@@ -3532,8 +3741,9 @@ def _wire_subtree_context_hook(
     system context before any tool call) and passed to the subtree hook as
     ``already_loaded`` so nested files are not duplicated.
 
-    No-op (leaving the default run unchanged) when the up-front rules are
-    disabled via ``--no-rules`` / ``PRAISON_NO_RULES``. The subtree-context
+    With ``--no-rules`` / ``PRAISON_NO_RULES`` it attaches nothing and turns
+    off core's own project rules (``rules=False``). ``[rules] auto = false``
+    does the same but keeps the ``instructions`` sources. The subtree-context
     helper is now resident in ``praisonai_code`` so it works on a standalone
     ``pip install praisonai-code`` without the optional ``praisonai_bot`` /
     ``praisonai`` packages. Honours the existing ``PRAISON_CONTEXT_BUDGET``
@@ -3542,7 +3752,12 @@ def _wire_subtree_context_hook(
     import os
 
     if _rules_disabled(no_rules):
+        # Core applies AGENTS.md/CLAUDE.md on its own unless told not to.
+        agent_config["rules"] = False
         return
+    auto_rules_off = _auto_rules_off_in_config()
+    if auto_rules_off:
+        agent_config["rules"] = False
 
     try:
         import importlib
@@ -3586,6 +3801,8 @@ def _wire_subtree_context_hook(
             agent_config["backstory"] = (
                 f"{existing}\n\n{block}" if existing else block
             )
+    if auto_rules_off:
+        return  # only the sources named above apply
 
     try:
         budget = int(os.environ.get("PRAISON_CONTEXT_BUDGET", "0") or "0")
@@ -3637,8 +3854,11 @@ def _run_custom_agent(
     instructions: Optional[List[str]] = None,
     *,
     create_session: bool = False,
+    config_permissions: Optional[dict] = None,
 ):
     """Run a custom agent definition."""
+    import sys
+
     output = get_output_controller()
     
     try:
@@ -3691,7 +3911,8 @@ def _run_custom_agent(
         # hand a sub-task to a user-defined .praisonai/agents/*.md agent, which
         # runs under its own model/tools/permissions. An explicit --subagents
         # allow-list wins; otherwise agents marked `mode: subagent` are used.
-        _wire_subagent_delegation(agent_config, subagents)
+        _wire_subagent_delegation(
+            agent_config, subagents, plan=str(approval).strip().lower() == "plan")
         
         # Map verbosity onto the consolidated ``output=`` preset. A legacy
         # top-level ``verbose=`` kwarg is rejected by the Agent constructor,
@@ -3701,12 +3922,12 @@ def _run_custom_agent(
         if verbose and "output" not in agent_config:
             agent_config["output"] = "verbose"
         
-        # Resolve per-agent permissions (from definition) layered with
-        # invocation flags. Precedence: invocation flags > agent definition.
+        # Resolve per-agent permissions (from definition) under ``config_permissions``, the
+        # config's rules with the flags. For the same pattern: flags > config > definition.
         agent_permissions = agent_config.pop("permissions", None) or {}
-        merged_permissions = dict(agent_permissions)
-        if invocation_permissions:
-            merged_permissions.update(invocation_permissions)
+        merged_permissions = {**agent_permissions, **(config_permissions or invocation_permissions or {})}
+        # Calls that the config's rules leave open are asked about as in a run without rules.
+        config_only = approval is None and not (agent_permissions or invocation_permissions)
         
         if merged_permissions:
             from praisonai_code.cli.features._approval_bridge import resolve_approval_config
@@ -3723,10 +3944,14 @@ def _run_custom_agent(
             agent_config["approval"] = resolve_approval_config(
                 approval or "console",
                 all_tools=approve_all_tools,
-                timeout=approval_timeout,
-                non_interactive=approval is None and not has_ask_rules,
+                timeout=approval_timeout or ("none" if config_only else None),
+                non_interactive=approval is None and not has_ask_rules and not config_only,
                 permissions_config=merged_permissions,
+                ready_answers_only=approval is None,
+                implied_by_rules=config_only,
             )
+            if config_only and sys.stdin and sys.stdin.isatty():
+                agent_config["approval"].backend.default_prompt = True
         elif approval:
             from praisonai_code.cli.features._approval_bridge import resolve_approval_config
             agent_config["approval"] = resolve_approval_config(
@@ -3780,6 +4005,14 @@ def _run_custom_agent(
             agent_config, no_rules=no_rules, instructions=instructions
         )
         agent = Agent(**agent_config)
+        # Hold with ``--approval none`` too, which resolves to no approval value.
+        try:
+            from praisonaiagents.permissions.manager import attach_file_permissions
+        except ImportError:  # older core: ``approval`` above carries the rules
+            pass
+        else:
+            # The user's own rules hold for the process; of the two, the stricter counts.
+            attach_file_permissions(agent, {"permissions": agent_permissions}, {})
         if session_id:
             from ..state.project_sessions import apply_cli_session_continuity
 
@@ -3797,7 +4030,7 @@ def _run_custom_agent(
         if bridge is not None:
             bridge.emit_agent_message(agent_config.get("name"))
         try:
-            result = agent.start(prompt)
+            result = _start_agent(agent, prompt)
         finally:
             detach_bridge(agent, bridge)
 
@@ -3907,11 +4140,16 @@ def _run_prompt_profiled(
     # Thread the approval backend (e.g. --plan -> PermissionMode.PLAN) into the
     # profiled agent so a read-only planning run stays read-only under
     # --profile instead of silently dropping the deny policy.
-    if approval:
-        from praisonai_code.cli.features._approval_bridge import resolve_approval_config
-        agent_config["approval"] = resolve_approval_config(
-            approval, all_tools=approve_all_tools, timeout=approval_timeout,
-        )
+    from praisonaiagents.permissions import manager as _permissions
+    from praisonai_code.cli.features._approval_bridge import resolve_run_approval
+    # Older cores hold no process-wide rules.
+    user_rules = getattr(_permissions, "get_user_permissions", dict)()
+    approval_value = resolve_run_approval(
+        approval, all_tools=approve_all_tools, timeout=approval_timeout,
+        permissions_config=user_rules,
+    )
+    if approval_value is not None:
+        agent_config["approval"] = approval_value
 
     # Apply session continuity if requested
     session_id = None
@@ -3962,7 +4200,11 @@ def _run_prompt_profiled(
     
     # Execution phase
     profiler.mark_exec_start()
-    response = agent.start(prompt)
+    try:
+        response = _start_agent(agent, prompt)
+    except InterruptedError as cut:
+        response = None  # the profile is still shown; the run fails below
+        typer.echo(str(cut), err=True)
     profiler.mark_exec_end()
     
     _record_session_usage(session_id or auto_save_name, model, None)

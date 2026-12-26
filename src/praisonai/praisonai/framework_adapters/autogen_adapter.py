@@ -535,7 +535,7 @@ class AutoGenFamilyAdapter(BaseFrameworkAdapter):
             "No runnable AutoGen variant is available. Install with:\n"
             "  pip install 'praisonai-frameworks[autogen]' for v0.2\n"
             "  pip install 'praisonai-frameworks[autogen-v4]' for v0.4\n"
-            "  pip install 'praisonai-frameworks[ag2]' for AG2"
+            "  pip install 'praisonai[ag2]' for AG2 0.x"
         )
     
     def resolve(self, *, config: Optional[Dict[str, Any]] = None) -> "BaseFrameworkAdapter":

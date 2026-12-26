@@ -17,6 +17,8 @@ export interface SavedTask {
   name: string;
   status: TeamTaskStatus;
   result?: string;
+  /** The answer fitted the schema that the task had. */
+  fitted?: boolean;
   error?: string;
   agent?: string;
   retryCount?: number;

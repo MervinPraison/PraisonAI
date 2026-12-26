@@ -82,6 +82,7 @@ def test_hierarchical_step_error_hook_receives_step_name(mock_llm):
 
   assert result["status"] == "failed"
   assert events == [("failing_step", "boom")]
+  assert result["steps"] == [{"step": "failing_step", "output": None, "status": "failed", "error": "boom"}]
 
 
 @pytest.mark.parametrize("legacy", [False, True], ids=["documented-hooks", "legacy-hooks"])

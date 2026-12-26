@@ -785,7 +785,7 @@ def format_help(
     return "\n".join(lines)
 
 
-def handle_stop_command(session_manager, user_id: str) -> str:
+def handle_stop_command(session_manager, user_id: str, chat_id: str = "") -> str:
     """Handle a /stop command to cancel an active run.
     
     This function works with both the legacy BotSessionManager approach
@@ -794,6 +794,7 @@ def handle_stop_command(session_manager, user_id: str) -> str:
     Args:
         session_manager: BotSessionManager instance or SessionRunControl
         user_id: User ID to cancel run for
+        chat_id: Chat the command came from; a run there is cancelled first
         
     Returns:
         Response message indicating success or failure
@@ -821,7 +822,9 @@ def handle_stop_command(session_manager, user_id: str) -> str:
     
     # Handle BotSessionManager (legacy approach)
     elif hasattr(session_manager, 'cancel_run'):
-        was_cancelled = session_manager.cancel_run(user_id, "user_stop_command")
+        was_cancelled = session_manager.cancel_run(
+            user_id, "user_stop_command", **({"chat_id": chat_id} if chat_id else {})
+        )
         if was_cancelled:
             return "✅ Current task cancelled. Send a new message to start fresh."
         else:

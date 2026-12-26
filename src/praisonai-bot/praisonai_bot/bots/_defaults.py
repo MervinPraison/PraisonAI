@@ -8,9 +8,23 @@ consistent behavior across all entry points.
 
 import logging
 import os
+import re
 from typing import Any, Optional, List, Dict
 
 logger = logging.getLogger(__name__)
+
+
+def mark_served_to_others() -> None:
+    """Keep the default approval for every agent of this process.
+
+    Others write to a bot, so what the operator allows in their own permission
+    rules does not answer it here. ``allow_shell`` and ``auto_approve_tools`` do.
+    """
+    try:
+        from praisonaiagents.permissions.user_rules import let_user_rules_approve
+    except ImportError:  # older core: an allow rule answers no default approval
+        return
+    let_user_rules_approve(False)
 
 
 def apply_bot_smart_defaults(agent: Any, config: Optional[Any] = None, session_key: str = "default") -> Any:
@@ -43,6 +57,7 @@ def apply_bot_smart_defaults(agent: Any, config: Optional[Any] = None, session_k
         from praisonaiagents import Agent as _Agent
     except ImportError:
         return agent
+    mark_served_to_others()
     if not isinstance(agent, _Agent):
         return agent
     
@@ -465,15 +480,71 @@ _APPROVER_ENV = {
     "discord": "DISCORD_APPROVERS",
 }
 
+# An approval chat with this form is one person's own chat, and its id is that person's user id.
+_OWN_CHAT = {"slack": r"[UW][A-Z0-9]+", "telegram": r"[1-9][0-9]*"}
 
-def _parse_shell_approvers(ch_cfg: Dict[str, Any], channel_type: str) -> List[str]:
-    env_key = _APPROVER_ENV.get(channel_type, "")
-    approvers_raw = ch_cfg.get("approval_users") or (os.environ.get(env_key, "") if env_key else "")
-    if isinstance(approvers_raw, str):
-        return [u.strip() for u in approvers_raw.split(",") if u.strip()]
-    if isinstance(approvers_raw, list):
-        return [str(u).strip() for u in approvers_raw if str(u).strip()]
+
+def _parse_shell_approvers(
+    ch_cfg: Dict[str, Any], channel_type: str, config: Optional[Any] = None, chat: str = ""
+) -> List[str]:
+    """Who may answer an approval in *chat*: the first of these that names somebody.
+
+    ``approval_users``, the platform's ``*_APPROVERS`` variable, the person whose own
+    chat *chat* is, ``owner_user_id``, ``admin_users``, ``allowed_users``. Users on the
+    blocklist and entries that are no user id are left out. Empty when nobody is left;
+    approvals are then refused.
+    """
+    from ._channel_access import (
+        _can_match, _names_nobody, _warn_unmatched, access_setting, bare_id, is_sender_blocked, split_ids,
+    )
+
+    if _names_nobody(ch_cfg.get("approval_users")):
+        logger.warning(
+            "approval_users of the %s channel is set but names nobody (is an environment "
+            "variable unset?), so the next access setting decides who may answer approvals.",
+            channel_type,
+        )
+
+    def setting(key: str) -> Any:
+        return access_setting(config, key) or ch_cfg.get(key)
+
+    env_key = _APPROVER_ENV[channel_type]
+    own = chat if re.fullmatch(_OWN_CHAT.get(channel_type, ""), chat) else None
+    for key, value in (
+        ("approval_users", ch_cfg.get("approval_users")),
+        (env_key, os.environ.get(env_key)),
+        ("approval_channel", own),
+        ("owner_user_id", setting("owner_user_id")),
+        ("admin_users", setting("admin_users")),
+        ("allowed_users", [*split_ids(setting("allowed_users")), *split_ids(ch_cfg.get("allowlist"))]),
+    ):
+        ids = [bare_id(i, channel_type) for i in split_ids(value)]
+        ids = [i for i in ids if i and not i.startswith("${")]
+        if ids:  # a blocked approver does not hand the decision to a wider list
+            _warn_unmatched(channel_type, key, tuple(ids))
+            logger.info("Approvals on the %s channel are answered by: %s.", channel_type, key)
+            if own and own not in ids:
+                logger.warning("Approvals on the %s channel are asked in the own chat of user %s, who may "
+                               "not answer them. Add that user to %s.", channel_type, own, key)
+            return [i for i in ids if _can_match(i, channel_type, key)
+                    and not is_sender_blocked(config, i, channel_type)]
     return []
+
+
+def _refuse_approvals(agent: Any, channel_type: str) -> None:
+    """Refuse what needs an approval on a channel where nobody may answer one."""
+    from praisonaiagents.approval.backends import CallbackBackend
+    from praisonaiagents.approval.protocols import ApprovalDecision
+
+    reason = (
+        f"nobody may answer approvals on the {channel_type} channel; set approval_users "
+        f"(or {_APPROVER_ENV[channel_type]}, owner_user_id, admin_users, allowed_users) "
+        "to a user who is not on the blocklist"
+    )
+    logger.warning("Tools that need an approval are refused: %s", reason)
+    agent._approval_backend = CallbackBackend(
+        lambda *_: ApprovalDecision(approved=False, reason=reason, approver="system")
+    )
 
 
 def _coerce_shell_bool(value: Any, default: bool = False) -> bool:
@@ -575,13 +646,28 @@ def _wire_shell_approval_backend(
     channel_type: str,
     config: Optional[Any],
     ch_cfg: Dict[str, Any],
-    allowed_approvers: List[str],
 ) -> None:
     """Attach a platform or gateway approval backend when auto-approve is off."""
     approval_mode = str(ch_cfg.get("approval_mode") or "channel").strip().lower()
     token = _channel_token(config, ch_cfg)
-    approvers = allowed_approvers or None
     from ._channel_access import bare_id
+
+    webhook_url = ch_cfg.get("approval_webhook_url") or os.environ.get("APPROVAL_WEBHOOK_URL")
+    owner = bare_id(getattr(config, "owner_user_id", None), channel_type)
+    chat = ""  # where an approval is asked, on a platform that can ask in a chat
+    if channel_type in _APPROVER_ENV:
+        chat = str(ch_cfg.get("approval_channel") or {
+            "slack": owner or os.environ.get("SLACK_APPROVAL_CHANNEL"),
+            "telegram": owner or os.environ.get("TELEGRAM_CHAT_ID"),
+            "discord": ch_cfg.get("home_channel") or os.environ.get("DISCORD_APPROVAL_CHANNEL"),
+        }[channel_type] or "").strip()
+    if ch_cfg.get("approval_users") and (
+            approval_mode in ("gateway", "http") or webhook_url or not chat):
+        logger.warning(
+            "approval_users of the %s channel is not used, because its approvals are not asked "
+            "in a chat (see approval_mode, approval_webhook_url and approval_channel).",
+            channel_type or "?",
+        )
 
     if approval_mode == "gateway":
         try:
@@ -604,7 +690,6 @@ def _wire_shell_approval_backend(
         except ImportError:
             logger.warning("HTTPApproval unavailable for allow_shell")
 
-    webhook_url = ch_cfg.get("approval_webhook_url") or os.environ.get("APPROVAL_WEBHOOK_URL")
     if approval_mode == "webhook" or webhook_url:
         if not webhook_url:
             logger.warning(
@@ -620,32 +705,24 @@ def _wire_shell_approval_backend(
             except (ImportError, ValueError) as exc:
                 logger.warning("WebhookApproval unavailable for allow_shell: %s", exc)
 
-    if channel_type == "slack":
-        approval_channel = (
-            ch_cfg.get("approval_channel")
-            or bare_id(getattr(config, "owner_user_id", None), channel_type)
-            or os.environ.get("SLACK_APPROVAL_CHANNEL")
-        )
-        if approval_channel:
+    if chat:
+        approvers = _parse_shell_approvers(ch_cfg, channel_type, config, chat)
+        if not approvers:
+            return _refuse_approvals(agent, channel_type)
+        if channel_type == "slack":
             try:
                 from praisonai_bot.bots import SlackApproval
 
                 agent._approval_backend = SlackApproval(
                     token=token,
-                    channel=str(approval_channel),
+                    channel=chat,
                     allowed_approvers=approvers,
                 )
                 return
             except ImportError:
                 logger.warning("SlackApproval unavailable for allow_shell")
 
-    elif channel_type == "telegram":
-        chat_id = (
-            ch_cfg.get("approval_channel")
-            or bare_id(getattr(config, "owner_user_id", None), channel_type)
-            or os.environ.get("TELEGRAM_CHAT_ID")
-        )
-        if chat_id:
+        elif channel_type == "telegram":
             # The channel's own adapter already polls this token, so a
             # self-polling TelegramApproval would be a second getUpdates
             # consumer (409s, swallowed user messages — Issue #6032). Use the
@@ -657,23 +734,17 @@ def _wire_shell_approval_backend(
 
             agent._approval_backend = PresentationApprovalBackend(
                 allowed_actors=approvers,
-                target=str(chat_id),
+                target=chat,
             )
             return
 
-    elif channel_type == "discord":
-        channel_id = (
-            ch_cfg.get("approval_channel")
-            or ch_cfg.get("home_channel")
-            or os.environ.get("DISCORD_APPROVAL_CHANNEL")
-        )
-        if channel_id:
+        elif channel_type == "discord":
             try:
                 from praisonai_bot.bots import DiscordApproval
 
                 agent._approval_backend = DiscordApproval(
                     token=token,
-                    channel_id=str(channel_id),
+                    channel_id=chat,
                     allowed_approvers=approvers,
                 )
                 return
@@ -812,7 +883,6 @@ def enable_shell_tools(
             channel_type=channel_type,
             config=config,
             ch_cfg=ch_cfg,
-            allowed_approvers=_parse_shell_approvers(ch_cfg, channel_type),
         )
 
     _sync_approval_registry(agent)

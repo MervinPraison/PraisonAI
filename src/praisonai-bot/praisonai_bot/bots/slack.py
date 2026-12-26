@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from praisonaiagents import Agent
     from .delivery import ChannelRef
 
-from praisonai_bot.bots._protocol_mixin import ChatCommandMixin, MessageHookMixin
+from praisonai_bot.bots._protocol_mixin import ChatAdapterMixin, ChatCommandMixin, MessageHookMixin
 from praisonaiagents.bots import (
     BotConfig,
     BotMessage,
@@ -123,7 +123,21 @@ def _slack_conversation_id(event: Dict[str, Any]) -> str:
     return f"{channel}:{thread}" if channel and thread else channel
 
 
-class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
+_SLACK_EMOJI_NAMES = {
+    "🤔": "thinking_face",
+    "⏳": "hourglass",
+    "🔧": "wrench",
+    "✅": "white_check_mark",
+    "❌": "x",
+}
+
+
+def _slack_emoji_name(emoji: str) -> str:
+    """Slack's name for a common Unicode emoji, or *emoji* without its colons."""
+    return _SLACK_EMOJI_NAMES.get(emoji) or emoji.strip(":")
+
+
+class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
     """Slack bot runtime for PraisonAI agents.
     
     Connects an agent to Slack, handling messages, slash commands,
@@ -385,6 +399,7 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             from ._media import (
                 cache_inbound_media,
                 is_safe_url,
+                read_body,
                 resolve_max_inbound_media_bytes,
             )
             from ._stt import resolve_stt_config, transcribe_media_path
@@ -409,7 +424,7 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                     if resp.status != 200:
                         logger.warning("Slack audio download failed: HTTP %s", resp.status)
                         return None
-                    data = await resp.content.read(max_bytes + 1)
+                    data = await read_body(resp.content, max_bytes)
             if len(data) > max_bytes:
                 logger.warning("Inbound Slack audio exceeds %s bytes; skipping", max_bytes)
                 return None
@@ -441,16 +456,8 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             return None
     
     @property
-    def is_running(self) -> bool:
-        return self._is_running
-    
-    @property
     def platform(self) -> str:
         return "slack"
-    
-    @property
-    def bot_user(self) -> Optional[BotUser]:
-        return self._bot_user
     
     @property
     def capabilities(self) -> Dict[str, Any]:
@@ -634,7 +641,9 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 return
             elif text == "/stop":
                 user_id = event.get("user", "unknown")
-                response = handle_stop_command(self._session, user_id)
+                response = handle_stop_command(
+                    self._session, user_id, str(event.get("channel", ""))
+                )
                 await say(text=response, thread_ts=event.get("ts"))
                 return
             elif text.split(maxsplit=1)[:1] == ["/model"]:
@@ -688,6 +697,7 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 return
             elif text == "/retry":
                 user_id = event.get("user", "unknown")
+                await self.route_turn(bot_message)
                 last_user_msg = get_last_user_message(self._session, user_id)
                 if not last_user_msg:
                     await say(
@@ -1108,14 +1118,6 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         self._debouncer.cancel_all()
         logger.info("Slack bot stopped")
     
-    def set_agent(self, agent: "Agent") -> None:
-        """Set the agent that handles messages."""
-        self._agent = agent
-    
-    def get_agent(self) -> Optional["Agent"]:
-        """Get the current agent."""
-        return self._agent
-    
     async def send_message(
         self,
         channel_id: str,
@@ -1364,18 +1366,6 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             logger.error(f"Delete message error: {e}")
             return False
     
-    def on_message(self, handler: Callable[[BotMessage], Any]) -> Callable:
-        """Register a message handler."""
-        self._message_handlers.append(handler)
-        return handler
-    
-    def on_command(self, command: str) -> Callable:
-        """Decorator to register a command handler."""
-        def decorator(func: Callable) -> Callable:
-            self._command_handlers[command] = func
-            return func
-        return decorator
-    
     async def send_typing(self, channel_id: str) -> None:
         """Send typing indicator (not supported in Slack API)."""
         pass
@@ -1386,26 +1376,10 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             return False
         
         try:
-            # Map common Unicode emojis to Slack names
-            emoji_mapping = {
-                "🤔": "thinking_face",
-                "⏳": "hourglass",
-                "🔧": "wrench",
-                "✅": "white_check_mark",
-                "❌": "x",
-            }
-            
-            # If it's a Unicode emoji, try to map it
-            if emoji in emoji_mapping:
-                emoji_name = emoji_mapping[emoji]
-            else:
-                # Otherwise strip colons if present (for :emoji_name: format)
-                emoji_name = emoji.strip(':')
-            
             await self._client.reactions_add(
                 channel=channel_id,
                 timestamp=message_id,
-                name=emoji_name,
+                name=_slack_emoji_name(emoji),
             )
             return True
         except Exception as e:
@@ -1418,26 +1392,10 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             return False
         
         try:
-            # Map common Unicode emojis to Slack names
-            emoji_mapping = {
-                "🤔": "thinking_face",
-                "⏳": "hourglass",
-                "🔧": "wrench",
-                "✅": "white_check_mark",
-                "❌": "x",
-            }
-            
-            # If it's a Unicode emoji, try to map it
-            if emoji in emoji_mapping:
-                emoji_name = emoji_mapping[emoji]
-            else:
-                # Otherwise strip colons if present (for :emoji_name: format)
-                emoji_name = emoji.strip(':')
-            
             await self._client.reactions_remove(
                 channel=channel_id,
                 timestamp=message_id,
-                name=emoji_name,
+                name=_slack_emoji_name(emoji),
             )
             return True
         except Exception as e:

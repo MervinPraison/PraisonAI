@@ -99,6 +99,7 @@ class _EditorApproval:
     """
 
     reuse_answers = False  # "Allow" is for one call, so the registry asks each time
+    attached_by_default = True  # an ``allow`` rule of the user answers it
 
     def __init__(self, server: "ACPServer", loop: asyncio.AbstractEventLoop):
         self._server = server
@@ -183,12 +184,13 @@ class ACPServer:
         self._sessions: Dict[str, ACPSession] = {}
         self._client = None  # ACP client connection
         self._turns: Dict[str, _Turn] = {}  # running prompt per session
-        self._agents_by_workspace: Dict[str, Any] = {}
+        self._agents_by_session: Dict[str, Any] = {}
+        self._tools_by_workspace: Dict[str, List[Any]] = {}
         
         _setup_stderr_logging(self.config.debug)
     
     def _get_agent(self, workspace: Optional[Path] = None):
-        """Lazy load or create agent."""
+        """The agent or team given to the server, else a new default agent."""
         if self._agent is not None:
             return self._agent
         
@@ -196,18 +198,17 @@ class ACPServer:
             return self._agents
         
         workspace = Path(workspace or self.config.workspace).resolve()
-        cache_key = str(workspace)
-        if cache_key in self._agents_by_workspace:
-            return self._agents_by_workspace[cache_key]
 
         # Create a workspace-scoped default agent.
         try:
             from praisonaiagents import Agent
             from praisonaiagents.llm.model_providers import DEFAULT_MODEL
-            tools = self._filter_workspace_tools(
-                self._load_workspace_tools(workspace)
-            )
-            agent = Agent(
+            tools = self._tools_by_workspace.get(str(workspace))
+            if tools is None:
+                tools = self._tools_by_workspace[str(workspace)] = self._filter_workspace_tools(
+                    self._load_workspace_tools(workspace)
+                )
+            return Agent(
                 name="PraisonAI",
                 instructions=_build_agent_instructions(self.config),
                 model=self.config.model or DEFAULT_MODEL,
@@ -215,11 +216,23 @@ class ACPServer:
                 output="minimal",
                 approval=True if self.config.approval_mode == "auto" else False,
             )
-            self._agents_by_workspace[cache_key] = agent
-            return agent
         except ImportError:
             logger.error("praisonaiagents not installed")
             raise RuntimeError("praisonaiagents package required")
+
+    def _get_session_agent(self, session: ACPSession):
+        """The session's own agent, which knows this conversation and no other."""
+        if self._agent is not None or self._agents is not None:
+            return self._get_agent()
+        agent = self._agents_by_session.get(session.session_id)
+        if agent is None:
+            agent = self._get_agent(session.workspace)
+            # A session saved before ``history`` existed has only the texts.
+            agent.chat_history = list(session.history) or [
+                {"role": m["role"], "content": m["content"]} for m in session.messages
+            ]
+            self._agents_by_session[session.session_id] = agent
+        return agent
 
     def _load_workspace_tools(self, workspace: Path) -> List[Any]:
         """Load the canonical coding tools bound to an ACP session workspace."""
@@ -396,6 +409,7 @@ class ACPServer:
         session.update_activity()
         
         self._sessions[session_id] = session
+        self._agents_by_session.pop(session_id, None)  # rebuilt from the loaded history
         
         # Replay conversation history
         await self._replay_session_history(session)
@@ -480,13 +494,13 @@ class ACPServer:
         
         # Extract text from prompt blocks
         user_message = self._extract_prompt_text(prompt)
-        session.add_message("user", user_message)
         turn = self._turns[session_id] = _Turn(session_id)
         _current_turn.set(turn)
         
         try:
             # Get agent response
-            agent = self._get_agent(session.workspace)
+            agent = self._get_session_agent(session)
+            session.add_message("user", user_message)
             
             # Send thinking update
             await self._send_update(session_id, "agent_thought_chunk", "Processing your request...")
@@ -506,6 +520,8 @@ class ACPServer:
             
             # Save session
             session.add_message("assistant", response)
+            if session_id in self._agents_by_session:
+                session.history = list(agent.chat_history)  # with the tool calls and results
             self._session_store.save(session)
             
             return {"stopReason": "end_turn"}
@@ -546,6 +562,7 @@ class ACPServer:
             agent_id=original.agent_id,
         )
         forked.messages = original.messages.copy()
+        forked.history = original.history.copy()
         
         self._sessions[forked.session_id] = forked
         self._session_store.save(forked)

@@ -51,7 +51,7 @@ def _warn_without_chroma(console, knowledge_config: dict) -> None:
     missing = [name for name in ("chromadb", "markitdown") if find_spec(name) is None]
     if missing:
         console.print(f"[yellow]Warning:[/yellow] Chroma needs {' and '.join(missing)}. Until installed, "
-                      "a keyword store (./knowledge.db) is used, which Chroma does not read later.")
+                      "a keyword store (.praisonai/knowledge/knowledge.db) is used, which Chroma does not read later.")
         console.print("Install with: pip install 'praisonaiagents\\[knowledge]'")
 
 
@@ -82,7 +82,6 @@ def knowledge_index(
     """
     from rich.console import Console
     from rich.markup import escape
-    from rich.progress import Progress, SpinnerColumn, TextColumn
     
     console = Console()
     
@@ -90,6 +89,7 @@ def knowledge_index(
         try:
             # Lazy import to avoid startup cost
             from praisonaiagents.knowledge import Knowledge
+            from .rag import _index_sources
             
             # Every backend refuses a call without a scope
             if not any([user_id, agent_id, run_id]):
@@ -112,28 +112,8 @@ def knowledge_index(
             _warn_without_chroma(console, knowledge_config)
             knowledge = Knowledge(config=knowledge_config, verbose=verbose)
             
-            # Index sources with scope identifiers
-            with Progress(
-                SpinnerColumn(),
-                TextColumn("[progress.description]{task.description}"),
-                console=console,
-                transient=True,
-            ) as progress:
-                for source in sources:
-                    task = progress.add_task(f"Indexing {source}...", total=None)
-                    try:
-                        result = knowledge.add(
-                            source,
-                            user_id=user_id,
-                            agent_id=agent_id,
-                            run_id=run_id,
-                        )
-                        count = len(result.get("results", [])) if isinstance(result, dict) else 0
-                        console.print(f"[green]✓[/green] Indexed {source}: {count} chunks")
-                    except Exception as e:
-                        console.print(f"[red]✗[/red] Failed to index {source}: {escape(str(e))}")
-                    progress.remove_task(task)
-            
+            _index_sources(console, knowledge, sources, collection,
+                           {"user_id": user_id, "agent_id": agent_id, "run_id": run_id})
             console.print(f"\n[bold green]Indexing complete![/bold green] Collection: {collection}")
             if profile_data:
                 profile_data["command"] = "knowledge index"
@@ -144,6 +124,8 @@ def knowledge_index(
             console.print(f"[red]Error:[/red] Missing dependency: {e}")
             console.print("Install with: pip install 'praisonaiagents\\[knowledge]'")
             raise typer.Exit(1)
+        except typer.Exit:  # sources failed, and the summary is printed
+            raise
         except Exception as e:
             console.print(f"[red]Error:[/red] {escape(str(e))}")
             raise typer.Exit(1)

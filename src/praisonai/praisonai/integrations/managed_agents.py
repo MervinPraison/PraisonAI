@@ -28,6 +28,7 @@ Usage::
 """
 
 import asyncio
+import inspect
 import logging
 import os
 import threading
@@ -636,9 +637,13 @@ class AnthropicManagedAgent(ManagedBackendBase):
             or getattr(event, "needs_confirmation", None) is True
         ):
             confirm = self.on_tool_confirmation
-            approved = bool(confirm and confirm(
-                {"name": name, "input": tool_input, "tool_use_id": tool_use_id}
-            ))
+            answer = confirm and confirm({"name": name, "input": tool_input, "tool_use_id": tool_use_id})
+            if inspect.isawaitable(answer):
+                logger.warning("[managed] on_tool_confirmation must be a plain function, not async; denied %r", name)
+                if inspect.iscoroutine(answer):
+                    answer.close()
+                answer = False
+            approved = bool(answer)
             reply = {
                 "type": "user.tool_confirmation",
                 "tool_use_id": tool_use_id,

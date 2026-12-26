@@ -391,11 +391,10 @@ Provide a concise analysis that will help in creating an implementation plan.'''
         if self.verbose >= 2:
             logger.info(f"Creating plan for: {request[:100]}...")
         
-        agent = self._get_agent()
-        if agent is not None:
-            response = agent.chat(prompt)
-        elif self._completer is not None:
+        if self._completer is not None:
             response = self._completer(prompt)
+        elif (agent := self._get_agent()) is not None:
+            response = agent.chat(prompt)
         else:
             response = self._get_llm().get_response(prompt)
         

@@ -870,6 +870,9 @@ class KanbanDispatcher:
                 process = subprocess.Popen(
                     cmd,
                     env=env,
+                    # `run` adds piped input to its prompt, and an approval
+                    # question would read it: not from the gateway's stdin.
+                    stdin=subprocess.DEVNULL,
                     stdout=log_handle,
                     stderr=subprocess.STDOUT,
                     text=True,
@@ -920,13 +923,11 @@ class KanbanDispatcher:
                 "-m",
                 "praisonai_code",
                 "run",
-                "--prompt",
                 f'Task: {task.title}\n\nDetails: {task.body}',
             ]
         return [
             runner,
             "run",
-            "--prompt",
             f'Task: {task.title}\n\nDetails: {task.body}',
         ]
     

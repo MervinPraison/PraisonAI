@@ -92,3 +92,50 @@ it('keeps turns that run at the same time apart', async () => {
   await expect(Promise.all([agent.chat('two'), agent.chat('three')])).resolves.toEqual(['from main', 'from main']);
   expect((agent as any).llm).toBe('main');
 });
+
+describe('a failure that the server reports inside a stream', () => {
+  /** An answer of `events`, for `main`; every other model answers as usual. */
+  const inStream = (...events: object[]): typeof fetch => async (url, init) => (JSON.parse(String(init?.body)).model !== 'main' ? fetch(url, init)
+    : (mainAsked++, new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(''), { headers: { 'content-type': 'text/event-stream', 'retry-after-ms': '1' } })));
+  const text = (content: string) => ({ choices: [{ index: 0, delta: { content }, finish_reason: null }] });
+  const streaming = (send: typeof fetch, config: object = {}) => make({ stream: true, fetch: send, ...config });
+  let mainAsked = 0;
+  beforeEach(() => { mainAsked = 0; script({}); });
+
+  it.each([
+    { message: 'The server is overloaded', code: 503 },
+    { message: 'Slow down', code: 429 },
+    { message: 'Slow down', type: 'requests', code: 'rate_limit_exceeded' },
+    { message: 'The server had an error', type: 'server_error', code: null },
+  ])('moves on to the next model: %j', async (error) => {
+    await expect(streaming(inStream({ error })).chat('q')).resolves.toBe('from second');
+    expect([mainAsked, ...asked()]).toEqual([1, 'second']);
+  });
+
+  it('is tried again first when `retry` is set', async () => {
+    const retry = { maxRetries: 2, baseDelay: 0.001, maxDelay: 0.01 };
+    await expect(streaming(inStream({ error: { message: 'busy', code: 503 } }), { retry }).chat('q')).resolves.toBe('from second');
+    expect(mainAsked).toBe(3);
+  });
+
+  it('is thrown once text was shown, and when another try would not help', async () => {
+    const shown: string[] = [];
+    const agent = streaming(inStream(text('Hel'), text('lo'), { error: { message: 'The server is overloaded', code: 503 } }), { retry: { maxRetries: 2, baseDelay: 0.001 } });
+    await expect((async () => { for await (const piece of agent.stream('q')) shown.push(piece); })()).rejects.toMatchObject({ status: 503, partialText: 'Hello' });
+    expect(shown).toEqual(['Hel', 'lo']);
+    await expect(streaming(inStream({ error: { message: 'No credit', code: 'insufficient_quota', type: 'insufficient_quota' } })).chat('q')).rejects.toMatchObject({ errorCategory: 'billing' });
+    await expect(streaming(inStream({ error: { message: 'Bad field', code: 400 } })).chat('q')).rejects.toThrow('Bad field');
+    expect([mainAsked, ...asked()]).toEqual([3]);
+  });
+
+  it('moves on in the Responses API too, when the model has only begun to think', async () => {
+    const thinking = { type: 'response.output_item.added', output_index: 0, item: { type: 'reasoning', id: 'r' } };
+    const failed = { type: 'response.failed', response: { error: { code: 'server_error', message: 'busy' } } };
+    await expect(make({ stream: true, fetch: inStream(thinking, failed) }, { api: 'responses' }).chat('q')).resolves.toBe('from second');
+  });
+});
+
+it('says what to do about a whole answer to a request for a stream', async () => {
+  const whole = async () => new Response(JSON.stringify({ choices: [{ message: { content: 'hi' }, finish_reason: 'stop' }] }), { headers: { 'content-type': 'application/json' } });
+  await expect(make({ stream: true, fetch: whole }).chat('q')).rejects.toThrow('Set stream: false');
+});

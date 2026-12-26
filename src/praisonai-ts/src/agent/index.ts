@@ -14,7 +14,7 @@ export { Agent } from './simple';
 // whole team subsystem on the webview graph that takes `Agent` from there;
 // see the note at the bottom of ./simple.
 export { AgentTeam, PraisonAIAgents, Agents } from './team';
-export type { SimpleAgentConfig, AgentTeamConfig, PraisonAIAgentsConfig, AgentEvent, AgentStreamOptions, StopReason, AgentMessage } from './simple';
+export type { AgentOptions, RunOptions, SimpleAgentConfig, AgentTeamConfig, PraisonAIAgentsConfig, AgentEvent, AgentStreamOptions, StopReason, AgentMessage } from './simple';
 // Python-parity surfaces (see src/praisonai-ts/SIGNATURE_PARITY.md)
 export type {
   AgentChatOptions, AgentChatCallOptions, AgentExecuteTask, AgentTaskLike,

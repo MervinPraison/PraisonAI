@@ -521,26 +521,7 @@ class SqliteTranscriptStore(DefaultSessionStore):
     def list_sessions(self, limit: int = 50) -> List[Dict[str, Any]]:
         sessions = []
         for data in self._all_rows():
-            meta = data.get("metadata") or {}
-            sid = data.get("session_id", "")
-            sessions.append({
-                "session_id": sid,
-                "id": sid,
-                "agent_name": data.get("agent_name"),
-                "title": meta.get("title"),
-                "agent_id": data.get("agent_id") or meta.get("agent_id"),
-                "source": data.get("source") or meta.get("source"),
-                "parent_id": data.get("parent_id") or meta.get("parent_id"),
-                "parent_session_id": data.get("parent_session_id") or meta.get("parent_session_id"),
-                "agent_key": data.get("agent_key") or meta.get("agent_key"),
-                "created_at": data.get("created_at"),
-                "updated_at": data.get("updated_at"),
-                "message_count": len(data.get("messages", [])),
-                "model": data.get("model") or data.get("llm") or meta.get("model"),
-                "total_tokens": data.get("total_tokens") or data.get("token_count") or meta.get("total_tokens"),
-                "cost": data.get("cost") or meta.get("cost"),
-                "tool_stats": meta.get("tool_stats"),
-            })
+            sessions.append(self._session_row(data, ""))
             if len(sessions) >= limit:
                 break
         return sessions

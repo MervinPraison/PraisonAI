@@ -43,6 +43,16 @@ describe('learn over a real model connection', () => {
     expect(prompts[1]).toContain(LEARNED);
   });
 
+  it('a store that could not be opened is tried again by the next turn', async () => {
+    const folder = path.join(home, 'notes');
+    fs.writeFileSync(folder, 'a file where the folder has to be');
+    const learner = agent({ mode: 'agentic', storePath: path.join(folder, 'learn.json') });
+    const failed = await Promise.allSettled([learner.chat('one'), learner.chat('two')]);
+    expect(failed.map(({ status }) => status)).toEqual(['rejected', 'rejected']);
+    fs.rmSync(folder);
+    await expect(learner.chat('three')).resolves.toBe('Fine.');
+  });
+
   it('says once that an object without a mode learns nothing, and that proposeSkills does nothing', () => {
     const warn = jest.spyOn(Logger, 'warn').mockResolvedValue(undefined as never);
     try {

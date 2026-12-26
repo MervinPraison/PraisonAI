@@ -4,7 +4,6 @@
  * Loaded by an autonomous run that has such checks only. Node's modules are
  * imported on use: the Agent has to load in a web view as well.
  */
-import { nodeBuiltin } from '../../utils/node-builtin';
 import { splitCommand } from '../../utils/split-command';
 import type { VerificationHook, VerificationResult } from './autonomy';
 

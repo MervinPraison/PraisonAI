@@ -138,8 +138,9 @@ def test_interrupt_ends_the_children(child, monkeypatch, command_ended):
 _PROGRAM = """
 import sys, threading
 from praisonaiagents import _process
-kind, command, ready = sys.argv[1:]
+kind, command, ready, last_ready = sys.argv[1:]
 _process._GUARD = _process._GUARD.replace("wait $!", f"echo > '{ready}'; wait $!")
+_process._LAST_GUARD = f"echo > '{last_ready}'; {_process._LAST_GUARD}"
 
 def hook():
     from praisonaiagents.hooks import BeforeToolInput, HookEvent, HookRegistry, HookRunner
@@ -157,29 +158,34 @@ worker.join()
 """
 
 
-@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGHUP, signal.SIGTERM, signal.SIGKILL])
+@pytest.mark.parametrize("signum,whole_group", [
+    (signal.SIGINT, True), (signal.SIGHUP, True), (signal.SIGTERM, True), (signal.SIGKILL, False), (signal.SIGKILL, True)])
 @pytest.mark.parametrize("kind", ["hook", "script"])
-def test_the_command_ends_with_the_program(kind, signum, child, tmp_path):
+def test_the_command_ends_with_the_program(kind, signum, whole_group, child, tmp_path):
     """Ctrl-C, a closed terminal and a killed program, while a thread waits for a command."""
-    (tmp_path / "guard").mkdir()
-    guard = Child(tmp_path / "guard")
+    guards = []
+    for name in ("guard", "last_guard"):
+        (tmp_path / name).mkdir()
+        guards.append(Child(tmp_path / name))
     program = subprocess.Popen(
-        [sys.executable, "-c", _PROGRAM, kind, child.command(), str(guard.path)],
+        [sys.executable, "-c", _PROGRAM, kind, child.command(), *(str(g.path) for g in guards)],
         env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path), "PRAISONAI_HOME": str(tmp_path)},
         stdout=subprocess.DEVNULL, start_new_session=True)
     try:
         child.wait_until_up()
-        assert select.select([guard.fd], [], [], 60)[0], "nothing watches the command"
-        if signum == signal.SIGKILL:
-            program.kill()
+        for guard in guards:
+            assert select.select([guard.fd], [], [], 60)[0], "nothing watches the command"
+        if whole_group:
+            os.killpg(program.pid, signum)  # as the terminal does, or a parent at its time limit
         else:
-            os.killpg(program.pid, signum)  # as the terminal does
+            program.send_signal(signum)
         assert child.is_gone()
         program.wait(30)
     finally:
         program.kill()
         program.wait()
-        os.close(guard.fd)
+        for guard in guards:
+            os.close(guard.fd)
 
 
 def test_an_id_that_was_given_out_again_is_not_signalled(monkeypatch):

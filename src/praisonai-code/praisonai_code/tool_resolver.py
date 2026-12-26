@@ -323,6 +323,8 @@ class ToolResolver:
         self._local_tools_cache: Mapping[str, Callable] = MappingProxyType({})
         self._local_tools_loaded: bool = False
         self._praisonai_tools_available: Optional[bool] = None
+        # Tools that exist but could not be loaded -> why, for describe_unresolved()
+        self._load_errors: Dict[str, str] = {}
         self._local_tools_lock = threading.Lock()
         # Cache for the tools/ directory class scan so a long-running multi-agent
         # process does not re-glob the directory and re-import every module on
@@ -515,14 +517,17 @@ class ToolResolver:
         # Genuinely not present
         return _ResolveResult(None)
     
-    def _resolve_from_praisonai_tools(self, name: str) -> Optional[Callable]:
+    def _resolve_from_praisonai_tools(
+        self, name: str
+    ) -> Union[Optional[Callable], _ResolveResult]:
         """Resolve tool from praisonai-tools package (external).
-        
+
         Args:
             name: Tool name to resolve
-            
+
         Returns:
-            Callable if found, None otherwise
+            Callable if found, None otherwise. A tool that exists but lacks an
+            optional package gives an uncached ``_ResolveResult(None)``.
         """
         # Cache availability check
         if self._praisonai_tools_available is None:
@@ -534,17 +539,26 @@ class ToolResolver:
         
         try:
             import praisonai_tools
-            
+        except ImportError:
+            self._praisonai_tools_available = False
+            return None
+        except Exception as e:  # a broken install must not hide the "not found" message
+            logger.debug(f"Error importing praisonai-tools: {e}")
+            return None
+
+        try:
             # Try to get the tool via __getattr__ (lazy loading)
             tool = getattr(praisonai_tools, name, None)
             if tool is not None:
                 logger.debug(f"Resolved '{name}' from praisonai-tools")
                 return tool
-                
-        except ImportError:
-            self._praisonai_tools_available = False
-        except AttributeError:
-            pass
+        except ImportError as e:
+            # This one tool lacks an optional package. The other tools still load,
+            # and this one does as soon as the package is installed.
+            logger.debug(f"Tool '{name}' of praisonai-tools cannot be loaded: {e}")
+            with self._resolve_cache_lock:
+                self._load_errors[name] = str(e)
+            return _ResolveResult(None, cacheable=False)
         except Exception as e:
             logger.debug(f"Error resolving '{name}' from praisonai-tools: {e}")
         
@@ -634,8 +648,10 @@ class ToolResolver:
             self._resolve_cache_epoch += 1
             if name is None:
                 self._resolve_cache.clear()
+                self._load_errors.clear()
                 logger.debug("Cleared entire tool resolution cache")
             else:
+                self._load_errors.pop(name, None)
                 if name in self._resolve_cache:
                     del self._resolve_cache[name]
                     logger.debug(f"Invalidated cached resolution for '{name}'")
@@ -732,12 +748,16 @@ class ToolResolver:
                     f"Tool '{name}' resolution invalidated during lookup; not caching"
                 )
             elif tool is not None:
+                self._load_errors.pop(name, None)
                 if cacheable:
                     self._resolve_cache[name] = tool
             elif allow_none_cache:
+                self._load_errors.pop(name, None)
                 if not _quiet_lookup.get():
                     logger.warning("Tool %r not found in any source", name)
                 self._resolve_cache[name] = None
+            elif name in self._load_errors and not _quiet_lookup.get():
+                logger.warning("Tool %r cannot be loaded: %s", name, self._load_errors[name])
             else:
                 logger.debug(f"Tool '{name}' failed transiently; not caching None")
 
@@ -745,6 +765,26 @@ class ToolResolver:
             return tool()
         return tool
     
+    @staticmethod
+    def _name_variations(name: str) -> tuple[str, ...]:
+        variations = (
+            name,
+            name.lower(),
+            name.replace("-", "_"),
+            name.replace("_", "-"),
+            f"{name}_tool",
+            f"{name}Tool",
+        )
+        return tuple(dict.fromkeys(variations))
+
+    def _load_error_for(self, name: str) -> Optional[str]:
+        with self._resolve_cache_lock:
+            for variation in self._name_variations(name.strip()):
+                error = self._load_errors.get(variation)
+                if error is not None:
+                    return error
+        return None
+
     def _resolve_with_name_variations(self, name: str) -> Optional[Callable]:
         """Try exact and legacy spellings, leaving miss reporting to the caller."""
         name = name.strip()
@@ -754,20 +794,7 @@ class ToolResolver:
         # Probe through resolve() so custom resolvers retain their behavior.
         token = _quiet_lookup.set(True)
         try:
-            tool = self.resolve(name)
-            if tool is not None:
-                return tool
-
-            variations = (
-                name.lower(),
-                name.replace("-", "_"),
-                name.replace("_", "-"),
-                f"{name}_tool",
-                f"{name}Tool",
-            )
-            for variation in dict.fromkeys(variations):
-                if variation == name:
-                    continue
+            for variation in self._name_variations(name):
                 tool = self.resolve(variation)
                 if tool is not None:
                     return tool
@@ -990,6 +1017,10 @@ class ToolResolver:
 
         clean = (name or "").strip()
 
+        load_error = self._load_error_for(clean)
+        if load_error is not None:
+            return f"'{name}' cannot be loaded: {load_error}"
+
         try:
             available = list(self._discover_available().keys())
         except Exception:  # pragma: no cover — defensive
@@ -1035,6 +1066,7 @@ class ToolResolver:
             self._local_tools_dir_cache = {}
         with self._resolve_cache_lock:
             self._resolve_cache.clear()
+            self._load_errors.clear()
             self._resolve_cache_epoch += 1
     
     def get_local_callables(self) -> List[Callable]:
@@ -1201,7 +1233,11 @@ class ToolResolver:
             tools_dict.update(local_tools)
 
         for name in sorted(tool_names - tools_dict.keys()):
-            logger.warning("Tool %r not found", name)
+            load_error = self._load_error_for(name)
+            if load_error is not None:
+                logger.warning("Tool %r cannot be loaded: %s", name, load_error)
+            else:
+                logger.warning("Tool %r not found", name)
         return tools_dict
 
     def _yaml_local_tool_sources(self) -> List[Dict[str, Any]]:

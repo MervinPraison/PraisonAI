@@ -745,7 +745,7 @@ class MCP:
                 auth_token=auth_token,
                 options=kwargs
             )
-            self._tools = self._apply_tool_filters(list(self.websocket_client.tools))
+            self._tools = self._own_remote_tools(self.websocket_client.tools)
             self.is_sse = False
             self.is_http_stream = False
             self.is_websocket = True
@@ -764,7 +764,7 @@ class MCP:
                 # Legacy SSE URL - use SSE transport for backward compatibility
                 from .mcp_sse import SSEMCPClient
                 self.sse_client = SSEMCPClient(command_or_string, debug=debug, timeout=timeout)
-                self._tools = self._apply_tool_filters(list(self.sse_client.tools))
+                self._tools = self._own_remote_tools(self.sse_client.tools)
                 self.is_sse = True
                 self.is_http_stream = False
                 self.is_npx = False
@@ -801,7 +801,7 @@ class MCP:
                     timeout=timeout,
                     options=transport_options
                 )
-                self._tools = self._apply_tool_filters(list(self.http_stream_client.tools))
+                self._tools = self._own_remote_tools(self.http_stream_client.tools)
                 self.is_sse = False
                 self.is_http_stream = True
                 self.is_npx = False
@@ -1181,6 +1181,17 @@ class MCP:
                 pass
         return tools
 
+    def _own_remote_tools(self, tools: Iterable[Any]) -> List[Any]:
+        """The permitted tools of a remote client.
+
+        Each tool keeps this object alive. Without that the connection closes as
+        soon as a caller keeps only the tools, as in ``tools=[*MCP(url)]``.
+        """
+        tools = list(tools)
+        for tool in tools:
+            tool._mcp = self
+        return self._apply_tool_filters(tools)
+
     def _apply_tool_filters(self, raw_tools: List[Any]) -> List[Any]:
         """
         Apply tool filtering based on allowed_tools and disabled_tools.
@@ -1385,6 +1396,14 @@ class MCP:
                     pass
 
         return self
+
+    def limited_to(self, keep: Callable[[Any], bool]) -> "MCP":
+        """This server with only the tools for which ``keep(tool)`` is true.
+
+        The result shares the connection and does not close it. Tools the
+        server adds later are not part of it.
+        """
+        return _LimitedMCP(self, keep)
 
     def get_tools(self) -> List[Callable]:
         """
@@ -1711,3 +1730,30 @@ class MCP:
             self._shutdown(from_finalizer=True)
         except Exception:
             pass  # Best effort cleanup in __del__
+
+
+class _LimitedMCP(MCP):
+    """Some of the tools of an MCP server, see :meth:`MCP.limited_to`."""
+
+    # Made for one turn, so a schema cache must not keep it by its id.
+    _schema_override = staticmethod(lambda schema: schema)
+
+    def __init__(self, server: MCP, keep: Callable[[Any], bool]):
+        self._tools = [tool for tool in server if keep(tool)]
+        self._own_names = {getattr(t, "__original_name__", getattr(t, "__name__", None)) for t in self._tools}
+        self._limited_from = server
+
+    def __getattr__(self, name):
+        if "_limited_from" not in self.__dict__:
+            raise AttributeError(name)
+        return getattr(self._limited_from, name)
+
+    def _tool_permitted(self, name: str) -> bool:
+        # ``super()``: filters applied to this view itself.
+        return name in self._own_names and super()._tool_permitted(name) and self._limited_from._tool_permitted(name)
+
+    def _live_stdio_runner(self, fallback=None):
+        return self._limited_from._live_stdio_runner(fallback)
+
+    def _shutdown(self, *, from_finalizer: bool) -> None:
+        """The connection belongs to the server itself."""

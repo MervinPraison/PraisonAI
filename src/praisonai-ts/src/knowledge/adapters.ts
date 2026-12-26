@@ -14,7 +14,7 @@ import { ChromaVectorStore } from '../integrations/vector/chroma';
 import { PineconeVectorStore } from '../integrations/vector/pinecone';
 import { QdrantVectorStore } from '../integrations/vector/qdrant';
 import { WeaviateVectorStore } from '../integrations/vector/weaviate';
-import type { SqliteConnection } from '../db/sqlite-adapter';
+import type { SqliteConnection } from '../db/sqlite-driver';
 import { AdapterCreationError, AdapterRegistry, type AdapterClass, type AdapterFactory } from '../utils/adapter-registry';
 import { embedOnce } from '../memory/memory';
 import { newDocuments } from './new-documents';
@@ -233,7 +233,7 @@ export class SqliteKnowledgeAdapter extends DocumentAdapter {
 
   private open(): Promise<SqliteConnection> {
     this.db ??= (async () => {
-      const { openWithAnyDriver } = await import('../db/sqlite-adapter');
+      const { openWithAnyDriver } = await import('../db/sqlite-driver');
       if (this.dbPath !== ':memory:') fs.mkdirSync(path.dirname(path.resolve(this.dbPath)), { recursive: true });
       const { connection } = await openWithAnyDriver(this.dbPath);
       connection.exec(
@@ -362,52 +362,58 @@ function address(settings: Record<string, any>, port: number, ...names: string[]
 
 const env = (name: string): string | undefined => process.env[name] || undefined;
 
-const registry = new AdapterRegistry<KnowledgeAdapter>('Knowledge');
-const builtIn = (name: string, factory: (kwargs: KnowledgeAdapterKwargs) => KnowledgeAdapter) =>
-  registry.registerFactory(name, factory as AdapterFactory<KnowledgeAdapter>);
+/** Built in one call: a bundler can then leave the vector stores out of an app that uses no knowledge. */
+function builtInAdapters(): AdapterRegistry<KnowledgeAdapter> {
+  const registry = new AdapterRegistry<KnowledgeAdapter>('Knowledge');
+  const builtIn = (name: string, factory: (kwargs: KnowledgeAdapterKwargs) => KnowledgeAdapter) =>
+    registry.registerFactory(name, factory as AdapterFactory<KnowledgeAdapter>);
 
-builtIn('sqlite', ({ settings, embedder }) =>
-  new SqliteKnowledgeAdapter(setting(settings, 'db_path', 'path') ?? 'knowledge.db', embedder));
+  builtIn('sqlite', ({ settings, embedder }) =>
+    new SqliteKnowledgeAdapter(setting(settings, 'db_path', 'path') ?? 'knowledge.db', embedder));
 
-builtIn('chroma', (kwargs) => {
-  const { settings, config, embedder } = kwargs;
-  const folder = setting(settings, 'path');
-  const url = address(settings, 8000, 'url') ?? (/^https?:/.test(folder ?? '') ? folder : undefined);
-  if (url) {
-    const store = new ChromaVectorStore({
-      path: url, apiKey: setting(settings, 'api_key'), tenant: setting(settings, 'tenant'), database: setting(settings, 'database'),
-    });
-    return vectorStoreAdapter(store, kwargs);
-  }
-  // Python opens the folder itself. Chroma has no such library for JavaScript, only a server.
-  const file = path.join(folder ?? config.vector_store.config.path, 'knowledge.db');
-  console.warn(
-    `[praisonai] Knowledge: Chroma needs its server in JavaScript, so documents are saved in ${file} instead. ` +
-    'For Chroma, run `chroma run` and set `host` and `port`; to stop this message, use the provider "sqlite".',
-  );
-  return new SqliteKnowledgeAdapter(file, embedder);
-});
+  builtIn('chroma', (kwargs) => {
+    const { settings, config, embedder } = kwargs;
+    const folder = setting(settings, 'path');
+    const url = address(settings, 8000, 'url') ?? (/^https?:/.test(folder ?? '') ? folder : undefined);
+    if (url) {
+      const store = new ChromaVectorStore({
+        path: url, apiKey: setting(settings, 'api_key'), tenant: setting(settings, 'tenant'), database: setting(settings, 'database'),
+      });
+      return vectorStoreAdapter(store, kwargs);
+    }
+    // Python opens the folder itself. Chroma has no such library for JavaScript, only a server.
+    const file = path.join(folder ?? config.vector_store.config.path, 'knowledge.db');
+    console.warn(
+      `[praisonai] Knowledge: Chroma needs its server in JavaScript, so documents are saved in ${file} instead. ` +
+      'For Chroma, run `chroma run` and set `host` and `port`; to stop this message, use the provider "sqlite".',
+    );
+    return new SqliteKnowledgeAdapter(file, embedder);
+  });
 
-builtIn('qdrant', (kwargs) => vectorStoreAdapter(new QdrantVectorStore({
-  url: address(kwargs.settings, 6333, 'url') ?? env('QDRANT_URL') ?? 'http://localhost:6333',
-  apiKey: setting(kwargs.settings, 'api_key') ?? env('QDRANT_API_KEY'),
-}), kwargs));
+  builtIn('qdrant', (kwargs) => vectorStoreAdapter(new QdrantVectorStore({
+    url: address(kwargs.settings, 6333, 'url') ?? env('QDRANT_URL') ?? 'http://localhost:6333',
+    apiKey: setting(kwargs.settings, 'api_key') ?? env('QDRANT_API_KEY'),
+  }), kwargs));
 
-builtIn('pinecone', (kwargs) => {
-  const { settings } = kwargs;
-  const apiKey = setting(settings, 'api_key') ?? env('PINECONE_API_KEY');
-  if (!apiKey) throw new Error('Pinecone needs a key: set PINECONE_API_KEY, or vector_store.config.api_key.');
-  const place = setting(settings, 'serverless_config') ?? settings;
-  return vectorStoreAdapter(new PineconeVectorStore({
-    apiKey, namespace: setting(settings, 'namespace'), cloud: place.cloud, region: place.region,
-    host: setting(settings, 'host'), controllerUrl: setting(settings, 'controller_url'),
-  }), kwargs);
-});
+  builtIn('pinecone', (kwargs) => {
+    const { settings } = kwargs;
+    const apiKey = setting(settings, 'api_key') ?? env('PINECONE_API_KEY');
+    if (!apiKey) throw new Error('Pinecone needs a key: set PINECONE_API_KEY, or vector_store.config.api_key.');
+    const place = setting(settings, 'serverless_config') ?? settings;
+    return vectorStoreAdapter(new PineconeVectorStore({
+      apiKey, namespace: setting(settings, 'namespace'), cloud: place.cloud, region: place.region,
+      host: setting(settings, 'host'), controllerUrl: setting(settings, 'controller_url'),
+    }), kwargs);
+  });
 
-builtIn('weaviate', (kwargs) => vectorStoreAdapter(new WeaviateVectorStore({
-  host: address(kwargs.settings, 8080, 'cluster_url', 'url') ?? env('WEAVIATE_URL') ?? env('WEAVIATE_HOST') ?? 'http://localhost:8080',
-  apiKey: setting(kwargs.settings, 'api_key', 'auth_client_secret') ?? env('WEAVIATE_API_KEY'),
-}), kwargs));
+  builtIn('weaviate', (kwargs) => vectorStoreAdapter(new WeaviateVectorStore({
+    host: address(kwargs.settings, 8080, 'cluster_url', 'url') ?? env('WEAVIATE_URL') ?? env('WEAVIATE_HOST') ?? 'http://localhost:8080',
+    apiKey: setting(kwargs.settings, 'api_key', 'auth_client_secret') ?? env('WEAVIATE_API_KEY'),
+  }), kwargs));
+  return registry;
+}
+
+const registry = builtInAdapters();
 
 /** Other names Python accepts. */
 const ALIASES: Record<string, string> = { chromadb: 'chroma', rag: 'chroma' };
@@ -419,7 +425,7 @@ export function registerKnowledgeAdapter(name: string, adapterClass: AdapterClas
 
 /** Add a place for documents: a function that makes it (Python `register_knowledge_factory`). */
 export function registerKnowledgeFactory(name: string, factory: (kwargs: KnowledgeAdapterKwargs) => KnowledgeAdapter): void {
-  builtIn(name, factory);
+  registry.registerFactory(name, factory as AdapterFactory<KnowledgeAdapter>);
 }
 
 /** Every registered name (Python `list_knowledge_adapters`). */

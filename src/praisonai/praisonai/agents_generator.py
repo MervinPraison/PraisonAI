@@ -978,7 +978,7 @@ class AgentsGenerator:
         for key in agent_level_fields:
             if key not in cli_config:
                 continue
-            # Workflow validation reads the CLI value separately. Copying the
+            # _build_yaml_workflow reads the CLI value separately. Copying the
             # parser default into each agent fabricates a YAML timeout.
             if key == 'tool_timeout' and self._is_workflow_yaml(config):
                 continue
@@ -1038,32 +1038,32 @@ class AgentsGenerator:
                 agent_overrides['handoff'] = handoff_config
         
         # Handle approval configuration using unified spec
-        approval_fields = ['trust', 'approval', 'approve_all_tools', 'approval_timeout', 'approve_level']
-        if any(field in cli_config for field in approval_fields):
-            from ._approval_spec import ApprovalSpec
-            
-            # Create a mock args object for CLI parsing
-            class MockArgs:
-                def __init__(self, cli_config):
-                    for field in approval_fields:
-                        setattr(self, field, cli_config.get(field))
-                    self.guardrail = cli_config.get('guardrail')
-            
-            spec = ApprovalSpec.from_cli(MockArgs(cli_config))
-            if spec.enabled:
-                agent_overrides['approval'] = spec.to_dict()
-                if cli_config.get('permissions_config'):
-                    agent_overrides['approval']['permissions'] = dict(cli_config['permissions_config'])
-            
+        from ._approval_spec import cli_approval, permission_rules, with_file_mode
+        approval = cli_approval(cli_config)
+
         # Handle guardrail separately
         if 'guardrail' in cli_config:
             agent_overrides['guardrails'] = cli_config['guardrail']
         
-        if agent_overrides:
+        if agent_overrides or approval:
             # Apply to all agents in the config
             roles = config.get('roles', {})
             agents = config.get('agents', {})
             
+            # CLI approval replaces the file's approval settings, not its rules.
+            if approval:
+                blocks = [(agent_config, with_file_mode(approval, agent_config.get('approval')))
+                          for agent_config in (*roles.values(), *agents.values())]
+                for name, agent_config in (*roles.items(), *agents.items()):
+                    declared = agent_config.get('approval')
+                    if isinstance(declared, dict) and declared.get('permissions'):
+                        inline = permission_rules(declared['permissions'], f"{name}.approval.permissions")
+                        own = permission_rules(agent_config.get('permissions'), f"{name}.permissions")
+                        # The first rule that matches decides, so the inline ones stay first.
+                        agent_config['permissions'] = {**inline, **own, **inline}
+                for agent_config, block in blocks:
+                    agent_config['approval'] = block
+
             def merged(agent_config, field, value):
                 """A retry policy is merged by field: one flag keeps the rest of the YAML policy."""
                 own = agent_config.get(field)
@@ -1147,6 +1147,9 @@ class AgentsGenerator:
         # not rejected just because it is absent from the process default.
         from .framework_adapters.validators import assert_framework_available
         assert_framework_available(adapter.name, registry=self._adapter_registry)
+        if config.get('permissions'):  # adapters report the per-agent fields themselves
+            from .framework_adapters.base import warn_unsupported_fields
+            warn_unsupported_fields(adapter, {'role': '*', 'permissions': config['permissions']})
         
         # Validate cli_backend compatibility
         self._validate_cli_backend_compatibility(config, adapter.name, adapter=adapter)
@@ -1437,54 +1440,27 @@ class AgentsGenerator:
         return resolver
 
     # Mirror the legacy CLI's --tool-timeout argparse default so the workflow
-    # validation can tell an implicit default apart from a user request.
+    # path can tell an implicit default apart from a user request.
     _CLI_TOOL_TIMEOUT_DEFAULT = 60
 
-    def _resolve_explicit_workflow_tool_timeout(self, config):
-        """Resolve a tool_timeout the user *explicitly* requested, else ``None``.
+    def _explicit_cli_tool_timeout(self):
+        """Return the ``--tool-timeout`` the user really passed, else ``None``.
 
-        The workflow path cannot enforce per-tool timeouts, so it fails fast on
-        a requested one. But the legacy CLI always injects its --tool-timeout
-        argparse default into ``cli_config`` (see direct_prompt.py), so a plain
-        ``_resolve_effective_tool_timeout`` would flag every ordinary workflow
-        run. Here a per-agent/role YAML timeout always counts as explicit; a CLI
-        value counts when explicitly supplied, including --tool-timeout 60.
-        Older callers without the marker retain the value-based check.
-        The per-agent/role resolution is delegated to
-        ``_resolve_effective_tool_timeout`` so both paths share one source of
-        truth and its override warnings still fire.
+        The legacy CLI always puts its argparse default (60) in ``cli_config``,
+        so that value counts only when the CLI marked it as explicit. Callers
+        without the marker are judged by the value alone.
         """
-        # A per-agent/role YAML timeout is always an explicit request. Resolve it
-        # from config alone (ignoring the always-injected CLI default) via the
-        # shared effective resolver, so the tightest-value warning still fires.
-        cli_timeout = (self.cli_config or {}).get("tool_timeout")
-        cli_explicit = (
-            isinstance(cli_timeout, (int, float))
-            and not isinstance(cli_timeout, bool)
-            and (
-                self.cli_config.get("_tool_timeout_explicit")
-                or float(cli_timeout) != float(self._CLI_TOOL_TIMEOUT_DEFAULT)
-            )
-        )
-        if cli_explicit:
+        cli_config = self.cli_config or {}
+        cli_timeout = cli_config.get("tool_timeout")
+        if not isinstance(cli_timeout, (int, float)) or isinstance(cli_timeout, bool):
+            return None
+        if (
+            cli_config.get("_tool_timeout_explicit")
+            or float(cli_timeout) != float(self._CLI_TOOL_TIMEOUT_DEFAULT)
+        ):
             return float(cli_timeout)
-
-        # No user-changed CLI value: fall back to a YAML-declared timeout, if any.
-        # Temporarily mask the injected CLI default so the effective resolver
-        # reports only what the YAML declared.
-        saved_cli_config = self.cli_config
-        try:
-            if isinstance(self.cli_config, dict) and "tool_timeout" in self.cli_config:
-                self.cli_config = {
-                    k: v for k, v in self.cli_config.items() if k != "tool_timeout"
-                }
-            declared = self._resolve_effective_tool_timeout(config)
-        finally:
-            self.cli_config = saved_cli_config
-        if declared and declared > 0:
-            return float(declared)
         return None
-    
+
     def _select_framework(self, framework: str, config: Dict[str, Any]) -> Any:
         """Select and resolve the appropriate framework adapter.
         
@@ -1675,7 +1651,8 @@ class AgentsGenerator:
             # and tests can distinguish "no such file" from "no result".
             # Downgrading it to a print (returning None) made every public
             # entry point return a silent None for a missing file.
-            with open(self.agent_file, 'r') as f:
+            from praisonaiagents.utils.text_file import open_text
+            with open_text(self.agent_file) as f:
                 config = _yaml_safe_load(f)
 
         # Pass the per-run strictness so YAML normalization and the downstream
@@ -2035,31 +2012,13 @@ class AgentsGenerator:
                 "sequential/hierarchical process."
             )
 
-        # tool_timeout is enforced by _wrap_tool_with_timeout on the
-        # sequential/hierarchical path via tools_dict. The native workflow engine
-        # resolves its own tools by name, so that wrapper hook does not apply
-        # here. Fail fast rather than accepting the field and silently ignoring
-        # it, mirroring _validate_workflow_cli_capabilities which already
-        # refuses --resume/--session/--fork and --output stream-json on this
-        # path. A warn-only no-op left the same CLI+YAML surface with silently
-        # different execution semantics gated on the process: value.
-        #
-        # Only an *explicit* request is rejected: the legacy CLI always injects
-        # its --tool-timeout argparse default (60) into cli_config, so treating
-        # that implicit value as a user request would break every ordinary
-        # workflow YAML run. We therefore ignore the bare CLI default and only
-        # fail on a per-agent/role YAML tool_timeout or an explicit CLI value.
-        # The per-agent/role resolution is delegated to
-        # _resolve_effective_tool_timeout so the sequential/hierarchical and
-        # workflow paths share one source of truth.
-        explicit_timeout = self._resolve_explicit_workflow_tool_timeout(config)
-        if explicit_timeout and explicit_timeout > 0:
-            raise ValueError(
-                f"tool_timeout={explicit_timeout} is not supported for "
-                "'process: workflow' YAMLs; per-tool timeouts are only enforced "
-                "on the sequential/hierarchical path. Either remove tool_timeout "
-                "or convert to a sequential/hierarchical process."
-            )
+        # The parser gives each agent its own YAML tool_timeout. As on the
+        # sequential path, an explicit --tool-timeout wins over the YAML value.
+        cli_timeout = self._explicit_cli_tool_timeout()
+        if cli_timeout is not None:
+            for details in workflow_entities.values():
+                if isinstance(details, dict):
+                    details['tool_timeout'] = cli_timeout
 
         # Pass model from config_list to workflow as default_llm
         if self.config_list and self.config_list[0].get('model'):
@@ -2072,10 +2031,12 @@ class AgentsGenerator:
         # Convert config back to YAML string for parser
         # Note: YAMLWorkflowParser handles 'roles' to 'agents' conversion internally
         import yaml as yaml_module
-        yaml_content = yaml_module.dump(config, default_flow_style=False)
+        yaml_content = yaml_module.dump(config, default_flow_style=False, sort_keys=False)
 
         parser = YAMLWorkflowParser()
         workflow = parser.parse_string(yaml_content)
+        from ._approval_spec import apply_workflow_approvals, cli_approval
+        apply_workflow_approvals(workflow, cli_approval(self.cli_config or {}))
 
         # ``praisonai replay rerun``: reuse recorded step outputs (no-op otherwise).
         from .replay._hook import apply_rerun_seed

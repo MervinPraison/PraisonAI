@@ -6,7 +6,8 @@ Provides commands for Anthropic Managed Agents (cloud-hosted agent backend).
 Sub-command groups:
   praisonai managed "prompt"          — run a single prompt
   praisonai managed multi             — interactive multi-turn chat
-  praisonai managed sessions ...      — list / get / resume sessions
+  praisonai managed sessions ...      — list / get / resume / delete sessions
+                                        (--db or --provider local: your own store)
   praisonai managed agents ...        — list / get / update agents
   praisonai managed envs ...          — list / get environments
   praisonai managed ids ...           — save / restore / show ID snapshots
@@ -43,6 +44,14 @@ def managed_callback(ctx: typer.Context):
     """
 
 
+def _reject_hosted_db():
+    """Exit because ``--db`` was combined with the hosted Anthropic service."""
+    typer.echo(
+        "Error: hosted sessions are kept by Anthropic. --db needs --provider local."
+    )
+    raise typer.Exit(2)
+
+
 def _build_managed(
     provider: Optional[str] = None,
     model: Optional[str] = None,
@@ -76,6 +85,8 @@ def _build_managed(
             resolved_provider = "local"
 
     if resolved_provider == "anthropic":
+        if database_url:
+            _reject_hosted_db()
         cfg_kwargs = {}
         if model:
             cfg_kwargs["model"] = model
@@ -88,7 +99,7 @@ def _build_managed(
         if not networking:
             cfg_kwargs["networking"] = {"type": "limited"}
         config = ManagedConfig(**cfg_kwargs) if cfg_kwargs else None
-        return ManagedAgent(provider="anthropic", config=config, db=db_adapter)
+        return ManagedAgent(provider="anthropic", config=config)
     else:
         from praisonai import LocalManagedConfig
         cfg_kwargs = {}
@@ -239,18 +250,147 @@ def _get_client():
     return anthropic.Anthropic(api_key=api_key)
 
 
+#: Options shared by the ``sessions`` commands.
+_SESSIONS_PROVIDER = typer.Option(None, "--provider", help="anthropic for hosted sessions; local, openai, ollama, gemini, ... for your own store (default: hosted; resume without an Anthropic key: local)")
+_SESSIONS_DB = typer.Option(None, "--db", help="Database URL of your own session store (e.g. sqlite:///data.db, postgresql://...)")
+
+#: Large enough for "all": the managed-session filter runs before ``--limit``.
+_ALL_SESSIONS = 10**9
+
+
+def _own_store(provider: Optional[str], database_url: Optional[str]):
+    """Return the user's own session store, or ``None`` for the hosted service."""
+    if database_url is not None:
+        if provider == "anthropic":
+            _reject_hosted_db()
+        from praisonai import DB
+        from praisonai.integrations.db_session_adapter import DbSessionAdapter
+
+        store = DbSessionAdapter(DB(database_url=database_url))
+        # get_metadata() hides connection errors; without this check a database
+        # that is down would be reported as "Session not found".
+        _own_rows(store, 1)
+        return store
+    if provider is None or provider == "anthropic":
+        return None
+    from praisonaiagents.session.store import get_default_session_store
+
+    return get_default_session_store()
+
+
+def _own_rows(store, limit: int) -> list:
+    """List rows of the user's own store; exit with code 1 if it is unreadable."""
+    try:
+        return store.list_sessions(limit=limit)
+    except (RuntimeError, OSError) as e:
+        typer.echo(f"Error: {e}")
+        raise typer.Exit(1)
+
+
+def _is_managed_session(metadata) -> bool:
+    """True for sessions of a managed agent; the store holds chat sessions too."""
+    return bool(
+        isinstance(metadata, dict)
+        and isinstance(metadata.get("config"), dict)
+        and metadata.get("environment_id")
+    )
+
+
+def _own_session(store, session_id: str) -> Optional[dict]:
+    """Return the metadata of a managed session, or ``None`` if there is none."""
+    metadata = None
+    if hasattr(store, "get_metadata"):
+        metadata = store.get_metadata(session_id)
+    elif store.session_exists(session_id):
+        try:
+            metadata = store.get_session(session_id).metadata
+        except OSError as e:  # the session file is locked
+            typer.echo(f"Error: {e}")
+            raise typer.Exit(1)
+    return metadata if _is_managed_session(metadata) else None
+
+
+def _require_own_session(store, session_id: str) -> dict:
+    """Like ``_own_session``, but exit with code 1 for an unknown ID.
+
+    Call this before reading the history: for an unknown ID, that would create
+    the session in a database.
+    """
+    metadata = _own_session(store, session_id)
+    if metadata is None:
+        typer.echo(f"Session not found: {session_id}")
+        raise typer.Exit(1)
+    return metadata
+
+
+def _format_updated(value) -> str:
+    """Format an epoch number (database) or an ISO string (file store)."""
+    from datetime import datetime
+
+    try:
+        if isinstance(value, (int, float)):
+            when = datetime.fromtimestamp(value)
+        else:
+            when = datetime.fromisoformat(value).astimezone()
+    except (TypeError, ValueError, OverflowError, OSError):
+        return str(value or "-")
+    return when.strftime("%Y-%m-%d %H:%M")
+
+
+def _list_own_sessions(store, agent_id: Optional[str], limit: int) -> None:
+    """Print the managed sessions in the user's own store."""
+    found = []
+    for row in _own_rows(store, _ALL_SESSIONS):
+        if len(found) >= limit:
+            break
+        session_id = row["session_id"]
+        if "metadata" in row:
+            metadata = row["metadata"] if _is_managed_session(row["metadata"]) else None
+        elif row.get("agent_id"):
+            metadata = _own_session(store, session_id)
+        else:
+            # A chat session of the file store: do not read the file again.
+            continue
+        if metadata is None:
+            continue
+        if agent_id is not None and metadata.get("agent_id") != agent_id:
+            continue
+        found.append((session_id, metadata.get("agent_id") or "", row))
+    if not found:
+        typer.echo("No sessions found.")
+        return
+    typer.echo(f"{'ID':<40} {'AGENT':<20} {'UPDATED':<17} TITLE")
+    typer.echo("-" * 85)
+    for session_id, owner, row in found:
+        typer.echo(
+            f"{session_id:<40} {owner:<20} "
+            f"{_format_updated(row.get('updated_at')):<17} {row.get('title') or ''}"
+        )
+
+
 @sessions_app.command("list")
 def sessions_list(
-    agent_id: str = typer.Argument(..., help="Agent ID (agent_01...)"),
+    agent_id: Optional[str] = typer.Argument(None, help="Only sessions of this agent ID (agent_01...)"),
     limit: int = typer.Option(10, "--limit", "-l", help="Max sessions to return"),
+    provider: Optional[str] = _SESSIONS_PROVIDER,
+    database_url: Optional[str] = _SESSIONS_DB,
 ):
-    """List sessions for a given agent ID.
+    """List sessions, optionally only those of one agent.
 
     Example:
         praisonai managed sessions list agent_01AbCdEf
+        praisonai managed sessions list --provider local
+        praisonai managed sessions list --db sqlite:///sessions.db
     """
+    store = _own_store(provider, database_url)
+    if store is not None:
+        _list_own_sessions(store, agent_id, limit)
+        return
+
     client = _get_client()
-    sessions = client.beta.sessions.list(agent_id=agent_id, limit=limit)
+    # An empty ID (an unset shell variable) must not widen the list to all agents.
+    filters = {} if agent_id is None else {"agent_id": agent_id}
+    sessions = client.beta.sessions.list(limit=limit, **filters)
     rows = getattr(sessions, "data", sessions)
     if not rows:
         typer.echo("No sessions found.")
@@ -264,12 +404,27 @@ def sessions_list(
 @sessions_app.command("get")
 def sessions_get(
     session_id: str = typer.Argument(..., help="Session ID (sesn_01...)"),
+    provider: Optional[str] = _SESSIONS_PROVIDER,
+    database_url: Optional[str] = _SESSIONS_DB,
 ):
     """Get details and usage for a session.
 
     Example:
         praisonai managed sessions get sesn_01AbCdEf
+        praisonai managed sessions get session_1a2b3c --db sqlite:///sessions.db
     """
+    store = _own_store(provider, database_url)
+    if store is not None:
+        metadata = _require_own_session(store, session_id)
+        messages = len(store.get_chat_history(session_id))
+        typer.echo(f"ID      : {session_id}")
+        typer.echo(f"Agent   : {metadata.get('agent_id') or ''}")
+        typer.echo(f"Model   : {metadata['config'].get('model') or 'default'}")
+        typer.echo(f"Messages: {messages}")
+        typer.echo(f"Input tokens : {metadata.get('total_input_tokens') or 0}")
+        typer.echo(f"Output tokens: {metadata.get('total_output_tokens') or 0}")
+        return
+
     client = _get_client()
     sess = client.beta.sessions.retrieve(session_id)
     typer.echo(f"ID      : {sess.id}")
@@ -288,12 +443,15 @@ def sessions_resume(
     stream: bool = typer.Option(True, "--stream/--no-stream", help="Stream response"),
     model: Optional[str] = typer.Option(None, "--model", "-m", help="Model (only used if agent needs re-creating)"),
     system: Optional[str] = typer.Option(None, "--system", "-s", help="System prompt override"),
+    provider: Optional[str] = _SESSIONS_PROVIDER,
+    database_url: Optional[str] = _SESSIONS_DB,
 ):
     """Resume an existing session by ID and send a prompt.
 
     Example:
         praisonai managed sessions resume sesn_01AbCdEf "Continue the task"
         praisonai managed sessions resume sesn_01AbCdEf "What did we do?" --stream
+        praisonai managed sessions resume session_1a2b3c "Go on" --db sqlite:///sessions.db
     """
     try:
         from praisonai import Agent, ManagedAgent, ManagedConfig
@@ -301,14 +459,51 @@ def sessions_resume(
         typer.echo("Error: pip install praisonai")
         raise typer.Exit(1)
 
-    cfg_kwargs = {}
-    if model:
-        cfg_kwargs["model"] = model
-    if system:
-        cfg_kwargs["system"] = system
-
-    managed = ManagedAgent(config=ManagedConfig(**cfg_kwargs) if cfg_kwargs else None)
+    store = _own_store(provider, database_url)
+    if store is not None:
+        metadata = _require_own_session(store, session_id)
+        # A config object fills in defaults, which would win over the saved
+        # values in resume_session(), so pass the saved ones on.
+        saved = metadata["config"]
+        try:
+            managed = _build_managed(
+                provider=provider or "local",
+                model=model or saved.get("model"),
+                system=system or saved.get("system"),
+                name=saved.get("name"),
+                database_url=database_url,
+            )
+        except (ImportError, ValueError) as e:  # missing sandbox package, unknown provider
+            typer.echo(f"Error: {e}")
+            raise typer.Exit(1)
+        sandbox = metadata.get("compute_provider")
+        if sandbox not in (None, "local"):
+            if provider != "local" and getattr(managed, "_compute", None) is None:
+                # Do not move the tools to this machine without being told. A
+                # model provider such as openai says nothing about the tools.
+                typer.echo(
+                    f"Error: this session ran its tools on {sandbox}. Add --provider with "
+                    "the sandbox to use, or --provider local to run them on this machine."
+                )
+                raise typer.Exit(2)
+            typer.echo(
+                f"Note: this session ran its tools on {sandbox}. They now run with "
+                f"--provider {provider}, without the files of that sandbox."
+            )
+    else:
+        cfg_kwargs = {}
+        if model:
+            cfg_kwargs["model"] = model
+        if system:
+            cfg_kwargs["system"] = system
+        managed = ManagedAgent(
+            provider=provider, config=ManagedConfig(**cfg_kwargs) if cfg_kwargs else None
+        )
     managed.resume_session(session_id)
+    if store is not None:
+        # A sandbox is known only to the process that started it. With the old
+        # ID every tool call would fail; without it a new sandbox is started.
+        managed._compute_instance_id = None
 
     agent = Agent(name="managed-agent", backend=managed)
     result = agent.start(prompt, stream=stream)
@@ -320,18 +515,36 @@ def sessions_resume(
 def sessions_delete(
     session_id: str = typer.Argument(..., help="Session ID to delete (sesn_01...)"),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt"),
+    provider: Optional[str] = _SESSIONS_PROVIDER,
+    database_url: Optional[str] = _SESSIONS_DB,
 ):
     """Delete a session.
 
     Example:
         praisonai managed sessions delete sesn_01AbCdEf
         praisonai managed sessions delete sesn_01AbCdEf --yes
+        praisonai managed sessions delete session_1a2b3c --db sqlite:///sessions.db
     """
+    store = _own_store(provider, database_url)
+    if store is not None:
+        _require_own_session(store, session_id)
+
     if not yes:
         confirm = typer.confirm(f"Are you sure you want to delete session {session_id}?")
         if not confirm:
             typer.echo("Deletion cancelled.")
             raise typer.Exit(0)
+
+    if store is not None:
+        # The database adapter reports success even if the delete failed, and
+        # hides read errors: check that the store still answers, then look.
+        deleted = store.delete_session(session_id)
+        _own_rows(store, 1)
+        if not deleted or _own_session(store, session_id) is not None:
+            typer.echo(f"Error deleting session: {session_id} is still in the store.")
+            raise typer.Exit(1)
+        typer.echo(f"Session {session_id} deleted successfully.")
+        return
 
     client = _get_client()
     try:

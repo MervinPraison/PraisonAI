@@ -53,7 +53,6 @@
     "Agent.refresh_tools",
     "Agent.remove_mcp_server",
     "Agent.remove_verification",
-    "Agent.run",
     "Agent.run_autonomous_async",
     "Agent.run_goal_async",
     "Agent.run_shell_command",

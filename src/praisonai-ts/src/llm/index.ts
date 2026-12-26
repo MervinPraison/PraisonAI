@@ -26,7 +26,8 @@ import { buildOpenAIClientOptions, resolveOpenAIApiKey } from './openaiClientOpt
 import { openaiSamplingParams, openaiTokenLimitParam } from './openai-service';
 import { refusesN } from './openai-settings';
 import { checkModelRequest } from '../model-harness/guard';
-import { spokenText, untilFinished } from './answer-outcome';
+import { cancelledOr, spokenText, untilFinished } from './answer-outcome';
+import type { LoopMessage, LoopToolCall, ModelReply, ModelRequest } from '../agent/loop/types';
 import { OpenAIFetchClient, type ChatClient, type OpenAIApi } from './openai-fetch';
 import { createChat } from './chat-request';
 import { FunctionTool, type ToolConfig, type ToolContext } from '../tools/decorator';
@@ -122,61 +123,15 @@ export interface LLMFailoverManager {
   markHealthy?(provider: string, latency?: number): void;
 }
 
-/** Python parity: `LLM.classify_error_kind`. */
-export type LLMErrorKind =
-  | 'auth_permanent'
-  | 'auth'
-  | 'billing'
-  | 'rate_limit'
-  | 'model_not_found'
-  | 'context_overflow'
-  | 'format_error'
-  | 'overloaded'
-  | 'connection_error'
-  | 'unknown';
+import { classifyLLMError, type LLMErrorKind } from './model-error';
+export { classifyLLMError };
+export type { LLMErrorKind };
 
 export interface LLMFailoverDecision {
   action: 'retry' | 'rotate_profile' | 'surface_error';
   reason: LLMErrorKind;
   backoffMs: number;
   isRetryable: boolean;
-}
-
-/** Map a provider/network error onto Python's error kinds. */
-export function classifyLLMError(error: unknown): LLMErrorKind {
-  const err = error as { status?: number; code?: string; message?: string; name?: string } | undefined;
-  const status = typeof err?.status === 'number' ? err.status : undefined;
-  const code = err?.code ?? '';
-  const msg = String(err?.message ?? error ?? '').toLowerCase();
-
-  if (
-    ['invalid api key', 'api key not found', 'invalid_api_key', 'incorrect api key', 'authentication_error',
-      'token has been revoked', 'oauth session expired', 'could not be refreshed'].some(s => msg.includes(s))
-  ) {
-    return 'auth_permanent';
-  }
-  if (status === 401 || status === 403 || ['unauthorized', 'api key', 'authentication failed'].some(s => msg.includes(s))) {
-    return 'auth';
-  }
-  if (
-    status === 402 ||
-    ['insufficient quota', 'quota exceeded', 'billing', 'payment required', 'subscription required', 'plan limit'].some(s => msg.includes(s))
-  ) {
-    return 'billing';
-  }
-  if (status === 429 || /rate.?limit|too many requests/.test(msg)) return 'rate_limit';
-  if (status === 404 || /model.*not found|does not exist|not_found_error/.test(msg)) return 'model_not_found';
-  if (/context.?length|context window|maximum context|too many tokens|prompt is too long/.test(msg)) return 'context_overflow';
-  if (status === 400 || status === 422) return 'format_error';
-  if ((status !== undefined && status >= 500) || /overloaded|service unavailable|server error/.test(msg)) return 'overloaded';
-  if (
-    err?.name === 'APIConnectionError' || err?.name === 'APIConnectionTimeoutError' ||
-    /^E(CONN|NOTFOUND|AI_AGAIN|PIPE|HOSTUNREACH|TIMEDOUT)/.test(code) ||
-    /network|fetch failed|connection|timed? ?out/.test(msg)
-  ) {
-    return 'connection_error';
-  }
-  return 'unknown';
 }
 
 // ============================================================================
@@ -403,9 +358,6 @@ export interface LLMRequestOptions {
   timeout?: number;
   headers?: Record<string, string>;
 }
-
-/** Python parity: the sentinel used when tool-call arguments cannot be parsed. */
-const TOOL_ARGUMENTS_PARSE_FAILED = Symbol('TOOL_ARGUMENTS_PARSE_FAILED');
 
 type CacheableMessage = { role: string; content?: unknown; [k: string]: unknown };
 
@@ -750,7 +702,7 @@ export class BaseLLM implements LLM {
       out.top_logprobs !== undefined;
     const lunaSampling = openaiSamplingParams(
       model,
-      typeof out.temperature === 'number' ? out.temperature : 0.7,
+      out.temperature as number | undefined,
       hasTools && this.config.api !== 'responses',
       hasExplicitSampling,
       this.config.baseURL
@@ -1028,14 +980,14 @@ export class BaseLLM implements LLM {
     }
   }
 
-  private static parseToolArguments(raw: unknown): Record<string, unknown> | typeof TOOL_ARGUMENTS_PARSE_FAILED {
+  /** The arguments of a call, or `null` when they cannot be read. */
+  private static parseToolArguments(raw: unknown): Record<string, unknown> | null {
     if (raw === undefined || raw === null || raw === '') return {};
-    if (typeof raw === 'object') return raw as Record<string, unknown>;
     try {
-      const parsed = JSON.parse(String(raw));
-      return parsed && typeof parsed === 'object' ? parsed : TOOL_ARGUMENTS_PARSE_FAILED;
+      const parsed = typeof raw === 'object' ? raw : JSON.parse(String(raw));
+      return parsed && typeof parsed === 'object' ? parsed : null;
     } catch {
-      return TOOL_ARGUMENTS_PARSE_FAILED;
+      return null;
     }
   }
 
@@ -1045,26 +997,11 @@ export class BaseLLM implements LLM {
     return typeof reasoning === 'string' && reasoning ? { reasoning_content: reasoning } : {};
   }
 
-  /**
-   * Python parity: `_finalise_on_limit`. One extra call with tools disabled
-   * and the wrap-up nudge; falls back to the last text, then to the fixed
-   * fallback message, if that call fails.
-   */
-  private async finaliseOnLimit(messages: ChatCompletionMessageParam[], lastText: string, signal?: AbortSignal): Promise<any> {
-    const wrapUp: ChatCompletionMessageParam = { role: 'user', content: STEP_LIMIT_WRAP_UP_PROMPT };
-    try {
-      const body = this.buildRequestParams([...messages, wrapUp]);
-      delete body.tools;
-      body.tool_choice = 'none';
-      const completion = await this.completion(body, signal);
-      const text = completion?.choices?.[0]?.message?.content;
-      if (typeof text === 'string' && text.trim()) return completion;
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      console.warn(`[praisonai] step-limit wrap-up call failed: ${reason}`);
-    }
-    const text = lastText.trim() || STEP_LIMIT_FALLBACK_MESSAGE;
-    return { model: this.config.model, choices: [{ message: { role: 'assistant', content: text }, finish_reason: 'stop' }] };
+  /** A tool call as the loop takes it. Some servers leave out the id, or the `function` around the name. */
+  private static toLoopCall(call: any, position: number): LoopToolCall {
+    if (call.id && call.function) return call;
+    const { name = '', arguments: args = '' } = call.function ?? call;
+    return { ...call, id: call.id ?? `call_${position}`, type: 'function', function: { name, arguments: args } };
   }
 
   /**
@@ -1074,113 +1011,127 @@ export class BaseLLM implements LLM {
    * calls or `maxIter` (config `maxIter`, default 20) model calls have
    * returned tool calls - at which point one final tools-disabled call
    * summarises what was done (`stopReason: 'max_steps'`).
+   *
+   * As Python's `LLM`, it lets a model repeat one call: only an Agent has a guard for that.
    */
   async generateWithTools(
     messages: ChatCompletionMessageParam[],
     tools: LLMTool[],
     options?: LLMToolLoopOptions
   ): Promise<LLMToolLoopResult> {
+    const { runLoop } = await import('../agent/loop/run-loop');
+    const { planToolRound, runToolRound } = await import('../agent/features/tool-round');
+    const signal = options?.signal;
     const toolObjects = tools.map(t => (t instanceof FunctionTool ? t : new FunctionTool(t)));
     const byName = new Map(toolObjects.map(t => [t.name, t]));
     const offered = toolObjects.filter(t => t.isAvailable()).map(t => t.toOpenAITool());
-    const maxIter = Math.max(1, options?.maxIter ?? this.config.maxIter ?? DEFAULT_MAX_ITER);
     const memory = this.claudeMemoryBackend();
-    const history: ChatCompletionMessageParam[] = [...messages];
+    const history = [...messages] as LoopMessage[];
     const records: LLMToolCallRecord[] = [];
     const usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
     let sawUsage = false;
-    let iteration = 0;
-    let stopReason: LLMToolLoopResult['stopReason'] = 'completed';
-    let finalCompletion: any = null;
+    let iterations = 0;
+    let completion: any;
 
-    const accumulate = (completion: any) => {
+    const ask = async ({ messages: sent, wrapUp }: ModelRequest): Promise<ModelReply> => {
+      const body = this.buildRequestParams(sent as ChatCompletionMessageParam[], wrapUp ? undefined : offered);
+      if (wrapUp) {
+        delete body.tools;
+        // Some servers refuse a tool choice without tools. Python leaves it out as well.
+        delete body.tool_choice;
+      }
+      try {
+        completion = await this.completion(body, signal);
+      } catch (error) {
+        if (!wrapUp || signal?.aborted) throw error;
+        console.warn(`[praisonai] step-limit wrap-up call failed: ${error instanceof Error ? error.message : String(error)}`);
+        completion = undefined;
+        return { text: '' };
+      }
       if (completion?.usage) {
         sawUsage = true;
         usage.promptTokens += completion.usage.prompt_tokens ?? 0;
         usage.completionTokens += completion.usage.completion_tokens ?? 0;
         usage.totalTokens += completion.usage.total_tokens ?? 0;
       }
+      const message = completion?.choices?.[0]?.message;
+      if (!message) {
+        if (!wrapUp) throw new Error('No response from LLM');
+        completion = undefined;
+        return { text: '' };
+      }
+      const calls: any[] = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+      return { text: spokenText(message), toolCalls: calls.map((call, i) => BaseLLM.toLoopCall(call, records.length + i)) };
     };
 
-    while (iteration < maxIter) {
-      if (options?.signal?.aborted) throw new Error('Tool loop aborted');
-      const completion = await this.completion(this.buildRequestParams(history, offered), options?.signal);
-      accumulate(completion);
-      const message = completion?.choices?.[0]?.message;
-      if (!message) throw new Error('No response from LLM');
-      const toolCalls: any[] = Array.isArray(message.tool_calls) ? message.tool_calls : [];
-
-      if (toolCalls.length === 0) {
-        finalCompletion = completion;
-        break;
+    const execute = async (name: string, args: Record<string, unknown>, id: string): Promise<unknown> => {
+      if (name === 'memory' && memory) {
+        return memory.execute
+          ? memory.execute(args)
+          : { error: 'claudeMemory is enabled but no backend with execute() was supplied' };
       }
+      const tool = byName.get(name);
+      return tool ? tool.execute(args, { ...options?.toolContext, signal, runId: id }) : { error: `Unknown tool '${name}'` };
+    };
 
-      history.push({
-        role: 'assistant',
-        content: message.content ?? null,
-        tool_calls: toolCalls,
-        ...BaseLLM.assistantReasoning(message),
-      });
+    const runsAlone = (name: string): boolean => {
+      const tool = byName.get(name);
+      return name === 'memory' || tool?.parallel === false || Boolean(tool?.needsApproval);
+    };
 
-      for (const call of toolCalls) {
-        const id: string = call.id ?? `call_${records.length}`;
-        const name: string = call.function?.name ?? call.name ?? '';
-        const args = BaseLLM.parseToolArguments(call.function?.arguments ?? call.arguments);
-        let content: string;
-        let result: unknown;
-
-        if (args === TOOL_ARGUMENTS_PARSE_FAILED) {
+    const runTools = async (calls: LoopToolCall[]): Promise<LoopMessage[]> => {
+      const said = completion.choices[0].message;
+      Object.assign(history[history.length - 1], { content: said.content ?? null, ...BaseLLM.assistantReasoning(said) });
+      const first = records.length;
+      const answers: LoopMessage[] = [];
+      await runToolRound(calls.length, planToolRound(calls, runsAlone), async (at) => {
+        const { id, function: { name, arguments: json } } = calls[at];
+        const args = BaseLLM.parseToolArguments(json);
+        const answer = (result: unknown) => {
+          records[first + at] = { id, name, arguments: args, result, iteration: iterations };
+          answers[at] = { role: 'tool', tool_call_id: id, content: BaseLLM.toolResultContent(result) };
+        };
+        if (!args) {
           // Never dispatch with {} - the model must re-emit the call.
-          result = { error: `Could not parse arguments for tool '${name}'; re-emit the call with valid JSON arguments.` };
-          content = BaseLLM.toolResultContent(result);
-        } else {
-          this.emit({ type: 'tool_call', toolName: name, toolCallId: id, arguments: args });
-          try {
-            if (name === 'memory' && memory) {
-              result = memory.execute
-                ? await memory.execute(args)
-                : { error: 'claudeMemory is enabled but no backend with execute() was supplied' };
-            } else {
-              const tool = byName.get(name);
-              if (!tool) {
-                result = { error: `Unknown tool '${name}'` };
-              } else {
-                result = await tool.execute(args, { ...options?.toolContext, signal: options?.signal, runId: id });
-              }
-            }
-          } catch (error) {
-            result = { error: error instanceof Error ? error.message : String(error) };
-          }
-          content = BaseLLM.toolResultContent(result);
-          this.emit({ type: 'tool_result', toolName: name, toolCallId: id, arguments: args, result });
+          answer({ error: `Could not parse arguments for tool '${name}'; re-emit the call with valid JSON arguments.` });
+          return undefined;
         }
+        this.emit({ type: 'tool_call', toolName: name, toolCallId: id, arguments: args });
+        return async () => {
+          const result = await execute(name, args, id)
+            .catch((error) => ({ error: error instanceof Error ? error.message : String(error) }));
+          answer(result);
+          this.emit({ type: 'tool_result', toolName: name, toolCallId: id, arguments: args, result });
+        };
+      }, signal);
+      iterations++;
+      return answers;
+    };
 
-        records.push({ id, name, arguments: args === TOOL_ARGUMENTS_PARSE_FAILED ? null : args, result, iteration });
-        history.push({ role: 'tool', tool_call_id: id, content });
-      }
+    const { text, atLimit } = await runLoop({
+      port: { ask },
+      messages: history,
+      tools: offered,
+      maxRounds: Math.max(1, options?.maxIter ?? this.config.maxIter ?? DEFAULT_MAX_ITER),
+      repeats: { stopped: false },
+      signal,
+      runTools,
+    }).catch((error) => { throw cancelledOr(error, signal); });
 
-      if (iteration + 1 >= maxIter) {
-        stopReason = 'max_steps';
-        finalCompletion = await this.finaliseOnLimit(history, message.content ?? '', options?.signal);
-        accumulate(finalCompletion);
-        break;
-      }
-      iteration += 1;
+    let message = completion?.choices[0].message;
+    if (atLimit && !message?.content?.trim()) {
+      message = { role: 'assistant', content: text.trim() || STEP_LIMIT_FALLBACK_MESSAGE };
+      completion = { model: this.config.model, choices: [{ message, finish_reason: 'stop' }] };
     }
-
-    const response = this.toResponse(finalCompletion);
-    const finalMessage = finalCompletion?.choices?.[0]?.message;
-    history.push({
-      role: 'assistant',
-      content: finalMessage?.content ?? '',
-      ...BaseLLM.assistantReasoning(finalMessage),
-    });
+    history[history.length - 1] = { role: 'assistant', content: message.content ?? '', ...BaseLLM.assistantReasoning(message) };
+    const stopReason = atLimit ? 'max_steps' : 'completed';
+    const response = this.toResponse(completion);
     return {
       ...response,
       ...(sawUsage ? { usage } : {}),
-      metadata: { ...response.metadata, stopReason, iterations: iteration },
-      messages: history,
-      iterations: iteration,
+      metadata: { ...response.metadata, stopReason, iterations },
+      messages: history as unknown as ChatCompletionMessageParam[],
+      iterations,
       toolCalls: records,
       stopReason,
     };

@@ -30,6 +30,8 @@ Usage:
     tools = get_interactive_tools(disable=["lsp"])
 """
 
+import functools
+import inspect
 import logging
 import os
 import sys
@@ -270,6 +272,79 @@ def _load_basic_tools() -> Dict[str, Callable]:
         logger.debug("web_crawl not available")
     
     return tools
+
+
+def _bind_basic_tools(tools: Dict[str, Callable], workspace: str) -> None:
+    """Make the file tools and the shell in *tools* work in *workspace*.
+
+    They follow the process directory, which is not the workspace under
+    ``code --workspace <dir>`` or when an editor names another project folder.
+    The search and edit tools are bound to the workspace already.
+    """
+    from pathlib import Path
+
+    # Also when both are the same folder now: a search tool of another session
+    # can change the process directory while these tools run.
+    root = os.path.realpath(workspace)
+    named = os.path.abspath(workspace)  # as the user, and so a rule, may write it
+
+    names = [name for name in ("read_file", "write_file", "list_files") if name in tools]
+    try:
+        from praisonaiagents.tools.file_tools import create_file_tools
+        from praisonaiagents.workspace import Workspace
+
+        bound = create_file_tools(Workspace(root=Path(root)))
+        for name in names:
+            tools[name] = _reporting_root(getattr(bound, name), named)
+    except Exception as e:
+        logger.warning(f"File tools disabled: workspace containment unavailable: {e}")
+        for name in names:
+            del tools[name]
+
+    if "execute_command" in tools:
+        tools["execute_command"] = _command_in(tools["execute_command"], root)
+
+
+def _reporting_root(tool: Callable, root: str) -> Callable:
+    """Wrap *tool* so that rules judge its relative paths from *root*."""
+    @functools.wraps(tool)
+    def bound(*args, **kwargs):
+        return tool(*args, **kwargs)
+
+    bound.read_root = lambda: root
+    return bound
+
+
+def _command_in(run: Callable, root: str) -> Callable:
+    """Wrap the shell tool *run* so that it starts in *root*, not in the process directory."""
+    from praisonaiagents.tools.path_safety import start_folder
+
+    # The folder a call starts in. The agent's permission check asks for it too.
+    command_folder = functools.partial(start_folder, root)
+
+    @functools.wraps(run)
+    def execute_command(*args, **kwargs):
+        from praisonaiagents.approval import get_approval_registry
+
+        def flat(bound):
+            call = dict(bound.arguments)
+            call.update(call.pop("kwargs", {}))
+            return call
+
+        bound = inspect.signature(run).bind(*args, **kwargs)
+        asked = flat(bound)
+        bound.apply_defaults()
+        call = flat(bound)
+        call["cwd"] = command_folder(call["cwd"], call.get("env"))
+        # The shell checks the approval again with the folder filled in. It is
+        # the same call, so a user who approved it is not asked a second time.
+        registry = get_approval_registry()
+        if registry.is_already_approved("execute_command", asked):
+            registry.mark_approved("execute_command", call, scope_id=registry._active_scope.get(None))
+        return run(**call)
+
+    execute_command.command_folder = command_folder
+    return execute_command
 
 
 def _load_mcp_tools(verbose: bool = False) -> Dict[str, Callable]:
@@ -581,6 +656,8 @@ def _load_search_tools(config: ToolConfig) -> Dict[str, Callable]:
     except ImportError:
         logger.debug("ast_grep_search not available")
 
+    for tool in tools.values():
+        tool.read_root = lambda: root  # read rules judge relative paths from here
     return tools
 
 
@@ -876,6 +953,7 @@ def get_interactive_tools(
     # Load basic tools (always available, no runtime needed)
     if config.enable_basic and not (disable and "basic" in disable):
         basic_tools = _load_basic_tools()
+        _bind_basic_tools(basic_tools, config.workspace)
         all_tools.update(basic_tools)
     
     # Load the human-in-the-loop clarify tool (gated on an interactive channel;

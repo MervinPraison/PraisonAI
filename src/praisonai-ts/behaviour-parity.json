@@ -71,7 +71,7 @@
       "surface": "Agent"
     },
     {
-      "file": "src/praisonai-ts/src/agent/simple.ts",
+      "file": "src/praisonai-ts/src/agent/features/attached-tools.ts",
       "option": "web.fetch",
       "surface": "Agent"
     },
@@ -81,7 +81,7 @@
       "surface": "Agent.chat"
     },
     {
-      "file": "src/praisonai-ts/src/agent/simple.ts",
+      "file": "src/praisonai-ts/src/agent/loop/prepare.ts",
       "option": "seed",
       "surface": "Agent.chat"
     },

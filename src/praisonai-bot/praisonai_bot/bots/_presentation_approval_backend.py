@@ -24,12 +24,17 @@ presentation (buttons) on the wire, and feeds button taps back in via
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any, Iterable, Optional, Set
 
 from ._presentation_approval import PresentationApprovalHandler
 
 logger = logging.getLogger(__name__)
+
+# A worker thread waits this much longer than the approval, so it gets the
+# "timed out" decision instead of an exception.
+_RESULT_GRACE_SECONDS = 5.0
 
 
 class PresentationApprovalBackend:
@@ -67,6 +72,17 @@ class PresentationApprovalBackend:
         self._channel_send_func = channel_send_func
         self._target = target
         self._timeout = timeout
+        # The loop the channel runs on: taps arrive there, and the bot's HTTP
+        # client belongs to it.
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self.bind_loop()
+
+    def bind_loop(self) -> None:
+        """Remember the running loop as the channel's loop (no-op without one)."""
+        try:
+            self._loop = asyncio.get_running_loop()
+        except RuntimeError:
+            pass
 
     @property
     def handler(self) -> PresentationApprovalHandler:
@@ -87,6 +103,7 @@ class PresentationApprovalBackend:
         drop the actor authorisation that secured the original request.
         Returns the number re-hydrated (0 with no store).
         """
+        self.bind_loop()
         return await self._handler.rehydrate(allowed_actors=self._allowed_actors)
 
     async def handle_callback(
@@ -96,6 +113,7 @@ class PresentationApprovalBackend:
         actor: Optional[str] = None,
         approver: Optional[str] = None,
         modified_args: Optional[dict] = None,
+        removed_args: Optional[list] = None,
     ) -> bool:
         """Resolve a pending approval from an inbound button tap.
 
@@ -104,10 +122,12 @@ class PresentationApprovalBackend:
         Returns ``True`` when handled, ``False`` when unknown, already resolved
         (replay), or the actor is not authorised.
         """
+        self.bind_loop()
         return await self._handler.handle_approval_command(
             approval_id,
             decision,
             modified_args=modified_args,
+            removed_args=removed_args,
             actor=actor,
             approver=approver,
         )
@@ -140,14 +160,32 @@ class PresentationApprovalBackend:
             approved=bool(result.get("approved")),
             reason=result.get("reason", ""),
             modified_args=result.get("modified_args", {}),
+            **{k: result[k] for k in ("removed_args",) if k in result},
             metadata={"approval_id": request.approval_id},
         )
 
     def request_approval_sync(self, request) -> Any:
-        """Synchronous wrapper for :meth:`request_approval`."""
+        """Synchronous :meth:`request_approval`, for a turn in a worker thread.
+
+        Runs on the channel's own loop, so the buttons are sent there and the
+        tap wakes the waiter.
+        """
         from .._async_bridge import run_sync
 
-        return run_sync(self.request_approval(request), timeout=self._timeout)
+        wait = self._timeout + _RESULT_GRACE_SECONDS
+        loop = self._loop
+        try:
+            on_loop = asyncio.get_running_loop() is loop
+        except RuntimeError:
+            on_loop = False
+        if loop is None or not loop.is_running() or on_loop:
+            return run_sync(self.request_approval(request), timeout=wait)
+        future = asyncio.run_coroutine_threadsafe(self.request_approval(request), loop)
+        try:
+            return future.result(timeout=wait)
+        except BaseException:
+            future.cancel()
+            raise
 
 
 __all__ = ["PresentationApprovalBackend"]

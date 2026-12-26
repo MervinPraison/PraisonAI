@@ -69,8 +69,9 @@ def mirror_to_session(
     Returns
     -------
     bool
-        ``True`` on success, ``False`` if anything went wrong. Errors
-        are logged at WARN level and never raised.
+        ``True`` on success, or when the save has been started on the running
+        event loop. ``False`` if anything went wrong. Errors are logged at
+        WARN level and never raised.
     """
     if not message_text:
         return False

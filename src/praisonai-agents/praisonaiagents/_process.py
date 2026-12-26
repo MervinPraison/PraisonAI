@@ -33,6 +33,9 @@ exec 3<&0
 (read -r _ <&3) & wait $! && exit
 end "$1"
 """
+# SIGKILL to this program's whole group ends that shell too. This one is in a
+# session of its own, and leaves the other a second to do it more gently.
+_LAST_GUARD = 'read -r _ || { sleep 1; kill -s KILL -- "-$1"; }'
 
 
 @contextlib.contextmanager
@@ -46,12 +49,13 @@ def ends_with_program(process):
     if os.name == "nt":
         yield
         return
-    guard = None
+    guards = []
     try:
         try:
-            guard = subprocess.Popen(
-                ["/bin/sh", "-c", _GUARD, "sh", str(process.pid)], cwd="/", bufsize=0,
-                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            for code, own_session in ((_GUARD, False), (_LAST_GUARD, True)):
+                guards.append(subprocess.Popen(
+                    ["/bin/sh", "-c", code, "sh", str(process.pid)], cwd="/", bufsize=0, start_new_session=own_session,
+                    stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
         except OSError as e:
             logger.warning("Process %s may outlive this program: %s", process.pid, e)
         yield
@@ -59,7 +63,7 @@ def ends_with_program(process):
         kill_tree(process)
         raise
     finally:
-        if guard is not None:
+        for guard in reversed(guards):  # Ctrl-C can keep the first one busy, not the last
             with guard, contextlib.suppress(OSError):
                 guard.stdin.write(b"\n")
 

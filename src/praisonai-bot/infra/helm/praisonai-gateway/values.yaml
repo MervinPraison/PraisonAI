@@ -19,6 +19,18 @@ command:
   - --host
   - 0.0.0.0
 
+## Contents of gateway.yaml. The gateway needs it: without a config it stops at
+## start. Stored in a ConfigMap, so refer to secrets as ${NAME} and pass them
+## through `env`. Example:
+##   config:
+##     agents:
+##       assistant: { instructions: "You are a helpful assistant." }
+##     channels:
+##       telegram: { token: "${TELEGRAM_BOT_TOKEN}" }
+##     gateway:
+##       allowed_origins: ["https://agents.example.com"]
+config: {}
+
 ## Gateway authentication (GATEWAY_AUTH_TOKEN).
 ## For security the chart refuses to render when auth is enabled with ingress
 ## exposed but no token/secret is provided.
@@ -74,9 +86,10 @@ resources: {}
   #   cpu: 250m
   #   memory: 256Mi
 
-## Optional Horizontal Pod Autoscaler. NOTE: multi-replica gateways hold
-## per-connection WebSocket state; enable sticky sessions or a shared session
-## backend before scaling beyond 1 replica.
+## Optional Horizontal Pod Autoscaler. NOTE: before scaling beyond 1 replica set
+## config.gateway.turn_lock ({ backend: redis, url: "${REDIS_URL}" }) so two pods
+## never run one session at the same time, and enable sticky sessions. Sessions
+## are kept on each pod, so a pod that stops loses its own WebSocket sessions.
 autoscaling:
   enabled: false
   minReplicas: 1

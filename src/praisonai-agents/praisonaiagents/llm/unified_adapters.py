@@ -69,7 +69,8 @@ class LiteLLMAdapter:
         verbose = kwargs.pop('verbose', False)
         
         # Call existing async method
-        response = await self.llm.get_response_async(
+        from ..agent.chat_mixin import _aask_custom_llm
+        response = await _aask_custom_llm(self.llm, dict(
             prompt=prompt,
             system_prompt=system_prompt,
             chat_history=chat_history,
@@ -79,7 +80,7 @@ class LiteLLMAdapter:
             verbose=verbose,
             max_tokens=max_tokens,
             **kwargs
-        )
+        ), kwargs.get("cancel_token"))
         
         if raw_answer:
             return response
@@ -133,7 +134,8 @@ class LiteLLMAdapter:
             )
         
         # Use existing sync method
-        response = self.llm.get_response(
+        from ..agent.chat_mixin import _ask_custom_llm
+        response = _ask_custom_llm(self.llm, dict(
             prompt=prompt,
             system_prompt=system_prompt,
             chat_history=chat_history,
@@ -143,7 +145,7 @@ class LiteLLMAdapter:
             verbose=verbose,
             max_tokens=max_tokens,
             **{k: v for k, v in kwargs.items() if k not in ['tools', 'temperature', 'stream', 'verbose', 'max_tokens']}
-        )
+        ), kwargs.get("cancel_token"))
         
         return response if raw_answer else self._convert_response_to_standard_format(response)
     

@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Optional, Union, List, Any, Dict
 
 from ._request import call_kwargs
+from ._response import as_object
 
 
 @dataclass
@@ -33,6 +34,7 @@ class VectorSearchResult:
 def _to_store_result(
     response: Any, name: str, metadata: Optional[Dict[str, str]]
 ) -> VectorStoreResult:
+    response = as_object(response)
     file_counts = None
     if hasattr(response, 'file_counts'):
         file_counts = {
@@ -55,6 +57,7 @@ def _to_store_result(
 
 
 def _to_search_result(response: Any, query: str) -> VectorSearchResult:
+    response = as_object(response)
     results = []
     if hasattr(response, 'data'):
         for item in response.data:
@@ -110,9 +113,9 @@ def vector_store_create(
         >>> result = vector_store_create("my-store", file_ids=["file-abc123"])
         >>> print(result.id)
     """
-    import litellm
+    import litellm.vector_stores
 
-    response = litellm.create_vector_store(**call_kwargs(
+    response = litellm.vector_stores.create(**call_kwargs(
         {'name': name, 'custom_llm_provider': custom_llm_provider, 'timeout': timeout},
         {
             'file_ids': file_ids,
@@ -144,9 +147,9 @@ async def avector_store_create(
     
     See vector_store_create() for full documentation.
     """
-    import litellm
+    import litellm.vector_stores
 
-    response = await litellm.acreate_vector_store(**call_kwargs(
+    response = await litellm.vector_stores.acreate(**call_kwargs(
         {'name': name, 'custom_llm_provider': custom_llm_provider, 'timeout': timeout},
         {
             'file_ids': file_ids,
@@ -193,9 +196,9 @@ def vector_store_search(
         >>> for r in result.results:
         ...     print(r['score'], r['content'])
     """
-    import litellm
+    import litellm.vector_stores
 
-    response = litellm.search_vector_store(**call_kwargs(
+    response = litellm.vector_stores.search(**call_kwargs(
         {
             'vector_store_id': vector_store_id,
             'query': query,
@@ -225,9 +228,9 @@ async def avector_store_search(
     
     See vector_store_search() for full documentation.
     """
-    import litellm
+    import litellm.vector_stores
 
-    response = await litellm.asearch_vector_store(**call_kwargs(
+    response = await litellm.vector_stores.asearch(**call_kwargs(
         {
             'vector_store_id': vector_store_id,
             'query': query,

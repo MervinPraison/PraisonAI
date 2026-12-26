@@ -387,6 +387,25 @@ class Task:
         self.planning = planning
         self.hooks = hooks
         self.caching = caching
+        # These are stored but nothing reads them, so say so instead of losing them silently.
+        unused = [
+            key for key in (
+                "autonomy", "knowledge", "web", "reflection", "planning", "hooks", "caching", "output_config")
+            if getattr(self, key)
+        ]
+        if unused:
+            import warnings
+            agent_level = [key for key in unused if key != "output_config"]
+            hints = []
+            if agent_level:
+                hints.append(f"Set {', '.join(agent_level)} on the task's Agent.")
+            if "output_config" in unused:
+                hints.append("Use output= instead of output_config=.")
+            warnings.warn(
+                f"Task '{name or str(description)[:50]}': {', '.join(unused)} has no effect on a Task. "
+                + " ".join(hints),
+                UserWarning, stacklevel=2,
+            )
         # Output variable name - for storing output in workflow variables
         # Only set from param if explicitly provided (unified output may have set it)
         if output_variable is not None:
@@ -499,21 +518,11 @@ class Task:
             from ..guardrails import LLMGuardrail
             if not self.agent:
                 raise ValueError("Agent is required for string-based guardrails")
-            # Prefer the configured LLM instance (with api_key/base_url/client
-            # overrides) over the bare model-name string in agent.llm, matching
-            # Agent._setup_guardrail. Using the bare string would drop custom
-            # provider/endpoint settings and authenticate against the wrong backend.
-            llm = getattr(self.agent, 'llm_instance', None) or getattr(self.agent, 'llm', None)
-            # Guardrail validation is an internal, non-user-facing LLM call.
-            # Route a plain model-name string through the auxiliary
-            # ``small_model`` when configured (unset -> primary, unchanged).
-            if isinstance(llm, str):
-                try:
-                    from ..config.loader import get_small_model
-                    llm = get_small_model(primary_model=llm, fallback=llm) or llm
-                except Exception:
-                    logger.debug("small_model lookup failed; guardrail uses %s", llm,
-                                 exc_info=True)
+            # The model, endpoint and key of the agent that wrote the output.
+            if callable(getattr(type(self.agent), "_judge_model", None)):
+                llm = self.agent._judge_model()
+            else:
+                llm = getattr(self.agent, "llm_instance", None) or getattr(self.agent, "llm", None)
             self._guardrail_fn = LLMGuardrail(description=self.guardrail, llm=llm)
         else:
             from ..guardrails.chain import chain_guardrail_objects, checks_output
@@ -725,8 +734,8 @@ class Task:
 
         logger.info(f"Memory object exists: {self.memory is not None}")
         # An answer that a guardrail emptied has nothing to store or to score.
-        if task_output.raw and self.memory and self._verify_memory_ready():
-            logger.info(f"Memory config: {self.memory.cfg}")
+        if task_output.raw and self.memory:
+            logger.info(f"Memory config: {getattr(self.memory, 'cfg', None)}")
             # Store task output in memory
             try:
                 logger.info(f"Task {self.id}: Storing task output in memory...")
@@ -737,7 +746,7 @@ class Task:
                 await asyncio.to_thread(
                     self.store_in_memory,
                     task_output.raw,
-                    self.agent.name if self.agent else "Agent",
+                    (self.agent.name if self.agent else None) or task_output.agent,
                     self.id
                 )
                 logger.info(f"Task {self.id}: Task output stored in memory")

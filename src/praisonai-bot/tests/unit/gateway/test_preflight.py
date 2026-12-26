@@ -44,6 +44,38 @@ def test_run_shell_readiness_wires_execute_command(tmp_path):
     assert result.issues == []
 
 
+@pytest.mark.parametrize("extra, ok", [
+    ("", False),
+    ("    approval_users: ${OPS}\n", True),
+    ("    approval_users: 7\n", True),
+    ("    approval_users: ${UNSET_LIST}\n", False),
+    ("    approval_users: '@maria'\n", False),
+    ("    group_policy: ''\ngateway:\n  host: 0.0.0.0\n", False),
+    ("    allowed_users: ${OPS}\n    blocklist: ${OPS}\n", False),
+    ("    approval_mode: gateway\n", True),
+])
+@pytest.mark.parametrize("asks", ["", "    auto_approve_shell: false\n"])
+def test_shell_readiness_reads_the_file_as_the_gateway_does(tmp_path, monkeypatch, caplog, extra, ok, asks):
+    from praisonai_bot.gateway import preflight
+
+    for name in ("SLACK_APPROVERS", "UNSET_LIST", "APPROVAL_WEBHOOK_URL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("OPS", "7")
+    cfg = tmp_path / "gateway.yaml"
+    cfg.write_text(
+        "channels:\n  slack:\n    token: x\n    allow_shell: true\n    approval_channel: C1\n"
+        + asks + extra + "agents:\n  assistant:\n    instructions: hi\n"
+    )
+    result = preflight.run_shell_readiness_check(str(cfg))
+    assert result.ok is ok, result
+    assert ok or "approval_users" in result.issues[0]
+    # The test turn reports the same, where the file asks for approvals.
+    caplog.clear()
+    monkeypatch.setattr("praisonai_bot.bots._session.BotSessionManager.chat", AsyncMock(return_value="OK"))
+    assert asyncio.run(preflight.run_turn_test(str(cfg), "slack", "ping")) == (True, "OK")
+    assert ("approvals on the slack channel" in caplog.text) is (bool(asks) and not ok)
+
+
 def test_probe_channels_from_config_filters_channel(tmp_path, monkeypatch):
     cfg = tmp_path / "bot.yaml"
     cfg.write_text(

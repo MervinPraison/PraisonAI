@@ -1,5 +1,6 @@
 /** Reasoning effort, token limits, seed and sampling settings, as each provider receives them. */
 import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
+import { createOpenAI } from '@ai-sdk/openai';
 import { Agent } from '../../../src/agent/simple';
 import { Logger } from '../../../src/utils/logger';
 import { resetParityNotices, unhonouredOptions } from '../../../src/utils/parity-notice';
@@ -66,11 +67,35 @@ describe.each([false, true])('stream: %s', (stream) => {
     expect((await ask({ model: 'anthropic/claude-haiku-4-5' })).max_tokens).toBe(4096);
   });
 
+  it('says that promptCaching does not reach Claude through a compatible server', async () => {
+    resetParityNotices();
+    await ask({ llm: { model: 'gpt-6-luna', promptCaching: true } });
+    expect(unhonouredOptions()).toEqual([]);
+    await ask({ llm: { model: 'claude-sonnet-5-5', promptCaching: true } });
+    expect(server.requests[server.requests.length - 1].protocol).toBe('openai');
+    expect(unhonouredOptions()).toEqual(['Agent.llm.promptCaching']);
+  });
+
   it('sends GPT-6 the levels it knows', async () => {
     expect((await ask({ model: 'gpt-6-luna', reasoningEffort: 'high' })).reasoning_effort).toBe('high');
     expect((await ask({ model: 'gpt-6-luna', reasoningEffort: 'minimal' })).reasoning_effort).toBe('low');
     expect((await ask({ model: 'gpt-6-luna', reasoningEffort: 'off' })).reasoning_effort).toBe('none');
     expect((await ask({ model: 'gpt-6-sol', reasoningEffort: 'off' })).reasoning_effort).toBe('none');
+  });
+
+  it('has only the first GPT-5 think as little as `minimal`', async () => {
+    expect((await ask({ model: 'gpt-5', reasoningEffort: 'minimal' })).reasoning_effort).toBe('minimal');
+    expect((await ask({ model: 'gpt-5.6', reasoningEffort: 'minimal' })).reasoning_effort).toBe('low');
+  });
+
+  it('sends an AI SDK model of OpenAI the same levels', async () => {
+    const model = (id: string) => createOpenAI({ apiKey: 'test', baseURL: server.url }).chat(id);
+    expect((await ask({ model: model('gpt-6-luna'), reasoningEffort: 'minimal' })).reasoning_effort).toBe('low');
+    expect((await ask({ model: model('gpt-5'), reasoningEffort: 'minimal' })).reasoning_effort).toBe('minimal');
+    // The package does not know that Luna can stop reasoning, and says so.
+    resetParityNotices();
+    await ask({ model: model('gpt-6-luna'), reasoningEffort: 'off' });
+    expect(unhonouredOptions()).toContain('Agent.llm.reasoningEffort');
   });
 
   const settings = { maxTokens: 50, topP: 0.3, seed: 9, stopPhrases: 'END', frequencyPenalty: 1, presencePenalty: 0.5 };

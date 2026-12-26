@@ -452,6 +452,9 @@ class BotOS:
             return
 
         self._is_running = True
+        from ._defaults import mark_served_to_others
+
+        mark_served_to_others()  # a due job may run before the first bot is up
         logger.info(f"BotOS starting {len(self._bots)} bot(s): {', '.join(self._bots.keys())}")
 
         # Fire GATEWAY_START lifecycle hook (no-op when no hooks registered)
@@ -595,10 +598,7 @@ class BotOS:
         now_wall = time.time()
         now_mono = time.monotonic()
         for bot in self._bots.values():
-            session = getattr(bot, "_session", None)
-            if session is None:
-                adapter = getattr(bot, "_adapter", None)
-                session = getattr(adapter, "_session", None)
+            session = self._find_session_manager(bot)
             if session is None:
                 continue
             active_runs = getattr(session, "_active_runs", None)
@@ -936,7 +936,9 @@ class BotOS:
         # Run the agent (restore any run-scoped model pin afterwards so it never
         # leaks into another, attended turn on the same shared agent instance).
         try:
-            result = await asyncio.to_thread(agent.chat, job.message)
+            from praisonai_bot.scheduler.executor import ScheduledAgentExecutor
+
+            result = await ScheduledAgentExecutor._ask(agent, agent.chat, job.message, {})
         finally:
             if _restore_pin is not None:
                 _restore_pin()
@@ -1734,6 +1736,13 @@ class BotOS:
         self._accepting = False
         logger.info("BotOS: draining (graceful shutdown, timeout=%.0fs)", timeout)
 
+        # Each bot turns new messages away and sends the replies of its last turns.
+        sessions = [self._find_session_manager(bot) for bot in self._bots.values()]
+        replies = asyncio.gather(
+            *[s.drain(timeout) for s in sessions if callable(getattr(s, "drain", None))],
+            return_exceptions=True,
+        )
+
         from praisonaiagents.gateway.protocols import DrainTimeoutPolicy
 
         policy = DrainTimeoutPolicy(drain_timeout_seconds=timeout)
@@ -1750,6 +1759,8 @@ class BotOS:
                 running_turns=running,
                 seconds_elapsed=time.monotonic() - start,
             )
+
+        await replies
 
         # Flush any completed-but-undelivered replies before teardown.
         flush = getattr(self._delivery_router, "flush", None)

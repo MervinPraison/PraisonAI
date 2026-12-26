@@ -11,6 +11,7 @@ import {
   runPool, setWatch, shareFork, sharedAgents, valueOf, watchOf, watchedStep, withStepSignal,
 } from './loop-scope';
 import { throwIfCancelled, untilAborted } from '../agent/cancelled';
+import { answerOf } from '../agent/engine/task-output';
 import type { WorkflowHooksConfig } from '../hooks/workflow-hooks';
 import { linkAbortSignal } from '../utils/abort-link';
 import { streamRun } from '../utils/event-stream';
@@ -56,6 +57,8 @@ export interface StepResult<T = any> {
   stepName: string;
   status: StepStatus;
   output?: T;
+  /** The checked answer of a `Task({ description, agent, output: schema })`, whose `output` is the text. */
+  value?: any;
   error?: Error;
   duration: number;
   startedAt: number;
@@ -902,9 +905,14 @@ export class AgentFlow<TInput = any, TOutput = any> {
     index: number,
     state: RunState
   ): Promise<NestedStepResult> {
-    const task = this.normalizeLeaf(step, index);
+    let checked: { value: unknown } | undefined;
+    const task = this.normalizeLeaf(step, index, (value) => { checked = { value }; });
     const place = { index: state.position, total: this.steps.length, input };
-    const result = await watchedStep(context, place, task.name, agentOfStep(step), () => task.run(input, context));
+    const result = await watchedStep(context, place, task.name, agentOfStep(step), async () => {
+      const ended = await task.run(input, context);
+      if (ended.status === 'completed') Object.assign(ended, checked);
+      return isTeamTask(step) ? answerOf(step, ended) : ended;
+    });
     // What a cancelled agent said so far is not the output of the step.
     throwIfCancelled(context.signal);
     keepResult(context, task, result);
@@ -928,13 +936,13 @@ export class AgentFlow<TInput = any, TOutput = any> {
     return { output: result.output, results: [result], stop: false, passthrough: false };
   }
 
-  private normalizeLeaf(step: FlowStep, index: number): Task {
+  private normalizeLeaf(step: FlowStep, index: number, onValue: (value: unknown) => void): Task {
     if (step instanceof Task) return step;
 
     if (isTeamTask(step)) {
       return new Task({
         name: step.name || `task_${index + 1}`,
-        execute: async (input: any, context) => (await import('./team-task-step')).runTeamTask(step, input, context),
+        execute: async (input: any, context) => (await import('./team-task-step')).runTeamTask(step, input, context, onValue),
         onError: step.onError === 'continue' || step.skipOnFailure ? 'skip' : 'fail',
       });
     }
@@ -1236,7 +1244,7 @@ export class AgentFlow<TInput = any, TOutput = any> {
       if (!resolver) {
         throw new Error(
           `Include: cannot resolve recipe '${recipe}': no recipe resolver is registered. ` +
-          'Call setRecipeResolver(recipe => AgentFlow | null) or pass an Include({ workflow }) instance.'
+          'Call setRecipeResolver(recipe => AgentFlow | null) or pass the flow itself: include(null, flow).'
         );
       }
       workflow = (await resolver(recipe)) ?? null;

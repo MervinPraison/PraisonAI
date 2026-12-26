@@ -151,6 +151,48 @@ def inject_steering(msgs: List[Dict[str, Any]], steering_drain: Optional[Callabl
     return msgs[start:]
 
 
+def release_tool_choice(params: Dict[str, Any], default: Any = None) -> None:
+    """After a tool round, let the model answer: a forcing ``tool_choice`` ("required"
+    or a named function) is for the first request only, or the turn never ends. A limit to
+    some tools (``allowed_tools``) stays for the whole turn, then with the mode "auto".
+    ``default`` is the model's own setting, which applies where ``params`` has none."""
+    choice = params.get("tool_choice", default)
+    if isinstance(choice, dict):
+        nested = choice.get("allowed_tools")
+        if (nested or choice).get("mode"):
+            params["tool_choice"] = ({**choice, "allowed_tools": {**nested, "mode": "auto"}} if nested
+                                     else {**choice, "mode": "auto"})
+            return
+        choice = choice.get("type")
+    if choice not in (None, "auto", "none"):
+        params["tool_choice"] = "auto"
+
+
+def responses_tool_choice(choice: Any) -> Any:
+    """``choice`` for the Responses API, which has the fields of a function or a limit one level up."""
+    if not isinstance(choice, dict):
+        return choice
+    if isinstance(choice.get("allowed_tools"), dict):
+        choice = {"type": "allowed_tools", **choice["allowed_tools"]}
+    if choice.get("type") == "allowed_tools":
+        return {**choice, "tools": [responses_tool_choice(tool) for tool in choice.get("tools") or []]}
+    named = choice.get("function")
+    return {"type": "function", "name": named.get("name")} if isinstance(named, dict) else choice
+
+
+def chat_tool_choice(choice: Any) -> Any:
+    """``choice`` for Chat Completions: the reverse of :func:`responses_tool_choice`."""
+    if not isinstance(choice, dict):
+        return choice
+    if choice.get("type") == "allowed_tools":
+        limit = choice.get("allowed_tools") or {k: v for k, v in choice.items() if k != "type"}
+        return {"type": "allowed_tools", "allowed_tools": {
+            **limit, "tools": [chat_tool_choice(tool) for tool in limit.get("tools") or []]}}
+    if choice.get("type") == "function" and "function" not in choice:
+        return {"type": "function", "function": {"name": choice.get("name")}}
+    return choice
+
+
 def split_at_tool_limit(calls: List[Any], limit: Optional[int], used: int) -> tuple:
     """Split one reply's calls into (to run, over ``limit``), after ``used`` calls this turn."""
     if limit is None:

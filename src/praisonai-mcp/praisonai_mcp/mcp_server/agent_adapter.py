@@ -18,6 +18,7 @@ to the agent for the turn, then the new turns are persisted back.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import logging
 import re
@@ -165,8 +166,10 @@ def _make_ask_handler(agent: Any, store: _SessionStore, tool_name: str):
 
         # Serialize the load → run → save turn for this session so overlapping
         # calls can't both read the same transcript and clobber each other.
+        # Never block here: the turn that holds the lock needs this event loop.
         turn_lock = store.lock_for(store_key)
-        turn_lock.acquire()
+        while not turn_lock.acquire(blocking=False):
+            await asyncio.sleep(0.02)
         try:
             history = store.load(store_key)
 
@@ -205,13 +208,17 @@ def _isolated_agent(agent: Any) -> Any:
 
 
 async def _run_turn(agent: Any, message: str) -> str:
-    """Run one turn, preferring the async path, and coerce the result to text."""
-    achat = getattr(agent, "achat", None)
-    if achat is not None:
-        result = await achat(message)
+    """Run one turn, preferring the async path, and coerce the result to text.
+
+    A turn that a limit or a cancel cut raises on every model route.
+    """
+    from praisonaiagents.agent.chat_mixin import achat_or_raise_if_cut, chat_or_raise_if_cut
+
+    if getattr(agent, "achat", None) is not None:
+        result = await achat_or_raise_if_cut(agent, message)
     else:
-        chat = getattr(agent, "chat", None) or getattr(agent, "start", None)
-        if chat is None:
+        method = "chat" if getattr(agent, "chat", None) else "start"
+        if getattr(agent, method, None) is None:
             raise ValueError("Agent does not expose chat/achat/start")
-        result = chat(message)
+        result = chat_or_raise_if_cut(agent, message, _method=method)
     return result if isinstance(result, str) else str(result)

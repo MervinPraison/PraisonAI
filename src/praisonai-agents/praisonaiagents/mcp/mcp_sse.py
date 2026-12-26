@@ -90,7 +90,7 @@ class SSEMCPClient:
         
         # Run the initialization in the event loop
         future = asyncio.run_coroutine_threadsafe(self._async_initialize(), loop)
-        self.tools = wait_for_mcp_startup(future, self.timeout)
+        wait_for_mcp_startup(future, self.timeout)
     
     async def _async_initialize(self):
         """Asynchronously initialize the connection and tools."""
@@ -107,7 +107,12 @@ class SSEMCPClient:
             startup.pop_all()
         logger.debug(f"Found {len(tools_data)} tools: {[tool.name for tool in tools_data]}")
         
-        return [SSEMCPTool.from_listed(tool, self.session, self.timeout) for tool in tools_data]
+        # Not returned: the open connection keeps this task and its result, and the
+        # tools lead back to the client.
+        self.tools = [
+            SSEMCPTool.from_listed(tool, self.session, self.timeout, server_url=self.server_url)
+            for tool in tools_data
+        ]
     
     def __iter__(self):
         """Return an iterator over the tools."""

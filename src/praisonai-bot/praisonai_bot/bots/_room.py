@@ -160,6 +160,12 @@ async def _select_recipients(
     return json.loads(selector.clean_json_output(answer))
 
 
+def _tool_list(agent: Any) -> List[Any]:
+    """``agent.tools`` as a list; a lone tool, such as ``tools=MCP(...)``, is one entry."""
+    tools = getattr(agent, "tools", None) or []
+    return list(tools) if isinstance(tools, (list, tuple, set, frozenset)) else [tools]
+
+
 class GatewayRoom:
     """Run a :class:`RoomConfig` roster as a single agent-shaped route target.
 
@@ -206,7 +212,8 @@ class GatewayRoom:
         self._human = _outsider("user", config.roster)
         self._system = _outsider("summary", config.roster)
         # Route tool policy narrowing (see ``tools``); ``None`` = unrestricted.
-        self._allowed_tools: Optional[set] = None
+        # Else each allowed tool by its id; an MCP server may keep some of its tools.
+        self._allowed_tools: Optional[Dict[int, Any]] = None
 
     # ── route tool policy (BotSessionManager._apply_tool_policy) ────────
     @property
@@ -214,20 +221,23 @@ class GatewayRoom:
         """Union of member tools, so a route ``tool_policy`` can scope them."""
         out: List[Any] = []
         for agent in self.agents.values():
-            out.extend(getattr(agent, "tools", None) or [])
+            out.extend(_tool_list(agent))
         if self._allowed_tools is not None:
-            out = [t for t in out if id(t) in self._allowed_tools]
+            out = [self._allowed_tools[id(t)] for t in out if id(t) in self._allowed_tools]
         return out
 
     @tools.setter
     def tools(self, value: List[Any]) -> None:
         # The session assigns the filtered subset for one turn, then restores
         # the full list; a full list clears the restriction.
-        allowed = {id(t) for t in value or []}
-        everything = {
-            id(t) for a in self.agents.values() for t in (getattr(a, "tools", None) or [])
-        }
-        self._allowed_tools = None if everything <= allowed else allowed
+        everything = [t for a in self.agents.values() for t in _tool_list(a)]
+        members, allowed = {id(t) for t in everything}, {}
+        for tool in value or []:
+            replaced = tool  # a view of an MCP server stands for the member's tool it was made from
+            while replaced is not None and id(replaced) not in members:
+                replaced = getattr(replaced, "__dict__", {}).get("_limited_from")
+            allowed[id(tool if replaced is None else replaced)] = tool
+        self._allowed_tools = None if all(allowed.get(id(t)) is t for t in everything) else allowed
 
     # ── transcript <-> chat_history ─────────────────────────────────────
     # Members are stored as ``{"role": "assistant", "content": "<id>: <text>"}``
@@ -321,7 +331,7 @@ class GatewayRoom:
             saved_tools = getattr(agent, "tools", None)
             narrowed = allowed is not None and bool(saved_tools)
             if narrowed:
-                agent.tools = [t for t in saved_tools if id(t) in allowed]
+                agent.tools = [allowed[id(t)] for t in _tool_list(agent) if id(t) in allowed]
             try:
                 if blocking or not hasattr(agent, "achat"):
                     # Sync path: already on an executor thread (see ``chat``),

@@ -454,6 +454,8 @@ class _BaseAgentScheduler:
             tool_lists += [getattr(task, "tools", None) for task in tasks]
         # A wrapper around a team hides its tasks, but not the turns that got their tools.
         tool_lists += [turn["given"] for turn in turns]
+        handlers = getattr(turns, "handlers", [])  # of a team's tasks; one that started counts as a tool
+        tool_lists.append(handlers)
         # Registry-only tools are reachable under ToolConfig(allow_global_tools=True).
         if any(getattr(member, "_allow_global_tools", False) is True for member in agents):
             try:
@@ -473,7 +475,7 @@ class _BaseAgentScheduler:
                 marks.append(all(declared) if declared else None)
         if False in marks:
             return False
-        tool_ran = any(turn["tools"] for turn in turns)
+        tool_ran = bool(handlers) or any(turn["tools"] for turn in turns)
         return not tool_ran or (bool(marks) and all(marks))
 
     def _should_suppress_delivery(self, text: str) -> bool:
@@ -615,8 +617,8 @@ class _BaseAgentScheduler:
         Shared by both the sync and async schedulers.
         """
         try:
-            from praisonai.scheduler._delivery import SchedulerDelivery
-            job_id = self.config.get("agent_id", "") if self.config else ""
+            from praisonai.scheduler._delivery import SchedulerDelivery, job_identity
+            job_id = job_identity(self.agent, self.task, self.config)
             # Pass the persisted origin (if any) so a ``deliver="origin"``
             # target resolves to the concrete channel the job was created
             # in — without the full gateway.

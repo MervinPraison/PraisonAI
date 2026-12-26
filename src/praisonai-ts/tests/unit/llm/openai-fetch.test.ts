@@ -109,7 +109,6 @@ const cases: Record<string, Case> = {
   'an async key': { answer: json({}), client: { apiKey: async () => 'fresh' } },
   'an async key that fails': { client: { apiKey: async () => { throw new Error('vault down'); } } },
   'an async key that is empty': { client: { apiKey: async () => '' } },
-  'a key that no header can hold': { client: { apiKey: 'a\nb' } },
   'a base URL that is none': { client: { baseURL: 'nowhere' } },
   'a 400': { answer: fail(400, { message: 'bad', type: 'invalid_request_error', param: 'model', code: 'x' }) },
   ...Object.fromEntries([401, 403, 404, 409, 418, 422, 429, 500].map((status) => [`a ${status}`, { answer: fail(status, { message: 'no' }) }])),
@@ -131,7 +130,7 @@ const cases: Record<string, Case> = {
   'data without a space, and in two lines': { stream: true, answer: events('data:{"a":1}\n\ndata: {"choices":\ndata: []}\n\n', DONE) },
   'text after [DONE]': { stream: true, answer: events(`${chunk('a')}\n\n${DONE}${chunk('late')}\n\n`) },
   'a usage chunk': { stream: true, answer: events(`${chunk('a', 'stop')}\n\ndata: {"choices":[],"usage":{"total_tokens":3}}\n\n`, DONE) },
-  'an error inside a stream': { stream: true, answer: events(`${chunk('a')}\n\ndata: {"error":{"message":"overloaded","code":"server_error"}}\n\n`, 500) },
+  'an error inside a stream': { stream: true, answer: events(`${chunk('a')}\n\ndata: {"error":{"message":"bad token","code":"bad_token"}}\n\n`, 500) },
   'a stream that ends inside an event': { stream: true, answer: events(`${chunk('a')}\n\ndata: {"choi`) },
   'a stream that breaks': { stream: true, answer: events(`${chunk('a')}\n\n`, 10, null) },
   'an empty stream': { stream: true, answer: events() },
@@ -141,8 +140,22 @@ const cases: Record<string, Case> = {
 };
 
 it.each(Object.entries(cases))('%s: the same as with the package', async (_name, test) => {
-  const expected = await outcome(OpenAI, test);
-  expect(await outcome(OpenAIFetchClient, test)).toEqual(expected);
+  const { error: said, ...expected } = await outcome(OpenAI, test);
+  const { error, ...actual } = await outcome(OpenAIFetchClient, test);
+  expect(actual).toEqual(expected);
+  // Ours says what to do as well, and has the package's error as its cause.
+  expect(error).toEqual(said && {
+    ...said,
+    message: expect.stringContaining(said.message.replace(/\.$/, '')),
+    cause: said.cause ?? (/APIUserAbortError|OpenAIError/.test(said.kind) || !error.cause ? undefined : `${said.message}: undefined`),
+  });
+});
+
+// The package lets the runtime quote the header, and with it the key.
+it('a key that no header can hold is named, not quoted', async () => {
+  const { error } = await outcome(OpenAIFetchClient, { client: { apiKey: 'secret\nkey' } });
+  expect(error.message).toMatch(/"authorization" is an invalid header value.*line break/i);
+  expect(error.message).not.toContain('secret');
 });
 
 // The package drops what such a server says; here it is the message.
@@ -151,10 +164,17 @@ it('an error in another shape names the reason', async () => {
   expect(error).toMatchObject({ kind: 'BadRequestError', status: 400, message: '400 {"detail":"nope"}' });
 });
 
+// Of the class it would have with that status, so that `isTransientError` and `instanceof` see what kind it is.
+it.each([['server_error', 'InternalServerError', 500], [429, 'RateLimitError', 429]])('an error inside a stream that says it will pass has a status (%s)', async (code, kind, status) => {
+  const { error, chunks } = await outcome(OpenAIFetchClient, { stream: true, answer: events(`${chunk('a')}\n\n`, `data: ${JSON.stringify({ error: { message: 'busy', code } })}\n\n`, 500) }) as any;
+  expect(error).toMatchObject({ kind, isAPIError: true, status, code, error: { message: 'busy', code } });
+  expect(chunks).toHaveLength(1);
+});
+
 // Not compared: the package tells a timeout by `instanceof Error`, which jest's sandbox breaks.
 it.each([{ client: { timeout: 40 } }, { request: { timeout: 40 } }])('gives up after a timeout (%j)', async (test) => {
   const { error, request } = await outcome(OpenAIFetchClient, test);
-  expect(error).toMatchObject({ kind: 'APIConnectionTimeoutError', isAPIError: true, message: 'Request timed out.' });
+  expect(error).toMatchObject({ kind: 'APIConnectionTimeoutError', isAPIError: true, message: expect.stringMatching(/^Request timed out\..*raise the timeout/) });
   expect(request.dropped).toBe(true);
 });
 

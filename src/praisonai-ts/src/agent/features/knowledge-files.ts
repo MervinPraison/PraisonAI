@@ -4,7 +4,8 @@ import type { KnowledgeBase } from '../../knowledge/rag';
 import { extensionOf, isMediaFile, listFiles, readFileText, readUrlText } from '../../knowledge/source-text';
 import { passagesOf } from '../../search/entries';
 import { Logger } from '../../utils/logger';
-import { warnOfStore, type ResolvedKnowledge } from './knowledge-input';
+import type { ResolvedKnowledge } from './knowledge-input';
+import { warnOfStore } from './knowledge-search';
 import { ConfiguredKnowledge } from './knowledge-store';
 
 /** Characters in one embedded piece of a file, and pieces in one request to the embedder. */

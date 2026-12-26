@@ -278,6 +278,8 @@ def schedule_add(
         agent_note = f" agent={agent_id}" if agent_id else ""
         timezone_note = f" tz={tz}" if tz else ""
         confirmation = f"Schedule '{name}' added (id: {job.id}, {schedule}{timezone_note}{agent_note}{delivery_note})."
+        if session_id and delivery is None:
+            confirmation += " Note: session_id was ignored because the job has no delivery target."
 
         # ── Suggestion acceptance integration ─────────────────────
         if accept_suggestion:

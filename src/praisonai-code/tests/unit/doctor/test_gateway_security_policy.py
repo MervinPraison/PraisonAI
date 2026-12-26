@@ -82,3 +82,37 @@ def test_pair_on_whatsapp_web_counts_its_own_lists(monkeypatch, tmp_path, mode, 
 def test_pair_with_a_user_list_passes(monkeypatch, tmp_path, key):
     result = _run(monkeypatch, tmp_path, "pair", "signal", **{key: ["+1 555-0001"]})
     assert result.status == CheckStatus.PASS
+
+
+EVERYONE = "the bot answers everyone who can message it"
+NO_CHECK = "this channel does not check senders"
+
+
+@pytest.mark.parametrize("name, settings, text", [
+    ("signal", {}, EVERYONE),
+    ("support", {"platform": "whatsapp"}, EVERYONE),
+    ("whatsapp", {"blocklist": ["1"]}, f"{EVERYONE}, except users on the blocklist"),
+    ("whatsapp", {"whatsapp_mode": "web", "respond_to_all": True}, f"{EVERYONE}. To limit it"),
+    ("whatsapp", {"respond_to": ["1"], "respond_to_all": True}, f"{EVERYONE}. To limit it"),
+    ("linear", {}, NO_CHECK),
+    ("webhook", {"allowed_users": ["1"]}, NO_CHECK),
+])
+def test_channels_that_answer_unknown_users_are_named(monkeypatch, tmp_path, name, settings, text):
+    pytest.importorskip("praisonai_bot")
+    result = _run(monkeypatch, tmp_path, None, name, **settings)
+    assert result.status == CheckStatus.WARN
+    assert text in result.details and "are dropped" not in result.details
+
+
+@pytest.mark.parametrize("settings", [
+    {"unknown_user_policy": "deny"},
+    {"respond_to": ["+1 555-0001"]},
+    {"allowed_numbers": ["+1 555-0001"]},
+    {"whatsapp_mode": "web"},
+    {"whatsapp_mode": " Web "},
+    {"whatsapp_mode": "web", "respond_to_all": False},
+])
+def test_a_limited_whatsapp_channel_is_not_called_open(monkeypatch, tmp_path, settings):
+    pytest.importorskip("praisonai_bot")
+    result = _run(monkeypatch, tmp_path, None, "whatsapp", **settings)
+    assert "everyone" not in result.details and "are dropped" in result.details

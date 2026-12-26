@@ -1,7 +1,7 @@
 /** Sending Chat Completions requests to OpenAI and to servers that speak its protocol. */
 
 import type { ChatCompletion } from 'openai/resources/chat/completions';
-import { ChatStream, type ChatClient } from './openai-fetch';
+import { askedBy, ChatStream, notAnAnswer, type ChatClient } from './openai-fetch';
 import { watchForDone } from './sse';
 import { withRetries } from './retry';
 import { activeTracer } from '../trace/active';
@@ -98,7 +98,8 @@ async function sendOnce(client: ChatClient, params: any, options?: ChatRequestOp
   const request: any = client.chat.completions.create(params, { ...options, maxRetries: 0 });
   if (!params.stream) {
     const answer = await request;
-    const message = answer?.choices?.[0]?.message;
+    if (!answer?.choices) throw notAnAnswer(answer, askedBy(request, client, params.model));
+    const message = answer.choices[0]?.message;
     if (message?.reasoning_content) kept.keep(message, message.reasoning_content);
     return answer;
   }

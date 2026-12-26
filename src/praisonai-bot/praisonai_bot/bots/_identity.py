@@ -36,7 +36,15 @@ from typing import Any, Optional
 
 from praisonaiagents.session.identity import FileIdentityResolver
 
+from ._pairing_ui import APPROVED_BY_PREFIX
+
 logger = logging.getLogger(__name__)
+
+
+def _identity_label(channel: Any) -> str:
+    """The label the operator gave a pairing, or ``""`` when it names nobody."""
+    label = getattr(channel, "label", "") or ""
+    return "" if label.startswith(APPROVED_BY_PREFIX) else label
 
 
 class StoreBackedIdentityResolver(FileIdentityResolver):
@@ -53,6 +61,7 @@ class StoreBackedIdentityResolver(FileIdentityResolver):
     2. The pairing store's label for ``(user_id, platform)`` when that
        channel is paired and carries a non-empty label (treated as the
        canonical id) — lets paired users share a session out of the box.
+       The "Approved by ..." note of the approval button is not a label.
     3. ``f"{platform}:{user_id}"`` — the safe per-platform fallback.
 
     Args:
@@ -152,7 +161,7 @@ class StoreBackedIdentityResolver(FileIdentityResolver):
             logger.warning("identity link_paired failed to list pairings: %s", e)
             return 0
         for ch in paired:
-            label = getattr(ch, "label", "") or ""
+            label = _identity_label(ch)
             channel_type = getattr(ch, "channel_type", "")
             channel_id = getattr(ch, "channel_id", "")
             if label and channel_type and channel_id:
@@ -191,8 +200,7 @@ class StoreBackedIdentityResolver(FileIdentityResolver):
                 getattr(ch, "channel_id", None) == platform_user_id
                 and getattr(ch, "channel_type", None) == platform
             ):
-                label = getattr(ch, "label", "") or ""
-                return label or None
+                return _identity_label(ch) or None
         return None
 
 

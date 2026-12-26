@@ -385,6 +385,7 @@ export class DeepResearchAgent {
 
   // ------------------------------------------- the search loop, any model
 
+  /** Not the loop of `agent/loop/`: it asks for search queries as text, so it also works with models that call no tools. */
   private async searchAndAnswer(query: string, model: string, options: ResearchOptions): Promise<DeepResearchResponse> {
     const reasoning: ReasoningStep[] = [];
     const citations: Citation[] = [];

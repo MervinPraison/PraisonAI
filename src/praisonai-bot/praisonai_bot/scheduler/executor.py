@@ -368,24 +368,12 @@ class ScheduledAgentExecutor:
         except Exception as e:
             logger.warning("Agent resolution failed for job '%s': %s", job.id, e)
             err = f"Agent resolution failed: {e}"
-            duration = time.time() - started
-            self._runner.mark_run(job, status="failed", error=err, duration=duration)
-            if self._on_failure:
-                self._on_failure(job, err)
-            return JobResult(
-                job=job, status="failed", error=err, duration=duration,
-            )
+            return await self._fail_early(job, err, started)
 
         if agent is None:
             err = f"No agent found for agent_id={agent_id!r}"
             logger.warning("Skipping job '%s': %s", job.id, err)
-            duration = time.time() - started
-            self._runner.mark_run(job, status="failed", error=err, duration=duration)
-            if self._on_failure:
-                self._on_failure(job, err)
-            return JobResult(
-                job=job, status="failed", error=err, duration=duration,
-            )
+            return await self._fail_early(job, err, started)
 
         # Model pin / drift guard: an unattended job created against one model
         # must not silently start running on whatever the default later becomes
@@ -421,6 +409,25 @@ class ScheduledAgentExecutor:
         finally:
             if _restore_pin is not None:
                 _restore_pin()
+
+    @staticmethod
+    async def _ask(agent: Any, chat: Callable, message: str, chat_kwargs: Dict[str, Any]) -> Any:
+        """Return the answer of ``chat``, or raise if the model call failed or the turn was cut."""
+        from ..bots._turn_outcome import answer_or_raise, recorded_turn
+
+        with recorded_turn() as turns:
+            return answer_or_raise(turns, agent, await asyncio.to_thread(chat, message, **chat_kwargs))
+
+    async def _fail_early(self, job: "ScheduleJob", err: str, started: float) -> JobResult:
+        """Record, audit and announce a job that failed before it could run."""
+        duration = time.time() - started
+        self._runner.mark_run(job, status="failed", error=err, duration=duration)
+        if self._on_failure:
+            self._on_failure(job, err)
+        result = JobResult(job=job, status="failed", error=err, duration=duration)
+        await asyncio.to_thread(self._audit_output, job, result)
+        await self._maybe_deliver_failure(job, result)
+        return result
 
     def _skip_active_session(self, job: "ScheduleJob", started: float) -> Optional[JobResult]:
         if not self._session_is_idle(job):
@@ -655,8 +662,8 @@ class ScheduledAgentExecutor:
                             agent,
                             should_commit=lambda reply: not is_intentional_silence_response(str(reply)),
                         )
-            result = await asyncio.to_thread(chat, message, **chat_kwargs)
-            result_str = str(result)
+            result = await self._ask(agent, chat, message, chat_kwargs)
+            result_str = "" if result is None else str(result)
         except Exception as e:
             logger.warning("Job '%s' execution failed: %s", job.id, e)
             err = str(e)
@@ -673,7 +680,7 @@ class ScheduledAgentExecutor:
                 job=job, status="failed", error=err, duration=duration,
             )
             await asyncio.to_thread(self._audit_output, job, failed)
-            if held_until is not None:
+            if held_until is not None and self._runs_after(job, held_until):
                 await self._maybe_deliver_hold(job, failed, held_until)
             else:
                 await self._maybe_deliver_failure(job, failed)
@@ -722,6 +729,7 @@ class ScheduledAgentExecutor:
             silent = is_intentional_silence_response(result_str)
         except Exception:  # pragma: no cover - core primitive always present
             silent = False
+        silent = silent or result is None  # no answer, for example a hook stopped the turn
 
         # Deliver to channel bot if delivery target exists
         delivered = False
@@ -729,7 +737,7 @@ class ScheduledAgentExecutor:
         delivery = getattr(job, "delivery", None)
         if silent:
             logger.info(
-                "Job '%s' chose intentional silence; delivery suppressed", job.id,
+                "Job '%s' has nothing to say; delivery suppressed", job.id,
             )
         elif delivery and self._can_deliver(delivery):
             try:
@@ -1016,7 +1024,7 @@ class ScheduledAgentExecutor:
         )
         await asyncio.to_thread(self._audit_output, job, result)
         if not succeeded:
-            if held_until is not None:
+            if held_until is not None and self._runs_after(job, held_until):
                 await self._maybe_deliver_hold(job, result, held_until)
             else:
                 await self._maybe_deliver_failure(job, result)
@@ -1052,11 +1060,7 @@ class ScheduledAgentExecutor:
         except Exception as e:  # pragma: no cover - defensive
             err = f"command failed to launch: {e}"
             logger.warning("Job '%s' %s", job.id, err)
-            duration = time.time() - started
-            self._runner.mark_run(job, status="failed", error=err, duration=duration)
-            if self._on_failure:
-                self._on_failure(job, err)
-            return JobResult(job=job, status="failed", error=err, duration=duration)
+            return await self._fail_early(job, err, started)
 
         duration = time.time() - started
         succeeded = code == 0
@@ -1343,8 +1347,10 @@ class ScheduledAgentExecutor:
         Returns ``message`` unchanged when there is no prior state so a
         stateless job's prompt is byte-for-byte what it was before. The block
         is rendered as sorted ``key=value`` lines so the agent can pick up a
-        cursor / watermark and do incremental work.
+        cursor / watermark and do incremental work. The executor's own record
+        of open failures lives in the same state and is not for the model.
         """
+        state = {k: v for k, v in state.items() if k not in ("incident", "consecutive")}
         if not state:
             return message
         try:
@@ -1529,6 +1535,11 @@ class ScheduledAgentExecutor:
             except Exception:  # pragma: no cover - defensive
                 pass
 
+    @staticmethod
+    def _runs_after(job: "ScheduleJob", instant: float) -> bool:
+        """Whether a job that has just run and failed can still run after ``instant``."""
+        return job.enabled and job.schedule.kind != "at" and not job.should_retire(instant)
+
     async def _maybe_deliver_hold(
         self, job: "ScheduleJob", result: JobResult, held_until: float,
     ) -> None:
@@ -1624,8 +1635,11 @@ class ScheduledAgentExecutor:
         original = getattr(agent, "tools", None)
         if not original:
             return None
-        filtered = self._run_policy.filter_tools(list(original))
-        if len(filtered) == len(original):
+        # A lone tool, such as ``tools=MCP(...)``, counts as a list of one.
+        tools = list(original) if isinstance(original, (list, tuple, set, frozenset)) else [original]
+        filtered = self._run_policy.filter_tools(tools)
+        # An MCP server that keeps some of its tools is replaced, not removed.
+        if len(filtered) == len(tools) and all(a is b for a, b in zip(filtered, tools)):
             return None
         try:
             agent.tools = filtered
@@ -1713,7 +1727,7 @@ class ScheduledAgentExecutor:
 
     async def _dispatch_delivery(
         self, delivery: "DeliveryTarget", text: str, authored_by: str = "agent",
-        *, job: Optional["ScheduleJob"] = None,
+        *, job: Optional["ScheduleJob"] = None, notice_key: Optional[str] = None,
     ) -> bool:
         """Deliver ``text`` to ``delivery``, preferring the live adapter.
 
@@ -1740,6 +1754,10 @@ class ScheduledAgentExecutor:
         ``job`` is given for a job's result, not for notices. If this process
         cannot send the result itself, a running gateway that has the channel
         is asked to send it (see :mod:`._handoff`).
+
+        ``notice_key`` names a failure or recovery notice. Without a name an
+        equal text counts as a repeat, and the second alert for an error that
+        came back is not sent.
         """
         if job is not None:
             from ._handoff import hand_over, handed_over_before, run_key
@@ -1752,6 +1770,8 @@ class ScheduledAgentExecutor:
                 kwargs["authored_by"] = authored_by
             if job is not None and run_key(job):
                 kwargs["run_key"] = run_key(job)
+            elif notice_key:
+                kwargs["run_key"] = notice_key
             if kwargs:
                 try:
                     accepted = inspect.signature(self._deliver).parameters
@@ -1840,6 +1860,12 @@ class ScheduledAgentExecutor:
             for k in ("incident", "consecutive")
             if k in prior
         }
+        # A new error replaces the open incident before its own alert arrives.
+        # "told" keeps in mind that the user still waits for a recovery note.
+        before = state.get("incident")
+        told = isinstance(before, dict) and (before.get("state") == "alerted" or before.get("told"))
+        if told and result.status == "succeeded":
+            before["state"] = "alerted"
         record = _IncidentRecord(
             status=result.status,
             error=result.error,
@@ -1852,6 +1878,8 @@ class ScheduledAgentExecutor:
         except Exception as e:  # pragma: no cover - defensive
             logger.warning("Incident tracking failed for job '%s': %s", job.id, e)
             return None
+        if told and "incident" in state:
+            state["incident"]["told"] = True
         # Rebuild the would-be scratchpad from prior, replacing the incident
         # keys with the tracker's post-observation view (``incident`` may have
         # been popped on a recovery, so drop it when absent). One-shot jobs are
@@ -1892,6 +1920,21 @@ class ScheduledAgentExecutor:
                 job.id, e,
             )
 
+    def _name_notice(
+        self, job: "ScheduleJob", incident: Optional[Any], kind: str, delivery: "DeliveryTarget",
+    ) -> Optional[str]:
+        """Name one notice about an incident, so that a repeated send is recognised.
+
+        Every later run reads the incident from the state store. If the store
+        does not have it, a name would change with every run: return ``None``.
+        The target is part of the name, so a corrected chat gets the notice too.
+        """
+        stored = self._get_job_state(job).get("incident") or {}
+        if incident is None or stored.get("first_seen") != incident.first_seen:
+            return None
+        target = [getattr(delivery, k, None) for k in ("channel", "account", "channel_id", "thread_id")]
+        return f"{incident.job_id}:{incident.signature[:16]}:{incident.first_seen!r}:{kind}:{target}"
+
     async def _maybe_deliver_recovery(
         self, job: "ScheduleJob", result: JobResult,
     ) -> None:
@@ -1921,7 +1964,10 @@ class ScheduledAgentExecutor:
             return
         summary = f"✅ Scheduled job '{getattr(job, 'name', job.id)}' recovered."
         try:
-            if await self._dispatch_delivery(delivery, summary, authored_by="external"):
+            if await self._dispatch_delivery(
+                delivery, summary, authored_by="external",
+                notice_key=self._name_notice(job, incident, "recovered", delivery),
+            ):
                 self._commit_incident(job, pending)
                 logger.info("Delivered recovery note for job '%s'", job.id)
             else:
@@ -1966,6 +2012,7 @@ class ScheduledAgentExecutor:
         # deliver only when a fresh alert is due. When no state store backs the
         # executor, ``_observe_incident`` returns ``None`` and we fall through
         # to the prior stateless send so failure alerting still works.
+        incident: Optional[Any] = None
         pending: Optional[Dict[str, Any]] = None
         observed = self._observe_incident(job, result)
         if observed is not None:
@@ -1975,12 +2022,19 @@ class ScheduledAgentExecutor:
                 # Still commit the advanced counters so the threshold tracks.
                 self._commit_incident(job, pending)
                 return
+            if pending:  # saved before the send, so a retry finds the same incident
+                self._commit_incident(
+                    job, {**pending, "incident": {**pending["incident"], "state": "detected"}},
+                )
         summary = (
             f"⚠️ Scheduled job '{getattr(job, 'name', job.id)}' failed: "
             f"{result.error or 'unknown error'}"
         )
         try:
-            if await self._dispatch_delivery(delivery, summary, authored_by="external"):
+            if await self._dispatch_delivery(
+                delivery, summary, authored_by="external",
+                notice_key=self._name_notice(job, incident, "failed", delivery),
+            ):
                 result.delivered = True
                 self._commit_incident(job, pending)
                 logger.info("Delivered failure summary for job '%s'", job.id)

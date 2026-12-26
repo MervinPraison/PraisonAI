@@ -19,6 +19,8 @@ ACCESS_KEYS = (
     "allowed_users", "allowlist", "blocklist", "allowed_channels", "admin_users",
     "user_allowed_commands", "unknown_user_policy", "owner_user_id",
 )
+# WhatsApp's own settings for the same purpose; see ``whatsapp_filter``.
+RESPOND_KEYS = ("respond_to", "respond_to_groups", "respond_to_all")
 # Ids are phone numbers here ("+1 555", "1555@s.whatsapp.net", "1555").
 _PHONE_PLATFORMS = ("whatsapp", "signal")
 _UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
@@ -53,7 +55,7 @@ def top_level_access(cfg: Mapping[str, Any]) -> Dict[str, Any]:
     """The access settings a single-bot file has at its top level, as a channel block takes them."""
     return {
         key: [str(v) for v in value] if isinstance(value, list) else str(value)
-        for key in ACCESS_KEYS if (value := cfg.get(key)) is not None
+        for key in (*ACCESS_KEYS, *RESPOND_KEYS) if (value := cfg.get(key)) is not None
     }
 
 
@@ -63,14 +65,27 @@ def user_ids(cfg: Mapping[str, Any]) -> List[str]:
     return [i for i in ids if not i.startswith("${")]  # an unset variable names nobody
 
 
+def _names_nobody(value: Any) -> bool:
+    """Whether a list is written but empty, as from an unset ``${VAR}``. ``[]`` is not written."""
+    return bool(value or value == "") and all(i.startswith("${") for i in split_ids(value))
+
+
 def written_policy(cfg: Mapping[str, Any]) -> str:
     """The ``unknown_user_policy`` that *cfg* asks for, or ``""`` when it asks for none.
 
     A user list that is written but names nobody (an unset ``${VAR}``, an empty
-    access group) asks for ``deny``. ``[]`` counts as not written.
+    access group) asks for ``deny``. ``[]`` counts as not written. So does a
+    ``blocklist`` from an unset variable, also next to ``allow``: whom it should
+    keep out is not known.
     """
     policy = cfg.get("unknown_user_policy")
     policy = policy.strip().lower() if isinstance(policy, str) else ""
+    if policy in ("", "allow") and _names_nobody(cfg.get("blocklist")):
+        logger.warning(
+            "blocklist is set but names nobody (is an environment variable unset?), so "
+            "unknown users are refused. List user ids, or write blocklist: [] to block nobody."
+        )
+        return "deny"
     written = any(v or v == "" for v in (cfg.get("allowed_users"), cfg.get("allowlist")))
     if policy or not written or user_ids(cfg):
         return policy
@@ -89,6 +104,12 @@ def channel_access_kwargs(cfg: Mapping[str, Any]) -> Dict[str, Any]:
         kwargs["allowed_users"] = allowed
     if channels := split_ids(cfg.get("allowed_channels")):
         kwargs["allowed_channels"] = channels
+    if _names_nobody(cfg.get("allowed_channels")):
+        logger.warning(
+            "allowed_channels is set but names no chat (is an environment variable unset?), so "
+            "no chat is on the list. List chat ids, or write allowed_channels: [] to allow every chat."
+        )
+        kwargs["allowed_channels"] = ["(none)"]  # an empty list would allow every chat
     policy = written_policy(cfg)
     if policy:
         kwargs["unknown_user_policy"] = policy
@@ -99,7 +120,7 @@ def channel_access_kwargs(cfg: Mapping[str, Any]) -> Dict[str, Any]:
     for key in ("admin_users", "user_allowed_commands"):
         if cfg.get(key) is not None:  # empty = no admins, no extra commands
             metadata[key] = split_ids(cfg[key])
-    if policy == "deny":  # BotConfig cannot tell a written deny from its default
+    if policy == "deny":  # kept apart from the default of BotConfig, see ``denies_unknown``
         metadata["deny_unknown_users"] = True
     if metadata:
         kwargs["metadata"] = metadata
@@ -133,6 +154,58 @@ def with_access(config: Any, access: Mapping[str, Any]) -> Any:
     return merged
 
 
+def whatsapp_filter(cfg: Mapping[str, Any]) -> Dict[str, Any]:
+    """WhatsApp's own settings for who is answered, as ``WhatsAppBot`` takes them.
+
+    ``respond_to`` and ``respond_to_groups`` are second names for
+    ``allowed_numbers`` and ``allowed_groups``. ``None`` stands for not written,
+    ``[""]`` for a list that is written but names nobody.
+    """
+    def ids(*keys: str) -> List[str] | None:
+        written = [v for key in keys if (v := cfg.get(key)) is not None and v != []]
+        return [i for v in written for i in split_ids(v)] or ([""] if written else None)
+
+    everyone = cfg.get("respond_to_all")
+    if not isinstance(everyone, (bool, int, type(None))):  # a list of people is not a yes
+        everyone = str(everyone).strip().lower() in ("1", "true", "yes", "on")
+    return {
+        "allowed_numbers": ids("allowed_numbers", "respond_to"),
+        "allowed_groups": ids("allowed_groups", "respond_to_groups"),
+        "respond_to_all": everyone,
+    }
+
+
+def _own_filter(channel: Any) -> Dict[str, Any]:
+    """The ``whatsapp_filter`` of a channel block of the config schema."""
+    keys = ("allowed_numbers", "allowed_groups", *RESPOND_KEYS)
+    return whatsapp_filter({key: getattr(channel, key, None) for key in keys})
+
+
+def web_responds_to_all(channel: Any) -> bool:
+    """``respond_to_all`` of WhatsApp Web for a channel block of the config schema.
+
+    Web mode runs on a personal account, so by default it answers the account itself.
+    ``respond_to_all: true`` or a written ``unknown_user_policy: allow`` opens it to
+    everyone, ``allowed_channels`` to everyone in the chats it lists. A user list, a
+    blocklist, ``deny`` or ``pair`` wins over all three.
+    """
+    policy = channel.unknown_user_policy
+    if channel.allowed_users or channel.allowlist or channel.blocklist or policy in ("deny", "pair"):
+        return False
+    only = _own_filter(channel)
+    if only["respond_to_all"] is not None:
+        return bool(only["respond_to_all"])
+    opened = policy == "allow" or bool(split_ids(getattr(channel, "allowed_channels", None)))
+    return opened and not (only["allowed_numbers"] or only["allowed_groups"])
+
+
+def with_numbers(config: Any, only: Mapping[str, Any]) -> Any:
+    """*config* with the numbers of a ``whatsapp_filter`` in ``allowed_users`` (Cloud mode)."""
+    if not only["allowed_numbers"] or only["respond_to_all"]:
+        return config
+    return with_access(config, channel_access_kwargs({"allowed_users": only["allowed_numbers"]}))
+
+
 def accepts(adapter_cls: Any, name: str) -> bool:
     """Whether the adapter's constructor takes the keyword *name*."""
     params = inspect.signature(adapter_cls).parameters
@@ -146,6 +219,17 @@ def access_setting(config: Any, key: str) -> Any:
     if value is None and isinstance(metadata, dict):
         value = metadata.get(key)
     return value
+
+
+def denies_unknown(config: Any) -> bool:
+    """Whether ``unknown_user_policy: deny`` was written, in a channel block or in Python.
+
+    ``BotConfig`` gives its default a type of its own (older core releases do not).
+    """
+    if access_setting(config, "deny_unknown_users"):
+        return True
+    default, policy = (getattr(c, "unknown_user_policy", None) for c in (type(config), config))
+    return isinstance(default, str) and type(default) is not str and type(policy) is str and policy == "deny"
 
 
 def bare_id(entry: Any, platform: str) -> str:
@@ -257,6 +341,49 @@ def pairing_note(config: Any, platform: str, relayed: bool = False) -> str:
         f"get no answer. This does not affect {owner}already paired users. To let people "
         "write, list them in allowed_users."
     )
+
+
+def access_note(config: Any, platform: str, relayed: bool = False, everyone: Any = None) -> str:
+    """Who is answered on a channel that does not refuse unknown users by itself, else ``""``.
+
+    Takes a ``BotConfig`` or a channel block of the config schema. *everyone* is
+    WhatsApp Web's own answer, where ``respond_to_all`` decides.
+    """
+    policy = getattr(config, "unknown_user_policy", None)
+    if platform in _NO_USER_POLICY and not relayed:
+        if policy == "pair":
+            return ""  # see ``pairing_note``
+        return "this channel does not check senders, so allowed_users, blocklist and " \
+            "unknown_user_policy have no effect. " + (
+                "Whoever types in this terminal is answered." if platform == "local"
+                else "Every request with a valid signature reaches the agent.")
+    web = everyone is not None
+    if everyone is None:
+        block = not hasattr(type(config), "unknown_user_policy")  # there, an unset policy is None
+        users = user_ids({k: getattr(config, k, None) for k in ("allowed_users", "allowlist")})
+        everyone = (relayed or platform in _PHONE_PLATFORMS) and not (
+            users or policy in ("allow", "pair") or denies_unknown(config) or (block and policy == "deny"))
+        if everyone and block and platform == "whatsapp":
+            web = str(getattr(config, "whatsapp_mode", None)).strip().lower() == "web"
+            only = _own_filter(config)
+            everyone = web_responds_to_all(config) if web else (
+                only["respond_to_all"] or not only["allowed_numbers"])
+    if not everyone:
+        return ""
+    whom = "everyone who can message it"
+    if chats := split_ids(getattr(config, "allowed_channels", None)):
+        whom = "everyone in the chats in allowed_channels"
+    if split_ids(access_setting(config, "blocklist")):
+        whom += ", except users on the blocklist"
+    note = (
+        f"no setting limits who may write, so the bot answers {whom}. To limit it, "
+        "set allowed_users, or set unknown_user_policy to deny or pair."
+    )
+    if web or chats:
+        return note
+    return note + (" In a later release this channel answers only listed users by default. To keep "
+                   "answering everyone, set unknown_user_policy: allow for it in bot.yaml, "
+                   "gateway.yaml or BotConfig.")
 
 
 def is_sender_blocked(config: Any, user_id: Any, platform: str = "", username: Any = None) -> bool:

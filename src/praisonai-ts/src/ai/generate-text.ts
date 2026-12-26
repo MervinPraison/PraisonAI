@@ -3,6 +3,9 @@
  * 
  * Provides generateText and streamText functions that wrap the AI SDK.
  * These are the primary text generation primitives.
+ *
+ * With `maxSteps` the AI SDK runs its own tool loop, not the one of `agent/loop/`:
+ * its steps, callbacks and stream parts are what callers of these functions get.
  */
 
 import type { Message } from './types';

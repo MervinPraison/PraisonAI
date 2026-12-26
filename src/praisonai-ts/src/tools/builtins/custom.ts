@@ -96,7 +96,7 @@ export async function registerNpmTool(
   toolName?: string
 ): Promise<PraisonTool<unknown, unknown>> {
   try {
-    const pkg = await import(packageName);
+    const pkg = await import(/* webpackIgnore: true */ /* turbopackIgnore: true */ /* @vite-ignore */ packageName);
     
     // Try to find the tool export
     const toolExport = toolName 
@@ -201,7 +201,7 @@ export async function registerLocalTool(
   try {
     // Resolve the path
     const resolvedPath = nodeRequire().resolve(filePath, { paths: [process.cwd()] });
-    const tool = exportedTool(await import(resolvedPath), filePath, toolName);
+    const tool = exportedTool(await import(/* webpackIgnore: true */ /* turbopackIgnore: true */ /* @vite-ignore */ resolvedPath), filePath, toolName);
 
     const metadata: ToolMetadata = {
       id: `local:${filePath}${toolName ? `:${toolName}` : ''}`,

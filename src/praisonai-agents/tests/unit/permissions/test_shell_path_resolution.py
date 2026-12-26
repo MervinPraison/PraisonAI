@@ -51,7 +51,7 @@ def box(tmp_path, monkeypatch):
 
 
 def denied(pm, tool="execute_command", **arguments):
-    agent = types.SimpleNamespace(_permission_manager=pm, name="assistant")
+    agent = types.SimpleNamespace(_permission_manager=pm, _deny_manager=lambda: pm, name="assistant")
     return ToolExecutionMixin._check_permission_manager_deny(agent, tool, arguments) is not None
 
 

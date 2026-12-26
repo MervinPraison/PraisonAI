@@ -605,11 +605,11 @@ export class PlanningAgent {
   }
 
   /**
-   * Create a plan for a task
+   * Create a plan for a task. An Agent with `planning` gives `ask`, and answers by its own model connection.
    */
-  async createPlan(task: string, signal?: AbortSignal): Promise<Plan> {
-    const agent = await this.getAgent();
-    
+  async createPlan(
+    task: string, signal?: AbortSignal, ask?: (messages: Array<{ role: string; content: string }>) => Promise<string>,
+  ): Promise<Plan> {
     const planPrompt = `Create a step-by-step plan for: ${task}
 
 Return ONLY a numbered list of steps, one per line. Example:
@@ -617,7 +617,9 @@ Return ONLY a numbered list of steps, one per line. Example:
 2. Second step
 3. Third step`;
 
-    const response = await agent.chat(planPrompt, undefined, signal);
+    const response: string = ask
+      ? await ask([{ role: 'system', content: this.config.instructions! }, { role: 'user', content: planPrompt }])
+      : await (await this.getAgent()).chat(planPrompt, undefined, signal);
     
     // Parse the response into steps
     const plan = new Plan({ name: task });

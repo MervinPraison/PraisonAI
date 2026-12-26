@@ -965,13 +965,16 @@ def _fetch_gateway(host: str, port: int, path: str, timeout: float = 5.0):
     import urllib.error
     import urllib.request
 
-    url = f"http://{host}:{port}{path}"
+    from praisonai_bot.gateway.port_utils import local_endpoint
+
+    scheme, tls = local_endpoint(host, port)
+    url = f"{scheme}://{host}:{port}{path}"
     try:
         req = urllib.request.Request(url)
         token = _resolve_gateway_auth_token()
         if token and host in _LOOPBACK_HOSTS:
             req.add_header("Authorization", f"Bearer {token}")
-        with urllib.request.urlopen(req, timeout=timeout) as response:
+        with urllib.request.urlopen(req, timeout=timeout, **tls) as response:
             return response.status, json.loads(response.read().decode())
     except urllib.error.HTTPError as exc:
         return exc.code, None
@@ -1806,8 +1809,9 @@ def _resolve_gateway_rest_url(
                 resolved_port = 8765
         else:
             resolved_port = port
+        scheme = "http"
         try:
-            from praisonai_bot.gateway.port_utils import GatewayPIDLock
+            from praisonai_bot.gateway.port_utils import GatewayPIDLock, local_endpoint
 
             # Key the lock lookup by the requested host+port so a gateway on a
             # non-default endpoint is found instead of silently probing 8765.
@@ -1816,10 +1820,10 @@ def _resolve_gateway_rest_url(
             ).get_lock_info()
             if info and info.get("is_running"):
                 resolved_host, resolved_port = info["host"], info["port"]
+            scheme, _ = local_endpoint(resolved_host, resolved_port)
         except Exception:  # pragma: no cover — advisory only
             pass
         parsed = urlparse(f"http://{resolved_host}:{resolved_port}")
-        scheme = "http"
 
     rest_url = urlunparse(
         (scheme, parsed.netloc, parsed.path, parsed.params, parsed.query, parsed.fragment)
@@ -1837,15 +1841,28 @@ def _channel_control(
     port: Optional[int] = None,
 ) -> None:
     """POST a pause/resume/reconnect action to the running gateway."""
-    import requests
+    import json
     import sys
+    import urllib.request
+    from urllib.parse import quote, urlsplit
+
+    from praisonai_bot.gateway.port_utils import local_endpoint
 
     rest_url = _resolve_gateway_rest_url(url, host=host, port=port)
     try:
-        response = requests.post(f"{rest_url}api/channels/{name}/{action}", timeout=10)
-        response.raise_for_status()
+        endpoint = f"{rest_url}api/channels/{quote(name)}/{action}"
+        if url:
+            import requests
 
-        result = response.json()
+            response = requests.post(endpoint, timeout=10)
+            response.raise_for_status()
+            result = response.json()
+        else:
+            at = urlsplit(rest_url)
+            _, tls = local_endpoint(at.hostname, at.port)
+            request = urllib.request.Request(endpoint, method="POST")
+            with urllib.request.urlopen(request, timeout=10, **tls) as response:
+                result = json.loads(response.read())
         if result.get("success"):
             print(f"✅ Channel '{name}' {action}{'ed' if action != 'pause' else 'd'} successfully")
         else:
@@ -2903,7 +2920,7 @@ def gateway_schedule_add(
     channel: Optional[str] = typer.Option(None, "--channel", help="Delivery platform, e.g. telegram"),
     channel_id: Optional[str] = typer.Option(None, "--channel-id", help="Delivery chat/channel id"),
     pre_run: Optional[str] = typer.Option(None, "--pre-run", help="Optional shell go/no-go gate"),
-    session_id: Optional[str] = typer.Option(None, "--session-id", help="Delivery session ID used for idle checks and shared context"),
+    session_id: Optional[str] = typer.Option(None, "--session-id", help="Session ID for delivery, idle checks and shared context. Needs --channel, or --session-target main to run silently in that session"),
     session_target: Optional[str] = typer.Option(None, "--session-target", help="Agent context: main or isolated"),
     idle_only: bool = typer.Option(False, "--idle-only", help="Spend the scheduled slot without running if the delivery session is active"),
     idle_threshold: Optional[float] = typer.Option(None, "--idle-threshold", min=0.0, help="Minimum idle time in seconds"),

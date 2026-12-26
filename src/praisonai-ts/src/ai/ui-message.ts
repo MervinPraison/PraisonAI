@@ -5,8 +5,9 @@
  * Compatible with AI SDK v6's UIMessage format for seamless integration.
  */
 
-import { redactError, redactText } from '../observability/redact';
+import { redactError } from '../observability/redact';
 import { randomUUID } from '../utils/uuid';
+import { publicText, toolErrorText } from '../utils/web-server';
 
 // ============================================================================
 // Core Types
@@ -505,7 +506,7 @@ class UIMessageChunks {
         this.toolsDone = true;
         return [event.ok
           ? { type: 'tool-output-available', toolCallId: event.callId, output: event.output }
-          : { type: 'tool-output-error', toolCallId: event.callId, errorText: redactText(String(event.output)) }];
+          : { type: 'tool-output-error', toolCallId: event.callId, errorText: toolErrorText(event) }];
       case 'finish': {
         if (typeof event.text !== 'string') break;
         // A team that stopped before it had an answer.
@@ -698,7 +699,7 @@ export function pipeUIMessageStreamToResponse(
       response.end();
     } catch (error) {
       if (gone) return;
-      response.write(`data: ${JSON.stringify({ error: redactText(String(error)) })}\n\n`);
+      response.write(`data: ${JSON.stringify({ error: publicText(error, String(error)) })}\n\n`);
       response.end();
     }
   })();

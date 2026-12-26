@@ -28,8 +28,11 @@ from praisonaiagents.ui.agui.types import (
     StepFinishedEvent,
     StateSnapshotEvent,
 )
-from praisonaiagents.ui.protocols import A2UI_MIME_TYPE
+from praisonaiagents._logging import get_logger
+from praisonaiagents.ui.protocols import is_a2ui_mime_type
 from praisonaiagents.streaming.events import StreamEventType as _SE
+
+logger = get_logger(__name__)
 
 # Identifies which AG-UI run owns the current task/thread. The agent's
 # stream_emitter is shared by every request served by one Agent, and its
@@ -272,6 +275,14 @@ def create_run_error_event(
     return RunErrorEvent(message=message, code=code)
 
 
+def _run_failed_event(error: Any, run_id: str = "") -> RunErrorEvent:
+    """The error event of a failed run. The cause can name files, hosts or keys,
+    so it goes to the log and the client gets a fixed text."""
+    exc_info = error if isinstance(error, BaseException) else None
+    logger.error("AG-UI run %s failed: %s", run_id, error, exc_info=exc_info)
+    return create_run_error_event("The agent could not finish this run.")
+
+
 # Step Events
 
 def create_step_started_event(step_name: str) -> StepStartedEvent:
@@ -333,7 +344,7 @@ async def async_stream_response(
     except Exception as e:
         if message_started:
             yield TextMessageEndEvent(message_id=message_id)
-        yield create_run_error_event(str(e))
+        yield _run_failed_event(e, run_id)
 
 
 # --- AG-UI disposition of every StreamEventType -------------------------------
@@ -429,12 +440,12 @@ def stream_event_to_agui_events(
             *buffer.close_tool_call(tool_call_id),
             create_tool_result_event(buffer.wire_id(tool_call_id), str(content)),
         ]
-        if isinstance(raw_result, dict) and raw_result.get("mime_type") == A2UI_MIME_TYPE:
+        if isinstance(raw_result, dict) and is_a2ui_mime_type(raw_result.get("mime_type")):
             events.append(
                 CustomEvent(
                     name="a2ui",
                     value={
-                        "mime_type": A2UI_MIME_TYPE,
+                        "mime_type": raw_result["mime_type"],
                         "messages": raw_result.get("messages", []),
                         "surface_id": _infer_a2ui_surface_id(raw_result),
                     },
@@ -475,7 +486,7 @@ def stream_event_to_agui_events(
         return buffer.close_tool_call(tool_call_id)
 
     if event.type == StreamEventType.ERROR:
-        return [create_run_error_event(event.error or event.content or "unknown error")]
+        return [_run_failed_event(event.error or event.content or "unknown error")]
 
     # Recoverable conditions. These are not RunErrorEvent: the run continues, but
     # a client that is never told cannot explain a stall or a changed model.
@@ -484,8 +495,9 @@ def stream_event_to_agui_events(
             CustomEvent(
                 name=_RECOVERABLE_EVENTS[event.type],
                 value={
-                    "message": event.error or event.content or "",
-                    "metadata": event.metadata or {},
+                    "message": event.content or "",
+                    # ``reason`` of a retry is the text of the provider's error.
+                    "metadata": {k: v for k, v in (event.metadata or {}).items() if k != "reason"},
                 },
             )
         ]
@@ -621,7 +633,7 @@ async def async_stream_agent_response(
 
     except Exception as e:
         if not errored:
-            yield create_run_error_event(str(e))
+            yield _run_failed_event(e, run_id)
     finally:
         if original_emitter is not None:
             original_emitter.remove_callback(on_stream_event)
@@ -683,4 +695,4 @@ async def async_stream_agents_response(
         yield create_run_finished_event(thread_id, run_id)
         
     except Exception as e:
-        yield create_run_error_event(str(e))
+        yield _run_failed_event(e, run_id)

@@ -20,7 +20,7 @@
 import { isSchemaObject, toToolParameters } from '../schema/to-json-schema';
 import { checkArguments, ToolValidationError } from '../schema/check-arguments';
 import type { ToolContext } from './decorator';
-import type { ArgsOf, InputOf, NotASchema, SchemaLike, Written } from './infer';
+import type { Infer, InputOf, NotASchema, Schema, Written } from './infer';
 
 export { ToolValidationError };
 
@@ -205,8 +205,8 @@ interface CreateToolConfig<TParams, TResult> {
  * With a schema object (zod, Valibot, ...) as `parameters`, the type of the
  * arguments follows from it.
  */
-export function createTool<TSchema extends SchemaLike, TResult = any>(
-  config: CreateToolConfig<ArgsOf<TSchema>, TResult> & { parameters: TSchema }
+export function createTool<TSchema extends Schema, TResult = any>(
+  config: CreateToolConfig<Infer<TSchema>, TResult> & { parameters: TSchema }
 ): BaseTool<InputOf<TSchema>, TResult>;
 export function createTool<TParams = any, TResult = any>(
   config: CreateToolConfig<TParams, TResult> & NotASchema

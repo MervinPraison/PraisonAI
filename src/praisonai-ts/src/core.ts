@@ -13,9 +13,13 @@
  */
 
 export { Agent } from './agent/simple';
+export type { EndedRun } from './agent/run-outcome';
 export type {
   AgentEvent,
+  AgentOptions,
+  AgentRunOptions,
   AgentStreamOptions,
+  RunOptions,
   SimpleAgentConfig,
   StopReason,
 } from './agent/simple';
@@ -27,6 +31,7 @@ export { Task, type TeamTask } from './agent/public-task';
 
 export { tool, FunctionTool, type ToolConfig, type ToolContext } from './tools/decorator';
 export { createTool, type ToolParameters } from './tools/base';
+export type { Infer, Schema } from './tools/infer';
 
 export { handoff, Handoff } from './agent/handoff';
 export type { HandoffConfig } from './agent/handoff';

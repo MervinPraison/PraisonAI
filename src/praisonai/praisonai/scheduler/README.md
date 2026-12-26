@@ -28,6 +28,7 @@ Supports multiple schedule formats:
 - ✅ Execution statistics tracking
 - ✅ Graceful shutdown with timeout
 - ✅ `max_cost` also counts a model call cut by `timeout`, once the provider has answered it
+  (for a blueprint, whose runs each have a new agent, such late costs of the last 64 runs are counted)
 - ✅ `run_immediately` option
 - ✅ Thread-safe operation
 
@@ -136,8 +137,8 @@ stats = scheduler.get_stats()
 - Automatic retry on failure
 - Exponential backoff (30s, 60s, 90s...)
 - Configurable max retries
-- A run that failed or timed out after it had started a tool is not run again,
-  unless all tools are marked `restart_safe=True`
+- A run that failed or timed out after it had started a tool, or the `handler` of a
+  team's task, is not run again, unless all of them are marked `restart_safe=True`
 - An autonomous run that stops without an answer (iteration limit, loop, needs help)
   counts as failed and is not run again
 

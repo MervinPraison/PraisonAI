@@ -81,6 +81,12 @@ export class TurnTranscript {
     return wasShown;
   }
 
+  /** The answer that the conversation ends with: after tools, in the model's own words also when a schema was given. */
+  get answer(): unknown {
+    const last = this.sent[this.sent.length - 1];
+    return isFinalAnswer(last) ? last.content : '';
+  }
+
   /** Length of the conversation when the latest answer was asked for. */
   private answerAt(): number {
     const messages = this.messages ?? [];

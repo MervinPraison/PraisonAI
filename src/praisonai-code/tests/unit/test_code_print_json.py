@@ -557,3 +557,43 @@ def test_profiled_code_agent_kwargs_match_constructor(monkeypatch):
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+@pytest.mark.parametrize("cut", [True, False], ids=["cut", "answer that reads like the notice"])
+@pytest.mark.parametrize("surface", ["json", "text", "code --profile", "chat --profile"])
+def test_a_cut_turn_is_no_answer(monkeypatch, tmp_path, capsys, surface, cut, litellm_cut):
+    """LiteLLM replies with a notice when a limit or a cancel ends a turn; the native route raises."""
+    import praisonaiagents
+    import typer
+
+    from praisonai_code.cli.commands.chat import _run_profiled_chat
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    notice = "Task interrupted: timeout"
+
+    class _Agent:
+        def __init__(self, **kwargs):
+            pass
+
+        def start(self, prompt):
+            return litellm_cut(self, "timeout") if cut else notice
+
+    monkeypatch.setattr(praisonaiagents, "Agent", _Agent)
+    run = {
+        "code --profile": lambda: code_module._run_profiled_code("go"),
+        "chat --profile": lambda: _run_profiled_chat("go"),
+    }.get(surface, lambda: code_module._run_print_code("go", output_format=surface))
+    if cut:
+        with pytest.raises(typer.Exit) as error:
+            run()
+        assert error.value.exit_code == 1
+    else:
+        run()
+    out = capsys.readouterr().out
+    if surface == "json":
+        payload = json.loads(out)
+        assert (payload["result"], payload["status"]) == ((None, "error") if cut else (notice, "ok"))
+    else:
+        assert (notice in out) is not cut
+    if "--profile" in surface:
+        assert " Profiling " in out  # also when the turn was cut

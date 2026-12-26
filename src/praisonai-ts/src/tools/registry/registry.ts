@@ -230,7 +230,7 @@ export class ToolsRegistry {
     const { packageName } = registered.metadata;
     let installed: boolean;
     try {
-      await import(packageName);
+      await import(/* webpackIgnore: true */ /* turbopackIgnore: true */ /* @vite-ignore */ packageName);
       installed = true;
     } catch (error) {
       // A package for ES modules only is there, though `require` cannot load it.

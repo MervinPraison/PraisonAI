@@ -613,6 +613,16 @@ _SAMPLING_STRICT_REASONING_PROVIDERS = frozenset(
 )
 
 
+def litellm_provider(model_name: str):
+    """The provider LiteLLM sends ``model_name`` to, or ``None`` for a name it does not know."""
+    try:
+        from .._logging import configure_litellm
+        configure_litellm()  # else it prints a hint for each unknown name
+        return _get_litellm().get_llm_provider(model=model_name)[1]
+    except Exception:  # an unknown name, or no LiteLLM
+        return None
+
+
 @lru_cache(maxsize=256)
 def max_output_tokens(model_name: str):
     """Best-effort maximum *output* tokens for a model, or ``None`` if unknown.

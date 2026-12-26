@@ -10,7 +10,7 @@
 
 import type { Agent } from '../simple';
 import type { Task, TaskOutput } from '../types';
-import { buildTaskOutput } from './task-output';
+import { checkedTaskOutput, wholeJson } from './task-output';
 
 const REJECTED = 'Guardrail validation failed';
 
@@ -123,8 +123,10 @@ async function applyGuardrail(task: Task, output: TaskOutput, judge: GuardrailJu
     const accepted = typeof (payload as TaskOutput | undefined)?.raw === 'string' ? payload as TaskOutput : output;
     if (accepted === output && output.raw === original) return { output };
     if (task.outputJson === undefined && task.outputPydantic === undefined) return { output: accepted };
-    const rebuilt = buildTaskOutput(task, accepted.raw, output.agent);
-    return rebuilt.outputFormat === 'RAW'
-        ? { output: accepted, rejection: 'The guardrail changed the answer, and the new answer is not the JSON object the task asked for' }
+    const before = task.nonFatalErrors.length;
+    const rebuilt = await checkedTaskOutput(task, wholeJson(accepted.raw) ?? accepted.raw, output.agent);
+    const problems = task.nonFatalErrors.slice(before);
+    return problems.length > 0
+        ? { output: accepted, rejection: `The guardrail changed the answer, and the new answer is not what the task asked for (${problems.join('; ')})` }
         : { output: rebuilt };
 }

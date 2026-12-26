@@ -12,6 +12,7 @@ import type { TeamTaskStatus } from './team-options';
 import type { SavedTask, SavedTeam } from './team-session';
 import type { AgentUsageDetails } from './features/budget';
 import type { ContextManager } from '../context/manager';
+import { checkedTaskOutput } from './engine/task-output';
 import { UsageTotals, renderTeamUsage, reportTeamUsage, summariseTeamUsage, type TeamUsageReport, type TeamUsageSummary } from './team-usage';
 import { Logger } from '../utils/logger';
 
@@ -24,8 +25,15 @@ interface TaskEntry {
   task?: Task;
   status: TeamTaskStatus;
   result?: string;
+  value?: unknown;
   error?: string;
   ranOn?: string;
+}
+
+/** A task of a checkpoint, with its answer as the Task's schema gives it. */
+interface RestoredTask extends SavedTask {
+  output?: TaskOutput;
+  problems?: string[];
 }
 
 /** The fields of {@link AgentTeam} that are read and restored here. */
@@ -57,7 +65,7 @@ export abstract class TeamState {
   /** Python parity: _state. */
   private readonly _state = new Map<string, unknown>();
   /** The checkpoint the next run goes on from. */
-  private _resume?: SavedTeam;
+  private _resume?: SavedTeam & { tasks: RestoredTask[] };
   /** Tokens of the managers and planners of runs, which are not members. */
   private readonly _coordinatorUsage = new UsageTotals();
   /** Checkpoints are written one after the other, so the newest stays. */
@@ -174,6 +182,7 @@ export abstract class TeamState {
           name: entry.name,
           status: entry.status,
           result: entry.result,
+          ...(entry.value !== undefined && { fitted: true }),
           error: entry.error,
           agent: entry.ranOn,
           retryCount: entry.task?.retryCount,
@@ -216,8 +225,9 @@ export abstract class TeamState {
       await Logger.warnAlways(`The team session ${JSON.stringify(sessionId)} was saved with other tasks: its state is restored, and every task will run.`);
       return true;
     }
-    this._resume = saved;
-    this.applyTasks(saved.tasks);
+    const tasks = await Promise.all(saved.tasks.map((task, i) => this.readAnswer(task, i, team.givenTasks[i].task)));
+    this._resume = { ...saved, tasks };
+    this.applyTasks(tasks);
     // The next run clears the tasks like any later run, and then takes up `_resume`.
     team._hasRun = true;
     return true;
@@ -248,19 +258,35 @@ export abstract class TeamState {
     return saved.content;
   }
 
-  private applyTasks(saved: readonly (SavedTask | undefined)[]): void {
+  /** An answer that fitted and does not any more, because the task has another schema by now, is asked for again. */
+  private async readAnswer(saved: SavedTask, index: number, task?: Task): Promise<RestoredTask> {
+    if (!task || saved.status !== 'completed') return saved;
+    const before = task.nonFatalErrors.length;
+    const { agents } = this.team;
+    // A generated name is another one in this process.
+    const agent = task.agent ?? agents.find(({ name }) => name === saved.agent) ?? agents[Math.min(index, agents.length - 1)];
+    const output = await checkedTaskOutput(task, saved.result ?? '', saved.agent, agent);
+    const problems = task.nonFatalErrors.splice(before);
+    if (problems.length === 0 || !saved.fitted) return { ...saved, output, problems };
+    await Logger.warnAlways(`The restored answer of task ${JSON.stringify(saved.name)} was given for another schema, so the task runs again. ${problems.join('; ')}`);
+    return { ...saved, status: 'not started', result: undefined };
+  }
+
+  private applyTasks(saved: readonly (RestoredTask | undefined)[]): void {
     this.team.givenTasks.forEach((entry, i) => {
       const from = saved[i];
       if (!from) return;
       const { task } = entry;
       entry.status = from.status;
       entry.result = from.result;
+      entry.value = from.output?.value;
       entry.error = from.error;
       entry.ranOn = from.agent;
       if (!task) return;
       task.status = from.status;
       task.retryCount = from.retryCount ?? 0;
-      task.result = from.status === 'completed' ? task.buildOutput(from.result ?? '', from.agent) : null;
+      task.result = from.output ?? null;
+      task.nonFatalErrors.push(...from.problems ?? []);
     });
   }
 
@@ -283,15 +309,18 @@ export abstract class TeamState {
   private usage(): UsageTotals {
     const totals = new UsageTotals(this._coordinatorUsage);
     const agents = [...this.team.agents, ...this.team.tasks.flatMap(({ agent, assignedAgent, task }) => [agent, assignedAgent, task?.agent])];
-    for (const agent of new Set<Partial<Agent> | undefined>(agents)) {
+    const counted = new Set<Partial<Agent> | undefined>(agents);
+    for (const agent of counted) {
       if (agent?.usageDetails) totals.add(agent.name ?? 'Agent', agent.usageDetails);
+      // The loop goes on to what is added here.
+      agent?.handoffs?.forEach(({ targetAgent }) => counted.add(targetAgent as Partial<Agent>));
     }
     return totals;
   }
 
   /**
-   * Tokens, model calls and cost of the agents of this team so far, in total, by
-   * model and by agent. An agent's work outside this team is included.
+   * Tokens, model calls and cost of the agents of this team, and of those they can hand
+   * off to, so far: in total, by model and by agent. An agent's work outside this team is included.
    */
   getTokenUsageSummary(): TeamUsageSummary {
     return summariseTeamUsage(this.usage());

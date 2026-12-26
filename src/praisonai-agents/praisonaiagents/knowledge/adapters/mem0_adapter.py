@@ -356,7 +356,9 @@ class Mem0Adapter:
         self._check_scope(user_id, agent_id, run_id, "get_all")
         
         try:
-            raw_results = self.memory.get_all(
+            from ...memory.adapters.factories import mem0_call
+            raw_results = mem0_call(
+                self.memory.get_all,
                 user_id=user_id,
                 agent_id=agent_id,
                 run_id=run_id,

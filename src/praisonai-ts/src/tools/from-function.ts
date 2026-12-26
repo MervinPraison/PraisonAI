@@ -49,6 +49,27 @@ export function describeFunction(fn: Function, name = fn.name): { parameters: an
   };
 }
 
+/**
+ * Whether `fn`, which so far got one object, is better called with the values of
+ * `args`: it has only plain parameters, `args` has a value for each that needs
+ * one and nothing else, and `fn` does not take the values out of an object itself.
+ */
+export function takesValues(fn: Function, args: Record<string, unknown>): boolean {
+  const { fields, positions } = inputs.get(fn) ?? readInput(fn, fn.name);
+  if (positions.length === 0 || positions.includes('all')) return false;
+  const names = fields.map(field => field.name);
+  const given = Object.keys(args);
+  if (!given.every(key => names.includes(key)) || !fields.every(field => field.optional || given.includes(field.name))) return false;
+  const any = `(?:${names.map(name => name.replace(/\$/g, '\\$&')).join('|')})(?![\\w$])`;
+  const readsObject = new RegExp([
+    `(?<![\\w$.])${any}\\s*(?:\\?\\.|\\.)\\s*${any}`, // query.query
+    `(?<![\\w$.])${any}\\s*(?:\\?\\.)?\\[\\s*['"\`]${any}`, // query['query']
+    `\\}\\s*=\\s*${any}`, // const { query: text } = query
+    `(?:Object\\.\\w+|JSON\\.stringify)\\(\\s*${any}`,
+  ].join('|'));
+  return !readsObject.test(Function.prototype.toString.call(fn));
+}
+
 function readInput(fn: Function, name: string): FunctionInput {
   const source = Function.prototype.toString.call(fn);
   const fields: Field[] = [];

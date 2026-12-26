@@ -777,6 +777,9 @@ def run_server(port: int, host: str = "127.0.0.1", use_public: bool = False):
     # Build the app here (server entry point) — this is the only place local
     # tools.py is loaded, and only when PRAISONAI_ALLOW_LOCAL_TOOLS is set.
     app = build_call_app(load_local_tools=True)
+    from praisonai_code.cli.features._approval_bridge import mark_served_to_others
+
+    mark_served_to_others()
     uvicorn.run(app, host=host, port=port, log_level="warning")
 
 def main(args=None):

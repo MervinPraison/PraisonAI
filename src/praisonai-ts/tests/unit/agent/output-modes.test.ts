@@ -118,6 +118,16 @@ it('json writes one object per line', async () => {
   expect(out + err).not.toContain('sk-verysecret');
 });
 
+it('counts the tokens of each run, also when runs of one agent overlap', async () => {
+  server.setScript(() => ({ text: 'Hi.', usage: { prompt: 10, completion: 2 }, delayMs: 10 }));
+  const bot = agent({ output: 'json', tools: undefined });
+  await Promise.all([bot.chat('one'), bot.chat('two')]);
+  const ends = out.trim().split('\n').map((line) => JSON.parse(line)).filter(({ event }) => event === 'agent_end');
+  // Where nothing can tell them apart (Node 18), no number is better than a wrong one.
+  const known = 'getBuiltinModule' in process;
+  expect(ends.map((end) => [end.tokens_in, end.tokens_out])).toEqual([1, 2].map(() => (known ? [10, 2] : [null, null])));
+});
+
 it('a failed run says so and still fails', async () => {
   server.setScript([{ status: 400, error: { message: 'bad request' } }]);
   await expect(agent({ output: 'json' }).start('go')).rejects.toThrow('bad request');
@@ -185,4 +195,116 @@ it('a settings object also sets the options it holds', async () => {
 it('refuses what it does not know', () => {
   expect(() => agent({ output: 'verbos' })).toThrow('Unknown output "verbos". Use silent, status');
   expect(() => agent({ output: { style: 'x' } })).toThrow('Unknown output field(s): style');
+});
+
+describe('only the answer is printed', () => {
+  const CLAUDE = 'anthropic/claude-haiku-4-5';
+  const PLAN = '1. look';
+  const critique = (satisfactory: string) => ({ text: JSON.stringify({ reflection: 'weak', satisfactory }) });
+  const isCritique = (body: any) => /Reflect on your previous response/.test(JSON.stringify(body.messages.at(-1)));
+  const isPlan = (body: any) => /step-by-step plan/.test(JSON.stringify(body));
+  const make = (llm: string, config: Record<string, unknown> = {}) =>
+    agent({ llm, baseURL: llm === CLAUDE ? server.origin : server.url, tools: undefined, verbose: true, ...config });
+  /** How OpenAI's client frames what it does not stream. */
+  const framed = (title: string, waiting: string, text: string) => `⟳ ${waiting}\n\n=== ${title} ===\n${text}\n${'='.repeat(title.length + 8)}\n`;
+
+  it.each([
+    ['gpt-4o-mini', true, 'Hi.\n'], [CLAUDE, true, 'Hi.\n'], [CLAUDE, false, 'Hi.\n'],
+    ['gpt-4o-mini', false, framed('Generated Response', 'Generating text with OpenAI...', 'Hi.')],
+  ])('%s, stream: %s: the answer, and not the critique of it', async (llm, stream, shown) => {
+    server.setScript(({ body }) => (isCritique(body) ? critique('yes') : { text: 'Hi.' }));
+    await make(llm, { stream, reflection: true }).start('go');
+    expect(out).toBe(shown);
+    expect(server.requests).toHaveLength(2);
+  });
+
+  it.each(['gpt-4o-mini', CLAUDE])('%s: an improved answer follows the first one', async (llm) => {
+    let asked = 0;
+    server.setScript(({ body }) => (isCritique(body) ? critique(asked++ ? 'yes' : 'no') : { text: asked ? 'Better.' : 'Draft.' }));
+    expect(await make(llm, { reflection: { minIterations: 1 } }).start('go')).toBe('Better.');
+    expect(out).toBe('Draft.\nBetter.\n');
+  });
+
+  it('a corrected answer is on a line of its own', async () => {
+    server.setScript([{ text: 'Bad.' }, { text: 'Good.' }]);
+    await make('gpt-4o-mini', { guardrails: [(text: any) => /Good/.test(String(text.raw ?? text)) || { status: 'failed', message: 'no' }] }).start('go');
+    expect(out).toBe('Bad.\nGood.\n');
+  });
+
+  it.each(['gpt-4o-mini', CLAUDE])('%s: a plan is printed once', async (llm) => {
+    server.setScript(({ body }) => ({ text: isPlan(body) ? PLAN : 'Hi.' }));
+    await make(llm, { planning: true }).start('go');
+    expect(out.split(PLAN)).toHaveLength(2);
+    expect(out).not.toContain('Chat Response');
+  });
+
+  it('run() and a silent call print no plan', async () => {
+    onTerminal(true);
+    server.setScript(({ body }) => ({ text: isPlan(body) ? PLAN : 'Hi.' }));
+    await make('gpt-4o-mini', { planning: true }).run('go');
+    await make('gpt-4o-mini', { planning: { verbose: true } }).run('go');
+    await make('gpt-4o-mini', { planning: true }).start('go', { output: 'silent' });
+    expect(out).toBe('');
+  });
+
+  it('nothing is printed for a caller that takes the events', async () => {
+    server.setScript([{ text: '{"a":1}' }]);
+    const outputJson = { type: 'object', properties: { a: { type: 'number' } } };
+    for await (const _ of make('gpt-4o-mini').streamEvents('go', { outputJson }));
+    expect(out).toBe('');
+  });
+
+  it('an agent made later does not silence this one', async () => {
+    server.setScript(() => ({ text: 'Hi.' }));
+    const bot = make('gpt-4o-mini', { stream: false });
+    agent({ verbose: false });
+    await bot.start('go');
+    expect(out).toContain('Hi.');
+  });
+});
+
+it('a question to the knowledge of an agent prints nothing on a server', async () => {
+  server.setScript([{ text: 'Blue.' }]);
+  expect((await agent({ knowledge: ['The sky is blue.'] }).query('sky?')).answer).toBe('Blue.');
+  expect(out).toBe('');
+});
+
+it('says what the server said when it asks a fallback model', async () => {
+  server.setScript(({ body }) => (body.model === 'gpt-4o' ? { text: 'Hi.' } : { status: 503, headers: { 'x-should-retry': 'false' }, error: { message: 'busy' } }));
+  await agent({ llm: { model: 'gpt-4o-mini', fallbackModels: ['gpt-4o'] } }).start('go');
+  expect(err).toContain('gpt-4o-mini is not available (503 busy). Trying gpt-4o.');
+});
+
+it.each(['Hi.', ''])('a tool call that nobody offered is no answer (text: %j)', async (text) => {
+  for (const stream of [true, false]) {
+    server.setScript([{ text, tools: [{ name: 'ghost', args: {} }] }]);
+    expect(await agent({ tools: undefined, stream }).start('go')).toBe(text);
+  }
+});
+
+it.each([true, false])('a team prints an answer once (stream: %s)', async (stream) => {
+  onTerminal(true);
+  const loud = agent({ stream, tools: undefined });
+  const quiet = agent({ stream, tools: undefined, verbose: false });
+  const run = (tasks: any[], output?: 'verbose') => {
+    out = '';
+    server.setScript([{ text: 'One.' }, { text: '{"n":2}' }, { text: 'Three.' }, { text: 'Four.' }]);
+    return new AgentTeam({ agents: [loud], tasks }).start(undefined, { output });
+  };
+  const count = (text: string) => out.split(text).length - 1;
+
+  await run([
+    { description: 'a', agent: loud },
+    { description: 'b', agent: loud, output: { type: 'object', properties: { n: { type: 'number' } } } },
+    { description: 'c', agent: quiet },
+    { description: 'd', agent: loud, guardrail: () => [true, 'Changed.'] },
+    { description: 'e', handler: () => 'Five.' },
+  ]);
+  expect(['One.', '{"n":2}', 'Three.', 'Changed.', 'Five.'].map(count)).toEqual([1, 1, 1, 1, 1]);
+
+  // Where the agents print nothing, the team does.
+  onTerminal(false);
+  const silent = agent({ stream, tools: undefined });
+  await run([{ description: 'a', agent: silent }], 'verbose');
+  expect(count('One.')).toBe(1);
 });

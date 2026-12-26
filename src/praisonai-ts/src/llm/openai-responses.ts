@@ -12,7 +12,9 @@
  */
 
 import { APIError } from 'openai/core/error';
-import type { ChatClient } from './openai-fetch';
+import { toModelError, type AskedModel } from './model-error';
+import { askedBy, notAnAnswer, type ChatClient } from './openai-fetch';
+import type { LLMError } from '../errors-base';
 import { withOpenAISettings } from './openai-settings';
 import { notYetHonoured } from '../utils/parity-notice';
 
@@ -27,9 +29,12 @@ export async function createResponse(client: ChatClient, params: Fields, options
   let kept = outputOf.get(client);
   if (!kept) outputOf.set(client, kept = new KeptOutput());
   const body = { ...toResponsesFields(fields), input: toInput(messages, kept), store: false };
-  const answer = await client.responses!.create(body, options);
-  if (params.stream) return toChunks(await started(answer), kept);
-  if (answer.error || answer.status === 'failed') throw failure(answer.error);
+  const request = client.responses!.create(body, options);
+  const answer = await request;
+  const asked = askedBy(request, client, params.model);
+  if (params.stream) return toChunks(await started(answer, asked), kept, asked);
+  if (!answer?.output && !answer?.status) throw notAnAnswer(answer, asked);
+  if (answer.error || answer.status === 'failed') throw failure(answer.error, asked);
   kept.keep(answer);
   return Object.defineProperty(toCompletion(answer), '_request_id', { value: answer._request_id, enumerable: false });
 }
@@ -166,14 +171,14 @@ const toUsage = (usage?: Fields) => usage && {
  * overload in a stream that it has opened; nothing was said yet, so that is
  * thrown here, where the request can be sent again.
  */
-async function started(events: AsyncIterable<any>): Promise<AsyncIterable<any>> {
+async function started(events: AsyncIterable<any>, asked: AskedModel): Promise<AsyncIterable<any>> {
   const iterator = events[Symbol.asyncIterator]();
   let first = await iterator.next();
   while (/^response\.(created|queued|in_progress)$/.test(first.value?.type)) first = await iterator.next();
   const error = errorIn(first.value);
   if (error) {
     await iterator.return?.();
-    throw failure(error);
+    throw failure(error, asked);
   }
   return (async function* () {
     try {
@@ -185,7 +190,7 @@ async function started(events: AsyncIterable<any>): Promise<AsyncIterable<any>> 
 }
 
 /** The events as chunks of a chat answer. Without one that ends the answer there is no finish reason. */
-async function* toChunks(events: AsyncIterable<any>, kept: KeptOutput): AsyncGenerator<any, void, undefined> {
+async function* toChunks(events: AsyncIterable<any>, kept: KeptOutput, asked: AskedModel): AsyncGenerator<any, void, undefined> {
   /** Each tool call by its place in the output: its number among the calls, and whether its arguments have come. */
   const calls = new Map<number, { index: number; filled: boolean }>();
   const output: Fields[] = [];
@@ -220,8 +225,7 @@ async function* toChunks(events: AsyncIterable<any>, kept: KeptOutput): AsyncGen
       yield chunk({}, finishReason(answer, calls.size > 0), { id: response.id, model: response.model, usage: toUsage(response.usage) });
     } else {
       const error = errorIn(event);
-      // No status: what has begun to arrive is not asked for again.
-      if (error) throw new APIError(undefined, error, undefined, undefined);
+      if (error) throw failure(error, asked);
     }
   }
 }
@@ -230,8 +234,8 @@ const errorIn = (event?: Fields): Fields | undefined =>
   (event?.type === 'error' ? event : event?.type === 'response.failed' ? event.response.error ?? {} : undefined);
 
 /** The error of an answer that came with status 200, with the status that says whether to try again. */
-function failure(error: Fields | null | undefined): APIError {
+function failure(error: Fields | null | undefined, asked: AskedModel): LLMError {
   const { code, message = 'The model failed to answer.' } = error ?? {};
   const status = code === 'rate_limit_exceeded' ? 429 : !code || code === 'server_error' || /overloaded/.test(code) ? 500 : 400;
-  return APIError.generate(status, { error: { ...error, message } }, undefined, new Headers());
+  return toModelError(APIError.generate(status, { error: { ...error, message } }, undefined, new Headers()), asked);
 }

@@ -16,9 +16,14 @@ spec:
     metadata:
       labels:
         {{- include "praisonai-gateway.selectorLabels" . | nindent 8 }}
-      {{- with .Values.podAnnotations }}
+      {{- if or .Values.config .Values.podAnnotations }}
       annotations:
+        {{- if .Values.config }}
+        checksum/config: {{ toYaml .Values.config | sha256sum }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
+        {{- end }}
       {{- end }}
     spec:
       serviceAccountName: {{ include "praisonai-gateway.serviceAccountName" . }}
@@ -42,6 +47,13 @@ spec:
           command:
             {{- toYaml . | nindent 12 }}
           {{- end }}
+          {{- if .Values.config }}
+          args: ["--config", "/etc/praisonai/gateway.yaml"]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/praisonai
+              readOnly: true
+          {{- end }}
           ports:
             - name: gateway
               containerPort: {{ .Values.service.port }}
@@ -64,12 +76,22 @@ spec:
             httpGet:
               path: {{ .Values.probes.path }}
               port: gateway
+              {{- with .Values.config.gateway }}
+              {{- if .ssl_cert }}
+              scheme: HTTPS
+              {{- end }}
+              {{- end }}
             initialDelaySeconds: 20
             periodSeconds: 15
           readinessProbe:
             httpGet:
               path: {{ .Values.probes.path }}
               port: gateway
+              {{- with .Values.config.gateway }}
+              {{- if .ssl_cert }}
+              scheme: HTTPS
+              {{- end }}
+              {{- end }}
             initialDelaySeconds: 10
             periodSeconds: 10
           {{- end }}
@@ -77,6 +99,12 @@ spec:
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
+      {{- if .Values.config }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "praisonai-gateway.fullname" . }}
+      {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

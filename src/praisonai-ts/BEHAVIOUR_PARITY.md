@@ -66,9 +66,9 @@ add a test proving the option changes what the code does, and regenerate.
 | `Agent` | `reasoningEffort` | `src/praisonai-ts/src/llm/providers/reasoning.ts` |
 | `Agent` | `reasoningEffort` | `src/praisonai-ts/src/llm/providers/reasoning.ts` |
 | `Agent` | `reasoningEffort` | `src/praisonai-ts/src/llm/providers/reasoning.ts` |
-| `Agent` | `web.fetch` | `src/praisonai-ts/src/agent/simple.ts` |
+| `Agent` | `web.fetch` | `src/praisonai-ts/src/agent/features/attached-tools.ts` |
 | `Agent.chat` | `outputPydantic` | `src/praisonai-ts/src/agent/simple.ts` |
-| `Agent.chat` | `seed` | `src/praisonai-ts/src/agent/simple.ts` |
+| `Agent.chat` | `seed` | `src/praisonai-ts/src/agent/loop/prepare.ts` |
 | `AgentTeam` | `context` | `src/praisonai-ts/src/agent/team-options.ts` |
 | `AgentTeam` | `execution` | `src/praisonai-ts/src/agent/team-options.ts` |
 | `AgentTeam` | `hooks` | `src/praisonai-ts/src/agent/team-options.ts` |

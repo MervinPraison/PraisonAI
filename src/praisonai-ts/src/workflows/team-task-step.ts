@@ -12,7 +12,10 @@ import { noteRetry, reporterOf } from './loop-scope';
 import { substituteWorkflowVariables } from './patterns';
 import { flowVariables, unplacedInput } from './step-prompt';
 
-export async function runTeamTask(task: TeamTask, input: unknown, context: WorkflowContext): Promise<any> {
+/** Returns the text of the answer; `onValue` gets the checked one of a task with a schema. */
+export async function runTeamTask(
+  task: TeamTask, input: unknown, context: WorkflowContext, onValue?: (value: unknown) => void,
+): Promise<any> {
   const variables: Record<string, any> = { ...flowVariables(context), previous_output: input };
   if (context.input !== undefined) variables.input = context.input;
   // A team knows its variables by their whole name.
@@ -42,5 +45,6 @@ export async function runTeamTask(task: TeamTask, input: unknown, context: Workf
     throw new Error(outcome?.error ?? result?.error ?? `Task ${outcome?.name ?? task.name} ${outcome?.status ?? 'did not run'}`);
   }
   if (task.outputVariable) context.set(task.outputVariable, outcome.result);
+  if ('value' in outcome) onValue?.(outcome.value);
   return outcome.result;
 }

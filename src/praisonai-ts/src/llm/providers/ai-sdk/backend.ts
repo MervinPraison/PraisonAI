@@ -27,17 +27,18 @@ import type {
   TokenUsage
 } from './types';
 
+import { LLMError } from '../../../errors-base';
 import { AISDKError, SAFE_DEFAULTS } from './types';
 import { timerDelay } from '../../../utils/timers';
 import { setHidden } from '../../../utils/hidden';
 import { hasNoEffect } from '../../../utils/parity-notice';
 import { isOutOfCredit, withRetries } from '../../retry';
-import { parseModelString, createAISDKProvider, validateProviderApiKey, getMissingApiKeyMessage } from './provider-map';
-import { toAISDKPrompt, toAISDKSchema, toAISDKTools, fromAISDKResult, fromAISDKStreamChunk, toAISDKToolChoice, mapFinishReasonToProvider, toPraisonUsage } from './adapter';
+import { getApiKeyFromEnv, parseModelString, createAISDKProvider, validateProviderApiKey, getMissingApiKeyMessage } from './provider-map';
+import { toAISDKPrompt, toAISDKSchema, toAISDKTools, fromAISDKResult, fromAISDKStreamChunk, toAISDKToolChoice, mapFinishReasonToProvider, toPraisonUsage, withInstruction } from './adapter';
 import { getAISDKVersion } from './version';
 import { importAISDK } from './import-ai';
-import { anthropicRejectsSamplingParams } from '../anthropic';
-import { aiSdkReasoning } from '../reasoning';
+import { aiSdkCaching, aiSdkReasoning, anthropicRejectsSamplingParams, forcedToolText } from '../reasoning';
+import { explain, nameModel, type AskedModel } from '../../model-error';
 import { KeptReasoning } from '../../kept-reasoning';
 import { isOpenAIHost } from '../../openaiClientOptions';
 import { checkModelRequest } from '../../../model-harness/guard';
@@ -45,6 +46,7 @@ import {
   cutObjectError,
   incompleteAnswerError,
   invalidOutputError,
+  refusedError,
   isDroppedConnection,
   ModelAnswerError,
   withPartialText,
@@ -148,7 +150,7 @@ function applyModelCompatCallOptions(callOptions: Record<string, unknown>, model
     const hasTools = Boolean(
       callOptions.tools && typeof callOptions.tools === 'object' && Object.keys(callOptions.tools as object).length > 0
     );
-    const hasCustomTemp = callOptions.temperature !== undefined && callOptions.temperature !== 0.7;
+    const hasCustomTemp = callOptions.temperature !== undefined;
     const hasCustomTopP = callOptions.topP !== undefined;
     delete callOptions.frequencyPenalty;
     delete callOptions.presencePenalty;
@@ -170,6 +172,19 @@ function applyModelCompatCallOptions(callOptions: Record<string, unknown>, model
       mergeOpenAIProviderOptions(callOptions, { forceReasoning: true });
     }
   }
+}
+
+/** `ai` 4 sends a temperature of 0 when it gets none, which many models refuse. Later versions send none. */
+function withoutTemperature(model: any): unknown {
+  if (model?.specificationVersion !== 'v1') return model;
+  return new Proxy(model, {
+    get(target, name) {
+      const value = Reflect.get(target, name);
+      if (typeof value !== 'function') return value;
+      if (name !== 'doGenerate' && name !== 'doStream') return value.bind(target);
+      return (options: object) => value.call(target, { ...options, temperature: undefined });
+    },
+  });
 }
 
 /**
@@ -219,11 +234,7 @@ export class AISDKBackend implements LLMProvider {
     // straight to the AI SDK provider below, so requiring the env var too would
     // reject a perfectly authenticated request.
     if (!validateProviderApiKey(this.providerId, providerOptions.apiKey)) {
-      throw new AISDKError(
-        getMissingApiKeyMessage(this.providerId),
-        'AUTHENTICATION',
-        false
-      );
+      throw this.failure(new AISDKError(getMissingApiKeyMessage(this.providerId), 'AUTHENTICATION', false));
     }
     
     // Create the AI SDK provider
@@ -262,40 +273,8 @@ export class AISDKBackend implements LLMProvider {
     
     const ai = await getAIModule();
     
-    // Convert tools if provided (now async)
-    const tools = options.tools ? await toAISDKTools(options.tools) : undefined;
+    const callOptions = await this.callOptions(options, ai);
 
-    // Build call options
-    const callOptions: Record<string, unknown> = {
-      model: this.model,
-      // AI SDK >= 5 reads `maxOutputTokens` (it renamed `maxTokens`); `maxTokens`
-      // stays for the ai@4 peer range. Without it the cap never reached the model.
-      maxOutputTokens: options.maxTokens || this.config.maxOutputTokens,
-      maxTokens: options.maxTokens || this.config.maxOutputTokens,
-      temperature: options.temperature,
-      topP: options.topP,
-      frequencyPenalty: options.frequencyPenalty,
-      presencePenalty: options.presencePenalty,
-      stopSequences: options.stop,
-      seed: options.seed,
-      maxRetries: 0, // We handle retries ourselves
-      ...(this.attribution ? { headers: attributionHeaders(this.attribution) } : {}),
-    };
-    await applyAISDKPrompt(callOptions, options.messages, ai, this.reasoning);
-
-    if (tools && Object.keys(tools).length > 0) {
-      callOptions.tools = tools;
-      callOptions.toolChoice = toAISDKToolChoice(options.toolChoice as any);
-    }
-
-    applyModelCompatCallOptions(callOptions, this.modelId);
-    this.applyReasoning(callOptions, options);
-    
-    // Add telemetry settings if configured
-    if (this.config.telemetry) {
-      callOptions.experimental_telemetry = this.config.telemetry;
-    }
-    
     return withRetries(async () => {
       if (options.signal?.aborted) throw cancelledError(options.signal.reason);
       // Each try has its own timeout.
@@ -304,10 +283,14 @@ export class AISDKBackend implements LLMProvider {
         controller.abort();
       }, timerDelay(this.config.timeout || SAFE_DEFAULTS.timeout));
       const merged = mergeSignals(controller.signal, options.signal);
+      let partialText = '';
       try {
         callOptions.abortSignal = merged.signal;
         const result = await ai.generateText(callOptions as any);
-        if (result.finishReason === 'error') throw failedAnswerError(result.text);
+        if (result.finishReason === 'error') {
+          partialText = result.text;
+          throw failedAnswerError();
+        }
 
         const answer = fromAISDKResult({
           text: result.text,
@@ -318,12 +301,14 @@ export class AISDKBackend implements LLMProvider {
             args: tc.args ?? tc.input
           })),
           usage: result.usage,
+          providerMetadata: result.providerMetadata,
           finishReason: result.finishReason
         });
         this.reasoning?.keep({ content: answer.text, tool_calls: answer.toolCalls }, result.reasoningText);
         return answer;
       } catch (error) {
-        throw options.signal?.aborted ? cancelledError(error) : classifyError(error);
+        throw this.failure(options.signal?.aborted ? cancelledError(error)
+          : controller.signal.aborted ? timedOutError(error) : classifyError(error, this.asked), partialText);
       } finally {
         clearTimeout(timeoutId);
         merged.cleanup();
@@ -340,40 +325,7 @@ export class AISDKBackend implements LLMProvider {
     
     const ai = await getAIModule();
     
-    // Convert tools if provided (now async)
-    const tools = options.tools ? await toAISDKTools(options.tools) : undefined;
-
-    // Build call options
-    const callOptions: Record<string, unknown> = {
-      model: this.model,
-      // AI SDK >= 5 reads `maxOutputTokens` (it renamed `maxTokens`); `maxTokens`
-      // stays for the ai@4 peer range. Without it the cap never reached the model.
-      maxOutputTokens: options.maxTokens || this.config.maxOutputTokens,
-      maxTokens: options.maxTokens || this.config.maxOutputTokens,
-      temperature: options.temperature,
-      topP: options.topP,
-      frequencyPenalty: options.frequencyPenalty,
-      presencePenalty: options.presencePenalty,
-      stopSequences: options.stop,
-      seed: options.seed,
-      maxRetries: 0, // We handle retries ourselves
-      ...(this.attribution ? { headers: attributionHeaders(this.attribution) } : {}),
-    };
-    await applyAISDKPrompt(callOptions, options.messages, ai, this.reasoning);
-
-    if (tools && Object.keys(tools).length > 0) {
-      callOptions.tools = tools;
-      callOptions.toolChoice = toAISDKToolChoice(options.toolChoice as any);
-    }
-
-    applyModelCompatCallOptions(callOptions, this.modelId);
-    this.applyReasoning(callOptions, options);
-    
-    // Add telemetry settings if configured
-    if (this.config.telemetry) {
-      callOptions.experimental_telemetry = this.config.telemetry;
-    }
-    
+    const callOptions = await this.callOptions(options, ai);
     // The error is thrown from the stream below, so the SDK need not print it.
     callOptions.onError = () => {};
     
@@ -418,7 +370,7 @@ export class AISDKBackend implements LLMProvider {
             }
             if (part.finish) finish = part.finish;
           }
-          if (finish?.finishReason === 'error') throw failedAnswerError(accumulatedText);
+          if (finish?.finishReason === 'error') throw failedAnswerError();
           // On an abort the AI SDK ends its stream quietly.
           if (!finish || saysUnfinished(finish)) {
             if (merged.signal.aborted) throw merged.signal.reason;
@@ -461,12 +413,12 @@ export class AISDKBackend implements LLMProvider {
           // Yield final chunk with usage
           // In AI SDK v5+ these are promises on the stream result.
           yield {
-            usage: toPraisonUsage(await finalResult.usage),
+            usage: toPraisonUsage(await finalResult.usage, await finalResult.providerMetadata),
             finishReason: mapFinishReasonToProvider(await finalResult.finishReason)
           };
           
         } catch (error) {
-          throw streamFailure(error, accumulatedText, options.signal, controller.signal);
+          throw self.failure(streamFailure(error, accumulatedText, options.signal, controller.signal, self.asked), accumulatedText);
         } finally {
           clearTimeout(timeoutId);
           merged.cleanup();
@@ -484,33 +436,9 @@ export class AISDKBackend implements LLMProvider {
     
     const ai = await getAIModule();
     
-    // Build call options
-    const callOptions: Record<string, unknown> = {
-      model: this.model,
-      schema: toAISDKSchema(options.schema, ai),
-      // AI SDK >= 5 reads `maxOutputTokens` (it renamed `maxTokens`); `maxTokens`
-      // stays for the ai@4 peer range. Without it the cap never reached the model.
-      maxOutputTokens: options.maxTokens || this.config.maxOutputTokens,
-      maxTokens: options.maxTokens || this.config.maxOutputTokens,
-      temperature: options.temperature,
-      topP: options.topP,
-      frequencyPenalty: options.frequencyPenalty,
-      presencePenalty: options.presencePenalty,
-      stopSequences: options.stop,
-      seed: options.seed,
-      maxRetries: 0, // We handle retries ourselves
-      ...(this.attribution ? { headers: attributionHeaders(this.attribution) } : {}),
-    };
-    await applyAISDKPrompt(callOptions, options.messages, ai, this.reasoning);
+    const callOptions = await this.callOptions(options, ai);
+    callOptions.schema = toAISDKSchema(options.schema, ai);
 
-    applyModelCompatCallOptions(callOptions, this.modelId);
-    this.applyReasoning(callOptions, options);
-    
-    // Add telemetry settings if configured
-    if (this.config.telemetry) {
-      callOptions.experimental_telemetry = this.config.telemetry;
-    }
-    
     // Create abort controller for timeout
     const controller = new AbortController();
     const timeoutId = setTimeout(() => {
@@ -527,7 +455,7 @@ export class AISDKBackend implements LLMProvider {
       
       return {
         object: result.object as T,
-        usage: toPraisonUsage(result.usage) ?? {
+        usage: toPraisonUsage(result.usage, result.providerMetadata) ?? {
           promptTokens: 0,
           completionTokens: 0,
           totalTokens: 0
@@ -535,30 +463,79 @@ export class AISDKBackend implements LLMProvider {
         raw: result
       };
     } catch (error) {
-      if (options.signal?.aborted) throw cancelledError(error);
-      if (controller.signal.aborted) throw new AISDKError('Request timed out', 'TIMEOUT', true, error);
       // NoObjectGeneratedError says why the model stopped, and holds its text.
       const stopped = error as { name?: string; message?: string; finishReason?: string; text?: string } | null;
-      if (stopped?.finishReason === 'length') throw cutObjectError(stopped.text ?? '');
-      if (stopped?.name === 'AI_NoObjectGeneratedError' && stopped.text) throw invalidOutputError(stopped.message ?? '', stopped.text);
-      throw classifyError(error);
+      throw this.failure(
+        options.signal?.aborted ? cancelledError(error)
+          : controller.signal.aborted ? timedOutError(error)
+          : stopped?.finishReason === 'length' ? cutObjectError(stopped.text ?? '')
+          : stopped?.finishReason === 'content-filter' ? refusedError(stopped.text)
+          : stopped?.name === 'AI_NoObjectGeneratedError' && stopped.text ? invalidOutputError(stopped.message ?? '', stopped.text)
+          : classifyError(error, this.asked)
+      );
     } finally {
       clearTimeout(timeoutId);
       merged.cleanup();
     }
   }
   
+  private get asked(): AskedModel {
+    const { providerId, modelId } = this;
+    const { apiKey, baseURL } = this.config.providers?.[providerId] ?? {};
+    return { provider: providerId, model: modelId, url: baseURL, headers: { 'api-key': apiKey ?? getApiKeyFromEnv(providerId) } };
+  }
+
+  /** `error` with the model that failed, and the text that had already arrived. */
+  private failure(error: LLMError, partialText = ''): LLMError {
+    return withPartialText(nameModel(error, this.asked), partialText);
+  }
+
+  /** What the three kinds of call have in common. */
+  private async callOptions(options: GenerateTextOptions | GenerateObjectOptions, ai: any): Promise<Record<string, unknown>> {
+    const { tools: given, toolChoice } = options as GenerateTextOptions;
+    const tools = given ? await toAISDKTools(given) : undefined;
+    const limit = options.maxTokens || this.config.maxOutputTokens;
+    const callOptions: Record<string, unknown> = {
+      model: this.model,
+      // AI SDK >= 5 reads `maxOutputTokens` (it renamed `maxTokens`); `maxTokens`
+      // stays for the ai@4 peer range. Without it the cap never reached the model.
+      maxOutputTokens: limit,
+      maxTokens: limit,
+      temperature: options.temperature,
+      topP: options.topP,
+      frequencyPenalty: options.frequencyPenalty,
+      presencePenalty: options.presencePenalty,
+      stopSequences: options.stop,
+      seed: options.seed,
+      maxRetries: 0, // We handle retries ourselves
+      ...(this.attribution ? { headers: attributionHeaders(this.attribution) } : {}),
+    };
+    const hasTools = tools !== undefined && Object.keys(tools).length > 0;
+    const ask = hasTools ? forcedToolText(this.modelId, toolChoice) : '';
+    await applyAISDKPrompt(callOptions, ask ? withInstruction(options.messages, ask) : options.messages, ai, this.reasoning);
+    if (hasTools) {
+      callOptions.tools = tools;
+      callOptions.toolChoice = ask ? 'auto' : toAISDKToolChoice(toolChoice as any);
+    }
+    applyModelCompatCallOptions(callOptions, this.modelId);
+    this.applyReasoning(callOptions, options);
+    if (callOptions.temperature === undefined) callOptions.model = withoutTemperature(this.model);
+    if (this.config.telemetry) callOptions.experimental_telemetry = this.config.telemetry;
+    return callOptions;
+  }
+
   private applyReasoning(callOptions: Record<string, unknown>, options: GenerateTextOptions | GenerateObjectOptions): void {
     // The model's thinking is not kept between tool rounds here.
     const choice = (options as GenerateTextOptions).toolChoice;
-    const plain = choice === 'required' || typeof choice === 'object' || options.messages[options.messages.length - 1]?.role === 'tool';
+    const plain = ((choice === 'required' || typeof choice === 'object') && !forcedToolText(this.modelId, choice)) || options.messages[options.messages.length - 1]?.role === 'tool';
     const { maxOutputTokens } = this.config;
     const given = options.maxTokens || (maxOutputTokens === SAFE_DEFAULTS.maxOutputTokens ? undefined : maxOutputTokens);
     const { providerOptions, maxTokens, thinks } = aiSdkReasoning(this.providerId, this.modelId, options.reasoningEffort, given, plain);
     if (maxTokens !== undefined) callOptions.maxTokens = callOptions.maxOutputTokens = maxTokens;
     if (thinks) delete callOptions.temperature, delete callOptions.topP;
     const known = (callOptions.providerOptions ?? {}) as Record<string, object>;
-    for (const [name, value] of Object.entries(providerOptions ?? {})) {
+    const caching = options.promptCaching ? aiSdkCaching(this.providerId, this.modelId) : undefined;
+    for (const [name, value] of Object.entries(caching ? { anthropic: { ...providerOptions?.anthropic, ...caching.anthropic } } : providerOptions ?? {})) {
       callOptions.providerOptions = { ...(callOptions.providerOptions as object | undefined), [name]: { ...known[name], ...value } };
     }
   }
@@ -599,11 +576,11 @@ export function createAISDKBackend(
 const cancelledError = (cause: unknown): AISDKError => Object.assign(
   new AISDKError('Request cancelled by caller', 'CANCELLED', false, cause), { name: 'AbortError' });
 
-const failedAnswerError = (partialText = ''): AISDKError =>
-  withPartialText(
-    new AISDKError('The model stopped with an error before completing its answer', 'PROVIDER_ERROR', false),
-    partialText
-  );
+const timedOutError = (cause: unknown): AISDKError =>
+  new AISDKError('Request timed out. Try again, raise the timeout, or use a faster model.', 'TIMEOUT', true, cause);
+
+const failedAnswerError = (): AISDKError =>
+  new AISDKError('The model stopped with an error before completing its answer', 'PROVIDER_ERROR', false);
 
 /** The text, errors and end of an AI SDK stream, across ai 4 (`textDelta`) to 7 (`text`). */
 async function* readTextAndErrors(
@@ -644,23 +621,22 @@ function saysUnfinished(finish: { finishReason?: string; rawFinishReason?: strin
     || (finish.finishReason === 'other' && 'rawFinishReason' in finish && finish.rawFinishReason === undefined);
 }
 
-/** The error a stream ends with; it keeps the text that had already arrived. */
+/** The error a stream ends with. */
 function streamFailure(
   error: unknown,
   partialText: string,
   callerSignal: AbortSignal | undefined,
-  timeoutSignal: AbortSignal
-): Error {
-  if (callerSignal?.aborted) return withPartialText(cancelledError(error), partialText);
-  if (timeoutSignal.aborted) {
-    return withPartialText(new AISDKError('Request timed out', 'TIMEOUT', true, error), partialText);
-  }
+  timeoutSignal: AbortSignal,
+  asked: AskedModel
+): LLMError {
+  if (callerSignal?.aborted) return cancelledError(error);
+  if (timeoutSignal.aborted) return timedOutError(error);
   if (error instanceof ModelAnswerError) return error;
   // The second is what recent OpenAI-compatible packages say of a stream that just stops.
   if ((partialText && isDroppedConnection(error)) || /ended without a finish reason/i.test(errorMessage(error))) {
     return incompleteAnswerError(partialText, error);
   }
-  return withPartialText(classifyError(error), partialText);
+  return classifyError(error, asked);
 }
 
 /** The message of an error, including the plain objects providers send in a stream. */
@@ -669,141 +645,40 @@ function errorMessage(error: any): string {
   return typeof message === 'string' ? message : String(error);
 }
 
+type Meaning = [label: string, code: AISDKErrorCode, isRetryable: boolean, status?: number];
+
 /** An error that came with an HTTP status is what that status says, whatever its message mentions. */
-function classifyStatus(status: unknown, message: string, error: unknown): AISDKError | undefined {
-  if (typeof status !== 'number' || status < 400) return undefined;
-  const make = (prefix: string, code: AISDKErrorCode, isRetryable = false) =>
-    new AISDKError(`${prefix}: ${message}`, code, isRetryable, error, status);
-  if (status === 429) return make('Rate limit exceeded', 'RATE_LIMIT', !isOutOfCredit(error));
-  if (status === 401 || status === 403) return make('Authentication failed', 'AUTHENTICATION');
-  if (status === 404) return make('Model not found', 'MODEL_NOT_FOUND');
-  if (status >= 500) return make('Server error', 'PROVIDER_ERROR', true);
-  return make('Invalid request', 'INVALID_REQUEST', status === 408 || status === 409);
+function meaningOfStatus(status: number, error: unknown): Meaning {
+  if (status === 429) return ['Rate limit exceeded', 'RATE_LIMIT', !isOutOfCredit(error), status];
+  if (status === 401 || status === 403) return ['Authentication failed', 'AUTHENTICATION', false, status];
+  if (status === 404) return ['Model not found', 'MODEL_NOT_FOUND', false, status];
+  if (status >= 500) return ['Server error', 'PROVIDER_ERROR', true, status];
+  return ['Invalid request', 'INVALID_REQUEST', status === 408 || status === 409, status];
 }
 
-/**
- * Classify an error into an AISDKError
- */
-function classifyError(error: unknown): AISDKError {
-  if (error instanceof AISDKError) {
-    return error;
-  }
-  
-  const message = errorMessage(error);
-  const lowerMessage = message.toLowerCase();
-  
-  const byStatus = classifyStatus((error as { statusCode?: unknown } | null)?.statusCode, message, error);
-  if (byStatus) return byStatus;
-  
-  // Check for timeout/abort
-  if (lowerMessage.includes('abort') || lowerMessage.includes('timeout')) {
-    return new AISDKError(
-      `Request timed out: ${message}`,
-      'TIMEOUT',
-      true,
-      error
-    );
-  }
-  
-  // Check for rate limit
-  if (lowerMessage.includes('rate limit') || lowerMessage.includes('429') || lowerMessage.includes('too many')) {
-    return new AISDKError(
-      `Rate limit exceeded: ${message}`,
-      'RATE_LIMIT',
-      true,
-      error,
-      429
-    );
-  }
-  
-  // Check for authentication
-  if (lowerMessage.includes('unauthorized') || lowerMessage.includes('401') || 
-      lowerMessage.includes('forbidden') || lowerMessage.includes('403') ||
-      lowerMessage.includes('api key') || lowerMessage.includes('authentication')) {
-    return new AISDKError(
-      `Authentication failed: ${message}`,
-      'AUTHENTICATION',
-      false,
-      error,
-      401
-    );
-  }
-  
-  // Check for invalid request
-  if (lowerMessage.includes('bad request') || lowerMessage.includes('400') ||
-      lowerMessage.includes('invalid')) {
-    return new AISDKError(
-      `Invalid request: ${message}`,
-      'INVALID_REQUEST',
-      false,
-      error,
-      400
-    );
-  }
-  
-  // Check for model not found
-  if (lowerMessage.includes('model not found') || lowerMessage.includes('404') ||
-      lowerMessage.includes('does not exist')) {
-    return new AISDKError(
-      `Model not found: ${message}`,
-      'MODEL_NOT_FOUND',
-      false,
-      error,
-      404
-    );
-  }
-  
-  // Check for network errors
-  if (lowerMessage.includes('network') || lowerMessage.includes('econnrefused') ||
-      lowerMessage.includes('enotfound') || lowerMessage.includes('socket')) {
-    return new AISDKError(
-      `Network error: ${message}`,
-      'NETWORK',
-      true,
-      error
-    );
-  }
-  
-  // Check for cancelled
-  if (lowerMessage.includes('cancel')) {
-    return new AISDKError(
-      `Request cancelled: ${message}`,
-      'CANCELLED',
-      false,
-      error
-    );
-  }
-  
-  // Check for missing dependency
-  if (lowerMessage.includes('cannot find module') || lowerMessage.includes('module_not_found')) {
-    return new AISDKError(
-      `Missing dependency: ${message}`,
-      'MISSING_DEPENDENCY',
-      false,
-      error
-    );
-  }
-  
-  // Check for server errors (retryable)
-  if (lowerMessage.includes('500') || lowerMessage.includes('502') ||
-      lowerMessage.includes('503') || lowerMessage.includes('504') ||
-      lowerMessage.includes('server error') || lowerMessage.includes('overloaded')) {
-    return new AISDKError(
-      `Server error: ${message}`,
-      'PROVIDER_ERROR',
-      true,
-      error,
-      500
-    );
-  }
-  
-  // Default to unknown error
-  return new AISDKError(
-    message,
-    'UNKNOWN',
-    false,
-    error
-  );
+/** What an error without a status means, by the first words found in it. */
+const MEANINGS: Array<[RegExp, ...Meaning]> = [
+  [/abort|timeout/i, 'Request timed out', 'TIMEOUT', true],
+  [/rate limit|\b429\b|too many/i, 'Rate limit exceeded', 'RATE_LIMIT', true, 429],
+  [/unauthorized|\b401\b|forbidden|\b403\b|api key|authentication/i, 'Authentication failed', 'AUTHENTICATION', false, 401],
+  [/bad request|\b400\b|invalid/i, 'Invalid request', 'INVALID_REQUEST', false, 400],
+  [/model not found|\b404\b|does not exist/i, 'Model not found', 'MODEL_NOT_FOUND', false, 404],
+  [/network|econnrefused|enotfound|socket|fetch failed|cannot connect/i, 'Network error', 'NETWORK', true],
+  [/cancel/i, 'Request cancelled', 'CANCELLED', false],
+  [/cannot find module|module_not_found/i, 'Missing dependency', 'MISSING_DEPENDENCY', false],
+  [/\b50[0234]\b|server error|overloaded/i, 'Server error', 'PROVIDER_ERROR', true, 500],
+];
+
+function classifyError(error: unknown, asked: AskedModel): LLMError {
+  if (error instanceof LLMError) return error;
+  const { message, status, isRetryable: transient } = explain(error, asked);
+  const said = errorMessage(error);
+  const [label, code, isRetryable, known] = status !== undefined && status >= 400
+    ? meaningOfStatus(status, error)
+    // An answer that came with status 200 and cannot be read.
+    : (error as { statusCode?: number } | null)?.statusCode ? ['', 'PROVIDER_ERROR', transient] as Meaning
+    : MEANINGS.find(([words]) => words.test(said))?.slice(1) as Meaning | undefined ?? ['', 'UNKNOWN', transient];
+  return new AISDKError(label ? `${label}: ${message}` : message, code, isRetryable, typeof error === 'string' ? message : error, known);
 }
 
 /**

@@ -14,6 +14,7 @@ import type {
 } from '../agent/team';
 import type { TeamResult } from '../agent/team-run';
 
+/** An agent as AutoAgents plans it. The options of `new Agent()` are `AgentOptions`. */
 export interface AgentConfig {
   name: string;
   role: string;

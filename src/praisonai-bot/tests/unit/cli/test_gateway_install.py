@@ -249,6 +249,19 @@ def test_channel_control_resolves_non_default_port():
     assert "9000" in rest
 
 
+def test_channel_control_accepts_a_name_with_a_space(capsys):
+    from praisonai_bot.cli.commands import gateway as gw
+
+    with patch("urllib.request.urlopen") as urlopen:
+        urlopen.return_value.__enter__.return_value.read.return_value = b'{"success": true}'
+        gw._channel_control("support büro", "pause", None, host="127.0.0.1", port=9000)
+
+    request = urlopen.call_args.args[0]
+    assert request.full_url == "http://127.0.0.1:9000/api/channels/support%20b%C3%BCro/pause"
+    assert request.get_method() == "POST"
+    assert "successfully" in capsys.readouterr().out
+
+
 @patch("praisonai_bot.cli.commands.gateway._channel_control")
 def test_gateway_pause_forwards_host_port(mock_control):
     """`gateway pause --port` forwards the endpoint to channel control."""

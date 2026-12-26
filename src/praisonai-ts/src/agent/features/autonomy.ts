@@ -19,7 +19,6 @@
  *    `agent/autonomous-run.ts`.
  */
 
-import type { ApprovalManager } from '../../ai/tool-approval';
 import { notYetHonoured, unknownFields, warnUnknownFields } from '../../utils/parity-notice';
 import type { CommandCheck, FileCheck } from './verification';
 

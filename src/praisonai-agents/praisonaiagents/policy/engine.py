@@ -209,6 +209,38 @@ class PolicyEngine:
             {"tool_name": tool_name, "tool_input": tool_input or {}}
         )
     
+    def check_server_tool(
+        self,
+        offered: str,
+        own: str,
+        tool_input: Optional[Dict[str, Any]] = None,
+        own_allows: bool = False
+    ) -> PolicyResult:
+        """
+        Check an MCP tool offered as ``<prefix>_<own>`` under both of its names.
+        
+        What denies either name denies the tool. A rule that covers both names
+        counts for *offered* only, as does an allow unless *own_allows*.
+        """
+        checks = [(name, self.check_tool(name, tool_input)) for name in (offered, own)]
+        allowed = [result for _, result in checks if result.allowed]
+        if len(allowed) != 1:
+            return checks[0][1]
+        name, denied = next(check for check in checks if not check[1].allowed)
+        if name == offered and not own_allows:
+            return denied
+        
+        def covers(rule, n):
+            return rule.matches(f"tool:{n}", {"tool_name": n, "tool_input": tool_input or {}})
+        
+        # The first rule about this name alone decides. Without one, a rule for
+        # both names or the default action denied it, which the allow outweighs.
+        other = own if name == offered else offered
+        rules = (r for policy in self.policies if policy.enabled for r in policy.rules)
+        rule = next((r for r in rules if covers(r, name) and not covers(r, other)), None)
+        result = rule.evaluate(f"tool:{name}", {"tool_name": name, "tool_input": tool_input or {}}) if rule else None
+        return allowed[0] if result is None or result.allowed else result
+    
     def check_file(
         self,
         operation: str,

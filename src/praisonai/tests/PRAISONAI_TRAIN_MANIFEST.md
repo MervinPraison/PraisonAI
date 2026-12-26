@@ -29,7 +29,7 @@ praisonaiagents → praisonai-code + praisonai-bot + praisonai-train → praison
 | `praisonai_train/setup/*` | Conda training-env installer + `config.yaml` template |
 | `praisonai_train/cli/commands/train.py` | Typer group: `llm`, `agents`, `list`, `show`, `apply` |
 | `praisonai_train/cli/output/console.py` | Fallback output controller (delegates to code tier when co-installed) |
-| `praisonai_train/_code_bridge.py` / `_wrapper_bridge.py` | Lazy cross-tier access (never PyPI deps) |
+| `praisonai_train/_code_bridge.py` | Lazy cross-tier access (never PyPI deps) |
 
 ### Console script
 

@@ -137,10 +137,14 @@ async def aocr(
     
     See ocr() for full documentation.
     """
+    import asyncio
+
     import litellm
 
+    # Reading a local file would block the event loop.
+    doc = await asyncio.to_thread(_to_document, document)
     response = await litellm.aocr(**call_kwargs(
-        {'model': model, 'document': _to_document(document), 'timeout': timeout},
+        {'model': model, 'document': doc, 'timeout': timeout},
         {
             'include_image_base64': include_image_base64,
             'pages': pages,

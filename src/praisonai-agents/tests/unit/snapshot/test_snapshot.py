@@ -414,6 +414,100 @@ class TestFileSnapshot:
             assert f.read() == original
 
 
+def _track_and_diff(tmp_path, monkeypatch, *versions):
+    """Track each version of the project files and diff the first against the last."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    project = tmp_path / "project"
+    snapshot = FileSnapshot(str(project), snapshot_dir=str(tmp_path / "snapshots"))
+    commits = []
+    for files in versions:
+        shutil.rmtree(project, ignore_errors=True)
+        project.mkdir()
+        for name, data in files.items():
+            path = project / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        commits.append(snapshot.track().commit_hash)
+    return snapshot.diff(commits[0], commits[-1])
+
+
+def _summary(diffs):
+    return sorted((d.path, d.status, d.additions, d.deletions) for d in diffs)
+
+
+@pytest.mark.parametrize("before, after, expected", [
+    pytest.param(
+        {"docs/café.md": b"one\ntwo\n"},
+        {"docs/café.md": b"one\nTWO\nthree\n"},
+        [("docs/café.md", "modified", 2, 1)],
+        id="non-ascii-modified",
+    ),
+    pytest.param(
+        {"del é.txt": b"gone\n"},
+        {"ü/neu.md": b"new\n"},
+        [("del é.txt", "deleted", 0, 1), ("ü/neu.md", "added", 1, 0)],
+        id="non-ascii-added-and-deleted",
+    ),
+    pytest.param(
+        {"old.txt": b"x\ny\nz\n"},
+        {"new.txt": b"x\ny\nz\n"},
+        [("new.txt", "added", 3, 0), ("old.txt", "deleted", 0, 3)],
+        id="renamed",
+    ),
+    pytest.param(
+        {"a[1].txt": b"a\n", "a1.txt": b"a\n"},
+        {"a[1].txt": b"b\n", "a1.txt": b"b\nc\nd\n"},
+        [("a1.txt", "modified", 3, 1), ("a[1].txt", "modified", 1, 1)],
+        id="brackets-are-literal",
+    ),
+    pytest.param(
+        {"latin.txt": b"one\n"},
+        {"latin.txt": b"one\ncaf\xe9\n"},
+        [("latin.txt", "modified", 1, 0)],
+        id="latin-1-content",
+    ),
+    pytest.param(
+        {"image.bin": b"\x00\x01\n"},
+        {"image.bin": b"\x00\x02\n"},
+        [("image.bin", "modified", 0, 0)],
+        id="binary",
+    ),
+])
+def test_diff_reports_real_paths_and_own_line_counts(tmp_path, monkeypatch, before, after, expected):
+    diffs = _track_and_diff(tmp_path, monkeypatch, before, after)
+    assert _summary(diffs) == expected
+    assert all(d.diff_content for d in diffs)
+
+
+def test_diff_separates_a_file_from_the_directory_that_replaced_it(tmp_path, monkeypatch):
+    # The version in between removes "a": track() cannot swap it for a directory in one step.
+    diffs = _track_and_diff(
+        tmp_path, monkeypatch, {"a": b"x\n"}, {"other.txt": b"o\n"}, {"a/b": b"y\nz\n"},
+    )
+    assert _summary(diffs) == [("a", "deleted", 0, 1), ("a/b", "added", 2, 0)]
+
+
+def test_diff_to_head_with_a_file_named_head(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    snapshot = FileSnapshot(str(project), snapshot_dir=str(tmp_path / "snapshots"))
+    first = snapshot.track().commit_hash
+    (project / "HEAD").write_bytes(b"a\n")
+    snapshot.track()
+    assert _summary(snapshot.diff(first)) == [("HEAD", "added", 1, 0)]
+
+
+def test_diff_unknown_commit_returns_empty_list(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "a.txt").write_text("a\n")
+    snapshot = FileSnapshot(str(project), snapshot_dir=str(tmp_path / "snapshots"))
+    snapshot.track()
+    assert snapshot.diff("0" * 40) == []
+
+
 @pytest.mark.parametrize("excluded_at", ["target", "current"])
 @pytest.mark.parametrize("subdir", ["", "nested"])
 def test_restore_preserves_file_when_ignore_rules_change(tmp_path, excluded_at, subdir):

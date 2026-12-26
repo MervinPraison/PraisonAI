@@ -47,6 +47,10 @@ def _tool_name(req):
     return tool.get("function", tool).get("name")
 
 
+def _may_call(req):
+    return bool(req.get("tools")) and req.get("tool_choice") != "none"
+
+
 def _next_calls(done):
     """Ids of the calls the next reply asks for: ``tool_batch`` at a time, ``tool_rounds * tool_batch`` in all."""
     total = STATE["tool_rounds"] * STATE["tool_batch"]
@@ -55,7 +59,7 @@ def _next_calls(done):
 
 def _chat_reply(req):
     done = sum(m.get("role") == "tool" for m in req.get("messages", []))
-    calls = _next_calls(done) if req.get("tools") or STATE["ignore_tools"] else ()
+    calls = _next_calls(done) if _may_call(req) or STATE["ignore_tools"] else ()
     if calls:
         return {"role": "assistant", "content": None, "tool_calls": [{
             "id": f"call_{n}", "type": "function",
@@ -66,7 +70,7 @@ def _chat_reply(req):
 def _responses_output(req):
     items = req.get("input") if isinstance(req.get("input"), list) else []
     done = sum(isinstance(i, dict) and i.get("type") == "function_call_output" for i in items)
-    calls = _next_calls(done) if req.get("tools") else ()
+    calls = _next_calls(done) if _may_call(req) else ()
     if calls:
         return [{"type": "function_call", "id": f"fc_{n}", "call_id": f"call_{n}", "name": _tool_name(req),
                  "arguments": '{"query": "x"}', "status": "completed"} for n in calls]

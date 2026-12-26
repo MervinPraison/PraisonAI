@@ -108,7 +108,7 @@ describe('AnthropicProvider sampling parameter guard', () => {
     expect(bodies[2]).not.toHaveProperty('top_k');
   });
 
-  it('preserves default and explicit sampling parameters for claude-haiku-4-5 and older models', async () => {
+  it('sends only the sampling parameters that were given for claude-haiku-4-5 and older models', async () => {
     const bodies: any[] = [];
     jest.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
       const parsed = JSON.parse(String(init?.body));
@@ -120,10 +120,8 @@ describe('AnthropicProvider sampling parameter guard', () => {
     await haiku.generateText({
       messages: [{ role: 'user', content: 'hi' }],
     });
-    expect(bodies[0]).toMatchObject({
-      model: 'claude-haiku-4-5',
-      temperature: 0.7,
-    });
+    expect(bodies[0]).toMatchObject({ model: 'claude-haiku-4-5' });
+    expect(bodies[0]).not.toHaveProperty('temperature');
 
     await haiku.generateText({
       messages: [{ role: 'user', content: 'hi' }],

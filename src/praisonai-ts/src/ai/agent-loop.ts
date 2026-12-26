@@ -2,9 +2,13 @@
  * Agent Loop - Manual Agent Loop Control
  * 
  * Provides utilities for manual control of agent execution loops.
+ *
+ * Not on the shared loop of `agent/loop/`: the caller decides between two steps
+ * whether and how it goes on, and the AI SDK runs the tools of a step.
  */
 
 import type { Message, ToolCallPart, ToolResultPart } from './types';
+import { throwIfCancelled } from '../agent/cancelled';
 
 export interface AgentLoopConfig {
   /** Model to use */
@@ -21,6 +25,8 @@ export interface AgentLoopConfig {
   onStepFinish?: (step: AgentStep) => void | Promise<void>;
   /** On tool call callback (for approval) */
   onToolCall?: (toolCall: ToolCallInfo) => Promise<boolean>;
+  /** Cancels: no further step begins, and the model and the tools of the current one are told. */
+  abortSignal?: AbortSignal;
 }
 
 export interface AgentTool {
@@ -173,6 +179,7 @@ export class AgentLoop {
     if (this.complete) {
       throw new Error('Agent loop is already complete');
     }
+    throwIfCancelled(this.config.abortSignal);
 
     this.currentStep++;
 
@@ -190,6 +197,7 @@ export class AgentLoop {
       messages: this.messages as any,
       tools: this.config.tools,
       maxSteps: 1, // Single step
+      abortSignal: this.config.abortSignal,
     });
 
     // Build step result

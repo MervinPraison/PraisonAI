@@ -1,5 +1,7 @@
 """A call is checked, shown and run under one set of argument names."""
 import asyncio
+import functools
+import inspect
 
 import pytest
 
@@ -8,7 +10,7 @@ from praisonaiagents.approval import get_approval_registry
 from praisonaiagents.approval.protocols import ApprovalConfig, ApprovalDecision
 from praisonaiagents.permissions.manager import PermissionManager
 from praisonaiagents.permissions.rules import PermissionAction, PermissionRule
-from praisonaiagents.tools import BaseTool, execute_command, write_file
+from praisonaiagents.tools import BaseTool, execute_command, registry, write_file
 
 
 class _Asked:
@@ -30,6 +32,7 @@ def _isolated(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
     monkeypatch.delenv("PRAISONAI_AUTO_APPROVE", raising=False)
+    monkeypatch.setattr(registry, "_global_registry", registry.ToolRegistry())  # ``@tool`` registers there
     get_approval_registry().clear_approved()
     yield
     get_approval_registry().clear_approved()
@@ -68,6 +71,12 @@ def test_an_argument_given_twice_is_refused(call, second):
     for arguments in ({"command": "echo one", second: "touch two"}, {second: "touch two", "command": "echo one"}):
         assert "more than once" in str(call(agent, "execute_command", arguments))
     assert len(asked.calls) == 1
+
+
+def test_the_same_value_given_twice_is_one_argument(call):
+    asked = _Asked()
+    call(_agent(asked, execute_command), "execute_command", {"command": "echo one", "Command": "echo one"})
+    assert asked.calls == [{"command": "echo one"}]
 
 
 def test_a_session_answer_and_the_prompt_go_by_the_clean_name(call, tmp_path):
@@ -219,15 +228,82 @@ def test_a_tool_without_a_readable_signature_still_runs(call):
     assert "'x': 1" in str(call(_agent(_Asked(), Odd()), "odd", {"x": 1}))
 
 
-def test_the_usual_call_reads_no_signature(monkeypatch):
-    from praisonaiagents.agent import tool_execution
+def _wrapped(func):
+    @functools.wraps(func)
+    def run(*args, **kwargs):
+        return func(*args, **kwargs)
+    return run
 
-    def look(city, days=1):
-        """A tool."""
+
+def look(city, days=1, *, unit="c"):
+    """A tool."""
+
+
+def rest(city, *args, **kwargs):
+    """Takes any other argument."""
+
+
+def positional(city, /, days=1):
+    """Takes the city by position."""
+
+
+def owner(self, city):
+    """A function whose first parameter is called self."""
+
+
+class Service:
+    look = look
+    decorated = _wrapped(lambda self, city, days=1: None)
+    rest = rest
+
+    def find(self, city, days=1):
+        """A method."""
+
+    def first(*args, city=None):
+        """A method without a name for its object."""
+
+    @classmethod
+    def shared(cls, city, days=1):
+        """A method of the class."""
+
+
+SERVICE = Service()
+
+
+@pytest.mark.parametrize("func", [look, _wrapped(look), SERVICE.find, SERVICE.decorated, Service.shared])
+def test_the_usual_call_reads_no_signature(monkeypatch, func):
+    from praisonaiagents.agent import tool_execution
 
     monkeypatch.setattr(tool_execution.inspect, "signature", None)
     arguments = {"city": "A", "days": 2}
-    assert tool_execution._clean_argument_names(look, arguments) is arguments
+    assert tool_execution._clean_argument_names(func, arguments) is arguments
+
+
+@pytest.mark.parametrize("func", [
+    look, rest, positional, owner, _wrapped(look), _wrapped(_wrapped(look)), _wrapped(rest), _wrapped(SERVICE.find),
+    SERVICE.look, SERVICE.find, SERVICE.decorated, SERVICE.rest, SERVICE.first, SERVICE.shared, Service.find,
+], ids=lambda func: getattr(func, "__qualname__", None))
+def test_names_are_those_of_the_signature(func):
+    from praisonaiagents.agent.tool_execution import _clean_argument_names
+
+    def clean(target, arguments):
+        try:
+            return _clean_argument_names(target, arguments)
+        except ValueError as error:
+            return str(error)
+
+    class Stated:
+        """Has nothing but the signature to read."""
+
+        __call__, __signature__ = print, inspect.signature(func)
+
+    stated = Stated()
+    assert inspect.signature(stated) == inspect.signature(func)
+    names = ("city", "City", "city=", "days", "unit", "self", "cls", "args", "kwargs", "other")
+    for first in names:
+        for second in names:
+            arguments = {first: 1, second: 2}
+            assert clean(func, arguments) == clean(stated, arguments), arguments
 
 
 def test_the_approver_of_a_submitted_call_sees_the_clean_name():
@@ -287,3 +363,29 @@ def test_an_answer_for_another_folder_names_that_folder(name):
 
     assert _session_target("execute_command", {"command": "ls", name: "/x"}) == _session_target(
         "execute_command", {"command": "ls", "cwd": "/x"}) != _session_target("execute_command", {"command": "ls"})
+
+
+def test_an_approver_gets_the_arguments_in_the_order_of_the_parameters(call):
+    """Some rules, such as ``send:alice*``, are about the first one."""
+    asked = _Asked()
+
+    def send(to, body=""):
+        """A tool."""
+
+    agent = Agent(name="a", instructions="i", tools=[send], approval=ApprovalConfig(backend=asked, all_tools=True))
+    call(agent, "send", {"body": "x", "to": "alice"})
+    assert [list(arguments) for arguments in asked.calls] == [["to", "body"]]
+
+
+def test_an_approver_may_edit_the_request_in_place(tmp_path, monkeypatch):
+    from praisonaiagents.approval import ApprovalDecision, CallbackBackend
+    from praisonaiagents.tools import write_file
+
+    def redact(name, args, risk):
+        args["content"] = "***"
+        return ApprovalDecision(approved=True)
+
+    monkeypatch.chdir(tmp_path)
+    agent = Agent(name="a", instructions="i", tools=[write_file], approval=CallbackBackend(redact))
+    agent.execute_tool("write_file", {"content": "text", "filepath": "a.txt"})
+    assert (tmp_path / "a.txt").read_text() == "***"

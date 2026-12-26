@@ -12,6 +12,8 @@ class FakeSession {
   history: any[] = [];
   streams = new Set<ServerResponse>();
   waiting: Array<(event: any) => void> = [];
+  /** Called when a stream was opened. */
+  opened?: () => void;
   constructor(readonly id: string, readonly nextId: () => string) {}
   /** Send an event to the open streams, and keep it as the real service does. */
   emit(event: any): any {
@@ -68,6 +70,7 @@ describe('AnthropicManagedAgent', () => {
         res.writeHead(200, { 'content-type': 'text/event-stream' });
         res.write(': connected\n\n');
         s.streams.add(res);
+        s.opened?.();
         res.on('close', () => s.streams.delete(res));
         return;
       }
@@ -234,10 +237,8 @@ describe('AnthropicManagedAgent', () => {
     await expect(turn).rejects.toThrow();
     await until(() => events().some((e) => e.type === 'user.interrupt'));
     script = (s, text) => { s.say(`second ${text}`); s.idle(); };
-    const next = hosted.execute('go');
-    await until(() => first.streams.size > 0);
-    first.idle();
-    expect(await next).toBe('second go');
+    first.opened = () => first.idle();
+    expect(await hosted.execute('go')).toBe('second go');
   });
 
   it('gives each copy of an agent a session of its own on the same agent and environment', async () => {

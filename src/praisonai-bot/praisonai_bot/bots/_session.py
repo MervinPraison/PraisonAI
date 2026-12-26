@@ -25,7 +25,7 @@ import re
 import threading
 import time
 import weakref
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 from functools import partial
 from typing import Any, Callable, Dict, List, Optional, Tuple, TYPE_CHECKING
@@ -62,6 +62,12 @@ _SHARED_AGENT_STATE_GUARD = threading.Lock()
 
 # Bound warm lookup metadata independently of configured overrides and pending writes.
 _MODEL_OVERRIDE_LOOKUP_LIMIT = 10_000
+
+# The reply to a message that arrives while the bot is draining for a restart.
+RESTART_NOTICE = "🔄 I'm restarting. Please send your message again in a minute."
+
+# A reply leaves just after its turn ends, so a drain waits this long after the last turn.
+_REPLY_GRACE_SECONDS = 1.0
 
 
 class _AgentTurnLock(asyncio.Lock):
@@ -188,7 +194,20 @@ _ACTIVE_PROFILE_NS: "contextvars.ContextVar[Optional[str]]" = contextvars.Contex
     "praisonai_bot_active_profile_ns", default=None
 )
 
+# ``(session manager, agent, tool policy, profile)`` that a routing handler
+# resolved for the message the current task handles. Each task sees its own, so
+# waits between routing and ``chat()`` cannot mix two messages.
+_ROUTED_TURN: "contextvars.ContextVar[Optional[tuple]]" = contextvars.ContextVar(
+    "praisonai_bot_routed_turn", default=None
+)
+
 _ACTIVE_STREAM_TURN = contextvars.ContextVar("praisonai_bot_stream_turn", default=None)
+
+
+def clear_routed_turn() -> None:
+    """Forget the route of the previous message handled in this task."""
+    _ROUTED_TURN.set(None)
+
 
 # Matches one or more leading arrival-time prefixes of the form
 # ``[… YYYY-MM-DD HH:MM …]`` (Issue #2834). Kept deliberately narrow — it only
@@ -371,7 +390,10 @@ class BotSessionManager:
         # Receiving channel/account name stamped by the gateway or BotOS so
         # per-turn ``SessionSource`` preserves account provenance (#7863).
         self._account: Optional[str] = None
+        # Tells two bots of one platform apart in the shared inbound journal.
+        self._bot_key = ""
         self._last_active: Dict[str, float] = {}
+        self._mirror_tasks: set = set()  # saves started by _add_mirror_entry_sync
         self._last_reset: Dict[str, float] = {}  # Track last reset time per user
         # Issue #3804: per-session in-flight turn counter (storage_key -> depth).
         # A key is present with a positive count while a turn is executing
@@ -444,6 +466,10 @@ class BotSessionManager:
         # Run timeout and active run tracking for cancellation support
         self._run_timeout = run_timeout
         self._active_runs: Dict[str, Any] = {}  # user_id -> InterruptController
+        self._draining = False  # set once by ``drain()``: new messages get RESTART_NOTICE
+        self._queued_turns = 0  # accepted turns that wait for a free run slot
+        self._sends = 0  # messages that are on their way to the platform
+        self._last_work = float("-inf")  # when a turn or a send last ended
         # id(controller) -> (controller, raw platform sender id, chat id). One entry
         # per run: two runs of one sender can share a key in ``_active_runs``.
         self._run_origins: Dict[int, Tuple[Any, str, str]] = {}
@@ -884,7 +910,8 @@ class BotSessionManager:
             return base
         profile_ns = _ACTIVE_PROFILE_NS.get()
         if profile_ns is None:
-            profile_ns = self._staged_profile_namespace
+            routed = self._routed_turn()
+            profile_ns = routed[3] if routed else self._staged_profile_namespace
         return self._profile_storage_key(base, profile_ns)
 
     @staticmethod
@@ -1631,15 +1658,34 @@ class BotSessionManager:
                 self._flushed.add(storage_key)
                 self._rewrite_bases.pop(storage_key, None)
 
+    def bind_turn(
+        self,
+        agent: Optional["Agent"],
+        tool_policy: Optional[Any] = None,
+        profile: Optional[str] = None,
+    ) -> None:
+        """Bind a resolved route to the message that the current task handles.
+
+        ``chat()`` calls of this session in the same task run with this agent
+        (the caller's when ``None``), tool policy and profile, however long the
+        adapter waits first. An explicit ``tool_policy`` argument still wins.
+        ``clear_routed_turn`` ends the binding when the next message arrives.
+        """
+        cleaned = str(profile).strip() if profile is not None else ""
+        _ROUTED_TURN.set((self, agent, tool_policy, cleaned or None))
+
+    def _routed_turn(self) -> Optional[tuple]:
+        routed = _ROUTED_TURN.get()
+        return routed if routed is not None and routed[0] is self else None
+
     def set_pending_tool_policy(
         self, agent: "Agent", tool_policy: Optional[Any]
     ) -> None:
         """Stage a per-route toolset scope for ``agent``'s next ``chat()`` turn.
 
-        Used by routing handlers (e.g. the gateway's injected Discord/Slack
-        ``on_message``) that resolve a :class:`ToolPolicy` but cannot thread it
-        through the adapter's own ``_session.chat()`` call (Issue #2298). The
-        handler runs synchronously right before that ``chat()`` in the same
+        Kept for handlers that resolve a :class:`ToolPolicy` but cannot thread
+        it through the adapter's own ``_session.chat()`` call (Issue #2298);
+        prefer :meth:`bind_turn`, which also holds across waits. The handler runs synchronously right before that ``chat()`` in the same
         dispatch, so the staged policy is consumed-and-cleared by the very next
         ``chat()`` for the same agent. ``None`` clears any prior staging so a
         trusted route never inherits an earlier untrusted route's scope.
@@ -1706,12 +1752,15 @@ class BotSessionManager:
         original = getattr(agent, "tools", None)
         if not original:
             return None
+        # A lone tool, such as ``tools=MCP(...)``, counts as a list of one.
+        tools = list(original) if isinstance(original, (list, tuple, set, frozenset)) else [original]
         try:
-            filtered = filter_tools(list(original))
+            filtered = filter_tools(tools)
         except Exception as e:  # pragma: no cover - defensive
             logger.warning("Tool policy could not scope agent tools: %s", e)
             return None
-        if len(filtered) == len(original):
+        # An MCP server that keeps some of its tools is replaced, not removed.
+        if len(filtered) == len(tools) and all(a is b for a, b in zip(filtered, tools)):
             return None
         try:
             agent.tools = filtered
@@ -1719,11 +1768,11 @@ class BotSessionManager:
             logger.warning("Tool policy could not assign scoped tools: %s", e)
             return None
 
-        removed = len(original) - len(filtered)
+        removed = len(tools) - len(filtered)
         logger.info(
             "Route tool policy scoped agent tools for inbound turn: "
             "%d -> %d (%d removed)",
-            len(original),
+            len(tools),
             len(filtered),
             removed,
         )
@@ -1856,6 +1905,12 @@ class BotSessionManager:
         and ``message_id`` is provided, the message is journaled with deduplication
         and claim/complete semantics for crash-safe, exactly-once processing.
         """
+        if self._draining:
+            return RESTART_NOTICE
+
+        from ._defaults import mark_served_to_others
+
+        mark_served_to_others()
         # Consume any per-route toolset scope staged by a routing handler that
         # could not thread it through this call directly (Issue #2298). The
         # staged policy is always popped (so it applies exactly once and never
@@ -1863,7 +1918,12 @@ class BotSessionManager:
         # explicit ``tool_policy`` argument wins, otherwise the staged one is
         # used. ``None`` here means "no policy resolved" (full toolset), so an
         # absent explicit arg safely inherits a fail-closed staged scope.
+        routed = self._routed_turn()
+        if routed and routed[1] is not None:
+            agent = routed[1]
         staged_policy = self._pending_tool_policies.pop(id(agent), None)
+        if routed:
+            staged_policy = routed[2]
         if tool_policy is None:
             tool_policy = staged_policy
 
@@ -1878,6 +1938,8 @@ class BotSessionManager:
         staged_profile = self._pending_profile_namespaces.pop(id(agent), None)
         if staged_profile is None:
             staged_profile = self._staged_profile_namespace
+        if routed:
+            staged_profile = routed[3]
         # Consume the last-staged fallback so it applies to exactly one turn and
         # never silently persists into a later unscoped call (fail-closed).
         self._staged_profile_namespace = None
@@ -1919,7 +1981,7 @@ class BotSessionManager:
                 payload["authority"] = _authority
             journal_key = self._ingress_journal.receive(
                 platform=self._platform or "unknown",
-                account=account or "default",
+                account=":".join(filter(None, (account or "default", self._bot_key))),
                 channel_id=chat_id or user_id,
                 message_id=message_id,
                 payload=payload
@@ -2030,10 +2092,14 @@ class BotSessionManager:
                 origin=origin,
                 reachable_targets=reachable_targets,
             )
-            try:
-                ctx_token = _set_ctx(**_ctx_kwargs, account=self._account or "")
-            except TypeError:
-                ctx_token = _set_ctx(**_ctx_kwargs)
+            _account = {"account": self._account or ""}
+            _session = {"session_id": self._session_key(user_id, **route)}
+            for _extra in ({**_account, **_session}, _account, {}):
+                try:
+                    ctx_token = _set_ctx(**_ctx_kwargs, **_extra)
+                    break
+                except TypeError:  # an older core SDK without that field
+                    continue
         except Exception:  # pragma: no cover — defensive
             _clear_ctx = None  # type: ignore[assignment]
 
@@ -2160,7 +2226,11 @@ class BotSessionManager:
                         _human_wait_prev = HUMAN_WAIT_SCOPE.get()
                     except Exception:  # pragma: no cover - older core
                         _human_wait_scope = None
-                    await _admission_cm.__aenter__()
+                    self._queued_turns += 1
+                    try:
+                        await _admission_cm.__aenter__()
+                    finally:
+                        self._queued_turns -= 1
                     _admission_active = True
                 except AdmissionRejected as _rej:
                     # Over capacity and the wait queue is full: shed this turn
@@ -2962,6 +3032,36 @@ class BotSessionManager:
             logger.debug("BotSessionManager: reaped %d stale sessions", len(stale))
         return len(stale)
 
+    async def drain(self, timeout: float) -> int:
+        """Turn new messages away and let running turns send their replies.
+
+        For a session manager about to be discarded: it takes no turns afterwards.
+        Returns how many turns still run after ``timeout`` seconds.
+        """
+        self._draining = True
+        deadline = time.monotonic() + timeout
+        while (now := time.monotonic()) < deadline:
+            if self.running_turns():
+                self._last_work = now
+            elif not self._mirror_tasks and now - self._last_work >= _REPLY_GRACE_SECONDS:
+                break
+            await asyncio.sleep(0.1)
+        return self.running_turns()
+
+    def running_turns(self) -> int:
+        """How many accepted turns have not ended: they wait for a run slot, run or reply."""
+        return sum(self._in_flight.values()) + self._queued_turns or self._sends
+
+    @contextmanager
+    def sending(self):
+        """Marks a send to the platform, so that a drain waits for it."""
+        self._sends += 1
+        try:
+            yield
+        finally:
+            self._sends -= 1
+            self._last_work = time.monotonic()
+
     def _finish_in_flight(self, storage_key: Optional[str]) -> None:
         if storage_key is None:
             return
@@ -2970,7 +3070,7 @@ class BotSessionManager:
             self._in_flight[storage_key] = remaining
         else:
             self._in_flight.pop(storage_key, None)
-        self._last_active[storage_key] = time.monotonic()
+        self._last_work = self._last_active[storage_key] = time.monotonic()
 
     def warm_sessions(self) -> "List[WarmSession]":
         """Snapshot the warm per-session caches as :class:`WarmSession` facts.
@@ -3275,18 +3375,30 @@ class BotSessionManager:
 
         return existed
 
-    def cancel_run(self, user_id: str, reason: str = "user_cancel") -> bool:
+    def cancel_run(
+        self, user_id: str, reason: str = "user_cancel", chat_id: str = ""
+    ) -> bool:
         """Cancel an active run for a user.
         
         Args:
             user_id: Raw platform user id
             reason: Reason for cancellation
+            chat_id: Prefer the user's run in this chat
             
         Returns:
             bool: True if there was an active run to cancel, False otherwise
         """
-        storage_key = self._storage_key(user_id)
-        controller = self._active_runs.get(storage_key)
+        # Only the turn itself knows its route's profile, which is part of its
+        # key, so the user's runs are also looked up by sender, newest first.
+        runs = [
+            (run, chat) for run, sender, chat in reversed(list(self._run_origins.values()))
+            if sender == str(user_id)
+        ]
+        controller = (
+            next((run for run, chat in runs if chat_id and chat == str(chat_id)), None)
+            or self._active_runs.get(self._storage_key(user_id))
+            or next((run for run, _ in runs), None)
+        )
         if controller:
             controller.request(reason)
             return True
@@ -3349,7 +3461,8 @@ class BotSessionManager:
             entry: Mirror entry dict to append to history
             
         Returns:
-            bool: True on success, False on failure
+            bool: True on success, or when the save has been started on the running
+            event loop; False on failure
         """
         import asyncio
         
@@ -3380,12 +3493,13 @@ class BotSessionManager:
                     self._save_history(user_id, history)
                 return True
                 
-            # There's an event loop - we need to coordinate with asyncio locks
-            # This is more complex but necessary for thread safety
-            future = asyncio.run_coroutine_threadsafe(
-                self._add_mirror_entry_async(user_id, entry), loop
-            )
-            return future.result(timeout=10.0)  # 10 second timeout
+            # Waiting here would stop the loop, and with it the save itself. The task
+            # takes the lock of the user as soon as the loop goes on, so the reply to
+            # the message waits for it.
+            task = loop.create_task(self._add_mirror_entry_async(user_id, entry))
+            self._mirror_tasks.add(task)  # the loop keeps only a weak reference
+            task.add_done_callback(self._mirror_tasks.discard)
+            return True
         
         try:
             return _sync_add_entry()
@@ -3652,7 +3766,8 @@ def _build_durable_components(config, platform: str):
 
 
 def build_session_manager(
-    config, platform: str, *, run_control=None, relayed: bool = False, opened: bool = False
+    config, platform: str, *, run_control=None, relayed: bool = False, opened: bool = False,
+    everyone: Optional[bool] = None,
 ) -> BotSessionManager:
     """Build a BotSessionManager with standard configuration from a BotConfig.
     
@@ -3669,14 +3784,18 @@ def build_session_manager(
         run_control: Optional run control for Telegram (keyword-only)
         relayed: The channel's messages come through a relay (keyword-only)
         opened: The adapter's own arguments name who may write (keyword-only)
+        everyone: Whether they admit everyone; ``None`` when *config* decides (keyword-only)
     
     Returns:
         Configured BotSessionManager instance
     """
     # Every adapter builds its session here, so each start route reports these once.
-    from ._channel_access import pairing_note, warn_if_only_listed_chats, warn_unmatched_ids
+    from ._channel_access import (
+        access_note, pairing_note, warn_if_only_listed_chats, warn_unmatched_ids,
+    )
 
-    if not opened and (note := pairing_note(config, platform, relayed)):
+    if note := (not opened and pairing_note(config, platform, relayed)) or access_note(
+            config, platform, relayed, everyone):
         logger.warning("%s: %s", platform, note)
     warn_if_only_listed_chats(config, platform)
     warn_unmatched_ids(config, platform)
@@ -3751,7 +3870,7 @@ def build_session_manager(
     # redelivery never silently loses or double-processes a message.
     ingress_journal, dlq = _build_durable_components(config, platform)
 
-    return BotSessionManager(
+    manager = BotSessionManager(
         max_history=max_history,
         store=store,
         platform=platform,
@@ -3765,6 +3884,9 @@ def build_session_manager(
         timestamps=timestamps,
         timestamp_template=timestamp_template,
     )
+    if token := str(getattr(config, "token", "") or ""):
+        manager._bot_key = hashlib.sha256(token.encode()).hexdigest()[:12]
+    return manager
 
 
 class _ChainedToolFilter:

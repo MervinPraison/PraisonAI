@@ -443,6 +443,7 @@ def handle_direct_prompt(self, prompt):
     
     # Auto-inject project instruction files unless disabled
     rules_context = ""
+    rules_off = False
     try:
         should_load_rules = False
         max_chars = 32000  # Default cap
@@ -450,7 +451,7 @@ def handle_direct_prompt(self, prompt):
         
         # First check for explicit --no-rules flag
         if hasattr(self, 'args') and getattr(self.args, 'no_rules', False):
-            should_load_rules = False
+            rules_off = True
         else:
             # Check for manual include_rules
             include_rules = getattr(self.args, 'include_rules', None) if hasattr(self, 'args') else None
@@ -466,6 +467,7 @@ def handle_direct_prompt(self, prompt):
                     from ..configuration.loader import load_config
                     config = load_config()
                     should_load_rules = config.rules.auto
+                    rules_off = not should_load_rules
                     max_chars = config.rules.max_chars
                 except Exception:
                     pass  # Config not available, use defaults
@@ -509,6 +511,10 @@ def handle_direct_prompt(self, prompt):
             "goal": "Complete the given task",
             "backstory": "You are a helpful AI assistant"
         }
+        # Core adds the project rules to the system prompt on its own. Turn that
+        # off when they are not wanted, or are already in the prompt above.
+        if rules_off or rules_context:
+            agent_config["rules"] = False
         
         # Autonomy Mode - full_auto by default for multi-turn autonomous execution
         # ACP tools disabled by default for speed (~3s vs 174s+); use --acp to enable
@@ -672,18 +678,17 @@ def handle_direct_prompt(self, prompt):
             retry_on_str = getattr(self.args, 'tool_retry_on', "timeout,rate_limit,connection_error")
             retry_on = set(error_type.strip() for error_type in retry_on_str.split(',') if error_type.strip())
 
-            if retry_attempts > 1:  # Only create retry policy if retries are enabled
-                from praisonaiagents.tools.retry import RetryPolicy
-                tool_config_kwargs["retry_policy"] = RetryPolicy(
-                    max_attempts=retry_attempts,
-                    initial_delay_ms=retry_delay,
-                    backoff_factor=retry_backoff,
-                    retry_on=retry_on
-                )
+            # Also for 1 (no retry): without a policy the core tries three times.
+            from praisonaiagents.tools.retry import RetryPolicy
+            tool_config_kwargs["retry_policy"] = RetryPolicy(
+                max_attempts=max(1, retry_attempts),
+                initial_delay_ms=retry_delay,
+                backoff_factor=retry_backoff,
+                retry_on=retry_on
+            )
 
-            if tool_config_kwargs:
-                from praisonaiagents.config.feature_configs import ToolConfig
-                agent_config["tool_config"] = ToolConfig(**tool_config_kwargs)
+            from praisonaiagents.config.feature_configs import ToolConfig
+            agent_config["tool_config"] = ToolConfig(**tool_config_kwargs)
             
             # Memory
             if getattr(self.args, 'memory', False):
@@ -784,22 +789,36 @@ def handle_direct_prompt(self, prompt):
                             from praisonaiagents.approval import console_approval_callback
                             return console_approval_callback(function_name, arguments, risk_level)
                     
+                    # Above the level it is the default prompt: an ``allow`` rule of the user answers it.
+                    level_based_approve.attached_by_default = True
                     set_approval_callback(level_based_approve)
                     print(f"[bold cyan]Auto-approve enabled for tools up to '{max_level}' risk level[/bold cyan]")
             
             # Approval Backend - Set agent-level approval via --approval flag
             approval_flag = getattr(self.args, 'approval', None)
-            if approval_flag:
+            permission_rules = getattr(self.args, 'permissions_config', None)
+            if approval_flag or permission_rules:
                 from ..features._approval_bridge import resolve_approval_config
                 try:
+                    # Rules alone use the console backend, which denies ``ask``
+                    # without a terminal instead of reading piped stdin. On one
+                    # it asks as a run without rules does, with no time limit.
+                    non_interactive = not approval_flag and not (sys.stdin and sys.stdin.isatty())
                     approval_val = resolve_approval_config(
-                        approval_flag,
+                        approval_flag or "console",
+                        non_interactive=non_interactive,
                         all_tools=getattr(self.args, 'approve_all_tools', False),
-                        timeout=getattr(self.args, 'approval_timeout', None),
+                        timeout=getattr(self.args, 'approval_timeout', None) or (None if approval_flag else "none"),
+                        permissions_config=permission_rules,
                     )
                     if approval_val is not None:
                         agent_config["approval"] = approval_val
-                        print(f"[bold cyan]Approval backend: {approval_flag}[/bold cyan]")
+                        if not approval_flag:
+                            approval_val.backend.default_prompt = True
+                            # PRAISONAI_AUTO_APPROVE then approves what it does without rules.
+                            approval_val.backend.implied_by_rules = non_interactive
+                        else:
+                            print(f"[bold cyan]Approval backend: {approval_flag}[/bold cyan]")
                 except ValueError as e:
                     print(f"[red]ERROR: {e}[/red]")
                     sys.exit(1)
@@ -952,7 +971,7 @@ def handle_direct_prompt(self, prompt):
                 )
                 if agents:
                     # Use first agent with handoff chain
-                    result = agents[0].start(prompt)
+                    result = self._execute_agent_with_budget_handling(agents[0], "start", prompt)
                     
                     # Post-process with guardrail if enabled
                     if getattr(self.args, 'guardrail', None):
@@ -1294,6 +1313,9 @@ def handle_direct_prompt(self, prompt):
                 "backstory": f"You are an expert at {final_instruction.lower()}. You take research content and transform it into polished, detailed output."
             }
             
+            if rules_off:
+                final_agent_config["rules"] = False
+            
             # Use same LLM config
             if agent_config.get("llm"):
                 final_agent_config["llm"] = agent_config["llm"]
@@ -1313,7 +1335,7 @@ def handle_direct_prompt(self, prompt):
 Now, {final_instruction.lower()}:"""
             
             final_agent = PraisonAgent(**final_agent_config)
-            result = final_agent.start(final_prompt)
+            result = self._execute_agent_with_budget_handling(final_agent, "start", final_prompt)
             print(f"\n[bold green]✅ Final agent processing complete[/bold green]\n")
         
         # Save output if --save is enabled

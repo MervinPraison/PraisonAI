@@ -16,6 +16,7 @@ import base64
 import hashlib
 import logging
 import math
+import sys
 import time
 import uuid
 from contextlib import (
@@ -2294,23 +2295,44 @@ class ToolPolicy:
         return str(tool)
 
     def is_tool_allowed(self, tool: Any) -> bool:
-        """Return ``True`` if ``tool`` may be exposed on this route."""
-        name = self._tool_name(tool)
-        if name in self.deny_tools:
+        """Return ``True`` if ``tool`` may be exposed on this route.
+
+        An MCP tool offered with its server's prefix is denied under the
+        server's own name too, and allowed under the offered name only.
+        """
+        name, own = self._tool_name(tool), getattr(tool, "__original_name__", None)
+        if isinstance(own, str) and own:
+            name = getattr(tool, "__name__", name)
+        else:
+            own = name
+        if name in self.deny_tools or own in self.deny_tools:
             return False
-        lowered = name.lower()
         for needle in self.deny_substrings:
-            if needle and needle.lower() in lowered:
+            if needle and (needle.lower() in name.lower() or needle.lower() in own.lower()):
                 return False
         if self.allow_tools is not None and name not in self.allow_tools:
             return False
         return True
 
     def filter_tools(self, tools: Optional[List[Any]]) -> List[Any]:
-        """Return a copy of ``tools`` with denied/disallowed tools removed."""
+        """Return a copy of ``tools`` with denied/disallowed tools removed.
+
+        An MCP server, in the list or on its own, stands for its tools: it
+        stays with those that are allowed.
+        """
         if not tools:
             return []
-        return [tool for tool in tools if self.is_tool_allowed(tool)]
+        # No tool is a server unless its module was imported already.
+        server = getattr(sys.modules.get("praisonaiagents.mcp.mcp"), "MCP", ())
+        kept = []
+        for tool in [tools] if isinstance(tools, server) else tools:
+            if isinstance(tool, server):
+                tool = tool.limited_to(self.is_tool_allowed)
+                if tool.get_tools():
+                    kept.append(tool)
+            elif self.is_tool_allowed(tool):
+                kept.append(tool)
+        return kept
 
 
 # ---------------------------------------------------------------------------

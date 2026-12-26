@@ -33,6 +33,8 @@ _live_turn_owners: "Dict[int, list]" = {}
 
 # Agents currently inside an ``ephemeral()`` block in this context. Persistence
 # is skipped for them so ephemeral turns never reach the DB / session store.
+# Each entry is ``(agent, block)``; ``block`` is a list that holds one item while
+# the block is open, so that work it started can tell later that it has ended.
 _ephemeral_agents: "contextvars.ContextVar[tuple]" = contextvars.ContextVar(
     "praisonai_ephemeral_agents", default=()
 )
@@ -498,7 +500,8 @@ class MemoryMixin:
         with self._history_lock:
             snapshot_ids = {id(m) for m in self.chat_history}
 
-        eph_token = _ephemeral_agents.set(_ephemeral_agents.get() + (self,))
+        block = [True]
+        eph_token = _ephemeral_agents.set(_ephemeral_agents.get() + ((self, block),))
         try:
             yield
         finally:
@@ -506,13 +509,27 @@ class MemoryMixin:
             live_ids = _live_turn_message_ids()
             keep_ids = snapshot_ids | live_ids
             with self._history_lock:
+                block.clear()  # a deferred result that comes later is dropped
                 self.chat_history[:] = [
                     m for m in self.chat_history if id(m) in keep_ids
                 ]
 
     def _is_ephemeral(self) -> bool:
         """True while this agent is inside an ``ephemeral()`` block."""
-        return any(a is self for a in _ephemeral_agents.get())
+        return any(agent is self for agent, _ in _ephemeral_agents.get())
+
+    def _deferred_result_sink(self):
+        """Where this turn's deferred tool results go: the history, but not once its ``ephemeral()`` block has ended."""
+        blocks = [block for agent, block in _ephemeral_agents.get() if agent is self]
+        if not blocks:
+            return self._append_deferred_tool_message
+
+        def append(message):
+            with self._history_lock:
+                if all(blocks):
+                    self._append_deferred_tool_message(message)
+
+        return append
 
     def _memory_writes_disabled(self) -> bool:
         """True for eval copies and inside ``ephemeral()``: recall works, writes do not."""

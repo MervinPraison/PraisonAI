@@ -183,6 +183,15 @@ export class FileCache extends BaseCache {
   }
 
   async get<T = any>(key: string): Promise<T | undefined> {
+    try {
+      return await this.read<T>(key);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** The value, or `undefined` where there is none or a damaged one. Throws when it cannot be read. */
+  private async read<T>(key: string): Promise<T | undefined> {
     await this.ensureDir();
     try {
       const data = await this.fs.readFile(this.getFilePath(key), 'utf-8');
@@ -194,8 +203,9 @@ export class FileCache extends BaseCache {
         return undefined;
       }
       return entry.value;
-    } catch {
-      return undefined;
+    } catch (error) {
+      if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw error;
     }
   }
 
@@ -270,7 +280,7 @@ export class FileCache extends BaseCache {
     // A failed append must not block subsequent appends.
     const previous = this.listQueues.get(key) ?? Promise.resolve();
     const next = previous.catch(() => {}).then(async () => {
-      const list = (await this.get<T[]>(`list_${key}`)) || [];
+      const list = (await this.read<T[]>(`list_${key}`)) || [];
       list.push(value);
       await this.set(`list_${key}`, list);
     });

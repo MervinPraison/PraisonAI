@@ -96,6 +96,7 @@ class DockerSandbox:
         self,
         cmd: List[str],
         policy: SecurityPolicy,
+        working_dir: Optional[str] = None,
     ) -> Optional[str]:
         """Return an error message when *cmd* violates *policy*.
 
@@ -108,12 +109,12 @@ class DockerSandbox:
         if not cmd:
             return "Empty command"
 
+        from ._policy import blocked_command
         from ._shell import policy_scan_parts, strip_heredoc_bodies
 
-        cmd_str = strip_heredoc_bodies(" ".join(cmd))
-        for blocked in policy.blocked_commands:
-            if blocked and blocked in cmd_str:
-                return f"Blocked command pattern: {blocked}"
+        error = blocked_command(strip_heredoc_bodies(" ".join(cmd)), policy)
+        if error:
+            return error
 
         if policy.allowed_commands:
             base_cmd = os.path.basename(cmd[0])
@@ -132,7 +133,9 @@ class DockerSandbox:
         for part in policy_scan_parts([strip_heredoc_bodies(c) for c in cmd]):
             if not part.startswith(("/", "~", ".")):
                 continue
-            expanded = os.path.realpath(os.path.expanduser(part))
+            # A relative path starts in the container's working directory.
+            expanded = os.path.realpath(
+                os.path.join(working_dir or SANDBOX_ROOT, os.path.expanduser(part)))
             for blocked_path in policy.blocked_paths:
                 blocked_abs = os.path.realpath(os.path.expanduser(blocked_path))
                 if expanded == blocked_abs or expanded.startswith(blocked_abs + os.sep):
@@ -146,6 +149,23 @@ class DockerSandbox:
                 if not allowed:
                     return f"Path not in allowlist: {part}"
         return None
+
+    def _network_args(self, limits: ResourceLimits) -> List[str]:
+        """Network needs the limits and, when the user wrote a policy, that too.
+
+        Without one, network_enabled decides alone: ResourceLimits.generous()
+        promises a network, and nobody chose the default policy's False.
+        """
+        policy = self.config.security_policy
+        no_policy_given = getattr(policy, "_is_default", False)
+        if limits.network_enabled and (policy.allow_network or no_policy_given):
+            return []
+        if limits.network_enabled:
+            logger.warning(
+                "Docker sandbox runs without network: SecurityPolicy.allow_network is False. "
+                "Set allow_network=True together with network_enabled=True to use the network."
+            )
+        return ["--network", "none"]
 
     def _truncate_output(self, data: bytes) -> bytes:
         """Bound host-side buffered output to the policy's max_output_size.
@@ -238,7 +258,22 @@ class DockerSandbox:
         
         limits = limits or self.config.resource_limits
         execution_id = str(uuid.uuid4())
-        
+
+        # The same command policy as run_command(), before the script is
+        # written. A bash script is a command; anything else runs under Python,
+        # where only the interpreter itself is a command.
+        policy_error = self._validate_command_against_policy(
+            ["bash", "-c", code] if language == "bash" else ["python"],
+            self.config.security_policy,
+            working_dir,
+        )
+        if policy_error:
+            return SandboxResult(
+                execution_id=execution_id,
+                status=SandboxStatus.FAILED,
+                error=policy_error,
+            )
+
         # Drop the script inside the mounted sandbox dir rather than a private
         # /code mount. That way execute() sees files written by write_file() or
         # a prior run_command(), and anything it writes survives for the next
@@ -385,7 +420,7 @@ class DockerSandbox:
         # and blocked paths have to be checked here -- the same enforcement
         # SubprocessSandbox already applies.
         policy_error = self._validate_command_against_policy(
-            cmd_parts, self.config.security_policy
+            cmd_parts, self.config.security_policy, working_dir
         )
         if policy_error:
             return SandboxResult(
@@ -426,8 +461,7 @@ class DockerSandbox:
             pids = max(limits.max_processes, MIN_CONTAINER_PIDS)
             docker_cmd.extend(["--pids-limit", str(pids)])
         
-        if not limits.network_enabled:
-            docker_cmd.extend(["--network", "none"])
+        docker_cmd.extend(self._network_args(limits))
         
         if env:
             for key, value in env.items():
@@ -625,8 +659,7 @@ class DockerSandbox:
                 ["--pids-limit", str(max(limits.max_processes, MIN_CONTAINER_PIDS))]
             )
         
-        if not limits.network_enabled:
-            docker_cmd.extend(["--network", "none"])
+        docker_cmd.extend(self._network_args(limits))
         
         if env:
             for key, value in env.items():

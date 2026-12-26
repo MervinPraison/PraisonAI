@@ -233,7 +233,7 @@ export function createReranker(
         generateFn: async (prompt) => {
           const { apiKey, baseURL } = connectionOf(settings.config ?? {});
           if (ask && !apiKey && !baseURL) return ask(prompt, model);
-          const { createProvider } = await import('../llm/providers');
+          const { createProvider } = await import('../llm/providers/create');
           const { resolveDefaultModel } = await import('../llm/default-model');
           return (await createProvider(model ?? resolveDefaultModel(), { apiKey, baseUrl: baseURL }).generateText({ messages: [{ role: 'user', content: prompt }] })).text;
         },

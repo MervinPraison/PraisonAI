@@ -142,6 +142,18 @@ def is_shutdown_error(error: object) -> bool:
     return "cannot schedule new futures after" in str(error)
 
 
+def is_programming_error(error: Exception) -> bool:
+    """True if a call failed on a mistake in the code (e.g. a wrong argument), which a retry repeats.
+
+    An error with an HTTP status, or marked ``is_retryable = True``, does not count.
+    ``ValueError``, ``KeyError`` and ``IndexError`` are left out on purpose: one
+    malformed provider answer can cause them, and a second try can succeed.
+    """
+    return (isinstance(error, (TypeError, NameError, AttributeError, ImportError))
+            and _extract_status_code(error) is None
+            and getattr(error, "is_retryable", None) is not True)
+
+
 def is_unverified_stream_error(exc: BaseException) -> bool:
     """True when OpenAI rejects ``stream=True`` for an unverified organization."""
     seen, cur = set(), exc
@@ -154,9 +166,21 @@ def is_unverified_stream_error(exc: BaseException) -> bool:
     return False
 
 
+def _refuses_to_stream(exc: BaseException, params: Dict) -> bool:
+    """True when the server may take the request ``params``, but not as a stream.
+
+    A 400 or 422 counts only when it names the stream. Others are wrong in themselves.
+    """
+    status = _extract_status_code(exc)
+    return bool(params.get("stream")) and (status in (405, 406, 415, 501) or (
+        status in (400, 422) and re.search(r"\bstream", str(exc), re.IGNORECASE) is not None))
+
+
 def _unverified_stream_fallback_params(exc: BaseException, log, model: str, owner: object, params: Dict) -> Optional[Dict]:
+    """The request ``params`` without streaming, or None when ``exc`` does not call for that."""
+    plain = {**{k: v for k, v in params.items() if k != "stream_options"}, "stream": False}
     if not is_unverified_stream_error(exc):
-        return None
+        return plain if _refuses_to_stream(exc, params) else None
     seen = getattr(owner, "_unverified_stream_logged", None)
     if seen is None:
         seen = set()
@@ -164,7 +188,7 @@ def _unverified_stream_fallback_params(exc: BaseException, log, model: str, owne
     if model not in seen:
         seen.add(model)
         log.info("OpenAI organization is not verified for streaming on %s; falling back to non-streaming response. To enable streaming, verify at https://platform.openai.com/settings/organization/general", model)
-    return {**{k: v for k, v in params.items() if k != "stream_options"}, "stream": False}
+    return plain
 
 
 def _is_connection_refused(exc: BaseException, _depth: int = 0) -> bool:
@@ -507,12 +531,25 @@ _BILLING_CODES = frozenset({
 })
 
 
+def _has_billing_code(*values: object) -> bool:
+    return any(isinstance(value, str) and value.lower() in _BILLING_CODES for value in values)
+
+
 def _is_billing_error(error: BaseException) -> bool:
     """True when the provider's structured error code says the account cannot pay."""
-    return any(
-        isinstance(value, str) and value.lower() in _BILLING_CODES
-        for value in (getattr(error, "code", None), getattr(error, "type", None))
-    )
+    return _has_billing_code(getattr(error, "code", None), getattr(error, "type", None))
+
+
+def _is_billing_response(response) -> bool:
+    """:func:`_is_billing_error` for an HTTP response whose body has been read; False if it is not JSON."""
+    if response.status_code < 400:
+        return False
+    try:
+        body = response.json()
+    except (ValueError, RuntimeError):  # RuntimeError: not read yet, or nested too deep
+        return False
+    error = body.get("error", body) if isinstance(body, dict) else None  # as the SDK reads it
+    return isinstance(error, dict) and _has_billing_code(error.get("code"), error.get("type"))
 
 
 def _is_missing_scope_error(error: BaseException) -> bool:

@@ -1,5 +1,6 @@
 /** The same handler in real http, Express, Hono, Fastify and Nest-style servers, with a model on a local socket. */
 import * as http from 'http';
+import { inspect } from 'node:util';
 import type { AddressInfo } from 'net';
 import { createOpenAI } from '@ai-sdk/openai';
 import { MockLanguageModelV3, convertArrayToReadableStream } from 'ai/test';
@@ -129,7 +130,7 @@ describe.each(names)('%s', (name) => {
   it('says so when the model of a streamText() answer refuses or fails, and leaves no promise that ends the process', async () => {
     const url = await start({ handler: viaStreamText() });
     model.setScript([{ status: 401, error: { message: 'bad key' } }, { text: 'fine' }]);
-    expect(events(await (await post(url)).text())).toEqual([{ error: 'bad key' }]);
+    expect(events(await (await post(url)).text())).toEqual([{ error: 'The model call failed: auth (status 401).' }]);
     const next = events(await (await post(url)).text());
     expect([next.map((e) => e.text ?? '').join(''), next.pop()]).toEqual(['fine', '[DONE]']);
     await stop!();
@@ -138,7 +139,7 @@ describe.each(names)('%s', (name) => {
     await stop!();
     model.setScript([{ status: 401, error: { message: 'bad key' } }]);
     const whole = await post(await start({ handler: viaStreamText(), streaming: false }));
-    expect([whole.status, await whole.json()]).toEqual([500, { error: 'bad key' }]);
+    expect([whole.status, await whole.json()]).toEqual([500, { error: 'The model call failed: auth (status 401).' }]);
   });
 
   it.each([true, false])('stops the model of a streamText() answer when the client leaves (signal passed on: %s)', async (passSignal) => {
@@ -184,7 +185,7 @@ describe.each(names)('%s', (name) => {
     release();
   });
 
-  it('says why the model refused, without the key or the password in the URL', async () => {
+  it('says that the model call failed, and why in the log, without the key or the password in the URL', async () => {
     const failing = (settings: object) => async (input: any) => ({
       text: await new Agent({ instructions: 'Help.', llm: 'anthropic/claude-x', verbose: false, ...settings } as any).chat(input.message),
     });
@@ -195,8 +196,10 @@ describe.each(names)('%s', (name) => {
     for (const [i, reason] of ['is an invalid header value', 'URL that includes credentials'].entries()) {
       const response = await post(await start({ handler: failing(settings[i]) }));
       const { error } = await response.json() as { error: string };
-      expect([response.status, error]).toEqual([500, expect.stringContaining(reason)]);
-      expect(error).not.toMatch('plainkey');
+      expect([response.status, error]).toEqual([500, expect.stringMatching(/^The model call failed(: auth)?\.$/)]);
+      const log = inspect((console.error as jest.Mock).mock.calls, { depth: 9 });
+      expect(log).toContain(reason);
+      expect(log).not.toMatch('plainkey');
       await stop!();
     }
   });
@@ -294,7 +297,7 @@ describe('Next.js handlers', () => {
     for (const response of await ask({ handler: agentStream, streaming: false })) expect(await response.json()).toEqual({ text: 'one two three' });
     await stop!();
     model.setScript(() => ({ status: 401, error: { message: 'bad key' } }));
-    for (const response of await ask({ handler: viaStreamText() })) expect(events(await response.text())).toEqual([{ error: 'bad key' }]);
+    for (const response of await ask({ handler: viaStreamText() })) expect(events(await response.text())).toEqual([{ error: 'The model call failed: auth (status 401).' }]);
   });
 
   describe('maxDuration', () => {

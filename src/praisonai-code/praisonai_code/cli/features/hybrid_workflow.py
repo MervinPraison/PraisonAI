@@ -260,6 +260,8 @@ class HybridWorkflowExecutor:
                 instructions=agent_config.get("instructions", ""),
                 llm=agent_config.get("model", "gpt-6-luna"),
             )
+            from ._approval_bridge import attach_file_permissions
+            attach_file_permissions(agent, agent_config, self._data)
             
             action = workflow_config.get("action", agent_config.get("goal", ""))
             result = agent.chat(action)

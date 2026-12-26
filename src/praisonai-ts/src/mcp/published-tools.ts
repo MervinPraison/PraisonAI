@@ -4,6 +4,8 @@ import { checkArguments } from '../schema/check-arguments';
 import { toToolParameters } from '../schema/to-json-schema';
 import { normalizeTools, type AgentTool, type AgentTools } from '../tools/agent-tools';
 import type { Agent } from '../agent/simple';
+import { visitorText } from '../llm/model-error';
+import { redactError } from '../observability/redact';
 import { randomUUID } from '../utils/uuid';
 import { isToolCallResult } from './result';
 import type { MCPServerTool, MCPToolContext } from './server';
@@ -49,7 +51,7 @@ function describe(definition: any): Pick<MCPServerTool, 'description' | 'inputSc
  */
 export function publishedAgentTools(agent: any): MCPServerTool[] {
   const own = agent as Agent | undefined;
-  if (typeof own?.['invokeTool'] !== 'function') return publishedTools(agent?.tools ?? agent?.config?.tools ?? []);
+  if (typeof own?.['hostOfToolCalls'] !== 'function') return publishedTools(agent?.tools ?? agent?.config?.tools ?? []);
   return (own['tools'] ?? []).flatMap(definition => {
     const name: string | undefined = definition.function?.name ?? definition.name;
     // A definition alone, such as a tool that the model provider runs itself.
@@ -64,17 +66,20 @@ export function publishedAgentTools(agent: any): MCPServerTool[] {
 }
 
 async function runAsAgent(agent: Agent, name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
-  const { beforeTool, runToolWithHooks } = await import('../agent/features/agent-hooks');
+  const [{ beforeTool, runToolWithHooks }, { approveCall, hookedCall, invokeTool }] = await Promise.all([
+    import('../agent/features/agent-hooks'), import('../agent/loop/tool-calls'),
+  ]);
+  const host = agent['hostOfToolCalls']();
   const id = randomUUID();
-  const call = agent['hookedCall'](name, args, id);
+  const call = hookedCall(host, name, args, id);
   let { args: input, blockedBy } = await beforeTool(agent, call);
   if (blockedBy) throw new Error(`Tool call "${name}" was blocked by a ${blockedBy} hook.`);
-  if (agent['approvalManager']) {
-    const decision = await agent['approveCall']({ id, name, args: input }, signal);
+  if (host.approval) {
+    const decision = await approveCall(host, { id, name, args: input }, signal);
     if ('refusal' in decision) throw new Error(decision.refusal);
     input = decision.args;
   }
-  return runToolWithHooks(agent, { ...call, args: input }, signal, () => agent['invokeTool'](name, input, undefined, signal));
+  return runToolWithHooks(agent, { ...call, args: input }, signal, () => invokeTool(host, name, input, undefined, signal));
 }
 
 /** Python `agent_adapter.py`: one `ask_<name>` tool for each agent, and `list_agents`. */
@@ -150,6 +155,10 @@ export async function callTool(tool: MCPServerTool, args: Record<string, unknown
     };
   } catch (error: any) {
     if (error?.name === 'McpError') throw error; // meant for the client itself
-    return { content: [{ type: 'text', text: String(error?.message || error) }], isError: true };
+    const said = String(error?.message || error);
+    const text = visitorText(error, said);
+    // stderr, so also with stdio. An error that is shown whole needs no second place.
+    if (text !== said) console.error(`[MCPServer] ${tool.name} failed:`, redactError(error));
+    return { content: [{ type: 'text', text }], isError: true };
   }
 }

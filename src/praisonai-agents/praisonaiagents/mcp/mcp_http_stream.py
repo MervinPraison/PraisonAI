@@ -596,6 +596,7 @@ class HTTPStreamMCPClient:
         try:
             if ready.set_running_or_notify_cancel():
                 ready.set_result(tools)
+                del ready, tools  # The tools lead back to the client.
                 await close_event.wait()
         finally:
             client = client_ref()
@@ -648,7 +649,8 @@ class HTTPStreamMCPClient:
         
         return [
             HTTPStreamMCPTool.from_listed(
-                tool, self.session, self.timeout, annotations=getattr(tool, 'annotations', None)
+                tool, self.session, self.timeout, server_url=self.base_url,
+                annotations=getattr(tool, 'annotations', None)
             )
             for tool in tools_data
         ]

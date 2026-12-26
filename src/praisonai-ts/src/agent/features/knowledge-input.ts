@@ -1,5 +1,5 @@
 /**
- * What `Agent({ knowledge })` may be, and how search hits become prompt text.
+ * What `Agent({ knowledge })` may be. Loading and searching it is in `./knowledge-search`.
  *
  * A store the caller built (`Knowledge`, `KnowledgeBase`, or anything with
  * `search()`) is used as it is, like Python's shared Knowledge instance. An
@@ -11,7 +11,6 @@ import { chunkingConfigOf } from '../../knowledge/chunker-config';
 import type { ChunkingConfig } from '../../knowledge/chunking';
 import type { KnowledgeConfig } from '../../config';
 import type { BaseVectorStore } from '../../integrations/vector/base';
-import { Logger } from '../../utils/logger';
 import { notYetHonoured, warnUnknownFields } from '../../utils/parity-notice';
 import { ConfiguredKnowledge, isVectorStore, lazyEmbedder, needsConfiguredStore, STORE_SETTINGS, type KnowledgeModels } from './knowledge-store';
 
@@ -40,6 +39,10 @@ export interface ResolvedKnowledge {
   failure?: string;
   /** How to split the sources, when the caller said so. */
   chunking?: ChunkingConfig;
+  /** The sources being loaded. Turns that run at once wait for the same load. */
+  loading?: Promise<void>;
+  /** When the store did not take all of them: the time to try again, and how long that was after the last try. */
+  retry?: { at: number; wait: number };
 }
 
 const STORE_KEYS = ['embeddingProvider', 'similarityThreshold', 'maxResults'];
@@ -117,25 +120,8 @@ export function resolveKnowledgeInput(knowledge: unknown, models?: KnowledgeMode
   );
 }
 
-/** Say in one line that the store cannot be used, also when quiet, and only once for the same reason. */
-export async function warnOfStore(input: ResolvedKnowledge, message: string, error: unknown): Promise<void> {
-  const reason = error instanceof Error ? error.message : String(error);
-  if (input.failure === reason) return;
-  input.failure = reason;
-  await Logger.warnAlways(`${message}: ${reason}`);
-}
-
-function hitText(hit: any): string {
-  if (typeof hit === 'string') return hit;
-  const text = hit?.text ?? hit?.memory ?? hit?.content ?? hit?.excerpt ?? hit?.document?.content;
-  return typeof text === 'string' ? text : '';
-}
-
-/** Search `store` and number the matching texts for the system prompt; '' when nothing matched. */
-export async function searchKnowledge(store: AgentKnowledgeStore, query: string): Promise<string> {
-  const found = await store.search(query);
-  if (store instanceof KnowledgeBase) return store.buildContext(found as Parameters<KnowledgeBase['buildContext']>[0]);
-  const hits: unknown = Array.isArray(found) ? found : (found as { results?: unknown } | null | undefined)?.results;
-  if (!Array.isArray(hits)) return '';
-  return hits.map(hitText).filter(Boolean).map((text, i) => `[${i + 1}] ${text}`).join('\n\n');
-}
+// For 1.13.0's deep imports. Not re-exported: that would load the search with every agent.
+export const searchKnowledge: typeof import('./knowledge-search').searchKnowledge = async (...args) =>
+  (await import('./knowledge-search')).searchKnowledge(...args);
+export const warnOfStore: typeof import('./knowledge-search').warnOfStore = async (...args) =>
+  (await import('./knowledge-search')).warnOfStore(...args);

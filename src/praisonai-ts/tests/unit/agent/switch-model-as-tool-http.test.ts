@@ -32,6 +32,45 @@ describe('switchModel', () => {
     await expect(agent.chat('hi')).resolves.toBe('from gpt-6-luna');
   });
 
+  it('counts from the next request on when a tool does it', async () => {
+    server.setScript([{ tools: [{ name: 'upgrade', args: {} }] }, { text: 'ok' }]);
+    const agent: Agent = make({ instructions: 'x', tools: [function upgrade() { agent.switchModel('gpt-6-luna'); return 'done'; }] });
+    await expect(agent.chat('hi')).resolves.toBe('ok');
+    expect(server.requests.map((r) => r.body.model)).toEqual(['gpt-4o-mini', 'gpt-6-luna']);
+  });
+
+  it.each([
+    ['anthropic/claude-sonnet-5', 'anthropic/claude-opus-5', '/v1/messages', 'claude-opus-5'],
+    ['gpt-4o-mini', 'anthropic/claude-opus-5', '/v1/messages', 'claude-opus-5'],
+    ['anthropic/claude-sonnet-5', 'gpt-4o-mini', '/v1/chat/completions', 'gpt-4o-mini'],
+  ])('does so from %s to %s, at the address of its provider', async (from, to, path, model) => {
+    const names = ['ANTHROPIC_BASE_URL', 'ANTHROPIC_API_KEY', 'OPENAI_API_KEY'];
+    const before = names.map((name) => process.env[name]);
+    names.forEach((name) => { process.env[name] = name.endsWith('URL') ? server.url : 'k'; });
+    try {
+      server.setScript([{ tools: [{ name: 'upgrade', args: {} }] }, { text: 'ok' }]);
+      const agent: Agent = make({ instructions: 'x', llm: from, tools: [function upgrade() { agent.switchModel(to); return 'done'; }] });
+      await expect(agent.chat('hi')).resolves.toBe('ok');
+      expect(server.requests.map((r) => r.body.model)).toEqual([from.replace('anthropic/', ''), model]);
+      expect(server.requests[1].path).toBe(path);
+    } finally {
+      names.forEach((name, i) => { if (before[i] === undefined) delete process.env[name]; else process.env[name] = before[i]; });
+    }
+  });
+
+  it('holds when the client of the model before it is still being loaded', async () => {
+    // The moment between two steps of the loading is found by trying each.
+    for (let steps = 0; steps < 40; steps++) {
+      const agent = make({ instructions: 'x', llm: 'anthropic/claude-sonnet-5' });
+      const first = agent.getBackend();
+      for (let step = 0; step < steps; step++) await Promise.resolve();
+      agent.switchModel('anthropic/claude-opus-5');
+      agent['_apiKey'] = 'k';
+      await first;
+      expect([steps, (await agent.getBackend()).modelId]).toEqual([steps, 'claude-opus-5']);
+    }
+  });
+
   it('does not take the key or the address to another provider', () => {
     const agent = make({ instructions: 'x' });
     agent.switchModel('anthropic/claude-sonnet-5-5');

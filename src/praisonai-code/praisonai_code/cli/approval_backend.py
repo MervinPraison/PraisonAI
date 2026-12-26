@@ -5,6 +5,8 @@ Provides interactive prompts for tool approval with persistent rules.
 """
 
 import asyncio
+import contextlib
+import copy
 import hashlib
 import json
 import logging
@@ -19,9 +21,9 @@ from praisonaiagents.permissions import (
     PermissionManager,
     PermissionRule,
     PermissionAction,
+    PermissionResult,
     PermissionMode,
 )
-
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +46,11 @@ def user_permissions_dir(project_dir: Optional[str] = None) -> str:
     return str(get_permissions_dir() / "projects" / key)
 
 
+#: What a prompt returns when nobody could answer it. Compared by identity, so it is
+#: built here: Python shares one object between equal literals of a module.
+_NO_ANSWER = tuple([False, False, "command", None])
+
+
 class InteractiveCLIApprovalBackend:
     """
     Interactive CLI backend for tool approvals.
@@ -56,6 +63,14 @@ class InteractiveCLIApprovalBackend:
     Integrates with PermissionManager for persistent project-scoped rules.
     """
     
+    #: Take a piped answer, but deny instead of waiting on a silent stdin. Set
+    #: where permission rules, not a named backend, caused the prompt.
+    ready_answers_only = False
+
+    #: Ask with the prompt of an agent that has no backend, once the rules left
+    #: the call open. Set where rules were added to a run that uses that prompt.
+    default_prompt = False
+
     def __init__(
         self,
         project_dir: Optional[str] = None,
@@ -84,18 +99,59 @@ class InteractiveCLIApprovalBackend:
         if permissions_config:
             self.permission_manager.load_rules_from_config(permissions_config, priority_base=75)
     
+    @staticmethod
+    def _subject(request: ApprovalRequest) -> Any:
+        """What a rule ``<tool>:<text>`` names: the command, the file, else the first argument.
+
+        The core sends the arguments in the order the tool declares them.
+        """
+        from praisonaiagents.approval.utils import build_permission_target
+
+        args = request.arguments or {}
+        if "command" in args:
+            command = args["command"]
+            return command.strip() if isinstance(command, str) else command
+        kind, _, path = build_permission_target(request.tool_name, args).partition(":")
+        return path if kind != "tool" else next(iter(args.values()), None)
+
     def _build_target_string(self, request: ApprovalRequest) -> str:
         """Build target string for permission check."""
-        if "command" in request.arguments:
-            return f"{request.tool_name}:{request.arguments['command']}"
-        elif request.arguments:
-            # Include first arg value for more specific matching
-            first_arg = next(iter(request.arguments.values()), "")
-            if isinstance(first_arg, str) and len(first_arg) < 100:
-                return f"{request.tool_name}:{first_arg}"
+        subject = self._subject(request)
+        if "command" in (request.arguments or {}) or isinstance(subject, str) and len(subject) < 100:
+            return f"{request.tool_name}:{subject}"
         # Use wildcard for consistency with permission patterns
         return f"{request.tool_name}:*"
-    
+
+    @staticmethod
+    def _arguments(request: ApprovalRequest) -> Dict[str, Any]:
+        """The arguments under the names dispatch reads them by: ``Command=`` is ``command``."""
+        return {str(k).strip().rstrip("=").strip().lower(): v for k, v in (request.arguments or {}).items()}
+
+    @staticmethod
+    def _call_target(request: ApprovalRequest) -> Optional[str]:
+        """Target for a command with its ``cwd`` and ``env``, ``None`` where it has neither."""
+        from praisonaiagents.approval.utils import build_call_target
+        from praisonaiagents.tools import shell_tools
+
+        args = InteractiveCLIApprovalBackend._arguments(request)
+        run = {k: args[k] for k in ("cwd", "env") if args.get(k)}
+        if "cwd" in run:
+            env = run.get("env")
+            cwd = shell_tools._resolve_cwd(
+                str(run["cwd"]), shell_tools._build_subprocess_env(env if isinstance(env, dict) else None))
+            run["cwd"] = os.path.realpath(cwd)
+            if run["cwd"] == os.path.realpath(os.getcwd()):
+                del run["cwd"]
+        if not run:
+            return None
+        subject = InteractiveCLIApprovalBackend._subject(request)
+        return build_call_target(request.tool_name, {"command": subject, **run})
+
+    def _allow_pattern(self, request: ApprovalRequest, scope: str = "command") -> str:
+        """The pattern that "always allow" saves: with a ``cwd`` or ``env``, this very call."""
+        call = self._call_target(request) if scope == "command" else None
+        return call or self._create_pattern(request, scope=scope)
+
     def _format_tool_call(self, request: ApprovalRequest) -> str:
         """Format a tool call for display."""
         tool_name = request.tool_name
@@ -127,7 +183,7 @@ class InteractiveCLIApprovalBackend:
         if self.non_interactive:
             # In non-interactive mode, we're only here if the check returned ASK
             # (ALLOW/DENY are handled in request_approval), so default to deny
-            return (False, False, "command", None)
+            return _NO_ANSWER
         
         # Interactive prompt
         tool_display = self._format_tool_call(request)
@@ -152,34 +208,50 @@ class InteractiveCLIApprovalBackend:
 
         # Compute the narrow pattern once so the user can see exactly what a
         # persisted "always" will grant.
-        narrow_pattern = self._create_pattern(request, scope="command")
+        narrow_pattern = self._allow_pattern(request)
 
         print("\nOptions:")
-        print("  [a] Allow once")
+        print("  [a] Allow once (or o)")
         print(f"  [A] Always allow this command ({narrow_pattern})")
         print(f"  [T] Always allow ALL uses of {request.tool_name} ({request.tool_name}:*)")
-        print("  [d] Deny")
+        print("  [d] Deny (or n, Enter)")
         print("  [D] Always deny (persist rule)")
         
         while True:
             try:
-                choice = input("\nYour choice: ").strip()
+                choice = self._read_answer("\nYour choice: ")
                 
-                if choice == "a":
+                if choice in ("a", "o"):
                     return (True, False, "command", None)
                 elif choice == "A":
                     return (True, True, "command", None)
                 elif choice == "T":
                     return (True, True, "tool", None)
+                elif choice in ("", "n", "N"):
+                    return (False, False, "command", None)
                 elif choice == "d":
                     return (False, False, "command", self._prompt_deny_reason())
                 elif choice == "D":
                     return (False, True, "command", self._prompt_deny_reason())
                 else:
                     print("Invalid choice. Please enter a, A, T, d, or D.")
-            except (EOFError, KeyboardInterrupt):
+            except (EOFError, KeyboardInterrupt) as exc:
                 print("\n\nApproval cancelled.")
+                if self.ready_answers_only and isinstance(exc, EOFError) and not (
+                        sys.stdin and sys.stdin.isatty()):
+                    return _NO_ANSWER
                 return (False, False, "command", None)
+
+    def _read_answer(self, prompt: str) -> str:
+        if self.ready_answers_only:
+            from praisonaiagents.approval import backends
+            try:
+                # Older cores have no such reader and wait.
+                return getattr(backends, "read_ready_line", input)(prompt).strip()
+            except TimeoutError as exc:
+                logger.warning("No answer on stdin (no terminal), so the tool call is denied.")
+                raise EOFError from exc
+        return input(prompt).strip()
 
     def _prompt_deny_reason(self) -> Optional[str]:
         """Optionally capture a denial reason to steer the agent.
@@ -188,7 +260,7 @@ class InteractiveCLIApprovalBackend:
         feedback (blank input) or input is unavailable.
         """
         try:
-            reason = input("Reason for denial (optional, steers the agent): ").strip()
+            reason = self._read_answer("Reason for denial (optional, steers the agent): ")
         except (EOFError, KeyboardInterrupt):
             return None
         return reason or None
@@ -200,7 +272,8 @@ class InteractiveCLIApprovalBackend:
         a pre-apply unified diff is computed against the workspace (relative
         paths resolve under ``--workspace``, not the launch cwd). Otherwise the
         ``request.context["diff"]`` attached by the core chokepoint is used,
-        and finally argument sniffing. Returns ``None`` when there is nothing
+        and finally argument sniffing. For a shell command it names the folders
+        outside the workspace. Returns ``None`` when there is nothing
         meaningful to preview.
         """
         from praisonai_code.cli.interactive.events import workspace_diff_preview
@@ -217,7 +290,7 @@ class InteractiveCLIApprovalBackend:
             return f"\nPreview (diff):\n{diff}"
 
         if tool_name not in ("edit", "write", "apply_patch"):
-            return None
+            return self._outside_workspace_line(request, base_dir)
 
         # Prefer an already-computed diff if the caller supplied one.
         diff = args.get("diff") or args.get("patch")
@@ -233,7 +306,30 @@ class InteractiveCLIApprovalBackend:
                 return f"\nPreview (content{header}):\n{shown}"
 
         return None
-    
+
+    def _outside_workspace_line(self, request: ApprovalRequest, workspace: str) -> Optional[str]:
+        """Say which folders outside *workspace* a shell command touches, if any.
+
+        A hint for the person who approves, not protection. Never raises, because
+        the prompt must always appear.
+        """
+        args = self._arguments(request)
+        command = args.get("command")
+        if not isinstance(command, str):
+            return None
+        try:
+            view = copy.copy(self.permission_manager)
+            view.workspace_root = os.path.realpath(workspace)
+            folders = view.outside_workspace(command, args.get("cwd"), args.get("env"))
+            if folders is None:
+                return "Could not work out which folders this command touches."
+            # A line break or escape code in a name must not look like part of the prompt.
+            shown = "".join(c if c.isprintable() else "?" for c in ", ".join(folders))
+            return f"Outside the workspace: {shown}" if shown else None
+        except Exception:  # noqa: BLE001 - older cores have no such method
+            logger.debug("Could not look for folders outside the workspace", exc_info=True)
+            return None
+
     def _create_pattern(self, request: ApprovalRequest, scope: str = "command") -> str:
         """Create a permission pattern from the request.
 
@@ -266,8 +362,8 @@ class InteractiveCLIApprovalBackend:
         # core helper so declarative (YAML/--allow) and interactive rules scope
         # identically. Unknown/compound commands stay literal (fail-closed).
         if tool_name in ("bash", "shell") and "command" in request.arguments:
-            command = request.arguments["command"]
-            if isinstance(command, str) and command.strip():
+            command = self._subject(request)
+            if isinstance(command, str) and command:
                 from praisonaiagents.permissions import derive_pattern
 
                 return derive_pattern(f"{tool_name}:{command}")
@@ -275,17 +371,11 @@ class InteractiveCLIApprovalBackend:
             # single-use target rather than the blanket ``tool:*`` grant.
             return f"{tool_name}:{command}"
 
-        # Non-shell tools: scope to the first argument value when it is a short
-        # string, otherwise fall back to a literal single-use target. This never
-        # over-grants beyond the specific invocation the user approved (and, on
-        # the deny path, never over-denies the entire tool).
+        # Other tools: the literal value that rules name, whatever its type or
+        # length. This never over-grants beyond the specific invocation the user
+        # approved (and, on the deny path, never over-denies the entire tool).
         if request.arguments:
-            first_arg = next(iter(request.arguments.values()), "")
-            if isinstance(first_arg, str) and first_arg and len(first_arg) < 100:
-                return f"{tool_name}:{first_arg}"
-            # Non-string / empty / oversized first argument: keep it literal so
-            # the rule matches only this exact value, not every use of the tool.
-            return f"{tool_name}:{first_arg}"
+            return f"{tool_name}:{self._subject(request)}"
 
         # No arguments at all: match only the bare (argument-less) invocation,
         # never the wildcard. ``scope="tool"`` above remains the sole path to
@@ -306,18 +396,24 @@ class InteractiveCLIApprovalBackend:
                 approver="permission_mode"
             )
         
-        # PLAN mode: unconditional deny for write/edit/shell operations
-        if self.permission_mode == PermissionMode.PLAN:
-            if request.tool_name in ["write", "edit", "delete", "bash", "shell"]:
+        # PLAN mode: unconditional deny for every tool that may change something
+        if self._plan_forbids(request):
+            from praisonaiagents.approval import utils
+
+            if request.tool_name not in getattr(utils, "READ_APPROVAL_TOOLS", ()):  # these are asked about
                 return ApprovalDecision(
                     approved=False,
                     reason="Blocked by plan mode",
                     approver="permission_mode"
                 )
         
-        # ACCEPT_EDITS mode: unconditional allow for edit/write operations
+        # ACCEPT_EDITS mode: unconditional allow for the file tools
         if self.permission_mode == PermissionMode.ACCEPT_EDITS:
-            if "edit" in request.tool_name.lower() or "write" in request.tool_name.lower():
+            from praisonaiagents.approval import utils
+
+            # Older cores have no such list.
+            if request.tool_name.lower() in getattr(
+                    utils, "FILE_EDIT_TOOLS", ("edit", "write", "edit_file", "write_file")):
                 return ApprovalDecision(
                     approved=True,
                     reason="Auto-approved edit by permission mode",
@@ -334,10 +430,153 @@ class InteractiveCLIApprovalBackend:
         
         return None
     
+    def _plan_forbids(self, request: ApprovalRequest) -> bool:
+        """Whether plan mode keeps an allow rule from approving this call: it may change something."""
+        if self.permission_mode != PermissionMode.PLAN:
+            return False
+        from praisonaiagents import Agent
+        from praisonaiagents.approval import get_approval_registry
+
+        return (not Agent._is_read_only_tool(request.tool_name)
+                or request.risk_level in ("high", "critical")
+                or get_approval_registry().is_required(request.tool_name, request.agent_name))
+
     async def _ask(self, request: ApprovalRequest) -> tuple[bool, bool, str, Optional[str]]:
         """Ask for a decision; the TTY prompt runs in a thread to avoid blocking."""
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, self._prompt_user, request)
+        from praisonaiagents.approval import backends
+
+        # Older cores leave the prompt on the current stdout.
+        visible = getattr(backends, "prompt_on_terminal", contextlib.nullcontext)
+
+        # One question at a time reads stdin, else a line meant for two is awaited by both.
+        lock = getattr(backends, "_console_prompt_lock", None) if self.ready_answers_only else None
+
+        def _prompt():
+            with lock or contextlib.nullcontext(), visible():
+                return self._prompt_user(request)
+
+        return await asyncio.get_running_loop().run_in_executor(None, _prompt)
+
+    def _rules_for(self, request: ApprovalRequest) -> PermissionManager:
+        """The manager whose rules answer *request*.
+
+        An "always allow" of a command was given for the call that was shown. It is
+        left out for the same command with another ``cwd`` or with ``env``.
+        """
+        call = self._call_target(request)
+        if call is None:
+            return self.permission_manager
+        manager = copy.copy(self.permission_manager)
+        manager._rules = [
+            r for r in manager._rules
+            if r.pattern in (call, f"{request.tool_name}:*") or r.action != PermissionAction.ALLOW
+            or r.description != f"User allowed {request.tool_name}"
+        ]
+        return manager
+
+    def _check_call(
+        self, request: ApprovalRequest, first: PermissionResult, manager: PermissionManager
+    ) -> PermissionResult:
+        """Refine the *first* result with the other ways rules name a call.
+
+        Rules are usually written for ``bash:<command>``, ``read:<path>`` or just the
+        tool. The narrowest one that matches decides, and ``*`` only if no other does.
+        An allow of a command must stay inside the project; what else it does not
+        cover is decided by :meth:`PermissionManager.uncovered`.
+        """
+        from praisonaiagents.approval.utils import READ_CONTENT_TOOLS, build_permission_target, read_tool_paths
+
+        name, agent = request.tool_name, request.agent_name
+        call = self._call_target(request)
+        if call and any(r.pattern == call for r in manager._rules):
+            saved = manager.check(call, agent_name=agent)
+            if saved.rule is not None and saved.rule.pattern == call:
+                return saved
+        args = self._arguments(request)
+        target = build_permission_target(name, request.arguments)
+        allowed = first.action == PermissionAction.ALLOW
+        shell = next((t for t in (target, first.target) if t.startswith(("bash:", "shell:"))), None)
+        stored = first.rule is None and first.approved is not None or first.rule is not None and any(
+            r is first.rule for r in manager._rules if r.id not in manager._declared_ids)
+        bounded = copy.copy(manager)
+        bounded.workspace_root = os.path.realpath(self.project_dir)
+
+        def covered(result: PermissionResult) -> PermissionResult:
+            """An allow, unless it leaves a question about a command or a file open."""
+            paths = read_tool_paths(name, args)
+            if paths and result.action == PermissionAction.ALLOW and not stored:
+                # Under every spelling of the file, as the agent judged it.
+                read = manager.resolve_read_action(
+                    paths, agent, read_file=name.endswith("read_file"), contents=name in READ_CONTENT_TOOLS,
+                    call_targets=(name, f"tool:{name}"), consume=False, root=os.environ.get("PRAISONAI_WORKSPACE"))
+                if read in (PermissionAction.ASK, PermissionAction.DENY):
+                    return PermissionResult(action=read, target=target, reason=f"A rule about reads covers {target}")
+            if shell is None or result.action != PermissionAction.ALLOW or (
+                    stored and first.rule is not None and first.rule.pattern == f"{name}:*"):
+                return result
+            # An answer that was saved for a command also covers the paths in it.
+            return bounded.uncovered(name, shell.partition(":")[2], args, agent, paths=not stored) or result
+
+        if not first.needs_approval if first.rule is None else not (
+                first.rule.matches(target) or allowed and first.rule.matches(name)):
+            if allowed and first.rule and first.rule.id in manager._declared_ids:
+                own = manager.user_rules_only()  # a file does not lift the user's ``ask``
+                rule = own.check(first.target, agent).rule is None and (
+                    own.check_call(name, target, agent, request.arguments if shell is None else None).rule
+                    or own._user_rule(agent, lambda r: r.matches(name) or r.matches(f"tool:{name}")))
+                if rule and rule.action == PermissionAction.ASK:
+                    return PermissionResult(
+                        action=rule.action, rule=rule, target=target, reason=rule.description)
+            if allowed and first.rule and not stored:
+                earlier = self._check_earlier_rules(manager, first.rule, name, target, agent)
+                if earlier is not None:
+                    return earlier
+            return covered(first)  # a saved answer, or a rule on ``<tool>:<first argument>``
+
+        # For a read, the rules on its paths count and not those on its name.
+        result = (bounded.check_call(name, target, agent, request.arguments) if read_tool_paths(name) is None
+                  else (manager if allowed else bounded).check(target, agent_name=agent))
+        if allowed:
+            if result.rule is None and not first.rule.matches(target) and manager.resolve_tool_action(
+                    name, agent, consume=False) == PermissionAction.ASK:  # another rule on the name is stricter
+                return PermissionResult(action=PermissionAction.ASK, target=target, reason=f"A rule asks about {name}")
+            return covered(result if result.rule or first.rule.matches(target) else first)
+        if result.action == PermissionAction.ALLOW and self.permission_mode == PermissionMode.PLAN:
+            return first  # plan mode asks
+        return result if shell else covered(result)
+
+    @staticmethod
+    def _check_earlier_rules(
+        manager: PermissionManager, rule: PermissionRule, name: str, target: str, agent: Optional[str]
+    ) -> Optional[PermissionResult]:
+        """An ask or deny about ``bash:<command>`` that is listed before *rule*.
+
+        *rule* allows the same call under another name (``execute_command:<command>``),
+        and the first rule that names a call decides.
+        """
+        view = copy.copy(manager)
+        view._approvals = []
+        for kind in ("_user_rules", "_rules"):
+            rules = [r for r in getattr(manager, kind) if kind == "_user_rules" or r.id in manager._declared_ids]
+            place = next((i for i, r in enumerate(rules) if r.pattern == rule.pattern), len(rules))
+            setattr(view, kind, rules[:place])
+        if not (view._user_rules or view._rules):
+            return None
+        result = view.check(target, agent)
+        return result if result.rule is not None and result.action != PermissionAction.ALLOW else None
+
+    def _stays_denied(self, request: ApprovalRequest, result: PermissionResult) -> bool:
+        """Whether nobody can be asked about a call that a run without these rules refuses."""
+        if not (getattr(self, "implied_by_rules", False) or self.default_prompt):
+            return False
+        terminal = sys.stdin and sys.stdin.isatty()
+        if terminal and any(s and s.isatty() for s in (sys.__stdout__, sys.__stderr__)):
+            return False  # the question can be seen and answered
+        if result.rule is not None and not terminal:
+            return False  # an answer may be on the pipe
+        from praisonaiagents import Agent
+
+        return request.tool_name in Agent._resolve_default_deny_set()
 
     async def request_approval(self, request: ApprovalRequest) -> ApprovalDecision:
         """
@@ -354,9 +593,13 @@ class InteractiveCLIApprovalBackend:
         target = self._build_target_string(request)
         
         # Check existing permissions
-        result = self.permission_manager.check(target, agent_name=request.agent_name)
-        
-        if result.action == PermissionAction.ALLOW:
+        manager = self._rules_for(request)
+        result = manager.check(target, agent_name=request.agent_name)
+        # An older core matches rules against ``<tool>:<first argument>`` only.
+        if hasattr(manager, "check_call"):
+            result = self._check_call(request, result, manager)
+
+        if result.action == PermissionAction.ALLOW and not self._plan_forbids(request):
             return ApprovalDecision(
                 approved=True,
                 reason="Allowed by rule",
@@ -371,11 +614,17 @@ class InteractiveCLIApprovalBackend:
                 metadata={"rule_id": result.rule.id if result.rule else None}
             )
         
-        approved, persist, scope, deny_reason = await self._ask(request)
+        stays_denied = self._stays_denied(request, result)
+        if self.default_prompt and not self.non_interactive and not stays_denied:
+            from praisonaiagents.approval import ConsoleBackend
+            return await ConsoleBackend().request_approval(request)
+
+        answer = _NO_ANSWER if stays_denied else await self._ask(request)
+        approved, persist, scope, deny_reason = answer
         
         # If user wants to persist the decision
         if persist:
-            pattern = self._create_pattern(request, scope=scope)
+            pattern = (self._allow_pattern if approved else self._create_pattern)(request, scope=scope)
             action = PermissionAction.ALLOW if approved else PermissionAction.DENY
             
             # Create and add the rule
@@ -397,6 +646,10 @@ class InteractiveCLIApprovalBackend:
         reason_text = "User decision" + (" (persisted)" if persist else "")
         if not approved and deny_reason:
             reason_text = f"User denied: {deny_reason}"
+        elif answer is _NO_ANSWER:
+            reason_text = ("Plan mode is read-only, and there is no terminal to ask for approval"
+                           if self._plan_forbids(request) else
+                           "No terminal to ask for approval; add an allow rule or name an --approval backend")
 
         return ApprovalDecision(
             approved=approved,
@@ -527,7 +780,7 @@ class StreamApprovalBackend(InteractiveCLIApprovalBackend):
             "tool": request.tool_name,
             "args": request.arguments,
             "risk_level": request.risk_level,
-            "pattern": self._create_pattern(request, scope="command"),
+            "pattern": self._allow_pattern(request),
             "preview": preview.strip() if preview else None,
         })
         out = self._events or sys.stdout

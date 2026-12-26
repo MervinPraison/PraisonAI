@@ -1783,6 +1783,8 @@ def _start_execution_worker(self, tools_list, console, session_state):
                                     worker_state['approval_pending'] = False
                                     return ApprovalDecision(approved=False, reason="Approval timeout")
                             
+                            # The default prompt here: an ``allow`` rule of the user answers it.
+                            interactive_approval_callback.attached_by_default = True
                             set_approval_callback(interactive_approval_callback)
                     except ImportError:
                         pass

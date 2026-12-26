@@ -5,11 +5,13 @@ on:
     paths:
       - .github/workflows/claude*.yml
       - .github/scripts/claude-owner*
+      - .github/scripts/oauth-pick-token.sh
   push:
     branches: [main]
     paths:
       - .github/workflows/claude*.yml
       - .github/scripts/claude-owner*
+      - .github/scripts/oauth-pick-token.sh
 
 permissions:
   contents: read

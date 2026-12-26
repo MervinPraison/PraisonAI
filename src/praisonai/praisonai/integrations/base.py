@@ -15,6 +15,7 @@ from abc import ABC, abstractmethod
 from typing import AsyncIterator, Optional, Dict, Any, Tuple, List
 import asyncio
 import contextlib
+import json
 import shutil
 import os
 import threading
@@ -173,38 +174,7 @@ class BaseCLIIntegration(ABC):
             TimeoutError: If the command times out
             CLIExecutionError: If the command fails with non-zero exit code
         """
-        timeout = timeout or self.timeout
-        
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            cwd=self.workspace,
-            env=self.get_env()
-        )
-        
-        try:
-            try:
-                stdout, stderr = await asyncio.wait_for(
-                    proc.communicate(),
-                    timeout=timeout
-                )
-            except asyncio.TimeoutError:
-                raise TimeoutError(f"Command timed out after {timeout}s: {' '.join(cmd)}")
-            
-            # Check exit code and raise error if non-zero
-            if proc.returncode != 0:
-                raise CLIExecutionError(cmd, proc.returncode, stderr.decode(errors="replace"))
-            
-            return stdout.decode(errors="replace")
-        finally:
-            # Reap the child on any exit path — including caller cancellation
-            # (CancelledError), which is not caught above — so a cancelled
-            # request never leaks a running subprocess plus its two pipes.
-            if proc.returncode is None:
-                proc.kill()
-                with contextlib.suppress(ProcessLookupError):
-                    await proc.wait()
+        return (await self._run_command(cmd, timeout))[0]
     
     async def execute_async_with_stderr(
         self, 
@@ -224,6 +194,10 @@ class BaseCLIIntegration(ABC):
         Raises:
             TimeoutError: If the command times out
         """
+        return await self._run_command(cmd, timeout)
+    
+    async def _run_command(self, cmd: List[str], timeout: Optional[int]) -> Tuple[str, str]:
+        """Run a command for both methods above, so a subclass can override either."""
         timeout = timeout or self.timeout
         
         proc = await asyncio.create_subprocess_exec(
@@ -344,6 +318,26 @@ class BaseCLIIntegration(ABC):
                 stderr_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await stderr_task
+    
+    async def stream_json_events(self, cmd: List[str]) -> AsyncIterator[Dict[str, Any]]:
+        """
+        Stream the JSON lines a command prints.
+        
+        Args:
+            cmd: Command and arguments as a list
+            
+        Yields:
+            dict: Each parsed line; a line that is not JSON becomes a text event
+        """
+        # aclosing: a caller that stops early also ends the child process.
+        async with contextlib.aclosing(self.stream_async(cmd)) as lines:
+            async for line in lines:
+                if line.strip():
+                    try:
+                        event = json.loads(line)
+                        yield event
+                    except json.JSONDecodeError:
+                        yield {"type": "text", "content": line}
     
     def as_tool(self) -> callable:
         """

@@ -235,13 +235,13 @@ describe('tasks', () => {
     await serve();
     const { status } = (await call('SendMessage', v1('x'))).result.task;
     expect(status).toMatchObject({ state: 'TASK_STATE_FAILED', message: { role: 'ROLE_AGENT' } });
-    expect(status.message.parts[0].text).toMatch('no such model');
+    expect(status.message.parts[0].text).toBe('The model call failed: format error (status 400).');
   });
 
   it('say why they failed without the key that the model server was sent', async () => {
     await serve({ agent: newAgent({ llm: 'anthropic/claude-x', apiKey: 'plainkey1\nplainkey2' }) });
     const { status } = (await call('SendMessage', v1('x'))).result.task;
-    expect(status.message.parts[0].text).toMatch('is an invalid header value');
+    expect(status.message.parts[0].text).toBe('The model call failed: auth.');
     expect(JSON.stringify(status)).not.toMatch('plainkey');
   });
 
@@ -346,7 +346,7 @@ it('leaves a key that the provider repeats out of the answer and of the log', as
     await createRouteHandler({ agent: agent() })(post('/api', { message: 'hi' })),
   ];
   const answers = await Promise.all(responses.map((response) => response.text()));
-  for (const answer of answers.slice(0, 2)) expect(answer).toContain('Bad key [REDACTED]');
+  for (const answer of answers.slice(0, 2)) expect(answer).toContain('The model call failed: auth (status 401).');
   const log = lines.join('\n');
   for (const part of ['A2A task failed', 'AG-UI run failed', 'Route handler error', 'Error in chat', '401 Bad key [REDACTED]', ' at ']) expect(log).toContain(part);
   expect(answers.join() + log).not.toContain('abcdefgh');

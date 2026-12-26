@@ -31,7 +31,8 @@ _MAX_HISTORY = 200
 class _ScheduleStoreQueries:
     """Read-side queries and lease release shared by ``FileScheduleStore``
     and ``ConfigYamlScheduleStore``: both keep ``_jobs``/``_history`` behind
-    ``_lock`` and expose ``_file_lock``/``_reload_locked``/``_save``."""
+    ``_lock`` and expose ``_file_lock``/``_reload_locked``/``_save`` and
+    ``_read_history``/``_save_history``."""
 
     def get(self, job_id: str) -> Optional[ScheduleJob]:
         with self._lock:
@@ -183,6 +184,51 @@ class _ScheduleStoreQueries:
         if not self._save():
             self._reload_locked()
             raise OSError(f"Failed to persist schedule job '{job_id}'")
+
+    def _load_history(self) -> None:
+        self._history = self._read_history() or []
+
+    def log_run(
+        self,
+        job_id: str,
+        status: str,
+        result: Optional[str] = None,
+        error: Optional[str] = None,
+        duration: float = 0.0,
+        delivered: bool = False,
+        job_name: str = "",
+    ) -> None:
+        """Log an execution run for a job."""
+        record = RunRecord(
+            job_id=job_id,
+            job_name=job_name,
+            status=status,
+            result=result[:2000] if result and len(result) > 2000 else result,
+            error=error,
+            duration=duration,
+            delivered=delivered,
+            timestamp=time.time(),
+        )
+        with self._lock, self._file_lock():
+            # Reload under the cross-process lock so concurrent writers (e.g.
+            # the scheduler daemon and a CLI process) don't drop each other's
+            # records (last-writer-wins). Records whose earlier save failed are
+            # carried forward so they are retried, not discarded.
+            pending = ([record] + self._unsaved)[:self._max_history]
+            on_disk = self._read_history()
+            if on_disk is None:
+                # Unreadable history: never overwrite saved records with a
+                # partial view. Keep the new record in memory for a retry.
+                self._history = ([record] + self._history)[:self._max_history]
+                self._unsaved = pending
+                return
+            # Retried records may be older than ones other processes wrote
+            # since; sort so history stays newest-first before trimming.
+            merged = sorted(
+                pending + on_disk, key=lambda r: r.timestamp, reverse=True
+            )
+            self._history = merged[:self._max_history]
+            self._unsaved = [] if self._save_history() else pending
 
     def get_history(
         self,
@@ -408,50 +454,6 @@ class FileScheduleStore(_ScheduleStoreQueries):
             )
         return claimed
 
-    # ── execution history ─────────────────────────────────────────────
-
-    def log_run(
-        self,
-        job_id: str,
-        status: str,
-        result: Optional[str] = None,
-        error: Optional[str] = None,
-        duration: float = 0.0,
-        delivered: bool = False,
-        job_name: str = "",
-    ) -> None:
-        """Log an execution run for a job."""
-        record = RunRecord(
-            job_id=job_id,
-            job_name=job_name,
-            status=status,
-            result=result[:2000] if result and len(result) > 2000 else result,
-            error=error,
-            duration=duration,
-            delivered=delivered,
-            timestamp=time.time(),
-        )
-        with self._lock, self._file_lock():
-            # Reload under the cross-process lock so concurrent writers (e.g.
-            # the scheduler daemon and a CLI process) don't drop each other's
-            # records (last-writer-wins). Records whose earlier save failed are
-            # carried forward so they are retried, not discarded.
-            pending = ([record] + self._unsaved)[:self._max_history]
-            on_disk = self._read_history()
-            if on_disk is None:
-                # Unreadable history: never overwrite saved records with a
-                # partial view. Keep the new record in memory for a retry.
-                self._history = ([record] + self._history)[:self._max_history]
-                self._unsaved = pending
-                return
-            # Retried records may be older than ones other processes wrote
-            # since; sort so history stays newest-first before trimming.
-            merged = sorted(
-                pending + on_disk, key=lambda r: r.timestamp, reverse=True
-            )
-            self._history = merged[:self._max_history]
-            self._unsaved = [] if self._save_history() else pending
-
     # ── cross-process lock ────────────────────────────────────────────
 
     @contextlib.contextmanager
@@ -544,10 +546,6 @@ class FileScheduleStore(_ScheduleStoreQueries):
         except Exception as e:
             logger.warning("Failed to save schedule store to %s: %s", self._path, e)
             return False
-
-    def _load_history(self) -> None:
-        """Load execution history from history.json."""
-        self._history = self._read_history() or []
 
     def _read_history(self) -> Optional[List[RunRecord]]:
         """Read history.json; ``[]`` if absent, ``None`` if unreadable."""

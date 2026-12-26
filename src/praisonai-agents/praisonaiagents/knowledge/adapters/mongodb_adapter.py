@@ -417,10 +417,11 @@ class MongoDBKnowledgeAdapter:
             }
             items = []
             for doc in self.collection.find(scope_filter).limit(limit):
+                owner = {k: doc[k] for k in ("user_id", "agent_id", "run_id") if doc.get(k)}
                 items.append(SearchResultItem(
                     id=str(doc["_id"]),
                     text=doc.get("content", ""),
-                    metadata=doc.get("metadata", {}) or {},
+                    metadata={**(doc.get("metadata") or {}), **owner},  # as Chroma does
                     score=1.0,
                 ))
             return SearchResult(results=items)

@@ -136,13 +136,17 @@ class A2A:
             host: Host to bind to (default: 127.0.0.1). A non-loopback host
                 without ``auth_token`` uses ``PRAISONAI_LAUNCH_AUTH_TOKEN`` or
                 a generated token that is printed once, like ``Agent.launch()``.
+                On a loopback host without a token the server answers requests
+                that name this machine only (``Host`` and any ``Origin``).
             port: Port to bind to (default: 8000)
         """
         import uvicorn
         from fastapi import FastAPI
 
         from praisonaiagents.agent.launch_security import launch_auth_token, require_bind_token
+        from praisonaiagents.permissions.user_rules import let_user_rules_approve
 
+        let_user_rules_approve(False)  # others call this agent
         token = require_bind_token(
             host, self.auth_token or launch_auth_token(), server="A2A.serve()",
             hint="Pass A2A(auth_token=...)", generate_into="PRAISONAI_LAUNCH_AUTH_TOKEN",
@@ -154,6 +158,10 @@ class A2A:
         
         app = FastAPI(title=self.name, version=self.version)
         app.include_router(self.get_router())
+        if not token:
+            from praisonaiagents.agent.origin_guard import guard_loopback_requests
+
+            app = guard_loopback_requests(app, host)
         uvicorn.run(app, host=host, port=port)
     
     def get_router(self) -> "APIRouter":
@@ -289,6 +297,7 @@ class A2A:
             extract_user_input,
             praisonai_to_a2a_message,
             create_response_artifact,
+            chat_in_turn,
         )
         
         # Validate params
@@ -318,13 +327,12 @@ class A2A:
                 try:
                     self.task_store.update_status(task_id, TaskState.WORKING)
                     if self.agent:
-                        response = await asyncio.to_thread(self.agent.chat, user_input_text)
+                        response, history = await asyncio.to_thread(chat_in_turn, self.agent, user_input_text)
                     elif self.agents:
-                        response = await asyncio.to_thread(self.agents.start, user_input_text)
+                        response, history = await asyncio.to_thread(self.agents.start, user_input_text), None
                     else:
                         raise RuntimeError("No agent or agents configured")
                     response_msg = praisonai_to_a2a_message(str(response), task_id=task_id)
-                    history = getattr(self.agent, "chat_history", None) if self.agent else None
                     artifact = create_response_artifact(str(response), chat_history=history)
                     self.task_store.add_to_history(task_id, response_msg)
                     self.task_store.add_artifact(task_id, artifact)
@@ -359,9 +367,9 @@ class A2A:
             
             # Run agent or agents (offload sync call to thread pool)
             if self.agent:
-                response = await asyncio.to_thread(self.agent.chat, user_input)
+                response, history = await asyncio.to_thread(chat_in_turn, self.agent, user_input)
             elif self.agents:
-                response = await asyncio.to_thread(self.agents.start, user_input)
+                response, history = await asyncio.to_thread(self.agents.start, user_input), None
             else:
                 raise RuntimeError("No agent or agents configured")
             
@@ -369,7 +377,6 @@ class A2A:
             response_msg = praisonai_to_a2a_message(
                 str(response), task_id=task.id
             )
-            history = getattr(self.agent, "chat_history", None) if self.agent else None
             artifact = create_response_artifact(str(response), chat_history=history)
             
             # Update task store

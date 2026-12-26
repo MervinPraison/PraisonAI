@@ -474,7 +474,7 @@
             "name": "reflection",
             "required": false,
             "type_class": "union",
-            "type_text": "boolean | string | Record<string, unknown>"
+            "type_text": "boolean | 'minimal' | 'standard' | 'thorough' | (string & {}) | Record<string, unknown>"
           },
           "ts_members": null,
           "ts_name": "reflection",
@@ -554,7 +554,7 @@
             "name": "web",
             "required": false,
             "type_class": "union",
-            "type_text": "boolean | string | AgentWebConfig"
+            "type_text": "boolean | WebSearchName | (string & {}) | AgentWebConfig"
           },
           "ts_members": null,
           "ts_name": "web",
@@ -580,7 +580,7 @@
             "name": "context",
             "required": false,
             "type_class": "union",
-            "type_text": "boolean | string | ContextManagerConfig | ContextManager"
+            "type_text": "boolean | 'sliding_window' | 'truncate' | 'summarize' | (string & {}) | ContextManagerConfig | ContextManager"
           },
           "ts_members": null,
           "ts_name": "context",
@@ -606,7 +606,7 @@
             "name": "autonomy",
             "required": false,
             "type_class": "union",
-            "type_text": "boolean | string | Record<string, unknown>"
+            "type_text": "boolean | 'suggest' | 'auto_edit' | 'full_auto' | (string & {}) | Record<string, unknown>"
           },
           "ts_members": null,
           "ts_name": "autonomy",
@@ -632,7 +632,7 @@
             "name": "output",
             "required": false,
             "type_class": "union",
-            "type_text": "boolean | string | OutputConfig"
+            "type_text": "boolean | OutputName | (string & {}) | OutputConfig"
           },
           "ts_members": null,
           "ts_name": "output",
@@ -839,7 +839,7 @@
             "name": "selfImprove",
             "required": false,
             "type_class": "union",
-            "type_text": "boolean | string | Record<string, unknown>"
+            "type_text": "boolean | 'inline' | 'background' | (string & {}) | Record<string, unknown>"
           },
           "ts_members": null,
           "ts_name": "selfImprove",
@@ -917,7 +917,7 @@
             "name": "learn",
             "required": false,
             "type_class": "union",
-            "type_text": "boolean | string | Record<string, unknown>"
+            "type_text": "boolean | 'agentic' | 'propose' | (string & {}) | Record<string, unknown>"
           },
           "ts_members": null,
           "ts_name": "learn",
@@ -1125,7 +1125,7 @@
             "name": "sandbox",
             "required": false,
             "type_class": "union",
-            "type_text": "boolean | string | Record<string, unknown>"
+            "type_text": "boolean | 'docker' | 'e2b' | 'daytona' | 'modal' | (string & {}) | Record<string, unknown>"
           },
           "ts_members": null,
           "ts_name": "sandbox",
@@ -1177,7 +1177,7 @@
             "name": "reasoningEffort",
             "required": false,
             "type_class": "string",
-            "type_text": "'off' | 'minimal' | 'low' | 'medium' | 'high' | string"
+            "type_text": "'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | (string & {})"
           },
           "ts_members": null,
           "ts_name": "reasoningEffort",
@@ -1188,7 +1188,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/agent.py:672",
+        "location": "src/praisonai-agents/praisonaiagents/agent/agent.py:676",
         "resolved_class": "Agent"
       },
       "ts_only": [
@@ -1200,7 +1200,27 @@
           "name": "config",
           "required": true,
           "type_class": "object",
-          "type_text": "SimpleAgentConfig"
+          "type_text": "AgentOptions"
+        },
+        {
+          "canonical": "outputSchema",
+          "default": null,
+          "default_kind": null,
+          "kind": "property",
+          "name": "outputSchema",
+          "required": false,
+          "type_class": "object",
+          "type_text": "Record<string, any>"
+        },
+        {
+          "canonical": "outputSchemaName",
+          "default": "response",
+          "default_kind": "literal",
+          "kind": "property",
+          "name": "outputSchemaName",
+          "required": false,
+          "type_class": "string",
+          "type_text": "string"
         },
         {
           "canonical": "verbose",
@@ -1208,6 +1228,26 @@
           "default_kind": null,
           "kind": "property",
           "name": "verbose",
+          "required": false,
+          "type_class": "boolean",
+          "type_text": "boolean"
+        },
+        {
+          "canonical": "stream",
+          "default": true,
+          "default_kind": "literal",
+          "kind": "property",
+          "name": "stream",
+          "required": false,
+          "type_class": "boolean",
+          "type_text": "boolean"
+        },
+        {
+          "canonical": "markdown",
+          "default": true,
+          "default_kind": "literal",
+          "kind": "property",
+          "name": "markdown",
           "required": false,
           "type_class": "boolean",
           "type_text": "boolean"
@@ -1233,56 +1273,6 @@
           "type_text": "typeof fetch"
         },
         {
-          "canonical": "markdown",
-          "default": true,
-          "default_kind": "literal",
-          "kind": "property",
-          "name": "markdown",
-          "required": false,
-          "type_class": "boolean",
-          "type_text": "boolean"
-        },
-        {
-          "canonical": "stream",
-          "default": true,
-          "default_kind": "literal",
-          "kind": "property",
-          "name": "stream",
-          "required": false,
-          "type_class": "boolean",
-          "type_text": "boolean"
-        },
-        {
-          "canonical": "outputSchema",
-          "default": null,
-          "default_kind": null,
-          "kind": "property",
-          "name": "outputSchema",
-          "required": false,
-          "type_class": "object",
-          "type_text": "Record<string, any>"
-        },
-        {
-          "canonical": "outputSchemaName",
-          "default": "response",
-          "default_kind": "literal",
-          "kind": "property",
-          "name": "outputSchemaName",
-          "required": false,
-          "type_class": "string",
-          "type_text": "string"
-        },
-        {
-          "canonical": "toolFunctions",
-          "default": null,
-          "default_kind": null,
-          "kind": "property",
-          "name": "toolFunctions",
-          "required": false,
-          "type_class": "object",
-          "type_text": "Record<string, Function>"
-        },
-        {
           "canonical": "maxExecutionTime",
           "default": null,
           "default_kind": null,
@@ -1291,16 +1281,6 @@
           "required": false,
           "type_class": "number",
           "type_text": "number"
-        },
-        {
-          "canonical": "db",
-          "default": null,
-          "default_kind": null,
-          "kind": "property",
-          "name": "db",
-          "required": false,
-          "type_class": "object",
-          "type_text": "DbAdapter"
         },
         {
           "canonical": "sessionId",
@@ -1313,34 +1293,14 @@
           "type_text": "string"
         },
         {
-          "canonical": "runId",
-          "default": "undefined",
-          "default_kind": "expr",
+          "canonical": "db",
+          "default": null,
+          "default_kind": null,
           "kind": "property",
-          "name": "runId",
+          "name": "db",
           "required": false,
-          "type_class": "string",
-          "type_text": "string"
-        },
-        {
-          "canonical": "attribution",
-          "default": false,
-          "default_kind": "literal",
-          "kind": "property",
-          "name": "attribution",
-          "required": false,
-          "type_class": "boolean",
-          "type_text": "boolean"
-        },
-        {
-          "canonical": "historyLimit",
-          "default": 100,
-          "default_kind": "literal",
-          "kind": "property",
-          "name": "historyLimit",
-          "required": false,
-          "type_class": "number",
-          "type_text": "number"
+          "type_class": "object",
+          "type_text": "DbAdapter"
         },
         {
           "canonical": "autoRestore",
@@ -1363,14 +1323,24 @@
           "type_text": "boolean"
         },
         {
-          "canonical": "telemetry",
-          "default": null,
-          "default_kind": null,
+          "canonical": "historyLimit",
+          "default": 100,
+          "default_kind": "literal",
           "kind": "property",
-          "name": "telemetry",
+          "name": "historyLimit",
           "required": false,
-          "type_class": "boolean",
-          "type_text": "boolean"
+          "type_class": "number",
+          "type_text": "number"
+        },
+        {
+          "canonical": "runId",
+          "default": "undefined",
+          "default_kind": "expr",
+          "kind": "property",
+          "name": "runId",
+          "required": false,
+          "type_class": "string",
+          "type_text": "string"
         },
         {
           "canonical": "maxGuardrailRetries",
@@ -1381,12 +1351,42 @@
           "required": false,
           "type_class": "number",
           "type_text": "number"
+        },
+        {
+          "canonical": "toolFunctions",
+          "default": null,
+          "default_kind": null,
+          "kind": "property",
+          "name": "toolFunctions",
+          "required": false,
+          "type_class": "object",
+          "type_text": "Record<string, Function>"
+        },
+        {
+          "canonical": "telemetry",
+          "default": null,
+          "default_kind": null,
+          "kind": "property",
+          "name": "telemetry",
+          "required": false,
+          "type_class": "boolean",
+          "type_text": "boolean"
+        },
+        {
+          "canonical": "attribution",
+          "default": false,
+          "default_kind": "literal",
+          "kind": "property",
+          "name": "attribution",
+          "required": false,
+          "type_class": "boolean",
+          "type_text": "boolean"
         }
       ],
       "ts_only_required": [],
       "typescript": {
-        "ctor_location": "src/praisonai-ts/src/agent/simple.ts:1299",
-        "location": "src/praisonai-ts/src/agent/simple.ts:230",
+        "ctor_location": "src/praisonai-ts/src/agent/simple.ts:683",
+        "location": "src/praisonai-ts/src/agent/options.ts:39",
         "options_parameters": [
           "config"
         ]
@@ -1401,8 +1401,8 @@
         "mismatches": 0,
         "missing": 0,
         "params": 17,
-        "ts_only": 3,
-        "ts_total": 20,
+        "ts_only": 4,
+        "ts_total": 21,
         "waived": 0
       },
       "params": [
@@ -1789,7 +1789,7 @@
             "name": "toolChoice",
             "required": false,
             "type_class": "string",
-            "type_text": "'auto' | 'none' | 'required' | string"
+            "type_text": "'auto' | 'none' | 'required' | (string & {})"
           },
           "ts_members": null,
           "ts_name": "toolChoice",
@@ -1852,7 +1852,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5313",
+        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5614",
         "resolved_class": "ChatMixin"
       },
       "ts_only": [
@@ -1884,12 +1884,22 @@
           "name": "output",
           "required": false,
           "type_class": "union",
-          "type_text": "boolean | string"
+          "type_text": "boolean | OutputName | (string & {})"
+        },
+        {
+          "canonical": "returnOutcome",
+          "default": null,
+          "default_kind": null,
+          "kind": "property",
+          "name": "returnOutcome",
+          "required": false,
+          "type_class": "boolean",
+          "type_text": "false"
         }
       ],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/agent/simple.ts:4455",
+        "location": "src/praisonai-ts/src/agent/simple.ts:2683",
         "options_interfaces": [
           "options: AgentChatOptions"
         ],
@@ -1908,8 +1918,8 @@
         "mismatches": 0,
         "missing": 0,
         "params": 1,
-        "ts_only": 21,
-        "ts_total": 22,
+        "ts_only": 22,
+        "ts_total": 23,
         "waived": 0
       },
       "params": [
@@ -1941,7 +1951,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1143",
+        "location": "src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1227",
         "resolved_class": "ExecutionMixin"
       },
       "ts_only": [
@@ -2016,6 +2026,56 @@
           "type_text": "AgentTools"
         },
         {
+          "canonical": "output",
+          "default": null,
+          "default_kind": null,
+          "kind": "property",
+          "name": "output",
+          "required": false,
+          "type_class": "union",
+          "type_text": "boolean | OutputName | (string & {})"
+        },
+        {
+          "canonical": "stream",
+          "default": null,
+          "default_kind": null,
+          "kind": "property",
+          "name": "stream",
+          "required": false,
+          "type_class": "boolean",
+          "type_text": "boolean"
+        },
+        {
+          "canonical": "attachments",
+          "default": null,
+          "default_kind": null,
+          "kind": "property",
+          "name": "attachments",
+          "required": false,
+          "type_class": "array",
+          "type_text": "string[]"
+        },
+        {
+          "canonical": "toolChoice",
+          "default": null,
+          "default_kind": null,
+          "kind": "property",
+          "name": "toolChoice",
+          "required": false,
+          "type_class": "string",
+          "type_text": "'auto' | 'none' | 'required' | (string & {})"
+        },
+        {
+          "canonical": "seed",
+          "default": null,
+          "default_kind": null,
+          "kind": "property",
+          "name": "seed",
+          "required": false,
+          "type_class": "number",
+          "type_text": "number"
+        },
+        {
           "canonical": "outputJson",
           "default": null,
           "default_kind": null,
@@ -2036,31 +2096,31 @@
           "type_text": "Record<string, any>"
         },
         {
-          "canonical": "reasoningSteps",
+          "canonical": "skipRetrieval",
           "default": null,
           "default_kind": null,
           "kind": "property",
-          "name": "reasoningSteps",
+          "name": "skipRetrieval",
           "required": false,
           "type_class": "boolean",
           "type_text": "boolean"
         },
         {
-          "canonical": "output",
+          "canonical": "forceRetrieval",
           "default": null,
           "default_kind": null,
           "kind": "property",
-          "name": "output",
+          "name": "forceRetrieval",
           "required": false,
-          "type_class": "union",
-          "type_text": "boolean | string"
+          "type_class": "boolean",
+          "type_text": "boolean"
         },
         {
-          "canonical": "stream",
+          "canonical": "reasoningSteps",
           "default": null,
           "default_kind": null,
           "kind": "property",
-          "name": "stream",
+          "name": "reasoningSteps",
           "required": false,
           "type_class": "boolean",
           "type_text": "boolean"
@@ -2106,59 +2166,19 @@
           "type_text": "Record<string, unknown>"
         },
         {
-          "canonical": "forceRetrieval",
+          "canonical": "returnOutcome",
           "default": null,
           "default_kind": null,
           "kind": "property",
-          "name": "forceRetrieval",
+          "name": "returnOutcome",
           "required": false,
           "type_class": "boolean",
-          "type_text": "boolean"
-        },
-        {
-          "canonical": "skipRetrieval",
-          "default": null,
-          "default_kind": null,
-          "kind": "property",
-          "name": "skipRetrieval",
-          "required": false,
-          "type_class": "boolean",
-          "type_text": "boolean"
-        },
-        {
-          "canonical": "attachments",
-          "default": null,
-          "default_kind": null,
-          "kind": "property",
-          "name": "attachments",
-          "required": false,
-          "type_class": "array",
-          "type_text": "string[]"
-        },
-        {
-          "canonical": "toolChoice",
-          "default": null,
-          "default_kind": null,
-          "kind": "property",
-          "name": "toolChoice",
-          "required": false,
-          "type_class": "string",
-          "type_text": "'auto' | 'none' | 'required' | string"
-        },
-        {
-          "canonical": "seed",
-          "default": null,
-          "default_kind": null,
-          "kind": "property",
-          "name": "seed",
-          "required": false,
-          "type_class": "number",
-          "type_text": "number"
+          "type_text": "false"
         }
       ],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/agent/simple.ts:2919",
+        "location": "src/praisonai-ts/src/agent/simple.ts:1780",
         "options_interfaces": [
           "options: AgentChatOptions"
         ],
@@ -2854,8 +2874,8 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "ctor_location": "src/praisonai-ts/src/agent/team.ts:472",
-        "location": "src/praisonai-ts/src/agent/team.ts:120",
+        "ctor_location": "src/praisonai-ts/src/agent/team.ts:477",
+        "location": "src/praisonai-ts/src/agent/team.ts:121",
         "options_parameters": [
           "configOrAgents"
         ]
@@ -2955,7 +2975,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:3060",
+        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:3115",
         "resolved_class": "AgentTeam"
       },
       "ts_only": [
@@ -3002,7 +3022,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/agent/team.ts:1536",
+        "location": "src/praisonai-ts/src/agent/team.ts:1542",
         "options_interfaces": [
           "options: AgentTeamStartOptions"
         ],
@@ -3472,7 +3492,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/knowledge/indexing.py:401",
+        "location": "src/praisonai-agents/praisonaiagents/knowledge/indexing.py:383",
         "resolved_class": "FileTracker"
       },
       "ts_only": [],
@@ -3712,8 +3732,8 @@
         "mismatches": 2,
         "missing": 0,
         "params": 7,
-        "ts_only": 13,
-        "ts_total": 21,
+        "ts_only": 14,
+        "ts_total": 22,
         "waived": 2
       },
       "params": [
@@ -3898,7 +3918,7 @@
             "name": "config",
             "required": false,
             "type_class": "object",
-            "type_text": "Partial<HandoffConfig>"
+            "type_text": "Partial<HandoffConfig<TValue>>"
           },
           "ts_members": null,
           "ts_name": "config",
@@ -3909,7 +3929,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/handoff.py:598",
+        "location": "src/praisonai-agents/praisonaiagents/agent/handoff.py:613",
         "resolved_class": "Handoff"
       },
       "ts_only": [
@@ -3922,6 +3942,16 @@
           "required": false,
           "type_class": "callable",
           "type_text": "(context: HandoffContext) => boolean"
+        },
+        {
+          "canonical": "output",
+          "default": null,
+          "default_kind": null,
+          "kind": "property",
+          "name": "output",
+          "required": false,
+          "type_class": "object",
+          "type_text": "Schema<TValue> | JsonSchema"
         },
         {
           "canonical": "contextPolicy",
@@ -4031,7 +4061,7 @@
           "name": "onComplete",
           "required": false,
           "type_class": "callable",
-          "type_text": "(result: HandoffResult) => void | Promise<void>"
+          "type_text": "(result: HandoffResult<TValue>) => void | Promise<void>"
         },
         {
           "canonical": "onError",
@@ -4046,8 +4076,8 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "ctor_location": "src/praisonai-ts/src/agent/handoff.ts:745",
-        "location": "src/praisonai-ts/src/agent/handoff.ts:523",
+        "ctor_location": "src/praisonai-ts/src/agent/handoff.ts:764",
+        "location": "src/praisonai-ts/src/agent/handoff.ts:525",
         "options_parameters": [
           "config"
         ]
@@ -4121,7 +4151,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/knowledge/knowledge.py:81",
+        "location": "src/praisonai-agents/praisonaiagents/knowledge/knowledge.py:97",
         "resolved_class": "Knowledge"
       },
       "ts_only": [],
@@ -4824,7 +4854,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/llm/llm.py:935",
+        "location": "src/praisonai-agents/praisonaiagents/llm/llm.py:948",
         "resolved_class": "LLM"
       },
       "ts_only": [
@@ -4861,8 +4891,8 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "ctor_location": "src/praisonai-ts/src/llm/index.ts:440",
-        "location": "src/praisonai-ts/src/llm/index.ts:245",
+        "ctor_location": "src/praisonai-ts/src/llm/index.ts:392",
+        "location": "src/praisonai-ts/src/llm/index.ts:200",
         "options_parameters": [
           "config"
         ]
@@ -5062,7 +5092,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "ctor_location": "src/praisonai-ts/src/errors-base.ts:169",
+        "ctor_location": "src/praisonai-ts/src/errors-base.ts:175",
         "location": "src/praisonai-ts/src/errors-base.ts:142",
         "options_parameters": [
           "options"
@@ -5688,7 +5718,7 @@
             "name": "callback",
             "required": false,
             "type_class": "object",
-            "type_text": "TaskCallback"
+            "type_text": "TaskCallback<TValue>"
           },
           "ts_members": null,
           "ts_name": "callback",
@@ -5696,7 +5726,7 @@
           "type_text": "Optional[Union[Callable[[TaskOutput], Any], Callable[[TaskOutput], Coroutine[Any, Any, Any]]]]",
           "waived": null,
           "warnings": [
-            "type differs: python callable (Optional[Union[Callable[[TaskOutput], Any], Callable[[TaskOutput], Coroutine[Any, Any, Any]]]]) vs typescript object (TaskCallback)"
+            "type differs: python callable (Optional[Union[Callable[[TaskOutput], Any], Callable[[TaskOutput], Coroutine[Any, Any, Any]]]]) vs typescript object (TaskCallback<TValue>)"
           ]
         },
         {
@@ -5716,7 +5746,7 @@
             "name": "onTaskComplete",
             "required": false,
             "type_class": "object",
-            "type_text": "TaskCallback"
+            "type_text": "TaskCallback<TValue>"
           },
           "ts_members": null,
           "ts_name": "onTaskComplete",
@@ -5724,7 +5754,7 @@
           "type_text": "Optional[Union[Callable[[TaskOutput], Any], Callable[[TaskOutput], Coroutine[Any, Any, Any]]]]",
           "waived": null,
           "warnings": [
-            "type differs: python callable (Optional[Union[Callable[[TaskOutput], Any], Callable[[TaskOutput], Coroutine[Any, Any, Any]]]]) vs typescript object (TaskCallback)"
+            "type differs: python callable (Optional[Union[Callable[[TaskOutput], Any], Callable[[TaskOutput], Coroutine[Any, Any, Any]]]]) vs typescript object (TaskCallback<TValue>)"
           ]
         },
         {
@@ -6193,7 +6223,7 @@
             "name": "guardrail",
             "required": false,
             "type_class": "object",
-            "type_text": "TaskGuardrail"
+            "type_text": "TaskGuardrail<TValue>"
           },
           "ts_members": null,
           "ts_name": "guardrail",
@@ -6201,7 +6231,7 @@
           "type_text": "Optional[Union[Callable[[TaskOutput], Tuple[bool, Any]], str]]",
           "waived": null,
           "warnings": [
-            "type differs: python union (Optional[Union[Callable[[TaskOutput], Tuple[bool, Any]], str]]) vs typescript object (TaskGuardrail)"
+            "type differs: python union (Optional[Union[Callable[[TaskOutput], Tuple[bool, Any]], str]]) vs typescript object (TaskGuardrail<TValue>)"
           ]
         },
         {
@@ -6224,7 +6254,7 @@
             "name": "guardrails",
             "required": false,
             "type_class": "object",
-            "type_text": "TaskGuardrail"
+            "type_text": "TaskGuardrail<TValue>"
           },
           "ts_members": null,
           "ts_name": "guardrails",
@@ -6232,7 +6262,7 @@
           "type_text": "Optional[Union[Callable[[TaskOutput], Tuple[bool, Any]], str]]",
           "waived": "Task.__init__.guardrails",
           "warnings": [
-            "type differs: python union (Optional[Union[Callable[[TaskOutput], Tuple[bool, Any]], str]]) vs typescript object (TaskGuardrail)"
+            "type differs: python union (Optional[Union[Callable[[TaskOutput], Tuple[bool, Any]], str]]) vs typescript object (TaskGuardrail<TValue>)"
           ]
         },
         {
@@ -7029,8 +7059,8 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "ctor_location": "src/praisonai-ts/src/agent/types.ts:407",
-        "location": "src/praisonai-ts/src/agent/types.ts:124",
+        "ctor_location": "src/praisonai-ts/src/agent/types.ts:434",
+        "location": "src/praisonai-ts/src/agent/types.ts:131",
         "options_parameters": [
           "config"
         ]
@@ -7601,8 +7631,8 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "ctor_location": "src/praisonai-ts/src/tools/decorator.ts:256",
-        "location": "src/praisonai-ts/src/tools/decorator.ts:62",
+        "ctor_location": "src/praisonai-ts/src/tools/decorator.ts:257",
+        "location": "src/praisonai-ts/src/tools/decorator.ts:63",
         "options_parameters": [
           "config"
         ]
@@ -7618,8 +7648,8 @@
     "missing": 1,
     "params": 228,
     "surfaces": 17,
-    "ts_only": 100,
-    "ts_total": 333,
+    "ts_only": 103,
+    "ts_total": 336,
     "waived": 30
   },
   "waivers": [

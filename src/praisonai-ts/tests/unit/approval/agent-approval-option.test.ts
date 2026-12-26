@@ -160,7 +160,7 @@ describe('Agent approval option', () => {
       else manager.on('approval-request', () => resolve());
     });
     const run = agentWith({ approval: manager }).chat('go', undefined, controller.signal);
-    const outcome = expect(run).rejects.toThrow('stop now');
+    const outcome = expect(run).rejects.toMatchObject({ code: 'CANCELLED', cause: new Error('stop now') });
     await asked;
     controller.abort(new Error('stop now'));
     await outcome;

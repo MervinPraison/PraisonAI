@@ -203,9 +203,12 @@ async def _usage_of_rest(stream, chunks, step):
                 found = reply if getattr(reply, "usage", None) else found
             step = chunks.__anext__()
     except StopAsyncIteration:
-        return found
+        pass
+    except Exception:  # what came before it is still billed
+        logger.debug("Reading an abandoned stream failed", exc_info=True)
     finally:
         await _aclose(stream)
+    return found
 
 
 def _read_alone(late, stream, chunks=None, step=None):

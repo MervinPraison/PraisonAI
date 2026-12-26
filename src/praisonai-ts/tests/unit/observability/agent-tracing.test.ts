@@ -276,6 +276,16 @@ describe('what a trace may contain', () => {
     ['Basic understanding of a bearer instrument, an API key. Next', 'Basic understanding of a bearer instrument, an API key. Next'],
   ])('takes out the key of a refused request: %j', (text, shown) => expect(redactText(text)).toBe(shown));
 
+  it.each([
+    ['password: hunter2 [REDACTED]', 'password: [REDACTED] [REDACTED]'],
+    ['password: [REDACTED] and more', 'password: [REDACTED] and more'],
+    ['Authorization: Bearer [REDACTED]', 'Authorization: Bearer [REDACTED]'],
+    ['authorization=basic [REDACTED]', 'authorization=basic [REDACTED]'],
+  ])('text with a marker in it: %j', (text, shown) => {
+    expect(redactText(text)).toBe(shown);
+    expect(redactText(shown)).toBe(shown);
+  });
+
   it('records inputs alone when only they are asked for', async () => {
     const obs = memory({ recordInputs: true });
     await agent().chat('hello');

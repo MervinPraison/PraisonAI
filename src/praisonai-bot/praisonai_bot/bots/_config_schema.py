@@ -632,7 +632,7 @@ class ChannelConfigSchema(BaseModel):
     # approval unless the operator acknowledges the exposure here.
     auto_approve_shell_acknowledge_exposed: bool = False
     approval_channel: Optional[str] = None
-    approval_users: Optional[Union[str, List[str]]] = None
+    approval_users: _IdList = None
     # channel (default) | gateway | http | webhook
     approval_mode: Optional[str] = None
     approval_webhook_url: Optional[str] = None
@@ -689,7 +689,7 @@ class ChannelConfigSchema(BaseModel):
             return [item.strip() for item in v.split(",") if item.strip()]
         return v
 
-    @field_validator("admin_users", "user_allowed_commands", mode="before")
+    @field_validator("admin_users", "user_allowed_commands", "approval_users", mode="before")
     @classmethod
     def join_list(cls, v):
         """Accept a YAML list or an unquoted number, not just a comma string."""
@@ -850,9 +850,7 @@ class ChannelConfigSchema(BaseModel):
         if not self.allowed_users and not self.allowlist and not self.blocklist:
             policy = (self.unknown_user_policy or "deny").lower()
             if policy == "allow":
-                from ._channel_access import split_ids
-
-                chats = split_ids(getattr(self, "allowed_channels", None))
+                chats = getattr(self, "allowed_channels", None) not in (None, [])
                 logger.warning(
                     "Channel has no user restrictions (allowed_users/allowlist/blocklist) "
                     "and unknown_user_policy=allow. Bot will respond to %s. "
@@ -865,15 +863,9 @@ class ChannelConfigSchema(BaseModel):
                     "Where the channel has pairing, unknown users must be paired before "
                     "the agent answers them."
                 )
-            else:  # deny (the validated default)
-                logger.warning(
-                    "Channel has no allowed_users and unknown_user_policy=deny. "
-                    "DMs from users not in allowed_users (and not already paired) "
-                    "are dropped and the bot responds to NOBODY new. Set "
-                    "unknown_user_policy=allow or add allowed_users to let users "
-                    "through."
-                )
-            
+            elif self.platform:  # else ``GatewayConfigSchema`` sets it and then reports
+                self._report_unanswered()
+
         # Warn about respond_all in production
         if self.group_policy == "respond_all":
             logger.warning(
@@ -881,6 +873,24 @@ class ChannelConfigSchema(BaseModel):
                 "Consider 'mention_only' for better security."
             )
         return self
+
+    def _report_unanswered(self) -> None:
+        """Log that the default policy drops messages, on a platform where it does."""
+        from ._channel_access import access_note
+
+        if (
+            self.allowed_users or self.allowlist or self.blocklist
+            or self.unknown_user_policy in ("allow", "pair")
+            or access_note(self, self.platform.lower())  # the adapter says who is answered
+        ):
+            return
+        logger.warning(
+            "Channel has no allowed_users and unknown_user_policy=deny. "
+            "DMs from users not in allowed_users (and not already paired) "
+            "are dropped and the bot responds to NOBODY new. Set "
+            "unknown_user_policy=allow or add allowed_users to let users "
+            "through."
+        )
 
     def apply_channel_descriptor(self, descriptor: Any) -> "ChannelConfigSchema":
         """Wire plugin-declared config fields from a channel descriptor.
@@ -1053,6 +1063,15 @@ class GatewayServerSchema(BaseModel):
     control: Optional[Dict[str, Any]] = None
     # Crash/shutdown forensics (#2436)
     forensics: Optional[Dict[str, Any]] = None
+    # Blocks that the gateway runtime reads from this section. One missing here
+    # makes ``gateway start`` refuse a documented setting (``extra="forbid"``).
+    session: Optional[Dict[str, Any]] = None
+    watchdog: Optional[Union[bool, str, Dict[str, Any]]] = None
+    lifecycle: Optional[Dict[str, Any]] = None
+    logging: Optional[Dict[str, Any]] = None
+    hooks_idempotency: Optional[Union[str, Dict[str, Any]]] = None
+    max_concurrent_runs_per_scope: Optional[int] = Field(None, ge=0)
+    revoke_on_secret_rotation: Optional[bool] = None
     # Hooks may be nested under ``gateway:`` for grouping
     hooks: Optional[List["HookSchema"]] = None
     # Outbound lifecycle sinks (#6140): shell commands run on core hook events
@@ -1208,6 +1227,9 @@ class GatewayConfigSchema(BaseModel):
     allowed_channels: _IdList = None
     admin_users: _IdList = None
     user_allowed_commands: _IdList = None
+    respond_to: _IdList = None  # these three: WhatsApp
+    respond_to_groups: _IdList = None
+    respond_to_all: Optional[Union[bool, str]] = None
 
     # Set by the single-bot migration when a top-level ``platform:`` was
     # declared. Credential-presence autofill uses it to refuse to bring up any
@@ -1492,6 +1514,8 @@ class GatewayConfigSchema(BaseModel):
 
                     ids = expand_access_groups(ids, self.access_groups)
                     setattr(channel, key, ids)
+                    if key == "blocklist":
+                        continue  # a group without members blocks nobody
                     channel.unknown_user_policy = (
                         written_policy({**vars(channel), key: ids or [""]}) or None
                     )
@@ -1500,6 +1524,7 @@ class GatewayConfigSchema(BaseModel):
         for name, channel in self.channels.items():
             if not channel.platform:
                 channel.platform = name
+                channel._report_unanswered()
 
         # Fail fast on route/binding targets that don't name a declared agent
         # (Issue #3468). A one-character typo in ``routes``/``routing`` or a

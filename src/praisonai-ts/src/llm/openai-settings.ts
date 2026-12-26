@@ -1,7 +1,7 @@
 /** The settings of an Agent's model as fields of a Chat Completions request. */
 import type { LLMConfig } from './index';
 import type { ModelSettings } from './providers/types';
-import { notYetHonoured } from '../utils/parity-notice';
+import { hasNoEffect, notYetHonoured } from '../utils/parity-notice';
 
 const REASONING_FAMILY_RE = /^(gpt-5|gpt-6|o1|o3|o4)(?:$|[.-])/i;
 const bare = (model: string): string => model.split('/').pop() ?? model;
@@ -9,11 +9,17 @@ const bare = (model: string): string => model.split('/').pop() ?? model;
 /** Fields that only `LLMConfig` has. */
 type OpenAIOnly = Pick<LLMConfig, 'n' | 'logitBias' | 'logprobs' | 'topLogprobs' | 'responseFormat'>;
 
-/** GPT-6 has no `minimal`, and few models can stop reasoning (Python: `_normalize_gpt6_reasoning_effort`). */
-function openaiEffort(model: string, effort: string | undefined): string | undefined {
+/** Only the first GPT-5 has `minimal`, and few models can stop reasoning (Python: `_normalize_gpt6_reasoning_effort`). */
+export function openaiEffort(model: string, effort: string | undefined): string | undefined {
   if (effort === 'off') return /^(gpt-6-(?:luna|sol)(?:$|-)|gpt-6\.1-terra$)/i.test(bare(model)) ? 'none' : undefined;
-  return effort === 'minimal' && /^gpt-6(?:$|[.-])/i.test(bare(model)) ? 'low' : effort || undefined;
+  return effort === 'minimal' && /^gpt-(5\.|6(?:$|[.-]))/i.test(bare(model)) ? 'low' : effort || undefined;
 }
+
+const LUNA_RE = /^gpt-6-luna(?:$|-)/i;
+
+/** Whether a request keeps `model` from reasoning only because it has a `temperature`: see `openaiSamplingParams`. */
+export const temperatureStopsReasoning = (model: string, temperature: number | undefined, hasTools: boolean): boolean =>
+  temperature !== undefined && !hasTools && LUNA_RE.test(bare(model));
 
 /** "Newer models reject an explicit `n`, even `n=1`" (OpenAI's reference). */
 export const refusesN = (model: string): boolean => /^gpt-6(?:$|[.-])/i.test(bare(model));
@@ -31,6 +37,10 @@ export const toolsNeedResponses = (model: string): boolean => /^gpt-6(?:-astra|\
 /** Only what is set. What a reasoning model refuses is left out, and said once. */
 export function openaiSettings(model: string, settings: ModelSettings & OpenAIOnly): Record<string, unknown> {
   let effort = openaiEffort(model, settings.reasoningEffort);
+  // OpenAI and most other servers cache by themselves. Claude has to be asked, and this format has no field for it.
+  if (settings.promptCaching && /claude/i.test(model)) {
+    hasNoEffect('Agent', 'llm.promptCaching', 'It does not reach Claude through an OpenAI-compatible server.');
+  }
   const sampling = { top_p: settings.topP, logprobs: settings.logprobs, top_logprobs: settings.topLogprobs };
   const steering = {
     frequency_penalty: settings.frequencyPenalty, presence_penalty: settings.presencePenalty, logit_bias: settings.logitBias,
@@ -40,7 +50,7 @@ export function openaiSettings(model: string, settings: ModelSettings & OpenAIOn
     Object.assign(refused, steering, { stop: settings.stop }, refusesN(model) && { n: settings.n });
     const sampled = Object.values(sampling).some((value) => value !== undefined);
     // Luna takes these when it does not reason.
-    if (sampled && !effort && /^gpt-6-luna(?:$|-)/i.test(bare(model))) effort = 'none';
+    if (sampled && !effort && LUNA_RE.test(bare(model))) effort = 'none';
     if (effort !== 'none') Object.assign(refused, sampling);
   }
   const fields: Record<string, unknown> = {

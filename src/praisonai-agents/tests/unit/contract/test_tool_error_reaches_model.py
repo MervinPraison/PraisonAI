@@ -16,7 +16,7 @@ from praisonaiagents.agent import tool_execution
 from praisonaiagents.tools import trust
 from praisonaiagents.tools.retry import RetryPolicy
 from tests.unit.contract.test_chat_path_contract import (  # noqa: F401  (fixture)
-    REQUESTS, _agent, _tool_outputs, _turn, stub,
+    REQUESTS, _agent, _cells, _tool_outputs, _turn, stub,
 )
 
 ROUTES = ["openai_client", "litellm_chat"]
@@ -39,6 +39,33 @@ def test_non_transient_error_runs_once_and_reaches_model(stub, route, mode):
     _turn(agent, mode)  # must not raise ToolExecutionError
     assert len(calls) == 1
     assert any("card declined" in out for out in _tool_outputs())
+
+
+@pytest.mark.parametrize("failure", ["raised", "returned", "cut"])
+@pytest.mark.parametrize("mode,route", _cells())
+def test_after_tool_hook_gets_the_error(stub, route, mode, failure):  # noqa: F811
+    """``tool_error`` was None for a failed tool on the synchronous paths."""
+    from praisonaiagents.hooks import HookEvent, HookRegistry
+
+    def lookup(query: str):
+        """Look something up."""
+        if failure == "raised":
+            raise ValueError("card declined")
+        return {"error": "card declined", "log": "x" * (400_000 if failure == "cut" else 1)}
+
+    seen, hooks = [], HookRegistry()
+    hooks.register_function(HookEvent.AFTER_TOOL, lambda data: seen.append(data.tool_error))
+    _turn(_agent(route, stub, tools=[lookup], hooks=hooks), mode)
+    assert len(seen) == 1 and "card declined" in (seen[0] or "")
+    assert len(seen[0]) < 100_000  # bounded, also when the tool returned more
+
+
+@pytest.mark.parametrize("result", ["ok", None, {"error": ""}, {"error": None}, {"error": ValueError()}, ["error"]])
+def test_no_error_text_is_none(result):
+    """``{"error": ""}`` is a success: ``download_file`` and other tools return it."""
+    from praisonaiagents.agent.tool_execution import _tool_error
+
+    assert _tool_error(result) is None
 
 
 @pytest.mark.parametrize("route", ROUTES)

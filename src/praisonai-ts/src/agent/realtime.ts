@@ -116,7 +116,7 @@ export async function resolveWebSocketImplementation(
   try {
     const mod: any = wsLoader
       ? await wsLoader()
-      : await import(/* webpackIgnore: true */ specifier);
+      : await import(/* webpackIgnore: true */ /* turbopackIgnore: true */ /* @vite-ignore */ specifier);
     const ctor = mod?.WebSocket ?? mod?.default?.WebSocket ?? mod?.default ?? mod;
     if (typeof ctor === 'function') {
       cachedWebSocket = {

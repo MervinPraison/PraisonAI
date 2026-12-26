@@ -11,7 +11,8 @@
  */
 import { BaseProvider } from '../base';
 import { readImage } from '../image-parts';
-import { aiSdkReasoning } from '../reasoning';
+import { aiSdkCaching, aiSdkReasoning, claudeChecksThinking, forcedToolText } from '../reasoning';
+import { dropStaleThinking } from '../thinking-prefix';
 import type {
   GenerateObjectOptions,
   GenerateObjectResult,
@@ -23,11 +24,15 @@ import type {
   ToolCall,
   ToolDefinition,
 } from '../types';
-import { incompleteAnswerError, readObject, readStreamChunk, untilFinished } from '../../answer-outcome';
+import { LLMError } from '../../../errors-base';
+import { incompleteAnswerError } from '../../answer-outcome';
+import { toModelError, type AskedModel } from '../../model-error';
 import { checkModelObject } from '../../../model-harness/guard';
 import { toJsonSchema, toToolParameters } from '../../../schema/to-json-schema';
 import { base64Bytes } from '../../../utils/base64';
-import { mapFinishReasonToProvider, toAISDKPrompt, toPraisonUsage } from './adapter';
+import { hasNoEffect } from '../../../utils/parity-notice';
+import { schemaFor } from '../schema-rules';
+import { mapFinishReasonToProvider, toAISDKPrompt, toPraisonUsage, withInstruction } from './adapter';
 import type { AISDKModelObject, ModelObjectSettings } from './model-object-types';
 
 type Part = Record<string, any>;
@@ -37,6 +42,8 @@ export class AISDKModelProvider extends BaseProvider {
   private readonly v1: boolean;
   /** What the model said up to each tool call, with the provider's own marks (signatures, item ids). */
   private readonly said = new WeakMap<object, Part[]>();
+  /** The mark of the request that Claude answered, by its first tool call and by that message in a prompt. */
+  private readonly marks = new WeakMap<object, string>();
 
   constructor(private readonly model: AISDKModelObject, private readonly settings: ModelObjectSettings = {}) {
     super(model.modelId, { maxRetries: 2 });
@@ -45,47 +52,52 @@ export class AISDKModelProvider extends BaseProvider {
   }
 
   async generateText(options: GenerateTextOptions): Promise<GenerateTextResult> {
-    const result = await this.call('doGenerate', this.callOptions(options), options.signal);
+    const call = this.callOptions(options);
+    const mark = this.checkThinking(call);
+    const result = await this.call('doGenerate', call, options.signal);
     const finishReason = finishReasonOf(result.finishReason);
     const parts = this.v1 ? contentOfV1(result) : (result.content ?? []).map(toPromptPart);
     const text = textOf(parts);
-    if (finishReason === 'error') throw new Error('The model stopped with an error before completing its answer');
+    if (finishReason === 'error') throw this.stopped();
     return {
       text,
-      toolCalls: this.toolCallsOf(parts),
-      usage: toPraisonUsage(result.usage) ?? { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+      toolCalls: this.toolCallsOf(parts, mark),
+      usage: toPraisonUsage(result.usage, result.providerMetadata) ?? { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
       finishReason: mapFinishReasonToProvider(finishReason),
       raw: result,
     };
   }
 
   async streamText(options: StreamTextOptions): Promise<AsyncIterable<StreamChunk>> {
-    return untilFinished(this.readStream(options), readStreamChunk, options.signal);
+    return this.whole(this.readStream(options), options.signal);
   }
 
   private async *readStream(options: StreamTextOptions): AsyncGenerator<StreamChunk> {
-    const { stream } = await this.call('doStream', this.callOptions(options), options.signal);
+    const call = this.callOptions(options);
+    const mark = this.checkThinking(call);
+    const { stream } = await this.call('doStream', call, options.signal);
     const reply = new StreamedReply();
-    for await (const part of readAll(stream)) {
+    for await (const part of readAll(stream, this.asked)) {
+      if (part.type === 'stream-start') this.sayIgnored(part.warnings);
       const text = reply.add(part);
       if (text) {
         options.onToken?.(text);
         yield { text };
       }
       if (part.type === 'error') {
-        const error = asError(part.error);
+        const error = toModelError(part.error, this.asked);
         // What recent OpenAI-compatible packages say of a stream that just stops.
         throw /ended without a finish reason/i.test(error.message) ? incompleteAnswerError(textOf(reply.parts), error) : error;
       }
       if (part.type !== 'finish') continue;
       const reason = finishReasonOf(part.finishReason);
-      if (reason === 'error') throw new Error('The model stopped with an error before completing its answer');
-      const toolCalls = this.toolCallsOf(reply.parts);
+      if (reason === 'error') throw this.stopped();
+      const toolCalls = this.toolCallsOf(reply.parts, mark);
       toolCalls?.forEach((call) => options.onToolCall?.(call));
       // Without a finish reason the stream counts as cut short.
       yield {
         toolCalls,
-        usage: toPraisonUsage(part.usage),
+        usage: toPraisonUsage(part.usage, part.providerMetadata),
         finishReason: neverFinished(part.finishReason) ? undefined : mapFinishReasonToProvider(reason),
       };
     }
@@ -97,15 +109,18 @@ export class AISDKModelProvider extends BaseProvider {
     const asTool = v1 && model.defaultObjectGenerationMode === 'tool';
     // A model that does not take a schema has to read it in the prompt.
     const inPrompt = !asTool && (v1 ? !model.supportsStructuredOutputs : model.supportsStructuredOutputs === false);
-    const messages = inPrompt
+    // The package passes on what Claude then refuses, such as a schema within itself.
+    const refused = !v1 && /claude/i.test(this.modelId) && !schemaFor('claude', schema);
+    const messages = inPrompt || refused
       ? [{ role: 'system' as const, content: schemaInstruction(options.messages, schema) }, ...options.messages.filter((m) => m.role !== 'system')]
       : options.messages;
     const call = this.callOptions({ ...options, messages });
+    this.checkThinking(call);
     if (v1) {
       call.mode = asTool
         ? { type: 'object-tool', tool: { type: 'function', name: 'json', description: 'Respond with a JSON object.', parameters: schema } }
         : { type: 'object-json', schema: inPrompt ? undefined : schema, name: 'response' };
-    } else {
+    } else if (!refused) {
       call.responseFormat = { type: 'json', schema, name: 'response' };
       // Strict mode refuses optional fields and open objects. Azure models may read either name.
       const lax = { strictJsonSchema: false };
@@ -119,8 +134,8 @@ export class AISDKModelProvider extends BaseProvider {
     const parts = v1 ? contentOfV1(result) : (result.content ?? []).map(toPromptPart);
     const text = asTool ? result.toolCalls?.[0]?.args ?? '' : textOf(parts);
     return {
-      object: readObject<T>(text, finishReasonOf(result.finishReason) === 'length'),
-      usage: toPraisonUsage(result.usage) ?? { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+      object: await this.objectIn<T>(text, mapFinishReasonToProvider(finishReasonOf(result.finishReason)), options.schema),
+      usage: toPraisonUsage(result.usage, result.providerMetadata) ?? { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
       raw: result,
     };
   }
@@ -133,24 +148,57 @@ export class AISDKModelProvider extends BaseProvider {
   private call(method: 'doGenerate' | 'doStream', options: Part, signal?: AbortSignal): Promise<any> {
     return this.withRetry(async () => {
       try {
-        return await this.model[method](options);
-      } catch (error: any) {
-        // The AI SDK names the HTTP status differently.
-        if (error?.statusCode && error.status === undefined && Object.isExtensible(error)) error.status = error.statusCode;
-        throw error;
+        const result = await this.model[method](options);
+        this.sayIgnored(result.warnings);
+        return result;
+      } catch (error) {
+        throw toModelError(error, this.asked);
       }
     }, undefined, signal);
   }
 
+  protected get asked(): AskedModel {
+    // `openai.responses` and `google.generative-ai` are the same provider as elsewhere.
+    const { model } = this;
+    return {
+      provider: this.providerId.split('.')[0], model: this.modelId,
+      // Read after a failure only: the packages of the AI SDK make them with a function.
+      get headers() {
+        try {
+          return (model as { config?: { headers?(): Record<string, unknown> } }).config?.headers?.();
+        } catch {
+          return undefined;
+        }
+      },
+    };
+  }
+
+  private stopped(): LLMError {
+    const { provider, model: modelName } = this.asked;
+    return new LLMError('The model stopped with an error before completing its answer', { provider, modelName });
+  }
+
+  /** The model object says which settings its provider does not have. */
+  private sayIgnored(warnings: Part[] = []): void {
+    for (const { type, feature, setting = feature, details } of warnings) {
+      // Judges ask for a low temperature by themselves: not a setting of the caller's.
+      if (!/^unsupported/.test(type) || !setting || setting === 'temperature') continue;
+      hasNoEffect('Agent', `llm.${setting}`, details ?? `${this.modelId} has no such setting.`);
+    }
+  }
+
   private callOptions(options: GenerateTextOptions): Part {
     const given = options.maxTokens ?? this.settings.maxTokens?.();
-    const forced = options.toolChoice === 'required' || typeof options.toolChoice === 'object';
+    const ask = options.tools?.length ? forcedToolText(this.modelId, options.toolChoice) : '';
+    const forced = !ask && (options.toolChoice === 'required' || typeof options.toolChoice === 'object');
     const last = options.messages[options.messages.length - 1];
     const asked = last?.role === 'tool' && options.messages.filter((m) => m.tool_calls?.length).pop();
     const reasoning = aiSdkReasoning(this.providerId, this.modelId, options.reasoningEffort, given, forced || Boolean(asked && !this.saidBefore(asked)));
     const limit = given === undefined ? undefined : reasoning.maxTokens ?? given;
+    const caching = options.promptCaching ? aiSdkCaching(this.providerId, this.modelId) : undefined;
+    const extra = caching ? { ...reasoning.providerOptions, anthropic: { ...reasoning.providerOptions?.anthropic, ...caching.anthropic } } : reasoning.providerOptions;
     const call: Part = {
-      prompt: this.formatMessages(options.messages),
+      prompt: this.formatMessages(ask ? withInstruction(options.messages, ask) : options.messages),
       temperature: reasoning.thinks ? undefined : options.temperature,
       topP: reasoning.thinks ? undefined : options.topP,
       frequencyPenalty: options.frequencyPenalty,
@@ -159,9 +207,9 @@ export class AISDKModelProvider extends BaseProvider {
       seed: options.seed,
       abortSignal: options.signal,
       headers: this.settings.headers?.(),
-      ...(reasoning.providerOptions ? { [this.v1 ? 'providerMetadata' : 'providerOptions']: reasoning.providerOptions } : {}),
+      ...(extra ? { [this.v1 ? 'providerMetadata' : 'providerOptions']: extra } : {}),
     };
-    const toolChoice = toToolChoice(options.toolChoice);
+    const toolChoice = toToolChoice(ask ? 'auto' : options.toolChoice);
     const tools = options.tools?.length && !(this.v1 && toolChoice?.type === 'none') ? this.formatTools(options.tools) : undefined;
     const choice = tools ? { tools, toolChoice } : {};
     if (this.v1) {
@@ -170,6 +218,14 @@ export class AISDKModelProvider extends BaseProvider {
       Object.assign(call, { ...choice, maxOutputTokens: limit });
     }
     return call;
+  }
+
+  /** Leaves out thinking that Claude would refuse in this request, and returns the mark for the next. */
+  private checkThinking(call: Part): string | undefined {
+    if (!/claude/i.test(this.modelId) || !claudeChecksThinking(this.modelId)) return undefined;
+    const { tools, toolChoice } = this.v1 ? call.mode : call;
+    // The package leaves out the tools when none may be called.
+    return dropStaleThinking(toolChoice?.type === 'none' ? undefined : tools, call.prompt as Part[], (message) => this.marks.get(message));
   }
 
   protected formatTools(tools: ToolDefinition[]): Part[] {
@@ -193,6 +249,8 @@ export class AISDKModelProvider extends BaseProvider {
       } else {
         const said = this.saidBefore(messages[index]);
         prompt.push({ role: message.role, content: (said ?? message.content).map((part) => this.toSpecPart(part)) });
+        const mark = said && this.marks.get(messages[index].tool_calls![0]);
+        if (mark) this.marks.set(prompt[prompt.length - 1], mark);
       }
     });
     return prompt;
@@ -227,7 +285,7 @@ export class AISDKModelProvider extends BaseProvider {
   }
 
   /** The tool calls among `parts`; each keeps what the model said up to it, for the next request of this turn. */
-  private toolCallsOf(parts: Part[]): ToolCall[] | undefined {
+  private toolCallsOf(parts: Part[], mark: string | undefined): ToolCall[] | undefined {
     const calls: ToolCall[] = [];
     let since: Part[] = [];
     for (const part of parts) {
@@ -242,6 +300,7 @@ export class AISDKModelProvider extends BaseProvider {
       calls.push(call);
       since = [];
     }
+    if (mark && calls.length) this.marks.set(calls[0], mark);
     return calls.length ? calls : undefined;
   }
 
@@ -364,28 +423,20 @@ function neverFinished(reason: any): boolean {
 }
 
 /** Read a stream, and cancel it when the reader leaves early. */
-async function* readAll(stream: any): AsyncGenerator<Part> {
-  if (typeof stream?.getReader !== 'function') {
-    yield* stream;
-    return;
-  }
-  const reader = stream.getReader();
+async function* readAll(stream: any, asked: AskedModel): AsyncGenerator<Part> {
+  const reader = stream?.getReader?.();
   try {
+    if (!reader) return yield* stream;
     for (;;) {
       const { done, value } = await reader.read();
       if (done) return;
       yield value;
     }
+  } catch (error) {
+    throw toModelError(error, asked);
   } finally {
-    reader.cancel().catch(() => undefined);
+    reader?.cancel().catch(() => undefined);
   }
-}
-
-/** Providers may send a plain object as the error of a stream. */
-function asError(error: any): Error {
-  if (error instanceof Error) return error;
-  const message = error?.message ?? error?.error?.message;
-  return Object.assign(new Error(typeof message === 'string' ? message : typeof error === 'string' ? error : JSON.stringify(error)), { cause: error });
 }
 
 function toToolChoice(choice: any): { type: string; toolName?: string } | undefined {

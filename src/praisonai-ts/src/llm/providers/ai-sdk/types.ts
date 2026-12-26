@@ -4,6 +4,11 @@
  * Type definitions for the AI SDK integration with praisonai-ts.
  * These types define the configuration, errors, and stream chunk formats.
  */
+import type { TokenUsage } from '../types';
+import type { AISDKError } from './error';
+
+export { AISDKError, type AISDKErrorCode } from './error';
+export type { TokenUsage };
 
 /**
  * Attribution context for multi-agent safety
@@ -77,52 +82,6 @@ export interface AISDKBackendConfig {
 }
 
 /**
- * Error codes for AI SDK errors
- */
-export type AISDKErrorCode =
-  | 'PROVIDER_ERROR'      // Provider-specific error
-  | 'RATE_LIMIT'          // 429 - Too many requests
-  | 'AUTHENTICATION'      // 401/403 - Auth failure
-  | 'INVALID_REQUEST'     // 400 - Bad request
-  | 'MODEL_NOT_FOUND'     // Model doesn't exist
-  | 'PROVIDER_NOT_FOUND'  // Provider not registered
-  | 'TIMEOUT'             // Request timeout
-  | 'NETWORK'             // Network failure
-  | 'CANCELLED'           // Request cancelled
-  | 'MISSING_DEPENDENCY'  // AI SDK not installed
-  | 'UNKNOWN';            // Unknown error
-
-/**
- * Custom error class for AI SDK errors
- */
-export class AISDKError extends Error {
-  public readonly code: AISDKErrorCode;
-  public readonly isRetryable: boolean;
-  public readonly cause?: unknown;
-  public readonly statusCode?: number;
-
-  constructor(
-    message: string,
-    code: AISDKErrorCode,
-    isRetryable: boolean,
-    cause?: unknown,
-    statusCode?: number
-  ) {
-    super(message);
-    this.name = 'AISDKError';
-    this.code = code;
-    this.isRetryable = isRetryable;
-    this.cause = cause;
-    this.statusCode = statusCode;
-    
-    // Maintain proper stack trace in V8
-    if (Error.captureStackTrace) {
-      Error.captureStackTrace(this, AISDKError);
-    }
-  }
-}
-
-/**
  * Stream chunk types for streaming responses
  */
 export type PraisonStreamChunk =
@@ -136,11 +95,6 @@ export type PraisonStreamChunk =
 /**
  * Token usage information
  */
-export interface TokenUsage {
-  promptTokens: number;
-  completionTokens: number;
-  totalTokens: number;
-}
 
 /**
  * Finish reasons for generation

@@ -74,6 +74,7 @@ try {
   npm(['install', `./${packed.filename}`, '--ignore-scripts', '--no-audit', '--no-fund', '--loglevel=error']);
   cpSync(join(root, 'tests', 'runtimes'), app, { recursive: true });
   process.stdout.write(run(process.execPath, ['--test', '--test-reporter=spec', 'esm.mjs', 'commonjs.cjs']));
+  process.stdout.write(run(process.execPath, [join(root, 'tests/types/compile.mjs'), join(app, 'node_modules/praisonai')]));
 
   const lock = JSON.parse(readFileSync(join(app, 'node_modules', '.package-lock.json'), 'utf8'));
   const measured = {
@@ -82,9 +83,11 @@ try {
     'install MB': MB(sizeOf(join(app, 'node_modules'))),
     'installed packages': Object.keys(lock.packages).length,
     'files loaded by import': Number(run(process.execPath, ['count-modules.mjs', 'import'])),
+    'files loaded by import of praisonai/core': Number(run(process.execPath, ['count-modules.mjs', 'import', 'praisonai/core'])),
     'files loaded by require': Number(run(process.execPath, ['count-modules.mjs', 'require'])),
     'start of praisonai, gzip kB': kB(await bundleSize('praisonai', { start: true })),
     'bundle of praisonai, gzip kB': kB(await bundleSize('praisonai')),
+    'bundle of praisonai/core, gzip kB': kB(await bundleSize('praisonai/core')),
     'bundle of praisonai/mobile, gzip kB': kB(await bundleSize('praisonai/mobile')),
   };
 

@@ -18,13 +18,14 @@ if TYPE_CHECKING:
     from praisonaiagents import Agent
     from .delivery import ChannelRef
 
-from praisonai_bot.bots._protocol_mixin import ChatCommandMixin, MessageHookMixin
+from praisonai_bot.bots._protocol_mixin import ChatAdapterMixin, ChatCommandMixin, MessageHookMixin
 from praisonaiagents.bots import (
     BotConfig,
     BotMessage,
     BotUser,
     BotChannel,
     MessageType,
+    QuotedRef,
     PlatformCapabilities,
 )
 
@@ -46,6 +47,7 @@ from ._commands import (
     build_command_access_policy,
 )
 from ._failure import failure_reply_text
+from ._media import sticker_label_part
 from ._group_policy import decide_group_admission, record_passive_group_message
 from praisonaiagents.bots.admission import MentionFacts
 from ._session import BotSessionManager
@@ -65,7 +67,7 @@ from ..gateway.pairing import PairingStore
 logger = logging.getLogger(__name__)
 
 
-class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
+class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
     """Discord bot runtime for PraisonAI agents.
     
     Connects an agent to Discord, handling messages, slash commands,
@@ -165,10 +167,6 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         logger.debug("DiscordBot: streaming configured, mode=%s", config.mode)
 
     @property
-    def is_running(self) -> bool:
-        return self._is_running
-    
-    @property
     def platform(self) -> str:
         return "discord"
 
@@ -191,10 +189,6 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             classes = [classes]
         return {str(c).strip().lower() for c in classes}
 
-    @property
-    def bot_user(self) -> Optional[BotUser]:
-        return self._bot_user
-    
     @property
     def capabilities(self) -> Dict[str, Any]:
         """Discord supports edit, reactions, and typing."""
@@ -333,10 +327,11 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             # the agent (placeholder on disable/failure, never dropped). Runs
             # after the access gates so rejected senders trigger no STT work.
             inbound_was_voice = self._first_audio_attachment(message) is not None
-            if inbound_was_voice and not (bot_message.content or "").strip():
+            stickers = self._sticker_labels(message)
+            if inbound_was_voice and (bot_message.content or "").strip() == stickers:
                 transcript = await self._transcribe_audio(message)
                 if transcript:
-                    bot_message.content = transcript
+                    bot_message.content = f"{transcript}\n{stickers}".strip()
             
             if bot_message.is_command:
                 command = bot_message.command
@@ -369,7 +364,9 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                     return
                 elif command == "stop":
                     user_id = str(message.author.id)
-                    response = handle_stop_command(self._session, user_id)
+                    response = handle_stop_command(
+                        self._session, user_id, str(message.channel.id)
+                    )
                     await message.reply(response)
                     return
                 elif command == "model":
@@ -426,6 +423,7 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                     return
                 elif command == "retry":
                     user_id = str(message.author.id)
+                    await self.route_turn(bot_message)
                     last_user_msg = get_last_user_message(self._session, user_id)
                     if not last_user_msg:
                         await message.reply(
@@ -525,6 +523,9 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                     
                     async def _send_agent_response():
                         channel_id = str(message.channel.id)
+                        # Quoted before a burst is merged, so each message
+                        # keeps its referent.
+                        text_to_send = bot_message.prompt_text
                         if should_debounce_inbound(
                             bot_message.text,
                             # Native attachments: ``_convert_message()`` does
@@ -534,7 +535,7 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                             has_media=bool(getattr(message, "attachments", None)),
                         ):
                             batch = await self._debouncer.debounce(
-                                (user_id, channel_id), bot_message.text
+                                (user_id, channel_id), text_to_send
                             )
                             if batch is None:
                                 # Superseded by a later message in the same
@@ -548,10 +549,8 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                                     )
                                 return
                             text_to_send = batch.final
-                        else:
-                            # Control/empty/media-bearing message: never held
-                            # in the debounce window, dispatch as its own turn.
-                            text_to_send = bot_message.text
+                        # Control/empty/media-bearing message: never held in
+                        # the debounce window, dispatch as its own turn.
 
                         # Streaming path: progressively edit a placeholder in
                         # place using the shared DraftStreamer, mirroring Telegram
@@ -764,14 +763,6 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         
         logger.info("Discord bot stopped")
     
-    def set_agent(self, agent: "Agent") -> None:
-        """Set the agent that handles messages."""
-        self._agent = agent
-    
-    def get_agent(self) -> Optional["Agent"]:
-        """Get the current agent."""
-        return self._agent
-    
     def _reply_senders(self, message: Any) -> Dict[str, Callable[..., Any]]:
         """Streamer senders: the answer points at *message*, its later chunks do not."""
         # The answer is still sent if the question was deleted meanwhile.
@@ -873,6 +864,18 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         except Exception:  # pragma: no cover — defensive
             return False
 
+    def _quoted_ref(self, message) -> Optional[QuotedRef]:
+        """The message a Discord reply points at, so the agent sees the referent."""
+        ref = getattr(message, "reference", None)
+        replied = getattr(ref, "resolved", None) or getattr(ref, "cached_message", None)
+        text = getattr(replied, "content", None)
+        if not isinstance(text, str) or not text.strip():
+            return None  # not a reply, or the original was deleted
+        return QuotedRef(
+            message_id=str(getattr(replied, "id", "") or ""), text=text,
+            author="bot" if self._is_reply_to_bot(message) else "user",
+        )
+
     async def _send_long_message(self, channel, text: str, reference=None) -> None:
         """Send a long message, splitting with markdown-aware chunking."""
         from ._chunk import chunk_message, enforce_hard_cap
@@ -936,18 +939,6 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         except Exception as e:
             logger.error(f"Delete message error: {e}")
         return False
-    
-    def on_message(self, handler: Callable[[BotMessage], Any]) -> Callable:
-        """Register a message handler."""
-        self._message_handlers.append(handler)
-        return handler
-    
-    def on_command(self, command: str) -> Callable:
-        """Decorator to register a command handler."""
-        def decorator(func: Callable) -> Callable:
-            self._command_handlers[command] = func
-            return func
-        return decorator
     
     async def send_typing(self, channel_id: str) -> None:
         """Send typing indicator."""
@@ -1151,6 +1142,14 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         )
 
     @staticmethod
+    def _sticker_labels(message) -> str:
+        """The message's stickers as text, ``""`` without any."""
+        return " ".join(
+            f"[sticker: {sticker_label_part(sticker.name) or 'unknown'}]"
+            for sticker in getattr(message, "stickers", None) or ()
+        )
+
+    @staticmethod
     def _first_audio_attachment(message):
         return next(
             (
@@ -1203,6 +1202,9 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         if self._client and self._client.user:
             content = content.replace(f"<@{self._client.user.id}>", "").strip()
             content = content.replace(f"<@!{self._client.user.id}>", "").strip()
+        if not content.startswith(self.config.command_prefix):
+            # Often the whole message (Issue #7786). Not an argument of a command.
+            content = f"{content}\n{self._sticker_labels(message)}".strip()
         
         msg_type = MessageType.COMMAND if content.startswith(self.config.command_prefix) else MessageType.TEXT
         
@@ -1214,6 +1216,7 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             channel=channel,
             timestamp=message.created_at.timestamp() if message.created_at else 0,
             thread_id=str(message.thread.id) if hasattr(message, "thread") and message.thread else None,
+            quoted=self._quoted_ref(message),
         )
     
     # Adapter methods for pairing system

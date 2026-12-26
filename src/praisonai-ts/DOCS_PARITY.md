@@ -18,8 +18,8 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | Category | Features | Docs | Lines |
 |----------|----------|------|-------|
 | ✅ AGUI | 2 | 1 | 189 |
-| ✅ AI SDK | 39 | 8 | 986 |
-| ✅ Agent | 127 | 7 | 3320 |
+| ✅ AI SDK | 39 | 8 | 1139 |
+| ✅ Agent | 132 | 7 | 3360 |
 | ✅ Agent-to-Agent (A2A) | 16 | 1 | 273 |
 | ✅ Agent-to-User (A2U) | 6 | 1 | 199 |
 | ✅ Approval | 18 | 1 | 458 |
@@ -39,7 +39,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Configuration | 5 | 1 | 281 |
 | ✅ Context Management | 36 | 2 | 309 |
 | ✅ Criteria | 1 | 1 | 191 |
-| ✅ Database | 17 | 2 | 336 |
+| ✅ Database | 18 | 2 | 336 |
 | ✅ Display | 22 | 1 | 243 |
 | ✅ Embeddings | 14 | 3 | 657 |
 | ✅ Evaluation | 11 | 4 | 836 |
@@ -56,8 +56,8 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Jobs | 20 | 1 | 238 |
 | ✅ Knowledge | 39 | 2 | 586 |
 | ✅ LLM | 29 | 2 | 343 |
-| ✅ Loops | 11 | 1 | 355 |
-| ✅ MCP | 26 | 5 | 1024 |
+| ✅ Loops | 11 | 1 | 356 |
+| ✅ MCP | 26 | 5 | 1027 |
 | ✅ Memory | 24 | 4 | 849 |
 | ✅ Middleware | 2 | 1 | 254 |
 | ✅ OCR | 7 | 1 | 199 |
@@ -87,14 +87,14 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Telemetry | 7 | 2 | 322 |
 | ✅ Templates | 1 | 2 | 279 |
 | ✅ Token Management | 1 | 1 | 115 |
-| ✅ Tools | 60 | 18 | 3034 |
+| ✅ Tools | 60 | 18 | 3070 |
 | ✅ Tracing | 12 | 3 | 428 |
 | ✅ Vector Store | 10 | 2 | 558 |
 | ✅ Video | 4 | 1 | 246 |
 | ✅ Vision | 4 | 1 | 182 |
 | ✅ Voice | 1 | 2 | 391 |
 | ✅ Web | 8 | 1 | 194 |
-| ✅ Workflows | 11 | 4 | 1302 |
+| ✅ Workflows | 11 | 4 | 1324 |
 
 ## Undocumented Categories (Need Documentation)
 

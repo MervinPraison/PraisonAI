@@ -140,7 +140,8 @@ function singleTypeClass(raw) {
   if (/^['"`]/.test(t)) return 'string';
   if (/^-?\d/.test(t)) return 'number';
   if (t === 'true' || t === 'false') return 'boolean';
-  if (t === 'string' || t === 'symbol') return 'string';
+  // `(string & {})`: any text, beside names that an editor offers.
+  if (t === 'string' || t === 'symbol' || t === '(string & {})') return 'string';
   if (t === 'number' || t === 'bigint') return 'number';
   if (t === 'boolean') return 'boolean';
   if (t === 'any' || t === 'unknown' || t === 'void' || t === 'never' || t === 'undefined' || t === 'null') return 'unknown';
@@ -547,6 +548,29 @@ function enclosingClassName(ts, node) {
   return null;
 }
 
+// The interface called `name` in a file: declared there, behind `type name = Other`, or imported or
+// re-exported from a file beside it. Gives the declaration and the file that holds it.
+function findInterface(ts, sf, name, seen = new Set()) {
+  if (seen.has(`${sf.fileName}:${name}`)) return undefined;
+  seen.add(`${sf.fileName}:${name}`);
+  const decl = findAll(ts, sf, (n) => ts.isInterfaceDeclaration(n) && n.name.text === name)[0];
+  if (decl) return { decl, sf };
+  const alias = findAll(ts, sf, (n) => ts.isTypeAliasDeclaration(n) && n.name.text === name)[0];
+  if (alias) return ts.isTypeReferenceNode(alias.type) && !alias.type.typeArguments ? findInterface(ts, sf, alias.type.typeName.getText(sf), seen) : undefined;
+  for (const spec of findAll(ts, sf, (n) => (ts.isImportSpecifier(n) || ts.isExportSpecifier(n)) && n.name.text === name)) {
+    let from = spec.parent;
+    while (from && !ts.isImportDeclaration(from) && !ts.isExportDeclaration(from)) from = from.parent;
+    const module = from && from.moduleSpecifier && from.moduleSpecifier.text;
+    if (!module || !module.startsWith('.')) continue;
+    const base = path.resolve(path.dirname(sf.fileName), module);
+    const file = [`${base}.ts`, path.join(base, 'index.ts')].find((candidate) => existsSync(candidate));
+    if (!file) continue;
+    const found = findInterface(ts, ts.createSourceFile(file, readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true), (spec.propertyName || spec.name).text, seen);
+    if (found) return found;
+  }
+  return undefined;
+}
+
 // The members of an interface and of the interfaces it extends in the same file; its own win.
 function membersWithInherited(ts, sf, iface, seen = new Set()) {
   if (seen.has(iface)) return [];
@@ -563,8 +587,9 @@ function membersWithInherited(ts, sf, iface, seen = new Set()) {
 }
 
 function extractInterface(ts, sf, target, location) {
-  const decl = findAll(ts, sf, (n) => ts.isInterfaceDeclaration(n) && n.name.text === target.name)[0];
-  if (!decl) return { error: `${target.surface}: interface ${target.name} not found in ${target.file}` };
+  const found = findInterface(ts, sf, target.name);
+  if (!found) return { error: `${target.surface}: interface ${target.name} not found in ${target.file}` };
+  const { decl, sf: declFile } = found;
   let ctorInfo = { defaults: new Map(), line: null };
   const extra = {};
   if (target.ctorClass) {
@@ -577,17 +602,17 @@ function extractInterface(ts, sf, target, location) {
     }
   }
   if (decl.heritageClauses && decl.heritageClauses.length) {
-    extra.extends = decl.heritageClauses.flatMap((h) => h.types.map((t) => compact(t.getText(sf))));
+    extra.extends = decl.heritageClauses.flatMap((h) => h.types.map((t) => compact(t.getText(declFile))));
   }
   // Positional constructor parameters come first: they precede the options object.
   const params = [...(ctorInfo.positional || [])];
   for (const m of decl.members) {
     if (!ts.isPropertySignature(m) && !ts.isMethodSignature(m)) continue;
-    const name = m.name.getText(sf);
+    const name = m.name.getText(declFile);
     const optional = !!m.questionToken;
     const typeText = ts.isMethodSignature(m)
-      ? compact(m.getText(sf).replace(/^[^(]*/, '')) // method signature -> its "(params): ret" part
-      : (m.type ? compact(m.type.getText(sf)) : 'any');
+      ? compact(m.getText(declFile).replace(/^[^(]*/, '')) // method signature -> its "(params): ret" part
+      : (m.type ? compact(m.type.getText(declFile)) : 'any');
     const d = ctorInfo.defaults.get(name) || { default: null, default_kind: null };
     params.push({
       name,
@@ -603,7 +628,7 @@ function extractInterface(ts, sf, target, location) {
   return {
     surface: target.surface,
     language: 'typescript',
-    location: `${location}:${lineOf(sf, decl)}`,
+    location: `${path.join(path.dirname(location), path.relative(path.dirname(sf.fileName), declFile.fileName))}:${lineOf(declFile, decl)}`,
     params,
     extra,
   };
@@ -669,17 +694,20 @@ function extractMethod(ts, sf, target, location) {
   for (const p of decl.parameters) {
     if (!p.type || !ts.isTypeReferenceNode(p.type) || !ts.isIdentifier(p.type.typeName)) continue;
     const ifaceName = p.type.typeName.text;
-    const iface = findAll(ts, sf, (n) => ts.isInterfaceDeclaration(n) && n.name.text === ifaceName)[0];
-    if (!iface) continue;
+    const found = findInterface(ts, sf, ifaceName);
+    if (!found) continue;
+    const { decl: iface, sf: ifaceFile } = found;
     const optName = p.name.getText(sf);
     const optIsOptional = !!p.questionToken || !!p.initializer;
     const defaults = collectDefaultsFrom(ts, decl, sf, p, findEnclosingClass(ts, decl)).defaults;
-    for (const m of membersWithInherited(ts, sf, iface)) {
+    for (const m of membersWithInherited(ts, ifaceFile, iface)) {
       if (!ts.isPropertySignature(m) && !ts.isMethodSignature(m)) continue;
-      const name = m.name.getText(sf);
+      const name = m.name.getText(ifaceFile);
+      // One parameter, given in either place: `start(prompt, signal)` or `start(prompt, { signal })`.
+      if ([...params, ...flattened].some((known) => known.name === name)) continue;
       const typeText = ts.isMethodSignature(m)
-        ? compact(m.getText(sf).replace(/^[^(]*/, ''))
-        : (m.type ? compact(m.type.getText(sf)) : 'any');
+        ? compact(m.getText(ifaceFile).replace(/^[^(]*/, ''))
+        : (m.type ? compact(m.type.getText(ifaceFile)) : 'any');
       const d = defaults.get(name) || { default: null, default_kind: null };
       flattened.push({
         name,

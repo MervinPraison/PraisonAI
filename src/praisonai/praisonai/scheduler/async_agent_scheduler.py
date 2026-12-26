@@ -501,7 +501,7 @@ class AsyncAgentScheduler(_BaseAgentScheduler):
                 attempts_made = attempt + 1
                 if attempt < max_retries - 1 and not self._rerun_is_replay_safe(e, turns):
                     logger.error(
-                        "Not retrying: the agent was stopped, or a tool that is not "
+                        "Not retrying: the agent was stopped, or a tool or handler that is not "
                         "marked restart_safe=True may already have run"
                     )
                     break
@@ -516,7 +516,7 @@ class AsyncAgentScheduler(_BaseAgentScheduler):
                 attempts_made = attempt + 1
                 if attempt < max_retries - 1 and not self._rerun_is_replay_safe(e, turns):
                     logger.error(
-                        "Not retrying: the agent was stopped, or a tool that is not "
+                        "Not retrying: the agent was stopped, or a tool or handler that is not "
                         "marked restart_safe=True may already have run"
                     )
                     break

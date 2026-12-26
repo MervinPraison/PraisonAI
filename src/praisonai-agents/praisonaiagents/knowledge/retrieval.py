@@ -7,11 +7,11 @@ NO heavy imports - only stdlib and typing.
 Implementations are provided by the wrapper layer.
 """
 
-import threading
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Protocol, runtime_checkable
+from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
 from enum import Enum
 from praisonaiagents._logging import get_logger
+from ._factory_registry import SingletonFactoryRegistry
 
 logger = get_logger(__name__)
 
@@ -94,58 +94,17 @@ class RetrieverProtocol(Protocol):
         """Async version of retrieve."""
         ...
 
-class RetrieverRegistry:
+class RetrieverRegistry(SingletonFactoryRegistry[RetrieverProtocol]):
     """
     Registry for retrieval strategies.
     """
     
-    _instance: Optional["RetrieverRegistry"] = None
-    _lock = threading.Lock()
-    
-    def __new__(cls) -> "RetrieverRegistry":
-        if cls._instance is None:
-            with cls._lock:
-                # Double-checked locking for multi-agent safety
-                if cls._instance is None:
-                    instance = super().__new__(cls)
-                    instance._retrievers: Dict[str, Callable[..., RetrieverProtocol]] = {}
-                    cls._instance = instance
-        return cls._instance
-    
-    def register(
-        self, 
-        name: str, 
-        factory: Callable[..., RetrieverProtocol]
-    ) -> None:
-        """Register a retriever factory. Thread-safe."""
-        with self._lock:
-            self._retrievers[name] = factory
-    
-    def get(
-        self, 
-        name: str, 
-        **kwargs
-    ) -> Optional[RetrieverProtocol]:
-        """Get a retriever by name. Thread-safe."""
-        with self._lock:
-            factory = self._retrievers.get(name)
-        if factory is None:
-            return None
-        try:
-            return factory(**kwargs)
-        except Exception as e:
-            logger.warning(f"Failed to initialize retriever '{name}': {e}")
-            return None
+    _kind = "retriever"
+    _logger = logger
     
     def list_retrievers(self) -> List[str]:
         """List all registered retriever names. Thread-safe."""
-        with self._lock:
-            return list(self._retrievers.keys())
-    
-    def clear(self) -> None:
-        """Clear all registered retrievers. Thread-safe."""
-        with self._lock:
-            self._retrievers.clear()
+        return self._names()
 
 def get_retriever_registry() -> RetrieverRegistry:
     """Get the global retriever registry instance."""

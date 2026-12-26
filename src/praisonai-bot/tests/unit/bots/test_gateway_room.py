@@ -519,6 +519,34 @@ def test_route_tool_policy_scopes_member_tools():
     assert room._allowed_tools is None
 
 
+@pytest.mark.parametrize("bare", [False, True])
+@pytest.mark.parametrize("limited", [False, True])
+def test_route_tool_policy_covers_a_members_mcp_server(bare, limited):
+    from praisonaiagents.gateway.protocols import ToolPolicy
+    from praisonaiagents.mcp.mcp import MCP
+
+    from praisonai_bot.bots._session import BotSessionManager
+
+    def safe():
+        pass
+
+    def shell():
+        pass
+
+    server = MCP.__new__(MCP)
+    server._tools = [safe, shell]
+    if limited:  # a member may hold a limited view itself
+        server = server.limited_to(lambda tool: True)
+    room, agents = _room(max_rounds=1)
+    agents["researcher"].tools = original = server if bare else [server]
+    mgr = BotSessionManager(platform="test")
+    asyncio.run(mgr.chat(room, "u1", "go", tool_policy=ToolPolicy(deny_tools=["shell"])))
+    (seen,) = agents["researcher"].seen["tools"]
+    assert list(seen) == [safe]
+    assert agents["researcher"].tools is original
+    assert room._allowed_tools is None
+
+
 def test_room_forwards_attachments_and_stops_on_cancel():
     room, agents = _room(max_rounds=1)
     room.chat("look", attachments=["/tmp/a.png"])

@@ -248,10 +248,13 @@ class TestA2AJsonRpc:
             "messages": [{"createSurface": {"surfaceId": "main", "catalogId": "basic"}}],
             "a2ui_part": {"messages": [{"createSurface": {"surfaceId": "main", "catalogId": "basic"}}]},
         }
-        a2a.agent.chat = MagicMock(return_value="Surface ready.")
-        a2a.agent.chat_history = [
-            {"role": "tool", "content": json.dumps(a2ui_payload)},
-        ]
+        a2a.agent.chat_history = []
+
+        def chat(prompt):
+            a2a.agent.chat_history.append({"role": "tool", "content": json.dumps(a2ui_payload)})
+            return "Surface ready."
+
+        a2a.agent.chat = MagicMock(side_effect=chat)
 
         client = TestClient(app)
         response = client.post("/a2a", json={

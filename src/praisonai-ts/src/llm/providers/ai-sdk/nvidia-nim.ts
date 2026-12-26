@@ -45,7 +45,7 @@ export async function createNvidiaNimProvider(
   let apiKey = options.apiKey || getEnv('NVIDIA_NIM_API_KEY') || getEnv('NVIDIA_API_KEY');
   if (!apiKey) {
     if (baseURL.includes('integrate.api.nvidia.com')) {
-      const { AISDKError } = await import('./types');
+      const { AISDKError } = await import('./error');
       throw new AISDKError(
         'NVIDIA_API_KEY is not set. Get one at build.nvidia.com, or pass baseURL for a local NIM.',
         'AUTHENTICATION',
@@ -59,6 +59,7 @@ export async function createNvidiaNimProvider(
     name: 'nvidia-nim',
     baseURL,
     apiKey,
+    includeUsage: true,
     ...(options.headers ? { headers: options.headers } : {}),
     ...(options.fetch ? { fetch: options.fetch } : {}),
   });

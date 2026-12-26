@@ -36,11 +36,11 @@ from ..tools.call_executor import (
 )
 from ..tools.schema import build_tool_definition
 from ._helpers import (
-    _captured_tool_turns, inject_steering, notify_tool_call, split_at_tool_limit,
-    tool_parse_error_message, usage_detail, usage_value,
+    _captured_tool_turns, chat_tool_choice, inject_steering, notify_tool_call, release_tool_choice,
+    responses_tool_choice, split_at_tool_limit, tool_parse_error_message, usage_detail, usage_value,
 )
 from .error_classifier import is_hook_failure
-from .openai_client import _field, parse_tool_arguments, response_failed
+from .openai_client import _drop_private_keys, _field, parse_tool_arguments, response_failed
 from ._model_middleware import around_completion, around_responses, around_responses_build
 
 logger = get_logger(__name__)
@@ -161,6 +161,19 @@ def _replay_stream_result(span: Dict[str, Any], result: Any) -> None:
     except Exception:
         logger.debug("Replay tracing could not read a stream result", exc_info=True)
     _replay_llm_end(span)
+
+
+def _answered(response: Any, params: Dict[str, Any]) -> Any:
+    """``response``, unless LiteLLM gave up on the request: with ``drop_params`` it repeats
+    one refused with status 422 once, and then returns None instead of raising."""
+    if response is None:
+        import httpx
+        import litellm
+        raise litellm.UnprocessableEntityError(
+            f"The provider refused the {'stream' if params.get('stream') else 'request'} with status 422. "
+            "LiteLLM does not pass on its message.", model=params.get("model"), llm_provider=None,
+            response=httpx.Response(422, request=httpx.Request("POST", "http://litellm")))
+    return response
 
 
 class _ReplayStream:
@@ -1098,13 +1111,18 @@ Respond with ONLY a valid JSON tool call in this format:
         self._failover_manager = failover_manager
         self._current_profile = None  # Track current auth profile for failover
         if self._failover_manager:
-            self._current_profile = self._failover_manager.get_next_profile()
+            # What a profile without its own model, address or key uses.
+            self._shared_route = {"model": self._resolve_openai_compatible_model(), "api_key": self.api_key,
+                                  "base_url": self.base_url, "api_base": self.base_url}
+            self._current_profile = self._next_profile()
             if self._current_profile:
                 # Apply the initial profile's values to the instance attributes
                 # (backward compatible with the documented llm.api_key/model
                 # surface). Later failover rotations are per-call only and do
                 # not mutate these attributes (issue #3613 gap 2).
                 profile = self._current_profile
+                if profile.model and self._other_provider(self._shared_route["model"], profile.model):
+                    self.api_key = self.base_url = None
                 if profile.api_key:
                     self.api_key = profile.api_key
                 if profile.base_url:
@@ -1559,13 +1577,14 @@ Respond with ONLY a valid JSON tool call in this format:
         if error_kind in ("auth_permanent", "billing") and self._failover_manager and attempt <= max_retries:
             return FailoverDecision(action="rotate_profile", reason=error_kind, backoff_ms=0, is_retryable=True)
 
-        # The process is shutting down (e.g. Ctrl-C mid-call): every retry
-        # fails the same way and only delays exit.
-        from .error_classifier import is_shutdown_error, is_unverified_stream_error
-        shutting_down = is_shutdown_error(error) or is_unverified_stream_error(error)
+        # The process is shutting down (e.g. Ctrl-C mid-call) or the code is
+        # wrong (e.g. a TypeError): every retry fails the same way.
+        from .error_classifier import is_programming_error, is_shutdown_error, is_unverified_stream_error
+        retry_is_futile = (is_shutdown_error(error) or is_programming_error(error)
+                           or is_unverified_stream_error(error) or attempt_state.get("stream_refused"))
 
         # Non-retryable errors (includes billing errors)
-        if shutting_down or error_kind in ["auth_permanent", "model_not_found", "format_error", "billing"]:
+        if retry_is_futile or error_kind in ["auth_permanent", "model_not_found", "format_error", "billing"]:
             return FailoverDecision(
                 action="surface_error",
                 reason=error_kind,
@@ -1733,7 +1752,7 @@ Respond with ONLY a valid JSON tool call in this format:
         if not rotate:
             return profile, kwargs
         try:
-            rotated = manager.get_next_profile()
+            rotated = self._next_profile()
         except Exception:  # pragma: no cover - defensive
             return profile, kwargs
         if rotated and rotated != profile:
@@ -1741,24 +1760,92 @@ Respond with ONLY a valid JSON tool call in this format:
             kwargs = self._apply_profile_to_kwargs(rotated, kwargs)
         return profile, kwargs
 
-    def _apply_profile_to_kwargs(self, profile: "AuthProfile", kwargs: dict) -> dict:
+    @staticmethod
+    def _other_provider(model: Any, new_model: Any) -> bool:
+        """True when the two models name different providers; an unknown bare name counts as OpenAI-compatible."""
+        from .model_providers import resolve_provider, to_litellm_nvidia_nim
+        first, second = (resolve_provider(to_litellm_nvidia_nim(name) or str(name or "")) or "openai"
+                         for name in (model, new_model))
+        return first != second
+
+    def _serves_shared_model(self, profile: "AuthProfile") -> bool:
+        """False when ``profile`` is for another provider than the model it would be used with.
+
+        Only a profile with no model and no address (its own, shared or from the
+        environment) is judged: there the model alone decides where its key goes.
+        """
+        if profile.model or profile.base_url or self._shared_route["base_url"] or not profile.api_key:
+            return True
+        provider = str(profile.provider or "openai").lower()
+        import litellm
+        # "openai" is also what a profile gets that names no provider.
+        if provider == "openai" or provider not in litellm.provider_list:
+            return True
+        try:
+            serving = litellm.get_llm_provider(self._shared_route["model"])[1]
+        except Exception:
+            return True  # litellm does not know the model either
+        if serving == "openai" and (os.getenv("OPENAI_BASE_URL") or os.getenv("OPENAI_API_BASE")):
+            return True
+        return serving == provider
+
+    def _next_profile(self) -> Optional["AuthProfile"]:
+        """The manager's next profile that can serve this model, or None."""
+        profile = self._failover_manager.get_next_profile()
+        if profile is None or self._serves_shared_model(profile):
+            return profile
+        logger.warning(
+            "Failover profile %r is not used for %s: it is for %s and names no model; set model= or base_url= on it",
+            profile.name, self._shared_route["model"], profile.provider)
+        try:
+            # Not marked as failed: another agent with this manager may be able to use it.
+            return self._failover_manager.get_next_profile(usable=self._serves_shared_model)
+        except TypeError:  # a manager of the caller's own that cannot choose
+            return None
+
+    def _leave_profile(self, profile: "AuthProfile", kwargs: dict) -> None:
+        """Put the shared values back where ``kwargs`` holds what ``profile`` set for itself."""
+        from .model_providers import to_litellm_nvidia_nim
+        own_model = profile.model and kwargs.get("model") in (
+            profile.model, f"openai/{profile.model}", to_litellm_nvidia_nim(profile.model))
+        own_key = profile.api_key
+        if own_model:
+            if not own_key and str(kwargs["model"]).startswith("nvidia_nim/"):
+                # The key that _apply_nvidia_nim_credentials gave the request.
+                own_key = os.getenv("NVIDIA_NIM_API_KEY") or os.getenv("NVIDIA_API_KEY") or "not-used"
+            kwargs["model"] = self._shared_route["model"]
+        for key, own in (("base_url", profile.base_url), ("api_base", profile.base_url), ("api_key", own_key)):
+            if (own and kwargs.get(key) == own) or (own_model and key not in kwargs):
+                # None, not a missing key: this request goes to the default address.
+                kwargs[key] = self._shared_route[key]
+
+    def _apply_profile_to_kwargs(self, profile: "AuthProfile", kwargs: dict,
+                                 previous: Optional["AuthProfile"] = None) -> dict:
         """Return a new kwargs dict with profile overrides applied.
 
         Never mutates ``self``: the active profile is a per-call concern, so
         its credentials travel in the request kwargs only. Callers that pass
         an explicit per-call override (e.g. ``api_key=``) keep it; profile
-        values fill in the gaps.
+        values fill in the gaps. What ``previous`` (by default the initial
+        profile) set for itself does not pass on to ``profile``.
         """
+        from .model_providers import require_local_server_address, to_litellm_nvidia_nim
         kwargs = dict(kwargs)
+        previous = previous or self._current_profile
+        model_before = kwargs.get("model")
+        if previous and previous is not profile:
+            self._leave_profile(previous, kwargs)
         if profile.model:
             # Params were already built, so route nvidia/ ids to NIM here too.
-            from .model_providers import to_litellm_nvidia_nim
             new_model = to_litellm_nvidia_nim(profile.model) or profile.model
-            if self._crosses_nim_boundary(kwargs.get("model"), new_model):
-                # A key or endpoint carried over across the NIM boundary is the
+            if self._other_provider(kwargs.get("model"), new_model):
+                # A key or endpoint carried over to another provider is the
                 # wrong vendor's; the profile's own values are re-applied below.
+                # What the caller gave for the provider just left stays with it.
+                left = not self._other_provider(model_before, new_model)
                 for key in ("api_key", "base_url", "api_base"):
-                    kwargs.pop(key, None)
+                    if not left or kwargs.get(key) == self._shared_route[key]:
+                        kwargs.pop(key, None)
             kwargs["model"] = new_model
         if profile.api_key:
             kwargs["api_key"] = profile.api_key
@@ -1767,6 +1854,7 @@ Respond with ONLY a valid JSON tool call in this format:
             if "input" in kwargs:  # litellm.responses() routes on api_base
                 kwargs["api_base"] = profile.base_url
         self._apply_nvidia_nim_credentials(kwargs)
+        require_local_server_address(kwargs)
         return kwargs
 
     def _resolve_subscription_creds(self):
@@ -1887,6 +1975,7 @@ Respond with ONLY a valid JSON tool call in this format:
         # the provider already dedupes far less than a double tool action).
         side_effecting = bool(kwargs.get("tools"))
 
+        from .error_classifier import _refuses_to_stream
         # Use new typed failover decision instead of old classification
         decision = self.resolve_failover_decision(
             e,
@@ -1894,6 +1983,7 @@ Respond with ONLY a valid JSON tool call in this format:
                 "attempt": attempt + 1,
                 "max_retries": self._max_retries,
                 "side_effecting": side_effecting,
+                "stream_refused": _refuses_to_stream(e, kwargs),
             },
         )
 
@@ -1942,12 +2032,12 @@ Respond with ONLY a valid JSON tool call in this format:
                 self._failover_manager.mark_failure(
                     active_profile, error_str, is_rate_limit=is_rate_limit
                 )
-            next_profile = self._failover_manager.get_next_profile()
+            next_profile = self._next_profile()
             if next_profile and next_profile != active_profile:
-                active_profile = next_profile
                 # Thread the active profile through the per-call kwargs so the
                 # shared instance state is never mutated (issue #3613 gap 2).
-                kwargs = self._apply_profile_to_kwargs(next_profile, kwargs)
+                kwargs = self._apply_profile_to_kwargs(next_profile, kwargs, active_profile)
+                active_profile = next_profile
                 logger.info(f"Failover: switched to profile '{next_profile.name}'")
             else:
                 # No alternate profile available - retrying would just hit the
@@ -1959,12 +2049,12 @@ Respond with ONLY a valid JSON tool call in this format:
             self._failover_manager.mark_failure(
                 active_profile, error_str, is_rate_limit=is_rate_limit
             )
-            next_profile = self._failover_manager.get_next_profile()
+            next_profile = self._next_profile()
             if next_profile and next_profile != active_profile:
-                active_profile = next_profile
                 # Thread the active profile through the per-call kwargs so the
                 # shared instance state is never mutated (issue #3613 gap 2).
-                kwargs = self._apply_profile_to_kwargs(next_profile, kwargs)
+                kwargs = self._apply_profile_to_kwargs(next_profile, kwargs, active_profile)
+                active_profile = next_profile
                 # Enable retry for profile switch even if originally non-retryable
                 can_retry = True
                 retry_delay = 0.0
@@ -2045,7 +2135,7 @@ Respond with ONLY a valid JSON tool call in this format:
         """Send one provider request that ends with the turn, reads of a stream included."""
         token = self._bound_cancel_token()
         if token is None:
-            return func(*args, **params)
+            return _answered(func(*args, **params), params)
         from ..utils.turn_limit import LimitedStream, request_timeout, time_left
         # An abandoned worker must not outlive the turn, nor let the SDK retry after it:
         # its quick retries are made here instead. litellm.responses() has none.
@@ -2055,7 +2145,7 @@ Respond with ONLY a valid JSON tool call in this format:
         retries = self._take_retries(params)
         for attempt in range(retries + 1):
             try:
-                result = self._in_turn(func, *args, **params)
+                result = _answered(self._in_turn(func, *args, **params), params)
                 break
             except Exception as error:
                 delay = _sdk_retry_delay(error, attempt) if attempt < retries else None
@@ -2068,15 +2158,18 @@ Respond with ONLY a valid JSON tool call in this format:
         """Async twin of :meth:`_send_in_turn`; cancelling closes the connection."""
         token = self._bound_cancel_token()
         if token is None:
-            return await func(*args, **params)
+            return _answered(await func(*args, **params), params)
         from ..utils.turn_limit import aopen
+
+        async def send():
+            return _answered(await func(*args, **params), params)
+
         late = self._count_late_reply if getattr(token, "counts_cut_request", False) is True else None
         # A request that may outlive the turn is not sent again by the SDK then, but here.
         retries = self._take_retries(params) if late else 0
         for attempt in range(retries + 1):
             try:
-                return await aopen(self._check_bound_request_cancelled, func(*args, **params),
-                                   params.get("stream"), late)
+                return await aopen(self._check_bound_request_cancelled, send(), params.get("stream"), late)
             except Exception as error:
                 delay = _sdk_retry_delay(error, attempt) if attempt < retries else None
                 if delay is None:
@@ -2473,7 +2566,7 @@ Respond with ONLY a valid JSON tool call in this format:
                     fb = _unverified_stream_fallback_params(e, logger, completion_params.get("model", self.model), self, completion_params) if completion_params.get("stream") else None
                     if fb is not None:
                         from .openai_client import _completion_to_stream_chunk
-                        response = iter([_completion_to_stream_chunk(self._call_with_retry(litellm.completion, **fb))])
+                        response = iter([_completion_to_stream_chunk(self._call_with_retry(complete, **fb))])
                         break
                     if not self._shrink_on_context_overflow(e, completion_params, step):
                         raise
@@ -2492,11 +2585,15 @@ Respond with ONLY a valid JSON tool call in this format:
         return response
 
     def _completion_with_stream_usage(self, complete, /, **params):
-        """Request usage for the model selected for this attempt, after failover."""
+        """Request usage for the model selected for this attempt, after failover.
+
+        The engine's marks leave the messages here, not in ``_build_completion_params``:
+        the overflow recovery shrinks the caller's own list, and marks what it cut.
+        """
         if (params.get("stream") and "stream_options" not in params
                 and self._stream_usage_supported(params.get("model", self.model), params.get("custom_llm_provider"))):
             params["stream_options"] = {"include_usage": True}
-        return complete(**params)
+        return complete(**_drop_private_keys(params))
 
     def _stream_usage_supported(self, model: str, provider: Optional[str]) -> bool:
         """Whether LiteLLM sends ``stream_options`` for this model and provider."""
@@ -2564,7 +2661,7 @@ Respond with ONLY a valid JSON tool call in this format:
                     fb = _unverified_stream_fallback_params(e, logger, completion_params.get("model", self.model), self, completion_params) if completion_params.get("stream") else None
                     if fb is not None:
                         from .openai_client import _async_single_chunk
-                        response = _async_single_chunk(await self._call_with_retry_async(litellm.acompletion, **fb))
+                        response = _async_single_chunk(await self._call_with_retry_async(complete, **fb))
                         break
                     if not self._shrink_on_context_overflow(e, completion_params, step):
                         raise
@@ -2988,12 +3085,17 @@ Respond with ONLY a valid JSON tool call in this format:
         Shared by both the sync and async tool loops so a `force_tool_usage`
         setting an agent accepted is honoured identically whether it calls or
         awaits. Returns the user-message content string (containing the tool
-        names) when the model ignored the tools, else None.
+        names) when the model ignored the tools, else None. Whatever the
+        setting, a first Ollama reply with neither text nor a tool call gets
+        OLLAMA_TOOL_USAGE_PROMPT; a call without text is a normal reply.
         """
-        if not self._should_force_tool_usage(response_text, tool_calls, formatted_tools, iteration_count):
-            return None
-        tool_names = self._get_tool_names_for_prompt(formatted_tools)
-        return self.FORCE_TOOL_USAGE_PROMPT.format(tool_names=tool_names)
+        if self._should_force_tool_usage(response_text, tool_calls, formatted_tools, iteration_count):
+            tool_names = self._get_tool_names_for_prompt(formatted_tools)
+            return self.FORCE_TOOL_USAGE_PROMPT.format(tool_names=tool_names)
+        if (formatted_tools and not tool_calls and iteration_count == 0
+                and not (response_text or "").strip() and self._is_ollama_provider()):
+            return self.OLLAMA_TOOL_USAGE_PROMPT
+        return None
 
     def _tool_repair_message(self, tool_calls: Optional[List], formatted_tools: Optional[List]) -> Optional[str]:
         """Return a repair nudge for malformed tool calls, or None.
@@ -3185,6 +3287,13 @@ Respond with ONLY a valid JSON tool call in this format:
         # Find the target function
         target_function = None
         for tool in available_tools:
+            if isinstance(tool, dict):  # definitions that a hook rewrote
+                definition = tool.get("function") or {}
+                accepted = (definition.get("parameters") or {}).get("properties")
+                extras = (definition.get("parameters") or {}).get("additionalProperties", False)
+                if definition.get("name") == function_name and accepted and extras is False:
+                    return {name: value for name, value in arguments.items() if name in accepted}
+                continue
             tool_name = getattr(tool, '__name__', str(tool))
             if tool_name == function_name:
                 target_function = tool
@@ -3345,7 +3454,7 @@ Respond with ONLY a valid JSON tool call in this format:
                 message = {
                     "role": "tool",
                     "tool_call_id": tool_call_id,
-                    "content": f"[deferred:{function_name}] {value}",
+                    "content": deferred.late_message(function_name, value),
                 }
                 if history_append is not None:
                     history_append(message)
@@ -3773,8 +3882,13 @@ Respond with ONLY a valid JSON tool call in this format:
             for tool in tools
         ]
         
-        from ..tools.schema import _has_dynamic_tool_schema
+        from ..tools.registry import get_registry
+        from ..tools.schema import _has_dynamic_tool_schema, _is_tool_available
 
+        # Asked on every request, before the cache: a tool may become available later.
+        tools = [tool for tool in tools if _is_tool_available(tool, get_registry().get)]
+        if not tools:
+            return None
         tools_key = None if _has_dynamic_tool_schema(tools) else self._get_tools_cache_key(tools)
         if tools_key is not None and tools_key in self._formatted_tools_cache:
             # LRU: re-insert so the entry becomes most-recently-used.
@@ -4329,6 +4443,7 @@ Respond with ONLY a valid JSON tool call in this format:
 
                         # ── Handle tool calls ───────────────────────────────
                         if tool_calls and execute_tool_fn:
+                            self._release_tool_choice(kwargs)
                             # G2: Second cancel check immediately before dispatching
                             # tools so a /stop mid-iteration skips running them.
                             if _is_cancelled():
@@ -4994,15 +5109,6 @@ Respond with ONLY a valid JSON tool call in this format:
                         iteration_count += 1
                         continue
                     
-                    # For Ollama, if response is empty but we have tools, prompt for tool usage
-                    if self._is_ollama_provider() and (not response_text or response_text.strip() == "") and formatted_tools and iteration_count == 0:
-                        messages.append({
-                            "role": "user",
-                            "content": self.OLLAMA_TOOL_USAGE_PROMPT
-                        })
-                        iteration_count += 1
-                        continue
-                    
                     # Tool call repair logic: validate and repair malformed tool calls
                     _repair = self._tool_repair_message(tool_calls, formatted_tools)
                     if _repair is not None:
@@ -5030,6 +5136,7 @@ Respond with ONLY a valid JSON tool call in this format:
 
                     # Handle tool calls - Sequential tool calling logic
                     if tool_calls and execute_tool_fn:
+                        self._release_tool_choice(kwargs)
                         # G2: Second cancel check immediately before dispatching
                         # tools so a /stop mid-iteration skips running them.
                         if _is_cancelled():
@@ -5649,7 +5756,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             # If we've exhausted reflection attempts
             if verbose and not interaction_displayed:
                 _get_display_functions()['display_interaction'](prompt, response_text, markdown=markdown,
-                                 generation_time=time.time() - start_time, console=self.console)
+                                 generation_time=time.time() - start_time, console=self.console,
+                                 task_name=task_name, task_description=task_description, task_id=task_id)
                 interaction_displayed = True
             return _prepare_return_value(response_text)
 
@@ -5896,6 +6004,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                     # After streaming completes, handle tool calls if present
                     if tool_calls and execute_tool_fn:
+                        self._release_tool_choice(kwargs)
                         # Guardrail: Check tool call limit to prevent infinite loops
                         if max_tool_calls_per_turn <= 0:
                             logger.warning(f"Tool call limit reached ({max_tool_calls_per_turn}). Stopping to prevent infinite loop.")
@@ -6410,6 +6519,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             stall_reason = "repeated tool call"
                             break
                         last_tool_call_fingerprint = fingerprint
+                        self._release_tool_choice(kwargs)
 
                         # Any prose the model emitted alongside the calls is
                         # still part of the answer -- yield it before the cap
@@ -6858,6 +6968,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                     # ── Handle tool calls ────────────────────────────
                     if tool_calls and execute_tool_fn:
+                        self._release_tool_choice(kwargs)
                         # G2: Second cancel check immediately before dispatching
                         # tools so a /stop mid-iteration skips running them.
                         if _is_cancelled():
@@ -7141,17 +7252,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         continue
                     self._current_repair_count = 0
 
-                # For Ollama, if response is empty but we have tools, prompt for tool usage
-                if self._is_ollama_provider() and (not response_text or response_text.strip() == "") and formatted_tools and iteration_count == 0:
-                    messages.append({
-                        "role": "user",
-                        "content": self.OLLAMA_TOOL_USAGE_PROMPT
-                    })
-                    iteration_count += 1
-                    continue
-                
                 # Now handle tools if we have them (either from streaming or non-streaming)
                 if tools and execute_tool_fn and tool_calls:
+                    self._release_tool_choice(kwargs)
                     # G2: Second cancel check immediately before dispatching
                     # tools so a /stop mid-iteration skips running them.
                     if _is_cancelled():
@@ -8050,10 +8153,24 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             if creds and getattr(creds, "base_url", None):
                 effective_base_url = creds.base_url
         if not effective_base_url:
-            return model
+            # LiteLLM's OpenAI client reads the address from the environment itself, also
+            # an Ollama one. Only a name that LiteLLM cannot place needs the prefix to get there.
+            from .openai_client import _env_base_url
+            if not _env_base_url() or self._litellm_knows(model):
+                return model
+            return f"openai/{model}" if self._detect_provider() in ("openai", "ollama") else model
         if self._detect_provider() != "openai":
             return model
         return f"openai/{model}"
+
+    @staticmethod
+    def _litellm_knows(model: str) -> bool:
+        import litellm
+        try:
+            litellm.get_llm_provider(model)
+        except litellm.BadRequestError:
+            return False
+        return True
 
     @staticmethod
     def _crosses_nim_boundary(old_model: Any, new_model: Any) -> bool:
@@ -8175,7 +8292,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
         # A per-call or failover-profile model override bypasses
         # _resolve_openai_compatible_model, so route nvidia/ ids here too.
-        from .model_providers import to_litellm_nvidia_nim
+        from .model_providers import require_local_server_address, to_litellm_nvidia_nim
         nim_model = to_litellm_nvidia_nim(params.get("model"))
         if nim_model:
             params["model"] = nim_model
@@ -8186,6 +8303,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 if key not in override_params:
                     params.pop(key, None)
         self._apply_nvidia_nim_credentials(params)
+        require_local_server_address(params)
 
         # Resolve temperature from the instance when the caller did not specify
         # one. Public entry points now default temperature to None so a value
@@ -8399,6 +8517,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 
                 logger.debug(f"Claude memory tool enabled with beta header: {beta_header}")
 
+        from ..tools.schema import _settle_tool_choice
+        _settle_tool_choice(params)
+
         # Map hosted MCP tools to Anthropic mcp_servers + mcp_toolset + beta header
         model_lower = str(params.get("model") or self.model or "").lower()
         if params.get("tools") and ("claude" in model_lower or "anthropic/" in model_lower):
@@ -8422,6 +8543,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 extra_headers["anthropic-beta"] = ",".join(betas)
                 params["extra_headers"] = extra_headers
 
+        if not params.get("tools"):
+            params.pop("tool_choice", None)  # providers reject it without tools
+        elif "tool_choice" in params:
+            params["tool_choice"] = chat_tool_choice(params["tool_choice"])
         self._guard_format_with_tools(params)
         return params
 
@@ -8439,7 +8564,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
     def _responses_target_url(self, params: Dict[str, Any]) -> Optional[str]:
         """Base URL a Responses call with ``params`` is sent to; None is OpenAI's own."""
-        return (params.get("api_base") or params.get("base_url") or getattr(self, "base_url", None)
+        return (params.get("api_base") or params.get("base_url", getattr(self, "base_url", None))
                 or os.getenv("OPENAI_BASE_URL") or os.getenv("OPENAI_API_BASE"))
 
     @staticmethod
@@ -8485,18 +8610,19 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             current = current.__cause__ or current.__context__
         return status in (404, 405)
 
+    def _release_tool_choice(self, kwargs: Dict[str, Any]) -> None:
+        release_tool_choice(kwargs, (getattr(self, "extra_settings", None) or {}).get("tool_choice"))
+
     @staticmethod
     def _rename_responses_options(params: Dict[str, Any]) -> None:
         """Give the options a caller spelled the Responses way their Chat Completions names."""
-        limit, text, choice = params.pop("max_output_tokens", None), params.pop("text", None), params.get("tool_choice")
+        limit, text = params.pop("max_output_tokens", None), params.pop("text", None)
         if limit is not None:
             params["max_tokens"] = limit
         if isinstance(text, dict) and text.get("format"):
             spec = dict(text["format"])
             kind = spec.pop("type", None)
             params["response_format"] = {"type": kind, kind: spec} if kind == "json_schema" else {"type": kind}
-        if isinstance(choice, dict) and choice.get("type") == "function" and "function" not in choice:
-            params["tool_choice"] = {"type": "function", "function": {"name": choice.get("name")}}
 
     def _raise_if_responses_missing(self, error: Exception, params: Dict[str, Any]) -> None:
         """Remember a server without /responses and send the caller to Chat Completions."""
@@ -8673,7 +8799,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     responses_tools.append(tool)
             params["tools"] = responses_tools
             if "tool_choice" not in kwargs:
-                params["tool_choice"] = "auto"
+                params["tool_choice"] = extra_settings.get("tool_choice") or "auto"
 
         # ── Scalar params ───────────────────────────────────────────────
         if temperature is None:
@@ -8762,6 +8888,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # final base_url (after per-call overrides); an explicit api_base wins.
         if params.get("base_url") and kwargs.get("api_base") is None:
             params["api_base"] = params["base_url"]
+        from .model_providers import require_local_server_address
+        require_local_server_address(params)
 
         # ── Reasoning effort ────────────────────────────────────────────
         # Translate the unified level (Issue #4452) like
@@ -8783,6 +8911,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                           'frequency_penalty', 'logit_bias'):
                 params.pop(param, None)
 
+        if "tool_choice" in params:
+            params["tool_choice"] = responses_tool_choice(params["tool_choice"])
+        from ..tools.schema import _settle_tool_choice
+        _settle_tool_choice(params)
         return params
 
     def _prepare_responses_continuation(self, params: Dict[str, Any]) -> Any:
@@ -8795,10 +8927,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         scope = (self.current_agent_id, get_context_emitter()._session_id)
         return self._responses_continuation.prepare(params, scope)
 
+    def _as_responses_input(self, message: Dict[str, Any]) -> List[Any]:
+        """``message`` as Responses input items. Nothing is sent, so the address does not matter."""
+        return self._build_responses_params([message], api_base="unused")["input"]
+
     def _remember_responses_continuation(self, request, response, text, calls) -> None:
         if request is not None:
             message = {"role": "assistant", "content": text, "tool_calls": calls}
-            output = self._build_responses_params([message])["input"]
+            output = self._as_responses_input(message)
             request.complete(response, output)
 
     @around_responses
@@ -8851,7 +8987,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 response = request.call(litellm.responses, before_fallback=self._acquire_responses_request_limits)
                 text, calls, _reasoning = self._extract_from_responses_output(response)
                 message = {"role": "assistant", "content": text, "tool_calls": calls}
-                output = self._build_responses_params([message])["input"]
+                output = self._as_responses_input(message)
                 request.complete(response, output)
                 return response
             except Exception as exc:
@@ -8897,7 +9033,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 )
                 text, calls, _reasoning = self._extract_from_responses_output(response)
                 message = {"role": "assistant", "content": text, "tool_calls": calls}
-                output = self._build_responses_params([message])["input"]
+                output = self._as_responses_input(message)
                 request.complete(response, output)
                 return response
             except Exception as exc:

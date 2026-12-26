@@ -7,7 +7,6 @@ import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
 import { connectionOf } from '../llm/openaiClientOptions';
 import { providerFor, type ConnectionOptions } from '../llm/provider-for';
 import { setHidden } from '../utils/hidden';
-import { Session } from '../session';
 import { KnowledgeBase, type SearchResult } from '../knowledge/rag';
 
 export interface ContextAgentConfig extends ConnectionOptions {

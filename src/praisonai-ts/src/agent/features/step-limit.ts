@@ -5,7 +5,6 @@
  */
 import type { StopReason } from '../simple';
 import { stopReasonFor } from '../finish-reason';
-import { Logger } from '../../utils/logger';
 import { stableStringify } from './autonomy';
 import { isReadTool } from './tool-round';
 
@@ -85,7 +84,7 @@ export class RepeatGuard {
 }
 
 /** What to ask in place of another tool round, or `undefined` while tools may be used. */
-export function wrapUpMessage(round: number, maxRounds: number, repeats: RepeatGuard): { role: 'user'; content: string } | undefined {
+export function wrapUpMessage(round: number, maxRounds: number, repeats: Pick<RepeatGuard, 'stopped'>): { role: 'user'; content: string } | undefined {
   if (repeats.stopped) return { role: 'user', content: REPEATING };
   return round <= maxRounds ? undefined : { role: 'user', content: STEPS_USED_UP };
 }
@@ -100,30 +99,21 @@ export function roundToolChoice<T extends ToolChoice | undefined>(choice: T, rou
 }
 
 /**
- * The answer of a run that was ended early: the last text the model wrote. A
- * final answer that was itself cut off says so, rather than `max_steps`.
+ * The answer of a run that was ended early: the last text the model wrote, '' when
+ * there is none. A final answer that was itself cut off says so, rather than `max_steps`.
  */
 export function answerAtLimit(
-  agent: string,
-  maxRounds: number,
-  answer: string,
-  finishReason: string | undefined,
+  answer: { text: string; finishReason?: string },
   messages: ReadonlyArray<{ role: string; content?: unknown }>,
-  turn: { stopReason: StopReason | null },
-): string {
-  turn.stopReason = 'max_steps';
-  void Logger.warn(`Agent ${agent} may not call more tools in this run (maxIterations ${maxRounds}); it answers with what it has.`);
-  if (answer.trim()) {
-    const reason = stopReasonFor(finishReason, answer);
-    if (reason !== 'completed') turn.stopReason = reason;
-    return answer;
+): { text: string; stopReason: StopReason } {
+  const stopReason = 'max_steps';
+  if (answer.text.trim()) {
+    const reason = stopReasonFor(answer.finishReason, answer.text);
+    return { text: answer.text, stopReason: reason === 'completed' ? stopReason : reason };
   }
   for (let i = messages.length - 1; i >= 0 && messages[i].role !== 'user'; i--) {
     const { role, content } = messages[i];
-    if (role === 'assistant' && typeof content === 'string' && content.trim()) return content;
+    if (role === 'assistant' && typeof content === 'string' && content.trim()) return { text: content, stopReason };
   }
-  throw new Error(
-    `Agent ${agent}: reached maximum tool-call iterations (${maxRounds}) without a final answer. ` +
-    'Increase maxIterations in the agent config if the task legitimately needs more tool round-trips.'
-  );
+  return { text: '', stopReason };
 }

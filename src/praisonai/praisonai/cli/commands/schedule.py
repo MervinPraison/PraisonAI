@@ -51,7 +51,7 @@ def schedule_add_cmd(
     failure_deliver: str = typer.Option("", "--failure-deliver", help="Separate target for failure/recovery/hold notices (same grammar as --deliver); 'none' suppresses them. Default: same as --deliver"),
     channel: str = typer.Option("", "--channel", help="[Legacy] Delivery platform: telegram, discord, slack, whatsapp"),
     channel_id: str = typer.Option("", "--channel-id", help="[Legacy] Target chat/channel ID on the platform"),
-    session_id: str = typer.Option("", "--session-id", help="Session ID to preserve conversation context"),
+    session_id: str = typer.Option("", "--session-id", help="Session ID for the delivered result. Needs a delivery target; the job itself runs in an isolated context"),
     continuable: bool = typer.Option(True, "--continuable/--no-continuable", help="Seed a resumable session on delivery so a reply resumes the job with context (default); --no-continuable for fire-and-forget notices"),
     pre_run: str = typer.Option("", "--pre-run", help="Cheap pre-run gate command: exit 0 + output => run (output seeds the prompt); non-zero => skip (no model tokens, no delivery)"),
     condition: str = typer.Option("", "--condition", help="Natural-language / expression alias for the pre-run gate"),
@@ -530,6 +530,9 @@ def schedule_pause(
         output.print_success(f"Schedule '{job.name}' paused.")
     except typer.Exit:
         raise
+    except OSError as e:
+        output.print_error(f"Could not save the change: {e}")
+        raise typer.Exit(1)
     except ImportError as e:
         output.print_error(f"Schedule tools not available: {e}")
         raise typer.Exit(4)
@@ -554,6 +557,9 @@ def schedule_resume(
         output.print_success(f"Schedule '{job.name}' resumed.")
     except typer.Exit:
         raise
+    except OSError as e:
+        output.print_error(f"Could not save the change: {e}")
+        raise typer.Exit(1)
     except ImportError as e:
         output.print_error(f"Schedule tools not available: {e}")
         raise typer.Exit(4)
@@ -595,6 +601,9 @@ def schedule_update(
         output.print_success(f"Schedule '{job.name}' updated ({', '.join(changed)}).")
     except typer.Exit:
         raise
+    except OSError as e:
+        output.print_error(f"Could not save the change: {e}")
+        raise typer.Exit(1)
     except ImportError as e:
         output.print_error(f"Schedule tools not available: {e}")
         raise typer.Exit(4)
@@ -624,6 +633,9 @@ def schedule_remove(
             raise typer.Exit(1)
     except typer.Exit:
         raise
+    except OSError as e:
+        output.print_error(f"Could not save the change: {e}")
+        raise typer.Exit(1)
     except ImportError as e:
         output.print_error(f"Schedule tools not available: {e}")
         raise typer.Exit(4)
@@ -680,7 +692,12 @@ def schedule_delete(
     if store_job is not None:
         # Remove the exact resolved record by id so a duplicate name cannot
         # cause a different job to be deleted.
-        if store.remove(store_job.id):
+        try:
+            removed = store.remove(store_job.id)
+        except OSError as e:
+            output.print_error(f"Could not save the change: {e}")
+            raise typer.Exit(1)
+        if removed:
             output.print_success(f"Schedule '{store_job.name}' removed.")
         else:
             output.print_error(f"Schedule '{store_job.name}' not found.")

@@ -413,6 +413,73 @@ def test_a_delivery_and_the_background_drain_never_send_the_same_row():
     assert sorted(bot.sent) == sorted(("1", str(n)) for n in range(20))
 
 
+@pytest.mark.parametrize("text", ["report", "report " * 40], ids=["short", "split"])
+def test_a_send_cut_off_by_a_crash_says_it_may_be_a_duplicate(text):
+    async def cut_off(self, channel_id, text, thread_id=None):
+        raise asyncio.CancelledError
+
+    # The first gateway dies while the platform has the message.
+    bot = _Bot("whatsapp")
+    bot.platform_capabilities = SimpleNamespace(max_message_length=200, length_unit="codepoints")
+    bot.send_message = cut_off.__get__(bot)
+    gw = _gateway(whatsapp=bot)
+    payload = {"text": text, "idempotency_key": "k1"}
+    asyncio.run(gw._scheduled_outbox.enqueue("k1", "whatsapp:1", payload))
+    asyncio.run(gw._scheduled_outbox.enqueue("k2", "whatsapp:1", {**payload, "text": "new", "idempotency_key": "k2"}))
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(gw._drain_outbox(gw._scheduled_outbox, gw.delivery_router, lambda row: True))
+
+    bot = _Bot("whatsapp", fail_times=1)
+    bot.platform_capabilities = SimpleNamespace(max_message_length=200, length_unit="codepoints")
+    gw = _gateway(whatsapp=bot)
+    asyncio.run(gw._drain_scheduled_outbox())
+    asyncio.run(gw._drain_scheduled_outbox())
+
+    sent = [text for _, text in bot.sent]
+    assert sum("may be a duplicate" in part for part in sent) == (1 if text == "report" else 0)
+    assert "new" in sent
+    assert "".join(sent).count("report") == text.count("report")
+
+
+@pytest.mark.parametrize("message", ["429 too many requests", "Flood control exceeded. Retry in 600 seconds"])
+def test_long_flood_wait_is_kept_by_the_outbox(monkeypatch, message):
+    """The drain must not sleep ten minutes, and must not try again before they are over."""
+    from praisonai_bot.bots._outbound_resilience import OutboundResilienceMixin
+
+    clock, tries = [time.time()], []
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+
+    class _Flood(RuntimeError):
+        retry_after = 600
+
+    class _Flooded(OutboundResilienceMixin, _Bot):
+        async def send_message(self, channel_id, text, thread_id=None):
+            async def send():
+                tries.append(clock[0])
+                if len(tries) == 1:
+                    raise _Flood(message)
+                return SimpleNamespace(message_id="1")
+
+            return await self.deliver_outbound(send, channel_id=channel_id, reply_text=text)
+
+    gw = _gateway(whatsapp=_Flooded("whatsapp"))
+    started = clock[0]
+
+    async def scenario():
+        await gw._scheduled_outbox.enqueue("k", "whatsapp:1", {"text": "report", "idempotency_key": "k"})
+        await asyncio.wait_for(gw._drain_scheduled_outbox(), 5)
+        clock[0] += 300
+        await asyncio.wait_for(gw._drain_scheduled_outbox(), 5)
+        assert len(tries) == 1
+        clock[0] += 301
+
+    asyncio.run(scenario())
+    # The router's own limiter counts real time, so a later process sends it here.
+    asyncio.run(_gateway(whatsapp=gw._channel_bots["whatsapp"])._drain_scheduled_outbox())
+    assert [round(t - started) for t in tries] == [0, 601]
+    assert [row.status for row in _rows()] == ["sent"]
+
+
 def test_failed_send_is_logged_and_retried(live, caplog):
     bot = _Bot("whatsapp", fail_times=1)
     gw = live(_gateway(whatsapp=bot))

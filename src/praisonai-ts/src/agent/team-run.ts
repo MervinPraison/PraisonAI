@@ -6,6 +6,7 @@
 import type { Agent, AgentChatOptions, AgentEvent } from './simple';
 import type { Task } from './types';
 import type { TeamTaskStatus } from './team-options';
+import { answerOf } from './engine/task-output';
 import { linkAbortSignal } from '../utils/abort-link';
 
 /** The agent and task an event belongs to. */
@@ -33,8 +34,8 @@ export type TeamEvent =
   | (Exclude<AgentEvent, { type: 'finish' | 'error' }> & TeamEventSource)
   /** The answer so far was not accepted and is written again: drop the text of this task. */
   | ({ type: 'task_retry'; attempt: number; reason: string } & TeamEventSource)
-  /** The task has ended. `text` is its whole answer. */
-  | ({ type: 'task_finish'; status: TeamTaskStatus; text: string; error?: string } & TeamEventSource)
+  /** The task has ended. `text` is its whole answer, and `value` the checked one of a task with a schema. */
+  | ({ type: 'task_finish'; status: TeamTaskStatus; text: string; value?: any; error?: string } & TeamEventSource)
   /** The run has ended. `text` is the last answer. A task may still have failed: see `result`. */
   | { type: 'finish'; text: string; result: TeamResult }
   /** The run was ended by an error, or cancelled. `result` holds what was finished before that. */
@@ -51,13 +52,15 @@ export interface TeamTaskResult {
   status: TeamTaskStatus;
   /** The answer, or '' without one. */
   result: string;
+  /** The checked answer of a task with a schema. `task.valueIn(result)` gives it with its type. */
+  value?: any;
   /** Why the task failed. */
   error?: string;
   /** What went wrong without failing the task, such as an `outputFile` that could not be saved. */
   warnings?: string[];
 }
 
-/** How a run of a team ended, task by task. Plain data, so it can be sent as JSON. */
+/** How a run of a team ended, task by task. Plain data, so it can be sent as JSON (each `value` as far as its schema gives JSON). */
 export interface TeamResult {
   /** `completed` when no task failed and nothing ended the run early. */
   status: 'completed' | 'failed' | 'cancelled';
@@ -76,9 +79,11 @@ interface TaskState {
   name: string;
   status: TeamTaskStatus;
   result?: string;
+  value?: unknown;
   error?: string;
   ranOn?: string;
   task?: Task;
+  source?: Task;
 }
 
 /** State that belongs to one run. */
@@ -96,12 +101,13 @@ export interface TeamRun<Entry> {
 export const messageOf = (error: unknown): string => (error as Error | undefined)?.message || String(error);
 
 export function teamResultOf(run: TeamRun<TaskState>, error?: string): TeamResult {
-  const tasks = run.tasks.map((task, id): TeamTaskResult => ({
+  const tasks = run.tasks.map((task, id) => answerOf<TeamTaskResult>(task.source ?? task.task, {
     id,
     name: task.name,
     ...(task.ranOn !== undefined && { agent: task.ranOn }),
     status: task.status,
     result: task.result ?? '',
+    ...((task.value !== undefined || 'value' in Object(task.task?.result)) && { value: task.value }),
     ...(task.error !== undefined && { error: task.error }),
     ...(task.task?.nonFatalErrors.length && { warnings: [...task.task.nonFatalErrors] }),
   }));
@@ -142,6 +148,12 @@ export async function settleAll<T>(work: ReadonlyArray<Promise<T>>): Promise<T[]
 }
 
 // --------------------------------------------------------------------- members
+
+/** Whether the turns of this agent print their answer. A backend or a runtime gives it back without printing. */
+export function showsItsAnswer(agent: Agent): boolean {
+  const { print, report } = agent['_output'] ?? {};
+  return Boolean(report || (print && !agent['_managedBackend'] && !agent['_runtime']));
+}
 
 /** One turn of a member: it stops with the run or on its own signal, and what it reports is tagged with `source`. */
 export async function startMember(

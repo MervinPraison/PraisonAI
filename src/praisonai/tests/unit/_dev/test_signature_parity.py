@@ -552,7 +552,7 @@ class TestTsExtractor:
         assert set(by_key) == {'Agent.__init__', 'Agent.start'}
         cfg = by_key['Agent.__init__']
         assert cfg['language'] == 'typescript'
-        assert cfg['location'].startswith('src/praisonai-ts/src/agent/simple.ts:')
+        assert cfg['location'].startswith('src/praisonai-ts/src/agent/options.ts:')
         assert 'ctor_location' in cfg['extra']
         params = {p['name']: p for p in cfg['params']}
         assert params['name']['kind'] == 'property' and params['name']['canonical'] == 'name'
@@ -629,6 +629,7 @@ export interface ChatOptions {
   temperature?: number;
   reasoningSteps?: boolean;
   seed?: number;
+  signal?: AbortSignal;
 }
 export class Agent {
   async chat(prompt: string, signal?: AbortSignal, options?: ChatOptions): Promise<string> {
@@ -655,8 +656,11 @@ export class Agent {
         items = C.run_ts_extractor(repo, [
             {'surface': 'Agent.chat', 'file': 'agent/simple.ts', 'kind': 'method', 'name': 'chat', 'cls': 'Agent'},
         ])
+        # `signal` is a positional parameter and an option: it counts once, as the positional one.
+        assert [p['name'] for p in items[0]['params']] == [
+            'prompt', 'signal', 'options', 'temperature', 'reasoningSteps', 'seed']
         params = {p['name']: p for p in items[0]['params']}
-        assert set(params) == {'prompt', 'signal', 'options', 'temperature', 'reasoningSteps', 'seed'}
+        assert params['signal']['kind'] == 'positional'
         assert params['reasoningSteps']['default'] is False and params['reasoningSteps']['via'] == 'options'
         assert params['temperature']['default'] == 0.7
         assert params['seed']['default'] is None and params['seed']['required'] is False

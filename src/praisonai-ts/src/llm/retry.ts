@@ -15,6 +15,7 @@ export const DEFAULT_MAX_RETRIES = 2;
 /** Codes that say the account cannot pay (as in Python). Waiting does not help. */
 const NO_CREDIT_CODES = new Set([
   'insufficient_quota', 'billing_not_active', 'billing_hard_limit_reached', 'credit_balance_exhausted',
+  'project_spend_limit_exceeded', 'api_key_spend_limit_exceeded', 'organization_spend_limit_exceeded', 'organization_usage_limit_exceeded',
 ]);
 
 const NETWORK_CODES = new Set([
@@ -60,7 +61,7 @@ export function isTransientError(error: unknown): boolean {
   // The answer had begun, or the caller stopped it.
   if (errors.some((each) => each instanceof ModelAnswerError || each.name === 'AbortError' || each.code === 'CANCELLED')) return false;
   if (isOutOfCredit(error)) return false;
-  const status = errors.map((each) => each.status ?? each.statusCode ?? each.response?.status).find((each) => typeof each === 'number');
+  const status = errors.map((each) => each.status ?? each.statusCode ?? each.response?.status).find((each) => typeof each === 'number' && each >= 400);
   if (status !== undefined) return status === 408 || status === 409 || status === 429 || status >= 500;
   return errors.some((each) => NETWORK_CODES.has(String(each.code)) || NETWORK_MESSAGE.test(String(each.message)));
 }

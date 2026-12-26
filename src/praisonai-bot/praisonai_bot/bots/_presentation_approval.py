@@ -271,6 +271,7 @@ class PresentationApprovalHandler:
                 approved=bool(result.get("approved")),
                 reason=result.get("reason", ""),
                 modified_args=result.get("modified_args", {}),
+                **{k: result[k] for k in ("removed_args",) if k in result},
                 approver=approver,
                 metadata=metadata,
             )
@@ -443,19 +444,21 @@ class PresentationApprovalHandler:
         modified_args: Optional[Dict[str, Any]] = None,
         actor: Optional[str] = None,
         approver: Optional[str] = None,
+        removed_args: Optional[List[str]] = None,
     ) -> bool:
         """Handle an approval command from a button click.
         
         Args:
             approval_id: The approval ID
             decision: The decision (allow/deny/always)
-            modified_args: Optional modified arguments
+            modified_args: Optional changed arguments; one left out keeps its value
             actor: ID of the user resolving the approval. When the approval
                 was created with ``allowed_actors``, the actor must be a member
                 of that set or the callback is rejected (and the pending
                 approval is left intact for an authorized actor to resolve).
             approver: Optional identity of who approved (for the durable audit
                 trail). Defaults to ``actor`` when omitted.
+            removed_args: Optional names of arguments to remove from the call
             
         Returns:
             True if handled, False if the approval is unknown, already
@@ -500,12 +503,19 @@ class PresentationApprovalHandler:
             "rehydrated", False
         )
 
+        both = set(modified_args or ()) & set(removed_args or ())
+        if both:
+            logger.warning("Approval %s stays open: %s both changed and removed", approval_id, sorted(both))
+            return False
+
         # Create result
         result = {
             "approved": decision in ("allow", "always"),
             "reason": f"User clicked {decision} button",
             "modified_args": modified_args or {},
         }
+        if removed_args:  # only then, as an older praisonaiagents has no such field
+            result["removed_args"] = removed_args
 
         # Add always-allow flag if applicable
         if decision == "always":
@@ -548,9 +558,18 @@ class PresentationApprovalHandler:
         })
 
         # Complete the future (may be absent after a restart re-hydration)
-        if future is not None and not future.done():
-            future.set_result(result)
-        
+        if future is not None:
+            def answer() -> None:
+                if not future.done():
+                    future.set_result(result)
+
+            loop = future.get_loop()
+            if loop is asyncio.get_running_loop():
+                answer()
+            elif not loop.is_closed():
+                # set_result() from another thread does not wake the waiting loop.
+                loop.call_soon_threadsafe(answer)
+
         return True
     
     @property

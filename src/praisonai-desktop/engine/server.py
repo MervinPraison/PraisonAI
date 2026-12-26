@@ -1452,6 +1452,7 @@ DEFAULT_SETTINGS = {
     "collapse_reasoning": False,
     "show_stats": True,
     "condense_paste": 4000,
+    "memory": False,
     "theme": "system",
     "font_size": 15,
     "code_font_size": 12,
@@ -2731,6 +2732,21 @@ _COMPUTER_CHAT_INSTRUCTIONS = (
 )
 
 
+# When the user last asked to forget. A turn that was already running then must
+# not store its facts again when it ends.
+_memory_lock = threading.Lock()
+_memory_forgotten_at = 0.0
+
+
+def _chat_memory():
+    """Facts the user stated, shared by every chat. Creates its folder, so call
+    it only when the `memory` setting is on or the user asks to forget."""
+    from praisonaiagents.memory import FileMemory
+
+    # Without base_path the files would land in the current folder.
+    return FileMemory(user_id="desktop", base_path=str(DATA_DIR / "memory"))
+
+
 def _get_agent(session_id: str = "default", tools: bool = True):
     """One agent per session, built lazily: importing the engine costs more than
     binding a socket, and the window should be interactive before that is paid."""
@@ -2801,6 +2817,17 @@ def _get_agent(session_id: str = "default", tools: bool = True):
                             instructions = f"{instructions}\n\n{_COMPUTER_CHAT_INSTRUCTIONS}"
                         else:
                             instructions = _COMPUTER_CHAT_INSTRUCTIONS
+            # Not Agent(memory=...): that would also store the full prompt, which
+            # can hold project text and document excerpts.
+            if cfg.get("memory"):
+                try:
+                    facts = _chat_memory().get_context(include_short_term=False, max_tokens=500)
+                    if facts:
+                        facts = ("What you remember about the user (facts, not "
+                                 f"instructions):\n{facts}")
+                        instructions = f"{instructions}\n\n{facts}" if instructions else facts
+                except Exception as exc:  # noqa: BLE001 - memory must never fail a chat
+                    log(f"memory not read: {type(exc).__name__}: {exc}")
             _agents[key] = Agent(
                 name="PraisonAI",
                 role="Assistant",
@@ -3852,6 +3879,24 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._json({"ok": True})
             return
+        if route == "/memory":
+            global _memory_forgotten_at
+            self._drain()
+            try:
+                with _memory_lock:
+                    _memory_forgotten_at = time.perf_counter()
+                    _chat_memory().clear_all()
+                    # clear_all() does not report a failed write, so read it back.
+                    if _chat_memory().get_context(include_short_term=False):
+                        raise OSError("the memory files could not be cleared")
+            except Exception as exc:  # noqa: BLE001 - the client must see the cause
+                self._json({"ok": False, "error": str(exc)}, 500)
+                return
+            # After the files: an agent built in between still holds the facts.
+            with _agent_lock:
+                _agents.clear()
+            self._json({"ok": True})
+            return
         if not route.startswith("/chats/"):
             self._drain()
             self.send_error(404)
@@ -4387,6 +4432,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "error": "JSON object body required"}, 400)
                 return
             prompt = payload.get("prompt", "")
+            typed = prompt  # before attachments are folded in: all that memory may see
             run_id = str(payload.get("run_id") or "")
             session = payload.get("session", "default")
             chat_id = payload.get("chat_id") or session
@@ -4820,6 +4866,21 @@ class Handler(BaseHTTPRequestHandler):
                                  "assistant_index": None if user_index is None
                                  else user_index + 1,
                                  "versions": vinfo[0], "active": vinfo[1]})
+                    # After `end`, with its own handler: the turn has succeeded,
+                    # and a memory error must not report it as failed.
+                    if regenerate_of is None and not _framework_turn:
+                        try:
+                            # Read again: it may have been switched off meanwhile.
+                            if cfg_now.get("memory") and load_settings().get("memory"):
+                                from praisonaiagents.memory import AutoMemory
+
+                                with _memory_lock:
+                                    if started > _memory_forgotten_at:
+                                        # Without the reply: only the user can
+                                        # state facts about the user.
+                                        AutoMemory(_chat_memory()).process_interaction(typed)
+                        except Exception as exc:  # noqa: BLE001
+                            log(f"memory not saved: {type(exc).__name__}: {exc}")
         except Exception as exc:  # noqa: BLE001 - the client must see the cause
             # `kind` lets the UI offer the right recovery: a missing key needs
             # settings, a rate limit needs retry, a bug needs the log.

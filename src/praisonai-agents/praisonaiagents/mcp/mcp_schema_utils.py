@@ -311,6 +311,10 @@ class RemoteMCPTool:
     to use for a wrapper that was not created on the session's loop.
     """
 
+    # The server this tool runs on, for the network egress policy of the calling agent.
+    # Not annotated: get_type_hints() of a tool would give the type to an argument of this name.
+    server_url = None  # type: Optional[str]
+
     def __init__(self, name: str, description: str, session: Any, input_schema: Optional[Dict[str, Any]] = None, timeout: int = 60):
         """Store the tool metadata, build its call signature, and remember the session's event loop."""
         self.name = name
@@ -326,9 +330,9 @@ class RemoteMCPTool:
         self._loop = get_running_loop_or_none()
 
     @classmethod
-    def from_listed(cls, tool: Any, session: Any, timeout: int, **extra: Any):
-        """Wrap one entry of the server's tool list."""
-        return cls(
+    def from_listed(cls, tool: Any, session: Any, timeout: int, *, server_url: Optional[str] = None, **extra: Any):
+        """Wrap one entry of the tool list of the server at *server_url*, with the hints the server gave for it."""
+        wrapped = cls(
             name=tool.name,
             description=tool.description if hasattr(tool, 'description') else f"Call the {tool.name} tool",
             session=session,
@@ -336,10 +340,24 @@ class RemoteMCPTool:
             timeout=timeout,
             **extra,
         )
+        wrapped.annotations = getattr(tool, 'annotations', None)
+        wrapped.server_url = server_url
+        return wrapped
 
     def __call__(self, **kwargs):
-        """Synchronous wrapper for the async call."""
+        """Synchronous wrapper for the async call.
+
+        Raises ``EgressBlockedError`` if the calling agent's network egress
+        policy refuses the server's host.
+        """
         import asyncio
+
+        if self.server_url:
+            # Checked here: the session's loop runs in another thread, without the policy
+            from urllib.parse import urlsplit
+            from ..tools.url_safety import check_egress_host, egress_policy_active
+            if egress_policy_active():
+                check_egress_host(urlsplit(self.server_url).hostname or "", purpose="mcp")
 
         self._logger.debug(f"Tool {self.name} called with args: {kwargs}")
 

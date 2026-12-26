@@ -183,3 +183,48 @@ async def test_tools_restored_even_when_chat_raises():
 
     # Original tools restored despite the failure mid-turn.
     assert agent.tools == original
+
+
+def _mcp_server(*names):
+    """A real MCP server object over functions, without a connection."""
+    from types import SimpleNamespace
+
+    from praisonaiagents.mcp.mcp import MCP
+
+    server = MCP.__new__(MCP)
+    server.is_sse = server.is_http_stream = server.is_websocket = False
+    server.allowed_tools = server.disabled_tools = server.approval = server._tool_prefix = None
+    server.runner = SimpleNamespace(
+        tools=[SimpleNamespace(name=n, description=n, inputSchema={}, annotations=None) for n in names],
+        resources=[], resource_templates=[], prompts=[], _dead=None,
+        call_tool=lambda name, args: f"ran {name}", shutdown=lambda: None,
+    )
+    server._tools = server._generate_tool_functions()
+    return server
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bare", [False, True])
+async def test_policy_covers_the_tools_of_an_mcp_server(bare):
+    from praisonaiagents import Agent
+
+    server = _mcp_server("run_shell", "look")
+    agent = Agent(name="a", instructions="x", llm="gpt-4o-mini", tools=server if bare else [server])
+    original, seen = agent.tools, {}
+
+    def chat(prompt, **kwargs):
+        seen["offered"] = [t["function"]["name"] for t in agent._format_tools_for_completion(agent.tools)]
+        seen["ran"] = [str(agent.execute_tool(name, {})) for name in ("look", "run_shell")]
+        return "done"
+
+    agent.chat = chat
+    mgr = BotSessionManager(platform="telegram")
+    policy = RouteBinding(agent="a", deny_tools=["run_shell"]).tool_policy()
+    assert await mgr.chat(agent, "stranger", "hello", tool_policy=policy) == "done"
+    assert seen["offered"] == ["look"]
+    assert "ran look" in seen["ran"][0]
+    assert "ran run_shell" not in seen["ran"][1]
+    assert agent.tools is original
+
+    await mgr.chat(agent, "operator", "hello")
+    assert sorted(seen["offered"]) == ["look", "run_shell"]

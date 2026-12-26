@@ -126,6 +126,17 @@ class _SQLiteConversationStoreBase(ConversationStore):
         """)
 
         self._commit(conn)
+
+        # Databases from before this index get it here. It only adds speed, so
+        # a read-only or busy file still opens without it (libsql has its own error types).
+        try:
+            cur.execute(f"""
+                CREATE INDEX IF NOT EXISTS idx_{self.table_prefix}sessions_updated
+                ON {self.sessions_table}(updated_at DESC)
+            """)
+            conn.commit()
+        except Exception as e:
+            logger.info("No updated_at index on %s: %s", self.sessions_table, e)
         logger.info(f"{self._backend_name} tables created: {self.sessions_table}, {self.messages_table}")
 
     # -------------------------------------------------------------------------

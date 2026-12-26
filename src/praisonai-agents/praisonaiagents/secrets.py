@@ -25,6 +25,7 @@ anything heavy into core.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Dict, Optional, Protocol, Union, runtime_checkable
 import logging
 import os
@@ -441,6 +442,133 @@ _PLACEHOLDER_PATTERN = (
 _MEASURE_PATTERN = r"[-+]?[$\u20ac\u00a3]?[\d.,/]+(?:e[+-]?\d+)?(?:[mnu\u00b5]?s|k|m|%)?"
 
 
+# Values below a name: ``"auth": ["a", "b"]``, ``passwords={'x': 'y'}``, and beside one:
+# ``{"name": "password", "value": "a"}``. The walk over such a value ends where it
+# closes, or at the first word that is no literal, so that code and prose are left alone.
+_CREDENTIAL_NAME_PATTERN = _NAME_PATTERN.replace("(?P<key>", "(?P<key> auth |") + r"s?\Z"
+_ITEM_PATTERN = r"""(?P<item>[bruf]{0,2}(?P<q>\\{0,3}["'])(?:(?!(?P=q))(?:\\.|[^\\\r\n]))*(?P=q)?|[-+]?\d[\w.+-]*)"""
+_LITERAL_PATTERN = (
+    r"\s+|[,:]|\[REDACTED\]|(?P<open>[\[({])|(?P<close>[\])}])|(?:" + _ITEM_PATTERN
+    + r"|(?P<word>[A-Za-z_$][\w.$-]*))(?P<key>\s*(?:=>|[:=]))?"
+)
+_PAIR_NAME_PATTERN = (
+    r"""(?<=["'])(?:[nN]ame|[kK]ey)(?P<k>\\{0,3}["'])\s*:\s*(?P=k)(?P<name>[\w.\- ]{1,100})(?P=k)""")
+_PAIR_PATTERN = (
+    _PAIR_NAME_PATTERN + r"""(?:\s*,\s*(?P=k)\w+(?P=k)\s*:\s*(?:(?P=k)[^"'\\\r\n]{0,200}(?P=k)|[\w.+-]+)){0,4}?"""
+    r"\s*,\s*(?P=k)[vV]alue(?P=k)\s*:\s*"
+)
+_VALUE_FIRST_PATTERN = (
+    r"""(?<=["'])[vV]alue\\{0,3}["']\s*:\s*""" + _ITEM_PATTERN + r"""\s*,\s*\\{0,3}["']""" + _PAIR_NAME_PATTERN)
+
+
+@lru_cache(maxsize=1024)
+def is_credential_name(name: str) -> bool:
+    """Whether a field of this name holds credentials: it ends in a word like ``password`` or ``tokens``."""
+    import re
+
+    return bool(re.search(_CREDENTIAL_NAME_PATTERN, name))
+
+
+def credential_pair(mapping: Dict) -> tuple:
+    """``("value", "DB_PASSWORD")`` for ``{"name": "DB_PASSWORD", "value": ...}``, else ``(None, "")``."""
+    for field, *names in (("value", "name", "key"), ("Value", "Name", "Key")):
+        for name in names if field in mapping else ():
+            if isinstance(mapping.get(name), str):
+                return field, mapping[name]
+    return None, ""
+
+
+def credential_items(text: str, is_name=is_credential_name) -> list:
+    """``(start, end, name)`` of each string and number in ``text`` held below or beside a credential name.
+
+    Covers lists, mappings and name/value pairs, as JSON, escaped JSON or Python literals.
+    ``name="value"`` itself is not listed.
+    """
+    import re
+
+    found = {}
+    literal = re.compile(_LITERAL_PATTERN)
+
+    def walk(pos: int, name: str) -> int:
+        outer = []
+        while match := literal.match(text, pos):
+            if match["open"]:
+                outer.append(name)
+            elif match["close"]:
+                name = outer.pop() if outer else name
+            elif match["key"] and outer:
+                key = (match["item"] or match["word"]).strip("\\\"'")
+                name = key if is_name(key) else outer[-1]
+            elif match["item"]:
+                found[match.start()] = (match.end("item"), name)
+            elif match["word"] and match["word"].lower() not in ("true", "false", "none", "null"):
+                return pos
+            pos = match.end()
+            if not outer and not match[0].isspace():
+                break
+        return pos
+
+    done = 0
+    for match in re.finditer(r"[:=>]\s*(?=[\[({])", text) if any(sign in text for sign in "[({") else ():
+        if match.start() < done:
+            continue
+        before = text[max(0, match.start() - 100):match.start()].rstrip(":= \t\r\n").rstrip("\"'\\")
+        start = len(before)
+        while start and (before[start - 1].isalnum() or before[start - 1] in "_.- "):
+            start -= 1
+        if start < len(before) and is_name(before[start:]):
+            done = walk(match.end(), before[start:])
+    if "alue" in text and any(is_name(match["name"]) for match in re.finditer(_PAIR_NAME_PATTERN, text)):
+        for match in re.finditer(_PAIR_PATTERN, text):
+            if is_name(match["name"]):
+                walk(match.end(), match["name"])
+        for match in re.finditer(_VALUE_FIRST_PATTERN, text):
+            if is_name(match["name"]):
+                found[match.start("item")] = (match.end("item"), match["name"])
+    items, done = [], 0
+    for start, (end, name) in sorted(found.items()):
+        if start >= done:
+            items.append((start, end, name))
+            done = end
+    return items
+
+
+def mask_credential_items(text: str, is_name=is_credential_name, mask=None) -> str:
+    """``text`` with ``mask(raw, name)`` in place of each of its :func:`credential_items`."""
+    import re
+
+    parts, done = [], 0
+    for start, end, name in credential_items(text, is_name):
+        masked = (mask or _mask_item)(text[start:end], name)
+        if masked != text[start:end] and text[start] in "+-0123456789":  # a string now, quoted as those before it
+            quotes = re.findall(r"""\\{0,3}["']""", text[max(0, start - 200):start]) or ['"']
+            masked = quotes[-1] + _REDACTED + quotes[-1]
+        parts += text[done:start], masked
+        done = end
+    return "".join(parts) + text[done:]
+
+
+def _mask_item(raw: str, name: str) -> str:
+    """Judge ``raw`` as the value of ``"name": raw`` is judged; ``auth`` as ``token``.
+
+    A short number, such as an id, stays, and below ``auth`` also a scope, such as
+    ``write:pets``, and a phrase without digits, such as ``Sign in to continue``.
+    """
+    import re
+
+    key = re.search(_CREDENTIAL_NAME_PATTERN, name)["key"].lower()
+    if re.fullmatch(r"\d{1,3}", raw):
+        return raw
+    if key == "auth":
+        text = raw.strip("\\\"' ")
+        if re.fullmatch(r"[a-z_.-]+:[a-z_.:*-]+", text):
+            return raw
+        if not re.search(r"\d", text) and re.match(r"(?!(?i:bearer|basic|digest|token|apikey)\s)\S+\s+\S", text):
+            return raw
+    prefix = f'"{"token" if key == "auth" else key}": '
+    return _mask_assignments(prefix + raw)[len(prefix):]
+
+
 def _is_placeholder(value: str) -> bool:
     import re
 
@@ -562,7 +690,8 @@ def redact_outbound(text: str, *, assignments: bool = False) -> str:
     data is intentionally out of scope here — an opt-in PII policy layers on top
     via the wrapper/plugin hook — so ordinary text is never over-redacted.
 
-    ``assignments=True`` also masks the value of ``password=...``-style pairs.
+    ``assignments=True`` also masks the value of ``password=...``-style pairs, with
+    all items of a list or mapping, and of ``{"name": "password", "value": ...}``.
     Logs and stored artifacts use it; chat replies do not, because there such
     pairs are mostly examples and code.
 
@@ -581,7 +710,7 @@ def redact_outbound(text: str, *, assignments: bool = False) -> str:
         if "://" in text and "@" in text:
             text = re.sub(_URL_PASSWORD_PATTERN, _mask_url_password, text)
         if assignments:
-            text = _mask_assignments(text)
+            text = _mask_assignments(mask_credential_items(text))
     except Exception:  # pragma: no cover — never block delivery on a regex bug
         logger.debug("Credential-shape redaction failed; only registered secrets "
                      "were masked", exc_info=True)

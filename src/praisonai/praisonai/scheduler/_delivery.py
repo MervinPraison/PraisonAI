@@ -29,11 +29,15 @@ import contextlib
 import hashlib
 import inspect
 import logging
+import os
 import time
 from dataclasses import replace
 from typing import Any, Dict, Optional
 
 logger = logging.getLogger(__name__)
+
+# The name given to `praisonai schedule start`, set for the daemon it launches.
+JOB_NAME_ENV = "PRAISONAI_SCHEDULER_NAME"
 
 
 class _SingleChannelBotOS:
@@ -83,6 +87,22 @@ class _DirectSender:
 def _text_digest(text: str) -> str:
     """Short, stable digest of a delivery body for idempotency keys."""
     return hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def job_identity(agent: Any, task: Any, config: Optional[Dict[str, Any]] = None) -> str:
+    """Tell one scheduled job from another, also after its scheduler was restarted.
+
+    Two jobs that send the same answer to one chat are two messages, so their
+    delivery keys must differ. ``praisonai schedule start`` names its daemon;
+    without that name, the agent and the task tell the jobs apart.
+    """
+    name = getattr(agent, "name", None)
+    return _text_digest("\0".join((
+        os.environ.get(JOB_NAME_ENV, ""),
+        str((config or {}).get("agent_id") or ""),
+        name if isinstance(name, str) else "",
+        str(task),
+    )))
 
 
 class SchedulerDelivery:
@@ -338,7 +358,6 @@ class SchedulerDelivery:
         works — durability degrades, it never blocks.
         """
         try:
-            import os
             from pathlib import Path
 
             from praisonai_bot.bots._idempotency import build_idempotency_store

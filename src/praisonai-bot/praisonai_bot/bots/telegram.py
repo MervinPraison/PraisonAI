@@ -22,7 +22,7 @@ if TYPE_CHECKING:
         PresentationLimits,
     )
 
-from praisonai_bot.bots._protocol_mixin import ChatCommandMixin, MessageHookMixin
+from praisonai_bot.bots._protocol_mixin import ChatAdapterMixin, ChatCommandMixin, MessageHookMixin
 from praisonaiagents.bots import (
     BotConfig,
     BotMessage,
@@ -57,8 +57,8 @@ from ._commands import (
     build_custom_command_resolver,
 )
 from . import _automations
-from ._session import BotSessionManager
-from ._debounce import InboundDebouncer, should_debounce_inbound
+from ._session import RESTART_NOTICE, BotSessionManager
+from ._debounce import ArrivalOrder, InboundDebouncer, should_debounce_inbound
 from ._album import (
     AlbumCoalescer,
     resolve_album_window_ms,
@@ -77,14 +77,14 @@ from ._streaming import (
 from ._rate_limit import RateLimiter
 from ._resilience import deliver_with_retry, BackoffPolicy, TELEGRAM_BACKOFF
 from ._dlq import OutboundDLQ
+from ._media import sticker_label_part
 from ..gateway.unicode_utils import safe_log_message
 from ..gateway.pairing import PairingStore
 
 logger = logging.getLogger(__name__)
-_MAX_SENT_MESSAGES = 1_024
 
 
-class TelegramBot(ChatCommandMixin, MessageHookMixin):
+class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
     """Telegram bot runtime for PraisonAI agents.
     
     Connects an agent to Telegram, handling messages, commands,
@@ -152,6 +152,8 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
         self._is_running = False
         self._bot_user: Optional[BotUser] = None
         self._application = None
+        # id(update) -> message: accepted, and its turn has not ended.
+        self._unanswered: Dict[int, Any] = {}
         
         self._message_handlers: List[Callable] = []
         self._command_handlers: Dict[str, Callable] = {}
@@ -608,6 +610,8 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
             except Exception:  # noqa: BLE001
                 pass
         self._approval_backend = backend
+        if bind_loop := getattr(backend, "bind_loop", None):
+            bind_loop()  # A turn in a worker thread asks through this loop.
 
     async def rehydrate_approvals(self) -> int:
         """Restore approvals left pending across a restart, if a backend is wired.
@@ -654,16 +658,8 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
             logger.debug("Failed to auto-wire approval backend: %s", e)
     
     @property
-    def is_running(self) -> bool:
-        return self._is_running
-    
-    @property
     def platform(self) -> str:
         return "telegram"
-    
-    @property
-    def bot_user(self) -> Optional[BotUser]:
-        return self._bot_user
     
     @property
     def capabilities(self) -> Dict[str, Any]:
@@ -755,22 +751,83 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
             is_bot=True,
         )
         
-        async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-            # Use shared security pipeline for consistent enforcement
-            message = await process_inbound_telegram_message(update, self)
-            if not message:
-                return  # Message was dropped by security checks (incl. #5062 bot-loop guard)
+        # PTB waits for a blocking handler before it reads the next update, so a
+        # turn runs with ``block=False``: /stop, /status and approval taps are
+        # answered while it works. Turns, and commands that change the
+        # conversation, still run one at a time in the order they arrived.
+        order = ArrivalOrder()
+        bursts = 0  # a command or a file ends the burst a text may join
 
-            for handler in self._message_handlers:
+        def in_turn_order(handler):
+            async def _run(update: Update, context: ContextTypes.DEFAULT_TYPE):
+                nonlocal bursts
+                bursts += 1
+                with order.join() as place:
+                    await place.reached()
+                    try:
+                        await handler(update, context)
+                    finally:
+                        self._unanswered.pop(id(update), None)
+            return _run
+
+        async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+            nonlocal bursts
+            inbound = getattr(update, "message", None)
+            if not should_debounce_inbound(getattr(inbound, "text", None) or ""):
+                bursts += 1
+            with order.join() as place:
                 try:
-                    if asyncio.iscoroutinefunction(handler):
-                        await handler(message)
-                    else:
-                        handler(message)
-                except Exception as e:
-                    logger.error(f"Message handler error: {e}")
+                    await _handle_message(update, place, bursts)
+                finally:
+                    self._unanswered.pop(id(update), None)
+
+        async def _handle_message(update: Update, place, burst: int):
+            # Use shared security pipeline for consistent enforcement
+            passive: List[BotMessage] = []
+            message = await process_inbound_telegram_message(
+                update, self, on_passive=passive.append
+            )
+            if not message:
+                # Dropped by security checks (incl. #5062 bot-loop guard)
+                if passive:
+                    # A running turn rewrites the history this is added to.
+                    await place.reached()
+                    _record_passive_group_message(self, passive[0])
+                return
+
+            grouped = None
+            if self._message_handlers:
+                # Handlers and turn stay one step, as before. A burst is one
+                # turn, so its last message runs the handlers of all of them.
+                grouped = [message]
+                if (
+                    self._agent
+                    and not message.is_command
+                    and should_debounce_inbound(
+                        message.content, has_media=not update.message.text
+                    )
+                ):
+                    batch = await self._debouncer.debounce(
+                        (message.sender.user_id if message.sender else "unknown",
+                         update.message.chat_id, message.thread_id, burst),
+                        message.content, item=message,
+                    )
+                    if batch is None:
+                        return
+                    grouped = list(batch.items)
+                await place.reached()
+            for handled in grouped or ():
+                for handler in self._message_handlers:
+                    try:
+                        if asyncio.iscoroutinefunction(handler):
+                            await handler(handled)
+                        else:
+                            handler(handled)
+                    except Exception as e:
+                        logger.error(f"Message handler error: {e}")
             
             if self._agent and not message.is_command:
+                self._unanswered[id(update)] = update.message
                 # Ack reaction (scope-gated: quiet on ambient group chatter)
                 ack_ctx = None
                 if self._ack.enabled and self._ack.should_ack_message(message):
@@ -839,13 +896,19 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                         or getattr(update.message, "audio", None)
                         or getattr(update.message, "sticker", None)
                     )
+                    # Render any resolved reply/quote context (Issue #5223) as a
+                    # compact quoted block above the text, before a burst is
+                    # merged, so each message keeps its referent.
+                    message_text = "\n".join(
+                        m.prompt_text for m in grouped or (message,)
+                    )
                     chat_id = update.message.chat_id
-                    if chat_id is not None and should_debounce_inbound(
+                    if grouped is None and chat_id is not None and should_debounce_inbound(
                         message.content,
                         has_media=bool(attachments) or _native_media,
                     ):
-                        key = (user_id, chat_id, message.thread_id)
-                        batch = await self._debouncer.debounce(key, message.content)
+                        key = (user_id, chat_id, message.thread_id, burst)
+                        batch = await self._debouncer.debounce(key, message_text)
                         if batch is None:
                             # Superseded by a later message in the same burst:
                             # that caller's single turn already carries this
@@ -858,19 +921,10 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                                 )
                             return
                         message_text = batch.final
-                    else:
-                        # Control/empty/media-bearing message: never held in
-                        # the debounce window, dispatch as its own turn.
-                        message_text = message.content
+                    # Control/empty/media-bearing message: never held in the
+                    # debounce window, dispatch as its own turn.
 
-                    # Render any resolved reply/quote context (Issue #5223) as a
-                    # compact quoted block above the (possibly debounced) text so
-                    # the agent honours the referent. No quote -> unchanged.
-                    if message.quoted is not None and message.quoted.text.strip():
-                        from praisonaiagents.bots import BotMessage as _BM
-                        message_text = _BM(
-                            content=message_text or "", quoted=message.quoted
-                        ).prompt_text
+                    await place.reached()
 
                     # Check if streaming is enabled and configured
                     streaming_enabled = (
@@ -1065,6 +1119,7 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                         self.fire_message_sent(
                             str(update.message.chat_id), send_result["content"],
                         )
+                    self._unanswered.pop(id(update), None)
                     # Done reaction
                     if ack_ctx:
                         await self._ack.done(ack_ctx, react_fn=_tg_react, unreact_fn=_tg_unreact)
@@ -1126,6 +1181,7 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                         or update.message.from_user.first_name
                         or ""
                     ) if update.message.from_user else ""
+                    self._unanswered[id(update)] = update.message
                     try:
                         # Mark turn start so the opt-in footer can report latency,
                         # matching the normal message path. Cheap, unused unless
@@ -1231,7 +1287,9 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
             if not self._command_policy.can_run(user_id, "stop"):
                 await update.message.reply_text("⛔ You are not permitted to run /stop")
                 return
-            response = handle_stop_command(self._session, user_id)
+            response = handle_stop_command(
+                self._session, user_id, str(update.message.chat_id)
+            )
             await update.message.reply_text(response)
         
         async def handle_whoami(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1484,21 +1542,21 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
             await update.message.reply_text(response)
 
         self._application.add_handler(CommandHandler("status", handle_status))
-        self._application.add_handler(CommandHandler("new", handle_new))
+        self._application.add_handler(CommandHandler("new", in_turn_order(handle_new), block=False))
         self._application.add_handler(CommandHandler("help", handle_help))
         self._application.add_handler(CommandHandler("stop", handle_stop))
         self._application.add_handler(CommandHandler("whoami", handle_whoami))
-        self._application.add_handler(CommandHandler("model", handle_model))
+        self._application.add_handler(CommandHandler("model", in_turn_order(handle_model), block=False))
         self._application.add_handler(CommandHandler("usage", handle_usage))
-        self._application.add_handler(CommandHandler("compress", handle_compress))
+        self._application.add_handler(CommandHandler("compress", in_turn_order(handle_compress), block=False))
         self._application.add_handler(CommandHandler("recap", handle_recap))
         self._application.add_handler(CommandHandler("queue", handle_queue))
-        self._application.add_handler(CommandHandler("learn", handle_learn))
-        self._application.add_handler(CommandHandler("undo", handle_undo))
+        self._application.add_handler(CommandHandler("learn", in_turn_order(handle_learn), block=False))
+        self._application.add_handler(CommandHandler("undo", in_turn_order(handle_undo), block=False))
         self._application.add_handler(CommandHandler("sessions", handle_sessions))
-        self._application.add_handler(CommandHandler("resume", handle_resume))
-        self._application.add_handler(CommandHandler("retry", handle_retry))
-        self._application.add_handler(CommandHandler("reasoning", handle_reasoning))
+        self._application.add_handler(CommandHandler("resume", in_turn_order(handle_resume), block=False))
+        self._application.add_handler(CommandHandler("retry", in_turn_order(handle_retry), block=False))
+        self._application.add_handler(CommandHandler("reasoning", in_turn_order(handle_reasoning), block=False))
         self._application.add_handler(CommandHandler("tasks", handle_tasks))
         # ``automations`` / ``blueprint`` are generic names, so let an existing
         # custom @bot.on_command handler of the same name win instead of being
@@ -1509,7 +1567,7 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
             self._application.add_handler(CommandHandler("blueprint", handle_blueprint))
         
         for command in self._command_handlers:
-            self._application.add_handler(CommandHandler(command, handle_command))
+            self._application.add_handler(CommandHandler(command, in_turn_order(handle_command), block=False))
 
         # Catch-all for any other slash command (Issue #3729): file-based and
         # entry-point custom commands are discovered at runtime by
@@ -1521,11 +1579,11 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
         # them into ``handle_command`` (which renders the custom command and
         # falls through to normal chat on a miss).
         self._application.add_handler(
-            MessageHandler(filters.COMMAND, handle_command)
+            MessageHandler(filters.COMMAND, in_turn_order(handle_command), block=False)
         )
 
         self._application.add_handler(
-            MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message)
+            MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message, block=False)
         )
         
         # Add callback query handler for all interactive buttons
@@ -1533,7 +1591,7 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
         
         # Add voice/audio handlers
         self._application.add_handler(
-            MessageHandler(filters.VOICE | filters.AUDIO, handle_voice)
+            MessageHandler(filters.VOICE | filters.AUDIO, handle_voice, block=False)
         )
 
         # Add photo/document handlers (Issue #2350): route inbound media to the
@@ -1548,6 +1606,7 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                 )
                 & ~filters.COMMAND,
                 handle_message,
+                block=False,
             )
         )
         
@@ -1681,6 +1740,52 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                     f"Telegram reported: {poll_conflict}"
                 )
     
+    async def stop_fetching(self) -> None:
+        """Take no more messages. Telegram keeps them for the next start."""
+        updater = getattr(self._application, "updater", None)
+        if updater is not None and updater.running:
+            await updater.stop()
+
+    async def drain(self, timeout: float) -> int:
+        """Stop fetching and let the messages at hand be answered.
+
+        Returns how many turns still ran after ``timeout`` seconds and were cut.
+        """
+        deadline = time.monotonic() + timeout
+        await self.stop_fetching()
+        if self._application is None or not self._application.running:
+            return 0
+        # The application waits for its handlers; cancelling that cancels them.
+        stopping = asyncio.ensure_future(self._application.stop())
+        done, _ = await asyncio.wait(
+            {stopping}, timeout=max(0.1, deadline - time.monotonic())
+        )
+        cut = 0 if done else max(1, self._session.running_turns())
+        if cut:
+            stopping.cancel()
+        # The turns that are cut get no answer, so their senders are told.
+        unanswered = {
+            (message.chat_id, message.is_topic_message and message.message_thread_id): message
+            for message in self._unanswered.values()
+        }
+        await asyncio.gather(stopping, return_exceptions=True)
+        if cut and unanswered:
+            sent, late = await asyncio.wait(
+                [asyncio.ensure_future(message.reply_text(
+                    RESTART_NOTICE,
+                    # PTB before 21.1 does not keep the topic by itself.
+                    **({"message_thread_id": topic} if topic else {}),
+                )) for (_, topic), message in unanswered.items()],
+                timeout=2,
+            )
+            for notice in late:
+                notice.cancel()
+            failed = ["timed out" for _ in late]
+            failed += [safe_log_message(notice.exception()) for notice in sent if notice.exception()]
+            if failed:
+                logger.warning("[telegram] Restart notices not sent: %s", "; ".join(failed))
+        return cut
+
     async def stop(self) -> None:
         """Stop the Telegram bot, including a reconnect still in progress."""
         if self._stop_event is not None:
@@ -1702,20 +1807,15 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
             self._is_running = False
             if self._application:
                 try:
-                    await self._application.stop()
+                    # Before the rest, or a message fetched meanwhile is lost.
+                    await self.stop_fetching()
+                    if self._application.running:
+                        await self._application.stop()
                     await self._application.shutdown()
                 except Exception as e:
                     logger.warning(f"Error during stop: {e}")
         
         logger.info("Telegram bot stopped")
-    
-    def set_agent(self, agent: "Agent") -> None:
-        """Set the agent that handles messages."""
-        self._agent = agent
-    
-    def get_agent(self) -> Optional["Agent"]:
-        """Get the current agent."""
-        return self._agent
     
     async def send_message(
         self,
@@ -1832,16 +1932,6 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
             self._delivery_sources.put, f"{int(channel_id)}:{message_id}", source,
             expires_at=time.time() + 30 * 24 * 60 * 60,
         )
-
-    def _record_sent(self, chat_id: int, message_id: Optional[int], text: str) -> None:
-        messages = getattr(self, "_sent_messages", None)
-        if messages is None or not message_id or not text:
-            return
-        key = (str(chat_id), str(message_id))
-        messages.pop(key, None)
-        messages[key] = text
-        if len(messages) > _MAX_SENT_MESSAGES:
-            del messages[next(iter(messages))]
 
     @staticmethod
     def _remove_inbound_media(paths: List[str]) -> None:
@@ -2188,18 +2278,6 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
         except Exception as e:
             logger.error(f"Delete message error: {e}")
             return False
-    
-    def on_message(self, handler: Callable[[BotMessage], Any]) -> Callable:
-        """Register a message handler."""
-        self._message_handlers.append(handler)
-        return handler
-    
-    def on_command(self, command: str) -> Callable:
-        """Decorator to register a command handler."""
-        def decorator(func: Callable) -> Callable:
-            self._command_handlers[command] = func
-            return func
-        return decorator
     
     async def send_typing(self, channel_id: str) -> None:
         """Send typing indicator."""
@@ -2658,24 +2736,10 @@ def _is_reply_to_bot(update, bot: "TelegramBot") -> bool:
         return False
 
 
-def _sticker_label_part(value, limit: int = 64) -> str:
-    """Return ``value`` as a short single-line label, or ``""`` if not text.
-
-    Sticker metadata is sender-controlled, so brackets and control characters
-    are dropped to keep it inside the ``[sticker: ...]`` frame.
-    """
-    if not isinstance(value, str):
-        return ""
-    cleaned = "".join(
-        ch for ch in value if ch.isprintable() and ch not in "[]"
-    ).strip()
-    return cleaned[:limit]
-
-
 def _sticker_placeholder(sticker) -> str:
     """Render a Telegram sticker as turn text, e.g. ``[sticker: 👍 (set: cats)]``."""
-    emoji = _sticker_label_part(getattr(sticker, "emoji", None), limit=16)
-    set_name = _sticker_label_part(getattr(sticker, "set_name", None))
+    emoji = sticker_label_part(getattr(sticker, "emoji", None), limit=16)
+    set_name = sticker_label_part(getattr(sticker, "set_name", None))
     label = emoji or "unknown"
     if set_name:
         label = f"{label} (set: {set_name})"
@@ -2694,7 +2758,8 @@ def _is_static_sticker(sticker) -> bool:
 async def process_inbound_telegram_message(
     update,  # Telegram Update
     bot: TelegramBot,
-    gateway_context: Optional[Dict] = None
+    gateway_context: Optional[Dict] = None,
+    on_passive: Optional[Callable[[BotMessage], None]] = None,
 ) -> Optional[BotMessage]:
     """
     Shared security pipeline for processing inbound Telegram messages.
@@ -2707,6 +2772,8 @@ async def process_inbound_telegram_message(
         update: Telegram Update object
         bot: TelegramBot instance with config and security settings
         gateway_context: Optional dict with gateway-specific context
+        on_passive: Receives a group message that is only observed, instead of
+            it being recorded at once
         
     Returns:
         BotMessage if message passes all security checks, None if dropped
@@ -2817,7 +2884,10 @@ async def process_inbound_telegram_message(
             # Issue #3380: under ``observe`` an unmentioned group message is
             # recorded as passive context (no agent run).
             if admission.observe:
-                _record_passive_group_message(bot, message)
+                if on_passive is not None:
+                    on_passive(message)
+                else:
+                    _record_passive_group_message(bot, message)
             logger.debug(f"Message not run in group {channel_id}: {admission.reason_code}")
             return None
     

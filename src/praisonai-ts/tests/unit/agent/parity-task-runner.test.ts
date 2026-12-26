@@ -170,16 +170,29 @@ describe('Task handler', () => {
     expect(results).toEqual(['stopping', '']);
   });
 
-  it('a throwing handler fails its task without failing the run', async () => {
-    const failing = new Task({ name: 'boom', description: 'boom', handler: () => { throw new Error('handler exploded'); } });
-    const team = new AgentTeam({ agents: [member()], tasks: [failing, new Task({ name: 'after', description: 'after' })], ...quiet });
+  describe('that throws', () => {
+    const run = (options: object, process: 'sequential' | 'workflow' | 'parallel' = 'sequential') => {
+      const failing = new Task({ name: 'boom', description: 'boom', handler: () => { throw new Error('handler exploded'); }, nextTasks: ['after'], ...options });
+      const team = new AgentTeam({ agents: [member()], tasks: [failing, new Task({ name: 'after', description: 'after' })], process, ...quiet });
+      return team.start(undefined, { returnResult: true });
+    };
 
-    const results = await team.start();
+    // Python parity: `Agents._enforce_on_error`.
+    it.each(['sequential', 'workflow'] as const)('ends the run (%s)', async (process) => {
+      const result = await run({}, process);
+      expect(result).toMatchObject({ status: 'failed', tasks: [{ status: 'failed', error: 'handler exploded' }, { status: 'not started', result: '' }] });
+      expect(prompts()).toHaveLength(0);
+    });
 
-    expect(failing.status).toBe('failed');
-    expect(results[0]).toBe('');
-    // The unrelated task still ran.
-    expect(prompts()).toHaveLength(1);
+    it.each([{ onError: 'continue' }, { skipOnFailure: true }])('does not end it with %j', async (options) => {
+      const result = await run(options);
+      expect(result.tasks.map(({ status }) => status)).toEqual(['failed', 'completed']);
+      expect(prompts()).toHaveLength(1);
+    });
+
+    it('does not end the tasks that run beside it', async () => {
+      expect((await run({}, 'parallel')).tasks.map(({ status }) => status)).toEqual(['failed', 'completed']);
+    });
   });
 });
 

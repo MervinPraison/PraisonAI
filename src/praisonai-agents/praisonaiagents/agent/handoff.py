@@ -221,6 +221,14 @@ def _get_handoff_chain() -> List[str]:
         _handoff_chain_var.set(chain)
     return chain
 
+def _with_the_conversation(source: 'Agent') -> 'Agent':
+    """``source``, or the fork of it whose turn calls the handoff now: that one has the messages."""
+    from .tool_execution import _active_turn_cancel
+
+    turn = _active_turn_cancel.get()
+    return turn[0] if turn and getattr(turn[0], "_fork_of", None) is source else source
+
+
 def _get_handoff_depth() -> int:
     """Get current handoff depth."""
     return len(_get_handoff_chain())
@@ -402,8 +410,17 @@ def _filter_handoff_tools(tools: List[Any], allowed: Callable[[tuple], bool]) ->
     return kept
 
 
-def _source_permits_tool(agent: 'Agent', tool_name: str) -> bool:
+class _SharedTools(list):
+    """The tools that a handoff gives the target, with the agents whose rules come with them."""
+
+    shared_by: tuple = ()
+
+
+def _source_permits_tool(agent: 'Agent', tool_name: str, own_name: Optional[str] = None) -> bool:
     """Whether the source agent's own rules let it use ``tool_name`` (#7944).
+
+    A tool offered with the prefix of its MCP server also has the server's
+    ``own_name``. A preset counts for both names; the rules look it up themselves.
 
     Counts what was configured on the source: ``permissions`` rules, a named
     preset (``approval="read_only"``) and ``PermissionMode`` PLAN / DONT_ASK.
@@ -415,11 +432,9 @@ def _source_permits_tool(agent: 'Agent', tool_name: str) -> bool:
     from .agent import Agent as AgentCls
     if not isinstance(agent, AgentCls):
         return True
-    if tool_name in agent._perm_deny and (
-        isinstance(agent._approval_config, str)
-        or tool_name not in agent._resolve_default_deny_set()
-    ):
-        return False
+    for name in {tool_name, own_name or tool_name} & agent._perm_deny:
+        if isinstance(agent._approval_config, str) or name not in agent._resolve_default_deny_set():
+            return False
     if agent._perm_allow is not None and tool_name not in agent._perm_allow:
         return False
     manager = agent._permission_manager
@@ -743,12 +758,17 @@ class Handoff:
                 names[0]
                 for tool in _handoff_tool_list(source_agent)
                 for names, _ in _handoff_tool_members(tool)
-                if all(_source_permits_tool(source_agent, name) for name in set(names[:2]))
+                if _source_permits_tool(source_agent, *names[:2])
             }
-            effective_tools = _filter_handoff_tools(
+            effective_tools = _SharedTools(_filter_handoff_tools(
                 target_tools,
                 lambda names: names[0] in source_tool_names and not blocked(names),
-            )
+            ))
+            # An ``ask`` or a rule on arguments is decided at each call of the target.
+            from .agent import Agent as AgentCls
+            if isinstance(source_agent, AgentCls):
+                from .tool_execution import _tools_shared_with
+                effective_tools.shared_by = (*_tools_shared_with(source_agent), source_agent)
             
             # In intersect mode, empty list means no tools allowed - this is the security boundary
             return effective_tools
@@ -1488,7 +1508,7 @@ class Handoff:
                 self._execute_callback(self.config.on_handoff or self.on_handoff, source_agent, kwargs)
                 
                 # Prepare handoff data with context policy
-                handoff_data = self._prepare_context(source_agent, kwargs)
+                handoff_data = self._prepare_context(_with_the_conversation(source_agent), kwargs)
                 
                 # Get the last user message or context to pass to target agent.
                 # Track the index of the message chosen for ``prompt`` so exactly

@@ -20,7 +20,8 @@ export class ToolCallCollector {
   private active: ToolCall | undefined;
   private activeIndex: number | undefined;
 
-  add(piece: ToolCallPiece): void {
+  /** The call that `piece` belongs to, as it is now. */
+  add(piece: ToolCallPiece): ToolCall {
     const index = piece.index ?? undefined;
     const indexed = index === undefined ? undefined : this.byIndex.get(index);
     const fallback = indexed ?? (index === undefined || this.activeIndex === undefined ? this.active : undefined);
@@ -44,6 +45,7 @@ export class ToolCallCollector {
     }
     if (piece.function?.name) call.function.name = piece.function.name;
     if (piece.function?.arguments) call.function.arguments += piece.function.arguments;
+    return call;
   }
 
   /** The calls so far, in protocol index order when every call has its own index. */

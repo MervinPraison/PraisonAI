@@ -14,15 +14,21 @@ const MODEL_FIELDS = [
   '_backendSource', '_useAISDKBackend', '_fetchWrapped', '_home', '_authPromise',
 ];
 
+/** Where to ask a model, and who asks. */
+export interface Connection { apiKey?: string; baseURL?: string; auth?: string; fetch?: typeof fetch }
+
 /** What the caller gave the agent for one provider, kept while the agent asks another. */
-export interface Home { providers: string[]; apiKey?: string; baseURL?: string; auth?: string; fetch?: typeof fetch }
+export interface Home extends Connection { providers: string[] }
 
 /** A server of the caller's own is named only by its address: a plain model name stays on it. */
-const providerOf = (model: string, baseURL?: string): string =>
+export const providerOf = (model: string, baseURL?: string): string =>
   (baseURL && !model.includes('/') ? 'openai' : parseModelString(model).providerId);
 
-/** `agent` now asks `model`. The key, the address and the headers are only for the provider they were given for. */
-export function pointAtModel(agent: Agent, model: string): void {
+/**
+ * `agent` now asks `model`. The key, the address and the headers are only for the provider they were
+ * given for; `connection` takes their place when it is known better.
+ */
+export function pointAtModel(agent: Agent, model: string, connection?: Connection): void {
   if (typeof model !== 'string' || !model.trim()) throw new TypeError('The model must be a name, such as "gpt-6-luna" or "anthropic/claude-sonnet-5-5".');
   const now: Home = {
     // The client that serves `meta-llama/Llama-3.3-70B` on the caller's own server is the one for `openai`.
@@ -30,9 +36,9 @@ export function pointAtModel(agent: Agent, model: string): void {
     apiKey: agent['_apiKey'], baseURL: agent['_baseURL'], auth: agent.auth, fetch: agent['_plainFetch'],
   };
   const home = agent['_home'] ?? now;
-  const next = [now, home].find(({ providers, baseURL }) => providers.includes(providerOf(model, baseURL)))
-    ?? { providers: [], fetch: agent['_ownFetch'] };
-  setHidden(agent, { _apiKey: next.apiKey, _plainFetch: next.fetch, _home: next === home ? undefined : home });
+  const next: Connection = connection ?? [now, home].find(({ providers, baseURL }) => providers.includes(providerOf(model, baseURL)))
+    ?? {};
+  setHidden(agent, { _apiKey: next.apiKey, _plainFetch: next.fetch ?? agent['_ownFetch'], _home: next === home ? undefined : home });
   agent['_baseURL'] = next.baseURL;
   (agent as { auth?: string }).auth = next.auth;
   agent['_modelObject'] = undefined;
@@ -60,7 +66,9 @@ export async function runWithFallback<A extends Agent, T>(
       return await run(current);
     } catch (error) {
       if (next >= models.length || !isUnavailable(error) || !mayRepeat()) throw error;
-      Logger.warnAlways(`Agent ${current.name}: ${current['llm']} is not available (${(error as Error)?.message ?? error}). Trying ${models[next]}.`);
+      // What the server said. The advice in the message of the error, such as to set `fallbackModels`, has been taken.
+      const { message = error, cause } = (error ?? {}) as { message?: unknown; cause?: { status?: number; message?: string } };
+      Logger.warnAlways(`Agent ${current.name}: ${current['llm']} is not available (${cause?.status ? cause.message : message}). Trying ${models[next]}.`);
       current = Object.create(agent);
       pointAtModel(current, models[next]);
     } finally {

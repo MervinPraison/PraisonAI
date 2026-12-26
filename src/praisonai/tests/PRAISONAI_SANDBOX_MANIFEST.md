@@ -28,10 +28,9 @@ praisonaiagents → praisonai-code + praisonai-bot + praisonai-train + praisonai
 | `praisonai_sandbox/modal.py` | Modal serverless |
 | `praisonai_sandbox/daytona.py` | Daytona cloud (`daytona-sdk`) |
 | `praisonai_sandbox/_registry.py` | `SandboxRegistry` + entry-point group `praisonai.sandbox` |
-| `praisonai_sandbox/_plugin_registry.py` | Lazy `PluginRegistry` bridge to `praisonai_code` |
+| `praisonai_sandbox/_plugin_registry.py` | Re-export of the core `PluginRegistry` |
 | `praisonai_sandbox/_compat.py` | Path safety helper |
 | `praisonai_sandbox/_shell.py` | argv builder |
-| `praisonai_sandbox/_code_bridge.py` | Lazy `PluginRegistry` from `praisonai_code` |
 
 Console script: `praisonai-sandbox = praisonai_sandbox.__main__:main`
 

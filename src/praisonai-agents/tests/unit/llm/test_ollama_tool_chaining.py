@@ -1,5 +1,7 @@
 """Regression coverage for Ollama tool-result references on async paths."""
 
+import asyncio
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -159,3 +161,73 @@ async def test_async_ollama_resolves_same_turn_tool_result_references(monkeypatc
         ("first", {}),
         ("second", {"value": 3}),
     ]
+
+
+@pytest.fixture
+def private_home(monkeypatch, tmp_path):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+
+def _ollama_turn(monkeypatch, mode, replies, **llm_settings):
+    """Run one agent turn against scripted Ollama replies: (answer, tool runs, requests)."""
+    litellm = pytest.importorskip("litellm")
+    from praisonaiagents import Agent
+
+    requests, runs = [], []
+
+    def respond(**kwargs):
+        requests.append([dict(m) for m in kwargs["messages"]])
+        content, city = replies[len(requests) - 1]
+        message = {"role": "assistant", "content": content}
+        if city:
+            message["tool_calls"] = [{"id": "c1", "type": "function", "function": {
+                "name": "weather", "arguments": json.dumps({"city": city})}}]
+        return litellm.ModelResponse(choices=[{"index": 0, "finish_reason": "stop", "message": message}])
+
+    async def arespond(**kwargs):
+        return respond(**kwargs)
+
+    monkeypatch.setattr(litellm, "completion", respond)
+    monkeypatch.setattr(litellm, "acompletion", arespond)
+
+    def weather(city: str) -> str:
+        """Weather of a city."""
+        runs.append(city)
+        return f"sunny in {city}"
+
+    agent = Agent(name="w", instructions="hi", tools=[weather], output="silent",
+                  llm={"model": "ollama_chat/llama3.2", **llm_settings})
+    if mode == "chat":
+        answer = agent.chat("weather in Rome?")
+    elif mode == "achat":
+        answer = asyncio.run(agent.achat("weather in Rome?"))
+    else:
+        answer = "".join(agent.iter_stream("weather in Rome?"))
+    return answer, runs, requests
+
+
+@pytest.mark.parametrize("text", ["", None, " \n", "Checking."])
+@pytest.mark.parametrize("mode", ["chat", "achat", "stream"])
+def test_a_tool_call_runs_at_once_with_or_without_text(private_home, monkeypatch, mode, text):
+    """Ollama sends a tool call with an empty text: that is a complete reply, not an empty one."""
+    answer, runs, requests = _ollama_turn(
+        monkeypatch, mode, [(text, "Rome"), ("Take a hat.", None)])
+
+    assert runs == ["Rome"]
+    assert len(requests) == 2
+    assert "sunny in Rome" in requests[1][-1]["content"]
+    assert answer.endswith("Take a hat.")
+
+
+@pytest.mark.parametrize("setting,prompt", [
+    ("never", LLM.OLLAMA_TOOL_USAGE_PROMPT),
+    ("auto", LLM.FORCE_TOOL_USAGE_PROMPT.format(tool_names="weather")),
+])
+@pytest.mark.parametrize("mode", ["chat", "achat"])
+def test_a_reply_without_text_and_call_is_still_asked_again(private_home, monkeypatch, mode, setting, prompt):
+    _, runs, requests = _ollama_turn(
+        monkeypatch, mode, [("", None), ("", "Rome")], force_tool_usage=setting)
+
+    assert requests[1][-1] == {"role": "user", "content": prompt}
+    assert runs == ["Rome"]

@@ -4,9 +4,17 @@ Linear Agent Example for PraisonAI.
 
 Demonstrates how to create a Linear bot that responds to issue mentions
 and assignments with full coding capabilities.
+
+Usage:
+    export OPENAI_API_KEY=your_key
+    export LINEAR_OAUTH_TOKEN=your_token
+    export LINEAR_WEBHOOK_SECRET=your_webhook_secret
+    python linear_agent_example.py
 """
 
 import asyncio
+import os
+
 from praisonaiagents import Agent
 from praisonai.bots import LinearBot
 
@@ -47,8 +55,8 @@ agent = Agent(
 
 # Create Linear bot
 bot = LinearBot(
-    token="your-linear-oauth-token",  # or set LINEAR_OAUTH_TOKEN env var
-    signing_secret="your-webhook-secret",  # or set LINEAR_WEBHOOK_SECRET env var
+    token=os.environ["LINEAR_OAUTH_TOKEN"],
+    signing_secret=os.environ["LINEAR_WEBHOOK_SECRET"],
     agent=agent,
     webhook_port=8080,
 )

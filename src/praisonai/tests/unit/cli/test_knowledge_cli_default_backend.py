@@ -72,3 +72,18 @@ def test_a_failure_is_printed_with_its_brackets(stores, monkeypatch):
 
     monkeypatch.setattr(core.Knowledge, "add", fail)
     assert "praisonaiagents[knowledge]" in runner.invoke(cli.app, ["index", "note.txt"]).output
+
+
+@pytest.mark.parametrize("command", ["index", "add"])
+@pytest.mark.parametrize("sources,failed", [
+    (["missing.txt"], 1),
+    (["note.txt", "missing.txt"], 1),
+    (["missing.txt", "empty_folder"], 2),
+])
+def test_a_source_that_is_not_stored_fails_the_command(stores, tmp_path, command, sources, failed):
+    (tmp_path / "empty_folder").mkdir()
+    result = runner.invoke(cli.app, [command, *sources])
+    assert result.exit_code == 1, result.output
+    assert f"{failed} failed source(s)" in result.output
+    assert "Indexing complete" not in result.output and "Error:" not in result.output
+    assert ("1 chunks" in result.output) is ("note.txt" in sources)  # the others are still stored

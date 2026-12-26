@@ -100,6 +100,11 @@ def _fence(text: str) -> str:
     return f"{EXTERNAL_CONTENT_FENCE_OPEN}\n{safe_text}\n{EXTERNAL_CONTENT_FENCE_CLOSE}"
 
 
+def fence_text(text: str) -> str:
+    """Mark the text of an external tool; a very short one is no instruction and stays as it is."""
+    return text if len(text) < MIN_CONTENT_LENGTH_FOR_WRAPPING else _fence(text)
+
+
 def wrap_if_external(tool_name: str, result: Union[str, dict, list, None]) -> Union[str, dict, list, None]:
     """
     Wrap tool result in security markers if it comes from an untrusted source.
@@ -133,6 +138,11 @@ def wrap_if_external(tool_name: str, result: Union[str, dict, list, None]) -> Un
     
     # Fast path: skip non-string results that can't contain injection
     if not isinstance(result, str):
+        # A DeferredToolResult: its note goes to the model now, its value later.
+        if hasattr(result, "late_message") and _is_tool_external(tool_name):
+            import copy
+            result = copy.copy(result)
+            result.note, result.external = fence_text(str(result.note)), True
         return result
     
     # Check if tool is marked as external
@@ -140,11 +150,7 @@ def wrap_if_external(tool_name: str, result: Union[str, dict, list, None]) -> Un
     if not is_external:
         return result
     
-    # Skip wrapping very short results (likely not injected instructions)
-    if len(result) < MIN_CONTENT_LENGTH_FOR_WRAPPING:
-        return result
-    
-    return _fence(result)
+    return fence_text(result)
 
 
 def wrap_request_payload(payload: str) -> str:

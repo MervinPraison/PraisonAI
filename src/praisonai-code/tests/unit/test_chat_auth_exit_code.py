@@ -146,6 +146,37 @@ def test_a_stopped_turn_is_not_run_again(monkeypatch, reason, failed, way):
     assert ("Task interrupted" in result) is not failed
 
 
+@pytest.mark.parametrize("way", ["start", "astart"])
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("reason, failed", [("cancelled", False), ("timeout", True), (None, False)])
+def test_a_cut_turn_of_the_litellm_route_fails_like_the_native_one(
+        monkeypatch, reason, failed, wrapped, way, litellm_cut):
+    """That route answers with a notice, and caller-mode autonomy wraps it in a successful result."""
+    tui = _make_tui()
+
+    class _CutAgent:
+        name = "ChatAgent"
+        tools = ()
+        last_stop_reason = reason
+
+        def start(self, prompt):
+            # No reason: the model's own answer reads like the notice.
+            notice = litellm_cut(self, reason) if reason else "Task interrupted: timeout"
+            return SimpleNamespace(output=notice, success=True, error=None) if wrapped else notice
+
+    if way == "astart":
+        async def astart(self, prompt):
+            return self.start(prompt)
+        _CutAgent.astart = astart
+        monkeypatch.setattr(
+            "praisonai_code._wrapper_bridge.import_wrapper_module",
+            lambda name: SimpleNamespace(run_sync_or_offload=lambda coro, **kw: asyncio.run(coro)))
+    monkeypatch.setattr(tui, "_get_agent", lambda *a, **k: _CutAgent())
+    result = tui.run_single("Hello")
+    assert tui.execution_failed is failed
+    assert result.startswith("Error: ") is failed
+
+
 def test_execution_not_failed_on_success(monkeypatch):
     tui = _make_tui()
 

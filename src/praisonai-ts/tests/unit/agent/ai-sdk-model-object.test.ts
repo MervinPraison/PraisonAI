@@ -111,6 +111,32 @@ describe('AI SDK 6 packages over HTTP', () => {
     expect(server.requests[0].body).toMatchObject({ temperature: 0, max_tokens: 7 });
   });
 
+  it.each(['llm', 'model'] as const)('takes a model object as the `model` of the settings in `%s`', async (option) => {
+    server.setScript([{ status: 404, error: { message: 'no such model' } }, { text: 'ok' }]);
+    const model = createOpenAI({ apiKey: 'dummy', baseURL: server.url }).chat('gpt-4o');
+    const agent = new Agent({
+      ...quiet, stream: false, [option]: { model, temperature: 0, maxTokens: 7, fallbackModels: ['openai/gpt-4o-mini'] },
+      apiKey: 'dummy', baseURL: server.url,
+    });
+    expect(agent.getModel()).toBe('openai/gpt-4o');
+    expect(agent.getBackendSource()).toBe('custom');
+    expect(await agent.chat('hi')).toBe('ok');
+    expect(server.requests.map(({ body }) => body.model)).toEqual(['gpt-4o', 'gpt-4o-mini']);
+    expect(server.requests[0].body).toMatchObject({ temperature: 0, max_tokens: 7 });
+  });
+
+  it('keeps the model object of the settings in a copy of the agent', async () => {
+    server.setScript(() => ({ text: 'ok' }));
+    const llm = { model: MODELS[0][2](), maxTokens: 7 };
+    await forkAgent(new Agent({ ...quiet, llm, stream: false, runId: 'r', attribution: true }), 'other').chat('hi');
+    expect(server.requests[0].body).toMatchObject({ model: 'gpt-4o', max_tokens: 7 });
+    expect(server.requests[0].headers['x-session-id']).toBe('other');
+  });
+
+  it('names the form for settings when it refuses a value', () => {
+    expect(() => new Agent({ ...quiet, llm: { model: { id: 'x' }, promptCaching: true } as any })).toThrow('{ model: anthropic("claude-sonnet-5-5"), promptCaching: true }');
+  });
+
   it('stops the request when the run is cancelled or the reader leaves', async () => {
     server.setScript(() => ({ text: 'one two three', gapMs: 100 }));
     const controller = new AbortController();

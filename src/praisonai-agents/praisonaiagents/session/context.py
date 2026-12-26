@@ -118,6 +118,7 @@ class SessionContext:
     origin: Optional[Origin] = None
     reachable_targets: Optional[List[ReachableTarget]] = None
     account: str = ""
+    session_id: str = ""  # the conversation's key in the host's session store
 
     def to_dict(self) -> dict:
         # asdict already recursively converts nested dataclasses
@@ -158,6 +159,7 @@ class SessionContext:
             user_name=d.get("user_name", ""),
             unified_user_id=d.get("unified_user_id", ""),
             account=d.get("account", ""),
+            session_id=d.get("session_id", ""),
             origin=origin,
             reachable_targets=targets,
         )
@@ -179,6 +181,7 @@ def set_session_context(
     origin: Optional[Origin] = None,
     reachable_targets: Optional[List[ReachableTarget]] = None,
     account: str = "",
+    session_id: str = "",
 ) -> Token:
     """Set the task-local session context. Returns a token for ``clear``."""
     ctx = SessionContext(
@@ -190,6 +193,7 @@ def set_session_context(
         user_name=user_name,
         unified_user_id=unified_user_id,
         account=account,
+        session_id=session_id,
         origin=origin,
         reachable_targets=reachable_targets,
     )

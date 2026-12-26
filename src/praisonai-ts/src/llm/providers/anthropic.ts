@@ -2,10 +2,11 @@
  * Anthropic Provider - Implementation for Anthropic Claude API
  */
 
-import { hasNoEffect, notYetHonoured } from '../../utils/parity-notice';
+import { hasNoEffect } from '../../utils/parity-notice';
 import { BaseProvider, CHAT_SO_FAR } from './base';
 import { convertContent } from './image-parts';
-import { claudeReasoning, claudeVersion } from './reasoning';
+import { anthropicRejectsSamplingParams, claudeChecksThinking, claudeReasoning, claudeVersion, forcedToolText } from './reasoning';
+import { dropStaleThinking } from './thinking-prefix';
 import type {
   ProviderConfig,
   GenerateTextOptions,
@@ -19,33 +20,14 @@ import type {
   ToolCall,
 } from './types';
 import { getEnv } from '../openaiClientOptions';
-import { readObject, readStreamChunk, untilFinished } from '../answer-outcome';
-import { readEventData } from '../sse';
+import { toModelError } from '../model-error';
+import { jsonSchemaOf } from '../../schema/to-json-schema';
+import { schemaFor } from './schema-rules';
+import { claudeUsage } from './usage';
 import { toolCallInput } from '../tool-arguments';
 import { setHidden } from '../../utils/hidden';
 
-function bareAnthropicModel(model: string): string {
-  return model.split('/').pop() ?? model;
-}
-
-/**
- * Claude models from 4.7 on, of every family (e.g. `claude-opus-4-8`,
- * `claude-haiku-5-5`), reject sampling parameters (`temperature`, `top_p`, `top_k`).
- */
-export function anthropicRejectsSamplingParams(model: string): boolean {
-  const [major, minor] = claudeVersion(bareAnthropicModel(model)) ?? [0, 0];
-  return major > 4 || (major === 4 && minor >= 7);
-}
-
-/**
- * Claude 5.1 and later refuse a request that forces a tool call; Haiku takes it. See
- * https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools#forcing-tool-use
- */
-function anthropicRejectsForcedTools(model: string): boolean {
-  const name = bareAnthropicModel(model);
-  const [major, minor] = claudeVersion(name) ?? [0, 0];
-  return !/haiku/i.test(name) && (major > 5 || (major === 5 && minor >= 1));
-}
+export { anthropicRejectsSamplingParams };
 
 /** HTTP status for an error sent inside a stream, so it reads like any other API error. */
 const STREAM_ERROR_STATUS: Record<string, number> = {
@@ -73,16 +55,19 @@ interface AnthropicTool {
 
 export class AnthropicProvider extends BaseProvider {
   readonly providerId = 'anthropic';
-  private apiKey!: string;
-  private baseUrl: string;
+  protected apiKey!: string;
+  private baseUrl!: string;
   /** The thinking before a round of tool calls. Claude wants it back with their results. */
   private readonly thoughts = new WeakMap<object, unknown[]>();
+  /** The mark of the request that the thinking of a message replied to, by its first block. */
+  private readonly marks = new WeakMap<object, string>();
 
   constructor(modelId: string, config: ProviderConfig = {}) {
     super(modelId, config);
     setHidden(this, { apiKey: config.apiKey || getEnv('ANTHROPIC_API_KEY') || '' });
     // Written with /v1 by the AI SDK, and without it by Anthropic's own client.
-    this.baseUrl = (config.baseUrl || getEnv('ANTHROPIC_BASE_URL') || 'https://api.anthropic.com').replace(/\/+$/, '').replace(/\/v1$/, '');
+    const address = config.baseUrl || getEnv('ANTHROPIC_BASE_URL') || 'https://api.anthropic.com';
+    setHidden(this, { baseUrl: address.replace(/\/+$/, '').replace(/\/v1$/, '') });
     
     if (!this.apiKey) {
       throw new Error('ANTHROPIC_API_KEY is required');
@@ -91,13 +76,15 @@ export class AnthropicProvider extends BaseProvider {
 
   async generateText(options: GenerateTextOptions): Promise<GenerateTextResult> {
     return this.withRetry(async () => {
-      const response = await this.send(this.requestBody(options), options.signal);
+      const body = this.requestBody(options);
+      const mark = this.checkThinking(body);
+      const response = await this.send(body, options.signal);
 
-      const data = await response.json();
+      const data = await this.read(response);
       
       let text = '';
       const toolCalls: ToolCall[] = [];
-      const thoughts: unknown[] = [];
+      const thoughts: object[] = [];
       
       for (const block of data.content || []) {
         if (block.type === 'text') {
@@ -116,15 +103,11 @@ export class AnthropicProvider extends BaseProvider {
         }
       }
 
-      this.keepThoughts(toolCalls, thoughts);
+      this.keepThoughts(toolCalls, thoughts, mark);
       return {
         text,
         toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
-        usage: {
-          promptTokens: data.usage?.input_tokens || 0,
-          completionTokens: data.usage?.output_tokens || 0,
-          totalTokens: (data.usage?.input_tokens || 0) + (data.usage?.output_tokens || 0),
-        },
+        usage: claudeUsage(data.usage),
         finishReason: this.mapStopReason(data.stop_reason),
         raw: data,
       };
@@ -134,8 +117,9 @@ export class AnthropicProvider extends BaseProvider {
   async streamText(options: StreamTextOptions): Promise<AsyncIterable<StreamChunk>> {
     const self = this;
     const body = { ...this.requestBody(options), stream: true };
+    const mark = this.checkThinking(body);
     
-    return untilFinished<StreamChunk>({
+    return this.whole({
       async *[Symbol.asyncIterator]() {
         // Nothing has reached the caller yet, so a failed open can be retried.
         const response = await self.withRetry(() => self.send(body, options.signal), undefined, options.signal);
@@ -143,122 +127,105 @@ export class AnthropicProvider extends BaseProvider {
         const toolCalls: ToolCall[] = [];
         const thoughts: Array<Record<string, any>> = [];
         let currentToolCall: Partial<ToolCall> | null = null;
-        let inputTokens = 0;
-        let outputTokens: number | undefined;
+        let usage: Record<string, unknown> = {};
         let stopReason: string | null = null;
         let finished = false;
         const finalChunk = (): StreamChunk => ({
           finishReason: self.mapStopReason(stopReason),
           toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
-          usage: outputTokens !== undefined ? {
-            promptTokens: inputTokens,
-            completionTokens: outputTokens,
-            totalTokens: inputTokens + outputTokens,
-          } : undefined,
+          usage: usage.output_tokens !== undefined ? claudeUsage(usage) : undefined,
         });
 
-        for await (const data of readEventData(response)) {
-          try {
-            const event = JSON.parse(data);
-            
-            if (event.type === 'error') {
-              throw Object.assign(new Error(event.error?.message || 'Anthropic API error'), {
-                status: STREAM_ERROR_STATUS[event.error?.type],
-                type: event.error?.type,
-              });
-            } else if (event.type === 'message_start') {
-              inputTokens = event.message?.usage?.input_tokens ?? 0;
-              outputTokens = event.message?.usage?.output_tokens;
-            } else if (event.type === 'content_block_delta') {
-              if (event.delta?.type === 'text_delta') {
-                const text = event.delta.text;
-                if (options.onToken) options.onToken(text);
-                yield { text };
-              } else if (event.delta?.type === 'input_json_delta') {
-                if (currentToolCall) {
-                  currentToolCall.function!.arguments += event.delta.partial_json;
-                }
-              } else if (event.delta?.type === 'thinking_delta') {
-                if (thoughts.length) thoughts[thoughts.length - 1].thinking += event.delta.thinking;
-              } else if (event.delta?.type === 'signature_delta') {
-                if (thoughts.length) thoughts[thoughts.length - 1].signature += event.delta.signature;
-              }
-            } else if (event.type === 'content_block_start') {
-              if (/^(redacted_)?thinking$/.test(event.content_block?.type)) {
-                thoughts.push({ ...event.content_block, ...(event.content_block.type === 'thinking' ? { thinking: '', signature: '' } : {}) });
-              } else if (event.content_block?.type === 'tool_use') {
-                currentToolCall = {
-                  id: event.content_block.id,
-                  type: 'function',
-                  function: {
-                    name: event.content_block.name,
-                    arguments: '',
-                  },
-                };
-              }
-            } else if (event.type === 'content_block_stop') {
+        for await (const event of self.events(response)) {
+          if (event.type === 'error') {
+            throw toModelError(Object.assign(new Error(event.error?.message || 'Anthropic API error'), {
+              status: STREAM_ERROR_STATUS[event.error?.type],
+              type: event.error?.type,
+            }), self.asked);
+          } else if (event.type === 'message_start') {
+            usage = { ...event.message?.usage };
+          } else if (event.type === 'content_block_delta') {
+            if (event.delta?.type === 'text_delta') {
+              const text = event.delta.text;
+              if (options.onToken) options.onToken(text);
+              yield { text };
+            } else if (event.delta?.type === 'input_json_delta') {
               if (currentToolCall) {
-                // A tool without parameters streams no JSON at all.
-                currentToolCall.function!.arguments ||= '{}';
-                toolCalls.push(currentToolCall as ToolCall);
-                options.onToolCall?.(currentToolCall as ToolCall);
-                currentToolCall = null;
+                currentToolCall.function!.arguments += event.delta.partial_json;
               }
-            } else if (event.type === 'message_delta') {
-              // These counts are cumulative across message_delta events.
-              inputTokens = event.usage?.input_tokens ?? inputTokens;
-              outputTokens = event.usage?.output_tokens ?? outputTokens;
-              stopReason = event.delta?.stop_reason ?? stopReason;
-            } else if (event.type === 'message_stop') {
-              finished = true;
-              self.keepThoughts(toolCalls, thoughts);
-              yield finalChunk();
+            } else if (event.delta?.type === 'thinking_delta') {
+              if (thoughts.length) thoughts[thoughts.length - 1].thinking += event.delta.thinking;
+            } else if (event.delta?.type === 'signature_delta') {
+              if (thoughts.length) thoughts[thoughts.length - 1].signature += event.delta.signature;
             }
-          } catch (e) {
-            // Skip malformed JSON
-            if (!(e instanceof SyntaxError)) throw e;
+          } else if (event.type === 'content_block_start') {
+            if (/^(redacted_)?thinking$/.test(event.content_block?.type)) {
+              thoughts.push({ ...event.content_block, ...(event.content_block.type === 'thinking' ? { thinking: '', signature: '' } : {}) });
+            } else if (event.content_block?.type === 'tool_use') {
+              currentToolCall = {
+                id: event.content_block.id,
+                type: 'function',
+                function: {
+                  name: event.content_block.name,
+                  arguments: '',
+                },
+              };
+            }
+          } else if (event.type === 'content_block_stop') {
+            if (currentToolCall) {
+              // A tool without parameters streams no JSON at all.
+              currentToolCall.function!.arguments ||= '{}';
+              toolCalls.push(currentToolCall as ToolCall);
+              options.onToolCall?.(currentToolCall as ToolCall);
+              currentToolCall = null;
+            }
+          } else if (event.type === 'message_delta') {
+            // These counts are cumulative across message_delta events.
+            for (const [name, count] of Object.entries(event.usage ?? {})) usage[name] = count ?? usage[name];
+            stopReason = event.delta?.stop_reason ?? stopReason;
+          } else if (event.type === 'message_stop') {
+            finished = true;
+            self.keepThoughts(toolCalls, thoughts, mark);
+            yield finalChunk();
           }
         }
         // Some gateways leave out message_stop. Without a stop reason the answer was cut.
         if (stopReason && !finished) yield finalChunk();
       },
-    }, readStreamChunk, options.signal);
+    }, options.signal);
   }
 
   async generateObject<T = any>(options: GenerateObjectOptions<T>): Promise<GenerateObjectResult<T>> {
-    const { systemPrompt, messages } = this.extractSystemPrompt(options.messages);
+    const { system, messages } = this.splitSystem(options.messages);
     
     // Add JSON instruction to system prompt
-    const jsonSystemPrompt = `${systemPrompt}\n\nYou must respond with valid JSON matching this schema:\n${this.schemaText(options.schema)}`;
+    const jsonSystemPrompt = `${system}\n\nYou must respond with valid JSON matching this schema:\n${this.schemaText(options.schema)}`;
     
-    return this.withRetry(async () => {
-      const response = await this.send({
+    // Claude has this from 4.5 on, and not when it is to continue a text.
+    const [major, minor] = claudeVersion(this.modelId) ?? [0, 0];
+    const takesSchema = (major > 4 || (major === 4 && minor >= 5)) && messages[messages.length - 1]?.role !== 'assistant';
+    const schema = takesSchema ? schemaFor('claude', jsonSchemaOf(options.schema)) : undefined;
+
+    return this.withRetry(() => this.askFor(schema, async (native) => {
+      const params = this.answerParams(options, messages);
+      const body = {
         model: this.modelId,
         system: jsonSystemPrompt,
-        ...this.answerParams(options, messages),
-        stop_sequences: options.stop,
+        ...params,
+        ...(native ? { output_config: { ...params.output_config, format: { type: 'json_schema', schema: native } } } : {}),
         ...this.earlierTools(messages),
-      }, options.signal);
+      };
+      this.checkThinking(body);
+      const response = await this.send(body, options.signal);
 
-      const data = await response.json();
-      let text = '';
-      
-      for (const block of data.content || []) {
-        if (block.type === 'text') {
-          text += block.text;
-        }
-      }
-
+      const data = await this.read(response);
+      const text = (data.content || []).map((block: any) => (block.type === 'text' ? block.text : '')).join('');
       return {
-        object: readObject<T>(text, this.mapStopReason(data.stop_reason) === 'length'),
-        usage: {
-          promptTokens: data.usage?.input_tokens || 0,
-          completionTokens: data.usage?.output_tokens || 0,
-          totalTokens: (data.usage?.input_tokens || 0) + (data.usage?.output_tokens || 0),
-        },
+        object: await this.objectIn<T>(text, this.mapStopReason(data.stop_reason), options.schema),
+        usage: claudeUsage(data.usage),
         raw: data,
       };
-    }, options.maxRetries, options.signal);
+    }), options.maxRetries, options.signal);
   }
 
   private send(body: unknown, signal?: AbortSignal): Promise<Response> {
@@ -269,18 +236,16 @@ export class AnthropicProvider extends BaseProvider {
   }
 
   private requestBody(options: GenerateTextOptions) {
-    const { systemPrompt, messages } = this.extractSystemPrompt(options.messages);
+    const { system, messages } = this.splitSystem(options.messages);
     const choice = options.tools?.length ? this.formatToolChoice(options.toolChoice) : undefined;
     // Where a call cannot be forced, Claude is asked for it.
-    const ask = choice && choice.type !== 'none' && anthropicRejectsForcedTools(this.modelId)
-      ? `Call ${choice.name ? `the \`${choice.name}\` tool` : 'at least one of your tools'} before you answer.` : '';
+    const ask = choice && forcedToolText(this.modelId, options.toolChoice);
     return {
       model: this.modelId,
-      system: ask && systemPrompt ? `${systemPrompt}\n\n${ask}` : ask || systemPrompt,
+      system: ask && system ? `${system}\n\n${ask}` : ask || system,
       ...this.answerParams(options, messages, Boolean(choice && choice.type !== 'none' && !ask)),
       tools: options.tools ? this.formatTools(options.tools) : undefined,
       tool_choice: ask ? undefined : choice,
-      stop_sequences: options.stop,
       ...(options.tools?.length ? {} : this.earlierTools(messages)),
     };
   }
@@ -292,20 +257,33 @@ export class AnthropicProvider extends BaseProvider {
     const plain = forced || asked.some((msg) => !this.thoughts.has(msg.tool_calls![0]));
     const { thinking, effort, maxTokens } = claudeReasoning(this.modelId, options.reasoningEffort, limit, plain);
     const thinks = thinking !== undefined && thinking.type !== 'disabled';
+    // From Claude 5 on it also thinks unasked. An unknown name is taken for a new model.
+    const [major] = claudeVersion(this.modelId) ?? [5];
+    const mayThink = thinks || (major >= 5 && !thinking);
     for (const name of ['seed', 'frequencyPenalty', 'presencePenalty'] as const) {
-      if (options[name] !== undefined) notYetHonoured('Agent', `llm.${name}`, 'Claude has no such setting, so it is not sent.');
+      if (options[name] !== undefined) hasNoEffect('Agent', `llm.${name}`, 'Claude has no such setting, so it is not sent.');
     }
     return {
       max_tokens: maxTokens ?? limit ?? 4096,
-      messages: this.formatMessages(messages, thinks),
+      messages: this.formatMessages(messages, mayThink),
+      stop_sequences: options.stop,
       ...this.samplingParams(options, thinks),
       ...(thinking ? { thinking } : {}),
       ...(effort ? { output_config: { effort } } : {}),
+      ...(options.promptCaching ? { cache_control: { type: 'ephemeral' } } : {}),
     };
   }
 
-  private keepThoughts(calls: ToolCall[], thoughts: unknown[]): void {
-    if (calls.length > 0 && thoughts.length > 0) this.thoughts.set(calls[0], thoughts);
+  private keepThoughts(calls: ToolCall[], thoughts: object[], mark: string | undefined): void {
+    if (calls.length === 0 || thoughts.length === 0) return;
+    this.thoughts.set(calls[0], thoughts);
+    if (mark) this.marks.set(thoughts[0], mark);
+  }
+
+  /** Leaves out thinking that Claude would refuse in this request, and returns the mark for the next. */
+  private checkThinking({ system, tools, messages }: { system?: string; tools?: AnthropicTool[]; messages: AnthropicMessage[] }): string | undefined {
+    if (!tools || !claudeChecksThinking(this.modelId)) return undefined;
+    return dropStaleThinking([system, tools], messages, ({ content }) => (Array.isArray(content) && content[0] ? this.marks.get(content[0]) : undefined));
   }
 
   /** Claude decides by itself (`auto`) when nothing is sent. */
@@ -337,19 +315,10 @@ export class AnthropicProvider extends BaseProvider {
         : `${this.modelId} takes a temperature or a topP, so only the temperature is sent.`);
     }
     if (refuses || thinks) return {};
-    // A given top_p replaces the default temperature.
-    const temperature = options.temperature ?? (options.topP === undefined ? 0.7 : undefined);
     return {
-      ...(temperature !== undefined ? { temperature } : { top_p: options.topP }),
+      ...(options.temperature !== undefined ? { temperature: options.temperature } : { top_p: options.topP }),
       ...(options.topK !== undefined ? { top_k: options.topK } : {}),
     };
-  }
-
-  private extractSystemPrompt(messages: Message[]): { systemPrompt: string; messages: Message[] } {
-    const systemMessages = messages.filter(m => m.role === 'system');
-    const otherMessages = messages.filter(m => m.role !== 'system');
-    const systemPrompt = systemMessages.map(m => m.content).join('\n');
-    return { systemPrompt, messages: otherMessages };
   }
 
   protected formatMessages(messages: Message[], withThoughts = false): AnthropicMessage[] {

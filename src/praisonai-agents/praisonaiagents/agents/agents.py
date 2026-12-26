@@ -174,9 +174,11 @@ Expected Output: {task.expected_output}."""
     task_prompt += "\nPlease provide only the final result of your work. Do not add any conversation or extra explanation."
     return task_prompt
 
-def _execute_with_agent_sync(executor_agent, task_prompt, task, tools, stream=None):
+def _execute_with_agent_sync(executor_agent, task_prompt, task, tools, stream=None, task_description=None):
     """
     Execute task with agent synchronously (DRY helper).
+
+    ``task_description`` is the description with its variables filled in.
     """
     if task.images:
         return executor_agent.chat(
@@ -186,7 +188,7 @@ def _execute_with_agent_sync(executor_agent, task_prompt, task, tools, stream=No
             output_pydantic=task.output_pydantic,
             stream=stream,
             task_name=task.name,
-            task_description=task.description,
+            task_description=task_description or task.description,
             task_id=task.id
         )
     else:
@@ -197,11 +199,11 @@ def _execute_with_agent_sync(executor_agent, task_prompt, task, tools, stream=No
             output_pydantic=task.output_pydantic,
             stream=stream,
             task_name=task.name,
-            task_description=task.description,
+            task_description=task_description or task.description,
             task_id=task.id
         )
 
-async def _execute_with_agent_async(executor_agent, task_prompt, task, tools, stream=None):
+async def _execute_with_agent_async(executor_agent, task_prompt, task, tools, stream=None, task_description=None):
     """
     Execute task with agent asynchronously (DRY helper).
     """
@@ -213,7 +215,7 @@ async def _execute_with_agent_async(executor_agent, task_prompt, task, tools, st
             output_pydantic=task.output_pydantic,
             stream=stream,
             task_name=task.name,
-            task_description=task.description,
+            task_description=task_description or task.description,
             task_id=task.id
         )
     else:
@@ -224,7 +226,7 @@ async def _execute_with_agent_async(executor_agent, task_prompt, task, tools, st
             output_pydantic=task.output_pydantic,
             stream=stream,
             task_name=task.name,
-            task_description=task.description,
+            task_description=task_description or task.description,
             task_id=task.id
         )
 
@@ -437,10 +439,11 @@ def _execute_task_handler(agents_instance, task_id):
     through this synchronous path.
     """
     import asyncio
+    from ..agent.chat_mixin import _start_handler
 
     task = agents_instance.tasks[task_id]
     context = _build_handler_context(agents_instance, task)
-    result = task.handler(context)
+    result = _start_handler(task.handler, context)
     if asyncio.iscoroutine(result):
         result = _resolve_coroutine_sync(result)
     return _finalize_task_handler_result(agents_instance, task, result)
@@ -453,10 +456,11 @@ async def _aexecute_task_handler(agents_instance, task_id):
     coroutine so an ``async def`` handler runs instead of being stringified.
     """
     import asyncio
+    from ..agent.chat_mixin import _start_handler
 
     task = agents_instance.tasks[task_id]
     context = _build_handler_context(agents_instance, task)
-    result = task.handler(context)
+    result = _start_handler(task.handler, context)
     if asyncio.iscoroutine(result):
         result = await result
     return _finalize_task_handler_result(agents_instance, task, result)
@@ -585,6 +589,7 @@ def _build_execution_context(agents_instance, task_id, skip_memory_init=False):
     if executor_agent is None and getattr(task, 'agent_config', None):
         executor_agent = agents_instance._create_agent_from_config(task.agent_config)
         task.agent = executor_agent
+        agents_instance._join_batch_item(executor_agent)
     
     # Validate executor agent exists
     if executor_agent is None:
@@ -661,6 +666,9 @@ def _build_execution_context(agents_instance, task_id, skip_memory_init=False):
     if task.context:
         context_results = []  # Collect contexts then de-duplicate
         for context_item in task.context:
+            result = getattr(context_item, "result", None)
+            if extra_context and result and f"\n{context_item.name}: {result.raw}" in extra_context:
+                continue  # the workflow process already added this output
             # Use the centralized helper function
             context_str = process_task_context(context_item, agents_instance.verbose, agents_instance.user_id)
             # Only add non-empty context strings
@@ -735,17 +743,8 @@ def _process_task_result(agents_instance, context, agent_output):
     # An answer that the agent's guardrail emptied is a result, not missing output.
     task._guardrail_emptied = _emptied(_last_turn(turns, executor_agent), agent_output)
     if agent_output or task._guardrail_emptied:
-        # Store the response in memory
-        if task.memory and agent_output:
-            try:
-                task.store_in_memory(
-                    content=agent_output,
-                    agent_name=executor_agent.display_name,
-                    task_id=task_id
-                )
-            except Exception as e:
-                logger.error(f"Failed to store agent output in memory: {e}")
-
+        # Task.execute_callback stores the answer, once the guardrail and any
+        # reviewer have settled its text.
         task_output = TaskOutput(
             description=task.description,
             summary=task.description[:10],
@@ -756,7 +755,8 @@ def _process_task_result(agents_instance, context, agent_output):
         
         # Add token metrics if available
         if llm and hasattr(llm, 'last_token_metrics'):
-            token_metrics = llm.last_token_metrics
+            # The turn's own, if known: forks of an agent use one llm at the same time.
+            token_metrics = (_last_turn(turns, executor_agent) or {}).get("token_metrics") or llm.last_token_metrics
             if token_metrics:
                 task_output.token_metrics = token_metrics
 
@@ -1297,6 +1297,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         self._team_stopped = False
         self._stop_error: Optional[BaseException] = None  # why, if it was a task's error
         self._graceful_after_stop: set[int] = set()
+        self._task_forks = {}  # task id -> its own fork of an Agent shared in the batch
         self._state_lock = threading.Lock()  # Thread-safe state mutations
         self.verbose = _verbose
         self.max_retries = _max_retries
@@ -1433,7 +1434,19 @@ class AgentTeam(SpawnAnnounceProtocol):
             # workflows alone so unnamed graph nodes keep their IDs and labels.
             if process == "workflow":
                 used_names = {task.name for task in tasks if task.name}
+                first_by_name = {}
                 for task in tasks:
+                    if task.name and first_by_name.setdefault(task.name, task) is not task:
+                        # A shared name would lead back to the first task, again and again.
+                        base, number = task.name, 2
+                        while f"{base} ({number})" in used_names:
+                            number += 1
+                        task.name = f"{base} ({number})"
+                        used_names.add(task.name)
+                        logger.warning(
+                            "process='workflow' runs tasks by name, and two of its tasks are named "
+                            "%r. The later one is now %r. Give each task its own name.", base, task.name,
+                        )
                     if not task.name:
                         name = f"task_{task.id}"
                         while name in used_names:
@@ -1715,6 +1728,10 @@ class AgentTeam(SpawnAnnounceProtocol):
         # (which would block the event loop and duplicate a failed backend attempt)
         # when the async init above did not populate task.memory.
         context = _build_execution_context(self, task_id, skip_memory_init=True)
+        if task_id in self._task_forks:  # see _run_async_batch; a retry keeps its fork
+            if self._task_forks[task_id] is None:
+                self._task_forks[task_id] = context.executor_agent._fork_history()
+            context.executor_agent = self._task_forks[task_id]
 
         # Execute with agent using DRY helper. The permit from the
         # ConcurrencyRegistry (no-op when no limit is set) is keyed on the
@@ -1727,7 +1744,8 @@ class AgentTeam(SpawnAnnounceProtocol):
             async with get_concurrency_registry().throttle(context.executor_agent.name):
                 agent_output = await _execute_with_agent_async(
                     context.executor_agent, context.task_prompt, context.task,
-                    context.tools, stream=self.stream
+                    context.tools, stream=self.stream,
+                    task_description=context.task_description
                 )
 
             # Process result using DRY helper
@@ -1810,6 +1828,8 @@ class AgentTeam(SpawnAnnounceProtocol):
                 f"Task {task_id} was rejected by a reviewer after "
                 f"{_task_retry_limit(self, task)} retries. Last reason: {reason}"
             )
+        # Reported in task_errors if this was the last attempt; the next one clears it.
+        task._last_error = RuntimeError(f"Task output was rejected by a reviewer: {reason}")
         task.retry_count += 1
         task.status = "in progress"
         return task_output, True
@@ -1872,6 +1892,8 @@ class AgentTeam(SpawnAnnounceProtocol):
                 f"Task failed {failure} after {task.retry_count} retries. Last error: {error}"
             ) from processing_error
 
+        # Reported in task_errors if this was the last attempt; the next one clears it.
+        task._last_error = RuntimeError(f"Task guardrail validation failed: {error}")
         task.retry_count += 1
         task.status = "in progress"
         logger.warning("Task %s: Guardrail validation failed (retry %s): %s", task_id, task.retry_count, error)
@@ -2096,6 +2118,38 @@ class AgentTeam(SpawnAnnounceProtocol):
             task.status = "failed"  # Set failed status to match sync behavior
             logger.info(f"Task {task_id} failed after {retries} attempts.")
         self._enforce_on_error(task_id, task)
+
+    async def _run_async_batch(self, batch):
+        """Run queued ``(task_id, coroutine)`` pairs at the same time.
+
+        An Agent takes one turn at a time and shows each turn the ones before
+        it. Tasks of this batch that share an Agent get a fork each, so they
+        overlap and do not see each other's prompts. Their turns are added to
+        the Agent's history afterwards, in task order. An Agent with a stored
+        session, or a backend that keeps the conversation, still takes the
+        turns itself, so its transcript stays in order.
+        """
+        by_agent = {}
+        for task_id, _ in batch:
+            agent = self.tasks[task_id].agent
+            if hasattr(agent, "_fork_history") and not any(
+                getattr(agent, name, None) for name in (
+                    "_db", "_session_id", "_history_session_id", "auto_save", "backend", "_cli_backend", "_runtime_config")
+            ):
+                by_agent.setdefault(id(agent), (agent, []))[1].append(task_id)
+        shared = []
+        for agent, ids in by_agent.values():
+            if len(ids) > 1:
+                agent.agent_id  # made on first use: before the forks, so that they keep it
+                shared.append((agent, ids, {id(m): m for m in agent.chat_history}))
+        self._task_forks = {task_id: None for _, ids, _ in shared for task_id in ids}
+        try:
+            return await self._gather_with_isolation([coro for _, coro in batch])
+        finally:
+            forks, self._task_forks = self._task_forks, {}
+            for agent, ids, known in shared:
+                for fork in filter(None, map(forks.get, ids)):
+                    agent._adopt_fork(fork, known)
 
     async def _gather_with_isolation(self, coros):
         """Gather async tasks with exception isolation.
@@ -2406,7 +2460,7 @@ class AgentTeam(SpawnAnnounceProtocol):
                     # pending in the current batch, flush first so its context
                     # is available before this one reads it.
                     if self._depends_on_pending(task, tasks_to_run):
-                        await self._gather_with_isolation([c for _, c in tasks_to_run])
+                        await self._run_async_batch(tasks_to_run)
                         tasks_to_run = []
                     # The predecessor may have run synchronously (no batch),
                     # or may just have finished in the batch flushed above.
@@ -2417,7 +2471,7 @@ class AgentTeam(SpawnAnnounceProtocol):
                 else:
                     # If we encounter a sync task, we must wait for the previous async tasks to finish.
                     if tasks_to_run:
-                        await self._gather_with_isolation([c for _, c in tasks_to_run])
+                        await self._run_async_batch(tasks_to_run)
                         tasks_to_run = []
                     if self._deps_failed(task_id) and not self._should_continue_on_dep_failure(task_id):
                         task.status = "failed"
@@ -2430,7 +2484,7 @@ class AgentTeam(SpawnAnnounceProtocol):
                     await loop.run_in_executor(None, copy_context_to_callable(lambda tid=task_id: self.run_task(tid)))
 
             if tasks_to_run:
-                await self._gather_with_isolation([c for _, c in tasks_to_run])
+                await self._run_async_batch(tasks_to_run)
                 
         elif self.process == "sequential":
             async_tasks_to_run = []  # list of (task_id, coroutine)
@@ -2439,7 +2493,7 @@ class AgentTeam(SpawnAnnounceProtocol):
                 """Execute all pending async tasks"""
                 nonlocal async_tasks_to_run
                 if async_tasks_to_run:
-                    await self._gather_with_isolation([c for _, c in async_tasks_to_run])
+                    await self._run_async_batch(async_tasks_to_run)
                     async_tasks_to_run = []
 
             async for task_id in process.asequential():
@@ -2801,7 +2855,8 @@ class AgentTeam(SpawnAnnounceProtocol):
         with _record_turns():
             agent_output = _execute_with_agent_sync(
                 context.executor_agent, context.task_prompt, context.task,
-                context.tools, stream=self.stream
+                context.tools, stream=self.stream,
+                task_description=context.task_description
             )
 
             # Process result using DRY helper
@@ -3498,6 +3553,26 @@ class AgentTeam(SpawnAnnounceProtocol):
             )
         return item_input
 
+    @contextlib.contextmanager
+    def _batch_item_histories(self):
+        """Scope in which the agents keep one batch item's messages from the next item."""
+        from ..agent.agent import _agents_with_private_history, _isolate_agent_histories
+        agents = _agents_with_private_history([*(self.agents or []), *(task.agent for task in self.tasks.values())])
+        # A Session() object saves its agents' history itself, after the batch.
+        agents = [agent for agent in agents if getattr(agent, "_owner_session_id", None) is None]
+        with _isolate_agent_histories(agents, None) as self._batch_item_agent_ids:
+            try:
+                yield
+            finally:
+                self._batch_item_agent_ids = None
+
+    def _join_batch_item(self, agent):
+        """Keep the messages of an agent that a batch item created in that item too."""
+        agent_ids = getattr(self, "_batch_item_agent_ids", None)
+        if agent_ids is not None:
+            from ..agent.agent import _agents_with_private_history
+            agent_ids.update(id(a) for a in _agents_with_private_history([agent]))
+
     def start_for_each(
         self,
         inputs,
@@ -3556,7 +3631,8 @@ class AgentTeam(SpawnAnnounceProtocol):
                         item_vars = self._validate_batch_input(item_input, index)
                         self.variables = {**base_variables, **item_vars}
                         self._reset_task_state_for_item()
-                        result["output"] = self.start(output=output, **kwargs)
+                        with self._batch_item_histories():
+                            result["output"] = self.start(output=output, **kwargs)
                         self._raise_if_stopped()
                         result["success"] = True
                     except Exception as exc:  # noqa: BLE001
@@ -3608,7 +3684,8 @@ class AgentTeam(SpawnAnnounceProtocol):
                         item_vars = self._validate_batch_input(item_input, index)
                         self.variables = {**base_variables, **item_vars}
                         self._reset_task_state_for_item()
-                        result["output"] = await self.astart(**kwargs)
+                        with self._batch_item_histories():
+                            result["output"] = await self.astart(**kwargs)
                         self._raise_if_stopped()
                         result["success"] = True
                     except Exception as exc:  # noqa: BLE001
@@ -4254,6 +4331,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         """
         if protocol == "http":
             # Use centralized server registry
+            from ..agent.chat_mixin import _chat_or_raise_if_cut
 
             if not self.agents:
                 logger.warning("No agents to launch for HTTP mode. Add agents to the Agents instance first.")
@@ -4364,7 +4442,7 @@ class AgentTeam(SpawnAnnounceProtocol):
                                 from ..trace.context_events import copy_context_to_callable
                                 loop = asyncio.get_running_loop()
                                 # Correctly pass current_input to the lambda for closure
-                                response = await loop.run_in_executor(None, copy_context_to_callable(lambda ci=current_input: agent_instance.chat(ci)))
+                                response = await loop.run_in_executor(None, copy_context_to_callable(lambda ci=current_input: _chat_or_raise_if_cut(agent_instance, ci)))
                             
                             # Store this agent's result
                             results.append({
@@ -4443,7 +4521,7 @@ class AgentTeam(SpawnAnnounceProtocol):
                                 # Use copy_context_to_callable to propagate contextvars (needed for trace emission)
                                 from ..trace.context_events import copy_context_to_callable
                                 loop = asyncio.get_running_loop()
-                                response = await loop.run_in_executor(None, copy_context_to_callable(lambda q=query: agent.chat(q)))
+                                response = await loop.run_in_executor(None, copy_context_to_callable(lambda q=query: _chat_or_raise_if_cut(agent, q)))
                             
                             return {
                                 "agent": agent.display_name,
@@ -5176,10 +5254,15 @@ class AgentTeam(SpawnAnnounceProtocol):
         timeout: Optional[float] = None,
         agent_ids: Optional[List[str]] = None
     ) -> List[SubAgentCompletionEvent]:
-        """Wait for sub-agent completions (optional blocking method)."""
+        """Wait for sub-agent completions (optional blocking method).
+
+        By default this waits for the sub-agents still running and returns every
+        retained completion, also those from before the call and after a timeout.
+        A non-empty ``agent_ids`` limits both the wait and the result to those sub-agents.
+        """
         import time as time_module
         start_time = time_module.time()
-        
+
         # Read target agents inside lock to avoid race condition
         with self._spawn_lock:
             target_agents = agent_ids or list(self._spawned_agents.keys())
@@ -5201,7 +5284,7 @@ class AgentTeam(SpawnAnnounceProtocol):
                 
                 # Return if all target agents are completed
                 if completed_agents >= set(target_agents):
-                    return [e for e in self._completion_events if e.agent_id in target_agents]
+                    return [e for e in self._completion_events if agent_ids is None or e.agent_id in target_agents]
             
             # Check timeout
             if timeout and (time_module.time() - start_time) > timeout:
@@ -5212,7 +5295,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         
         # Return whatever completions we have
         with self._spawn_lock:
-            return [e for e in self._completion_events if e.agent_id in target_agents]
+            return [e for e in self._completion_events if agent_ids is None or e.agent_id in target_agents]
     
     def _handle_sub_agent_completion(self, event: Event) -> None:
         """Internal handler for sub-agent completion events."""
@@ -5470,7 +5553,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         
         # Return completed events
         with self._spawn_lock:
-            return [e for e in self._completion_events if e.agent_id in target_agents]
+            return [e for e in self._completion_events if agent_ids is None or e.agent_id in target_agents]
 
     def __enter__(self):
         """Context manager entry point for resource management."""

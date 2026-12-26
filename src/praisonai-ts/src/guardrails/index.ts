@@ -83,6 +83,8 @@ export interface GuardrailContext {
   agentName?: string;
   sessionId?: string;
   metadata?: Record<string, any>;
+  /** Aborts when the run ends before the check does: pass it to the requests that the check makes. */
+  signal?: AbortSignal;
 }
 
 export interface GuardrailConfig {

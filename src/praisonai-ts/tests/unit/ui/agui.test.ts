@@ -109,7 +109,7 @@ it('ends a failed run with RUN_ERROR, and refuses input without a question', asy
   await serve();
   const events = await run(input([user('hi')]));
   expect(events.map((e) => e.type)).toEqual(['RUN_STARTED', 'RUN_ERROR']);
-  expect(events[1].message).toMatch('no such model');
+  expect(events[1].message).toBe('The model call failed: format error (status 400).');
   for (const body of [{}, input([]), input([user('')]), input([user('hi'), { id: 'a', role: 'assistant', content: 'x' }])]) {
     expect((await post(body)).status).toBe(400);
   }
@@ -118,7 +118,7 @@ it('ends a failed run with RUN_ERROR, and refuses input without a question', asy
 it('keeps the key out of RUN_ERROR', async () => {
   await serve({ agent: newAgent({ llm: 'anthropic/claude-x', apiKey: 'plainkey1\nplainkey2' }) });
   const { message } = (await run(input([user('hi')])))[1];
-  expect(message).toMatch('is an invalid header value');
+  expect(message).toBe('The model call failed: auth.');
   expect(message).not.toMatch('plainkey');
 });
 

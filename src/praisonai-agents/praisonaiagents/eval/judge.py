@@ -15,6 +15,7 @@ Example:
 """
 
 import os
+import re
 from praisonaiagents._logging import get_logger
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Type, TYPE_CHECKING
@@ -55,6 +56,17 @@ class JudgeConfig:
         if self.model is None:
             self.model = os.getenv("OPENAI_MODEL_NAME", DEFAULT_MODEL)
 
+
+# The only reply that _parse_judge_response can read a score from.
+_RESPONSE_FORMAT = """Respond in this EXACT format:
+SCORE: [number 1-10]
+REASONING: [brief explanation]
+SUGGESTIONS:
+- [improvement suggestion 1]
+- [improvement suggestion 2]
+"""
+
+
 @dataclass
 class JudgeCriteriaConfig:
     """
@@ -70,8 +82,10 @@ class JudgeCriteriaConfig:
     Attributes:
         name: Name of the criteria configuration
         description: Description of what is being evaluated
-        prompt_template: Custom prompt template with {output} placeholder
-        scoring_dimensions: List of dimensions to score (e.g., ["efficiency", "safety"])
+        prompt_template: Custom prompt template with {output} placeholder. The reply
+            format is added unless the template asks for a "SCORE:" line itself.
+        scoring_dimensions: Dimensions to score (e.g., ["efficiency", "safety"]),
+            named in the prompt together with the added reply format
         threshold: Score threshold for passing (default: 7.0)
     
     Example:
@@ -133,13 +147,7 @@ Scoring Guidelines:
 - 2-3: Mostly incorrect but shows some understanding
 - 1: Completely wrong or irrelevant
 
-Respond in this EXACT format:
-SCORE: [number 1-10]
-REASONING: [brief explanation]
-SUGGESTIONS:
-- [improvement suggestion 1]
-- [improvement suggestion 2]
-"""
+""" + _RESPONSE_FORMAT
     
     # Default prompt for criteria evaluation
     CRITERIA_PROMPT = """You are an expert evaluator. Evaluate the output against the given criteria.
@@ -157,13 +165,7 @@ Score the output from 1-10 based on how well it meets the criteria.
 - 2-3: Barely meets criteria
 - 1: Does not meet criteria at all
 
-Respond in this EXACT format:
-SCORE: [number 1-10]
-REASONING: [brief explanation]
-SUGGESTIONS:
-- [improvement suggestion 1]
-- [improvement suggestion 2]
-"""
+""" + _RESPONSE_FORMAT
     
     def __init__(
         self,
@@ -246,12 +248,18 @@ SUGGESTIONS:
             # Domain-agnostic mode: use custom prompt template
             template = self.criteria_config.prompt_template
             # Support common placeholders
-            return template.format(
+            prompt = template.format(
                 output=output,
                 input=input_text or "Not provided",
                 input_text=input_text or "Not provided",
                 expected=expected or "Not specified",
             )
+            if re.search(r"\bscore\W*:[ \t]*\S", template, re.IGNORECASE):
+                return prompt
+            dimensions = ", ".join(self.criteria_config.scoring_dimensions or [])
+            if dimensions:
+                prompt += f"\n\nScore these dimensions together: {dimensions}"
+            return f"{prompt}\n\n{_RESPONSE_FORMAT}"
         
         # Use instance criteria if not provided
         effective_criteria = criteria or self.criteria

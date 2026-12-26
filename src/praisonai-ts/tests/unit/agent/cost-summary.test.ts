@@ -18,6 +18,8 @@ afterEach(async () => { jest.restoreAllMocks(); await server.close(); });
 const PATHS: Array<[string, () => Record<string, any>]> = [
   ['an OpenAI model name', () => ({ llm: 'gpt-4o-mini', apiKey: 'test', baseURL: server.url })],
   ['a model of openaiCompatible()', () => ({ llm: openaiCompatible('m', { apiKey: 'test', baseURL: server.url }) })],
+  ['a model on NVIDIA NIM', () => ({ llm: 'nvidia-nim/meta/llama-3', apiKey: 'test', baseURL: server.url })],
+  ['a local model by name', () => ({ llm: 'ollama/llama3', baseURL: server.url })],
   ['a Claude model name', () => ({ llm: 'anthropic/claude-x', apiKey: 'test', baseURL: server.url })],
   ['a Claude model object', () => ({ llm: createAnthropic({ apiKey: 'test', baseURL: server.url })('claude-x') })],
   ['a Gemini model object', () => ({ llm: createGoogleGenerativeAI({ apiKey: 'test', baseURL: server.geminiUrl })('gemini-x') })],
@@ -41,6 +43,17 @@ it('adds up over the runs of one agent, at the price of its model', async () => 
   await agent.chat('two');
   expect(agent.costSummary).toMatchObject({ tokensIn: 2000, tokensOut: 2000, llmCalls: 2 });
   expect(agent.totalCost).toBeCloseTo(2 * 0.00075, 10);
+});
+
+it.each([['gpt-4.1', 0.25], ['gpt-4o', 0.5], ['gpt-5.4', 0.1]])('counts what %s read from its cache at %s of the price', async (llm, part) => {
+  const cost = async (cached_tokens: number) => {
+    const message = { role: 'assistant', content: 'ok' };
+    server.setScript([{ body: { choices: [{ index: 0, finish_reason: 'stop', message }], usage: { prompt_tokens: 1e6, completion_tokens: 0, prompt_tokens_details: { cached_tokens } } } }]);
+    const agent = new Agent({ ...quiet, llm, apiKey: 'test', baseURL: server.url, stream: false });
+    await agent.chat('hi');
+    return agent.totalCost;
+  };
+  expect(await cost(1e6) / await cost(0)).toBeCloseTo(part, 5);
 });
 
 it('counts a stream once when the server repeats its usage as it grows', async () => {
@@ -78,6 +91,14 @@ describe('a server that rejects stream_options', () => {
     await capped.chat('four');
     expect(warn).toHaveBeenCalledTimes(1);
     expect(String(warn.mock.calls[0][0])).toContain('maxBudget');
+  });
+
+  it.each(REFUSALS)('%s still answers a model of the AI SDK, and is asked only once', async (_how, status, body) => {
+    server.setScript((request) => request.body.stream_options ? { status, body } : { text: 'ok' });
+    const agent = new Agent({ ...quiet, llm: 'openai-compatible/m', apiKey: 'test', baseURL: server.url, stream: true });
+    expect(await agent.chat('one')).toBe('ok');
+    expect(await agent.chat('two')).toBe('ok');
+    expect(server.requests.map((r) => Boolean(r.body.stream_options))).toEqual([true, false, false]);
   });
 
   it('is asked again when the request fails for another, unnamed reason', async () => {

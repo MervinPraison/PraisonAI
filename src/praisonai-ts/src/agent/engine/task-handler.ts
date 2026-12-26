@@ -5,7 +5,7 @@
  * `praisonaiagents/workflows/workflows.py::_run_step`. The handler is called
  * with a workflow context; a `StepResult`-shaped return contributes its
  * `output`, merges its `variables` into the run scope and may stop the
- * workflow, while any other return value is stringified. A throwing handler
+ * workflow, while any other return value becomes text: an object as JSON. A throwing handler
  * fails the step instead of the whole run.
  */
 
@@ -53,6 +53,16 @@ function isStepResult(value: unknown): value is HandlerStepResult {
     return 'output' in v || 'variables' in v || 'stopWorkflow' in v || 'stop_workflow' in v;
 }
 
+/** What the handler gave as the text of the task's answer. A task with a schema reads it as JSON. */
+function textOf(value: unknown, task: Task): string | null {
+    if (value === undefined || value === null) return null;
+    if (typeof value !== 'object') return String(value);
+    if ((task.outputJson ?? task.outputPydantic) != null) return JSON.stringify(value);
+    const text = String(value);
+    if (text !== '[object Object]') return text;
+    try { return JSON.stringify(value) ?? text; } catch { return text; }
+}
+
 /**
  * Run `task.handler` with `context`.
  *
@@ -70,7 +80,7 @@ export async function runTaskHandler(
             const step = returned;
             const result: HandlerResult = {
                 success: true,
-                output: step.output === undefined || step.output === null ? null : String(step.output),
+                output: textOf(step.output, task),
                 stop: Boolean(step.stopWorkflow ?? step.stop_workflow),
             };
             if (step.variables) result.variables = { ...step.variables };
@@ -78,7 +88,7 @@ export async function runTaskHandler(
         }
         return {
             success: true,
-            output: returned === undefined || returned === null ? null : String(returned),
+            output: textOf(returned, task),
             stop: false,
         };
     } catch (err) {

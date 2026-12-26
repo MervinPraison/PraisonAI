@@ -147,3 +147,34 @@ def test_success_is_false_on_a_partial_chunk_failure():
         assert len(result.errors) == 1
         assert "chunk(s) failed to index" in result.errors[0]
         assert result.success is False
+
+
+def _add_page(monkeypatch, stored):
+    """``add()`` of a page with two chunks, whose store calls answer ``stored``."""
+    from types import SimpleNamespace
+
+    page = SimpleNamespace(content=b"", headers={}, raise_for_status=lambda: None,
+                           url=SimpleNamespace(path="/page"))
+    monkeypatch.setattr("praisonaiagents.tools.url_safety.is_safe_http_url", lambda url: True)
+    monkeypatch.setattr("praisonaiagents.tools.url_safety.safe_fetch", lambda url: page)
+    knowledge = Knowledge()
+    # ``markdown`` and ``chunker`` are cached properties, which an instance attribute replaces.
+    knowledge.__dict__["markdown"] = SimpleNamespace(
+        convert_stream=lambda *args, **kwargs: SimpleNamespace(text_content="text"))
+    knowledge.__dict__["chunker"] = SimpleNamespace(chunk=lambda text: ["one", "see notes.txt"])
+    with patch.object(knowledge, "store", side_effect=stored) as store:
+        try:
+            return knowledge.add("https://example.com/page")
+        finally:
+            # A chunk that ends like a file name is still text.
+            assert [call.kwargs["is_content"] for call in store.call_args_list] == [True, True]
+
+
+def test_a_page_reports_the_chunks_that_were_not_stored(monkeypatch):
+    result = _add_page(monkeypatch, [{"results": [{"id": "1"}]}, []])
+    assert (result["results"], result["failed_chunks"]) == ([{"id": "1"}], 1)
+
+
+def test_a_page_of_which_nothing_was_stored_is_an_error(monkeypatch):
+    with pytest.raises(RuntimeError, match="Stored nothing from https://example.com/page"):
+        _add_page(monkeypatch, [[], []])

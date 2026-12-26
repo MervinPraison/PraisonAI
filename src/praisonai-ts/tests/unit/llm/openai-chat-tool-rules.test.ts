@@ -61,13 +61,13 @@ describe('tools on Chat Completions', () => {
 
   it.each(NEEDS_NONE)('%s gets reasoning_effort "none" with tools, and only then', (model) => {
     const openai = 'https://api.openai.com/v1';
-    expect(openaiSamplingParams(model, 0.7, true, false, openai)).toEqual({ reasoning_effort: 'none' });
-    expect(openaiSamplingParams(model, 0.7, true)).toEqual({ reasoning_effort: 'none' });
-    expect(openaiSamplingParams(model, 0.7, false, false, openai)).toEqual({});
+    expect(openaiSamplingParams(model, undefined, true, false, openai)).toEqual({ reasoning_effort: 'none' });
+    expect(openaiSamplingParams(model, undefined, true)).toEqual({ reasoning_effort: 'none' });
+    expect(openaiSamplingParams(model, undefined, false, false, openai)).toEqual({});
   });
 
   it.each(['gpt-5', 'gpt-5.4', 'gpt-5.5', 'gpt-5.5-pro', 'gpt-5.6-sol', 'o3-mini', 'gpt-4o-mini'])('%s is sent without an effort', (model) => {
-    expect(openaiSamplingParams(model, 0.7, true)).not.toHaveProperty('reasoning_effort');
+    expect(openaiSamplingParams(model, undefined, true)).not.toHaveProperty('reasoning_effort');
   });
 
   it('keeps the reasoning of a model that is served through a gateway', async () => {

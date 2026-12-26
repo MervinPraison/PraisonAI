@@ -266,7 +266,7 @@ describe('Agent.__init__ parity: wired options', () => {
 
   it('memory: a backend without an adapter, and a setting that is not used, are reported, not dropped', async () => {
     const warn = jest.spyOn(Logger, 'warnAlways').mockResolvedValue(undefined as never);
-    await (new Agent({ instructions: 'x', memory: 'mem0', ...quiet }) as any).ensureMemory();
+    await new Agent({ instructions: 'x', memory: 'mem0', ...quiet }).chat('hi');
     expect(warn.mock.calls.flat().join()).toMatch(/"mem0" lasts only until the program ends\. It has no JavaScript adapter/);
     warn.mockRestore();
     new Agent({ instructions: 'x', memory: { history: true } as any, ...quiet });

@@ -276,6 +276,34 @@ async def test_whatsapp_send_propagates_durable_failure():
         await WhatsAppBot.send_message(stub, to="c1", content="hello")
 
 
+@pytest.mark.asyncio
+async def test_reply_waiting_for_a_retry_is_parked_when_the_bot_stops(tmp_path):
+    """A flood wait can last minutes: a restart meanwhile must not lose the reply."""
+    import asyncio
+
+    class _Flood(ConnectionError):
+        retry_after = 600
+
+    failed = asyncio.Event()
+
+    async def send():
+        failed.set()
+        raise _Flood("429 too many requests")
+
+    adapter = _FakeAdapter(_resilience_config(tmp_path / "dlq.sqlite"))
+    sending = asyncio.create_task(
+        adapter.deliver_outbound(send, channel_id="c1", reply_text="the answer", thread_id="t1")
+    )
+    await failed.wait()
+    await asyncio.sleep(0.05)
+    sending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await sending
+
+    (parked,) = adapter._outbound_dlq.list()
+    assert (parked.channel_id, parked.reply_text, parked.thread_id) == ("c1", "the answer", "t1")
+
+
 def test_all_shipped_adapters_use_the_mixin():
     """Regression guard: every channel adapter mixes in durable delivery."""
     from praisonai_bot.bots.slack import SlackBot

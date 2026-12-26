@@ -166,6 +166,17 @@ describe('createAgentLoop', () => {
     expect((await createAgentLoop({ model }).run('x')).finishReason).toBe('length');
     expect(model.seen).toHaveLength(1);
   });
+
+  it('hands its abort signal to the model and the tools, and asks nothing more once it aborts', async () => {
+    const stop = new AbortController();
+    const model = scripted(callTool(), say('too late'));
+    let given: AbortSignal | undefined;
+    const execute = async (_: unknown, options?: { abortSignal?: AbortSignal }) => { given = options?.abortSignal; stop.abort(); return 'x'; };
+    const run = createAgentLoop({ model, tools: { getWeather: { ...weather, execute } }, abortSignal: stop.signal }).run('x');
+    await expect(run).rejects.toThrow();
+    expect(given?.aborted).toBe(true);
+    expect(model.seen).toHaveLength(1);
+  });
 });
 
 describe('createRouteHandler', () => {

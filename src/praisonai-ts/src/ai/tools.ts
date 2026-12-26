@@ -5,6 +5,8 @@
  */
 
 export interface ToolDefinition<TInput = any, TOutput = any> {
+  /** The name the model calls it by. Needed in a list of tools; an object of tools names them by key. */
+  name?: string;
   /** Tool description */
   description: string;
   /** Input parameters schema (Zod or JSON schema), sent to the model as the tool's input schema */

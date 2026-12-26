@@ -717,10 +717,13 @@ class PraisonAIDB:
 
         from praisonaiagents.secrets import redact_outbound
 
-        from ..security.audit import _REDACTED, _default_redactor
+        from ..security.audit import _DEFAULT_SENSITIVE_KEYS, _REDACTED, _default_redactor
 
+        # ``tokens`` is often data here (words of a text, usage by kind), which a resumed
+        # conversation needs. Known key formats in it are still removed by redact_outbound.
+        sensitive = _DEFAULT_SENSITIVE_KEYS - {"tokens"}
         if not isinstance(value, str):
-            return _default_redactor(value, redact_text=redact_outbound)
+            return _default_redactor(value, sensitive, redact_text=redact_outbound)
         if value.lstrip().startswith(("{", "[")):
             try:
                 decoded = json.loads(value)
@@ -741,7 +744,7 @@ class PraisonAIDB:
                 render = str
             else:
                 render = json.dumps
-            redacted = _default_redactor(decoded, redact_text=redact_outbound)
+            redacted = _default_redactor(decoded, sensitive, redact_text=redact_outbound)
             return render(redacted) if redacted != decoded else value
         return redact_outbound(value)
 
