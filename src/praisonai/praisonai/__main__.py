@@ -733,10 +733,10 @@ def main():
         return
 
     # 2. Help flags → always Typer (global help or command help)
-    #    Capability verbs (``videos``, ``audio`` ...) are not Typer commands and
-    #    print their own help.
+    #    ``migrate`` and the capability verbs (``videos``, ``audio`` ...) are not
+    #    Typer commands and print their own help.
     if "--help" in argv or "-h" in argv:
-        if _is_capability_command(argv):
+        if argv[0] == "migrate" or _is_capability_command(argv):
             _run_legacy(argv)
         else:
             _run_typer(argv)

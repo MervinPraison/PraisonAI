@@ -1063,6 +1063,12 @@ class PraisonAI:
         if not in_test_env and sys.argv[1:2] == ["acp"]:
             _run_acp(sys.argv[2:])
 
+        # The same for migrate: its `--output`, `--llm`, `--max-retries` and
+        # `--help` have the names of legacy options.
+        if not in_test_env and sys.argv[1:2] == ["migrate"]:
+            from ..features.migrate import run_migrate_command
+            sys.exit(run_migrate_command(sys.argv[2:]))
+
         from praisonai_code._wrapper_bridge import import_wrapper_module
         _ab = import_wrapper_module("praisonai.cli.legacy.dispatch.argparse_builder")
         args, unknown_args, special_commands = _ab.build_argument_parser(in_test_env)
@@ -1719,9 +1725,8 @@ class PraisonAI:
             
             elif args.command == 'migrate':
                 # Migrate command - config migration between formats
-                from ..features.migrate import handle_migrate_command
-                exit_code = handle_migrate_command(unknown_args)
-                sys.exit(exit_code)
+                from ..features.migrate import run_migrate_command
+                sys.exit(run_migrate_command(unknown_args))
             
             elif args.command == 'security':
                 # Security command - security audit and scanning
