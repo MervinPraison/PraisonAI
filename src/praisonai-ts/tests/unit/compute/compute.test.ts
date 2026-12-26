@@ -57,8 +57,8 @@ describe('LocalCompute', () => {
         '[ -e go ] && touch marker && exit; i=$((i+1)); sleep 0.05; done';
       const result = await local.execute(
         instance.id,
-        `(${descendant}) >/dev/null 2>&1 & sleep 5`,
-        { timeoutSeconds: 1 }
+        `(${descendant}) >/dev/null 2>&1 & sleep 60`,
+        { timeoutSeconds: 3 }
       );
       expect(result.timedOut).toBe(true);
       expect(fs.existsSync(file('started'))).toBe(true);
@@ -68,7 +68,7 @@ describe('LocalCompute', () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
-  }, 15000);
+  });
 
   it('control: a failing command reports a non-zero exit, not a timeout', async () => {
     const local = new LocalCompute();
