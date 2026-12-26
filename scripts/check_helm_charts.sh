@@ -44,6 +44,10 @@ for chart in "${charts[@]}"; do
       helm template "ci-smoke-$name" "$chart" \
         --set auth.existingSecret=ci-smoke-auth \
         >/dev/null
+      helm template "ci-smoke-$name" "$chart" \
+        --set auth.existingSecret=ci-smoke-auth \
+        --set persistence.enabled=true \
+        >/dev/null
       ;;
     praisonai-agents-api)
       helm template "ci-smoke-$name" "$chart" \

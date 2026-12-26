@@ -31,6 +31,30 @@ command:
 ##       allowed_origins: ["https://agents.example.com"]
 config: {}
 
+## Keep the gateway's state (sessions, message journal, outbound queue, pairings)
+## on a PersistentVolumeClaim, so a replacement pod continues the conversations.
+## One state folder belongs to one gateway process: the chart refuses to render
+## this together with replicaCount above 1 or autoscaling.
+persistence:
+  enabled: false
+  ## Use a claim you created yourself. Empty: the chart creates
+  ## "<fullname>-state", which `helm uninstall` leaves in place.
+  existingClaim: ""
+  ## Empty: the default StorageClass of the cluster.
+  storageClass: ""
+  accessModes:
+    - ReadWriteOnce
+  size: 1Gi
+  ## ~/.praisonai of the user in the container. The official image runs as root;
+  ## for another user change this and set podSecurityContext.fsGroup.
+  mountPath: /root/.praisonai
+
+## Seconds Kubernetes waits before it kills a stopping pod. null: 30, or
+## config.gateway.drain_timeout plus 15 if that is more. Set it yourself when the
+## drain timeout is a ${NAME} or a --drain-timeout in `command`, which the chart
+## cannot read.
+terminationGracePeriodSeconds: null
+
 ## Gateway authentication (GATEWAY_AUTH_TOKEN).
 ## For security the chart refuses to render when auth is enabled with ingress
 ## exposed but no token/secret is provided.
