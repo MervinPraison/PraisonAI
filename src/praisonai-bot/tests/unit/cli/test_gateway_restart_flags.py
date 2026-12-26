@@ -8,6 +8,8 @@ host:port, and ``restart`` replays them faithfully. These tests cover the
 persist -> load round-trip and the restart replay wiring.
 """
 
+import logging
+
 import pytest
 
 from praisonai_bot.cli.features.gateway import (
@@ -265,3 +267,65 @@ def test_restart_default_drain_timeout_when_none_persisted(tmp_path, monkeypatch
     assert captured["stop_kwargs"]["drain_timeout"] == 10.0
     # ...and no drain_timeout is forced into the relaunch (falls back to YAML).
     assert "drain_timeout" not in captured["start_kwargs"]
+
+
+@pytest.mark.parametrize("with_config", [True, False])
+def test_tunnel_reaches_the_gateway_and_is_replayed(tmp_path, monkeypatch, with_config):
+    """``--tunnel`` is applied in both start modes, and ``restart`` repeats it (#8519)."""
+    from typer.testing import CliRunner
+
+    from praisonai_bot.cli.commands import gateway as gw_cmd
+    import praisonai_bot.daemon as daemon_mod
+    import praisonai_bot.cli.features.gateway as feat_mod
+
+    for var in ("PRAISONAI_HOME", "HOME", "USERPROFILE"):
+        monkeypatch.setenv(var, str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    root = logging.getLogger()
+    monkeypatch.setattr(root, "level", root.level)  # ``start`` changes it
+    started = []
+
+    class _FakeGateway:
+        _tunnel_override = None
+
+        def __init__(self, *a, **k):
+            pass
+
+        async def start(self):
+            started.append(self._tunnel_override)
+
+        async def start_with_config(self, _path):
+            started.append(self._tunnel_override)
+
+    monkeypatch.setattr("praisonai_bot.gateway.WebSocketGateway", _FakeGateway)
+    monkeypatch.setattr(daemon_mod, "get_daemon_status", lambda: {"installed": False})
+    monkeypatch.setattr(feat_mod.GatewayHandler, "stop", lambda self, *a, **k: None)
+
+    monkeypatch.setattr(feat_mod.GatewayHandler, "_load_agents_from_file", lambda self, path: None)
+
+    # Without channels, no pre-flight check runs.
+    (tmp_path / "gateway.yaml").write_text("agents:\n  personal:\n    instructions: hi\n")
+    source = "--config" if with_config else "--agents"
+
+    result = CliRunner().invoke(
+        gw_cmd.app, ["start", source, "gateway.yaml", "--port", "8765", "--tunnel", "ngrok"]
+    )
+    assert result.exit_code == 0, result.output
+    assert load_start_flags("127.0.0.1", 8765)["tunnel"] == "ngrok"
+
+    gw_cmd.gateway_restart(
+        host="127.0.0.1", port=8765, config=None, agents=None, drain_timeout=1.0
+    )
+    assert started == ["ngrok", "ngrok"]
+
+
+def test_unknown_tunnel_program_is_rejected(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    from praisonai_bot.cli.commands import gateway as gw_cmd
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    result = CliRunner().invoke(gw_cmd.app, ["start", "--tunnel", "tailscale"])
+    assert result.exit_code == 2
+    assert "cloudflared" in result.output
+    assert load_start_flags("127.0.0.1", 8765) == {}

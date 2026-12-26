@@ -1,4 +1,5 @@
 import { startModelServer, type ModelScript, type ModelServer } from '../../helpers/http-model-server';
+import { processorTime } from '../../helpers/wait';
 import { z } from 'zod';
 import { Agent, AgentTeam, Task } from '../../../src/index';
 import { checkAnswer } from '../../../src/schema/check-answer';
@@ -217,9 +218,9 @@ describe('an answer with more than its JSON', () => {
   });
 
   it('reads a long text with many open braces in one go', async () => {
-    const started = Date.now();
-    expect(await checkAnswer(person, `${'{ [ x '.repeat(100_000)} ${ada}`)).toHaveProperty('value', { name: 'Ada', age: 36 });
-    expect(Date.now() - started).toBeLessThan(5000);
+    expect(await processorTime(async () => {
+      expect(await checkAnswer(person, `${'{ [ x '.repeat(100_000)} ${ada}`)).toHaveProperty('value', { name: 'Ada', age: 36 });
+    })).toBeLessThan(5000);
   });
 });
 

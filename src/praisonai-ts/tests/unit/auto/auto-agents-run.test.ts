@@ -4,6 +4,7 @@ process.env.PRAISONAI_PARITY_SILENT = '1';
 import { startTeamModelServer, type SeenRequest, type TeamModelServer } from '../agent/team-model-server';
 import { AutoAgents } from '../../../src/auto';
 import { Logger } from '../../../src/utils/logger';
+import { until } from '../../helpers/wait';
 
 let server: TeamModelServer;
 let plan: string | Promise<string>;
@@ -120,7 +121,7 @@ it('can be cancelled while it still plans', async () => {
   plan = new Promise(() => undefined);
   const stop = new AbortController();
   const run = new AutoAgents({ llm: 'openai/gpt-4o-mini' }).start('Explain tea', { signal: stop.signal });
-  while (server.seen.length === 0) await new Promise((resolve) => setTimeout(resolve, 5));
+  await until(() => server.seen.length);
   stop.abort();
   await expect(run).rejects.toMatchObject({ name: 'AbortError', code: 'CANCELLED' });
 });
