@@ -1,0 +1,57 @@
+{
+  "$source": [
+    "https://core.telegram.org/bots/api#message",
+    "https://core.telegram.org/bots/api#forumtopiccreated"
+  ],
+  "update_id": 10011,
+  "message": {
+    "message_id": 2011,
+    "from": {
+      "id": 1111111,
+      "is_bot": false,
+      "first_name": "Ann",
+      "last_name": "Example",
+      "username": "ann_example",
+      "language_code": "en"
+    },
+    "chat": {
+      "id": -1002222222222,
+      "title": "Example group",
+      "type": "supergroup",
+      "is_forum": true
+    },
+    "date": 1766702011,
+    "message_thread_id": 2010,
+    "is_topic_message": true,
+    "reply_to_message": {
+      "message_id": 2010,
+      "from": {
+        "id": 4444444,
+        "is_bot": false,
+        "first_name": "Bob",
+        "username": "bob_example"
+      },
+      "chat": {
+        "id": -1002222222222,
+        "title": "Example group",
+        "type": "supergroup",
+        "is_forum": true
+      },
+      "date": 1766702010,
+      "message_thread_id": 2010,
+      "is_topic_message": true,
+      "forum_topic_created": {
+        "name": "Travel",
+        "icon_color": 7322096
+      }
+    },
+    "text": "Plan a trip, @helper_bot",
+    "entities": [
+      {
+        "offset": 13,
+        "length": 11,
+        "type": "mention"
+      }
+    ]
+  }
+}

@@ -162,10 +162,13 @@ export class NLPostgresClient {
         allowExitOnIdle: true,
       });
 
+      // A connection that the server drops is replaced on the next query, and the statement
+      // that it cuts off reports it. Without both listeners it ends the process.
+      this.pool.on('error', () => {});
+      this.pool.on('connect', (client: any) => client.on('error', () => {}));
+
       // Test connection
       await this.pool.query('SELECT 1');
-      // An idle connection that the server drops is replaced on the next query.
-      this.pool.on('error', () => {});
       this.connected = true;
 
       // Load schema

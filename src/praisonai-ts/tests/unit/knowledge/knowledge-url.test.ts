@@ -6,6 +6,7 @@ import * as path from 'path';
 import * as zlib from 'node:zlib';
 import { Knowledge } from '../../../src/knowledge/knowledge';
 import { readUrlText } from '../../../src/knowledge/source-text';
+import { until } from '../../helpers/wait';
 import { isBlockedAddress, loadUrlSafety, safeFetchText } from '../../../src/utils/url-safety';
 
 jest.mock('node:dns', () => {
@@ -133,17 +134,17 @@ describe('knowledge from a URL', () => {
   it('does not read the body of an HTTP error', async () => {
     process.env.ALLOW_LOCAL_CRAWL = 'true';
     await expect(new Knowledge().add(`${origin}/endless`)).rejects.toThrow(/HTTP 500/);
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await until(() => hits.length > 1);
     expect(hits).toEqual(['/endless', 'closed']);
-  }, 3000);
+  });
 
   it.each(['127.0.0.1', '10.1.2.3', '172.31.0.1', '192.168.1.1', '169.254.169.254', '100.64.0.1', '0.0.0.0', '224.0.0.1',
-    '::1', '::', 'fe80::1', 'fe80::1%eth0', 'fd00::1', 'ff02::1', '::ffff:127.0.0.1', '::ffff:a00:1', '64:ff9b::a00:1',
-    '2002:a00:1::1', 'nonsense'])('blocks %s', (address) => {
+    '::1', '::', 'fe80::1', 'fe80::1%eth0', 'fd00::1', 'ff02::1', '::ffff:127.0.0.1', '::ffff:a00:1', '::ffff:0:a00:1',
+    '::7f00:1', '64:ff9b::a00:1', '64:ff9b:1::a00:1', '2002:a00:1::1', 'nonsense'])('blocks %s', (address) => {
     expect(isBlockedAddress(address)).toBe(true);
   });
 
-  it.each(['8.8.8.8', '1.1.1.1', '172.32.0.1', '2606:4700:4700::1111', '::ffff:8.8.8.8', '64:ff9b::808:808'])('allows %s', (address) => {
+  it.each(['8.8.8.8', '1.1.1.1', '172.32.0.1', '2606:4700:4700::1111', '::ffff:8.8.8.8', '::ffff:0:808:808', '64:ff9b::808:808'])('allows %s', (address) => {
     expect(isBlockedAddress(address)).toBe(false);
   });
 });

@@ -5,7 +5,15 @@ import copy
 
 import pytest
 import yaml
+from praisonaiagents import scheduler
+from praisonaiagents.gateway import (
+    ChannelRouteConfig,
+    GatewayConfig,
+    HookConfig,
+    MultiChannelGatewayConfig,
+)
 
+from praisonai_bot.gateway import pairing
 from praisonai_bot.gateway.server import WebSocketGateway
 
 _CFG = {
@@ -73,3 +81,127 @@ def test_missing_channels_error_names_a_config_that_loads():
     assert hint in str(error.value)
     loaded = WebSocketGateway.load_gateway_config({**cfg, **yaml.safe_load(hint)})
     assert "local" in loaded["channels"]
+
+
+# ── Typed MultiChannelGatewayConfig (Issue #8514) ─────────────────────
+
+
+def _typed(platform="telegram", **gateway):
+    return MultiChannelGatewayConfig(
+        gateway=GatewayConfig(**gateway),
+        agents={"a": {"instructions": "hi"}},
+        channels={
+            "support": ChannelRouteConfig(
+                platform, token_env="TG_TOKEN", metadata={"allowed_users": ["1"]}
+            ),
+        },
+        hooks=[HookConfig(path="deploy", agent="a", auth="hook-secret")],
+    )
+
+
+async def _noop(*_a, **_k):
+    return None
+
+
+def _start(monkeypatch, gw, config):
+    monkeypatch.setattr(gw, "start_channels", _noop)
+    monkeypatch.setattr(gw, "start", _noop)
+    monkeypatch.setattr(gw, "_start_scheduler_tick", lambda *_a, **_k: None)
+    monkeypatch.setattr(gw, "_acquire_state_lock", lambda *_a, **_k: None)
+    asyncio.run(gw.start_with_config(config))
+
+
+@pytest.fixture
+def isolated(monkeypatch, tmp_path):
+    # Both are set once per process, so changing HOME alone is not enough.
+    monkeypatch.setattr(pairing, "_DEFAULT_STORE_DIR", str(tmp_path / "pairing"))
+    monkeypatch.setattr(scheduler, "_default_store", None)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / ".praisonai"))
+    monkeypatch.setenv("GATEWAY_AUTH_TOKEN", "x" * 32)
+    monkeypatch.setenv("TG_TOKEN", "from-env")
+    monkeypatch.delenv("PRAISONAI_NO_PLUGINS", raising=False)
+
+
+def test_typed_config_matches_mapping(isolated):
+    typed = _typed(max_concurrent_runs=2)
+    typed.hooks = []
+    original = copy.deepcopy(typed)
+
+    loaded = WebSocketGateway.load_gateway_config(typed)
+
+    assert loaded == WebSocketGateway.load_gateway_config({
+        "agents": {"a": {"instructions": "hi"}},
+        "channels": {
+            "support": {
+                "platform": "telegram",
+                "token": "${TG_TOKEN}",
+                "allowed_users": ["1"],
+                "routes": {"default": "a"},
+            },
+        },
+        "gateway": {"max_concurrent_runs": 2},
+    })
+    assert loaded["channels"]["support"]["token"] == "from-env"
+    assert typed == original
+
+
+@pytest.mark.parametrize("token, expected", [
+    ("123456:AbC-literal", "123456:AbC-literal"),
+    ("${TG_TOKEN}", "from-env"),
+])
+def test_typed_config_from_dict_keeps_tokens(isolated, token, expected):
+    typed = MultiChannelGatewayConfig.from_dict({
+        "agents": {"a": {"instructions": "hi"}},
+        "channels": {
+            "support": {"platform": "slack", "token": token, "app_token": token},
+        },
+    })
+    channel = WebSocketGateway.load_gateway_config(typed)["channels"]["support"]
+    assert (channel["token"], channel["app_token"]) == (expected, expected)
+    assert channel["platform"] == "slack"  # not the channel name
+
+
+def test_typed_config_starts_the_gateway_that_owns_it(isolated, monkeypatch):
+    cfg = _typed(port=9123, max_concurrent_runs=2)
+    gw = WebSocketGateway(config=cfg.gateway)
+    _start(monkeypatch, gw, cfg)
+
+    assert gw.list_agents() == ["a"]
+    assert gw.list_hooks() == ["deploy"]
+    assert gw.get_hook("deploy").auth == "hook-secret"  # not the "***" mask
+    assert gw.port == 9123
+    assert gw._admission_gate.stats()["max_concurrent_runs"] == 2
+    assert gw._config_path is None  # no file to watch or reload
+
+
+def test_typed_config_needs_the_gateway_built_from_it(isolated, monkeypatch):
+    gw = WebSocketGateway(port=9999)
+    with pytest.raises(ValueError, match=r"WebSocketGateway\(config=cfg\.gateway\)"):
+        _start(monkeypatch, gw, _typed(port=9123))
+    assert gw.list_agents() == []
+
+    # Without gateway settings of its own, any gateway can run it.
+    _start(monkeypatch, gw, _typed())
+    assert gw.list_agents() == ["a"] and gw.port == 9999
+
+
+@pytest.mark.parametrize("settings", [
+    {"auth_token": "${OPS_TOKEN}"},
+    {"auth_scopes": {"${OPS_TOKEN}": ["read"]}},
+])
+def test_typed_config_refuses_unresolved_gateway_tokens(isolated, monkeypatch, settings):
+    cfg = _typed(**settings)
+    gw = WebSocketGateway(config=cfg.gateway)
+    with pytest.raises(ValueError, match="Resolve auth_token"):
+        _start(monkeypatch, gw, cfg)
+    assert gw.list_agents() == []
+
+
+def test_typed_config_unknown_platform_fails_closed(isolated):
+    typed = _typed(platform="telegrm")
+    original = copy.deepcopy(typed)
+    with pytest.raises(ValueError, match="telegrm"):
+        WebSocketGateway.load_gateway_config(typed)
+    assert typed == original

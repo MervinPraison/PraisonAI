@@ -3,12 +3,14 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { createMCP } from '../../src/ai/mcp';
 import { getApprovalManager } from '../../src/ai/tool-approval';
 import { MCPClient } from '../../src/mcp';
 import { splitCommand } from '../../src/utils/split-command';
 import { MCP } from '../../src/tools/mcp';
 import { startOfficialServer, type OfficialServerOptions } from '../helpers/official-mcp-server';
+import { alarm, sleep, until } from '../helpers/wait';
 
 const cleanups: Array<() => Promise<unknown>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
@@ -22,6 +24,12 @@ const command = `"${process.execPath}" "${local}"`;
 function track<T extends object>(client: T): T {
   cleanups.push(async () => ('close' in client ? (client as any).close() : (client as any).disconnect()));
   return client;
+}
+/** Puts the time limits of `ms` in the hands of the test. */
+function hold(ms: number) {
+  const time = alarm(ms);
+  cleanups.push(async () => time.restore());
+  return time;
 }
 const byName = (mcp: MCP) => Object.fromEntries(mcp.tools.map(tool => [tool.name, tool]));
 
@@ -93,18 +101,16 @@ describe('MCPClient', () => {
   });
 
   it('hears about tools that are added later', async () => {
-    let added!: () => void;
-    const { base } = await serve({ setup: server => { added = () => server.registerTool('late', {}, async () => ({ content: [] })); } });
+    let official!: McpServer;
+    const { base } = await serve({ setup: server => { official = server; } });
     const client = track(new MCPClient({ serverUrl: base }));
     await client.connect();
-    const refreshed = new Promise<void>(resolve => {
-      const refresh = client.refreshTools.bind(client);
-      client.refreshTools = async () => { await refresh(); resolve(); };
-    });
-    // The stream for notifications opens right after the handshake.
-    await new Promise(resolve => setTimeout(resolve, 100));
-    added();
-    await refreshed;
+    let refreshed = false;
+    const refresh = client.refreshTools.bind(client);
+    client.refreshTools = async () => { await refresh(); refreshed = true; };
+    official.registerTool('late', {}, async () => ({ content: [] }));
+    // The stream for notifications opens some time after the handshake, and one that was sent before it is lost.
+    await until(() => refreshed || void official.sendToolListChanged());
     expect((await client.listTools()).map(tool => tool.name)).toContain('late');
   });
 
@@ -147,7 +153,7 @@ describe('over a WebSocket', () => {
     expect(await (await created.tools()).add.execute({ a: 1, b: 1 })).toMatchObject({ content: [{ text: '2' }] });
     expect(sockets.size).toBe(3);
     await client.disconnect();
-    await expect(new Promise(resolve => setTimeout(() => resolve(sockets.size), 50))).resolves.toBe(2);
+    await until(() => sockets.size === 2);
   });
 
   it('sends the key and headers', async () => {
@@ -168,29 +174,35 @@ describe('over a WebSocket', () => {
 
   it('stays up after a frame it cannot read, stops waiting in time, and tells the server', async () => {
     const cancelled = jest.fn();
+    let begun = 0;
     const { base, sockets } = await serve({ setup: server => {
-      server.registerTool('slow', {}, ({ signal }: any) => new Promise(() => { signal.addEventListener('abort', cancelled); }));
+      server.registerTool('slow', {}, ({ signal }: any) => new Promise(() => { begun++; signal.addEventListener('abort', cancelled); }));
     } });
+    const time = hold(150);
     const client = open(at(base), { requestTimeout: 150 });
     await client.connect();
     for (const socket of sockets) for (const odd of ['not json', 'null', '7', '{"id":1}']) socket.send(odd);
-    await expect(client.callTool('slow')).rejects.toThrow(/timed out/i);
+    const late = expect(client.callTool('slow')).rejects.toThrow(/timed out/i);
+    await until(() => begun === 1);
+    await time.ring();
+    await late;
     const controller = new AbortController();
     const call = client.callTool('slow', {}, { signal: controller.signal });
-    await new Promise(resolve => setTimeout(resolve, 20));
+    await until(() => begun === 2);
     controller.abort();
     await expect(call).rejects.toThrow(/abort/i);
     expect((await client.callTool('add', { a: 1, b: 2 })).content[0].text).toBe('3');
-    expect(cancelled).toHaveBeenCalledTimes(2);
+    await until(() => cancelled.mock.calls.length === 2);
   });
 
   it('fails the calls of a connection that is lost, and connects again for the next', async () => {
-    const { base, sockets } = await serve({ setup: server => { server.registerTool('slow', {}, () => new Promise(() => {})); } });
+    let begun = 0;
+    const { base, sockets } = await serve({ setup: server => { server.registerTool('slow', {}, () => new Promise(() => { begun++; })); } });
     const client = open(at(base));
     const mcp = track(new MCP(at(base)));
     await Promise.all([client.connect(), mcp.initialize()]);
     const calls = [client.callTool('slow'), byName(mcp).slow.run()].map(call => call.catch(error => error.message));
-    await new Promise(resolve => setTimeout(resolve, 20));
+    await until(() => begun === 2);
     sockets.forEach(socket => socket.terminate());
     for (const message of await Promise.all(calls)) expect(message).toMatch(/closed/i);
     expect((await client.callTool('add', { a: 1, b: 2 })).content[0].text).toBe('3');
@@ -199,15 +211,25 @@ describe('over a WebSocket', () => {
 });
 
 it.each(['websocket', 'sse', 'http'] as const)('stops waiting for a server that accepts the connection and says nothing, over %s', async transport => {
-  const silent = createServer((req, res) => { if (req.method === 'GET') res.writeHead(200, { 'content-type': 'text/event-stream' }).write(': hello\n\n'); });
-  silent.on('upgrade', (_req, socket) => socket.resume().on('end', () => socket.end()));
+  let asked = 0;
+  const silent = createServer((req, res) => { asked++; if (req.method === 'GET') res.writeHead(200, { 'content-type': 'text/event-stream' }).write(': hello\n\n'); });
+  silent.on('upgrade', (_req, socket) => { asked++; socket.resume().on('end', () => socket.end()); });
   await new Promise<void>(resolve => silent.listen(0, '127.0.0.1', resolve));
   cleanups.push(() => new Promise<void>(resolve => { silent.close(() => resolve()); silent.closeAllConnections(); }));
   const address = `${transport === 'websocket' ? 'ws' : 'http'}://127.0.0.1:${(silent.address() as AddressInfo).port}/${transport}`;
-  const closed = new Promise(resolve => silent.on('connection', socket => socket.on('close', resolve)));
-  await expect(track(new MCPClient({ serverUrl: address, transport, timeout: 150 })).connect()).rejects.toThrow(/timed out/i);
-  await closed;
-  await expect(track(new MCP(address, { timeout: 150 })).initialize()).rejects.toThrow(/timed out/i);
+  let closed = 0;
+  silent.on('connection', socket => socket.on('close', () => { closed++; }));
+  const time = hold(150);
+  const first = expect(track(new MCPClient({ serverUrl: address, transport, timeout: 150 })).connect()).rejects.toThrow(/timed out/i);
+  await until(() => asked);
+  await time.ring();
+  await first;
+  await until(() => closed);
+  const before = asked;
+  const second = expect(track(new MCP(address, { timeout: 150 })).initialize()).rejects.toThrow(/timed out/i);
+  await until(() => asked > before);
+  await time.ring();
+  await second;
 });
 
 describe('MCP', () => {
@@ -272,10 +294,13 @@ describe('MCP', () => {
 
   it('stops waiting for a call when the run is cancelled or takes too long', async () => {
     const { base } = await serve({ setup: server => { server.registerTool('slow', {}, () => new Promise(() => {})); } });
+    const time = hold(150);
     const mcp = track(new MCP(`${base}/mcp`, { timeout: 150 }));
     await mcp.initialize();
     const { slow } = byName(mcp);
-    await expect(slow.run()).rejects.toThrow(/timed out/i);
+    const late = expect(slow.run()).rejects.toThrow(/timed out/i);
+    await time.ring();
+    await late;
     const controller = new AbortController();
     const call = slow.run({}, { signal: controller.signal });
     controller.abort();
@@ -309,17 +334,19 @@ it('gives a call more time as long as the server reports progress', async () => 
     server.registerTool('steps', {}, async (extra: any) => {
       const { progressToken } = extra._meta ?? {};
       for (let progress = 1; progress <= 8; progress++) {
-        await new Promise(resolve => setTimeout(resolve, 100));
+        await sleep(400);
         if (progressToken !== undefined) await extra.sendNotification({ method: 'notifications/progress', params: { progressToken, progress } });
       }
       return { content: [{ type: 'text', text: progressToken === undefined ? 'nobody listens' : 'done' }] };
     });
   } });
-  const client = track(new MCPClient({ serverUrl: base, requestTimeout: 400 }));
-  expect((await client.callTool('steps')).content[0].text).toBe('done');
-  const mcp = track(new MCP(`${base}/mcp`, { timeout: 400 }));
-  await mcp.initialize();
-  expect(await byName(mcp).steps.run()).toBe('done');
+  // All steps together take longer than the limit, one step only a fifth of it.
+  const client = track(new MCPClient({ serverUrl: base, requestTimeout: 2000 }));
+  const mcp = track(new MCP(`${base}/mcp`, { timeout: 2000 }));
+  await Promise.all([client.connect(), mcp.initialize()]);
+  const [called, ran] = await Promise.all([client.callTool('steps'), byName(mcp).steps.run()]);
+  expect(called.content[0].text).toBe('done');
+  expect(ran).toBe('done');
   const created = track(await createMCP({ transport: { type: 'http', url: `${base}/mcp` } }));
   expect(await (await created.tools()).steps.execute({})).toMatchObject({ content: [{ text: 'done' }] });
 });

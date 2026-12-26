@@ -29,12 +29,14 @@ it('refuses every code of a platform after five wrong ones', async () => {
 });
 
 it('limits waiting requests, drops expired ones and keeps the secret private', async () => {
-  const store = new PairingStore({ storeDir: dir, maxPending: 1, codeTtl: 0.05 });
+  const store = new PairingStore({ storeDir: dir, maxPending: 1, codeTtl: 60 });
   await store.generateCode('slack', 'U1');
   await expect(store.generateCode('slack', 'U2')).rejects.toThrow('Too many pairing requests');
-  await new Promise((resolve) => setTimeout(resolve, 60));
+  const later = Date.now() + 61_000;
+  const clock = jest.spyOn(Date, 'now').mockImplementation(() => later);
   await store.generateCode('slack', 'U2');
   expect(store.listPending()).toHaveLength(1);
+  clock.mockRestore();
   for (const file of ['.gateway_secret', 'pairing.json']) expect(fs.statSync(path.join(dir, file)).mode & 0o077).toBe(0);
   expect(JSON.stringify(new PairingStore({ secret: 'top' }))).not.toContain('top');
 });

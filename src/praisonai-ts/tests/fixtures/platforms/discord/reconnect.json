@@ -1,0 +1,7 @@
+{
+  "$source": "https://docs.discord.com/developers/events/gateway-events#reconnect",
+  "op": 7,
+  "d": null,
+  "s": null,
+  "t": null
+}

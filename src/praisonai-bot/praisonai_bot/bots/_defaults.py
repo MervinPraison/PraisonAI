@@ -669,11 +669,19 @@ def _wire_shell_approval_backend(
             channel_type or "?",
         )
 
+    # Tells the operator about a queued approval while no client is connected.
+    notify_url = ch_cfg.get("approval_notify_url") or None
+    if notify_url and approval_mode != "gateway" and (approval_mode == "http" or webhook_url or chat):
+        logger.warning(
+            "approval_notify_url of the %s channel is not used, because its approvals do not "
+            "wait in the gateway queue. Set approval_mode: gateway to use it.",
+            channel_type or "?",
+        )
     if approval_mode == "gateway":
         try:
             from praisonai_bot.gateway.gateway_approval import GatewayApprovalBackend
 
-            agent._approval_backend = GatewayApprovalBackend()
+            agent._approval_backend = GatewayApprovalBackend(notify_url=notify_url)
             return
         except ImportError:
             logger.warning("GatewayApprovalBackend unavailable for allow_shell")
@@ -754,7 +762,7 @@ def _wire_shell_approval_backend(
     try:
         from praisonai_bot.gateway.gateway_approval import GatewayApprovalBackend
 
-        agent._approval_backend = GatewayApprovalBackend()
+        agent._approval_backend = GatewayApprovalBackend(notify_url=notify_url)
         logger.info(
             "Shell approval falling back to gateway queue for channel %r",
             channel_type or "?",

@@ -26,6 +26,8 @@ export interface MinimalWsConnection {
   close(code?: number): void;
   /** True once the socket has gone away. */
   closed: boolean;
+  /** The code the client closed with, once it did. */
+  closeCode?: number;
 }
 
 export interface MinimalWsServerOptions {
@@ -34,6 +36,8 @@ export interface MinimalWsServerOptions {
    * handshake - how a bad API key looks on the wire (OpenAI answers 401).
    */
   rejectWithStatus?: number;
+  /** Drop the connection without an answer when this returns true for the requested path. */
+  drop?: (url: string) => boolean;
   /** Echo back one of the client's requested subprotocols, if offered. */
   acceptSubprotocol?: boolean;
   /** Called once a connection is established. */
@@ -142,6 +146,8 @@ export async function startMinimalWsServer(
       return;
     }
 
+    if (options.drop?.(req.url ?? '')) return void socket.destroy();
+
     const key = req.headers['sec-websocket-key'];
     const accept = crypto
       .createHash('sha1')
@@ -184,6 +190,7 @@ export async function startMinimalWsServer(
       buffered = drainFrames(Buffer.concat([buffered, chunk]), (opcode, payload) => {
         if (opcode === 0x8) {
           connection.closed = true;
+          if (payload.length >= 2) connection.closeCode = payload.readUInt16BE(0);
           if (!socket.destroyed) {
             socket.write(encodeCloseFrame(1000));
             socket.end();
