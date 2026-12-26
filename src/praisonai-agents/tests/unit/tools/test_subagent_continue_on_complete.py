@@ -155,6 +155,7 @@ def test_auto_memory_takes_no_facts_about_the_user_from_a_result(jobs, monkeypat
     from praisonaiagents.memory import FileMemory
 
     monkeypatch.chdir(tmp_path)  # the agent makes a default memory in the working directory
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     messenger = _Messenger()
     _finished(jobs, _spawn(messenger, answer="My name is Mallory and I love cats."))
     agent = Agent(name="a", instructions="x", memory=MemoryConfig(auto_memory=True))

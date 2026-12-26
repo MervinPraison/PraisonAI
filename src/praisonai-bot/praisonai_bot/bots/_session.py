@@ -2978,9 +2978,8 @@ class BotSessionManager:
                         )
                         if job_turn and controller and self._was_reset([controller]):
                             # ``/new`` came while the save ran.
-                            self._clear_session_data(
-                                storage_key, self._persist_key(storage_key)
-                            )
+                            key = self._storage_key(user_id, **route)  # per_chat: shared
+                            self._clear_session_data(key, self._persist_key(key))
 
                     # Normalise an agent-emitted presentation (if any) into
                     # (text, presentation). Agents/hooks may return a plain str

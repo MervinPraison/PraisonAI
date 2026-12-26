@@ -292,10 +292,12 @@ def test_a_reset_during_the_turn_is_not_undone():
     assert asyncio.run(run()) == ({}, [("123", "ok", "9")])
 
 
-def test_a_reset_while_the_save_runs_is_not_undone():
+@pytest.mark.parametrize("scope", ["per_user", "per_chat"])
+def test_a_reset_while_the_save_runs_is_not_undone(scope):
     async def run():
         manager, _ = _session()
-        messenger = await _launch(manager, _Agent())
+        manager._session_scope = scope
+        messenger = await _launch(manager, _Agent(), chat_id="-100123")
         save = manager._save_history
 
         def reset_then_save(user_id, history, **route):
