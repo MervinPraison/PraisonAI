@@ -1,6 +1,6 @@
 /** Handoffs, teams and approvals. */
 import { PassThrough } from 'node:stream';
-import { contractCase, lastUserText, mentions, outcome, sdk, sleep } from './support';
+import { contractCase, lastUserText, mentions, outcome, sdk, sleep, together } from './support';
 
 const isSpecialist = (body: any) => body.messages[0].content.startsWith('SPECIALIST');
 const specialist = { name: 'Specialist', instructions: 'SPECIALIST' };
@@ -34,12 +34,11 @@ contractCase('Handoffs in overlapping runs answer their own question', async ({ 
 
 contractCase('A handoff obeys its time limit', async ({ serve, agent }) => {
   const server = await serve((request) =>
-    isSpecialist(request.body) ? { text: 'late answer', delayMs: 400 } : handOff(request),
+    isSpecialist(request.body) ? { hang: true } : handOff(request),
   );
   const handoff = new sdk.Handoff({ agent: agent(server, specialist), timeoutSeconds: 0.05 } as any);
   const result = await outcome(agent(server, { handoffs: [handoff] }).chat('hello'));
   expect(result.status).not.toBe('waiting');
-  expect(result.value ?? '').not.toContain('late answer');
   expect(mentions([result.value, result.error], 'timed out')).toBe(true);
 });
 
@@ -81,7 +80,8 @@ contractCase('A team in sequence passes each result on', async ({ serve, agent }
 });
 
 contractCase('A team in parallel works at the same time', async ({ serve, agent }) => {
-  const server = await serve(({ body }) => ({ text: who(body), delayMs: 50 }));
+  const all = together(3);
+  const server = await serve(({ body }) => ({ text: who(body), waitFor: all() }));
   const team = new sdk.AgentTeam({ agents: crew(agent, server), tasks: threeTasks, process: 'parallel', verbose: false });
   expect(await team.start()).toEqual(['ANN', 'BEN', 'CAT']);
   expect(server.peakInFlight).toBe(3);
@@ -139,7 +139,7 @@ contractCase('A team run can be cancelled', async ({ serve, agent }) => {
   const server = await serve(() => ({ hang: true }));
   const stop = new AbortController();
   const team: any = new sdk.AgentTeam({ agents: crew(agent, server), tasks: threeTasks, verbose: false, signal: stop.signal } as any);
-  const call = outcome(team.start(undefined, { signal: stop.signal }), 600);
+  const call = outcome(team.start(undefined, { signal: stop.signal }));
   await server.waitForRequests(1);
   stop.abort();
   expect((await call).status).toBe('rejected');
@@ -173,10 +173,10 @@ contractCase('A tool waits for approval, denial or a later reply', async ({ serv
 
 contractCase('Cancelling while a tool waits for approval rejects at once', async ({ serve, agent }) => {
   const server = await serve(callDelete);
-  const approval = new sdk.ApprovalManager({ defaultTimeout: 800 });
+  const approval = new sdk.ApprovalManager();
   const stop = new AbortController();
   approval.on('approval-request', () => setTimeout(() => stop.abort(), 5));
-  const result = await outcome(agent(server, { approval, ...remover() }).chat('go', undefined, stop.signal), 500);
+  const result = await outcome(agent(server, { approval, ...remover() }).chat('go', undefined, stop.signal));
   expect(result.status).toBe('rejected');
 });
 
@@ -187,7 +187,7 @@ contractCase('Approval without a terminal refuses clearly', async ({ serve, agen
   Object.defineProperty(process, 'stdin', { value: new PassThrough(), configurable: true });
   try {
     const { calls, tools } = remover();
-    const result = await outcome<unknown>(agent(server, { approval: true, tools }).chat('go'), 1000);
+    const result = await outcome<unknown>(agent(server, { approval: true, tools }).chat('go'));
     expect({ status: result.status === 'waiting', ran: calls.length }).toEqual({ status: false, ran: 0 });
     expect(mentions([result.value, result.error], 'pprov')).toBe(true);
   } finally {

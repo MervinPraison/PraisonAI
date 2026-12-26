@@ -2311,7 +2311,8 @@ class PraisonAI:
         print(f"📄 Loading workflow from: {yaml_file}")
         
         # Load YAML file
-        with open(yaml_file, 'r') as f:
+        from praisonaiagents.utils.text_file import open_text
+        with open_text(yaml_file) as f:
             config = yaml.safe_load(f)
         
         # Extract agents

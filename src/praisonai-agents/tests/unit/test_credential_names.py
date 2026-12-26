@@ -87,6 +87,7 @@ def test_a_scheme_or_a_digit_below_auth_is_masked(value):
     assert redact_outbound(json.dumps({"auth": [value]}), assignments=True) == '{"auth": ["[REDACTED]"]}'
 
 
+@pytest.mark.perf
 def test_the_time_for_a_value_below_auth_grows_with_its_length():
     start = time.perf_counter()
     for unit in (".:", ".", "a ", " a"):

@@ -8,8 +8,12 @@ across the approval system.
 import hashlib
 import json
 import os
-from collections.abc import Mapping
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, TypeVar
+from collections.abc import Iterable, Mapping
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple, TypeVar
+
+from praisonaiagents._logging import get_logger
+
+logger = get_logger(__name__)
 
 T = TypeVar('T')
 
@@ -34,6 +38,56 @@ def explicit_approval(value: Any) -> bool:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         return value == 1
     return False
+
+
+def match_name(name: Any) -> str:
+    """The name as compared with a tool's parameters, which also ignores capitals."""
+    return bare_argument_name(name).lower()
+
+
+def kept_arguments(arguments: Dict[str, Any], edits: Iterable[str], removed: Iterable[str]) -> Dict[str, Any]:
+    """The *arguments* that an approver's answer leaves as they are.
+
+    A change replaces every spelling of its name (``path`` and ``path=``), and also other
+    capitals when the call has no argument of that exact name. A removal covers all of them.
+    """
+    changed = {bare_argument_name(name) for name in edits}
+    other_capitals = changed - {bare_argument_name(name) for name in arguments}
+    gone = {match_name(name) for name in (*other_capitals, *removed)}
+    return {k: v for k, v in arguments.items() if bare_argument_name(k) not in changed and match_name(k) not in gone}
+
+
+def removed_names(decision: Any) -> Set[str]:
+    """The names in ``removed_args``, as :func:`match_name` compares them."""
+    names = getattr(decision, "removed_args", None) or ()
+    return {match_name(name) for name in ([names] if isinstance(names, str) else names)}
+
+
+def approved_arguments(decision: Any, arguments: Dict[str, Any], tool_name: Optional[str] = None) -> Dict[str, Any]:
+    """The arguments that an approved call runs with; ``arguments`` itself when nothing was edited.
+
+    Arguments the approver left out stay; with *tool_name*, a warning names them. Changed
+    values come last, so that they are the ones that run.
+    """
+    edits, removed = getattr(decision, "modified_args", None) or {}, removed_names(decision)
+    if not edits and not removed:
+        return arguments
+    if tool_name:
+        warn_left_out(decision, arguments, tool_name)
+    return {**kept_arguments(arguments or {}, edits, removed), **edits}
+
+
+def warn_left_out(decision: Any, arguments: Dict[str, Any], tool_name: str) -> None:
+    """Name the arguments that an edit left as they are, and the removed ones that the call does not have."""
+    edits, removed = getattr(decision, "modified_args", None), removed_names(decision)
+    left_out = edits and list(kept_arguments(arguments or {}, edits, removed))
+    if left_out:
+        logger.warning(
+            "The approver of %s left out %s in modified_args: the model's values are used. "
+            "To remove an argument, name it in ApprovalDecision.removed_args.", tool_name, left_out)
+    unknown = removed - {match_name(name) for name in arguments or ()}
+    if unknown:
+        logger.warning("The approver of %s removed %s, which the call does not have.", tool_name, sorted(unknown))
 
 
 def get_active_approval_turn(backend: object) -> Optional[int]:
@@ -95,6 +149,7 @@ _SHELL_TOOLS = frozenset({
 _FILE_TOOL_PREFIXES: Dict[str, str] = {
     "edit_file": "edit",
     "acp_edit_file": "edit",
+    "multiedit": "edit",
     "write_file": "write",
     "acp_create_file": "write",
     "delete_file": "delete",
@@ -102,6 +157,17 @@ _FILE_TOOL_PREFIXES: Dict[str, str] = {
     "move_file": "move",
     "copy_file": "copy",
 }
+
+# Tools that only write or edit files or create folders: what "accept edits" accepts.
+FILE_EDIT_TOOLS = frozenset({
+    *(name for name, prefix in _FILE_TOOL_PREFIXES.items() if prefix in ("edit", "write")),
+    "edit", "write", "apply_patch", "multi_edit", "ast_grep_rewrite",
+    "code_write_file", "code_apply_diff", "code_search_replace",
+    "create_file", "save_file", "append_file", "append_to_file", "mkdir", "create_directory",
+})
+
+# Tools that only read but need an approval: a backend in plan mode asks about them.
+READ_APPROVAL_TOOLS = frozenset({"crawl", "scrape_page", "read_skill_file"})
 
 # Argument keys commonly holding the shell command / file path, in priority order.
 _COMMAND_KEYS = ("command", "cmd", "code", "query")
@@ -198,7 +264,10 @@ def named_targets(tool_name: str, arguments: Optional[Dict[str, Any]] = None) ->
     if tool_name in _SHELL_TOOLS:
         return [f"bash:{text}" for text in _texts(arguments, _COMMAND_KEYS)]
     prefix = _FILE_TOOL_PREFIXES.get(tool_name)
-    return [f"{prefix}:{text}" for text in _texts(arguments, _PATH_KEYS)] if prefix else []
+    paths = _texts(arguments, _PATH_KEYS) if prefix else []
+    if tool_name == "multiedit":  # its path starts from the folder that the call names, if it does
+        paths = [os.path.join(*_texts(arguments, ("workspace_root",))[:1], path) for path in paths]
+    return [f"{prefix}:{path}" for path in paths]
 
 
 def build_permission_target(

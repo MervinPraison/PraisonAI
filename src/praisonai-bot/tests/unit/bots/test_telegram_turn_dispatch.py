@@ -29,7 +29,7 @@ class FakeTelegram(BaseRequest):
     ids = itertools.count(1)  # unique across tests: redelivered ids are deduplicated
 
     def __init__(self):
-        self.updates, self.sent = [], []
+        self.updates, self.sent, self.reactions = [], [], []
 
     async def initialize(self):
         pass
@@ -49,6 +49,8 @@ class FakeTelegram(BaseRequest):
         elif name == "sendMessage":
             self.sent.append(params["text"])
             result = {"message_id": 999, "date": 1, "chat": {"id": 5, "type": "private"}}
+        elif name == "setMessageReaction":
+            self.reactions += [(params["message_id"], r["emoji"]) for r in params["reaction"]]
         return 200, json.dumps({"ok": True, "result": result}).encode()
 
     def say(self, *texts, user=5, chat=5, **fields):
@@ -97,6 +99,7 @@ class SlowAgent:
 def start(request, monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / ".praisonai"))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setattr(module, "PairingStore", lambda: PairingStore(
         store_dir=str(tmp_path / "pairing"), secret="synthetic-test-secret"))
@@ -181,6 +184,26 @@ async def test_burst_runs_as_one_turn(start):
         await stop()
 
 
+@pytest.mark.parametrize("handlers", [False, True])  # they hold a burst at another place
+@pytest.mark.asyncio
+async def test_a_redelivered_message_does_not_take_a_new_one_down(start, handlers):
+    api, agent, stop = await start(debounce_ms=100)
+    agent.release.set()
+    if handlers:
+        api.bot.on_message(lambda message: None)
+    try:
+        api.say("one", "two")
+        answered = list(api.updates)
+        await api.until(lambda: api.sent)
+        for number, update in enumerate(answered):
+            api.say(f"new {number}")
+            api.updates.append(update)
+            await api.until(lambda: len(api.sent) == number + 2)
+        assert agent.calls == ["one\ntwo", "new 0", "new 1"]
+    finally:
+        await stop()
+
+
 @pytest.mark.asyncio
 async def test_each_message_of_a_burst_keeps_its_quote(start):
     api, agent, stop = await start(debounce_ms=100)
@@ -192,6 +215,27 @@ async def test_each_message_of_a_burst_keeps_its_quote(start):
         api.say("thanks")
         await api.until(lambda: api.sent)
         assert agent.calls == ['[In reply to: "red or blue"]\nthe second\nthanks']
+    finally:
+        await stop()
+
+
+@pytest.mark.asyncio
+async def test_group_messages_that_address_the_bot_are_acknowledged(start):
+    api, agent, stop = await start(group_policy="respond_all", ack_emoji="👀", done_emoji="👍")
+    agent.release.set()
+    group = {"id": -77, "type": "group"}
+    bot_said, human_said = (
+        {"message_id": 900, "date": 1, "text": "red or blue", "chat": group,
+         "from": {"id": sender, "is_bot": sender == 1, "first_name": "X"}} for sender in (1, 6))
+    try:
+        api.say("@b_bot hello", chat=-77)
+        api.say("the second", chat=-77, reply_to_message=bot_said)
+        api.say("I agree", chat=-77, reply_to_message=human_said)
+        api.say("nice weather", chat=-77)
+        mention, reply, *_ = (update["message"]["message_id"] for update in api.updates)
+        await api.until(lambda: len(api.sent) == 4 and len(api.reactions) >= 4)
+        assert sorted(api.reactions) == sorted(
+            (message, emoji) for message in (mention, reply) for emoji in "👀👍")
     finally:
         await stop()
 
@@ -213,7 +257,77 @@ async def test_messages_keep_their_side_of_new(start):
         await stop()
 
 
+@pytest.mark.parametrize("handlers", [False, True])  # they wait at another place
+@pytest.mark.asyncio
+async def test_interrupt_mode_answers_the_new_message_instead(start, handlers):
+    api, agent, stop = await start(busy_mode="interrupt")
+    if handlers:
+        api.bot.on_message(lambda message: None)
+    try:
+        api.say("first")
+        await api.until(lambda: agent.calls)
+        api.say("second")
+        await api.until(lambda: agent.calls == ["first", "second"])
+        assert agent.cancelled
+        agent.release.set()
+        await api.until(lambda: "answer to second" in api.sent)
+        assert "answer to first" not in api.sent
+    finally:
+        await stop()
+
+
+@pytest.mark.parametrize("mode,user,chat", [
+    ("interrupt", 6, -77),  # another member of the group
+    ("interrupt", 5, 5),  # the same person in another chat
+    ("queue", 5, -77),
+])
+@pytest.mark.asyncio
+async def test_a_turn_is_only_cancelled_by_its_sender_in_its_chat(start, mode, user, chat):
+    api, agent, stop = await start(group_policy="respond_all", busy_mode=mode)
+    try:
+        api.say("first", chat=-77)
+        await api.until(lambda: agent.calls)
+        api.say("second", user=user, chat=chat)
+        await asyncio.sleep(0.2)
+        assert agent.calls == ["first"] and not agent.cancelled
+        agent.release.set()
+        await api.until(lambda: "answer to second" in api.sent)
+        assert "answer to first" in api.sent
+    finally:
+        await stop()
+
+
+@pytest.mark.asyncio
+async def test_a_redelivered_message_does_not_cancel_its_own_turn(start):
+    api, agent, stop = await start(busy_mode="interrupt")
+    try:
+        api.say("first")
+        delivered = list(api.updates)
+        await api.until(lambda: agent.calls)
+        api.updates += delivered
+        await asyncio.sleep(0.2)
+        assert not agent.cancelled
+        agent.release.set()
+        await api.until(lambda: "answer to first" in api.sent)
+        assert agent.calls == ["first"]
+    finally:
+        await stop()
+
+
 standalone = pytest.mark.parametrize("start", ["standalone"], indirect=True)
+
+
+@standalone
+@pytest.mark.parametrize("mode", ["interrupt", "steer"])
+@pytest.mark.asyncio
+async def test_queue_command_does_not_promise_a_follow_up(start, mode):
+    api, agent, stop = await start(busy_mode=mode)
+    try:
+        api.say("/queue later", entities=[{"type": "bot_command", "offset": 0, "length": 6}])
+        await api.until(lambda: api.sent)
+        assert "isn't enabled" in api.sent[0]
+    finally:
+        await stop()
 
 
 @standalone

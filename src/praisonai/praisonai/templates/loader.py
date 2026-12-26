@@ -13,6 +13,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from dataclasses import dataclass, field
 
+from praisonaiagents.utils.text_file import open_text
+
 from .resolver import ResolvedTemplate  # noqa: F401 - used by registry
 from .cache import TemplateCache
 from .registry import TemplateRegistry
@@ -156,7 +158,7 @@ class TemplateLoader:
                 path=template_dir
             )
         
-        with open(template_file) as f:
+        with open_text(template_file) as f:
             raw = yaml.safe_load(f) or {}
         
         # Sanitize config
@@ -232,7 +234,7 @@ class TemplateLoader:
         """
         import yaml
         
-        with open(agents_file) as f:
+        with open_text(agents_file) as f:
             raw = yaml.safe_load(f) or {}
         
         # Extract metadata block if present
@@ -336,7 +338,7 @@ class TemplateLoader:
                 else:
                     raise ValueError(f"Workflow file not found: {workflow_file}")
             else:
-                with open(workflow_file) as f:
+                with open_text(workflow_file) as f:
                     config = yaml.safe_load(f) or {}
         else:
             raise ValueError(f"Invalid workflow configuration type: {type(template.workflow_file)}")
@@ -367,7 +369,7 @@ class TemplateLoader:
             # Try workflow file for inline agents
             return {}
         
-        with open(agents_file) as f:
+        with open_text(agents_file) as f:
             config = yaml.safe_load(f) or {}
         
         # Substitute variables
@@ -587,10 +589,6 @@ def _as_agents_and_tasks(config: Any, variables: Dict[str, Any]) -> Any:
             nested = [{"name": f"{name}_task", "description": topic or text or backstory,
                        "expected_output": "Complete the assigned task successfully."}]
         for task in nested:
-            if task.get("tools"):
-                logger.warning(
-                    "Task %r lists tools, which a template run does not use; "
-                    "list them on agent %r instead.", task.get("name"), name)
             _warn_unused("Task", task.get("name"), task, ("output_file",))
             tasks.append({**task, "agent": name})
     # As in ``praisonai run``, the tasks of the file's own list come after them.
@@ -731,6 +729,8 @@ def create_agents_from_template(
     
     # Import Agents lazily
     from praisonaiagents import AgentTeam
+    from praisonaiagents.config.trust import check_file_model_addresses
+    check_file_model_addresses(workflow_config)
     
     # Merge with kwargs
     final_config = {**workflow_config, **agents_kwargs}

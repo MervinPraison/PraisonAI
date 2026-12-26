@@ -272,7 +272,8 @@ class InteractiveCLIApprovalBackend:
         a pre-apply unified diff is computed against the workspace (relative
         paths resolve under ``--workspace``, not the launch cwd). Otherwise the
         ``request.context["diff"]`` attached by the core chokepoint is used,
-        and finally argument sniffing. Returns ``None`` when there is nothing
+        and finally argument sniffing. For a shell command it names the folders
+        outside the workspace. Returns ``None`` when there is nothing
         meaningful to preview.
         """
         from praisonai_code.cli.interactive.events import workspace_diff_preview
@@ -289,7 +290,7 @@ class InteractiveCLIApprovalBackend:
             return f"\nPreview (diff):\n{diff}"
 
         if tool_name not in ("edit", "write", "apply_patch"):
-            return None
+            return self._outside_workspace_line(request, base_dir)
 
         # Prefer an already-computed diff if the caller supplied one.
         diff = args.get("diff") or args.get("patch")
@@ -305,7 +306,30 @@ class InteractiveCLIApprovalBackend:
                 return f"\nPreview (content{header}):\n{shown}"
 
         return None
-    
+
+    def _outside_workspace_line(self, request: ApprovalRequest, workspace: str) -> Optional[str]:
+        """Say which folders outside *workspace* a shell command touches, if any.
+
+        A hint for the person who approves, not protection. Never raises, because
+        the prompt must always appear.
+        """
+        args = self._arguments(request)
+        command = args.get("command")
+        if not isinstance(command, str):
+            return None
+        try:
+            view = copy.copy(self.permission_manager)
+            view.workspace_root = os.path.realpath(workspace)
+            folders = view.outside_workspace(command, args.get("cwd"), args.get("env"))
+            if folders is None:
+                return "Could not work out which folders this command touches."
+            # A line break or escape code in a name must not look like part of the prompt.
+            shown = "".join(c if c.isprintable() else "?" for c in ", ".join(folders))
+            return f"Outside the workspace: {shown}" if shown else None
+        except Exception:  # noqa: BLE001 - older cores have no such method
+            logger.debug("Could not look for folders outside the workspace", exc_info=True)
+            return None
+
     def _create_pattern(self, request: ApprovalRequest, scope: str = "command") -> str:
         """Create a permission pattern from the request.
 
@@ -372,18 +396,24 @@ class InteractiveCLIApprovalBackend:
                 approver="permission_mode"
             )
         
-        # PLAN mode: unconditional deny for write/edit/shell operations
-        if self.permission_mode == PermissionMode.PLAN:
-            if request.tool_name in ["write", "edit", "delete", "bash", "shell"]:
+        # PLAN mode: unconditional deny for every tool that may change something
+        if self._plan_forbids(request):
+            from praisonaiagents.approval import utils
+
+            if request.tool_name not in getattr(utils, "READ_APPROVAL_TOOLS", ()):  # these are asked about
                 return ApprovalDecision(
                     approved=False,
                     reason="Blocked by plan mode",
                     approver="permission_mode"
                 )
         
-        # ACCEPT_EDITS mode: unconditional allow for edit/write operations
+        # ACCEPT_EDITS mode: unconditional allow for the file tools
         if self.permission_mode == PermissionMode.ACCEPT_EDITS:
-            if "edit" in request.tool_name.lower() or "write" in request.tool_name.lower():
+            from praisonaiagents.approval import utils
+
+            # Older cores have no such list.
+            if request.tool_name.lower() in getattr(
+                    utils, "FILE_EDIT_TOOLS", ("edit", "write", "edit_file", "write_file")):
                 return ApprovalDecision(
                     approved=True,
                     reason="Auto-approved edit by permission mode",
@@ -425,7 +455,16 @@ class InteractiveCLIApprovalBackend:
             with lock or contextlib.nullcontext(), visible():
                 return self._prompt_user(request)
 
-        return await asyncio.get_running_loop().run_in_executor(None, _prompt)
+        toolkit = sys.modules.get("prompt_toolkit.application")
+        app = toolkit.get_app_or_none() if toolkit else None
+        if app is None or not app.is_running:
+            return await asyncio.get_running_loop().run_in_executor(None, _prompt)
+
+        # The full-screen chat reads the same keys, so it has to pause for the answer.
+        async def _paused():
+            return await toolkit.run_in_terminal(_prompt, in_executor=True)
+
+        return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(_paused(), app.loop))
 
     def _rules_for(self, request: ApprovalRequest) -> PermissionManager:
         """The manager whose rules answer *request*.
@@ -556,7 +595,9 @@ class InteractiveCLIApprovalBackend:
         """
         # Check permission mode first (takes precedence)
         mode_decision = self._decision_from_mode(request)
-        if mode_decision is not None:
+        # The ``ask`` rule of an agent that was handed to: only a person allows the call.
+        ask_rule = isinstance(request.context, dict) and request.context.get("ask_rule") is True
+        if mode_decision is not None and not (ask_rule and mode_decision.approved):
             return mode_decision
         
         # Build target string for permission check
@@ -569,7 +610,9 @@ class InteractiveCLIApprovalBackend:
         if hasattr(manager, "check_call"):
             result = self._check_call(request, result, manager)
 
-        if result.action == PermissionAction.ALLOW and not self._plan_forbids(request):
+        answered = not ask_rule or result.approved is not None or any(  # what the user answered before
+            r is result.rule for r in manager._rules if r.id not in manager._declared_ids)
+        if result.action == PermissionAction.ALLOW and answered and not self._plan_forbids(request):
             return ApprovalDecision(
                 approved=True,
                 reason="Allowed by rule",

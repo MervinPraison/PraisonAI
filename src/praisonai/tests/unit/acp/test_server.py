@@ -225,6 +225,44 @@ class TestACPServer:
 
         assert captured["config"].allow_network is True
 
+    @pytest.mark.parametrize("given, limit", [({}, 10), ({"max_tool_calls": 3}, 3)])
+    def test_max_tool_calls_limits_the_default_agent(self, monkeypatch, given, limit):
+        """From ``serve()`` through ACPConfig to the agent; without it the default stays."""
+        from praisonai.acp import server as acp_server
+
+        monkeypatch.setattr("praisonaiagents.config.loader._defaults_has_values", False)
+        configs = []
+
+        async def fake_run_server(config):
+            configs.append(config)
+
+        monkeypatch.setattr(acp_server, "_run_server", fake_run_server)
+        monkeypatch.setattr(acp_server, "run_cli_coro", lambda coro: asyncio.run(coro))
+        acp_server.serve(**given)
+
+        for config in (ACPConfig(**given), *configs):
+            server = ACPServer(config=config)
+            monkeypatch.setattr(server, "_load_workspace_tools", lambda _workspace: [])
+            assert server._get_agent().execution.max_tool_calls_per_turn == limit
+        assert len(configs) == 1
+
+    def test_max_tool_calls_keeps_the_configured_execution_defaults(self, monkeypatch):
+        defaults = {"execution": {"enabled": True, "max_budget": 1.5, "max_tool_calls_per_turn": 7}}
+        monkeypatch.setattr("praisonaiagents.config.loader._defaults_has_values", True)
+        monkeypatch.setattr("praisonaiagents.config.loader.get_default", lambda key, *a, **k: defaults.get(key))
+        server = ACPServer(config=ACPConfig(max_tool_calls=3))
+        monkeypatch.setattr(server, "_load_workspace_tools", lambda _workspace: [])
+
+        execution = server._get_agent().execution
+
+        assert (execution.max_tool_calls_per_turn, execution.max_budget) == (3, 1.5)
+
+    def test_max_tool_calls_leaves_a_given_agent_alone(self):
+        agent = _Agent()
+
+        assert ACPServer(config=ACPConfig(max_tool_calls=3), agent=agent)._get_agent() is agent
+        assert not hasattr(agent, "execution")
+
     def test_set_session_mode(self):
         """Test set_session_mode handler."""
         server = ACPServer()
@@ -602,6 +640,36 @@ def test_an_allow_rule_of_the_user_answers_the_editors_question(registry, tmp_pa
     _prompt(client, Turn(), registry)
     assert client.updates[-1][1] == "runs"
     assert len(client.asked) == questions
+
+
+def test_a_denied_folder_is_refused_when_the_server_starts_elsewhere(tmp_path, monkeypatch):
+    """A relative rule counts from the workspace of the session for every read tool."""
+    import contextvars
+
+    from praisonaiagents.permissions.manager import set_user_permissions
+
+    project, elsewhere = tmp_path / "project", tmp_path / "elsewhere"
+    (project / "legacy").mkdir(parents=True)
+    elsewhere.mkdir()
+    for name in ("legacy/old.py", "new.py"):
+        (project / name).write_text("def helper():\n    pass\n")
+    monkeypatch.chdir(elsewhere)
+    monkeypatch.delenv("PRAISONAI_WORKSPACE", raising=False)
+    server = ACPServer(config=ACPConfig(workspace=project))
+    previous = set_user_permissions({"read:legacy/*": "deny"})
+    try:
+        # a new context, because the LSP tools keep one runtime for each
+        agent = contextvars.Context().run(server._get_agent)
+    finally:
+        set_user_permissions(previous)
+
+    old = str(project / "legacy/old.py")
+    assert agent._check_permission_manager_deny("read_file", {"filepath": old})
+    assert agent._check_permission_manager_deny("lsp_list_symbols", {"file_path": old})
+    assert not agent._check_permission_manager_deny("lsp_list_symbols", {"file_path": str(project / "new.py")})
+    for tool in ("lsp_find_references", "lsp_find_definition"):
+        found = str(agent.execute_tool(tool, {"symbol": "helper"}))
+        assert "new.py" in found and "old.py" not in found, found
 
 
 def test_cancelled_question_ends_the_turn(registry):

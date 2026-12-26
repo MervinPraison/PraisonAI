@@ -210,6 +210,83 @@ class TestHandoffSourceRules:
         assert Handoff(agent=target, config=config)._compute_effective_tools(source) is None
 
 
+class TestSharedToolKeepsItsQuestion:
+    """A tool that the source is asked about is asked about in the target too."""
+
+    class _Backend:
+        def __init__(self, approved=False):
+            self.approved, self.asked = approved, []
+
+        def request_approval_sync(self, request):
+            from praisonaiagents.approval import ApprovalDecision
+
+            self.asked.append((request.agent_name, request.tool_name))
+            return ApprovalDecision(approved=self.approved)
+
+        async def request_approval(self, request):
+            return self.request_approval_sync(request)
+
+    @staticmethod
+    def _call(agents, tool, mode="intersect", **arguments):
+        """Run ``tool`` as the last of ``agents`` does after a handoff along them."""
+        scopes = []
+        for source, target in zip(agents, agents[1:]):
+            config = HandoffConfig(tool_policy=HandoffToolPolicy(mode=mode))
+            scopes.append((target, target._enter_turn_tool_scope(
+                Handoff(agent=target, config=config)._compute_effective_tools(source))))
+        try:
+            return agents[-1].execute_tool(tool, arguments)
+        finally:
+            for target, scope in reversed(scopes):
+                target._exit_turn_tool_scope(scope)
+
+    @pytest.mark.parametrize("approved", [True, False])
+    @pytest.mark.parametrize("steps", [1, 2])
+    def test_the_target_asks(self, approved, steps):
+        own, other = self._Backend(approved), self._Backend()
+        tools = [_named("pay"), _named("look_up")]
+        source = Agent(name="source", instructions="x", tools=tools,
+                       approval={"backend": other, "permissions": {"pay": "ask"}})
+        targets = [Agent(name=f"target{i}", instructions="x", tools=tools, approval=own) for i in range(steps)]
+        agents = [source, *targets]
+        assert (self._call(agents, "pay", path="p") == "p") is approved
+        assert self._call(agents, "look_up", path="p") == "p"
+        assert own.asked == [(f"target{steps - 1}", "pay")] and other.asked == []
+        assert targets[-1].execute_tool("pay", {"path": "q"}) == "q"  # outside the handoff
+
+    def test_the_backend_of_the_source_answers_for_a_target_without_one(self):
+        backend, tools = self._Backend(True), [_named("pay")]
+        source = Agent(name="source", instructions="x", tools=tools,
+                       approval={"backend": backend, "permissions": {"pay": "ask"}})
+        target = Agent(name="target", instructions="x", tools=tools)
+        assert self._call([source, target], "pay", path="p") == "p"
+        assert backend.asked == [("target", "pay")]
+
+    def test_rules_on_arguments_count(self, tmp_path, monkeypatch):
+        from praisonaiagents.tools import write_file
+
+        monkeypatch.chdir(tmp_path)
+        backend = self._Backend(True)
+        source = Agent(name="source", instructions="x", tools=[write_file],
+                       approval={"permissions": {"write:a.txt": "ask", "write:b.txt": "deny", "write:*": "allow"}})
+        target = Agent(name="target", instructions="x", tools=[write_file], approval=backend)
+        denied = self._call([source, target], "write_file", filepath="b.txt", content="x")
+        assert denied["permission_denied"] is True and backend.asked == []
+        self._call([source, target], "write_file", filepath="a.txt", content="x")
+        assert backend.asked == [("target", "write_file")]
+        assert (tmp_path / "a.txt").exists() and not (tmp_path / "b.txt").exists()
+
+    @pytest.mark.parametrize("mode, approval", [
+        ("passthrough", {}), ("intersect", {"permission_mode": "bypass"})])
+    def test_no_question_where_the_source_has_none(self, mode, approval):
+        backend, tools = self._Backend(), [_named("pay")]
+        source = Agent(name="source", instructions="x", tools=tools,
+                       approval={"permissions": {"pay": "ask"}, **approval})
+        target = Agent(name="target", instructions="x", tools=tools, approval=backend)
+        assert self._call([source, target], "pay", mode, path="p") == "p"
+        assert backend.asked == []
+
+
 class TestHandoffToolPolicySecurity:
     """Test HandoffToolPolicy security boundary enforcement."""
 

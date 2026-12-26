@@ -193,6 +193,16 @@ class TestExecutorEnforcement:
         assert agent.tools is tools
         server.shutdown()
 
+    def test_a_tool_that_a_server_adds_later_is_not_part_of_the_run(self):
+        from praisonaiagents.mcp.mcp import MCP
+
+        server = MCP.__new__(MCP)
+        server._tools = [_named_tool("search")]
+        (kept,) = RunPolicy(allowed_toolsets={"search"}).filter_tools([server])
+        assert kept._tool_permitted("search") and not kept._tool_permitted("run_shell")
+        assert [tool.__name__ for tool in kept] == ["search"]
+        server.shutdown()
+
     def test_prompt_injection_blocks_run(self):
         # Injection arrives via the *untrusted* job message, not the agent's
         # trusted system prompt.

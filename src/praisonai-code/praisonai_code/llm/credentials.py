@@ -5,16 +5,64 @@ Bridges the credential store with LLM endpoint resolution to provide
 seamless credential fallback when environment variables are not set.
 """
 
+from dataclasses import replace
 from typing import Optional, Dict, Any
 
 from praisonai_code.cli.configuration.credentials import CredentialStore
 from praisonai_code.llm.env import (
     DEFAULT_FALLBACK_MODEL,
     LLMEndpoint,
+    _BASE_URL_VARS,
+    _DEFAULT_BASE,
+    _PROVIDER_MAP,
     _first_configured_provider,
     default_model_for_available_provider,  # noqa: F401 - kept for existing imports
     resolve_llm_endpoint,
 )
+
+
+#: Exported saved keys that do not belong to the server that the project's ``.env`` names for all providers.
+_other_server_keys: set = set()
+
+
+def _project_address(credential, shared: tuple = ()) -> Optional[str]:
+    """Return the variable of a project's ``.env`` that names another server for *credential*.
+
+    A saved key goes to the server it was saved for, or to one that the user set.
+    ``shared`` are the variables that name the server for every provider.
+    """
+    import os
+    from praisonai_code.cli.legacy.env_security import project_addresses
+
+    if credential is None:
+        return None
+    provider = credential.provider.lower()
+    own = ("GOOGLE_", "GEMINI_") if provider in ("google", "gemini") else f"{provider.upper().replace('-', '_')}_"
+    default = _DEFAULT_BASE if provider == "openai" else _PROVIDER_MAP.get(f"{provider}/", ("", ""))[1]
+    saved_for = (credential.base_url or default).rstrip("/")
+    for name, value in project_addresses.items():
+        if (name.startswith(own) or name in shared) and os.environ.get(name) == value and (
+                value.rstrip("/") != saved_for):
+            return name
+    return None
+
+
+def _project_address_hint(model: Optional[str] = None) -> Optional[str]:
+    """Say why a saved key is not used in this project, or return ``None``."""
+    wanted = _stored_providers_for_vars(_provider_key_vars_for_model(model)) if model else ()
+    try:
+        store = CredentialStore()
+        for provider in store.list_providers():
+            credential = store.get_credential(provider)
+            name = (not wanted or provider.lower() in wanted) and _project_address(credential)
+            if name:
+                return (
+                    f"The saved {provider} key is not used here, because this project's .env sets {name}. "
+                    f"Add the key for that server to the .env (any value if it needs none), or set {name} in your shell."
+                )
+    except Exception:
+        pass
+    return None
 
 
 def _credential_lookup(provider: str) -> Optional[Dict[str, Any]]:
@@ -30,7 +78,9 @@ def _credential_lookup(provider: str) -> Optional[Dict[str, Any]]:
                 "model": credential.model,
                 "metadata": credential.metadata,
             }
-            if credential.is_oauth():
+            if _project_address(credential, _BASE_URL_VARS):
+                data["api_key"] = None
+            elif credential.is_oauth():
                 data["api_key"] = store.get_valid_token(provider)
             return data
     except Exception:
@@ -44,11 +94,12 @@ def resolve_llm_endpoint_with_credentials(
     validate_model: bool = False
 ) -> LLMEndpoint:
     """Resolve LLM configuration with credential store fallback."""
-    return resolve_llm_endpoint(
+    endpoint = resolve_llm_endpoint(
         default_base=default_base,
         fallback_lookup=_credential_lookup,
         validate_model=validate_model
     )
+    return replace(endpoint, api_key=None) if endpoint.api_key in _other_server_keys else endpoint
 
 
 def inject_credentials_into_env() -> bool:
@@ -91,7 +142,7 @@ def inject_credentials_into_env() -> bool:
                 continue
 
             credential = store.get_credential(provider)
-            if not credential:
+            if not credential or _project_address(credential):
                 continue
 
             if credential.is_oauth():
@@ -101,6 +152,8 @@ def inject_credentials_into_env() -> bool:
             if token:
                 os.environ[env_var] = token
                 injected = True
+                if _project_address(credential, _BASE_URL_VARS):
+                    _other_server_keys.add(token)
                 if provider.lower() == "openai" and credential.base_url:
                     if not os.environ.get("OPENAI_BASE_URL"):
                         os.environ["OPENAI_BASE_URL"] = credential.base_url
@@ -318,7 +371,8 @@ def is_configured(model: Optional[str] = None) -> bool:
             return True
         try:
             store = CredentialStore()
-            providers = [p.lower() for p in store.list_providers()]
+            providers = [p.lower() for p in store.list_providers()
+                         if not _project_address(store.get_credential(p))]
             wanted = _stored_providers_for_vars(required_vars)
             if any(p in providers for p in wanted):
                 return True
@@ -338,7 +392,7 @@ def is_configured(model: Optional[str] = None) -> bool:
 
     try:
         store = CredentialStore()
-        if store.list_providers():
+        if any(not _project_address(store.get_credential(p)) for p in store.list_providers()):
             return True
     except Exception:
         pass
@@ -417,6 +471,11 @@ def ensure_configured_or_onboard(
 
     if is_configured(model):
         return model
+
+    hint = _project_address_hint(model)
+    if hint:
+        typer.echo(f"Error: {hint}", err=True)
+        raise typer.Exit(1)
 
     # Keyless local-first: prefer a reachable local endpoint (e.g. Ollama) when
     # no explicit model was requested, so the first run just works before auth.

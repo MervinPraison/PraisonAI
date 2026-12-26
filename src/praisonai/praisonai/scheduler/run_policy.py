@@ -156,20 +156,20 @@ class RunPolicy:
     def filter_tools(self, tools: Optional[List[Any]]) -> List[Any]:
         """Return a copy of ``tools`` with denied/disallowed tools removed.
 
-        An MCP server stands for its tools: it stays with those that are allowed.
+        An MCP server stands for its tools: it stays with those that are allowed,
+        without any that it adds later.
         """
         if not tools:
             return []
         kept: List[Any] = []
         removed: List[str] = []
         for tool in tools:
-            members = list(tool) if hasattr(type(tool), "limited_to") else [tool]
+            is_server = hasattr(type(tool), "limited_to")
+            members = list(tool) if is_server else [tool]
             denied = [self._tool_name(t) for t in members if not self.is_tool_allowed(t)]
             removed.extend(denied)
-            if not denied:
-                kept.append(tool)
-            elif len(denied) < len(members):
-                kept.append(tool.limited_to(self.is_tool_allowed))
+            if len(denied) < len(members):
+                kept.append(tool.limited_to(self.is_tool_allowed) if is_server else tool)
         if removed:
             logger.info(
                 "RunPolicy removed %d tool(s) for unattended run: %s",

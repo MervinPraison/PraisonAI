@@ -935,7 +935,7 @@ steps:
     action: "Process the input: {{{{input}}}}"
     expected_output: Processed result
 '''
-            (output_dir / "agents.yaml").write_text(agents_yaml)
+            (output_dir / "agents.yaml").write_text(agents_yaml, encoding="utf-8")
             
             # Create tools.py
             tools_py = '''"""Custom tools for this recipe."""

@@ -63,3 +63,13 @@ def test_a_page_of_which_nothing_was_stored_is_an_error(monkeypatch):
 
     with pytest.raises(RuntimeError, match="all 2 chunk"):
         kb.add("https://example.com/page")
+
+
+def test_a_page_that_fails_does_not_cost_the_pages_after_it(monkeypatch):
+    kb = _knowledge(monkeypatch, ["one"])
+    kb.__dict__["markdown"] = SimpleNamespace(
+        convert_stream=lambda *a, url, **k: SimpleNamespace(text_content="" if "empty" in url else url))
+
+    with pytest.raises(ValueError, match="No content.*example.com/empty"):
+        kb.add(["https://example.com/a", "https://example.com/empty", "https://example.com/b"])
+    assert kb.memory.texts == ["https://example.com/a", "https://example.com/b"]

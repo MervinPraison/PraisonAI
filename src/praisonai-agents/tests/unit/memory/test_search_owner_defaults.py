@@ -1,4 +1,4 @@
-"""A search that names nobody reads what a write that names nobody stored."""
+"""A search that names nobody reads what writes that name nobody stored, not the records of a named user."""
 
 import asyncio
 from types import SimpleNamespace
@@ -31,13 +31,19 @@ def _texts(records):
 
 
 @pytest.mark.parametrize("tier", ["short_term", "long_term"])
-def test_async_search_keeps_to_the_agents_own_id(tier):
+def test_async_search_leaves_out_the_records_of_a_named_user(tier):
+    for number in range(8):  # more than the limit of a search
+        _agent(user_id="bob").store_memory(f"codename BOB {number}", memory_type=tier)
     first, second = _agent(), _agent()
     first.store_memory("codename FIRST", memory_type=tier)
     asyncio.run(second.astore_memory("codename SECOND", memory_type=tier))
 
-    assert _texts(asyncio.run(first.asearch_memory("codename", memory_type=tier))) == ["codename FIRST"]
-    assert _texts(asyncio.run(second.asearch_memory("codename", memory_type=tier))) == ["codename SECOND"]
+    # The two name nobody and were given the same files, so they share what they store.
+    for agent in (first, second):
+        found = asyncio.run(agent.asearch_memory("codename", memory_type=tier))
+        assert _texts(found) == ["codename FIRST", "codename SECOND"]
+    found = asyncio.run(first.asearch_memory("codename", memory_type=tier, metadata_filter={"kind": "x"}))
+    assert found == []
 
 
 @pytest.mark.parametrize("scope", [{"user_id": "bob"}, {"metadata_filter": {"user_id": "bob"}}])
@@ -61,16 +67,18 @@ def test_a_store_without_an_owner_is_searched_as_before():
 
 
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
-def test_recall_at_the_start_of_a_turn_keeps_to_the_agents_own_id(use_async):
-    _agent().store_memory("The project codename is OTHERS.", memory_type="long_term")
+@pytest.mark.parametrize("session", [{}, {"session_id": "s1"}], ids=["no-session", "session"])
+def test_an_agent_recalls_what_an_earlier_one_left_in_its_file(use_async, session):
+    """As in the docs: a file named in ``config`` is shared by agents, and by the runs of a program."""
+    _agent(user_id="bob", **session).store_memory("The project codename is BOBS.", memory_type="long_term")
+    _agent(**session).store_memory("The project codename is EARLIER.", memory_type="long_term")
     model = ScriptedModel(["ok"])
-    agent = _agent(model)
-    agent.store_memory("The project codename is MINE.", memory_type="long_term")
+    agent = _agent(model, **session)
     asyncio.run(agent.achat(QUESTION)) if use_async else agent.chat(QUESTION)
 
     request = model.requests[0]
     sent = f"{request.system_prompt} {request.messages}"
-    assert "MINE" in sent and "OTHERS" not in sent
+    assert "EARLIER" in sent and "BOBS" not in sent
 
 
 def _auto_rag(agent, **kwargs):

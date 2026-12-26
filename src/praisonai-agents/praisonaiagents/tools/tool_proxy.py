@@ -235,6 +235,8 @@ def _invoke_with_approval(
     so an approval rewrite cannot smuggle a call past an argument-scoped policy.
     """
     from ..approval import (
+        _call_with_edits,
+        _call_with_names,
         is_approval_required,
         is_yaml_approved,
         is_env_auto_approve,
@@ -245,22 +247,18 @@ def _invoke_with_approval(
 
     # Bind positional args to parameter names once so the policy hook and the
     # approval backend share the same keyword view the direct path uses. When a
-    # hook rewrites the args we dispatch by keyword from that view (positional
-    # ``args`` is then dropped to avoid a double-bind of the same parameter).
+    # hook rewrites the args we dispatch from that view.
     effective_kwargs = _bind_kwargs(callable_tool, args, kwargs)
-    use_kwargs_only = False
 
     if policy_hook is not None:
+        from ..agent.tool_execution import _is_same
+
         rewritten = _run_policy_hook(policy_hook, name, dict(effective_kwargs))
-        # Only switch to keyword-only redispatch when the hook *actually*
-        # changed the arguments. Compare by value (not identity): the hook is
-        # handed a copy, so an allow-with-no-rewrite still returns a distinct
-        # object whose contents equal ``effective_kwargs``. Forcing keyword-only
-        # dispatch on an unchanged call would rebind a positional argument to a
-        # decorated tool's ``*args``/``**kwargs`` parameter names and break it.
-        if rewritten != effective_kwargs:
+        # Compare by value (not identity): the hook is handed a copy, so an
+        # allow-with-no-rewrite still returns a distinct, equal object.
+        if not _is_same(dict(rewritten), effective_kwargs):
             effective_kwargs = dict(rewritten)
-            use_kwargs_only = True
+            args, kwargs = _call_with_names(callable_tool, effective_kwargs, len(args), flat=True)
 
     # Note: unlike the regular agent path we deliberately do NOT honour the
     # per-session ``is_already_approved`` sticky flag, nor do we call
@@ -296,31 +294,18 @@ def _invoke_with_approval(
         turn = _active_turn_cancel.get()
         if turn is not None and turn[0]._turn_is_over():  # stopped while the question was open
             raise PermissionError(turn[0]._tool_not_started(name)["error"])
-        if decision.modified_args:
-            effective_kwargs.update(decision.modified_args)
-            use_kwargs_only = True
+        if decision.modified_args or getattr(decision, "removed_args", None):
+            args, kwargs = _call_with_edits(callable_tool, args, kwargs, decision, name, flat=True)
             # Re-authorise: an approval backend may have rewritten the args into
             # a call an argument-scoped policy/guardrail prohibits. The earlier
             # gate only saw the original args, so re-run the hook on the final
             # ones before dispatch — exactly as the direct path does.
             if policy_hook is not None:
-                effective_kwargs = dict(
-                    _run_policy_hook(policy_hook, name, dict(effective_kwargs))
-                )
+                effective_kwargs = _bind_kwargs(callable_tool, args, kwargs)
+                rewritten = _run_policy_hook(policy_hook, name, dict(effective_kwargs))
+                if not _is_same(dict(rewritten), effective_kwargs):
+                    args, kwargs = _call_with_names(callable_tool, dict(rewritten), len(args), flat=True)
 
-    if use_kwargs_only:
-        # The args were rewritten (by a guardrail and/or the approval backend).
-        # Prefer re-binding through the signature so a rewritten VAR_POSITIONAL /
-        # VAR_KEYWORD parameter maps back to real positional/keyword args; fall
-        # back to a plain keyword call when the signature is unavailable.
-        try:
-            import inspect
-
-            signature = inspect.signature(callable_tool)
-            rebound = signature.bind_partial(**effective_kwargs)
-            return _call_and_resolve(callable_tool, rebound.args, rebound.kwargs)
-        except (TypeError, ValueError):
-            return _call_and_resolve(callable_tool, (), effective_kwargs)
     return _call_and_resolve(callable_tool, args, kwargs)
 
 

@@ -9,6 +9,8 @@ import types
 
 import pytest
 
+from praisonaiagents.gateway.protocols import NULL_GATEWAY_TRACE_HOOK
+from praisonaiagents.gateway.trace_events import EventBusGatewayTraceHook
 from praisonai_bot.bots._config_schema import GatewayServerSchema
 from praisonai_bot.gateway.server import WebSocketGateway
 
@@ -25,11 +27,16 @@ async def _noop(*_a, **_k):
     return None
 
 
-def _start(monkeypatch, tmp_path, **gateway):
+def _start(monkeypatch, tmp_path, *, trace_hook=None, tracing_flag=None, **gateway):
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     monkeypatch.setenv("GATEWAY_AUTH_TOKEN", "x" * 32)
-    gw = WebSocketGateway()
-    monkeypatch.setattr(gw, "start_channels", _noop)
+    gw = WebSocketGateway(trace_hook=trace_hook)
+    gw._tracing_override = tracing_flag
+
+    async def start_channels(*_a, **_k):
+        gw.trace_for_channels = gw._trace
+
+    monkeypatch.setattr(gw, "start_channels", start_channels)
     monkeypatch.setattr(gw, "start", _noop)
     monkeypatch.setattr(gw, "_start_scheduler_tick", lambda *_a, **_k: None)
     monkeypatch.setattr(gw, "_acquire_state_lock", lambda *_a, **_k: None)
@@ -46,6 +53,8 @@ def _start(monkeypatch, tmp_path, **gateway):
     {"hooks_idempotency": {"store_backend": "memory"}},
     {"max_concurrent_runs_per_scope": 4},
     {"revoke_on_secret_rotation": False},
+    {"tunnel": "cloudflared"},
+    {"tracing": True},
 ])
 def test_blocks_the_runtime_reads_are_accepted(block):
     assert WebSocketGateway.load_gateway_config(_cfg(**block))["gateway"] == block
@@ -95,6 +104,31 @@ def test_empty_origins_keep_the_environment_value(monkeypatch, tmp_path):
     monkeypatch.setenv("GATEWAY_ALLOWED_ORIGINS", "https://env.example")
     gw = _start(monkeypatch, tmp_path, allowed_origins=[])
     assert gw.config.allowed_origins == ["https://env.example"]
+
+
+@pytest.mark.parametrize("flag, block, traced", [
+    (None, {"tracing": True}, True),
+    (None, {"tracing": "true"}, True),  # from ${VAR}
+    (None, {"tracing": "false"}, False),
+    (None, {"tracing": False}, False),
+    (None, {}, False),
+    (True, {"tracing": False}, True),
+    (True, {}, True),
+    (False, {"tracing": True}, False),
+])
+def test_tracing_installs_the_event_bus_hook(monkeypatch, tmp_path, flag, block, traced):
+    """``gateway.tracing`` turns on trace events, and the flag wins (#8577)."""
+    gw = _start(monkeypatch, tmp_path, tracing_flag=flag, **block)
+    assert isinstance(gw._trace, EventBusGatewayTraceHook) is traced
+    assert (gw._trace is NULL_GATEWAY_TRACE_HOOK) is not traced
+    assert gw.trace_for_channels is gw._trace  # set before the channels start
+
+
+@pytest.mark.parametrize("flag", [None, True, False])
+def test_tracing_keeps_a_hook_given_in_python(monkeypatch, tmp_path, flag):
+    hook = EventBusGatewayTraceHook(object())
+    gw = _start(monkeypatch, tmp_path, trace_hook=hook, tracing_flag=flag, tracing=True)
+    assert gw._trace is hook
 
 
 def test_invalid_turn_lock_backend_stops_the_start(monkeypatch, tmp_path):

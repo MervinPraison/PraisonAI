@@ -564,7 +564,8 @@ def _validate_yaml_workflow(self, yaml_file: str):
         print(f"[cyan]Validating: {yaml_file}[/cyan]")
         
         # Load raw YAML to check for non-canonical names
-        with open(yaml_file, 'r') as f:
+        from praisonaiagents.utils.text_file import open_text
+        with open_text(yaml_file) as f:
             raw_data = yaml.safe_load(f)
         
         # Check for non-canonical names and suggest canonical ones

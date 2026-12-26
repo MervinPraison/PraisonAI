@@ -25,8 +25,9 @@ import re
 import threading
 import time
 import weakref
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from functools import partial
 from typing import Any, Callable, Dict, List, Optional, Tuple, TYPE_CHECKING
 from .._lockmap import LockMap
@@ -44,6 +45,7 @@ from ._model_override import (
 )
 from ._reset_policy import SessionResetPolicy
 from ._admission import AdmissionRejected
+from ._turn_outcome import answer_or_raise, may_repeat, recorded_turn
 
 if TYPE_CHECKING:
     from praisonaiagents import Agent
@@ -68,6 +70,11 @@ RESTART_NOTICE = "🔄 I'm restarting. Please send your message again in a minut
 
 # A reply leaves just after its turn ends, so a drain waits this long after the last turn.
 _REPLY_GRACE_SECONDS = 1.0
+
+# How often a run asks a shared turn lock for a /stop sent to another replica.
+_REMOTE_STOP_POLL_SECONDS = 1.0
+# A stalled connection must not keep the task of such a request alive.
+_REMOTE_STOP_TIMEOUT_SECONDS = 5.0
 
 
 class _AgentTurnLock(asyncio.Lock):
@@ -234,6 +241,31 @@ def strip_leading_timestamps(content: str) -> str:
     return _TIMESTAMP_PREFIX_RE.sub("", content, count=1)
 
 
+def _is_later_message(message_id: str, than: str) -> bool:
+    """Whether a message was sent after another one of its chat, by their ids.
+
+    Telegram, Slack and Discord ids grow. Any others only tell a repeated message.
+    """
+    try:
+        return Decimal(str(message_id)) > Decimal(str(than))
+    except InvalidOperation:
+        return message_id != than
+
+
+# Stands for the answer of a turn that ``supersede_run()`` cut.
+_REPLACED_TURN_NOTE = (
+    "[Stopped before an answer, because the user sent another message. "
+    "Tools may already have run, so check before you repeat a step.]"
+)
+
+
+def _run_timed_out(seconds: float, record: list) -> "BotRunTimeout":
+    """The error of a run over its limit, which remembers whether a tool had started."""
+    error = BotRunTimeout(f"Agent run timed out after {seconds}s")
+    error._turn_used_tools = any(t["tools"] for turns in record for t in turns or ())
+    return error
+
+
 class BotRunTimeout(Exception):
     """Exception raised when a bot run times out."""
     pass
@@ -393,6 +425,7 @@ class BotSessionManager:
         # Tells two bots of one platform apart in the shared inbound journal.
         self._bot_key = ""
         self._last_active: Dict[str, float] = {}
+        self._mirror_tasks: set = set()  # saves started by _add_mirror_entry_sync
         self._last_reset: Dict[str, float] = {}  # Track last reset time per user
         # Issue #3804: per-session in-flight turn counter (storage_key -> depth).
         # A key is present with a positive count while a turn is executing
@@ -454,6 +487,8 @@ class BotSessionManager:
         # replay) yet lose the user's reply. Default False keeps the legacy
         # settle-on-agent-completion behaviour byte-for-byte unchanged.
         self._defer_journal_completion = defer_journal_completion
+        # The other messages of a debounced burst, by the entry of its last one.
+        self._burst_others: Dict[str, List[Dict[str, str]]] = {}
         # Run control for in-flight message handling
         self._run_control = run_control
         # Issue #3296: opt-in surfacing of *why* a turn ended. When True, a turn
@@ -474,6 +509,8 @@ class BotSessionManager:
         self._run_origins: Dict[int, Tuple[Any, str, str]] = {}
         # The last ``cancel_runs_where()`` check: a turn that still waits is dropped too.
         self._drop_turn: Optional[Callable[[str, str], bool]] = None
+        # "queue" or "interrupt": what a new message does to its sender's running turn.
+        self._busy_mode = "queue"
         # In-run progress liveness (Issue #2393): wall-clock timestamp of the
         # most recent real run progress (run start, streamed token/draft edit,
         # tool event). Channel health reads this via ``last_run_progress`` so a
@@ -489,6 +526,9 @@ class BotSessionManager:
         # (model + optional provider/base_url), never bare strings, so a switch
         # can rebuild the client instead of only renaming the model.
         self._model_overrides: dict[str, ModelOverride] = {}
+        # Switches for the next turn only (/model --once), same keys. chat()
+        # pops them; they are never persisted.
+        self._model_override_once: dict[str, ModelOverride] = {}
         # Rebuilt clients for active overrides, per (agent, storage_key), so a
         # warm shared agent builds one client per switch instead of one per
         # turn. Restored/never leaked across users by chat()'s finally block.
@@ -509,6 +549,8 @@ class BotSessionManager:
         # Background cleanups for timed-out/cancelled executor turns that still
         # hold the shared agent lock until their worker actually stops.
         self._deferred_turn_cleanups: set = set()
+        # Watchers and requests for a /stop across gateway replicas.
+        self._remote_stop_tasks: set = set()
         # Prompt-cache-stability contract (Issue #3352): last prompt-prefix
         # signature seen per storage_key. The prefix is the cache-relevant
         # part of every request (model + tool schemas + system-prompt fp); a
@@ -520,6 +562,9 @@ class BotSessionManager:
         # ``prompt_cache_invalidations_total`` counter is incremented on each
         # prefix drift. ``None`` (default) keeps direct/standalone use unchanged.
         self._metrics: Optional[Any] = None
+        # Optional ``GatewayTraceHook``, set by a gateway that traces its turns
+        # (Issue #8577). ``None`` (default) means no tracing.
+        self._trace: Optional[Any] = None
         # Per-route toolset scope staged by a routing handler that cannot thread
         # ``tool_policy`` through the adapter's own ``chat()`` call (Issue #2298).
         # The gateway's injected on_message handler runs synchronously right
@@ -964,8 +1009,8 @@ class BotSessionManager:
     # in a rebuilt client when the provider/endpoint changed, and restores the
     # shared agent afterwards. The non-secret parts are written through the
     # session store's existing metadata surface so a gateway restart keeps the
-    # switch; the API key is re-resolved from the agent/environment, never
-    # stored.
+    # switch (except a --once switch, which stays in memory); the API key is
+    # re-resolved from the agent/environment, never stored.
 
     def _remember_agent_config(self, agent: Agent) -> None:
         """Capture the agent's unchanged configured LLM settings."""
@@ -1016,8 +1061,12 @@ class BotSessionManager:
         override: Any,
         *,
         agent: Agent | None = None,
+        once: bool = False,
     ) -> tuple[ModelOverride, bool]:
         """Store a runtime model switch and persist its non-secret parts.
+
+        With *once* the switch applies to the next turn only: it stays in
+        memory and leaves a saved switch untouched.
 
         When *agent* is given the switch is validated (and its client built)
         up front, so an unusable provider/base_url fails at the command rather
@@ -1037,7 +1086,11 @@ class BotSessionManager:
                     agent, storage_key, resolved, kind, client,
                     settings_key=getattr(view, "_snapshot_key", None),
                 )
+        if once:
+            self._model_override_once[storage_key] = resolved
+            return resolved, False
         with self._override_key_lock(storage_key):
+            self._model_override_once.pop(storage_key, None)
             self._model_overrides[storage_key] = resolved
             self._mark_model_override_loaded(storage_key)
             persisted = self._persist_model_override(storage_key, resolved)
@@ -1100,6 +1153,7 @@ class BotSessionManager:
         """
         storage_key = self._storage_key(user_id)
         with self._override_key_lock(storage_key):
+            self._model_override_once.pop(storage_key, None)
             override = self._model_overrides.pop(storage_key, None)
             if (
                 override is None
@@ -1371,6 +1425,20 @@ class BotSessionManager:
             )
         except Exception as e:
             logger.debug("SESSION_START emit error (non-fatal): %s", e)
+
+    def _agent_run_stage(
+        self, agent: "Agent", storage_key: str, correlation_id: Optional[str]
+    ) -> Any:
+        """Trace scope for the part of a turn that runs the agent (Issue #8577)."""
+        if self._trace is None:
+            return nullcontext()
+        return self._trace.stage(
+            "agent.run",
+            correlation_id=correlation_id,
+            session=storage_key,
+            agent=getattr(agent, "agent_name", None) or getattr(agent, "name", None),
+            platform=self._platform,
+        )
 
     def _check_prefix_stability(self, agent: "Agent", storage_key: str) -> None:
         """Meter prompt-cache prefix drift for this turn (Issue #3352).
@@ -1894,8 +1962,10 @@ class BotSessionManager:
                             them. Ephemeral per-turn (never persisted to history).
 
         N4 — Inbound DLQ: if a ``dlq`` was passed to ``__init__`` and
-        ``agent.chat()`` raises, the failing message is persisted to
-        the dead-letter queue **before** the exception is re-raised.
+        the turn fails, also with a model call that the provider rejects,
+        the message is persisted to the dead-letter queue **before** the
+        exception is raised. Not kept: a turn that was stopped, ran out of
+        time or had run a tool, because a replay would repeat it.
         This makes the error visible to the caller (so the bot adapter
         can log / show the user a friendly message) while preserving
         the message for later replay.
@@ -1979,11 +2049,8 @@ class BotSessionManager:
             if _authority is not None:
                 payload["authority"] = _authority
             journal_key = self._ingress_journal.receive(
-                platform=self._platform or "unknown",
-                account=":".join(filter(None, (account or "default", self._bot_key))),
-                channel_id=chat_id or user_id,
-                message_id=message_id,
-                payload=payload
+                **self._journal_entry(user_id, chat_id, account, message_id),
+                payload=payload,
             )
             if journal_key is None:
                 # Duplicate message - restore the correlation id before the
@@ -2004,6 +2071,9 @@ class BotSessionManager:
                     logger.debug("Failed to reset profile namespace: %s", e)
                 return ""
             tool_policy = self._readmit_tool_policy(journal_key, agent, tool_policy)
+
+        if message_id:  # a scheduled call has none, and never cancels a turn
+            self.supersede_run(user_id, chat_id, message_id, prompt)
 
         # Resolve the routing context once so per_chat scope (Issue #2376)
         # keys the session and locks by the shared chat — not the sender —
@@ -2302,6 +2372,7 @@ class BotSessionManager:
                         saved_history = agent.chat_history
                         storage_key = self._storage_key(user_id)
                         controller = None
+                        _lent = None
                         _restore_tools = None
                         _restore_model = None
                         _clarify_token = None
@@ -2318,6 +2389,7 @@ class BotSessionManager:
                             agent.chat_history, turn_prompt = fold_trailing_user_mirror(
                                 coalesce_mirror_turns(user_history), prompt
                             )
+                            _history_before = list(agent.chat_history)
 
                             # Per-route toolset scope (Issue #2298): swap the
                             # agent's tools to the policy-allowed subset for this
@@ -2337,14 +2409,21 @@ class BotSessionManager:
                             # installs a rebuilt client; a model-only switch
                             # invalidates the cached dispatcher so the next turn
                             # rebuilds against the new name (Issue #7486).
-                            _override = self.get_model_override(user_id)
-                            if _override is not None and route:
+                            # A one-time switch (/model --once) is taken here, so
+                            # exactly one turn uses it even if that turn fails.
+                            _override = None
+                            for _candidate in (
+                                self._model_override_once.pop(storage_key, None),
+                                self.get_model_override(user_id),
+                            ):
+                                if _candidate is None:
+                                    continue
                                 # A per_chat/group transcript is shared across
                                 # participants: only let an override keep the
                                 # approved connection (model-only) or a trusted
                                 # operator-approved endpoint receive it.
-                                if not override_allowed_in_shared_session(
-                                    self._configured_agent_view(agent), _override
+                                if route and not override_allowed_in_shared_session(
+                                    self._configured_agent_view(agent), _candidate
                                 ):
                                     logger.warning(
                                         "Skipping model override for shared session %s: "
@@ -2352,7 +2431,9 @@ class BotSessionManager:
                                         "this transcript",
                                         storage_key,
                                     )
-                                    _override = None
+                                    continue
+                                _override = _candidate
+                                break
                             if _override is not None:
                                 _restore_model = self._apply_model_override(
                                     agent, storage_key, _override
@@ -2371,6 +2452,20 @@ class BotSessionManager:
                                 self._run_origins[id(controller)] = (
                                     controller, str(user_id), str(chat_id)
                                 )
+                                if hasattr(self._locks, "take_stop"):
+                                    self._start_remote_stop_task(
+                                        self._watch_remote_stop(controller, user_id)
+                                    )
+                                controller.message_id = message_id
+                                if self._busy_mode == "interrupt":
+                                    # The core marks a subagent run or a compaction as
+                                    # protected on the agent's own controller, not on this
+                                    # turn's token. A lent one is never cancelled itself.
+                                    own = getattr(agent, "interrupt_controller", controller)
+                                    if own is None:
+                                        own = _lent = agent.interrupt_controller = InterruptController()
+                                    if hasattr(own, "is_protected"):
+                                        controller.is_protected = own.is_protected
                             # Prompt-cache-stability contract (Issue #3352): now
                             # that the per-turn tool/model swaps are applied, meter
                             # whether this turn's cached prompt prefix drifted from
@@ -2434,19 +2529,30 @@ class BotSessionManager:
                                         astart_kwargs["attachments"] = attachments
 
                                 stream_token = _ACTIVE_STREAM_TURN.set(stream_turn)
+
+                                record: list = []
+
+                                async def stream_call():
+                                    with recorded_turn() as turns:
+                                        record.append(turns)
+                                        return answer_or_raise(
+                                            turns, agent, await agent.astart(turn_prompt, **astart_kwargs)
+                                        )
+
                                 try:
-                                    response = await asyncio.wait_for(
-                                        agent.astart(turn_prompt, **astart_kwargs),
-                                        timeout=self._run_timeout if self._run_timeout > 0 else None,
-                                    )
+                                    with self._agent_run_stage(agent, storage_key, cid):
+                                        response = await asyncio.wait_for(
+                                            stream_call(),
+                                            timeout=self._run_timeout if self._run_timeout > 0 else None,
+                                        )
                                     if hasattr(response, "output"):
                                         response = response.output
-                                except asyncio.TimeoutError:
+                                except asyncio.TimeoutError as exc:
+                                    if hasattr(exc, "_turn_used_tools"):
+                                        raise  # of the turn itself, not this limit
                                     if controller:
                                         controller.request("run timeout")
-                                    raise BotRunTimeout(
-                                        f"Agent run timed out after {self._run_timeout}s"
-                                    )
+                                    raise _run_timed_out(self._run_timeout, record)
                                 finally:
                                     _ACTIVE_STREAM_TURN.reset(stream_token)
                                     if emitter is not None and bridged_stream_callback is not None:
@@ -2454,7 +2560,6 @@ class BotSessionManager:
                             else:
                                 # Legacy non-streaming path: use agent.chat() in executor with cancel_token and timeout
                                 import inspect
-                                _ctx = contextvars.copy_context()
 
                                 # In-run progress liveness (Issue #2393): attach a
                                 # progress-only callback to the agent's event
@@ -2491,25 +2596,39 @@ class BotSessionManager:
                                     )
                                 ):
                                     _chat_kwargs['attachments'] = attachments
-                                chat_call = partial(agent.chat, turn_prompt, **_chat_kwargs)
-                                
+
+                                record: list = []
+
+                                def chat_call():
+                                    with recorded_turn() as turns:
+                                        record.append(turns)
+                                        return answer_or_raise(
+                                            turns, agent, agent.chat(turn_prompt, **_chat_kwargs)
+                                        )
+
                                 # Run with timeout and interruption support. Keep
                                 # the worker future shielded so a timeout/cancel
                                 # cannot orphan it while it still holds this
                                 # turn's messages; restoration waits for worker
                                 # completion in the finally below.
-                                _worker_future = asyncio.ensure_future(
-                                    loop.run_in_executor(None, _ctx.run, chat_call)
-                                )
                                 try:
-                                    response = await asyncio.wait_for(
-                                        asyncio.shield(_worker_future),
-                                        timeout=self._run_timeout if self._run_timeout > 0 else None,
-                                    )
-                                except asyncio.TimeoutError:
+                                    with self._agent_run_stage(agent, storage_key, cid):
+                                        # Copied inside the stage, so that a stage
+                                        # opened by the worker sees its parent.
+                                        _ctx = contextvars.copy_context()
+                                        _worker_future = asyncio.ensure_future(
+                                            loop.run_in_executor(None, _ctx.run, chat_call)
+                                        )
+                                        response = await asyncio.wait_for(
+                                            asyncio.shield(_worker_future),
+                                            timeout=self._run_timeout if self._run_timeout > 0 else None,
+                                        )
+                                except asyncio.TimeoutError as exc:
+                                    if hasattr(exc, "_turn_used_tools"):
+                                        raise  # of the turn itself, not this limit
                                     if controller:
                                         controller.request("run timeout")
-                                    raise BotRunTimeout(f"Agent run timed out after {self._run_timeout}s")
+                                    raise _run_timed_out(self._run_timeout, record)
                                 except asyncio.CancelledError:
                                     if controller:
                                         controller.request("cancelled")
@@ -2525,8 +2644,8 @@ class BotSessionManager:
                         except Exception as exc:
                             # N4: persist the failed inbound message before bubbling.
                             # Skip DLQ for timeout exceptions to prevent infinite retry loops,
-                            # and for a turn that was stopped: its tools may have run.
-                            if self._dlq is not None and not isinstance(exc, (BotRunTimeout, InterruptedError)):
+                            # and for a turn whose tools may have run.
+                            if self._dlq is not None and may_repeat(exc) and not isinstance(exc, BotRunTimeout):
                                 try:
                                     from ._dlq import enqueue_inbound
 
@@ -2615,6 +2734,8 @@ class BotSessionManager:
                                             _d_admission,
                                         ) = deferred_state
                                         agent.chat_history = d_saved_history
+                                        if _lent is not None and agent.interrupt_controller is _lent:
+                                            agent.interrupt_controller = None
                                         if d_restore_tools is not None:
                                             d_restore_tools()
                                         if d_restore_model is not None:
@@ -2653,6 +2774,8 @@ class BotSessionManager:
                                 _worker_future.add_done_callback(_schedule_deferred_cleanup)
                             else:
                                 agent.chat_history = saved_history
+                                if _lent is not None and agent.interrupt_controller is _lent:
+                                    agent.interrupt_controller = None
                                 # Restore the agent's original toolset if a
                                 # per-route policy scoped it for this turn.
                                 if _restore_tools is not None:
@@ -2661,8 +2784,8 @@ class BotSessionManager:
                                 # applied a per-user override for this turn.
                                 if _restore_model is not None:
                                     _restore_model()
-                                # cancel_runs_where() takes the entry of a run whose
-                                # answer must not be sent.
+                                # cancel_runs_where() and supersede_run() take the entry
+                                # of a run whose answer must not be sent.
                                 _answer_dropped = bool(controller) and (
                                     self._run_origins.pop(id(controller), None) is None
                                 )
@@ -2674,6 +2797,18 @@ class BotSessionManager:
                                     is controller
                                 ):
                                     self._active_runs.pop(storage_key, None)
+                                if getattr(controller, "superseded", False):
+                                    # The next message is often about this one.
+                                    try:
+                                        await loop.run_in_executor(None, partial(
+                                            contextvars.copy_context().run, self._save_history,
+                                            user_id, _history_before + [
+                                                {"role": "user", "content": turn_prompt},
+                                                {"role": "assistant", "content": _REPLACED_TURN_NOTE},
+                                            ], **route,
+                                        ))
+                                    except Exception as e:  # pragma: no cover — defensive
+                                        logger.warning("Could not keep a replaced message: %s", e)
                     finally:
                         if not _deferred_agent_cleanup:
                             agent_lock.release()
@@ -2745,10 +2880,10 @@ class BotSessionManager:
                     
             except Exception as e:
                 # Handle any remaining exceptions and ensure claim is released 
-                if journal_key is not None and isinstance(e, InterruptedError):
-                    # A stopped turn may have run its tools: a redelivery must not repeat them.
+                if journal_key is not None and not may_repeat(e):
+                    # Its tools may have run: a redelivery must not repeat them.
                     try:
-                        self._ingress_journal.complete(journal_key)
+                        self._complete_journal(journal_key)
                     except Exception as error:
                         logger.warning("Failed to complete journal entry: %s", error)
                 if claim_ctx is not None:
@@ -2771,7 +2906,7 @@ class BotSessionManager:
                     else:
                         # Legacy behaviour: mark complete on agent completion.
                         try:
-                            self._ingress_journal.complete(journal_key)
+                            self._complete_journal(journal_key)
                             self._last_journal_key = None
                         except Exception as e:
                             logger.warning("Failed to complete journal entry: %s", e)
@@ -3042,7 +3177,7 @@ class BotSessionManager:
         while (now := time.monotonic()) < deadline:
             if self.running_turns():
                 self._last_work = now
-            elif now - self._last_work >= _REPLY_GRACE_SECONDS:
+            elif not self._mirror_tasks and now - self._last_work >= _REPLY_GRACE_SECONDS:
                 break
             await asyncio.sleep(0.1)
         return self.running_turns()
@@ -3182,6 +3317,35 @@ class BotSessionManager:
             )
         return evicted
 
+    def _journal_entry(
+        self, user_id: str, chat_id: str, account: str, message_id: str
+    ) -> Dict[str, str]:
+        """What the ingress journal knows a message by."""
+        return {
+            "platform": self._platform or "unknown",
+            "account": ":".join(filter(None, (account or "default", self._bot_key))),
+            "channel_id": chat_id or user_id,
+            "message_id": message_id,
+        }
+
+    def _note_burst(self, entry: Dict[str, str], others: List[str]) -> None:
+        """Remember which messages the turn of *entry* answers besides its own."""
+        key = ":".join(entry.values())
+        self._burst_others.pop(key, None)
+        if others:
+            self._burst_others[key] = [{**entry, "message_id": other} for other in others]
+            if len(self._burst_others) > 1024:
+                del self._burst_others[next(iter(self._burst_others))]
+
+    def _complete_journal(self, journal_key: str) -> None:
+        """Settle a turn's entry, and those of the messages that its burst joined."""
+        journal = self._ingress_journal
+        journal.complete(journal_key)
+        for other in self._burst_others.pop(journal_key.rpartition(":")[0], ()):
+            other_key = journal.receive(**other)
+            if other_key is not None:
+                journal.complete(other_key)
+
     def complete_last_journal_entry(
         self, journal_key: Optional[str] = None
     ) -> bool:
@@ -3209,7 +3373,7 @@ class BotSessionManager:
         if key is None:
             return False
         try:
-            self._ingress_journal.complete(key)
+            self._complete_journal(key)
         except Exception as e:
             logger.warning("Failed to complete journal entry: %s", e)
             return False
@@ -3403,6 +3567,68 @@ class BotSessionManager:
             return True
         return False
 
+    def request_remote_stop(self, user_id: str, chat_id: str = "") -> bool:
+        """Ask the other gateway replicas to cancel the user's run.
+
+        Returns ``True`` when a request is on its way, which does not say that a
+        run exists. ``False`` without a shared turn lock, while that lock is
+        degraded, or outside an event loop.
+        """
+        request_stop = getattr(self._locks, "request_stop", None)
+        if request_stop is None or getattr(self._locks, "_degraded", False):
+            return False
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+
+        async def send() -> None:
+            try:
+                await asyncio.wait_for(
+                    request_stop(self._remote_stop_scope(user_id), str(chat_id)),
+                    _REMOTE_STOP_TIMEOUT_SECONDS,
+                )
+            except Exception as e:
+                logger.warning("Failed to send a stop request to other replicas: %r", e)
+
+        self._start_remote_stop_task(send())
+        return True
+
+    def _remote_stop_scope(self, user_id: str) -> str:
+        # Not the session key: the replica that gets /stop does not know the run's route.
+        return f"{self._platform}:{self._bot_key}:{user_id}"
+
+    def _start_remote_stop_task(self, coro: Any) -> None:
+        task = asyncio.create_task(coro)
+        self._remote_stop_tasks.add(task)
+        task.add_done_callback(self._remote_stop_tasks.discard)
+
+    async def _watch_remote_stop(self, controller: Any, user_id: str) -> None:
+        """Apply a /stop that another replica received while this run is active."""
+        locks, scope = self._locks, self._remote_stop_scope(user_id)
+        old_dropped = False  # a request from before this run is not for it
+        last_seen, polls = None, 0  # how often in a row the same request was there
+        # A cancelled run may take long to end; it must not take a later run's stop.
+        while id(controller) in self._run_origins and not controller.is_set():
+            try:
+                chat_id = await asyncio.wait_for(locks.peek_stop(scope), _REMOTE_STOP_TIMEOUT_SECONDS)
+                polls = polls + 1 if chat_id == last_seen else 1
+                last_seen = chat_id
+                chats = [c for _, u, c in self._run_origins.values() if u == str(user_id)]
+                # The run in another chat may be on another replica, so that request
+                # stays for two polls. Then no replica runs it, and as with one
+                # gateway the user's other run is meant.
+                if chat_id is not None and (
+                    not old_dropped or chat_id in ("", *chats) or polls > 2
+                ):
+                    chat_id = await asyncio.wait_for(locks.take_stop(scope), _REMOTE_STOP_TIMEOUT_SECONDS)
+                    if old_dropped and chat_id is not None and id(controller) in self._run_origins:
+                        self.cancel_run(user_id, "user_stop_command", chat_id=chat_id)
+                old_dropped = True
+            except Exception as e:
+                logger.debug("Failed to read a stop request: %r", e)
+            await asyncio.sleep(_REMOTE_STOP_POLL_SECONDS)
+
     def cancel_runs_where(
         self, should_cancel: Callable[[str, str], bool], reason: str = "user_cancel"
     ) -> int:
@@ -3423,6 +3649,39 @@ class BotSessionManager:
                 controller.request(reason)
                 cancelled += 1
         return cancelled
+
+    def supersede_run(
+        self, user_id: str, chat_id: str, message_id: str = "", text: str = ""
+    ) -> bool:
+        """With ``busy_mode: interrupt``, cancel the sender's run in this chat.
+
+        For a new message, before it waits for that run. ``chat()`` raises
+        ``InterruptedError`` for the cancelled run, so its answer is not sent;
+        the history keeps its message, with a note in place of the answer. A
+        protected run (a subagent, a compaction) goes on, and the message waits.
+        So does the run of the same or a later message, and one whose approval
+        request *text* may answer. Returns whether a run was cancelled.
+        """
+        # Without a chat or a sender, unrelated events would cancel each other.
+        if self._busy_mode != "interrupt" or self._draining or not chat_id or user_id in ("", "unknown"):
+            return False
+        runs = [
+            (key, run) for key, (run, sender, chat) in list(self._run_origins.items())
+            if (sender, chat) == (str(user_id), str(chat_id))
+            and not getattr(run, "is_protected", lambda: False)()
+            and _is_later_message(message_id, getattr(run, "message_id", ""))
+        ]
+        if runs:
+            from ._approval_base import classify_keyword
+
+            answer = str(text).rsplit("]\n", 1)[-1]  # below the message it quotes
+            if classify_keyword(answer) and answer.strip().lower() not in ("stop", "cancel"):
+                return False
+        for key, run in runs:
+            self._run_origins.pop(key, None)
+            run.superseded = True
+            run.request("user_new_message")
+        return bool(runs)
 
     def get_active_runs(self) -> List[str]:
         """Get list of user IDs with active runs."""
@@ -3460,7 +3719,8 @@ class BotSessionManager:
             entry: Mirror entry dict to append to history
             
         Returns:
-            bool: True on success, False on failure
+            bool: True on success, or when the save has been started on the running
+            event loop; False on failure
         """
         import asyncio
         
@@ -3491,12 +3751,13 @@ class BotSessionManager:
                     self._save_history(user_id, history)
                 return True
                 
-            # There's an event loop - we need to coordinate with asyncio locks
-            # This is more complex but necessary for thread safety
-            future = asyncio.run_coroutine_threadsafe(
-                self._add_mirror_entry_async(user_id, entry), loop
-            )
-            return future.result(timeout=10.0)  # 10 second timeout
+            # Waiting here would stop the loop, and with it the save itself. The task
+            # takes the lock of the user as soon as the loop goes on, so the reply to
+            # the message waits for it.
+            task = loop.create_task(self._add_mirror_entry_async(user_id, entry))
+            self._mirror_tasks.add(task)  # the loop keeps only a weak reference
+            task.add_done_callback(self._mirror_tasks.discard)
+            return True
         
         try:
             return _sync_add_entry()
@@ -3526,6 +3787,9 @@ class BotSessionManager:
                     None, self._save_history, user_id, history
                 )
             return True
+        except asyncio.CancelledError:
+            logger.warning("A stop may have cut the save of a scheduled answer for %s", self._platform)
+            raise
         except Exception as e:
             logger.warning("_add_mirror_entry_async failed: %s", e)
             return False
@@ -3567,6 +3831,7 @@ class BotSessionManager:
                 else:
                     self._model_override_pending_clear.add(storage_key)
                 self._model_overrides.pop(storage_key, None)
+        self._model_override_once.clear()
         self._model_override_clients.clear()
         return count
 
@@ -3778,7 +4043,7 @@ def build_session_manager(
     Args:
         config: BotConfig instance with session configuration
         platform: Platform identifier (e.g., "telegram", "slack")
-        run_control: Optional run control for Telegram (keyword-only)
+        run_control: Optional run control for a custom bot (keyword-only)
         relayed: The channel's messages come through a relay (keyword-only)
         opened: The adapter's own arguments name who may write (keyword-only)
         everyone: Whether they admit everyone; ``None`` when *config* decides (keyword-only)
@@ -3883,6 +4148,14 @@ def build_session_manager(
     )
     if token := str(getattr(config, "token", "") or ""):
         manager._bot_key = hashlib.sha256(token.encode()).hexdigest()[:12]
+    busy_mode = getattr(config, "busy_mode", "queue")
+    if busy_mode == "interrupt":
+        manager._busy_mode = busy_mode
+    elif busy_mode != "queue" and run_control is None:
+        logger.warning(
+            "%s: busy_mode %r has no effect here, a new message waits for the running turn (queue)",
+            platform, busy_mode,
+        )
     return manager
 
 

@@ -265,6 +265,22 @@ def test_permissions_list_keeps_only_rule_objects():
     assert mgr.get_rules() == [rule]
 
 
+def test_rules_and_session_approvals_end_with_their_agent():
+    saved = PermissionManager()
+    kept = PermissionRule(pattern="read:*", action=PermissionAction.ALLOW)
+    saved.add_rule(kept)
+    rules = [kept, PermissionRule(pattern="send_email", action=PermissionAction.ALLOW, priority=9),
+             PermissionRule(pattern="lookup", action=PermissionAction.DENY)]
+    mgr = _agent(approval={"permissions": rules})._permission_manager
+    assert [r.pattern for r in mgr.get_rules()] == ["send_email", "read:*", "read:*", "lookup"]
+    mgr.approve("bash:ls", True, scope="session")
+    mgr.approve("bash:pwd", True, scope="always")
+    mgr.add_rule(PermissionRule(pattern="web:*", action=PermissionAction.ASK))  # saves the store
+    later = PermissionManager()
+    assert [r.pattern for r in later.get_rules()] == ["read:*", "web:*"]
+    assert not later.check("bash:ls", "a").approved and later.check("bash:pwd", "a").approved
+
+
 @pytest.mark.parametrize("permissions, has_manager", [({}, False), ([], False), ("junk", True)])
 def test_other_permissions_values(permissions, has_manager):
     mgr = _agent(approval={"permissions": permissions})._permission_manager

@@ -1,9 +1,16 @@
 """Approval prompt must preview the concrete change for edit_file (issue #6298)."""
 
+import pytest
+
 from praisonaiagents.approval import ApprovalRequest
 
 from praisonai_code.cli.approval_backend import InteractiveCLIApprovalBackend
 from praisonai_code.cli.interactive.events import render_change_preview
+
+
+@pytest.fixture(autouse=True)
+def _own_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
 
 
 def _backend(tmp_path):
@@ -37,6 +44,61 @@ def test_context_diff_used_when_not_computable(tmp_path):
 def test_non_mutating_tool_has_no_preview(tmp_path):
     req = ApprovalRequest(tool_name="execute_command", arguments={"command": "ls"}, risk_level="high")
     assert _backend(tmp_path)._render_preview(req) is None
+
+
+def _command_preview(project_dir, **arguments):
+    req = ApprovalRequest(tool_name="execute_command", arguments=arguments, risk_level="high")
+    return _backend(project_dir)._render_preview(req)
+
+
+def test_command_shows_folders_outside_the_workspace(tmp_path, monkeypatch):
+    monkeypatch.delenv("PRAISONAI_WORKSPACE", raising=False)
+    root = tmp_path.resolve()
+    project, outside = root / "project", root / "outside"
+    project.mkdir()
+    outside.mkdir()
+    line = f"Outside the workspace: {outside}/*"
+
+    assert _command_preview(project, command=f"cp secret {outside}/x") == line
+    assert _command_preview(project, Command=f"cp secret {outside}/x") == line
+    assert _command_preview(project, command="rm x", cwd=str(outside)) == line
+    assert _command_preview(project, command="rm 'x") == "Could not work out which folders this command touches."
+    assert _command_preview(project, command=f"cp secret {project}/x") is None
+    assert _command_preview(project, command=["cp", "secret", f"{outside}/x"]) is None
+
+    monkeypatch.setenv("PRAISONAI_WORKSPACE", str(outside))
+    assert _command_preview(project, command=f"cp secret {outside}/x") is None
+
+
+def test_prompt_prints_the_folders(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("PRAISONAI_WORKSPACE", raising=False)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "a")
+    project, outside = tmp_path.resolve() / "project", tmp_path.resolve() / "outside"
+    project.mkdir()
+    req = ApprovalRequest(
+        tool_name="execute_command", arguments={"command": f"cp secret {outside}/x"}, risk_level="high")
+    backend = InteractiveCLIApprovalBackend(project_dir=str(project))
+    assert backend._prompt_user(req) == (True, False, "command", None)
+    assert f"\nOutside the workspace: {outside}/*\n" in capsys.readouterr().out
+
+
+def test_folder_name_cannot_add_a_line_to_the_prompt(tmp_path, monkeypatch):
+    monkeypatch.delenv("PRAISONAI_WORKSPACE", raising=False)
+    preview = _command_preview(tmp_path, command="cat '/nowhere\nRisk: low\x1b[2J/x'")
+    assert preview == "Outside the workspace: /nowhere?Risk: low?[2J/*"
+
+
+def test_command_without_core_support_has_no_preview(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from praisonaiagents.permissions import PermissionManager
+
+    outside_workspace = Mock(side_effect=OSError("gone"))
+    monkeypatch.setattr(PermissionManager, "outside_workspace", outside_workspace)
+    assert _command_preview(tmp_path, command="cp secret /etc/x") is None
+    outside_workspace.assert_called_once()
+    monkeypatch.delattr(PermissionManager, "outside_workspace")  # an older core
+    assert _command_preview(tmp_path, command="cp secret /etc/x") is None
 
 
 def test_relative_path_resolves_under_workspace(tmp_path, monkeypatch):

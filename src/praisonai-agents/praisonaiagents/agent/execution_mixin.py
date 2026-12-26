@@ -21,7 +21,8 @@ from uuid import uuid4
 
 # Shared lazy display helpers (cached, thread-safe; avoid circular imports)
 from ._lazy_display import _get_console, _get_live, _get_display_functions
-from .turn_lock import _loop_lock, serial_aturn
+from .tool_execution import _answer_scope, approver_edits_scope
+from .turn_lock import _bind_turn_id, _loop_lock, serial_aturn
 from ..utils.turn_limit import tool_limit, wait_for
 from ..llm.model_providers import DEFAULT_MODEL, resolve_provider
 
@@ -1456,6 +1457,7 @@ Write the complete compiled report:"""
                     # Temporarily disable verbose in chat to prevent duplicate output
                     original_verbose_chat = self.verbose
                     
+                    @_bind_turn_id(self)  # the steering check below belongs to the turn of chat()
                     def run_chat():
                         _override_token = _tool_call_override.set(status_tool_callback)
                         try:
@@ -1470,7 +1472,7 @@ Write the complete compiled report:"""
                                     steering_msg = self._check_steering_messages()
                                     if steering_msg:
                                         # Inject steering message into prompt with clear separator
-                                        chat_prompt = f"{prompt}\n\n{steering_msg}"
+                                        chat_prompt = self._prompt_with_steering(prompt, [{"content": steering_msg}])
                                         current_status[0] = "Processing steering guidance..."
                                 except Exception as e:
                                     logger.warning(f"Steering check failed, continuing without steering: {e}")
@@ -2012,6 +2014,7 @@ Write the complete compiled report:"""
                 # scrub secrets before the result reaches the model.
                 if getattr(after_tool_input, "tool_output", result) is not result:
                     result = after_tool_input.tool_output
+                    (_model_facing_holder.get() or {}).clear()  # made from the output the hook replaced
                 extra_context = hook_runner.aggregate_context(after_results)
                 if extra_context:
                     from .tool_execution import _with_additional_context
@@ -2164,7 +2167,8 @@ Write the complete compiled report:"""
             if refusal is not None:
                 result = refusal
             elif result is None:
-                result = await self._execute_tool_async_retry_loop(function_name, arguments, tool_call_id, tools_override)
+                with approver_edits_scope():
+                    result = await self._execute_tool_async_retry_loop(function_name, arguments, tool_call_id, tools_override)
             # The loop detector (a gate) and the loop guard (in the retry loop) both set it.
             loop_blocked = isinstance(result, dict) and result.get("loop_blocked") is True
             _duration_ms = (time.time() - _tool_start_time) * 1000
@@ -2354,8 +2358,8 @@ Write the complete compiled report:"""
         from ..errors import ToolExecutionError
         from ..hooks.middleware import work_clock_paused
         from .tool_execution import (
-            _CALLER_ERROR_TYPES, _checking_tools, _class_tool_arguments, _class_tool_method, _raised_error,
-            _raised_retry_verdict, _ToolArgumentError, _with_tool_idempotency_key,
+            _CALLER_ERROR_TYPES, _checking_tools, _class_tool_arguments, _class_tool_method, _goes_by_another_name,
+            _offered_first, _raised_error, _raised_retry_verdict, _ToolArgumentError, _with_tool_idempotency_key,
         )
         _holder = _model_facing_holder.get()
         if _holder is not None:
@@ -2440,13 +2444,13 @@ Write the complete compiled report:"""
                 tools_to_search = self.tools
             from ..tools.base import BaseTool
             plugin_owners = getattr(self, "_plugin_tool_owners", None)
-            for tool in tools_to_search:
+            for tool in _offered_first(tools_to_search, function_name):
                 if plugin_owners and not self._is_plugin_tool_active(tool):
                     continue
                 if isinstance(tool, BaseTool) and getattr(tool, 'name', None) == function_name:
                     func = tool
                     break
-                if hasattr(tool, 'name') and getattr(tool, 'name', None) == function_name:
+                if getattr(tool, 'name', None) == function_name and not _goes_by_another_name(tool, function_name):
                     func = tool
                     break
                 if (callable(tool) and getattr(tool, '__name__', '') == function_name) or \
@@ -2585,7 +2589,7 @@ Write the complete compiled report:"""
                     call_arguments = inject_into_plain_callable(call_target, call_arguments, _inject_state)
 
                 from ..approval import get_approval_registry
-                _approval_scope = getattr(self, "_approval_scope_id", None) or getattr(self, "name", None)
+                _approval_scope = _answer_scope(self, function_name)
 
                 from ..tools.path_safety import read_filter_scope
                 _filter_for = getattr(self, "_read_filter_for", None)

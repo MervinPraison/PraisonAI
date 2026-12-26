@@ -31,7 +31,7 @@ from ..utils.turn_limit import (
 )
 from .tool_execution import (
     MEDIA_ATTACHED_NOTE, MEDIA_DROPPED_NOTE, _active_turn_cancel, _checking_tools, _loaded_mcp_class,
-    _permission_rules, _server_name_check,
+    _offered_first, _permission_rules, _server_name_check,
 )
 from .interrupt import protect_turn
 from .turn_lock import _turn, awaited, serial_aturn, serial_stream_turn, serial_turn
@@ -48,10 +48,12 @@ _RECOVERY_NOT_APPLIED = object()
 
 _turns_lock = threading.Lock()
 
-# Per-turn loop guard: ``[agent, LoopGuard | None]`` bound by ``_enter_turn``. Copied
-# into tool worker threads with the context, so each turn has its own counters and
-# overlapping turns on a shared agent never exhaust each other's limits.
+# Per-turn loop state: ``[agent, LoopGuard | None, loop detector window]`` bound by
+# ``_enter_turn``. Copied into tool worker threads with the context, so each turn has its
+# own counters and overlapping turns on a shared agent never exhaust each other's limits.
 _turn_loop_guard = contextvars.ContextVar("praisonai_turn_loop_guard", default=None)
+# ``(agent, window)`` while an autonomous run is in a turn: its iterations share one window.
+_run_loop_window = contextvars.ContextVar("praisonai_run_loop_window", default=None)
 
 # One list per enclosing ``_record_turns`` block. Copied contexts share the lists.
 _turn_counters = contextvars.ContextVar("praisonai_turn_counters", default=())
@@ -140,6 +142,35 @@ async def _achat_or_raise_if_cut(agent, *args, _method="achat", **kwargs):
 # Public names for other PraisonAI packages (G-22); the private names stay.
 raise_if_cut, chat_or_raise_if_cut, achat_or_raise_if_cut = (
     _raise_if_cut, _chat_or_raise_if_cut, _achat_or_raise_if_cut)
+
+
+def _raise_if_failed(turns, agent, reply):
+    """Return ``reply``, or raise why ``agent``'s turn has none: its model call failed or it was cut."""
+    reply = _raise_if_cut(turns, agent, reply)
+    reason = getattr(reply, "completion_reason", None)  # an autonomous run says so in its result
+    if reason in ("timeout", "interrupted"):
+        raise InterruptedError(reply.output)
+    if reason == "error":
+        raise _turn_error(turns, agent) or RuntimeError(reply.error)
+    if reply is None and (error := _turn_error(turns, agent)) is not None:
+        raise error
+    return reply
+
+
+def _chat_or_raise(agent, *args, _method="chat", **kwargs):
+    """``agent.chat(...)`` for callers that report success: a failed or cut turn raises.
+
+    ``None`` without an error, such as a turn that a hook blocked, is returned. An
+    autonomous run reports such a turn as an error, so that raises.
+    """
+    with _record_turns() as turns:
+        return _raise_if_failed(turns, agent, getattr(agent, _method)(*args, **kwargs))
+
+
+async def _achat_or_raise(agent, *args, _method="achat", **kwargs):
+    """Async twin of :func:`_chat_or_raise`."""
+    with _record_turns() as turns:
+        return _raise_if_failed(turns, agent, await getattr(agent, _method)(*args, **kwargs))
 
 
 # Agent whose streamed turn already records agent_start/agent_end, set while its
@@ -414,7 +445,8 @@ def _enter_turn(agent, cancel):
                 "outer": outer[2] if outer and len(outer) > 2 else None}
     for turns in _turn_counters.get():
         turns.append(counters)
-    return _active_turn_cancel.set((agent, cancel, counters)), _turn_loop_guard.set([agent, None]), limit
+    slot = [agent, None, _new_loop_window(agent)]
+    return _active_turn_cancel.set((agent, cancel, counters)), _turn_loop_guard.set(slot), limit
 
 
 def _exit_turn(agent, ctx_token):
@@ -448,6 +480,28 @@ def _current_turn_loop_guard(agent):
             from ..escalation.loop_guard import LoopGuard
             slot[1] = LoopGuard(agent._loop_guard.config)
         return slot[1]
+
+
+def _new_loop_window(agent):
+    """The loop detector window for a new turn: ``agent``'s autonomous run's, else an empty one."""
+    run = _run_loop_window.get()
+    return run[1] if run is not None and run[0] is agent else []
+
+
+def _current_turn_loop_window(agent):
+    """This turn's loop detector window, or ``None`` when not inside one of ``agent``'s turns."""
+    slot = _turn_loop_guard.get()
+    return slot[2] if slot is not None and slot[0] is agent else None
+
+
+@contextlib.contextmanager
+def _loop_window_scope(agent, window):
+    """Let every turn of ``agent`` started in this block share the loop detector ``window``."""
+    token = _run_loop_window.set((agent, window))
+    try:
+        yield
+    finally:
+        _run_loop_window.reset(token)
 
 
 def _redacted(exc):
@@ -938,16 +992,14 @@ class ChatMixin:
     def _memory_prefetch_scope(self) -> Dict[str, Any]:
         """Return explicit identity filters for a shared memory backend."""
         config = getattr(self, "_memory_config", None) or self._memory_recall_config()
-        scope: Dict[str, Any] = {}
-        from ..memory.scope import get_memory_user_id, get_store_user_id
+        from ..memory.scope import get_memory_user_id, get_store_scope
 
-        user_id = get_memory_user_id(config) or get_store_user_id(getattr(self, "_memory_instance", None))
+        user_id = get_memory_user_id(config)
+        scope = {"user_id": user_id} if user_id else get_store_scope(getattr(self, "_memory_instance", None))
         session_id = getattr(config, "session_id", None)
-        if user_id:
-            scope["user_id"] = user_id
         if session_id:
             scope["session_id"] = session_id
-            scope["metadata_filter"] = {"session_id": session_id}
+            scope["metadata_filter"] = {**scope.get("metadata_filter", {}), "session_id": session_id}
         return scope
 
     @staticmethod
@@ -2048,8 +2100,8 @@ class ChatMixin:
         """The tool of this Agent that ``name`` stands for, or None."""
         # Only declared tools: never globals() or __main__, which execution
         # refuses too (see ToolExecutionMixin._execute_tool_impl).
-        for tool in self.tools:
-            if callable(tool) and getattr(tool, '__name__', '') == name:
+        for tool in _offered_first(self.tools, name):
+            if callable(tool) and name in (self._get_tool_display_name(tool), getattr(tool, '__name__', None)):
                 return tool
         return None
 
@@ -3802,11 +3854,16 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
 
     @staticmethod
     def _prompt_with_steering(prompt, notes):
-        """Fold the notes of a rolled-back stream into the prompt, as chat() does."""
+        """Fold steering notes into the prompt; in a list, into the first text part: the history keeps that one."""
         if not notes:
             return prompt
         text = "\n\n".join(note["content"] for note in notes)
-        return f"{prompt}\n\n{text}" if isinstance(prompt, str) else [*prompt, {"type": "text", "text": text}]
+        if not isinstance(prompt, list):
+            return f"{prompt}\n\n{text}"
+        for i, part in enumerate(prompt):
+            if part.get("type") == "text":
+                return [*prompt[:i], {**part, "text": f"{part['text']}\n\n{text}"}, *prompt[i + 1:]]
+        return [*prompt, {"type": "text", "text": text}]
 
     def _notify_llm(self, event, **metrics):
         """Fire the ``llm_start``/``llm_end`` display callback for one streamed request."""
@@ -5644,7 +5701,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                 steering_msg = self._check_steering_messages()
                 if steering_msg:
                     # Inject steering message into prompt with clear separator
-                    prompt = f"{prompt}\n\n{steering_msg}"
+                    prompt = self._prompt_with_steering(prompt, [{"content": steering_msg}])
             except Exception as e:
                 logger.warning(f"Steering check failed, continuing without steering: {e}")
 
@@ -6404,7 +6461,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 steering_msg = self._check_steering_messages()
                 if steering_msg:
                     # Inject steering message into prompt with clear separator
-                    prompt = f"{prompt}\n\n{steering_msg}"
+                    prompt = self._prompt_with_steering(prompt, [{"content": steering_msg}])
             except Exception as e:
                 logger.warning(f"Steering check failed, continuing without steering: {e}")
 
@@ -7635,7 +7692,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # A stream is a turn too: give it its own loop guard (as chat/achat get
         # via _enter_turn) so overlapping streams on a shared agent neither
         # exhaust nor inherit each other's per-turn limits.
-        guard_token = _turn_loop_guard.set([self, None])
+        guard_token = _turn_loop_guard.set([self, None, _new_loop_window(self)])
         # Record the streamed turn like chat()/achat() do, so a live replay can
         # show the agent running while its words stream (no-op when tracing is off).
         from ..trace.context_events import get_context_emitter
@@ -8811,6 +8868,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     logger.error("OpenAI streaming error: %s", _redacted(e))
                     if not _tools_ran:
                         self._remove_from_chat_history(_own_messages)
+                    from ..llm.error_classifier import _is_billing_error
+                    # Without credit the same request fails again: end the turn, here and in the outer handler.
+                    _no_replay = _no_replay or _is_billing_error(e)
                     if _tools_ran or _yielded_text or _no_replay or is_hook_failure(e):
                         raise
                     # Fall back to simulated streaming (preserving newlines/indentation)

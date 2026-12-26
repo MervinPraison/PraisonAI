@@ -367,7 +367,10 @@ class WebSocketMCPClient:
             startup.pop_all()
         logger.debug(f"Found {len(tools_data)} tools: {[t.name for t in tools_data]}")
         
-        return [WebSocketMCPTool.from_listed(tool, self.session, self.timeout) for tool in tools_data]
+        return [
+            WebSocketMCPTool.from_listed(tool, self.session, self.timeout, server_url=self.server_url)
+            for tool in tools_data
+        ]
     
     def _create_read_stream(self):
         """Create async iterator for reading from transport."""

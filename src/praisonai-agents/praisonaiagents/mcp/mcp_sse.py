@@ -109,7 +109,10 @@ class SSEMCPClient:
         
         # Not returned: the open connection keeps this task and its result, and the
         # tools lead back to the client.
-        self.tools = [SSEMCPTool.from_listed(tool, self.session, self.timeout) for tool in tools_data]
+        self.tools = [
+            SSEMCPTool.from_listed(tool, self.session, self.timeout, server_url=self.server_url)
+            for tool in tools_data
+        ]
     
     def __iter__(self):
         """Return an iterator over the tools."""

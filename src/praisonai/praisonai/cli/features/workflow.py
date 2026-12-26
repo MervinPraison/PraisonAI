@@ -456,7 +456,8 @@ Example:
         # Detect type: job or hybrid → route to appropriate executor
         try:
             import yaml
-            with open(file_path, 'r') as f:
+            from praisonaiagents.utils.text_file import open_text
+            with open_text(file_path) as f:
                 raw_data = yaml.safe_load(f)
             if isinstance(raw_data, dict):
                 workflow_type = raw_data.get("type")
@@ -467,6 +468,12 @@ Example:
                             "Security: Job/hybrid workflows disabled. Set PRAISONAI_ALLOW_JOB_WORKFLOWS=true", 
                             "error"
                         )
+                        return None
+                    from praisonaiagents.config.trust import check_file_model_addresses
+                    try:
+                        check_file_model_addresses(raw_data)  # before the first step runs
+                    except ValueError as e:
+                        self.print_status(f"Workflow failed: {e}", "error")
                         return None
                     
                     if workflow_type == "job":
@@ -589,7 +596,8 @@ Example:
         try:
             # Load raw YAML to check for non-canonical names
             import yaml
-            with open(file_path, 'r') as f:
+            from praisonaiagents.utils.text_file import open_text
+            with open_text(file_path) as f:
                 raw_data = yaml.safe_load(f)
             
             # Check for non-canonical names and suggest canonical ones
@@ -733,7 +741,8 @@ Example:
             try:
                 # Check if it's a job workflow
                 import yaml
-                with open(yaml_file, 'r') as f:
+                from praisonaiagents.utils.text_file import open_text
+                with open_text(yaml_file) as f:
                     raw = yaml.safe_load(f)
                 
                 if isinstance(raw, dict) and raw.get("type") == "job":

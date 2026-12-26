@@ -9,7 +9,7 @@ via lazy bridge to praisonai-sandbox.
 from __future__ import annotations
 
 import logging
-from typing import Dict, Any, Optional, TYPE_CHECKING
+from typing import Dict, Any, List, Optional, TYPE_CHECKING
 
 from .config import SandboxConfig
 from .protocols import SandboxProtocol, SandboxResult
@@ -18,6 +18,19 @@ if TYPE_CHECKING:
     from typing import AsyncContextManager
 
 logger = logging.getLogger(__name__)
+
+
+def _required_params(sandbox_cls: Any) -> List[str]:
+    """Names of the constructor arguments that have no default."""
+    import inspect
+
+    params = inspect.signature(sandbox_cls.__init__).parameters
+    return [
+        name for name, prm in params.items()
+        if name != "self"
+        and prm.default is prm.empty
+        and prm.kind not in (prm.VAR_POSITIONAL, prm.VAR_KEYWORD)
+    ]
 
 
 class SandboxManager:
@@ -62,7 +75,11 @@ class SandboxManager:
             return await sandbox.execute(code, language=language, **kwargs)
 
     async def _create_sandbox(self) -> SandboxProtocol:
-        from ._sandbox_bridge import resolve_sandbox_class, sandbox_install_hint
+        from ._sandbox_bridge import (
+            resolve_sandbox_class,
+            sandbox_install_hint,
+            sandbox_setup_hint,
+        )
 
         sandbox_type = self.config.sandbox_type.lower()
         if sandbox_type == "local":
@@ -98,13 +115,7 @@ class SandboxManager:
 
         # A required argument we cannot supply from a config object -- SSH needs
         # a host. Say so instead of raising TypeError from deep inside.
-        missing = [
-            name for name, prm in params.items()
-            if name != "self"
-            and prm.default is prm.empty
-            and prm.kind not in (prm.VAR_POSITIONAL, prm.VAR_KEYWORD)
-            and name not in kwargs
-        ]
+        missing = [name for name in _required_params(sandbox_cls) if name not in kwargs]
         if missing:
             raise TypeError(
                 f"The {sandbox_type!r} sandbox needs {', '.join(missing)}, which a "
@@ -124,14 +135,24 @@ class SandboxManager:
         if not is_available:
             raise RuntimeError(
                 f"Sandbox {sandbox_type!r} is not available. "
-                f"{sandbox_install_hint(sandbox_type)}"
+                f"{sandbox_setup_hint(sandbox_type)}"
             )
 
         await sandbox.start()
         return sandbox
 
     def get_available_types(self) -> Dict[str, Dict[str, Any]]:
-        from ._sandbox_bridge import get_sandbox_registry, sandbox_install_hint
+        """Report each backend: ``available``, ``description`` and ``requires``.
+
+        ``requires`` names what is missing. An available backend can have an
+        entry too: an argument that only its constructor can take.
+        """
+        from ._sandbox_bridge import (
+            backend_package_installed,
+            get_sandbox_registry,
+            sandbox_install_hint,
+            sandbox_setup_hint,
+        )
 
         types: Dict[str, Dict[str, Any]] = {}
         try:
@@ -139,18 +160,29 @@ class SandboxManager:
             registry = registry_cls.default()
             for name in registry.list_names():
                 available = False
+                requires: List[str] = []
                 try:
                     cls = registry.resolve(name)
-                    is_available = getattr(cls(), "is_available", False)
-                    available = bool(
-                        is_available() if callable(is_available) else is_available
-                    )
+                    needed = _required_params(cls)
+                    if needed:
+                        # Cannot be built here (SSH needs a host), so its
+                        # package decides.
+                        available = backend_package_installed(name)
+                        requires = [
+                            f"needs {', '.join(needed)}: pass {cls.__name__}("
+                            f"{'=..., '.join(needed)}=...) in Python"
+                        ]
+                    else:
+                        is_available = getattr(cls(), "is_available", False)
+                        available = bool(
+                            is_available() if callable(is_available) else is_available
+                        )
                 except Exception:
                     available = False
                 types[name] = {
                     "available": available,
                     "description": f"Sandbox backend: {name}",
-                    "requires": [] if available else [sandbox_install_hint(name)],
+                    "requires": requires if available else [sandbox_setup_hint(name)],
                 }
         except ImportError:
             types.setdefault("subprocess", {

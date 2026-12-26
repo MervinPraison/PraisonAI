@@ -278,7 +278,9 @@ class HTTPStreamTransport:
                 )
             
             # Handle message (scope enforcement is a no-op when granted_scopes is None)
-            response = await self.server.handle_message(body, granted_scopes=granted_scopes)
+            response = await self.server.handle_message(
+                body, granted_scopes=granted_scopes, session_id=session_id
+            )
 
             # Surface insufficient_scope as HTTP 403 with a WWW-Authenticate
             # challenge, per the MCP incremental-consent model.

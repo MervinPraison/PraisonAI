@@ -12,7 +12,7 @@ from ..main import display_error, TaskOutput
 from ..agent.agent import Agent
 from ..llm.model_providers import DEFAULT_MODEL
 from ..task.task import Task
-from ..process.process import Process
+from ..process.process import Process, find_branches, task_choices
 from .protocols import SpawnAnnounceProtocol, SpawnedSubAgent, SubAgentCompletionEvent
 from ..bus.bus import EventBus
 from ..bus.event import EventType, Event
@@ -1290,8 +1290,8 @@ class AgentTeam(SpawnAnnounceProtocol):
             )
         self.completion_checker = _completion_checker if _completion_checker else self.default_completion_checker
         self.task_id_counter = 0
-        # Last user-supplied task id, tracked for hierarchical runs so the
-        # return path never surfaces the synthetic manager_task's output.
+        # Last task that a workflow ran, or last user-supplied task id of a hierarchical
+        # run, so the return path never surfaces the synthetic manager_task's output.
         self._last_real_task_id = None
         self._task_id_lock = threading.Lock()  # Thread-safe task ID assignment
         self._team_stopped = False
@@ -1427,6 +1427,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         for task in tasks:
             self.add_task(task)
             task.status = "not started"
+            task.result = None  # of a run in another team
             
         # Set up sequential flow if needed
         if len(tasks) > 1 and (process == "sequential" or all(task.next_tasks == [] for task in tasks)):
@@ -1454,9 +1455,11 @@ class AgentTeam(SpawnAnnounceProtocol):
                         task.name = name
                         used_names.add(name)
 
+            pairs, branches = self._workflow_pairs(tasks) if process == "workflow" else (zip(tasks, tasks[1:]), {})
+
             # Only infer edges the user did not declare and stay idempotent
             # when the same Task objects are passed to another team.
-            for prev, nxt in zip(tasks, tasks[1:]):
+            for prev, nxt in pairs:
                 # Navigation: process="workflow" follows next_tasks, so link
                 # every task that declared none; keep user routing as-is.
                 inferred = not prev.next_tasks
@@ -1466,7 +1469,8 @@ class AgentTeam(SpawnAnnounceProtocol):
                     continue
                 # Context: keep a user-set context, and leave adjacent
                 # async_execution tasks independent so they run in parallel.
-                if prev.async_execution and nxt.async_execution:
+                # The task after a branch waits for it and gets its result.
+                if prev.async_execution and nxt.async_execution and prev.name not in branches:
                     if inferred and not nxt.context:
                         # Navigation only: the workflow process must not turn
                         # this inferred link into a previous_tasks dependency.
@@ -1625,6 +1629,13 @@ class AgentTeam(SpawnAnnounceProtocol):
                 continue
             return task_id
         return None
+
+    def _final_task_id(self, tasks):
+        """Id of the task whose result the team returns. A workflow that a choice ended uses the last in the list."""
+        last_id = getattr(self, "_last_real_task_id", None)
+        if last_id in tasks and not (self.process == "workflow" and Process._chooses(tasks[last_id])):
+            return last_id
+        return next(reversed(tasks), None)
 
     def clean_json_output(self, output: str) -> str:
         """Clean JSON output while preserving the legacy team method."""
@@ -1828,6 +1839,8 @@ class AgentTeam(SpawnAnnounceProtocol):
                 f"Task {task_id} was rejected by a reviewer after "
                 f"{_task_retry_limit(self, task)} retries. Last reason: {reason}"
             )
+        # Reported in task_errors if this was the last attempt; the next one clears it.
+        task._last_error = RuntimeError(f"Task output was rejected by a reviewer: {reason}")
         task.retry_count += 1
         task.status = "in progress"
         return task_output, True
@@ -1890,6 +1903,8 @@ class AgentTeam(SpawnAnnounceProtocol):
                 f"Task failed {failure} after {task.retry_count} retries. Last error: {error}"
             ) from processing_error
 
+        # Reported in task_errors if this was the last attempt; the next one clears it.
+        task._last_error = RuntimeError(f"Task guardrail validation failed: {error}")
         task.retry_count += 1
         task.status = "in progress"
         logger.warning("Task %s: Guardrail validation failed (retry %s): %s", task_id, task.retry_count, error)
@@ -2208,6 +2223,30 @@ class AgentTeam(SpawnAnnounceProtocol):
                     order.append(t)
         return order
 
+    @staticmethod
+    def _workflow_pairs(tasks):
+        """The (task, next task) links and the branches of a workflow without ``next_tasks``.
+
+        Only a choice starts a branch: every link goes to the first later task that is not one.
+        """
+        branches, names = find_branches(tasks), {task.name for task in tasks}
+        pairs, nxt = [], None
+        for i, task in reversed(list(enumerate(tasks))):
+            choices = names.intersection(task_choices(task))
+            outcomes = [task.then_task] if task.when is None else [task.then_task, task.else_task]
+            always_chooses = choices and (task.task_type == "decision" or names.issuperset(outcomes))
+            for name in set(task_choices(task)) - names - {"exit", ""}:
+                logger.warning("Task %r can choose %r, but no task has that name.", task.name, name)
+            if nxt is not None and not always_chooses:
+                pairs.append((task, nxt))
+            if task.name in branches:
+                # It gets the results of the tasks that can choose it.
+                task.previous_tasks += [t.name for t in branches[task.name] if t.name not in task.previous_tasks]
+                task.context = task.context or [tasks[i - 1]]
+                continue
+            nxt = task
+        return pairs[::-1], branches
+
     def _depends_on_pending(self, task, pending):
         """True if ``task`` depends on a task still pending in the batch.
 
@@ -2451,6 +2490,7 @@ class AgentTeam(SpawnAnnounceProtocol):
             tasks_to_run = []  # list of (task_id, coroutine)
             async for task_id in process.aworkflow():
                 task = self.tasks[task_id]
+                self._last_real_task_id = task_id
                 if task.async_execution:
                     # If this async task depends on another async task still
                     # pending in the current batch, flush first so its context
@@ -2464,6 +2504,10 @@ class AgentTeam(SpawnAnnounceProtocol):
                         task.status = "failed"
                         continue
                     tasks_to_run.append((task_id, self.arun_task(task_id)))
+                    if process._chooses(task):
+                        # Its result chooses the next task, so wait for it.
+                        await self._run_async_batch(tasks_to_run)
+                        tasks_to_run = []
                 else:
                     # If we encounter a sync task, we must wait for the previous async tasks to finish.
                     if tasks_to_run:
@@ -2782,13 +2826,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         
         # By default, return only the final agent's response
         if not return_dict and not getattr(self, "_team_stopped", False):
-            # Prefer the tracked last real task id (set by hierarchical runs so
-            # the synthetic manager_task never masks the real final result);
-            # otherwise fall back to the last task in insertion order.
-            last_task_id = getattr(self, "_last_real_task_id", None)
-            if last_task_id is None or last_task_id not in result_tasks:
-                task_ids = list(result_tasks.keys())
-                last_task_id = task_ids[-1] if task_ids else None
+            last_task_id = self._final_task_id(result_tasks)
             if last_task_id is not None:
                 last_task = result_tasks.get(last_task_id)
                 if getattr(last_task, "status", None) != "failed":
@@ -3002,6 +3040,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         try:
             if self.process == "workflow":
                 for task_id in process.workflow():
+                    self._last_real_task_id = task_id
                     if self._deps_failed(task_id) and not self._should_continue_on_dep_failure(task_id):
                         self.tasks[task_id].status = "failed"
                         continue
@@ -3360,13 +3399,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         
         # By default, return only the final agent's response
         if not return_dict and not getattr(self, "_team_stopped", False):
-            # Prefer the tracked last real task id (set by hierarchical runs so
-            # the synthetic manager_task never masks the real final result);
-            # otherwise fall back to the last task in insertion order.
-            last_task_id = getattr(self, "_last_real_task_id", None)
-            if last_task_id is None or last_task_id not in result_tasks:
-                task_ids = list(result_tasks.keys())
-                last_task_id = task_ids[-1] if task_ids else None
+            last_task_id = self._final_task_id(result_tasks)
             if last_task_id is not None:
                 last_task = result_tasks.get(last_task_id)
                 if getattr(last_task, "status", None) != "failed":
@@ -3894,6 +3927,8 @@ class AgentTeam(SpawnAnnounceProtocol):
             if task is None or getattr(task, "_synthetic_manager_task", False) is True:
                 continue
             task.status = state.get("status") or getattr(task, "status", "not started")
+            if task.status == "failed" and self.process == "workflow":
+                task.status = "not started"  # a failed branch would block the task after the branches
             task.validation_feedback = None
             if state.get("result") is not None:
                 # The checkpoint reduced a TaskOutput to text; a remaining task
@@ -5174,13 +5209,12 @@ class AgentTeam(SpawnAnnounceProtocol):
             # Start the sub-agent asynchronously
             import threading
             def _execute_sub_agent():
+                from ..agent.chat_mixin import _chat_or_raise
                 try:
-                    # Execute the task with the sub-agent
-                    if hasattr(task, 'description'):
-                        result = agent.start(task.description)
-                    else:
-                        result = agent.start(str(task))
-                    
+                    # Execute the task with the sub-agent; a failed model call raises
+                    prompt = task.description if hasattr(task, 'description') else str(task)
+                    result = _chat_or_raise(agent, prompt, _method="start")
+
                     # Announce successful completion
                     self.announce_completion(agent_id, task_id, result, success=True)
                 except Exception as e:
@@ -5250,10 +5284,15 @@ class AgentTeam(SpawnAnnounceProtocol):
         timeout: Optional[float] = None,
         agent_ids: Optional[List[str]] = None
     ) -> List[SubAgentCompletionEvent]:
-        """Wait for sub-agent completions (optional blocking method)."""
+        """Wait for sub-agent completions (optional blocking method).
+
+        By default this waits for the sub-agents still running and returns every
+        retained completion, also those from before the call and after a timeout.
+        A non-empty ``agent_ids`` limits both the wait and the result to those sub-agents.
+        """
         import time as time_module
         start_time = time_module.time()
-        
+
         # Read target agents inside lock to avoid race condition
         with self._spawn_lock:
             target_agents = agent_ids or list(self._spawned_agents.keys())
@@ -5275,7 +5314,7 @@ class AgentTeam(SpawnAnnounceProtocol):
                 
                 # Return if all target agents are completed
                 if completed_agents >= set(target_agents):
-                    return [e for e in self._completion_events if e.agent_id in target_agents]
+                    return [e for e in self._completion_events if agent_ids is None or e.agent_id in target_agents]
             
             # Check timeout
             if timeout and (time_module.time() - start_time) > timeout:
@@ -5286,7 +5325,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         
         # Return whatever completions we have
         with self._spawn_lock:
-            return [e for e in self._completion_events if e.agent_id in target_agents]
+            return [e for e in self._completion_events if agent_ids is None or e.agent_id in target_agents]
     
     def _handle_sub_agent_completion(self, event: Event) -> None:
         """Internal handler for sub-agent completion events."""
@@ -5389,11 +5428,13 @@ class AgentTeam(SpawnAnnounceProtocol):
         
         # Execute sub-agent asynchronously using asyncio.create_task
         async def _aexecute_sub_agent():
+            from ..agent.chat_mixin import _achat_or_raise
             from ..agent.tool_execution import leave_turn
             leave_turn()  # it outlives the turn that spawned it
             try:
-                # Use agent's async start method
-                result = await agent.astart(str(task))
+                # Use agent's async start method; a failed model call raises
+                prompt = task.description if hasattr(task, 'description') else str(task)
+                result = await _achat_or_raise(agent, prompt, _method="astart")
                 await self.aannounce_completion(agent_id, task_id, result, success=True)
             except Exception as e:
                 logger.warning(f"Sub-agent {agent_id} failed: {e}")
@@ -5544,7 +5585,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         
         # Return completed events
         with self._spawn_lock:
-            return [e for e in self._completion_events if e.agent_id in target_agents]
+            return [e for e in self._completion_events if agent_ids is None or e.agent_id in target_agents]
 
     def __enter__(self):
         """Context manager entry point for resource management."""

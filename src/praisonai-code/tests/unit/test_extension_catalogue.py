@@ -105,6 +105,7 @@ def test_search_keeps_jira_discoverable_and_lists_wordpress_install(monkeypatch)
     wp = runner.invoke(tools_cmd.app, ["search", "wordpress"])
     assert wp.exit_code == 0, wp.output
     assert "praisonai-tools[wordpress]" in wp.output
+    assert "Trust" in wp.output and "official" in wp.output
 
     calls = _pip(monkeypatch)
     assert runner.invoke(tools_cmd.app, ["install", "JiraTool"]).exit_code == 1
@@ -120,6 +121,7 @@ def test_install_dry_run_shows_requirement_without_installing_or_checking(monkey
 
     assert result.exit_code == 0, result.output
     assert "WordPressTool -> praisonai-tools[wordpress]" in result.output
+    assert "Trust: official" in result.output
     assert calls == []
 
 

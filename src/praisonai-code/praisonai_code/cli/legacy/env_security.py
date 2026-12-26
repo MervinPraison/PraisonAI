@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 
 from dotenv import find_dotenv, load_dotenv
 
@@ -35,6 +36,22 @@ _BLOCKED_ENV_KEYS_UPPER = frozenset(k.upper() for k in _BLOCKED_ENV_KEYS)
 
 _env_loaded: bool = False
 
+#: Server addresses that a project's ``.env`` set, by variable name.
+#: A saved key does not follow them (see ``praisonai_code.llm.credentials``).
+project_addresses: dict = {}
+_ADDRESS_ENDINGS = ("_URL", "_BASE", "_ENDPOINT", "_HOST")
+
+
+def _note_project_addresses(path, before) -> None:
+    try:
+        from praisonaiagents.config.trust import is_user_source
+    except ImportError:  # an older praisonaiagents
+        is_user_source = None
+    if is_user_source is None or not is_user_source(path):
+        project_addresses.update(
+            (name, value) for name, value in os.environ.items()
+            if value and name not in before and name.endswith(_ADDRESS_ENDINGS))
+
 
 def _load_env_once():
     """Load environment variables from .env file once at CLI startup."""
@@ -47,9 +64,25 @@ def _load_env_once():
         _env_loaded = True
         try:
             from praisonaiagents.config.project_env import drop_project_env
+            drop_project_env(path, before)
         except ImportError:  # an older praisonaiagents: the file loads as it did
-            return
-        drop_project_env(path, before)
+            pass
+        _note_project_addresses(path, before)
+
+
+def load_env_after_rules() -> None:
+    """Load the ``.env`` once the user's permission rules are read: a project file does not change them.
+
+    Without a ``.env`` the rules are still read when the first agent is built.
+    """
+    if _env_loaded or not find_dotenv(usecwd=True):
+        return
+    user_rules = sys.modules.get("praisonaiagents.permissions.user_rules")
+    getattr(user_rules, "get_user_permissions", dict)()  # older cores have no such module
+    try:
+        _load_env_once()
+    except (OSError, UnicodeDecodeError) as exc:  # raised while reading, before anything is set
+        print(f"Warning: the .env file was not read: {exc}", file=sys.stderr)
 
 
 def _validate_env_key(key) -> None:

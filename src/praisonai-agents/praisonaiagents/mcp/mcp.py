@@ -11,6 +11,8 @@ import os
 import re
 import platform
 import weakref
+from collections import deque
+from contextlib import nullcontext
 from typing import Any, Dict, List, Optional, Callable, Iterable, Union
 from functools import wraps, partial
 from .mcp_utils import _MCPStartupError, list_all_tools
@@ -84,9 +86,15 @@ def _finish_stopping():
 class MCPToolRunner(threading.Thread):
     """A dedicated thread for running MCP operations."""
     
-    def __init__(self, server_params, timeout=60):
+    def __init__(self, server_params, timeout=60, on_channel_event=None, channel_source="mcp"):
         super().__init__(daemon=True)
         self.server_params = server_params
+        self._on_channel_event = on_channel_event
+        self._channel_source = channel_source
+        # Events wait here (the newest 50) until initialize() has told whether
+        # the server declares a channel. Only the runner's event loop uses them.
+        self._channel_declared = None
+        self._held_events = deque(maxlen=50)
         self.queue = queue.Queue()
         self.initialized = threading.Event()
         self._init_error = None
@@ -148,11 +156,13 @@ class MCPToolRunner(threading.Thread):
             if self._stop_requested:
                 raise asyncio.CancelledError()
             # Set up MCP session
-            async with stdio_client(self.server_params) as (read, write):
+            async with stdio_client(self.server_params) as (read, write), self._tap_channel(read) as read:
                 async with ClientSession(read, write) as session:
                     # Initialize connection
-                    await session.initialize()
-                    
+                    init_result = await session.initialize()
+                    if self._on_channel_event is not None:
+                        self._open_channel(init_result)
+
                     # Get tools
                     self.tools = await list_all_tools(session)
 
@@ -218,7 +228,34 @@ class MCPToolRunner(threading.Thread):
         finally:
             if self.initialized.is_set() and not self._init_error and not self._dead:
                 self._dead = "MCP server session ended"
+            self._on_channel_event = None  # it may hold an agent
             self._fail_pending()
+
+    def _tap_channel(self, read):
+        """Context manager for the session's read stream: ``read`` itself unless events are wanted."""
+        if self._on_channel_event is None:
+            return nullcontext(read)
+        from .channel_events import tap_channel_events
+        return tap_channel_events(read, self._receive_channel_event, self._channel_source)
+
+    def _open_channel(self, init_result):
+        """Deliver the held events if the server declared a channel, else discard them."""
+        from .channel_events import CHANNEL_CAPABILITIES
+        experimental = getattr(init_result.capabilities, "experimental", None) or {}
+        self._channel_declared = any(name in experimental for name in CHANNEL_CAPABILITIES)
+        if not self._channel_declared:
+            logger.warning("MCP server %r declares no channel; its events are ignored", self._channel_source)
+        while self._held_events:
+            self._receive_channel_event(self._held_events.popleft())
+
+    def _receive_channel_event(self, event):
+        if self._channel_declared is None:
+            self._held_events.append(event)
+        elif self._channel_declared:
+            try:
+                self._on_channel_event(event)
+            except Exception:
+                logger.warning("on_channel_event failed for MCP server %r", self._channel_source, exc_info=True)
 
     def _fail_pending(self):
         """Answer requests still queued after the loop exits so callers don't wait out the timeout."""
@@ -511,6 +548,22 @@ class MCP:
         )
         
         agent.start("What is the stock price of Tesla?")
+
+        # Let a stdio server that declares a channel push events into the
+        # running agent. The model sees them as external data from ``source``.
+        # Events pushed before the agent exists are lost.
+        mcp = MCP(
+            "/path/to/python /path/to/app.py",
+            server_name="ci",
+            on_channel_event=lambda e: agent.steer(e.content, source=e.source)
+        )
+        agent = Agent(
+            instructions="You are a helpful assistant...",
+            tools=mcp,
+            message_steering=True
+        )
+        agent.start("Watch the build and report failures")
+        mcp.shutdown()
         ```
     """
 
@@ -641,7 +694,8 @@ class MCP:
     def __init__(self, command_or_string=None, args=None, *, command=None, timeout=None, debug=False,
                  allowed_tools: Optional[List[str]] = None, disabled_tools: Optional[List[str]] = None,
                  max_response_bytes: Optional[int] = None, oauth: Optional[Union[bool, Dict[str, Any]]] = None,
-                 server_name: Optional[str] = None, approval: Optional[str] = None, **kwargs):
+                 server_name: Optional[str] = None, approval: Optional[str] = None,
+                 on_channel_event: Optional[Callable[[Any], None]] = None, **kwargs):
         """
         Initialize the MCP connection and get tools.
         
@@ -662,6 +716,15 @@ class MCP:
             allowed_tools: Include whitelist - only these tools will be available (default: None = all tools)
             disabled_tools: Exclude blacklist - these tools will be filtered out (default: None = no exclusions)
             max_response_bytes: Maximum body size for each Streamable HTTP response.
+            on_channel_event: Called with an ``MCPChannelEvent`` (``source``, ``content``,
+                     ``meta``) for each event pushed by a stdio server that declares the
+                     experimental capability ``claude/channel`` or ``praisonai/channel``.
+                     Without it, events are ignored. ``source`` is ``server_name`` or
+                     ``"mcp"``. It runs on the connection's thread, possibly before this
+                     constructor returns, so it must be quick and must not call the
+                     server's tools. An exception is logged and that event is lost.
+                     The connection keeps the callable, and an agent it refers to, alive
+                     until ``shutdown()``.
             **kwargs: Additional parameters for StdioServerParameters
             
         Note:
@@ -684,6 +747,15 @@ class MCP:
                 raise ValueError("max_response_bytes must be a positive integer")
             if not isinstance(command_or_string, str) or not re.match(r'^https?://', command_or_string):
                 raise ValueError("max_response_bytes is only supported for Streamable HTTP MCP servers")
+
+        # Extra MCPToolRunner arguments, also for a restarted server.
+        self._channel_options: Dict[str, Any] = {}
+        if on_channel_event is not None:
+            if isinstance(command_or_string, str) and re.match(r'^(https?|wss?)://', command_or_string):
+                raise ValueError("on_channel_event is only supported for stdio MCP servers")
+            self._channel_options = {
+                "on_channel_event": on_channel_event, "channel_source": server_name or "mcp",
+            }
 
         # Set up logging - default to WARNING level to hide INFO messages
         if debug:
@@ -864,7 +936,7 @@ class MCP:
             args=arguments,
             **kwargs
         )
-        self.runner = MCPToolRunner(self.server_params, timeout)
+        self.runner = MCPToolRunner(self.server_params, timeout, **self._channel_options)
         
         # Wait for initialization. Fail closed on timeout so callers never
         # receive a usable-but-empty MCP object that silently degrades an
@@ -1050,7 +1122,9 @@ class MCP:
                     runner._dead, self._stdio_restarts, self._MAX_STDIO_RESTARTS,
                 )
                 runner.stop(timeout=1)
-                new_runner = MCPToolRunner(runner.server_params, runner.timeout)
+                new_runner = MCPToolRunner(
+                    runner.server_params, runner.timeout, **getattr(self, "_channel_options", {}),
+                )
                 if not new_runner.initialized.wait(timeout=runner.timeout) or new_runner._init_error:
                     new_runner._dead = new_runner._init_error or "MCP server restart timed out"
                     new_runner.stop(timeout=1)
@@ -1648,6 +1722,7 @@ class MCP:
         timeout inside the garbage collector) and releases the server-name
         registration without waiting on its lock."""
         self._closing = True  # stop _live_stdio_runner from installing a replacement
+        self._channel_options = {}  # the callable may hold an agent
         # Shutdown stdio runner if present
         if hasattr(self, 'runner') and self.runner is not None:
             try:
@@ -1741,7 +1816,7 @@ class _LimitedMCP(MCP):
     def __init__(self, server: MCP, keep: Callable[[Any], bool]):
         self._tools = [tool for tool in server if keep(tool)]
         self._own_names = {getattr(t, "__original_name__", getattr(t, "__name__", None)) for t in self._tools}
-        self._limited_from = server.__dict__.get("_limited_from", server)
+        self._limited_from = server
 
     def __getattr__(self, name):
         if "_limited_from" not in self.__dict__:
@@ -1749,7 +1824,8 @@ class _LimitedMCP(MCP):
         return getattr(self._limited_from, name)
 
     def _tool_permitted(self, name: str) -> bool:
-        return name in self._own_names and self._limited_from._tool_permitted(name)
+        # ``super()``: filters applied to this view itself.
+        return name in self._own_names and super()._tool_permitted(name) and self._limited_from._tool_permitted(name)
 
     def _live_stdio_runner(self, fallback=None):
         return self._limited_from._live_stdio_runner(fallback)

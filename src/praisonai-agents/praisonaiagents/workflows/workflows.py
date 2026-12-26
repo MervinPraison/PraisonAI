@@ -5617,13 +5617,13 @@ CONCISE SUMMARY:"""
             recipe_input = self._include_input(include_step, previous_output, input, all_variables)
             
             # Parse and execute the included workflow
+            from ..utils.text_file import read_text
             from .yaml_parser import YAMLWorkflowParser
             parser = YAMLWorkflowParser(tool_registry=tool_registry)
             parser._including_permissions = getattr(self, "_file_permissions", None)
             # Match parse_file's decoding policy, but read only once: the cache
             # namespace must describe the same snapshot that the parser saw.
-            with open(recipe_yaml, 'r') as recipe_file:
-                recipe_content = recipe_file.read()
+            recipe_content = read_text(recipe_yaml)
             included_workflow = parser.parse_string(recipe_content)
             host_setup = getattr(self, "_host_setup", None)
             if host_setup is not None:
@@ -6166,6 +6166,7 @@ class WorkflowManager:
                 file_path,
             )
             return None
+        from ..config.trust import check_file_model_addresses
         try:
             content = file_path.read_text(encoding="utf-8")
             frontmatter, body = self._parse_frontmatter(content)
@@ -6186,6 +6187,11 @@ class WorkflowManager:
             default_agent_config = frontmatter.get("default_agent_config")
             
             steps = self._parse_steps(body)
+            try:
+                check_file_model_addresses({**frontmatter, "steps": [step.agent_config for step in steps]})
+            except ValueError as e:
+                logger.error("Not loading workflow file '%s': %s", file_path, e)
+                return None
             
             # Build consolidated planning config if needed
             planning_config = None

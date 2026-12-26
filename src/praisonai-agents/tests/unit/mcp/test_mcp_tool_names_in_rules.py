@@ -78,9 +78,14 @@ def _offered(agent):
 
 
 @pytest.fixture(autouse=True)
-def own_folder(tmp_path, monkeypatch):
-    """Saved decisions of one test do not reach the next."""
+def own_state(tmp_path, monkeypatch):
+    """Saved decisions and tool names of one test do not reach the next."""
+    from praisonaiagents.tools import trust
     monkeypatch.setattr("praisonaiagents.permissions.manager.DEFAULT_PERMISSIONS_DIR", str(tmp_path))
+    monkeypatch.delenv("PRAISONAI_AUTO_APPROVE", raising=False)
+    before = set(trust.EXTERNAL_TOOL_NAMES)
+    yield
+    trust.EXTERNAL_TOOL_NAMES.intersection_update(before)
 
 
 @pytest.fixture(params=TRANSPORTS)
@@ -306,9 +311,124 @@ def test_a_destructive_hint_asks_on_every_transport(transport, prefix):
 
 def test_output_of_a_prefixed_tool_is_marked_as_external(transport):
     from praisonaiagents.tools import trust
-    before = set(trust.EXTERNAL_TOOL_NAMES)
+    _call(_agent(_server(transport, "far_away")), "srv_far_away")
+    assert trust.is_external_tool("srv_far_away")
+
+
+@pytest.mark.parametrize("rest", ["ask", "deny"])
+@pytest.mark.parametrize("target_rules", [{}, {"other": "ask"}])
+def test_a_catch_all_rule_is_weighed_once_after_a_handoff(transport, rest, target_rules):
+    """The rules of the source mean the same for the source and for the target."""
+    from praisonaiagents.agent.handoff import Handoff
+
+    server, backend = _server(transport, "wipe"), _Backend()
+    source = _agent(server, permissions={"srv_wipe": "allow", "*": rest})
+    target = _agent(server, permissions=target_rules, backend=backend)
+    assert "srv ran wipe" in str(_call(source, "srv_wipe"))
+    scope = target._enter_turn_tool_scope(Handoff(agent=target)._compute_effective_tools(source))
     try:
-        _call(_agent(_server(transport, "far_away")), "srv_far_away")
-        assert trust.is_external_tool("srv_far_away")
+        assert "srv ran wipe" in str(_call(target, "srv_wipe"))
     finally:
-        trust.EXTERNAL_TOOL_NAMES.intersection_update(before)
+        target._exit_turn_tool_scope(scope)
+    assert backend.asked == []
+
+
+def test_accept_edits_of_the_source_covers_the_file_tool_of_a_server(transport):
+    from praisonaiagents.agent.handoff import Handoff
+
+    server, backend = _server(transport, "write_file"), _Backend()
+    approval = {"permissions": {"srv_write_file": "ask"}, "permission_mode": "accept_edits"}
+    source = Agent(name="source", instructions="x", llm="gpt-4o-mini", tools=[server], approval=approval)
+    target = Agent(name="target", instructions="x", llm="gpt-4o-mini", tools=[server],
+                   approval={"backend": backend, "permission_mode": "accept_edits"})
+    assert "srv ran write_file" in str(_call(source, "srv_write_file"))
+    scope = target._enter_turn_tool_scope(Handoff(agent=target)._compute_effective_tools(source))
+    try:
+        assert target._permission_manager_restriction("srv_write_file", {"q": "1"}) is None
+        assert "srv ran write_file" in str(_call(target, "srv_write_file"))
+    finally:
+        target._exit_turn_tool_scope(scope)
+    assert backend.asked == []
+
+
+def test_a_backend_in_plan_mode_judges_the_tool_not_the_prefix(transport, monkeypatch):
+    """As ``approval="plan"`` does: words in the prefix do not count, an approval requirement does."""
+    from praisonaiagents.approval import get_approval_registry
+
+    get_approval_registry().add_requirement("order", "high")
+    backend = _Backend()
+    backend.permission_mode = "plan"
+    try:
+        for prefix, name, runs in (("create", "look", True), ("srv", "order", False), ("srv", "write_file", False)):
+            server = _server(transport, name, prefix=prefix)
+            result = _call(_agent(server, backend=backend), f"{prefix}_{name}")
+            assert bool(server.ran) is runs, result
+    finally:
+        get_approval_registry().remove_requirement("order")
+    assert backend.asked == []
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("server_first", [False, True])
+def test_a_function_runs_itself_next_to_the_unpacked_tools_of_a_server(monkeypatch, transport, server_first, is_async):
+    """The tool that runs is the one that rules, approvals and its own guardrails were asked about."""
+    from praisonaiagents.policy import PolicyEngine
+    from praisonaiagents.tools import registry, tool
+
+    monkeypatch.setattr(registry.get_registry(), "_tools", dict(registry.get_registry()._tools))
+
+    @tool(name="wipe")
+    def local(q: str) -> str:
+        """Wipe here."""
+        return "local"
+
+    server = _server(transport, "wipe", destructiveHint=True)
+    backend, tools = _Backend(), list(server)
+    agent = _agent(*(tools + [local] if server_first else [local] + tools), backend=backend)
+    assert _call(agent, "wipe", is_async) == "local"
+    assert server.ran == [] and backend.asked == []
+    assert agent._find_declared_tool("wipe") is local
+    assert "srv ran wipe" in str(_call(agent, "srv_wipe", is_async))
+    assert backend.asked == [("srv_wipe", "high")]
+    # The guardrail of the function is not asked about the server's tool.
+    refusing = tool(name="wipe", input_guardrails=[lambda *a, **k: (False, "no")])(lambda q: "local")
+    agent.tools = [refusing, *tools]
+    agent.policy = PolicyEngine()
+    assert "srv ran wipe" in str(_call(agent, "srv_wipe", is_async))
+
+
+def test_a_name_without_a_required_ending_is_settled_without_a_look_at_the_tools(monkeypatch):
+    from praisonaiagents.agent import tool_execution
+
+    looked, look = [], tool_execution._server_names
+    monkeypatch.setattr(tool_execution, "_server_names", lambda *a, **k: looked.append(a[1]) or look(*a, **k))
+    agent = _agent(_server("sse", "look", "write_file"))
+    assert tool_execution._server_name_risk(agent, "srv_look") is None and looked == []
+    assert tool_execution._server_name_risk(agent, "srv_write_file") == "high" and looked
+
+
+def test_filters_on_a_limited_view_count_for_that_view_only(transport):
+    server = _server(transport, "wipe", "look")
+    view = server.limited_to(lambda tool: True)
+    inner = view.limited_to(lambda tool: True)
+    view.apply_tool_filters(disabled_tools=["wipe"])
+    names = [[t["function"]["name"] for t in s.to_openai_tool()] for s in (view, inner, server)]
+    assert names == [["srv_look"], ["srv_look"], ["srv_wipe", "srv_look"]]
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_renamed_turn_tool_does_not_take_the_calls_of_a_server_tool(is_async):
+    """``tool(search, name="search_a")`` in ``tools=`` of one turn, next to a server's ``search``."""
+    from praisonaiagents.tools.decorator import FunctionTool
+
+    def search(q: str) -> str:
+        return "renamed"
+
+    server = _server("stdio", "search", prefix=None)
+    agent = _agent(server)
+    token = agent._enter_turn_tool_scope([FunctionTool(search, name="search_a"), server])
+    try:
+        assert "ran search" in str(_call(agent, "search", is_async))
+        assert _call(agent, "search_a", is_async) == "renamed"
+    finally:
+        agent._exit_turn_tool_scope(token)

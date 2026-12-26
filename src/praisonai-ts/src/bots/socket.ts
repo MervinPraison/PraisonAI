@@ -77,7 +77,10 @@ export async function runSocket(
     const silent = setTimeout(() => own.end(), FIRST_MESSAGE_MS);
     if (signal.aborted) return stop();
     signal.addEventListener('abort', stop);
-    socket.onerror = () => undefined; // A close event always follows.
+    // No close event follows when the connection could not be opened, at least up to Node 22.20.
+    socket.onerror = () => {
+      if (socket.readyState !== 1) finish(1006);
+    };
     socket.onclose = (event: { code?: number }) => finish(event?.code ?? 1006);
     socket.onmessage = (event: { data: unknown }) => {
       clearTimeout(silent);
@@ -95,7 +98,8 @@ export async function runSocket(
 /** Connect again and again until `signal` fires. Resolves with the reason when that cannot help any more. */
 export async function keepConnected(connect: () => Promise<SocketEnd>, signal: AbortSignal): Promise<Error | undefined> {
   for (let attempt = 0; !signal.aborted; attempt++) {
-    const end = await connect();
+    // Such as an address that is none, or `ws` that is not installed: the next attempt would fail as well.
+    const end: SocketEnd = await connect().catch((fatal: Error) => ({ worked: false, fatal }));
     if (end.fatal) return end.fatal;
     if (end.worked) attempt = 0;
     await pause(backoff(attempt), signal);

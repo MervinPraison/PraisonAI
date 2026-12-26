@@ -263,7 +263,8 @@ class TemplateDiscovery:
         """Load basic metadata from TEMPLATE.yaml."""
         try:
             import yaml
-            with open(template_file) as f:
+            from praisonaiagents.utils.text_file import open_text
+            with open_text(template_file) as f:
                 data = yaml.safe_load(f) or {}
             
             template.description = data.get("description", "")

@@ -10,6 +10,7 @@ import { runProcess } from '../tools/local/run-process';
 import { splitCommand } from '../tools/local/shell';
 import { decode, fields } from '../tools/local/workspace';
 import { buildChildEnv } from '../utils/child-env';
+import { pythonProgram } from '../utils/python-program';
 import { resolveWorkspacePath } from '../utils/safe-path';
 import { SkillManager, type Skill, type SkillDiscoveryOptions, type SkillsInput } from './index';
 
@@ -95,7 +96,7 @@ function readSkillFile(skill: Skill, file: string): string {
 
 /** Read on use: a web page that only imports this file has no `process`. */
 const interpreters = (): Record<string, string> => ({
-  '.py': process.platform === 'win32' ? 'python' : 'python3',
+  '.py': pythonProgram(),
   '.sh': 'bash',
   '.js': process.execPath,
   '.mjs': process.execPath,

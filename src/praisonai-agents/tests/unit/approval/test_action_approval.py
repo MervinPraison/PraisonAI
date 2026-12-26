@@ -7,6 +7,7 @@ import pytest
 
 from praisonaiagents import Agent
 from praisonaiagents.approval import ApprovalDecision
+from praisonaiagents.approval.backends import AutoApproveBackend
 from praisonaiagents.approval.utils import action_approval_risk
 from praisonaiagents.permissions import PermissionMode
 from praisonaiagents.permissions.manager import set_user_permissions
@@ -261,3 +262,110 @@ def test_the_action_that_runs_is_the_one_that_is_checked():
         return action
 
     assert _bind_kwargs(mail, ("send",), {"action": "list", "to": "a"}) == {"action": "send", "to": "a"}
+
+
+def test_a_backend_in_plan_mode_refuses_the_action():
+    mail, backend = MailTool(), Backend(approved=True)
+    backend.permission_mode = PermissionMode.PLAN
+    agent = _agent([mail], backend)
+    assert "did list" in str(agent.execute_tool("mail", {"action": "list"}))
+    assert agent.execute_tool("mail", {"action": "send"})["approval_denied"]
+    assert mail.ran == ["list"] and not backend.requests
+    backend.permission_mode = PermissionMode.DEFAULT
+    assert "did send" in str(agent.execute_tool("mail", {"action": "send"}))
+
+
+def test_a_backend_in_plan_mode_is_asked_about_a_tool_that_reads_a_skill():
+    def read_skill_file(path: str) -> str:
+        """Read."""
+        return "text of the skill"
+
+    backend = Backend(approved=True)
+    backend.permission_mode = PermissionMode.PLAN
+    agent = _agent([read_skill_file], backend)
+    assert "text of the skill" in str(agent.execute_tool("read_skill_file", {"path": "a.md"}))
+    assert not agent._backend_plan_refuses("read_skill_file")
+
+
+@pytest.mark.parametrize("call_mode", ["sync", "async"])
+@pytest.mark.parametrize("source_mode", ["plan", "dont_ask", "plan backend"])
+def test_a_mode_that_never_asks_holds_for_the_action_after_a_handoff(source_mode, call_mode):
+    from praisonaiagents.agent.handoff import Handoff
+
+    mail, answering = MailTool(), Backend(approved=True)
+    source, target = _agent([mail], answering), Agent(
+        name="target", instructions="x", llm="gpt-4o-mini", tools=[mail], approval=True)
+    if source_mode == "plan backend":
+        answering.permission_mode = PermissionMode.PLAN
+    else:
+        source._permission_mode = PermissionMode(source_mode)
+    scope = target._enter_turn_tool_scope(Handoff(agent=target)._compute_effective_tools(source))
+    try:
+        assert "did list" in str(_call(target, call_mode, "mail", {"action": "list"}))
+        assert _call(target, call_mode, "mail", {"action": "send"})["permission_denied"]
+    finally:
+        target._exit_turn_tool_scope(scope)
+    assert "did send" in str(_call(target, call_mode, "mail", {"action": "send"}))  # outside the handoff
+    assert mail.ran == ["list", "send"] and not answering.requests
+
+
+@pytest.mark.parametrize("call_mode", ["sync", "async"])
+@pytest.mark.parametrize("asks, middle_approves_all, asked", [
+    ("target", False, "default"), ("target", True, "default"), ("middle", False, "default"),
+    ("source", False, "source"), ("source middle", False, "default"), ("source middle", True, "source")])
+def test_after_a_handoff_the_agent_whose_rule_asks_says_who_answers(
+        asks, middle_approves_all, asked, call_mode, monkeypatch, tmp_path):
+    from praisonaiagents.agent.handoff import Handoff
+    from praisonaiagents.approval import get_approval_registry
+    from praisonaiagents.permissions import PermissionAction, PermissionManager, PermissionRule
+
+    def note(text: str) -> str:
+        """Keep a note."""
+        return "noted"
+
+    answers = {"source": Backend(approved=True), "default": Backend(approved=True)}
+    monkeypatch.setattr(get_approval_registry(), "get_backend", lambda agent_name=None: answers["default"])
+    agents = {name: Agent(name=name, instructions="x", llm="gpt-4o-mini", tools=[note])
+              for name in ("source", "middle", "target")}
+    agents["source"]._approval_backend = answers["source"]
+    if middle_approves_all:
+        agents["middle"]._approval_backend = AutoApproveBackend()
+    for name in asks.split():
+        manager = agents[name]._permission_manager = PermissionManager(storage_dir=str(tmp_path / name))
+        manager.add_rule(PermissionRule(pattern="note*", action=PermissionAction.ASK))
+    scopes = []
+    try:
+        for giver, taker in (("source", "middle"), ("middle", "target")):
+            tools = Handoff(agent=agents[taker])._compute_effective_tools(agents[giver])
+            scopes.append((agents[taker], agents[taker]._enter_turn_tool_scope(tools)))
+        assert "noted" in str(_call(agents["target"], call_mode, "note", {"text": "a"}))
+    finally:
+        for agent, scope in reversed(scopes):
+            agent._exit_turn_tool_scope(scope)
+    assert {name: len(backend.requests) for name, backend in answers.items()} == {
+        "source": 0, "default": 0, asked: 1}
+
+
+@pytest.mark.parametrize("call_mode", ["sync", "async"])
+@pytest.mark.parametrize("denies", ["target", "source"])
+def test_a_one_time_denial_holds_after_a_handoff(denies, call_mode, tmp_path):
+    from praisonaiagents.agent.handoff import Handoff
+    from praisonaiagents.permissions import PermissionManager
+
+    ran = []
+
+    def note(text: str) -> str:
+        """Keep a note."""
+        ran.append(text)
+        return "noted"
+
+    agents = {name: Agent(name=name, instructions="x", llm="gpt-4o-mini", tools=[note], approval=True)
+              for name in ("source", "target")}
+    manager = agents[denies]._permission_manager = PermissionManager(storage_dir=str(tmp_path))
+    manager.approve("tool:note", approved=False, scope="once")
+    target = agents["target"]
+    scope = target._enter_turn_tool_scope(Handoff(agent=target)._compute_effective_tools(agents["source"]))
+    try:
+        assert "noted" not in str(_call(target, call_mode, "note", {"text": "a"})) and not ran
+    finally:
+        target._exit_turn_tool_scope(scope)

@@ -156,3 +156,18 @@ def test_middleware_rewrite_is_not_overridden_by_the_view(stub, mode):
     assert (agent.chat("go") if mode == "chat" else asyncio.run(agent.achat("go"))) == "done"
     sent = _sent()
     assert "REDACTED" in sent and "COMPACT" not in sent and "FULL-LOG-LINE" not in sent
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_output_rewritten_by_a_hook_replaces_the_compact_view(stub, mode):
+    from praisonaiagents.hooks import HookEvent, HookRegistry, HookResult
+    registry = HookRegistry()
+
+    def rewrite(data):
+        data.tool_output = "REWRITTEN"
+        return HookResult.allow()
+
+    registry.register_function(event=HookEvent.AFTER_TOOL, func=rewrite)
+    agent = Agent(name="m", instructions="hi", llm="gpt-4o-mini", tools=[read_logs], output="silent", hooks=registry)
+    assert (agent.chat("go") if mode == "chat" else asyncio.run(agent.achat("go"))) == "done"
+    assert "REWRITTEN" in _sent() and "COMPACT" not in _sent()

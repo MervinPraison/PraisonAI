@@ -35,7 +35,7 @@ from ..errors import BudgetExceededError, ToolExecutionError
 from ..secrets import redact_outbound
 from ..model_harness.guard import check_model_request
 from ..tools.call_executor import _durable_iteration_kwargs
-from .error_classifier import is_hook_failure
+from .error_classifier import _is_billing_response, is_hook_failure
 from .model_providers import DEFAULT_MODEL
 
 logger = get_logger(__name__)
@@ -985,6 +985,22 @@ def _env_timeout() -> Optional[float]:
         return None
 
 
+def _no_retry_without_credit(response):
+    """Response hook: the SDK sends every 429 again, also one that says the account has no credit."""
+    if response.status_code >= 400:  # a good answer may be a stream: do not read it here
+        response.read()
+        if _is_billing_response(response):
+            response.headers["x-should-retry"] = "false"
+
+
+async def _ano_retry_without_credit(response):
+    """Async twin of :func:`_no_retry_without_credit`."""
+    if response.status_code >= 400:
+        await response.aread()
+        if _is_billing_response(response):
+            response.headers["x-should-retry"] = "false"
+
+
 class OpenAIClient:
     """
     Unified OpenAI client wrapper for sync/async operations.
@@ -1103,7 +1119,12 @@ class OpenAIClient:
             if client is None or (client is built and built_with != settings):
                 def build():
                     OpenAI, _ = _get_openai_classes()
-                    return OpenAI(**settings)
+                    client = OpenAI(**settings)
+                    # Not through http_client=: the SDK's own client closes its connections when freed.
+                    hooks = getattr(getattr(client, "_client", None), "event_hooks", None)
+                    if isinstance(hooks, dict):
+                        hooks.setdefault("response", []).append(_no_retry_without_credit)
+                    return client
                 client = _fast_or_sdk(settings, build, is_async=False)
                 self._sync_client, self._sync_built = client, (client, settings)
             elif client is not built:
@@ -1159,7 +1180,8 @@ class OpenAIClient:
                 def build():
                     _, AsyncOpenAI = _get_openai_classes()
                     from openai import DefaultAsyncHttpxClient
-                    return AsyncOpenAI(**settings, http_client=DefaultAsyncHttpxClient())
+                    return AsyncOpenAI(**settings, http_client=DefaultAsyncHttpxClient(
+                        event_hooks={"response": [_ano_retry_without_credit]}))
                 client = _fast_or_sdk(settings, build, is_async=True)
                 if running_loop is not None:
                     _keep_on_running_loop(self, running_loop, client, settings)
@@ -1796,13 +1818,24 @@ class OpenAIClient:
         raw_usage = response.get('usage') if isinstance(response, dict) else getattr(response, 'usage', None)
         usage = None
         if raw_usage:
-            def usage_value(name):
-                return raw_usage.get(name, 0) if isinstance(raw_usage, dict) else getattr(raw_usage, name, 0)
+            def usage_value(name, source=raw_usage):
+                return source.get(name, 0) if isinstance(source, dict) else getattr(source, name, 0)
 
+            # Responses API reports cached and reasoning tokens under
+            # input_tokens_details / output_tokens_details; carry them over to
+            # the Chat Completions fields so token tracking does not drop them.
+            input_details = usage_value('input_tokens_details')
+            output_details = usage_value('output_tokens_details')
             usage = CompletionUsage(
                 prompt_tokens=usage_value('input_tokens'),
                 completion_tokens=usage_value('output_tokens'),
                 total_tokens=usage_value('total_tokens'),
+                prompt_tokens_details=PromptTokensDetails(
+                    cached_tokens=usage_value('cached_tokens', input_details) or 0,
+                ) if input_details else None,
+                completion_tokens_details=CompletionTokensDetails(
+                    reasoning_tokens=usage_value('reasoning_tokens', output_details),
+                ) if output_details else None,
             )
 
         message = ChatCompletionMessage(

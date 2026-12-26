@@ -1859,11 +1859,17 @@ class MultiChannelGatewayConfig:
     """Configuration for multi-channel gateway mode.
     
     Loaded from gateway.yaml. Defines agents, channels, and routing.
-    
+
+    Run it with the gateway from ``praisonai-bot``::
+
+        gw = WebSocketGateway(config=cfg.gateway)
+        await gw.start_with_config(cfg)
+
     Attributes:
         gateway: Base gateway configuration
         agents: Agent configurations by ID (name → config dict)
         channels: Channel routing configurations by name
+        hooks: Inbound trigger hooks (``HookConfig``)
     """
     
     gateway: GatewayConfig = field(default_factory=GatewayConfig)

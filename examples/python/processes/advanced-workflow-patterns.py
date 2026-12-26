@@ -178,6 +178,7 @@ for request in sample_requests:
     # Step 4a: Revision Task (conditional)
     revision_task = Task(
         name=f"revision_{request['id']}",
+        then_task=f"finalization_{request['id']}",
         description=f"Revise the work based on quality review feedback for request {request['id']}",
         expected_output="Revised work addressing quality review feedback",
         agent=specialist_agent,
@@ -187,6 +188,7 @@ for request in sample_requests:
     # Step 4b: Escalation Task (conditional)
     escalation_task = Task(
         name=f"escalation_{request['id']}",
+        then_task=f"finalization_{request['id']}",
         description=f"Handle escalated request {request['id']} requiring additional expertise or coordination",
         expected_output="Escalated response with enhanced solution approach",
         agent=coordinator_agent,

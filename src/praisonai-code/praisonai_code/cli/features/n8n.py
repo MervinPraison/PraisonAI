@@ -275,7 +275,8 @@ class N8nHandler(FlagHandler):
             n8n workflow JSON as dictionary
         """
         # Load YAML file
-        with open(yaml_path, 'r') as f:
+        from praisonaiagents.utils.text_file import open_text
+        with open_text(yaml_path) as f:
             yaml_content = yaml.safe_load(f)
         
         # Extract workflow metadata

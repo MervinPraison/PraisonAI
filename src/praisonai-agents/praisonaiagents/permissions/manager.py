@@ -25,6 +25,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 from .rules import PermissionRule, PermissionAction, PermissionResult, PersistentApproval, _literal_start
 from .doom_loop import DoomLoopDetector
 from .user_rules import get_user_permissions, set_user_permissions, user_rules_approve  # noqa: F401 -- also public here
+from .user_rules import _operator_policies
 
 from ..paths import get_permissions_dir
 
@@ -469,9 +470,13 @@ def attach_file_permissions(agent: Any, agent_config: Any, file_config: Any) -> 
     file's top-level ``permissions`` (see :func:`combine_file_permissions`). A
     pattern the user set for this process keeps the user's action, also where the
     agent was built with the file's rule. The agent's approval backend and default
-    denials stay as they are.
+    denials stay as they are. Readers of such files call this before the agent
+    runs, so the model addresses of the file are checked here as well.
     """
+    from ..config.trust import check_file_model_addresses
+    check_file_model_addresses(file_config)
     agent_config = agent_config if isinstance(agent_config, dict) else {}
+    check_file_model_addresses(agent_config)
     approval = agent_config.get("approval")
     rules = combine_file_permissions(
         approval.get("permissions") if isinstance(approval, dict) else None,
@@ -594,8 +599,8 @@ class PermissionManager:
         self._declared_ids: set = set()  # rules from config, not saved by the user
         self._loaded_order: Dict[str, int] = {}  # places in the file the rules came from
         self._replaced_rules: List[PermissionRule] = []  # saved rules that a config rule stands in for
-        self._user_rules: List[PermissionRule] = []
-        self._host_ids: set = set()  # rules of the user or a YAML file, not Python code
+        self._user_rules: List[PermissionRule] = []  # the operator's, then the user's
+        self._host_ids: set = set()  # rules of the operator, the user or a YAML file, not Python code
         self._rules_unavailable = False
         self._approvals: List[PersistentApproval] = []
         self._doom_detector = DoomLoopDetector()
@@ -606,6 +611,11 @@ class PermissionManager:
         if user_rules:
             self.load_rules_from_config(user_rules)
             self._user_rules, self._rules = self._rules, []
+            self._host_ids.update(r.id for r in self._user_rules)
+        for policy in _operator_policies():  # one by one, or a rule replaces the same pattern of another file
+            self.load_rules_from_config(policy)
+            # In front: ``_user_rule`` stops at the first deny.
+            self._user_rules, self._rules = self._rules + self._user_rules, []
             self._host_ids.update(r.id for r in self._user_rules)
 
         # Ensure storage directory exists. Without it the rules above still hold.
@@ -756,8 +766,8 @@ class PermissionManager:
                 with open(path, "r") as f:
                     data = json.load(f)
                 approvals = [PersistentApproval.from_dict(a) for a in data]
-                # Filter out expired approvals
-                self._approvals = [a for a in approvals if a.is_valid()]
+                # Filter out expired approvals, and session ones of an earlier release
+                self._approvals = [a for a in approvals if a.is_valid() and a.scope == "always"]
             except (OSError, ValueError, TypeError, AttributeError, RecursionError) as e:
                 logger.warning(f"Failed to load approvals: {e}")
     
@@ -766,27 +776,35 @@ class PermissionManager:
         from ..utils.atomic_io import atomic_write_json
         path = self._get_approvals_path()
         try:
-            # Filter out expired and one-time approvals
-            persistent = [
-                a for a in self._approvals
-                if a.is_valid() and a.scope in ("session", "always")
-            ]
+            # One-time and session approvals end with this process
+            persistent = [a for a in self._approvals if a.is_valid() and a.scope == "always"]
             atomic_write_json(path, [a.to_dict() for a in persistent], indent=2)
         except (OSError, TypeError, ValueError) as e:
             logger.error(f"Failed to save approvals: {e}")
     
-    def add_rule(self, rule: PermissionRule) -> str:
+    def add_rule(self, rule: PermissionRule, persist: bool = True) -> str:
         """
         Add a permission rule.
         
         Args:
             rule: The rule to add
+            persist: Whether to save it to disk. Otherwise it lasts as long as this manager.
             
         Returns:
             The rule ID
         """
         with self._lock:
+            if not persist:
+                if any(r.id == rule.id for r in self._rules):  # a copy of a saved rule, which stays saved
+                    rule = replace(rule, id=f"declared:{rule.id}")
+                self._declared_ids.add(rule.id)
+                self._rules.append(rule)
+                self._rules.sort(key=lambda r: r.priority, reverse=True)
+                return rule.id
             self._drop_replaced({(rule.pattern, rule.agent_name, rule.is_regex)})
+            if rule.id in self._declared_ids:  # added for this manager alone before
+                self._declared_ids.remove(rule.id)
+                self._rules = [r for r in self._rules if r.id != rule.id]
             self._rules.append(rule)
             # Sort by priority (higher first)
             self._rules.sort(key=lambda r: r.priority, reverse=True)
@@ -1150,7 +1168,7 @@ class PermissionManager:
         the *paths* in the command, which :meth:`check` has judged otherwise.
         """
         from ..approval.utils import build_call_target
-        from .command_parser import parse_command, variable_settings
+        from .command_parser import variable_settings
 
         agent = agent_name or self.agent_name
 
@@ -1168,18 +1186,54 @@ class PermissionManager:
         if reason is None and self.workspace_root is not None:
             outside = [self._external_dir_target(os.path.join(cwd, "_"))]
             if paths:
-                from ..tools.shell_tools import _build_subprocess_env, _expandvars
-                env = _build_subprocess_env(env)
-                run = _RunDirs(_expandvars(command, env), cwd, self.workspace_root, env)
-                for op in parse_command(command):
-                    for path in self._boundary_paths(op):
-                        outside += self._external_dirs(path, run.of(path))
-                outside += self._moved_outside(run)
+                outside += self._named_outside(command, cwd, env)
             with self.preview():
                 reason = next((f"Outside the workspace: '{ext}' requires approval" for ext in filter(None, outside)
                                if self.check(ext, agent).action != PermissionAction.ALLOW), None)
         return reason and PermissionResult(
             action=PermissionAction.ASK, target=f"bash:{command}", reason=reason)
+
+    def _named_outside(self, command: str, cwd: str, env: Optional[Dict[str, str]] = None) -> List[str]:
+        """The ``external_dir:`` targets of what *command*, started in *cwd*, names or moves to."""
+        from ..tools.shell_tools import _build_subprocess_env, _expandvars
+        from .command_parser import parse_command
+
+        env = _build_subprocess_env(env)
+        run = _RunDirs(_expandvars(command, env), cwd, self.workspace_root, env)
+        found: List[str] = []
+        for op in parse_command(command):
+            for path in self._boundary_paths(op):
+                found += self._external_dirs(path, run.of(path))
+        return found + self._moved_outside(run)
+
+    def outside_workspace(
+        self, command: str, cwd: Optional[str] = None, env: Optional[Dict[str, str]] = None
+    ) -> Optional[List[str]]:
+        """The folders outside ``workspace_root`` that a shell *command* touches, such as ``/etc/*``.
+
+        For showing to a person: it reads no rules and uses up no approval. Empty
+        if there are none or no ``workspace_root`` is set, ``None`` if the command
+        cannot be read. Relative paths start from *cwd*, itself relative to the
+        workspace, and a *cwd* outside counts too. *env* holds the variables that the
+        call sets for the command. A hint, not protection: reading a
+        command cannot show all that a shell does. ``external_dir:`` rules and the
+        sandboxed shell enforce the boundary.
+        """
+        from ..tools.path_safety import start_folder
+        from ..tools.shell_tools import _strip_command_quotes
+        from .command_parser import has_parse_error, has_unresolvable_expansion
+
+        if self.workspace_root is None:
+            return []
+        command = _strip_command_quotes(command)  # as the tool does before it runs
+        if has_parse_error(command) or has_unresolvable_expansion(command):
+            return None
+        root = self.workspace_root
+        env = _run_context({"env": env})[1]  # only text, as the tool passes it on
+        start = _run_context({"cwd": start_folder(root, cwd, env), "env": env})[0] if cwd else root
+        found = [self._external_dir_target(os.path.join(start, "_")), *self._named_outside(command, start, env)]
+        folders = [target.partition(":")[2] for target in dict.fromkeys(filter(None, found))]
+        return ["/*" if folder == "//*" else folder for folder in folders]
 
     def _check_file_boundary(
         self, prefix: str, path: str, original_target: str, agent: Optional[str]
@@ -2319,7 +2373,8 @@ class PermissionManager:
         Args:
             target: The target that was approved/denied
             approved: Whether it was approved
-            scope: Scope of approval (once, session, always)
+            scope: Scope of approval: once, session (until this process ends)
+                or always (saved to disk)
             agent_name: Optional agent name
             reusable_scope: When True and scope is session/always, derive a
                 reusable command-prefix pattern from ``target`` (e.g.
@@ -2358,7 +2413,7 @@ class PermissionManager:
         
         with self._lock:
             self._approvals.append(approval)
-            if scope in ("session", "always"):
+            if scope == "always":
                 self._save_approvals()
         
         return approval

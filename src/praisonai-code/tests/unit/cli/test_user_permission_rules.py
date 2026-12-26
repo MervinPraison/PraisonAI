@@ -828,6 +828,17 @@ def test_plan_mode_refuses_changes_that_rules_allow(tmp_path, monkeypatch, rules
     assert _decide(backend, tool, **arguments).approved is approved
 
 
+@pytest.mark.parametrize("tool, approved", [
+    ("edit_file", True), ("write_file", True), ("apply_patch", True), ("multiedit", True),
+    ("credit_account", False), ("rewrite_history", False), ("execute_command", False),
+])
+def test_accept_edits_approves_the_file_tools_only(tmp_path, tool, approved):
+    from praisonaiagents.permissions import PermissionMode
+
+    backend = _backend(tmp_path, {}, permission_mode=PermissionMode.ACCEPT_EDITS)
+    assert _decide(backend, tool).approved is approved
+
+
 @pytest.mark.parametrize("plan", [False, True])
 def test_agents_that_a_plan_run_delegates_to_are_in_plan_mode(tmp_path, monkeypatch, plan):
     from praisonai_code.cli.features.custom_definitions import build_subagent_resolver

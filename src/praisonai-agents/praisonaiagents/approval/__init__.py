@@ -46,6 +46,9 @@ from .protocols import ApprovalProtocol, ApprovalRequest, ApprovalConfig  # noqa
 from .protocols import ApprovalDecision, ApprovalStoreProtocol  # noqa: F401
 from .backends import AutoApproveBackend, ConsoleBackend, CallbackBackend, AgentApproval  # noqa: F401
 from .registry import ApprovalRegistry, DEFAULT_DANGEROUS_TOOLS, PERMISSION_PRESETS  # noqa: F401
+from .utils import (
+    approved_arguments, bare_argument_name, kept_arguments, match_name, removed_names, warn_left_out,
+)
 
 logger = get_logger(__name__)
 
@@ -218,6 +221,78 @@ def _call_defaults(func: Callable) -> Dict:
     return {p.name: p.default for p in params if p.default is not p.empty}
 
 
+def _call_with_names(func: Callable, values: Dict, given: int = 0, flat: bool = False) -> tuple:
+    """``(args, kwargs)`` of a call of *func* with these values by name; the reverse of binding a call.
+
+    The first *given* arguments go by position, and more only where the tool needs it. In a
+    *flat* view each of the tool's ``**kwargs`` stands under its own name.
+    """
+    try:
+        params = inspect.signature(func).parameters.values()
+    except (TypeError, ValueError):
+        return (), values
+    named, options, rest = dict(values), {}, ()
+    extra = given > sum(p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) for p in params)
+    extra = extra or not any(p.kind is p.VAR_KEYWORD for p in params)
+    for p in params:
+        if p.kind is p.VAR_KEYWORD and not flat:
+            options = named.pop(p.name, {})
+        elif p.kind is p.VAR_POSITIONAL and (extra or not flat):  # else an option has that name
+            rest = named.pop(p.name, ())
+            rest = (rest,) if isinstance(rest, str) else tuple(rest)
+    args = []
+    for p in params:
+        if p.kind not in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) or not (
+                rest or p.kind is p.POSITIONAL_ONLY or len(args) < given):
+            break
+        if p.name not in named and p.default is p.empty:
+            rest = ()  # the call fails for the missing argument
+            break
+        args.append(named.pop(p.name, p.default))
+    return (*args, *rest), {**options, **named}
+
+
+def _call_with_edits(func: Callable, args: tuple, kwargs: Dict, decision: ApprovalDecision, tool_name: str,
+                     flat: bool = False) -> tuple:
+    """``(args, kwargs)`` of the call with the approver's changes, also to arguments passed by position.
+
+    The approver was shown the tool's ``**kwargs`` as one entry, or each under its own name when *flat*;
+    the name of that entry means all of them, or when *flat* an option with that name.
+    Names match the parameters as in the tool loop: ``Path`` and ``path=`` are ``path``.
+    """
+    edits, removed = decision.modified_args or {}, removed_names(decision)
+    if not edits and not removed:
+        return args, kwargs
+    try:
+        params = inspect.signature(func).parameters
+        values = dict(inspect.signature(func).bind_partial(*args, **kwargs).arguments)
+    except (TypeError, ValueError):  # no signature, or a call that fails anyway
+        return args, approved_arguments(decision, kwargs, tool_name)
+    rest = next((p.name for p in params.values() if p.kind is p.VAR_KEYWORD), None)
+    options = values.pop(rest, {})
+    own = [n for n, p in params.items() if n != rest and not (
+        flat and rest and p.kind is p.VAR_POSITIONAL and n not in values)]  # there an option may have that name
+    names = {match_name(name): name for name in own}
+    edits = {name if name in params or name in options else names.get(match_name(name), name): v
+             for k, v in edits.items() for name in ([k] if k in options else [bare_argument_name(k)])}
+    shown = {k: v for k, v in values.items() if k not in ("self", "cls")}
+    if rest and (match_name(rest) in removed and not (flat and rest in options)
+                 or rest in edits and not flat):  # all at once
+        warn_left_out(decision, {**shown, rest: options}, tool_name)
+        options = edits.pop(rest, {})
+    else:
+        warn_left_out(decision, {**shown, **options}, tool_name)
+    for name in own:
+        if match_name(name) in removed:
+            values.pop(name, None)
+            if params[name].default is not params[name].empty:
+                values[name] = params[name].default  # later arguments by position stay in place
+        elif name in edits:
+            values[name] = edits.pop(name)
+    options = {**kept_arguments(options, edits, removed), **edits}
+    return _call_with_names(func, {**values, rest: options} if rest else {**values, **options}, len(args))
+
+
 def require_approval(risk_level: RiskLevel = "high"):
     """Decorator to mark a tool as requiring human approval."""
     def decorator(func):
@@ -261,9 +336,8 @@ def require_approval(risk_level: RiskLevel = "high"):
                 raise PermissionError(f"Approval request failed for {tool_name}: {e}") from e
             if decision.approved is not True:
                 raise PermissionError(f"Execution of {tool_name} denied: {decision.reason}")
-            kwargs.update(decision.modified_args)
-            approval_args.update(decision.modified_args)
-            mark_approved(tool_name, approval_args)
+            args, kwargs = _call_with_edits(func, args, kwargs, decision, tool_name)
+            mark_approved(tool_name, _bind_call_args(func, args, kwargs))
             return func(*args, **kwargs)
 
         @wraps(func)
@@ -280,9 +354,8 @@ def require_approval(risk_level: RiskLevel = "high"):
             decision = await request_approval(tool_name, approval_args)
             if decision.approved is not True:
                 raise PermissionError(f"Execution of {tool_name} denied: {decision.reason}")
-            kwargs.update(decision.modified_args)
-            approval_args.update(decision.modified_args)
-            mark_approved(tool_name, approval_args)
+            args, kwargs = _call_with_edits(func, args, kwargs, decision, tool_name)
+            mark_approved(tool_name, _bind_call_args(func, args, kwargs))
             return await func(*args, **kwargs)
 
         if asyncio.iscoroutinefunction(func):

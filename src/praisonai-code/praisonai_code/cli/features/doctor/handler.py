@@ -367,7 +367,8 @@ class DoctorHandler(CommandHandler):
                 continue
                 
             try:
-                with open(yaml_file, 'r') as f:
+                from praisonaiagents.utils.text_file import open_text
+                with open_text(yaml_file) as f:
                     data = yaml.safe_load(f)
                 
                 # Check for deprecated cli_backend usage
