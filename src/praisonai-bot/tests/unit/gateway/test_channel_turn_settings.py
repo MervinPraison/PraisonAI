@@ -1,12 +1,14 @@
-"""A channel's debounce and acknowledgement settings reach its adapter, at start and on reload."""
+"""A channel's busy mode, debounce and ack settings reach its adapter, at start and on reload."""
 
 import asyncio
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
-TURN = {"debounce_ms": 1500, "ack_emoji": "👀", "done_emoji": "👍", "ack_scope": "direct"}
-DEFAULTS = {"debounce_ms": 0, "ack_emoji": "", "done_emoji": "✅", "ack_scope": "group-mentions"}
+TURN = {"debounce_ms": 1500, "ack_emoji": "👀", "done_emoji": "👍", "ack_scope": "direct",
+        "busy_mode": "interrupt"}
+DEFAULTS = {"debounce_ms": 0, "ack_emoji": "", "done_emoji": "✅", "ack_scope": "group-mentions",
+            "busy_mode": "queue"}
 
 
 @pytest.fixture(autouse=True)
@@ -52,6 +54,11 @@ def _settings(bot):
     return {key: getattr(bot.config, key) for key in DEFAULTS}
 
 
+def _busy_mode(bot):
+    """The mode its running turns follow."""
+    return (getattr(bot, "_session", None) or bot._session_mgr)._busy_mode
+
+
 both_routes = pytest.mark.parametrize("method", ["start_channels", "_start_single_channel"])
 
 
@@ -62,6 +69,7 @@ def test_written_settings_reach_the_adapter(platform, method):
     assert _settings(bot) == TURN
     assert bot._debouncer._debounce_s == 1.5
     assert bot._ack.enabled and bot._ack.scope.value == "direct"
+    assert _busy_mode(bot) == "interrupt"
 
 
 @both_routes
@@ -76,6 +84,15 @@ def test_a_bad_debounce_is_reported_and_ignored(value, method, caplog):
     bot = _started("telegram", method, debounce_ms=value, ack_emoji="👀")
     assert _settings(bot) == {**DEFAULTS, "ack_emoji": "👀"}
     assert caplog.text.count("Ignoring debounce_ms") == 1
+
+
+@both_routes
+@pytest.mark.parametrize("value", ["soon", "", True, ["interrupt"]])
+def test_an_unknown_busy_mode_is_reported_and_ignored(value, method, caplog):
+    bot = _started("telegram", method, busy_mode=value, ack_emoji="👀")
+    assert _settings(bot) == {**DEFAULTS, "ack_emoji": "👀"}
+    assert _busy_mode(bot) == "queue"
+    assert caplog.text.count("Ignoring busy_mode") == 1
 
 
 def test_zero_is_a_valid_debounce(caplog):
@@ -102,7 +119,8 @@ def test_a_changed_file_applies_on_reload(tmp_path, monkeypatch):
             await gateway.start_channels(gateway._loaded_config["channels"])
             before = _settings(gateway._channel_bots["telegram"])
             # YAML reads a bare ``off`` as False, and a variable gives text.
-            write("    debounce_ms: ${BURST_WINDOW}\n    ack_emoji: eyes\n    ack_scope: off\n")
+            write("    debounce_ms: ${BURST_WINDOW}\n    ack_emoji: eyes\n    ack_scope: off\n"
+                  "    busy_mode: interrupt\n")
             await gateway.reload_config(str(path))
         for task in gateway._channel_tasks.values():
             task.cancel()
@@ -110,5 +128,7 @@ def test_a_changed_file_applies_on_reload(tmp_path, monkeypatch):
 
     assert asyncio.run(run()) == DEFAULTS
     bot = gateway._channel_bots["telegram"]
-    assert _settings(bot) == {**DEFAULTS, "debounce_ms": 800, "ack_emoji": "eyes", "ack_scope": "off"}
+    assert _settings(bot) == {
+        **DEFAULTS, "debounce_ms": 800, "ack_emoji": "eyes", "ack_scope": "off", "busy_mode": "interrupt"}
     assert not bot._ack.enabled
+    assert _busy_mode(bot) == "interrupt"
