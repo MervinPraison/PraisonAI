@@ -204,7 +204,7 @@ class SmartCompressor:
         
         # Long records may leave room only for blank lines. Keep a bounded
         # excerpt instead of returning an empty search result.
-        if not any(lines[i].strip() for i in selected_indices):
+        if max_tokens > 0 and not any(lines[i].strip() for i in selected_indices):
             return self._fallback.compress(text, max_tokens)
 
         # Rebuild text in original order

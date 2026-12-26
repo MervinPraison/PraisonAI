@@ -72,12 +72,14 @@ more_random = 4
         # Should preserve definitions
         assert "def important_function" in result or len(result) < len(text)
 
-
     def test_oversized_lines_keep_evidence_within_budget(self):
         from praisonaiagents.context.fast.compressor import SmartCompressor
 
         compressor = SmartCompressor()
         text = "START" + "\n".join(["x" * 500] * 12) + "END"
+        for budget in (0, -5):
+            assert compressor.compress(text, max_tokens=budget) == ""
+
         for payload in (text, text + "\n"):
             result = compressor.compress(payload, max_tokens=32)
             assert result.startswith("START")
