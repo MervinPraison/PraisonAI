@@ -14,9 +14,18 @@ def lookup(query: str) -> str:
 
 @pytest.fixture(autouse=True)
 def _reset_output():
-    yield
     from praisonaiagents.output.editor import disable_editor_output
-    disable_editor_output()
+    from praisonaiagents.output.status import disable_status_output
+    from praisonaiagents.output.trace import disable_trace_output
+
+    def reset():  # an output mode is global, and one that another test left on keeps the next one off
+        disable_editor_output()
+        disable_status_output()
+        disable_trace_output()
+
+    reset()
+    yield
+    reset()
 
 
 @pytest.mark.parametrize("mode", ["chat", "achat"])
