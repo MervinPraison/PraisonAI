@@ -9828,9 +9828,10 @@ class WebSocketGateway:
 
         Channels are drained side by side, so a slow one holds up only itself.
         One that an earlier call still drains is skipped. The router logs failed
-        sends.
+        sends. A result that another process keeps for a channel this gateway
+        does not have is left to that process, with all its attempts.
         """
-        from praisonai_bot.scheduler._handoff import outbox_path
+        from praisonai_bot.scheduler._handoff import kept_target, outbox_path
 
         def channel_of(row: Any) -> str:
             return row.target.split(":", 1)[0].lower()
@@ -9843,7 +9844,8 @@ class WebSocketGateway:
                 await self._drain_outbox(
                     outbox, router,
                     lambda row: channel_of(row) == channel
-                    and row.idempotency_key not in self._outbox_own_keys,
+                    and row.idempotency_key not in self._outbox_own_keys
+                    and (kept_target(row) is None or self._resolve_channel_bot(channel) is not None),
                 )
             except Exception:
                 logger.exception("Could not send queued scheduled results to %s", channel)
