@@ -125,6 +125,12 @@ export function withPartialText<T>(error: T, partialText: string): T {
   return error;
 }
 
+/** Keep what an answer cost on the error that takes its place, so that a budget can count it. Not printed. */
+export function withUsage<T>(error: T, usage: unknown): T {
+  if (usage && error instanceof Error && Object.isExtensible(error)) Object.defineProperty(error, 'usage', { value: usage, configurable: true });
+  return error;
+}
+
 /** The text of a chunk, and whether it marks the end of the answer. */
 interface AnswerPart {
   text?: string | null;

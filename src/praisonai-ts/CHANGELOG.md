@@ -10,8 +10,12 @@ What changed in each release of the `praisonai` npm package.
   the team. `onBudgetExceeded` is `'stop'` (default), `'warn'` or a function, and `result.usage` says
   what the run cost. A run that goes on from a checkpoint goes on counting. Fields of `execution` that
   nothing reads are named in a warning.
-- With `maxBudget`, a blocking guardrail that cannot be judged because the budget is spent ends the run
-  with the `BudgetExceededError`, no longer with a rejected answer.
+- With `maxBudget`, a blocking guardrail of an agent or a task that cannot be judged because the budget is
+  spent ends the run with the `BudgetExceededError`, no longer with a rejected answer.
+- `maxBudget`, `agent.costSummary` and the `usage` of a run now also count an answer of Claude, Gemini or the
+  AI SDK that does not fit its schema, and the judge of an `LLMGuardrail` with a model of its own (in the run
+  that it judges for). An agent of a `RouterAgent` counts at the price of the model that answered, not of the
+  first one in its list.
 
 ## 1.14.0 (December 2026)
 

@@ -22,13 +22,13 @@ interface Limit extends Required<Pick<TeamExecutionSettings, 'maxBudget' | 'onBu
   parent?: Limit;
 }
 
-let current: AsyncStore<Limit> | undefined;
+let current: AsyncStore<Limit | undefined> | undefined;
 let opening: Promise<void> | undefined;
 
 async function openStore(): Promise<void> {
   // Node 18 and Node 20 before 20.16 give the class only to an import.
-  current = createAsyncStore<Limit>()
-    ?? await nodeBuiltin('async_hooks').then((hooks) => createAsyncStore<Limit>(hooks.AsyncLocalStorage as never), () => undefined);
+  current = createAsyncStore<Limit | undefined>()
+    ?? await nodeBuiltin('async_hooks').then((hooks) => createAsyncStore<Limit | undefined>(hooks.AsyncLocalStorage as never), () => undefined);
   if (current) watchModelCalls({ beforeCall, afterCall });
 }
 
@@ -39,9 +39,12 @@ function limits(): Limit[] {
   return found;
 }
 
+/** Five calls of $0.0006 add up to $0.0029999999999999996, which is $0.003. */
+const isSpent = (cost: number, maxBudget: number): boolean => cost >= maxBudget * (1 - 1e-9);
+
 function beforeCall(): void {
   for (const { name, maxBudget, onBudgetExceeded, usage: { cost } } of limits()) {
-    if (onBudgetExceeded !== 'stop' || cost < maxBudget) continue;
+    if (onBudgetExceeded !== 'stop' || !isSpent(cost, maxBudget)) continue;
     throw new BudgetExceededError(`Team '${name}' exceeded budget: $${cost.toFixed(4)} >= $${maxBudget.toFixed(4)}`,
       { budgetType: 'cost', limit: maxBudget, used: cost, agentId: name });
   }
@@ -62,10 +65,11 @@ function afterCall(model: string, tokensIn: number, tokensOut: number, cost: num
     usage.llmCalls++;
   }
   for (const { name, maxBudget, onBudgetExceeded: action, usage } of counting) {
-    if (action === 'stop' || usage.cost < maxBudget) continue;
+    if (action === 'stop' || !isSpent(usage.cost, maxBudget)) continue;
     if (action === 'warn') void Logger.warn(`[budget] team ${name}: $${usage.cost.toFixed(4)} exceeded $${maxBudget.toFixed(4)} budget`);
-    // Like the other callbacks of a team: one that throws does not end the run.
-    else void (async () => action(usage.cost, maxBudget))().catch((error) => Logger.error(`Error in onBudgetExceeded callback: ${error?.message ?? error}`));
+    // Like the other callbacks of a team: one that throws does not end the run. Outside of every limit, so that a model
+    // call that it makes, such as to write a message, does not call it again.
+    else void current!.run(undefined, async () => action(usage.cost, maxBudget)).catch((error) => Logger.error(`Error in onBudgetExceeded callback: ${error?.message ?? error}`));
   }
 }
 

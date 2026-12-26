@@ -16,6 +16,9 @@ import { resolveTeamExecution } from '../../../src/agent/team-options';
 import { Task } from '../../../src/agent/types';
 import type { TeamEvent, TeamResult } from '../../../src/agent/team-run';
 import { handoff } from '../../../src/agent/handoff';
+import { RouterAgent } from '../../../src/agent/router';
+import { LLMGuardrail } from '../../../src/guardrails/llm-guardrail';
+import { AISDKBackend } from '../../../src/llm/providers/ai-sdk/backend';
 import { BudgetExceededError } from '../../../src/tools/registry/types';
 import { Logger } from '../../../src/utils/logger';
 
@@ -94,6 +97,13 @@ describe('stop', () => {
     expect(result.error).toBeUndefined();
   });
 
+  test('a limit for five calls is not passed by a sixth, though their costs add up to $0.0029999999999999996', async () => {
+    const server = await serve();
+    const result = await teamOf(server, 0.003, { tasks: ['1', '2', '3', '4', '5', '6'] }).start(undefined, { returnResult: true });
+    expect(server.requests).toHaveLength(5);
+    expect(result.tasks[5].status).toBe('failed');
+  });
+
   test('no limit: nothing is stopped and the result has no usage', async () => {
     const server = await serve();
     for (const maxBudget of [0, undefined]) {
@@ -164,6 +174,42 @@ describe('what counts', () => {
     expect(result.tasks[0]).toMatchObject({ status: 'failed', result: '', error: expect.stringMatching(/exceeded budget/) });
   });
 
+  test('a check function whose own judge has no money left', async () => {
+    const server = await serve();
+    const judge = member(server, 'Judge');
+    const guardrail = async () => [Boolean(await judge.chat('Is it polite?')), undefined];
+    const ann = member(server, 'Ann');
+    const task = new Task({ name: 'one', description: 'one', agent: ann, guardrail, maxRetries: 0 } as any);
+    const error = await teamOf(server, 0.0005, { agents: [ann], tasks: [task, 'two'] }).start().catch((e) => e);
+    expect(error).toBeInstanceOf(BudgetExceededError);
+    expect(server.requests).toHaveLength(1);
+  });
+
+  test('a judge with a model of its own', async () => {
+    const server = await serve((request) => ({ text: lastPrompt(request).includes('Criteria:') ? '{"passed": true, "score": 1}' : 'done' }));
+    const judge = new LLMGuardrail({ name: 'polite', criteria: 'It is polite', llm: 'gpt-4o-mini', apiKey: 'k', baseURL: server.url });
+    const ann = member(server, 'Ann', { guardrails: judge });
+    const result = await teamOf(server, 0.0011, { agents: [ann] }).start(undefined, { returnResult: true });
+    expect(statuses(result)).toEqual(['completed', 'failed', 'not started']);
+    expect(result.usage).toMatchObject({ llmCalls: 2 });
+    expect(server.requests).toHaveLength(2);
+  });
+
+  test('a model that a router chose, at its own price', async () => {
+    const server = await serve();
+    const { agent } = new RouterAgent({
+      name: 'R', instructions: 'x', models: ['gpt-4o-mini', 'gpt-4o'], routingStrategy: 'performance-optimized', apiKey: 'k', baseURL: server.url, verbose: false,
+    });
+    for (const stream of [false, true]) {
+      const team = teamOf(server, 1, { agents: [agent!], tasks: ['Prove this theorem step by step and analyse the algorithm.'] });
+      let result: TeamResult | undefined;
+      if (stream) for await (const event of team.streamEvents()) result = 'result' in event ? event.result : result;
+      else result = await team.start(undefined, { returnResult: true });
+      expect(server.requests[server.requests.length - 1].body.model).toBe('gpt-4o');
+      expect(result!.usage!.cost).toBeCloseTo(0.0025 + 0.75 * 0.01, 10);
+    }
+  });
+
   test('reflection, and the guardrail of an agent', async () => {
     const server = await serve();
     for (const extra of [{ reflection: true }, { guardrails: 'It is polite' }]) {
@@ -226,6 +272,29 @@ describe('providers and streams', () => {
     expect(last.error).toBeInstanceOf(BudgetExceededError);
     expect(statuses(last.result)).toEqual(['completed', 'failed', 'not started']);
     expect(last.result.usage).toMatchObject({ tokensIn: 1000, tokensOut: 750, llmCalls: 1 });
+  });
+
+  const misfit = { content: [{ type: 'text', text: 'no json' }], finishReason: { unified: 'stop' }, usage: { inputTokens: { total: 1000 }, outputTokens: { total: 750 } }, warnings: [] };
+  const sdkModel = { specificationVersion: 'v3', provider: 'test', modelId: 'gpt-4o-mini', supportedUrls: {}, doGenerate: async () => misfit, doStream: async () => { throw new Error('not here'); } };
+  const sdkBackend = () => Object.assign(new AISDKBackend('openai/gpt-4o-mini', { providers: { openai: { apiKey: 'k' } } }), { model: sdkModel });
+  test.each(Object.entries({ ...PROVIDERS, 'a model of the AI SDK': () => ({ llm: sdkModel }), 'the AI SDK': () => ({ llm: sdkBackend() }) }))(
+    'an answer that misses its schema is paid for: %s', async (_name, settings) => {
+      const server = await serve(() => ({ text: 'no json' }));
+      const ann = member(server, 'Ann', { ...settings(server), outputSchema: { type: 'object', properties: { a: { type: 'number' } }, required: ['a'] } });
+      const result = await teamOf(server, 0.0001, { agents: [ann], tasks: ['one'] }).start(undefined, { returnResult: true });
+      expect(result.usage).toMatchObject({ tokensIn: 1000, tokensOut: 750, llmCalls: 1 });
+      expect(result.error).toMatch(/^Team 'AgentTeam' exceeded budget/);
+      expect(ann.costSummary).toMatchObject({ llmCalls: 1 });
+    });
+
+  test.each(Object.keys(PROVIDERS))('a stream that breaks off before its tokens are reported is named: %s', async (name) => {
+    const warn = jest.spyOn(Logger, 'warnAlways').mockResolvedValue();
+    const server = await serve(() => ({ text: 'one two three', cutAfter: 2 }));
+    const settings = PROVIDERS[name as keyof typeof PROVIDERS](server);
+    // A name of its own, as each model is named once.
+    const team = teamOf(server, 1, { agents: [member(server, 'Ann', { ...settings, llm: `${settings.llm}-cut`, stream: true })], tasks: ['one'] });
+    for await (const event of team.streamEvents()) void event;
+    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/-cut did not report its tokens/));
   });
 
   test('a model without a known price counts at the default price, and that is said once', async () => {
@@ -379,6 +448,29 @@ describe('onBudgetExceeded', () => {
     expect(result.status).toBe('completed');
     expect(onBudgetExceeded.mock.calls).toEqual([[expect.closeTo(2 * CALL, 10), 0.0011], [expect.closeTo(3 * CALL, 10), 0.0011]]);
     expect(error).toHaveBeenCalledWith('Error in onBudgetExceeded callback: mine');
+  });
+
+  test('a function that asks a model is not called for its own question, and the run does not wait for it', async () => {
+    let answer!: () => void;
+    const waitFor = new Promise<void>((resolve) => { answer = resolve; });
+    const server = await serve((request) => ({ text: 'done', ...(lastPrompt(request) === 'Tell them' && { waitFor }) }));
+    const writer = member(server, 'Writer');
+    const told: Promise<string>[] = [];
+    const onBudgetExceeded = jest.fn(async () => {
+      if (told.length < 5) told.push(writer.run('Tell them'));
+    });
+    const inside = teamOf(server, 0, { execution: { maxBudget: 0.0011, onBudgetExceeded } });
+    let result!: TeamResult;
+    // The team that it works for is still running when the answers come.
+    const task = new Task({ name: 'x', description: 'x', handler: async () => {
+      result = await inside.start(undefined, { returnResult: true });
+      answer();
+      return String((await Promise.all(told)).length);
+    } } as any);
+    const outer = await teamOf(server, 1, { tasks: [task] }).start(undefined, { returnResult: true });
+    expect(outer).toMatchObject({ text: '2', usage: { llmCalls: 3 } });
+    expect(result).toMatchObject({ status: 'completed', usage: { llmCalls: 3 } });
+    expect(onBudgetExceeded).toHaveBeenCalledTimes(2);
   });
 });
 

@@ -96,8 +96,10 @@ export class LLMGuardrail {
 
   private async askJudge(prompt: string, signal?: AbortSignal): Promise<string> {
     if (this.config.complete) return signal ? this.config.complete(prompt, { signal }) : this.config.complete(prompt);
-    const provider = await this.getProvider();
-    const result = await provider.generateText({ messages: [{ role: 'user', content: prompt }], ...(signal && { signal }) });
+    const [provider, { AgentBudget }] = await Promise.all([this.getProvider(), import('../agent/features/budget')]);
+    // It has no limit of its own, but the run that it judges for may have one.
+    const counted = new AgentBudget(this.name, Infinity).meter(provider, provider.modelId ?? this.llmModel);
+    const result = await counted.generateText({ messages: [{ role: 'user', content: prompt }], ...(signal && { signal }) });
     return result.text;
   }
 

@@ -55,12 +55,15 @@ export interface TeamExecutionSettings {
    * result says what the run cost. A run that goes on from `restoreSessionState()` goes on counting where it stopped.
    *
    * A model that is not in the price list counts at the `default` price of `MODEL_PRICING`. A call for which the
-   * provider reports no tokens cannot be counted. Both are said once. Default: no limit; 0 is none either.
+   * provider reports no tokens, such as a stream that broke off, cannot be counted. Both are said once. Not counted:
+   * embeddings, pictures and speech, and what a tool or a `handler` asks a model without an agent.
+   * Default: no limit; 0 is none either.
    */
   maxBudget?: number;
   /**
    * What happens at `maxBudget`: `'stop'`, `'warn'` (logs after every call at or over it) or a function, which is given
-   * `(cost, maxBudget)` after every such call; what it throws is logged. Default: `'stop'`.
+   * `(cost, maxBudget)` after every such call. The run does not wait for it, what it throws is logged, and model calls
+   * that it makes do not count. Default: `'stop'`.
    */
   onBudgetExceeded?: BudgetExceededAction;
 }

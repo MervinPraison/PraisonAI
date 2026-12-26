@@ -193,14 +193,14 @@ export class AgentBudget {
     );
   }
 
-  /** Add one call's provider usage (OpenAI or AI SDK field names). */
+  /** Add one call's provider usage (OpenAI or AI SDK field names), or note that there is none. */
   add(model: string, usage: unknown): void {
+    // A provider that chooses between models says which one it was (`RouterAgent`).
+    const { model: chosen } = (usage ?? {}) as { model?: unknown };
+    if (typeof chosen === 'string') model = chosen;
     const input = tokens(usage, 'promptTokens', 'prompt_tokens', 'inputTokens', 'input_tokens');
     const output = tokens(usage, 'completionTokens', 'completion_tokens', 'outputTokens', 'output_tokens');
-    if (input === 0 && output === 0) {
-      if (usage) noteUncounted(model);
-      return;
-    }
+    if (input === 0 && output === 0) return noteUncounted(model);
     this.onUsage?.(model, input, output);
     this.tokensIn += input;
     this.tokensOut += output;
@@ -248,15 +248,19 @@ export class AgentBudget {
         if (typeof prop !== 'string' || !METERED.has(prop)) return value.bind(obj);
         return async (...args: unknown[]) => {
           this.ensureAvailable();
-          const result = await value.apply(obj, args);
+          let result;
+          try {
+            result = await value.apply(obj, args);
+          } catch (error) {
+            // An answer that was of no use, such as one that misses its schema, is paid for too.
+            const usage = (error as { usage?: unknown } | null)?.usage;
+            if (readUsage && usage) this.add(model, usage);
+            throw error;
+          }
           if (prop === 'streamText' && result && typeof result[Symbol.asyncIterator] === 'function') {
             return this.meterStream(result, model);
           }
-          if (readUsage) {
-            const usage = (result as { usage?: unknown } | null)?.usage;
-            if (usage) this.add(model, usage);
-            else noteUncounted(model);
-          }
+          if (readUsage) this.add(model, (result as { usage?: unknown } | null)?.usage);
           this.settle(answerText(result));
           return result;
         };
@@ -268,16 +272,18 @@ export class AgentBudget {
     // A stream may repeat its usage as it grows: the last one is the call's.
     let usage: unknown;
     let text = '';
+    let answered = false;
     try {
       for await (const chunk of stream) {
+        answered = true;
         if (chunk?.usage) usage = chunk.usage;
         if (typeof chunk?.text === 'string') text += chunk.text;
         yield chunk;
       }
     } finally {
-      this.add(model, usage);
+      // Also when the answer broke off, or nobody read on.
+      if (answered) this.add(model, usage);
     }
-    if (!usage) noteUncounted(model);
     this.settle(text);
   }
 }
