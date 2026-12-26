@@ -1824,8 +1824,6 @@ class ChatMixin:
             if not tool_turns and self._turn_has_stop_notice():
                 self._remove_unanswered_prompt(prompt)
                 return
-            if self._persist_messages([{**prompt, "_staged_at": staged_at}]) is False:
-                persist = False  # Keep the reply in memory without saving an orphan.
         turns = [self._normalize_tool_turn(turn) for turn in tool_turns or ()]
         self._append_to_chat_history(*turns)
         if deferred is not None:
@@ -1833,6 +1831,11 @@ class ChatMixin:
         text = self._assistant_reply_text(reply)
         turns.append({"role": "assistant", "content": text})
         self._append_to_chat_history(turns[-1])
+        if session_prompt is not None:
+            # A failed built-in write must spill the whole exchange for recovery.
+            staged = {**prompt, "_staged_at": staged_at}
+            self._persist_messages([staged, *turns] if persist else [staged])
+            return
         if not persist:
             return
         if tool_turns:

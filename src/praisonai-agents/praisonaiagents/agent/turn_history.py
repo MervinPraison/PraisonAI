@@ -55,10 +55,9 @@ def chat_with_transcript_filter(
 
     def defer_messages(messages):
         # A filtered prompt becomes visible only when this fork commits.
-        if len(messages) == 1 and "_staged_at" in messages[0]:
-            defer(agent._persist_message, "user", messages[0]["content"])
-        else:
-            defer(agent._persist_messages, messages)
+        if messages and "_staged_at" in messages[0]:
+            messages = [{**messages[0], "_staged_at": None}, *messages[1:]]
+        defer(agent._persist_messages, messages)
 
     def append_deferred(message):
         with agent._auto_save_lock:

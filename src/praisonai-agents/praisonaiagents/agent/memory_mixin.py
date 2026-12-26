@@ -365,6 +365,7 @@ class MemoryMixin:
             self.chat_history = []
             # Reset auto-save index to prevent stale index causing message loss
             self._auto_save_last_index = 0
+            self._auto_save_tail = {}
             # A new conversation starts a fresh tool-loop window: identical tool
             # calls in earlier, independent conversations are not a loop.
             if getattr(self, "_loop_detector_history", None):
@@ -935,19 +936,26 @@ class MemoryMixin:
         )
         saved = failed = 0  # saved: up to and including the last message written
         try:
-            if bulk and store._append_messages(session_id, messages, self._session_stats()):
-                saved = len(messages)
+            if bulk:
+                if store._append_messages(session_id, messages, self._session_stats()):
+                    saved = len(messages)
+                elif messages and "_staged_at" in messages[0]:
+                    return False  # Already handled as a single failed exchange.
         except Exception as e:
             logger.warning(f"Failed to persist messages in one write: {e}")
         if not saved:
             # One message that cannot be written must not cost the others.
             for position, message in enumerate(messages, 1):
                 try:
-                    self._store_message(store, message)
-                    saved = position
+                    # Older stores return None on success.
+                    if self._store_message(store, message) is not False:
+                        saved = position
+                        continue
                 except Exception as e:
-                    failed += 1
                     logger.warning(f"Failed to persist message to session store: {e}")
+                if "_staged_at" in message:
+                    return False  # Never write a reply without its prompt.
+                failed += 1
             if saved:
                 self._persist_session_stats()
         # Keep auto_save index in sync when per-turn persist shares session_id. It passes
@@ -961,13 +969,13 @@ class MemoryMixin:
         """Add one message; tool calls and results stay linked for resume (Issue #3089)."""
         role, content = message["role"], message.get("content") or ""
         if role == "tool":
-            self._add_message_with_tool_fields(role, content, tool_call_id=message.get("tool_call_id"))
+            return self._add_message_with_tool_fields(role, content, tool_call_id=message.get("tool_call_id"))
         elif role == "user":
-            store.add_user_message(self._session_id, content)
+            return store.add_user_message(self._session_id, content)
         elif role == "assistant" and message.get("tool_calls"):
-            self._add_message_with_tool_fields(role, content, tool_calls=message["tool_calls"])
+            return self._add_message_with_tool_fields(role, content, tool_calls=message["tool_calls"])
         elif role == "assistant":
-            store.add_assistant_message(self._session_id, content)
+            return store.add_assistant_message(self._session_id, content)
 
     def _async_db_message_hook(self, role, tool_calls, tool_call_id):
         if role == "user":
@@ -1100,10 +1108,9 @@ class MemoryMixin:
         if session_id is None:
             session_id = self._session_id
         if tool_fields and self._store_supports_tool_fields(add_message):
-            add_message(session_id, role, content, **tool_fields)
-            return
+            return add_message(session_id, role, content, **tool_fields)
         # Legacy store: preserve the turn as plain text so resume still sees it.
-        add_message(session_id, role, content)
+        return add_message(session_id, role, content)
 
     def _store_supports_tool_fields(self, add_message) -> bool:
         """Return True if ``add_message`` accepts the tool keyword fields."""
@@ -1424,47 +1431,56 @@ class MemoryMixin:
             self._auto_save_lock = lock
         with lock:
             try:
-                # The cursor describes a contiguous prefix. Don't advance it past
-                # a staged prompt that a concurrent turn can still roll back.
                 with self._history_lock:
+                    last_saved = getattr(self, "_auto_save_last_index", 0)
+                    history = list(self.chat_history)
                     live = _live_turn_message_ids() if self._session_store is not None and self._db is None else set()
-                    clean_history = []
-                    for msg in self.chat_history:
-                        if msg.get("role") == "user" and id(msg) in live:
-                            break
-                        clean_history.append({k: v for k, v in msg.items() if k != "_from_history"})
 
-                # Issue 1 FIX: Only save NEW messages since last save
-                # Track last saved index to avoid duplicates
-                last_saved = getattr(self, '_auto_save_last_index', 0)
-                new_messages = clean_history[last_saved:]
-                
-                if not new_messages:
-                    return  # Nothing new to save
-                
-                # G-1 FIX: Use SessionStore for conversation history persistence
-                # This maintains clean separation: Memory = facts, SessionStore = turns
                 if self._session_store is not None:
-                    # Persist only NEW messages to SessionStore
-                    for msg in new_messages:
+                    # Per-turn writes already cover the shared session. A separate
+                    # archive must save completed turns even past a pending prompt.
+                    shared = self.auto_save == self._session_id
+                    saved_tail = getattr(self, "_auto_save_tail", {})
+                    cursor = len(history)
+                    for index, msg in enumerate(history):
+                        if id(msg) in live:
+                            cursor = min(cursor, index)
+                            if shared:
+                                break
+                            continue
+                        if index < last_saved or id(msg) in saved_tail:
+                            continue
                         tool_fields = {
                             k: msg[k]
                             for k in ("tool_calls", "tool_call_id")
                             if msg.get(k) is not None
                         }
                         # Persist tool fields so resumed tool turns stay valid (#6217)
-                        self._add_message_with_tool_fields(
+                        written = self._add_message_with_tool_fields(
                             msg.get("role", "user"),
                             msg.get("content") or "",
                             session_id=self.auto_save,
                             **tool_fields,
                         )
-                    # Update last saved index
-                    self._auto_save_last_index = len(clean_history)
-                    logger.debug(f"Auto-saved {len(new_messages)} new messages to SessionStore: {self.auto_save}")
+                        if written is False:
+                            # Do not append a reply after a rejected prompt.
+                            cursor = min(cursor, index)
+                            break
+                        if index >= cursor:
+                            saved_tail[id(msg)] = msg
+                    # Rollback can shift indices. Retain references only for
+                    # archived messages beyond a still-unwritten gap.
+                    self._auto_save_tail = {
+                        id(msg): msg for msg in history[cursor:] if id(msg) in saved_tail
+                    }
+                    if not shared or cursor > last_saved:
+                        self._auto_save_last_index = cursor
                 elif self._memory_instance and hasattr(self._memory_instance, 'save_session'):
                     # Fallback to Memory.save_session() for backward compatibility
                     # Memory.save_session() replaces entire history, so no duplicate issue
+                    if len(history) <= last_saved:
+                        return
+                    clean_history = [{k: v for k, v in msg.items() if k != "_from_history"} for msg in history]
                     self._memory_instance.save_session(
                         name=self.auto_save,
                         conversation_history=clean_history,

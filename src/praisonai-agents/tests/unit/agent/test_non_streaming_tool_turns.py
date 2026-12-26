@@ -261,16 +261,65 @@ async def test_legacy_empty_reply_allows_same_prompt_retry(tmp_path, monkeypatch
     assert [m["content"] for m in store.get_chat_history("legacy")] == ["Try this", "Done"]
 
 
-def test_failed_prompt_write_does_not_leave_an_orphan_reply(tmp_path):
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_archive_saves_completed_turn_while_another_prompt_is_pending(tmp_path, cancel):
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class PausedClient(_ScriptedClient):
+        async def acreate_completion(self, messages, **kwargs):
+            if not entered.is_set():
+                entered.set()
+                await release.wait()
+                return _response("Outer answer")
+            return _response("Inner answer")
+
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    agent = _agent(PausedClient(), "live", store)
+    agent.auto_save = "archive"
+    pending = asyncio.create_task(agent.achat("Outer", stream=False))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        assert await asyncio.to_thread(agent.run, "Inner", stream=False) == "Inner answer"
+        saved = [m["content"] for m in store.get_chat_history("archive")]
+    finally:
+        if cancel:
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+        else:
+            release.set()
+            await pending
+    assert saved == ["Inner", "Inner answer"]
+    agent._auto_save_session()
+    agent._auto_save_session()
+    expected = saved if cancel else saved + ["Outer", "Outer answer"]
+    assert [m["content"] for m in store.get_chat_history("archive")] == expected
+
+
+@pytest.mark.parametrize("auto_save", [False, True])
+@pytest.mark.parametrize("reject", ["raise", "false", "legacy-none"])
+def test_prompt_write_result_controls_reply_persistence(tmp_path, reject, auto_save):
     class FailingStore(DefaultSessionStore):
-        def add_user_message(self, *args, **kwargs):
-            raise OSError("prompt write failed")
+        def add_message(self, session_id, role, content, *args, **kwargs):
+            if role == "user":
+                if reject == "false":
+                    return False
+                if reject == "raise":
+                    raise OSError("prompt write failed")
+                super().add_message(session_id, role, content, *args, **kwargs)
+                return None
+            return super().add_message(session_id, role, content, *args, **kwargs)
 
     store = FailingStore(session_dir=str(tmp_path))
     agent = _agent(_ScriptedClient(_response("Done")), "broken", store)
-    assert agent.chat("Try this", stream=False) == "Done"
+    if auto_save:
+        agent.auto_save = "broken"
+    chat = agent.run if auto_save else agent.chat
+    assert chat("Try this", stream=False) == "Done"
     assert [m["content"] for m in agent.chat_history] == ["Try this", "Done"]
-    assert store.get_chat_history("broken") == []
+    expected = ["Try this", "Done"] if reject == "legacy-none" else []
+    assert [m["content"] for m in store.get_chat_history("broken")] == expected
 
 
 @pytest.mark.asyncio
