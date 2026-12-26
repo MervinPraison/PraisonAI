@@ -598,67 +598,19 @@ class TemplatesHandler:
             # Run workflow - determine which class to use based on config structure
             if "agents" in workflow_config and "tasks" in workflow_config:
                 # Agents format (agents + tasks)
-                from praisonaiagents import Agent, Task, AgentTeam
-                from praisonai._approval_spec import apply_file_approval, attach_file_permissions
                 from praisonai.framework_adapters.praisonai_adapter import PraisonAIAdapter
-                
-                # Build agents
-                agents_config = workflow_config.get("agents", [])
-                agents = []
-                agent_map = {}
-                
-                for agent_cfg in agents_config:
-                    # Resolve tool names to callable tools
-                    agent_tool_names = agent_cfg.get("tools", [])
-                    resolved_agent_tools = resolve_tools(
-                        agent_tool_names,
-                        registry=tool_registry,
-                        template_dir=template_dir
-                    )
-                    
-                    agent = Agent(
-                        name=agent_cfg.get("name", "Agent"),
-                        role=agent_cfg.get("role", ""),
-                        goal=agent_cfg.get("goal", ""),
-                        backstory=agent_cfg.get("backstory", ""),
-                        tools=resolved_agent_tools,
-                        llm=agent_cfg.get("llm"),
-                        output="verbose" if agent_cfg.get("verbose", True) else "silent"
-                    )
-                    attach_file_permissions(agent, agent_cfg, workflow_config)
-                    apply_file_approval(agent, agent_cfg.get("approval"))
-                    agents.append(agent)
-                    agent_map[agent_cfg.get("name", "Agent")] = agent
-                
-                # Build tasks
-                tasks_config = workflow_config.get("tasks", [])
-                tasks = []
-                
-                for task_cfg in tasks_config:
-                    agent_name = task_cfg.get("agent", "")
-                    agent = agent_map.get(agent_name, agents[0] if agents else None)
-                    
-                    task = Task(
-                        name=task_cfg.get("name", "Task"),
-                        description=task_cfg.get("description", ""),
-                        expected_output=task_cfg.get("expected_output", ""),
-                        agent=agent
-                    )
-                    tasks.append(task)
-                
-                # Run
+                from praisonai.recipe.core import _build_agents_team
+
                 _verbose_level = workflow_config.get("verbose", 1)
-                _output_mode = "silent" if not _verbose_level else (
-                    "minimal" if _verbose_level == 1 else "verbose"
+                team, tasks = _build_agents_team(
+                    workflow_config, tool_registry,
+                    agent_output=lambda cfg: "verbose" if cfg.get("verbose", True) else "silent",
+                    team_output="silent" if not _verbose_level else (
+                        "minimal" if _verbose_level == 1 else "verbose"
+                    ),
+                    template_dir=template_dir,
                 )
-                praison_agents = AgentTeam(
-                    agents=agents,
-                    tasks=tasks,
-                    process=workflow_config.get("process", "sequential"),
-                    output=_output_mode
-                )
-                output = praison_agents.start()
-                error = PraisonAIAdapter._run_failure(output, tasks, ())
+                error = PraisonAIAdapter._run_failure(team.start(), tasks, ())
             elif "steps" in workflow_config:
                 # Workflow format (steps) - resolve tools in each step's agent
                 from praisonai._approval_spec import workflow_with_permissions

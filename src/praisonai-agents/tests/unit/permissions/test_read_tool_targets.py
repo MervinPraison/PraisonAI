@@ -356,6 +356,19 @@ def test_code_mode_asks_once_for_a_tool_that_always_needs_approval(tmp_path, mon
         registry.remove_backend()
 
 
+def test_code_mode_keeps_the_path_when_the_approver_changes_another_argument(tmp_path, monkeypatch):
+    class Edits(Backend):
+        def _decide(self, request):
+            decision = super()._decide(request)
+            decision.modified_args = {"offset": 3}
+            return decision
+
+    backend = Edits(approved=True)
+    agent = make(tmp_path, {"read:*": "allow"}, backend=backend)
+    assert call_from_code(agent, monkeypatch, ".env") == "VALUE"
+    assert len(backend.requests) == 1
+
+
 def test_code_mode_uses_a_one_time_approval_once(tmp_path, monkeypatch):
     agent = make(tmp_path, READS)
     agent._permission_manager.approve("read:.env", True)

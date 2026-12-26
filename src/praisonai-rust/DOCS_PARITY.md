@@ -51,7 +51,7 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | ✅ Image | 4 | 1 | 108 |
 | ✅ Jobs | 11 | 1 | 232 |
 | ✅ Knowledge | 12 | 1 | 175 |
-| ✅ LLM | 16 | 1 | 457 |
+| ✅ LLM | 16 | 1 | 453 |
 | ✅ Loops | 7 | 1 | 134 |
 | ✅ MCP | 12 | 1 | 222 |
 | ✅ Memory | 11 | 1 | 273 |

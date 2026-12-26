@@ -272,7 +272,8 @@ class InteractiveCLIApprovalBackend:
         a pre-apply unified diff is computed against the workspace (relative
         paths resolve under ``--workspace``, not the launch cwd). Otherwise the
         ``request.context["diff"]`` attached by the core chokepoint is used,
-        and finally argument sniffing. Returns ``None`` when there is nothing
+        and finally argument sniffing. For a shell command it names the folders
+        outside the workspace. Returns ``None`` when there is nothing
         meaningful to preview.
         """
         from praisonai_code.cli.interactive.events import workspace_diff_preview
@@ -289,7 +290,7 @@ class InteractiveCLIApprovalBackend:
             return f"\nPreview (diff):\n{diff}"
 
         if tool_name not in ("edit", "write", "apply_patch"):
-            return None
+            return self._outside_workspace_line(request, base_dir)
 
         # Prefer an already-computed diff if the caller supplied one.
         diff = args.get("diff") or args.get("patch")
@@ -305,7 +306,30 @@ class InteractiveCLIApprovalBackend:
                 return f"\nPreview (content{header}):\n{shown}"
 
         return None
-    
+
+    def _outside_workspace_line(self, request: ApprovalRequest, workspace: str) -> Optional[str]:
+        """Say which folders outside *workspace* a shell command touches, if any.
+
+        A hint for the person who approves, not protection. Never raises, because
+        the prompt must always appear.
+        """
+        args = self._arguments(request)
+        command = args.get("command")
+        if not isinstance(command, str):
+            return None
+        try:
+            view = copy.copy(self.permission_manager)
+            view.workspace_root = os.path.realpath(workspace)
+            folders = view.outside_workspace(command, args.get("cwd"), args.get("env"))
+            if folders is None:
+                return "Could not work out which folders this command touches."
+            # A line break or escape code in a name must not look like part of the prompt.
+            shown = "".join(c if c.isprintable() else "?" for c in ", ".join(folders))
+            return f"Outside the workspace: {shown}" if shown else None
+        except Exception:  # noqa: BLE001 - older cores have no such method
+            logger.debug("Could not look for folders outside the workspace", exc_info=True)
+            return None
+
     def _create_pattern(self, request: ApprovalRequest, scope: str = "command") -> str:
         """Create a permission pattern from the request.
 

@@ -1577,14 +1577,14 @@ Respond with ONLY a valid JSON tool call in this format:
         if error_kind in ("auth_permanent", "billing") and self._failover_manager and attempt <= max_retries:
             return FailoverDecision(action="rotate_profile", reason=error_kind, backoff_ms=0, is_retryable=True)
 
-        # The process is shutting down (e.g. Ctrl-C mid-call): every retry
-        # fails the same way and only delays exit.
-        from .error_classifier import is_shutdown_error, is_unverified_stream_error
-        shutting_down = (is_shutdown_error(error) or is_unverified_stream_error(error)
-                         or attempt_state.get("stream_refused"))
+        # The process is shutting down (e.g. Ctrl-C mid-call) or the code is
+        # wrong (e.g. a TypeError): every retry fails the same way.
+        from .error_classifier import is_programming_error, is_shutdown_error, is_unverified_stream_error
+        retry_is_futile = (is_shutdown_error(error) or is_programming_error(error)
+                           or is_unverified_stream_error(error) or attempt_state.get("stream_refused"))
 
         # Non-retryable errors (includes billing errors)
-        if shutting_down or error_kind in ["auth_permanent", "model_not_found", "format_error", "billing"]:
+        if retry_is_futile or error_kind in ["auth_permanent", "model_not_found", "format_error", "billing"]:
             return FailoverDecision(
                 action="surface_error",
                 reason=error_kind,
@@ -4695,11 +4695,10 @@ Respond with ONLY a valid JSON tool call in this format:
                     
                     # Otherwise do the existing streaming approach
                     else:
-                        # Determine if we should use streaming based on tool support
-                        use_streaming = stream
-                        if formatted_tools and not self._supports_streaming_tools():
-                            # Provider doesn't support streaming with tools, use non-streaming
-                            use_streaming = False
+                        # Some adapters say that their provider cannot stream a reply that may
+                        # call a tool. Then no display mode may stream: the call would be lost.
+                        can_stream = not formatted_tools or self._supports_streaming_tools()
+                        use_streaming = stream and can_stream
 
                         # Track whether fallback was successful to avoid duplicate API calls
                         fallback_completed = False
@@ -4939,8 +4938,8 @@ Respond with ONLY a valid JSON tool call in this format:
                         # Only execute non-streaming if we haven't used streaming AND fallback hasn't completed
                         if not use_streaming and not fallback_completed:
                             # Non-streaming approach (when tools require it, streaming is disabled, or streaming fallback)
-                            if verbose:
-                                # When verbose=True, always use streaming for better UX
+                            if verbose and can_stream:
+                                # When verbose=True, use streaming for better UX
                                 with _get_live()(_get_display_functions()['display_generating']("", current_time), console=self.console, refresh_per_second=4, transient=True) as live:
                                     response_text = ""
                                     tool_calls = []
@@ -4977,7 +4976,7 @@ Respond with ONLY a valid JSON tool call in this format:
                                     }]
                                 }
                             else:
-                                # For non-streaming + non-verbose path
+                                # Not verbose, or the provider cannot stream with tools
                                 # When editor output is enabled, use silent streaming
                                 # to capture intermediate text (OpenAI returns content:null
                                 # on tool-call turns in non-streaming mode, but streaming
@@ -4985,7 +4984,7 @@ Respond with ONLY a valid JSON tool call in this format:
                                 _use_silent_stream = False
                                 try:
                                     from ..output.editor import is_editor_output_enabled
-                                    _use_silent_stream = is_editor_output_enabled()
+                                    _use_silent_stream = can_stream and is_editor_output_enabled()
                                 except Exception:
                                     logger.debug("Could not check editor output mode; streaming normally", exc_info=True)
 
@@ -9095,7 +9094,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     content_list = item.get("content", [])
                 else:
                     content_list = getattr(item, "content", [])
-                for content_block in content_list:
+                for content_block in content_list or []:  # null from some servers
                     if isinstance(content_block, dict):
                         block_type = content_block.get("type", "")
                         block_text = content_block.get("text", "") or ""

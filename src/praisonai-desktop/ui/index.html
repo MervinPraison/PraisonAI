@@ -1314,6 +1314,10 @@ const SETTINGS = [
       { value: 4000, label: "4,000 characters" }, { value: 8000, label: "8,000 characters" },
     ]}, default: 4000 },
 
+  { key: "memory", section: "chat", label: "Remember facts about me",
+    description: "Keeps names and preferences you mention on this computer and sends them to the model in new chats.",
+    control: { kind: "toggle" }, default: false },
+
   // ---- Appearance ---------------------------------------------------------
   { key: "theme", section: "appearance", label: "Theme",
     control: { kind: "segmented", options: [
@@ -1355,8 +1359,7 @@ const SETTINGS = [
   { key: "approval_timeout", section: "safety", label: "Approval timeout",
     description: "Seconds to wait before declining an unanswered request.",
     control: { kind: "number", min: 10, max: 3600, step: 10, unit: "s" },
-    default: 300, validate: clampNum(10, 3600),
-    visibleWhen: (g) => g("approval_mode") !== "never" },
+    default: 300, validate: clampNum(10, 3600) },
 
   { key: "confirm_delete", section: "safety", label: "Confirm before deleting a chat",
     control: { kind: "toggle" }, default: true },
@@ -1388,6 +1391,13 @@ const SETTINGS = [
     confirm: { when: () => true,
                message: "Delete every conversation? This cannot be undone." } },
 
+  { key: "clear_memory", section: "data", label: "Forget what it remembers",
+    description: "Removes the remembered facts. Conversations stay.",
+    keywords: ["memory", "reset", "wipe", "clear"],
+    control: { kind: "action", verb: "Forget", danger: true }, action: "clear_memory",
+    confirm: { when: () => true,
+               message: "Forget everything it remembers about you? This cannot be undone." } },
+
   // ---- About --------------------------------------------------------------
   { key: "version", section: "about", label: "PraisonAI Desktop",
     control: { kind: "readout", value: () =>
@@ -1413,7 +1423,7 @@ const SETTINGS = [
 
   // ---- Integrations -------------------------------------------------------
   { key: "mcp_servers", section: "integrations", label: "MCP servers",
-    description: "Saved for a future release. Servers listed here are stored only \u2014 the engine does not launch them yet, so the model cannot use them.",
+    description: "Chat can use the tools of enabled remote connectors. Local servers listed here are stored only \u2014 the engine does not launch them yet, so the model cannot use them.",
     keywords: ["tools", "model context protocol", "stdio", "extensions"],
     control: { kind: "action", verb: "Manage" }, action: "mcp" },
 
@@ -3518,6 +3528,11 @@ async function runActionInner(def){
     if(failed){ toast(`Could not delete ${failed} conversation(s).`); refreshChats(); closeOverlay(); return; }
     if(!activeGone){ chatId=rid(); turns.innerHTML=''; syncEmpty(); }
     refreshChats(); closeOverlay();
+  } else if(def.action==='clear_memory'){
+    closeOverlay();   // the overlay covers the toast that reports the outcome
+    const r=await engineFetch('http://127.0.0.1:'+PORT+'/memory',{method:'DELETE'});
+    if(!r.ok) throw new Error('Could not clear the memory ('+r.status+')');
+    toast('Remembered facts deleted.');
   } else if(def.action==='reveal'){
     const where=await actualDataFolder();
     await navigator.clipboard.writeText(where);
@@ -3533,7 +3548,7 @@ async function runActionInner(def){
       +'<button type="button" class="ghost" id="m-close">Close</button></div>'
       +'<div class="panel-scroll">'
       +'<h3>Remote connectors</h3>'
-      +'<div class="hint">Verify tool discovery here. OAuth sign-in is shared with <code>praisonai connectors</code>. Desktop chat uses its built-in tools.</div>'
+      +'<div class="hint">Verify tool discovery here. OAuth sign-in is shared with <code>praisonai connectors</code>. Chat can use the tools of enabled connectors. Each call asks you first.</div>'
       +'<div id="connlist"></div>'
       +'<div class="fld"><label for="c-pick">Add connector</label><select id="c-pick"></select></div>'
       +'<div class="row"><button type="button" id="c-add">Add connector</button></div>'
@@ -3603,6 +3618,8 @@ async function runActionInner(def){
         d.innerHTML='<div class="srow-top"><div class="srow-lbl"><b></b><span></span></div>'
           +'<div class="srow-ctl"><button class="ghost c-auth">Sign in</button>'
           +'<button class="ghost c-test">Test</button>'
+          +'<button type="button" class="sw'+(c.enabled?' on':'')
+          +'" role="switch" aria-checked="'+String(!!c.enabled)+'"><i aria-hidden="true"></i></button>'
           +'<button class="rst" title="Remove">✕</button></div></div>';
         d.querySelector('b').textContent=c.label;
         let info=LABEL[c.state]||c.state;
@@ -3616,6 +3633,14 @@ async function runActionInner(def){
           if(!r.ok) await showErr(r.error); renderConn(); };
         d.querySelector('.c-test').onclick=async()=>{ const r=await connApi('/connectors/test',{name:c.name});
           if(!r.ok) await showErr(r.error); renderConn(); };
+        const sw=d.querySelector('.sw');
+        sw.setAttribute('aria-label','Use '+c.label+' in chat');
+        sw.onclick=async()=>{
+          sw.disabled=true;                                 // the action flips: a second click would undo it
+          const r=await connApi('/mcp',{action:'toggle',name:c.name})
+            .catch(()=>({ok:false,error:'The engine did not answer.'}));
+          if(!r.ok) await showErr(r.error);
+          sw.disabled=false; renderConn().catch(()=>{}); };
         d.querySelector('.rst').onclick=async()=>{
           if(!await askConfirm('Remove '+c.label+'?',{ok:'Remove'})) return;
           await connApi('/mcp',{action:'remove',name:c.name}); renderConn(); };

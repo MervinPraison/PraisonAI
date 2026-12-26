@@ -17,6 +17,7 @@ Usage::
 
 import logging
 import threading
+import time
 from typing import Any, Dict, List, Optional, Set
 
 logger = logging.getLogger(__name__)
@@ -101,6 +102,8 @@ class DbSessionAdapter:
                 )
             else:
                 session.metadata = {**(session.metadata or {}), **meta}
+                # Not every store refreshes this itself, and it orders list_sessions().
+                session.updated_at = time.time()
                 conv.update_session(session)
         except Exception as e:
             logger.warning(
@@ -259,6 +262,36 @@ class DbSessionAdapter:
         except Exception:
             pass
         return True
+
+    def list_sessions(self, limit: int = 50) -> List[Dict[str, Any]]:
+        """List stored sessions, most recently updated first.
+
+        Reads the database, so sessions saved by other processes are included.
+
+        Raises:
+            RuntimeError: If the database cannot be opened or read. The message
+                leaves out the driver's text, which can hold the database URL.
+        """
+        conv = self._conversation_store()
+        if conv is None:
+            raise RuntimeError(
+                "Cannot open the session database. Check the database URL, that "
+                "the database is reachable and that its driver is installed."
+            )
+        try:
+            return [
+                {
+                    "session_id": row.session_id,
+                    "title": row.name,
+                    "updated_at": row.updated_at,
+                    "metadata": dict(row.metadata or {}),
+                }
+                for row in conv.list_sessions(limit=limit)
+            ]
+        except Exception as e:
+            raise RuntimeError(
+                f"Cannot read the session database ({type(e).__name__})."
+            ) from e
 
     def session_exists(self, session_id: str) -> bool:
         """Check if a session exists."""

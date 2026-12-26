@@ -218,18 +218,18 @@ def test_pairing_request_goes_to_the_bare_owner_id():
     assert adapter.send_approval_dm.await_args.kwargs["owner_user_id"] == "987654"
 
 
-@pytest.mark.parametrize("platform", ["telegram", "slack"])
-def test_shell_approval_goes_to_the_bare_owner_id(platform, monkeypatch):
+@pytest.mark.parametrize("platform, owner", [("telegram", "7"), ("slack", "U7")])
+def test_shell_approval_goes_to_the_bare_owner_id(platform, owner, monkeypatch):
     from praisonai_bot.bots._defaults import _wire_shell_approval_backend
 
     for name in ("SLACK_APPROVAL_CHANNEL", "TELEGRAM_CHAT_ID"):
         monkeypatch.delenv(name, raising=False)
     agent = SimpleNamespace()
     _wire_shell_approval_backend(
-        agent, channel_type=platform, config=BotConfig(token="t", owner_user_id=f"{platform}:U7"),
-        ch_cfg={}, allowed_approvers=["U7"])
+        agent, channel_type=platform, config=BotConfig(token="t", owner_user_id=f"{platform}:{owner}"),
+        ch_cfg={})
     backend = agent._approval_backend
-    assert (backend._target if platform == "telegram" else backend._channel) == "U7"
+    assert (backend._target if platform == "telegram" else backend._channel) == owner
 
 
 def test_owner_with_a_prefix_is_one_identity_across_channels():
@@ -482,7 +482,24 @@ def test_pair_admits_the_owner_and_paired_users(start, platform, tmp_path, monke
 
 
 @pytest.mark.parametrize("channel, line", [
-    ({}, "responding to ALL messages"),
+    ({}, "self-only (message yourself to interact). To answer others, list them in allowed_users, "
+         "or set respond_to_all: true, in the bot file."),
+    ({"owner_user_id": "15550001"}, "self + the owner and paired users"),
+    ({"respond_to_all": True}, "responding to ALL messages"),
+    ({"blocklist": ["1"], "unknown_user_policy": "allow", "owner_user_id": "15550001"},
+     "self + everyone in direct messages (except users on the blocklist)"),
+    ({"allowed_users": ["15550004"], "unknown_user_policy": "allow"}, "self + everyone in direct messages"),
+    ({"allowed_users": ["15550004"], "owner_user_id": "15550001"}, "self + numbers: 15550004 + the owner"),
+    ({"allowed_users": ["15550004"], "owner_user_id": "15550001", "blocklist": ["15550001"]},
+     "self + numbers: 15550004"),
+    ({"allowed_channels": ["g1@g.us"], "owner_user_id": "15550001"},
+     "self + everyone in chats: g1@g.us + the owner"),
+    ({"allowed_channels": ["g1@g.us"], "blocklist": ["1"], "unknown_user_policy": "allow"},
+     "self + everyone in chats: g1@g.us"),
+    ({"allowed_channels": ["g1@g.us"], "blocklist": ["1"], "owner_user_id": "15550001"},
+     "self + everyone in chats: g1@g.us + the owner"),
+    ({"respond_to_groups": ["g1@g.us"], "unknown_user_policy": "allow"},
+     "self + everyone in direct messages + groups: g1@g.us"),
     ({"unknown_user_policy": "allow"}, "responding to ALL messages"),
     ({"unknown_user_policy": "pair"}, "self + the owner and paired users"),
     ({"unknown_user_policy": "deny"}, "self + the owner and paired users"),

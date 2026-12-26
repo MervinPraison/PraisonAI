@@ -589,10 +589,6 @@ def _as_agents_and_tasks(config: Any, variables: Dict[str, Any]) -> Any:
             nested = [{"name": f"{name}_task", "description": topic or text or backstory,
                        "expected_output": "Complete the assigned task successfully."}]
         for task in nested:
-            if task.get("tools"):
-                logger.warning(
-                    "Task %r lists tools, which a template run does not use; "
-                    "list them on agent %r instead.", task.get("name"), name)
             _warn_unused("Task", task.get("name"), task, ("output_file",))
             tasks.append({**task, "agent": name})
     # As in ``praisonai run``, the tasks of the file's own list come after them.

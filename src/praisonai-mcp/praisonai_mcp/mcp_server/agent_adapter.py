@@ -18,6 +18,7 @@ to the agent for the turn, then the new turns are persisted back.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import logging
 import re
@@ -165,8 +166,10 @@ def _make_ask_handler(agent: Any, store: _SessionStore, tool_name: str):
 
         # Serialize the load → run → save turn for this session so overlapping
         # calls can't both read the same transcript and clobber each other.
+        # Never block here: the turn that holds the lock needs this event loop.
         turn_lock = store.lock_for(store_key)
-        turn_lock.acquire()
+        while not turn_lock.acquire(blocking=False):
+            await asyncio.sleep(0.02)
         try:
             history = store.load(store_key)
 
