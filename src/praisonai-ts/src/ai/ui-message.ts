@@ -472,7 +472,7 @@ export interface UIMessageStreamTaskOptions {
   showTasks?: boolean;
 }
 
-function defaultErrorText(error: unknown): string {
+export function defaultErrorText(error: unknown): string {
   const { code, name } = (error ?? {}) as { code?: unknown; name?: unknown };
   if (code !== 'CANCELLED' && name !== 'AbortError') console.error('Chat stream error:', redactError(error));
   return 'An error occurred.';
@@ -492,7 +492,7 @@ class UIMessageChunks {
   /** The source brings its own chunks. */
   private foreign = false;
 
-  constructor(private readonly errorText: (error: unknown) => string, private readonly tasks?: TaskParts) {}
+  constructor(private readonly errorText: (error: unknown) => string, private readonly tasks?: TaskParts, private readonly messageId?: string) {}
 
   /** The chunks for one piece of the source. Anything that is not from an agent passes unchanged. */
   next(piece: any): object[] {
@@ -556,7 +556,7 @@ class UIMessageChunks {
   private begin(): object[] {
     if (this.began) return [];
     this.began = true;
-    return [{ type: 'start' }, { type: 'start-step' }];
+    return [{ type: 'start', messageId: this.messageId }, { type: 'start-step' }];
   }
 
   private say(delta: string): object[] {
@@ -591,10 +591,10 @@ class UIMessageChunks {
 const isIterable = (source: UIMessageStreamSource): source is AsyncIterable<any> => Symbol.asyncIterator in source;
 
 /** The server-sent events for `source`, and a way to stop it at once. */
-function uiMessageEvents(source: UIMessageStreamSource, options?: UIMessageStreamErrorOptions & UIMessageStreamTaskOptions) {
+function uiMessageEvents(source: UIMessageStreamSource, options?: UIMessageStreamErrorOptions & UIMessageStreamTaskOptions & { messageId?: string }) {
   const pieces = (isIterable(source) ? source : source.textStream)[Symbol.asyncIterator]();
   let stopped = false;
-  const chunks = new UIMessageChunks(options?.onError ?? defaultErrorText, options?.showTasks === false ? undefined : new TaskParts());
+  const chunks = new UIMessageChunks(options?.onError ?? defaultErrorText, options?.showTasks === false ? undefined : new TaskParts(), options?.messageId);
   const event = (chunk: unknown) => `data: ${JSON.stringify(chunk)}\n\n`;
   async function* events(): AsyncGenerator<string, void> {
     try {
@@ -620,7 +620,7 @@ function uiMessageEvents(source: UIMessageStreamSource, options?: UIMessageStrea
   };
 }
 
-const UI_MESSAGE_STREAM_HEADERS = {
+export const UI_MESSAGE_STREAM_HEADERS = {
   'Content-Type': 'text/event-stream',
   // `no-transform` and `X-Accel-Buffering`: compression or a proxy would hold the answer back.
   'Cache-Control': 'no-cache, no-transform',
@@ -651,6 +651,8 @@ const UI_MESSAGE_STREAM_HEADERS = {
 export function toUIMessageStreamResponse(
   stream: UIMessageStreamSource,
   options?: UIMessageStreamErrorOptions & UIMessageStreamTaskOptions & {
+    /** Id of the message that the page gets. Without it the page makes one up. */
+    messageId?: string;
     headers?: Record<string, string>;
     status?: number;
   }
@@ -658,7 +660,10 @@ export function toUIMessageStreamResponse(
   if (!isIterable(stream)) {
     // ai knows its own stream best. With ai 4 this is what the `useChat` of ai 4 reads.
     const respond = stream.toUIMessageStreamResponse ?? stream.toDataStreamResponse;
-    if (respond) return respond.call(stream, { ...options, headers: { ...options?.headers } });
+    const { messageId } = options ?? {};
+    // How ai is told the id.
+    const named = messageId && { originalMessages: [], generateMessageId: () => messageId };
+    if (respond) return respond.call(stream, { ...named, ...options, headers: { ...options?.headers } });
   }
   const encoder = new TextEncoder();
   const { events, stop } = uiMessageEvents(stream, options);

@@ -10,6 +10,12 @@ What changed in each release of the `praisonai` npm package.
   `completed`, `failed` or `cancelled`), and a flow a `data-step` part for each step. A tool call
   names its agent in `callProviderMetadata.praisonai`. The types are `TaskDataPart` and
   `StepDataPart`. `showTasks: false` keeps the names from the visitor.
+- `new ResumableStreams()` lets a page with `useChat({ resume: true })` pick up a running answer
+  after a reload or a lost connection. `start(chatId, (signal) => agent.streamEvents(text, { signal }))`
+  answers the question, `resume(chatId)` serves `GET /api/chat/:id/stream`, and `stop(chatId)` is
+  for the stop button. The agent runs once, and stops when no page reads for two minutes.
+  Answers are kept in memory, within limits you can set. See `examples/ai-sdk/resumable-chat.ts`.
+- `toUIMessageStreamResponse(stream, { messageId })` gives the message of the page your own id.
 
 ## 1.14.0 (December 2026)
 

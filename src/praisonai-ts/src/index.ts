@@ -809,6 +809,9 @@ export {
   type UIMessageStreamOptions,
   type TaskDataPart,
   type StepDataPart,
+  ResumableStreams,
+  type ResumableStreamsOptions,
+  type ResumableStreamStartOptions,
   // Tool Approval (AI SDK v6 parity)
   ApprovalManager,
   getApprovalManager,
