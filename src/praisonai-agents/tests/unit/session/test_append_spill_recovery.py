@@ -170,17 +170,47 @@ def test_spills_survive_a_moved_home(tmp_path, monkeypatch):
     assert _contents(HierarchicalSessionStore(session_dir=str(tmp_path / "new" / "sessions"))) == ["kept"]
 
 
-@pytest.mark.parametrize("limit", ["_SPILL_MAX_FILES", "_SPILL_MAX_BYTES", "_SPILL_MAX_AGE"])
-def test_salvage_folder_is_bounded_and_drops_the_oldest(make_store, monkeypatch, home, limit):
+@pytest.mark.parametrize("limit, kept", [
+    ("_SPILL_MAX_FILES", ["m3", "m4"]), ("_SPILL_MAX_BYTES", ["m3", "m4"]), ("_SPILL_MAX_AGE", ["m2", "m3", "m4"]),
+])
+def test_salvage_folder_is_bounded_and_drops_the_oldest(make_store, monkeypatch, home, limit, kept):
     store = make_store()
     _refuse(monkeypatch, store, *(("user", f"m{i}") for i in range(4)))
     now = time.time()
     for age, path in enumerate(sorted(_spills(home), reverse=True)):
         os.utime(path, (now - age * 100, now - age * 100))
-    size = max(path.stat().st_size for path in _spills(home))
+    size = max(path.stat().st_size for path in _spills(home)) + 20  # a timestamp may be longer
     monkeypatch.setattr(store_module, limit, {"_SPILL_MAX_FILES": 2, "_SPILL_MAX_BYTES": 2 * size, "_SPILL_MAX_AGE": 150}[limit])
     _refuse(monkeypatch, store, ("user", "m4"))
-    assert _contents(store) == ["m2", "m3", "m4"]
+    assert _contents(store) == kept
+
+
+def test_message_over_the_size_limit_does_not_push_out_the_others(make_store, monkeypatch, home):
+    store = make_store()
+    _refuse(monkeypatch, store, ("user", "small"))
+    monkeypatch.setattr(store_module, "_SPILL_MAX_BYTES", 2000)
+    _refuse(monkeypatch, store, ("user", "x" * 3000))
+    assert _contents(store) == ["small", "x" * 3000]
+
+
+@pytest.mark.parametrize("writer", [None, DefaultSessionStore, HierarchicalSessionStore], ids=["same", "default", "hierarchy"])
+def test_cached_session_view_shows_a_refused_message(tmp_path, monkeypatch, home, writer):
+    folder = str(tmp_path / "sessions")
+    viewer = HierarchicalSessionStore(session_dir=folder)
+    store = writer(session_dir=folder) if writer else viewer
+
+    def view():
+        return [message.content for message in viewer.get_extended_session("s").messages]
+
+    assert store.add_message("s", "user", "question")
+    assert view() == view() == ["question"]
+    _refuse(monkeypatch, store, ("assistant", "reply"))
+    with _failing(monkeypatch, viewer):
+        assert view() == view() == ["question", "reply"]
+        assert len(_spills(home)) == 1
+    assert view() == ["question", "reply"]
+    assert _spills(home) == []
+    assert viewer.get_extended_session("s") is viewer.get_extended_session("s")
 
 
 @pytest.fixture(params=[DefaultSessionStore, HierarchicalSessionStore, SqliteSessionStore, SqliteTranscriptStore])

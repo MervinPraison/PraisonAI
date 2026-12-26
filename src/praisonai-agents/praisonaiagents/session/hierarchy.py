@@ -424,6 +424,8 @@ class HierarchicalSessionStore(DefaultSessionStore):
             with FileLock(filepath, self.lock_timeout):
                 with open(filepath, "rb") as f:
                     fingerprint = hashlib.sha256(f.read()).digest()
+                if self._spill_files(session_id):
+                    return False  # a refused turn waits outside this file
                 with self._lock:
                     cached = self._cache_fingerprints.get(session_id)
                     return (

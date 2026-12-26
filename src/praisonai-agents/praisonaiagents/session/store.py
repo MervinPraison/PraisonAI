@@ -1301,8 +1301,8 @@ class DefaultSessionStore:
             return path
 
     @staticmethod
-    def _trim_spill_dir(spill_dir: str) -> None:
-        """Drop the oldest salvage files beyond the size, count and age limits."""
+    def _trim_spill_dir(spill_dir: str, incoming: int) -> None:
+        """Drop the oldest salvage files so one of ``incoming`` bytes fits the limits."""
         files = []
         with os.scandir(spill_dir) as entries:
             for entry in entries:
@@ -1313,8 +1313,10 @@ class DefaultSessionStore:
                 except OSError:
                     continue  # consumed by another process meanwhile
         oldest = time.time() - _SPILL_MAX_AGE
-        total = dropped = 0
-        for count, (modified, path, size) in enumerate(sorted(files, reverse=True), 1):
+        # One that is over the size limit by itself must not push out all the others.
+        total = incoming if incoming <= _SPILL_MAX_BYTES else 0
+        dropped = 0
+        for count, (modified, path, size) in enumerate(sorted(files, reverse=True), 2):
             if count <= _SPILL_MAX_FILES and total + size <= _SPILL_MAX_BYTES and modified >= oldest:
                 total += size
                 continue
@@ -1352,7 +1354,6 @@ class DefaultSessionStore:
         try:
             spill_dir = self._spill_dir()
             os.makedirs(spill_dir, exist_ok=True)
-            self._trim_spill_dir(spill_dir)
             safe_id = _safe_session_filename(session_id)
             # A ms timestamp keeps files sortable/attributable; the per-process
             # sequence keeps spills from the same PID+millisecond in write
@@ -1370,10 +1371,12 @@ class DefaultSessionStore:
                 "spilled_at": datetime.now(timezone.utc).isoformat(),
                 "messages": [m.to_dict() for m in messages],
             }
+            content = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self._trim_spill_dir(spill_dir, len(content))
             fd, temp_path = tempfile.mkstemp(dir=spill_dir, suffix=".tmp")
             try:
-                with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    json.dump(payload, f, ensure_ascii=False)
+                with os.fdopen(fd, "wb") as f:
+                    f.write(content)
                     f.flush()
                     os.fsync(f.fileno())
                 try:
