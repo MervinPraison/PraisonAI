@@ -237,6 +237,14 @@ describe('a prompt with pictures', () => {
     expect((await journal.runMeta(id))!.metadata).not.toHaveProperty('attachments');
   });
 
+  it('that had none is not resumed with some, but one of Python, which does not note them, is', async () => {
+    const id = await cutOff('Go');
+    const go = (runId: string) => make(['Done.']).start('Go', { resumeRunId: runId, attachments: [picture] });
+    await expect(go(id)).rejects.toThrow(`Cannot resume durable run '${id}': its prompt had no attachments, and this call has 1`);
+    expect(await journal.runMeta(id)).toMatchObject({ status: 'running', attempts: 1 });
+    await journal.openRun('python', { agent: 'Shop', task: 'Go', metadata: { version: 1, explicit_resume: false } });
+    await expect(go('python')).resolves.toBe('Done.');
+  });
 });
 
 describe('the attempts at a run', () => {
@@ -264,6 +272,18 @@ describe('the attempts at a run', () => {
     await journal.closeRun(id, 'failed');
     await expect(make(['x']).start('Go', { resumeRunId: id })).rejects.toThrow(`Cannot resume terminal durable run '${id}' (status='failed')`);
     expect(await journal.runMeta(id)).toMatchObject({ status: 'failed', attempts: 1, lastError: expect.stringContaining('503') });
+  });
+
+  it('end as cancelled wherever the resumed run was when it was cancelled', async () => {
+    const early = await cutOff('Go');
+    await expect(make(['x']).start('Go', { resumeRunId: early, signal: AbortSignal.abort() })).rejects.toThrow('cancelled');
+    expect(await journal.runMeta(early)).toMatchObject({ status: 'cancelled' });
+    const late = await cutOff('Go');
+    const stop = new AbortController();
+    const ask = () => { stop.abort(); return new Promise(() => undefined); };
+    await expect(make([ask as any]).start('Go', { resumeRunId: late, signal: stop.signal })).rejects.toThrow('cancelled');
+    expect(await journal.runMeta(late)).toMatchObject({ status: 'cancelled', attempts: 2 });
+    expect(await journal.interruptedRuns()).toEqual([]);
   });
 
   it('end with the error when it is for good', async () => {

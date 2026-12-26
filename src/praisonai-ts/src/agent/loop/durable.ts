@@ -96,16 +96,18 @@ const inside: typeof durableCalls.inside = (agent, prompt, turn, name, args) => 
  * its tools get their keys from it (`durableCalls.inside`).
  *
  * @param task - the prompt as the caller gave it, before hooks and templates
+ * @param signal - of the caller, who can cancel a run before its turn has begun
  */
 export async function runDurably(
   agent: Agent, task: string, options: AgentChatOptions | undefined, run: (options?: AgentChatOptions) => Promise<string>,
+  signal?: AbortSignal,
 ): Promise<string> {
   // Not when this file is loaded: a bundler may drop a file that only does that.
   Object.assign(durableCalls, { during, inside });
   const outer = around.getStore()?.run;
   const { resumeRunId, attachments } = options ?? {};
   if (outer && !outer.over && resumeRunId === undefined) return run(options);
-  const durable = new DurableRun(agent, task, attachments?.length);
+  const durable = new DurableRun(agent, task, attachments?.length, signal);
   try {
     if (resumeRunId !== undefined) await durable.resume(resumeRunId);
     const answer = await around.run({ run: durable }, () => run(withRunMark(options, { durable })));
@@ -124,7 +126,6 @@ export class DurableRun {
   /** Nothing is written any more: what a tool still does after a cancelled run is not part of it. */
   over = false;
   private readonly journal: RunJournal;
-  private signal?: AbortSignal;
   private beginning?: Promise<void>;
   private release?: (over: boolean) => void;
   /** The calls of this round that have no result yet, with their numbers. */
@@ -140,7 +141,7 @@ export class DurableRun {
   readonly restored: RunToolCall[] = [];
 
   /** @param attachments - how many pictures the prompt has. They are not written down: a file grows large with them. */
-  constructor(private readonly agent: Agent, private readonly task: string, private readonly attachments = 0) {
+  constructor(private readonly agent: Agent, private readonly task: string, private readonly attachments = 0, private signal?: AbortSignal) {
     this.journal = new RunJournal(agent.journalPath);
   }
 
@@ -177,6 +178,10 @@ export class DurableRun {
       if (meta.attachments && meta.attachments !== this.attachments) {
         throw new Error(`Cannot resume durable run '${runId}': its prompt had attachments (${meta.attachments}), which the journal does not keep, ` +
           `and this call has ${this.attachments}. Give the same ones again: { resumeRunId, attachments: [...] }`);
+      }
+      // Python does not note them.
+      if (this.attachments && !meta.attachments && 'attempts' in meta.metadata) {
+        throw new Error(`Cannot resume durable run '${runId}': its prompt had no attachments, and this call has ${this.attachments}`);
       }
       return meta;
     };
