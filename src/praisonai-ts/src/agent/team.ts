@@ -1062,8 +1062,8 @@ export class AgentTeam extends TeamState {
         throwIfCancelled(run.signal);
       }
       const answers = this.contextManager.getByRole('assistant');
-      this.contextManager.add(prompt, 'user', { metadata: { task: entry.name } });
-      if (result) answers.push(this.contextManager.add(kept, 'assistant', { metadata: { task: entry.name, agent: agentName } }));
+      this.contextManager.add(prompt, 'user', { metadata: { task: entry.name, taskId: index } });
+      if (result) answers.push(this.contextManager.add(kept, 'assistant', { metadata: { task: entry.name, taskId: index, agent: agentName } }));
       this.noteLostAnswers(this.contextManager, answers, isRead);
     }
 
