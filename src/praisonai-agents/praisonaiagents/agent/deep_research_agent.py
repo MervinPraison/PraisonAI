@@ -675,7 +675,7 @@ You are a professional research analyst. When conducting research:
         - Web search progress updates
         - Incremental text output
         """
-        response_id = None
+        started_response = None
         final_text = ""
         citations = []
         reasoning_steps = []
@@ -705,9 +705,9 @@ You are a professional research analyst. When conducting research:
                 
                 # Capture response ID
                 if event_type == "response.created":
-                    response_id = getattr(event.response, 'id', None)
+                    started_response = event.response
                     if self.verbose:
-                        print(f"📋 Research started: {response_id}\n")
+                        print(f"📋 Research started: {getattr(started_response, 'id', None)}\n")
                 
                 # Handle reasoning/thinking updates - buffer tokens
                 elif event_type == "response.reasoning_summary_text.delta":
@@ -774,8 +774,11 @@ You are a professional research analyst. When conducting research:
                         print("=" * 60 + "\n")
                     if result:
                         return result
+                    break
+            else:
+                self._raise_openai_failure("stream ended before response.completed", started_response)
 
-        # Fallback: construct response from streamed content
+        # A completion without a response object still confirms the streamed text.
         return DeepResearchResponse(
             report=final_text,
             citations=citations,
@@ -784,7 +787,7 @@ You are a professional research analyst. When conducting research:
             code_executions=code_executions,
             mcp_calls=mcp_calls,
             provider="openai",
-            interaction_id=response_id
+            interaction_id=getattr(started_response, 'id', None)
         )
     
     def _research_litellm(

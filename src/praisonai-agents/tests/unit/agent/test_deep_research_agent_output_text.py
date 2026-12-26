@@ -227,3 +227,28 @@ def test_sdk_error_during_iteration_does_not_log_provider_text(research_agent, c
 
     assert "private provider message" not in str(caught.value)
     assert "private provider message" not in caplog.text
+
+
+@pytest.mark.parametrize("partial", ["", "unfinished report"])
+def test_stream_ending_without_completion_raises(research_agent, partial, capsys):
+    research_agent.verbose = True
+    events = [SimpleNamespace(type="response.created", response=SimpleNamespace(id="resp_1"))]
+    if partial:
+        events.append(SimpleNamespace(type="response.output_text.delta", delta=partial))
+    research_agent.openai_client.responses.create.return_value = iter(events)
+
+    with pytest.raises(LLMError, match="ended before response.completed") as caught:
+        research_agent.research("question")
+
+    assert caught.value.run_id == "resp_1"
+    assert "unfinished report" not in str(caught.value)
+    assert "Research Complete" not in capsys.readouterr().out
+
+
+def test_explicit_completion_without_response_keeps_streamed_text(research_agent):
+    research_agent.openai_client.responses.create.return_value = iter([
+        SimpleNamespace(type="response.output_text.delta", delta="whole report"),
+        SimpleNamespace(type="response.completed", response=None),
+    ])
+
+    assert research_agent.research("question").report == "whole report"
