@@ -23,7 +23,7 @@ from uuid import uuid4
 from ._lazy_display import _get_console, _get_live, _get_display_functions
 from .tool_execution import approver_edits_scope
 from .turn_lock import _loop_lock, serial_aturn
-from ..utils.turn_limit import tool_limit, wait_for
+from ..utils.turn_limit import acall as arun_limited, call as run_limited, tool_limit, wait_for
 from ..llm.model_providers import DEFAULT_MODEL, resolve_provider
 
 logger = get_logger(__name__)
@@ -388,18 +388,24 @@ class ExecutionMixin:
     async def _aexecute_prompt(self, prompt, **kwargs):
         if self.planning:
             kwargs.pop("show_progress", None)  # start() takes it; async planning prints no panels
-        # Initial async parity covers planning with the Agent's native model.
+        # Without init params (a model object, a panel) a planner could only rebuild the model by name: answer directly.
         if (
             self.planning
             and getattr(self, 'backend', None) is None
             and getattr(self, '_cli_backend', None) is None
-            and not self._using_custom_llm
-            and getattr(self, "_use_unified_llm_dispatch", True)
-            and not self.planning_tools
-            and getattr(self._planning_config, "llm", None) in (None, "", self.llm)
+            and (not self._using_custom_llm or self._llm_init_params)
         ):
             return await self._astart_with_planning(prompt, **kwargs)
         return await self.achat(prompt, **kwargs)
+
+    def _plans_on_native_client(self):
+        """Whether astart() and arun() send the plan request through the Agent's own async client."""
+        return (
+            not self._using_custom_llm
+            and getattr(self, "_use_unified_llm_dispatch", True)
+            and not self.planning_tools
+            and getattr(self._planning_config, "llm", None) in (None, "", self.llm)
+        )
 
     def _caller_mode_result(self, response, turns, start_time, started_at):
         """AutonomyResult for a caller-mode run; as in iterative mode, only an answer is a success."""
@@ -842,9 +848,12 @@ class ExecutionMixin:
             self.llm_instance.model if hasattr(self, "llm_instance") else DEFAULT_MODEL
         )
 
-    def _request_plan(self, ask, prompt):
-        """Send the plan request through ``ask`` with the BEFORE_LLM / AFTER_LLM hooks of any turn."""
-        request, model = {"prompt": prompt}, self._planning_model_name()
+    def _request_plan(self, ask, prompt, **options):
+        """Send the plan request through ``ask`` with the BEFORE_LLM / AFTER_LLM hooks of any turn.
+
+        ``options`` reach the planner's own LLM only.
+        """
+        request, model = {"prompt": prompt, **options}, self._planning_model_name()
         data = self._before_llm_input(self._custom_llm_hook_messages(request), None, model)
         if data is not None:
             results = self._hook_runner.execute_sync(data.event_name, data)
@@ -1027,26 +1036,56 @@ class ExecutionMixin:
             return failed(None, "The planning input was blocked by a BEFORE_AGENT hook")
         planner = self._get_planning_agent()
         planner_prompt = planner._format_planning_prompt(planning_prompt, [self], None, None)
-        with self._track_planned_turn() as turn:
-            completion = await self._achat_completion_with_retry_dispatch(
-                messages=[{"role": "user", "content": planner_prompt}],
-                tools=[],
-                stream=False,
-                emit_events=False,
-                cancel_token=cancel,
-            )
-        check_cancelled()
-        choices = getattr(completion, "choices", None)
-        if choices:
-            choice = choices[0]
-            reason = classify_finish_reason(
-                getattr(choice, "finish_reason", None),
-                getattr(getattr(choice, "message", None), "refusal", None),
-            )
-            if reason in PROVIDER_BLOCK_REASONS:
-                self._last_stop_reason = reason
-                return None
-        response = self._extract_llm_response_content(completion)
+        if self._plans_on_native_client():
+            with self._track_planned_turn() as turn:
+                completion = await self._achat_completion_with_retry_dispatch(
+                    messages=[{"role": "user", "content": planner_prompt}],
+                    tools=[],
+                    stream=False,
+                    emit_events=False,
+                    cancel_token=cancel,
+                )
+            check_cancelled()
+            choices = getattr(completion, "choices", None)
+            if choices:
+                choice = choices[0]
+                reason = classify_finish_reason(
+                    getattr(choice, "finish_reason", None),
+                    getattr(getattr(choice, "message", None), "refusal", None),
+                )
+                if reason in PROVIDER_BLOCK_REASONS:
+                    self._last_stop_reason = reason
+                    return None
+            response = self._extract_llm_response_content(completion)
+        else:
+            from .chat_mixin import _stop_scope
+
+            def check_needed():
+                if stop.is_set():
+                    raise InterruptedError("Nobody waits for this plan any more")
+
+            failure = None
+            try:
+                # The same request as in start(), off the event loop. Cancelling cannot stop a
+                # thread, so once nobody waits for the plan its worker leaves the request behind.
+                with self._track_planned_turn() as turn, _stop_scope() as stop:
+                    response = await arun_limited(check_cancelled, asyncio.to_thread(
+                        run_limited, check_needed, planner._completer, planner_prompt, verbose=False))
+                if response is None:  # chat() of the agent with the planning tools keeps its error
+                    failure = getattr(planner._agent, "_last_error", None)
+            except ImportError as error:
+                failure = error
+            check_cancelled()
+            if isinstance(failure, ImportError):  # LiteLLM is not installed
+                logger.warning("Agent %s: planning was skipped, answering without a plan: %s", self.name, failure)
+                return await execute_prompt(prompt)
+            self._last_error = failure
+            if not turn.blocked:
+                reason = (planner._agent.last_stop_reason if planner._agent is not None
+                          else getattr(planner._llm, "_last_stop_reason", None))
+                if reason in PROVIDER_BLOCK_REASONS:
+                    self._last_stop_reason = reason
+                    return None
         if turn.blocked or not response:
             return failed(None, "The planning model did not produce a plan")
 
