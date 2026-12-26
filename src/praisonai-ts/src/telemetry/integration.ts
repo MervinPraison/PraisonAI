@@ -224,7 +224,7 @@ export class TelemetryIntegration {
         this.exitFlush?.arm();
 
         if (this.buffer.length >= this.bufferSize) {
-            this.flush();
+            void this.flush();
         }
     }
 
@@ -237,7 +237,7 @@ export class TelemetryIntegration {
         const records = this.buffer.splice(0);
 
         await Promise.all(
-            this.sinks.map(sink => sink.send(records).catch(() => { }))
+            this.sinks.map(async sink => sink.send(records)).map(sent => sent.catch(() => { }))
         );
     }
 
@@ -271,7 +271,7 @@ export class TelemetryIntegration {
      */
     private startFlushTimer(): void {
         if (this.flushTimer) return;
-        this.flushTimer = setInterval(() => this.flush(), timerDelay(this.flushInterval));
+        this.flushTimer = setInterval(() => void this.flush(), timerDelay(this.flushInterval));
         // Telemetry must not keep a finished program running
         this.flushTimer.unref?.();
         this.exitFlush = flushBeforeExit(async () => {
