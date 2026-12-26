@@ -483,10 +483,6 @@ export interface AgentFlowConfig {
    * and place but another captured value, or a changed agent that a function calls, count
    * as the same step. Give the step or the flow another name, or clear the cache. What the
    * answer depends on belongs into `variables`: for a flow that serves several people, who asks.
-   *
-   * The cache knows steps by what they are given, in any run. To go on with one certain
-   * run at the place where it stopped, for example after an approval, save the run in a
-   * database instead and use `flow.resume(runId, { db })`. Both may be used together.
    */
   cache?: boolean | StepCacheProtocol;
 }
