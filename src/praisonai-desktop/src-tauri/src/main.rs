@@ -42,7 +42,7 @@ use praisonai_desktop_core::engine_paths::{
     app_bundle, data_dir, python_candidates, resolve_engine, RealFs as PathFs,
 };
 use praisonai_desktop_core::lockfile::{parse, LockState};
-use praisonai_desktop_core::platform::Platform;
+use praisonai_desktop_core::platform::{terminal_candidates, Platform};
 use praisonai_desktop_core::provision::PreflightResult;
 use praisonai_desktop_core::reclaim::{
     adopt_engine_token, kill_pid, lock_path, no_console, observe, probe_authenticated, reclaim,
@@ -5451,6 +5451,94 @@ fn open_permission_settings(
     }))
 }
 
+/// The folder open in the workspace pane, from the `workspace.json` the engine
+/// writes in `data_dir`. Checked again here, because the folder can be deleted
+/// and the file edited after the engine accepted it.
+fn workspace_folder(data_dir: &Path) -> Result<String, String> {
+    let root = std::fs::read_to_string(data_dir.join("workspace.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|state| state.get("root")?.as_str().map(str::to_string))
+        .filter(|root| !root.is_empty())
+        .ok_or("No workspace folder is open.")?;
+    let path = Path::new(&root);
+    if path.is_absolute() && path.is_dir() {
+        Ok(root)
+    } else {
+        Err("The workspace folder was not found.".into())
+    }
+}
+
+/// `program` in the absolute entries of `path`. The terminal starts inside the
+/// workspace folder, so a relative entry (`.` or an empty one) would find a
+/// program planted there.
+fn program_on_path(program: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(program))
+        .find(|candidate| candidate.is_file())
+}
+
+/// The command that starts `program` in `folder`. Of the environment variables
+/// `env_names`, it leaves out the `PRAISONAI_` ones, which are for this app.
+fn terminal_command(
+    program: PathBuf,
+    args: Vec<String>,
+    folder: &str,
+    env_names: impl Iterator<Item = std::ffi::OsString>,
+) -> std::process::Command {
+    let mut cmd = std::process::Command::new(program);
+    // Not `no_console`, which the lint in reclaim.rs looks for: here the
+    // console window is what the user asked for.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        cmd.creation_flags(CREATE_NEW_CONSOLE);
+    }
+    cmd.args(args).current_dir(folder);
+    for name in env_names {
+        if name.to_string_lossy().starts_with("PRAISONAI_") {
+            cmd.env_remove(name);
+        }
+    }
+    cmd
+}
+
+/// Main-window-guarded command that opens the system's own terminal in the
+/// workspace folder. It takes no path from the page, and the app does not run
+/// anything in the terminal, read from it or stop it.
+///
+/// `async` keeps a slow network folder from freezing the window.
+#[tauri::command(async)]
+fn open_workspace_terminal(window: tauri::WebviewWindow) -> Result<(), String> {
+    require_main_window(&window)?;
+    let data_dir = user_data_dir().ok_or("The data folder was not found.")?;
+    let folder = workspace_folder(&data_dir)?;
+    let platform = Platform::current();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    for (program, args) in terminal_candidates(platform, &folder) {
+        // macOS has a full path, and Windows does not search the child's folder.
+        let program = if platform == Platform::Linux {
+            match program_on_path(&program, &path) {
+                Some(found) => found,
+                None => continue,
+            }
+        } else {
+            PathBuf::from(program)
+        };
+        let env_names = std::env::vars_os().map(|(name, _)| name);
+        if let Ok(mut child) = terminal_command(program, args, &folder, env_names).spawn() {
+            // Only collects the exit status, so that no zombie stays behind.
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            return Ok(());
+        }
+    }
+    Err("No terminal program was found.".into())
+}
+
 /// Main-window-guarded command that triggers the OS permission prompt and opens
 /// the matching System Settings pane (`screen_recording`, `accessibility`).
 #[tauri::command]
@@ -6610,6 +6698,7 @@ fn main() {
             computer_microphone_permission,
             computer_request_microphone_permission,
             open_permission_settings,
+            open_workspace_terminal,
             request_permission,
             reset_permission,
             computer_confirm_show,
@@ -9335,5 +9424,106 @@ mod uv_trust_tests {
             probe_engine_package_versions(&missing).is_none(),
             "spawn failure must return None rather than Some((None, None))"
         );
+    }
+}
+
+#[cfg(test)]
+mod workspace_terminal_tests {
+    use super::*;
+
+    const NONE_OPEN: &str = "No workspace folder is open.";
+    const NOT_FOUND: &str = "The workspace folder was not found.";
+
+    /// An empty folder of this test's own.
+    fn tmp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "praison-workspace-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn save_root(data_dir: &Path, root: &str) {
+        let state = serde_json::json!({ "root": root }).to_string();
+        std::fs::write(data_dir.join("workspace.json"), state).unwrap();
+    }
+
+    #[test]
+    fn the_open_folder_is_read_back_unchanged() {
+        let data = tmp("open");
+        let folder = data.join("my 'odd' & project");
+        std::fs::create_dir(&folder).unwrap();
+        let folder = folder.to_str().unwrap();
+        save_root(&data, folder);
+        assert_eq!(workspace_folder(&data).as_deref(), Ok(folder));
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a_missing_or_unusable_file_means_no_folder_is_open() {
+        let data = tmp("unusable");
+        assert_eq!(workspace_folder(&data).unwrap_err(), NONE_OPEN);
+        for text in ["", "{\"root\": ", "[]", "{}", r#"{"root": 1}"#, r#"{"root": ""}"#] {
+            std::fs::write(data.join("workspace.json"), text).unwrap();
+            assert_eq!(workspace_folder(&data).unwrap_err(), NONE_OPEN, "{text}");
+        }
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a_relative_path_is_refused_even_when_it_exists() {
+        let data = tmp("relative");
+        assert!(Path::new(".").is_dir());
+        save_root(&data, ".");
+        assert_eq!(workspace_folder(&data).unwrap_err(), NOT_FOUND);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a_deleted_folder_or_a_file_is_refused() {
+        let data = tmp("deleted");
+        let folder = data.join("project");
+        std::fs::create_dir(&folder).unwrap();
+        save_root(&data, folder.to_str().unwrap());
+        assert!(workspace_folder(&data).is_ok());
+        std::fs::remove_dir(&folder).unwrap();
+        assert_eq!(workspace_folder(&data).unwrap_err(), NOT_FOUND);
+        std::fs::write(&folder, "a file now").unwrap();
+        assert_eq!(workspace_folder(&data).unwrap_err(), NOT_FOUND);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn the_terminal_starts_in_the_folder_without_the_apps_own_variables() {
+        // Built, never started. Most terminals get the folder only this way.
+        let names = ["PATH", "PRAISONAI_APP_BUNDLE", "MY_PRAISONAI_NOTE"];
+        let cmd = terminal_command(
+            PathBuf::from("konsole"),
+            vec!["--workdir".into(), "/work/a & b".into()],
+            "/work/a & b",
+            names.into_iter().map(std::ffi::OsString::from),
+        );
+        assert_eq!(cmd.get_program(), "konsole");
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["--workdir", "/work/a & b"]);
+        assert_eq!(cmd.get_current_dir(), Some(Path::new("/work/a & b")));
+        // A variable without a value is one the child does not inherit.
+        let changed: Vec<_> = cmd.get_envs().map(|(name, value)| (name, value.is_none())).collect();
+        assert_eq!(changed, [(std::ffi::OsStr::new("PRAISONAI_APP_BUNDLE"), true)]);
+    }
+
+    #[test]
+    fn a_terminal_is_only_looked_up_in_absolute_path_entries() {
+        let dir = tmp("path");
+        std::fs::write(dir.join("xterm"), "").unwrap();
+        // `Cargo.toml` is in the folder tests run in, so these would find it.
+        let relative = std::env::join_paths(["", "."]).unwrap();
+        assert!(Path::new("Cargo.toml").is_file());
+        assert_eq!(program_on_path("Cargo.toml", &relative), None);
+        let mixed = std::env::join_paths([Path::new("."), dir.as_path()]).unwrap();
+        assert_eq!(program_on_path("xterm", &mixed), Some(dir.join("xterm")));
+        assert_eq!(program_on_path("konsole", &mixed), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
