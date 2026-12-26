@@ -21,16 +21,15 @@ function ask(address: Address, path: string): Promise<Answer> {
     const signal = AbortSignal.timeout(TIMEOUT_MS);
     const failed = (error: Error) => resolve({ error: signal.aborted ? `no answer within ${TIMEOUT_MS / 1000} seconds` : (error as NodeJS.ErrnoException).code ?? error.message });
     try {
-      get({ ...statusRequest(address, path), agent: false, signal }, async (response) => {
-        try {
-          const body: unknown = JSON.parse((await readRawBody(response)) ?? '');
-          resolve({ status: response.statusCode, body: body !== null && typeof body === 'object' ? body : undefined });
-        } catch (error) {
-          if (signal.aborted) failed(error as Error);
-          else resolve({ status: response.statusCode }); // Not JSON, so not a gateway.
-        } finally {
-          response.destroy();
-        }
+      get({ ...statusRequest(address, path), agent: false, signal }, (response) => {
+        const { statusCode: status } = response;
+        readRawBody(response).then((text) => {
+          const body: unknown = JSON.parse(text ?? '');
+          resolve({ status, body: body !== null && typeof body === 'object' ? body : undefined });
+        }).catch((error: Error) => {
+          if (signal.aborted) failed(error);
+          else resolve({ status }); // Not JSON, so not a gateway.
+        }).finally(() => response.destroy());
       }).on('error', failed);
     } catch (error) {
       failed(error as Error); // A token that no header can carry.
