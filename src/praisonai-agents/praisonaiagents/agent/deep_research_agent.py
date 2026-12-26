@@ -37,6 +37,7 @@ import os
 from praisonaiagents._logging import get_logger
 import time
 import asyncio
+from contextlib import closing, nullcontext
 from typing import List, Optional, Any, Dict, Literal
 from dataclasses import dataclass, field
 from enum import Enum
@@ -414,8 +415,28 @@ You are a professional research analyst. When conducting research:
         
         return tools
     
+    def _raise_openai_failure(self, status: str, response: Any) -> None:
+        from ..errors import LLMError
+
+        # The caller logs this exception. Keep the reason, never the provider's message or output.
+        error = getattr(response, "error", None) or getattr(response, "data", response)
+        code = error.get("code") if isinstance(error, dict) else getattr(error, "code", None)
+        details = getattr(response, "incomplete_details", None)
+        reason = code or getattr(details, "reason", None)
+        message = f"OpenAI Deep Research {status}"
+        if reason:
+            message += f" ({reason})"
+        raise LLMError(
+            message, agent_id=self.name, run_id=getattr(response, "id", None),
+            model_name=getattr(response, "model", None) or self.model,
+        )
+
     def _parse_openai_response(self, response: Any) -> DeepResearchResponse:
         """Parse OpenAI Deep Research API response."""
+        status = getattr(response, "status", None)
+        if status not in (None, "completed"):
+            self._raise_openai_failure(status, response)
+
         report = ""
         citations = []
         reasoning_steps = []
@@ -449,9 +470,9 @@ You are a professional research analyst. When conducting research:
             
             elif item_type == "web_search_call":
                 action = getattr(item, 'action', {})
-                query = action.get('query', '') if isinstance(action, dict) else ''
+                query = action.get("query") if isinstance(action, dict) else getattr(action, "query", None)
                 status = getattr(item, 'status', 'unknown')
-                web_searches.append(WebSearchCall(query=query, status=status))
+                web_searches.append(WebSearchCall(query=query or "", status=status))
             
             elif item_type == "code_interpreter_call":
                 code_executions.append(CodeExecutionStep(
@@ -654,17 +675,17 @@ You are a professional research analyst. When conducting research:
             print("🔍 OPENAI DEEP RESEARCH (Streaming)")
             print("=" * 60 + "\n")
         
-        try:
-            stream = self.openai_client.responses.create(
-                model=model,
-                input=input_messages,
-                reasoning={"summary": summary_mode},
-                tools=tools if tools else None,
-                stream=True
-            )
-            
+        stream = self.openai_client.responses.create(
+            model=model,
+            input=input_messages,
+            reasoning={"summary": summary_mode},
+            tools=tools if tools else None,
+            stream=True
+        )
+        with closing(stream) if hasattr(stream, "close") else nullcontext():
             for event in stream:
-                event_type = getattr(event, 'type', None)
+                # Older OpenAI clients wrap named SSE errors in event/data.
+                event_type = getattr(event, "type", None) or getattr(event, "event", None)
                 
                 # Capture response ID
                 if event_type == "response.created":
@@ -723,22 +744,21 @@ You are a professional research analyst. When conducting research:
                         args = getattr(event, 'delta', '')
                         print(f"🔧 MCP: {args}", end="", flush=True)
                 
-                # Handle completion
+                elif event_type in ("response.failed", "response.incomplete", "error"):
+                    self._raise_openai_failure(
+                        event_type.removeprefix("response."), getattr(event, "response", event)
+                    )
+
                 elif event_type == "response.completed":
+                    response = getattr(event, "response", None)
+                    result = self._parse_openai_response(response) if response else None
                     if self.verbose:
                         print("\n\n" + "=" * 60)
                         print("✅ Research Complete")
                         print("=" * 60 + "\n")
-                    
-                    # Parse the final response for citations
-                    response = getattr(event, 'response', None)
-                    if response:
-                        return self._parse_openai_response(response)
-            
-        except Exception as e:
-            self.logger.error(f"OpenAI streaming error: {e}")
-            raise
-        
+                    if result:
+                        return result
+
         # Fallback: construct response from streamed content
         return DeepResearchResponse(
             report=final_text,
