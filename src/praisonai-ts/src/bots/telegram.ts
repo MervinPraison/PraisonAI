@@ -8,6 +8,7 @@ import { createHmac } from 'crypto';
 import { tokenMatches } from '../utils/bind-guard';
 import { Logger } from '../utils/logger';
 import { SendResult, type ChatId, type MessageContent, type SendOptions } from './base';
+import type { ApprovalPlatform } from './chat-approval';
 import { ChatBot, type ChatBotOptions } from './chat-bot';
 import { callJson, PlatformApiError, type WebhookHandler } from './http';
 import { PlatformCapabilities } from './protocols';
@@ -23,6 +24,8 @@ export interface TelegramBotOptions extends ChatBotOptions {
 }
 
 const POLL_SECONDS = 30;
+/** Messages, and the buttons people press. */
+const UPDATES = ['message', 'callback_query'];
 
 const escapeHtml = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
@@ -109,7 +112,7 @@ export class TelegramBot extends ChatBot {
     for (let failures = 0; !signal.aborted;) {
       try {
         const updates = await this.call(
-          'getUpdates', { offset, timeout: POLL_SECONDS, allowed_updates: ['message'] }, (POLL_SECONDS + 15) * 1000, signal,
+          'getUpdates', { offset, timeout: POLL_SECONDS, allowed_updates: UPDATES }, (POLL_SECONDS + 15) * 1000, signal,
         );
         failures = 0;
         for (const update of updates) {
@@ -130,7 +133,7 @@ export class TelegramBot extends ChatBot {
 
   /** Tell Telegram where to send messages. `start()` does this when `webhookUrl` is set. */
   async setWebhook(url: string): Promise<void> {
-    await this.call('setWebhook', { url, secret_token: this.webhookSecret, allowed_updates: ['message'] });
+    await this.call('setWebhook', { url, secret_token: this.webhookSecret, allowed_updates: UPDATES });
   }
 
   /** The webhook as a `Request` to `Response` function, for a route of your own app. */
@@ -146,6 +149,7 @@ export class TelegramBot extends ChatBot {
   };
 
   private onUpdate(update: any, context?: Parameters<WebhookHandler>[1]): void {
+    if (update?.callback_query) return this.onCallbackQuery(update.callback_query, context);
     const message = update?.message;
     if (!message?.from || message.from.is_bot) return;
     let text: string = message.text ?? message.caption ?? '';
@@ -164,6 +168,26 @@ export class TelegramBot extends ChatBot {
       mentioned,
       raw: message,
     }, context);
+  }
+
+  /** @internal A pressed button. Telegram shows it as busy until it is answered. */
+  onCallbackQuery({ id, from, message, data }: any, context?: Parameters<WebhookHandler>[1]): void {
+    this.press({
+      id: String(id),
+      userId: String(from?.id ?? ''),
+      userName: from?.username ? `@${from.username}` : from?.first_name,
+      // Without a message when the bot is set to get the id of an inline message instead.
+      chatId: String(message?.chat?.id ?? ''),
+      messageId: String(message?.message_id ?? ''),
+      data: String(data ?? ''),
+    }, (text) => this.call('answerCallbackQuery', { callback_query_id: id, ...(text && { text: text.slice(0, 200), show_alert: true }) }), context);
+  }
+
+  protected get approvalPlatform() {
+    return {
+      name: 'telegram',
+      connect: async (): Promise<ApprovalPlatform> => new (await import('./telegram-approval')).TelegramQuestions(this),
+    };
   }
 
   /** Formatting is done per message in {@link send}, so that a long answer is not cut inside a tag. */

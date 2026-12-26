@@ -222,7 +222,7 @@ export function createPraisonTsEngine(options: PraisonEngineOptions): AgentEngin
           // The answer so far is withdrawn; `text` is what stays. The protocol
           // cannot take a delta back, but the turn that is saved is right.
           answer = event.text;
-        } else {
+        } else if (event.type === "error") {
           // A mid-stream error is terminal and must be the last event.
           terminated = true;
           yield { type: "error", msgId, kind: classifyError(event.error), message: event.error.message };

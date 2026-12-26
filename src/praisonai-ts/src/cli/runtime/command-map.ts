@@ -38,6 +38,7 @@ export const COMMAND_LOADERS: Readonly<Record<string, () => Promise<CommandModul
   image: () => import('../commands/image'),
   interactive: () => import('../commands/interactive'),
   jobs: () => import('../commands/jobs'),
+  kanban: () => import('../commands/kanban'),
   knowledge: () => import('../commands/knowledge'),
   llm: () => import('../commands/llm'),
   mcp: () => import('../commands/mcp'),

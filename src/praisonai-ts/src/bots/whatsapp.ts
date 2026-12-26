@@ -9,7 +9,7 @@
 import { createHmac } from 'crypto';
 import { tokenMatches } from '../utils/bind-guard';
 import { markdownToSlack, SendResult, type ChatId, type MessageContent, type SendOptions } from './base';
-import { ChatBot, type ChatBotOptions, type IncomingChatMessage } from './chat-bot';
+import { ChatBot, type BotAccess, type ChatBotOptions, type IncomingChatMessage } from './chat-bot';
 import { callJson, PlatformApiError, type WebhookHandler } from './http';
 import { PlatformCapabilities } from './protocols';
 
@@ -161,12 +161,12 @@ export class WhatsAppBot extends ChatBot {
   }
 
   /** A direct chat has the id of its user, so a listed user needs no second entry for the chat. */
-  protected isChatAllowed(message: IncomingChatMessage): boolean {
-    return super.isChatAllowed(message) || this.isSenderListed(message, [...this.config.allowedChannels, ...this.config.allowedUsers]);
+  protected isChatAllowed(message: IncomingChatMessage, access: BotAccess = this.config): boolean {
+    return super.isChatAllowed(message, access) || this.isSenderListed(message, [...access.allowedChannels ?? [], ...access.allowedUsers ?? []]);
   }
 
-  protected notComparable({ userId }: IncomingChatMessage): string | undefined {
-    if (!this.options.blocklist?.length || !USER_ID.test(userId)) return undefined;
+  protected notComparable({ userId }: IncomingChatMessage, { blocklist }: BotAccess): string | undefined {
+    if (!blocklist?.length || !USER_ID.test(userId)) return undefined;
     return 'has no visible phone number to compare with the blocklist';
   }
 
