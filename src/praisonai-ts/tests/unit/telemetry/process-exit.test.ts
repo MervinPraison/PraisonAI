@@ -18,12 +18,15 @@ let dir: string;
  */
 const SOON_MS = 10_000;
 
-/** Run a script and return how long it took to end after its last line. */
-function run(script: string, env: Record<string, string> = {}): Promise<{ code: number | null; exitMs: number; stderr: string }> {
+/** Counts the timers that would keep the program running. One that was unref'd is not among them. */
+const LAST_LINE = `process.stdout.write('READY ' + process.getActiveResourcesInfo().filter(kind => kind === 'Timeout').length);`;
+
+/** Run a script. `timers` still hold it up after its last line, and it ends `exitMs` after that. */
+function run(script: string, env: Record<string, string> = {}): Promise<{ code: number | null; timers: number; exitMs: number; stderr: string }> {
   // Compile here with esbuild: loading the TypeScript compiler in every child takes far longer than the script.
   const outfile = join(dir, `${randomUUID()}.js`);
   buildSync({
-    stdin: { contents: `${script}\nprocess.stdout.write('READY');`, resolveDir: root }, outfile,
+    stdin: { contents: `${script}\n${LAST_LINE}`, resolveDir: root }, outfile,
     bundle: true, platform: 'node', packages: 'external', logLevel: 'error', supported: { 'dynamic-import': false },
   });
   return new Promise((done, fail) => {
@@ -31,17 +34,20 @@ function run(script: string, env: Record<string, string> = {}): Promise<{ code: 
       cwd: root, env: { PATH: process.env.PATH, NODE_PATH: join(root, 'node_modules'), ...env },
     });
     let ready = 0;
+    let stdout = '';
     let stderr = '';
     let kill: ReturnType<typeof setTimeout> | undefined;
     child.stderr.on('data', data => { stderr += data; });
-    child.stdout.on('data', () => {
+    child.stdout.on('data', data => {
+      stdout += data;
       ready = Date.now();
       kill = setTimeout(() => child.kill('SIGKILL'), 2 * SOON_MS);
     });
     child.on('error', fail);
-    child.on('exit', code => {
+    // Not 'exit', which can come before the last output.
+    child.on('close', code => {
       clearTimeout(kill);
-      done({ code, exitMs: Date.now() - ready, stderr });
+      done({ code, timers: Number(stdout.split('READY ')[1]), exitMs: Date.now() - ready, stderr });
     });
   });
 }
@@ -73,7 +79,7 @@ describe('a finished program ends by itself', () => {
       t.getTelemetry().trackFeatureUsage('x');
       new t.PerformanceMonitor({ autoCollect: true, collectInterval: 1000 });
       t.createTelemetryIntegration();`);
-    expect(result).toMatchObject({ code: 0, stderr: '' });
+    expect(result).toMatchObject({ code: 0, timers: 0, stderr: '' });
     expect(result.exitMs).toBeLessThan(SOON_MS);
   }, 60_000);
 
@@ -83,7 +89,7 @@ describe('a finished program ends by itself', () => {
       new t.TelemetryCollector({ enabled: true, endpoint: process.env.URL }).track('collected');
       const hub = t.createTelemetryIntegration({ sinks: [t.createHTTPSink(process.env.URL)] });
       hub.event('integrated');`, { URL: url });
-    expect(result).toMatchObject({ code: 0, stderr: '' });
+    expect(result).toMatchObject({ code: 0, timers: 0, stderr: '' });
     expect(result.exitMs).toBeLessThan(SOON_MS);
     expect(bodies.map(body => (body.events ?? body.records)[0].name).sort()).toEqual(['collected', 'integrated']);
   }, 60_000);
@@ -94,7 +100,7 @@ describe('a finished program ends by itself', () => {
       const { createLangfuseObservability } = require('./src/integrations/observability');
       const provider = createLangfuseObservability({ publicKey: 'p', secretKey: 's', baseUrl: process.env.URL });
       provider.endSpan(provider.startSpan('step'));`, { URL: url });
-    expect(result).toMatchObject({ code: 0, stderr: '' });
+    expect(result).toMatchObject({ code: 0, timers: 0, stderr: '' });
     expect(result.exitMs).toBeLessThan(SOON_MS);
     expect(bodies.splice(0).flatMap(body => body.batch.map((event: any) => event.type)))
       .toEqual(['trace-create', 'span-create', 'span-update']);
@@ -106,7 +112,7 @@ describe('a finished program ends by itself', () => {
       const { FileSessionStore, createStoredSession } = require('./src/session/store');
       const store = new FileSessionStore(process.env.FILE, { autoSaveInterval: 60000 });
       store.set({ ...createStoredSession({ n: 1 }), id: 's1' });`, { FILE: file });
-    expect(result).toMatchObject({ code: 0, stderr: '' });
+    expect(result).toMatchObject({ code: 0, timers: 0, stderr: '' });
     expect(result.exitMs).toBeLessThan(SOON_MS);
     expect(JSON.parse(await readFile(file, 'utf-8'))).toMatchObject([{ id: 's1', data: { n: 1 } }]);
   }, 60_000);
@@ -116,7 +122,7 @@ describe('a finished program ends by itself', () => {
       const { FileSessionStore, createStoredSession } = require('./src/session/store');
       const store = new FileSessionStore(process.env.FILE, { autoSaveInterval: 60000 });
       store.set(createStoredSession());`, { FILE: join(dir, 'missing', 'sessions.json') });
-    expect(result.code).toBe(0);
+    expect(result).toMatchObject({ code: 0, timers: 0 });
     expect(result.exitMs).toBeLessThan(SOON_MS);
   }, 60_000);
 
@@ -141,7 +147,7 @@ describe('a finished program ends by itself', () => {
     names();
     const file = join(dir, `${randomUUID()}.json`);
     const result = await run(late(event), { FILE: file, URL: url });
-    expect(result).toMatchObject({ code: 0, stderr: '' });
+    expect(result).toMatchObject({ code: 0, timers: 0, stderr: '' });
     expect(JSON.parse(await readFile(file, 'utf-8')).map((session: any) => session.id)).toEqual(ids);
     expect(names()).toEqual(ids.flatMap(id => [id, id]));
   }, 60_000);
@@ -152,7 +158,7 @@ describe('a finished program ends by itself', () => {
       const send = async () => { await new Promise(done => setTimeout(done, 5)); hub.metric('sent', 1); };
       hub.addSink({ name: 'counting', type: 'custom', send });
       hub.event('first');`);
-    expect(result).toMatchObject({ code: 0, stderr: '' });
+    expect(result).toMatchObject({ code: 0, timers: 0, stderr: '' });
     expect(result.exitMs).toBeLessThan(SOON_MS);
   }, 60_000);
 
@@ -163,7 +169,7 @@ describe('a finished program ends by itself', () => {
 
   it('without a second beforeExit when there is nothing to save', async () => {
     const result = await run(late(countRuns), { FILE: join(dir, 'clean.json'), URL: url });
-    expect(result).toMatchObject({ code: 0, stderr: '1' });
+    expect(result).toMatchObject({ code: 0, timers: 0, stderr: '1' });
     expect(result.exitMs).toBeLessThan(SOON_MS);
   }, 60_000);
 
@@ -172,7 +178,7 @@ describe('a finished program ends by itself', () => {
       let n = 0;
       hub.addSink({ name: 'store', type: 'custom', send: async () => { await null; add('again' + n++); } });
       hub.event('first');`), { FILE: join(dir, 'cycle.json'), URL: url });
-    expect(result.code).toBe(0);
+    expect(result).toMatchObject({ code: 0, timers: 0 });
     expect(Number(result.stderr)).toBeLessThanOrEqual(11);
     expect(result.exitMs).toBeLessThan(SOON_MS);
   }, 60_000);
@@ -184,7 +190,7 @@ describe('a finished program ends by itself', () => {
       hub.event('sent');
       process.once('beforeExit', async () => { await null; store.set(createStoredSession()); process.exit(4); });`),
       { FILE: file, URL: url });
-    expect(result).toMatchObject({ code: 4, stderr: 'sent' });
+    expect(result).toMatchObject({ code: 4, timers: 0, stderr: 'sent' });
     await expect(readFile(file)).rejects.toMatchObject({ code: 'ENOENT' });
   }, 60_000);
 });

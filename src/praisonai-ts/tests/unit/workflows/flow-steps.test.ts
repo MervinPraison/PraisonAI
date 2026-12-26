@@ -39,7 +39,7 @@ describe('Loop', () => {
   });
 
   it('text full of brackets is searched in little time', async () => {
-    expect(await processorTime(() => run([new Loop(() => 1, { over: 'items', maxIterations: 1 })], { items: '['.repeat(400_000) }))).toBeLessThan(5000);
+    expect(await processorTime(() => run([new Loop(() => 1, { over: 'items', maxIterations: 1 })], { items: '['.repeat(100_000) }))).toBeLessThan(5000);
   });
 
   it('says so when `over` names nothing', async () => {

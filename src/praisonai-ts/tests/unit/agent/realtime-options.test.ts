@@ -1,7 +1,7 @@
 /** RealtimeAgent settings and callbacks over a real local WebSocket. */
 import { RealtimeAgent, type RealtimeAgentConfig } from '../../../src/agent/realtime';
 import { startMinimalWsServer, type MinimalWsServer } from '../../helpers/minimal-ws-server';
-import { until } from '../../helpers/wait';
+import { alarm, until } from '../../helpers/wait';
 
 let server: MinimalWsServer;
 let agent: RealtimeAgent | undefined;
@@ -38,9 +38,12 @@ it('onMessage gets the words that are spoken, and onError a failed answer', asyn
 });
 
 it('closes the session after the timeout and says so', async () => {
+  const time = alarm(80);
   await connect({ realtime: { timeout: 0.08 } });
   const errors: string[] = [];
   agent!.onError((error) => errors.push(error.message));
+  await time.ring();
+  time.restore();
   await until(() => !agent!.isConnected());
   expect(errors[0]).toContain('closed after 0.08 s');
 });

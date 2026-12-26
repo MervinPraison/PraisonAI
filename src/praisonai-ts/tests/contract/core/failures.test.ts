@@ -68,13 +68,15 @@ for (const [name, { llm }] of [
 }
 
 contractCase('A lasting rate limit on another provider is tried at most three times', async ({ serve, agent }) => {
-  const server = await serve(() => ({ status: 429, headers: soon }));
   const stop = new AbortController();
-  const call = outcome(agent(server, { llm: other.llm, stream: false }).chat('go', undefined, stop.signal));
-  // A fourth request already answers the question; do not sit out the rest.
-  await Promise.race([call, server.waitForRequests(4).then(() => stop.abort(), () => undefined)]);
+  const server = await serve((_, index) => {
+    // A fourth request already answers the question; do not sit out the rest.
+    if (index >= 3) stop.abort();
+    return { status: 429, headers: soon };
+  });
+  const { status } = await outcome(agent(server, { llm: other.llm, stream: false }).chat('go', undefined, stop.signal));
   expect(server.requests.length).toBeLessThanOrEqual(3);
-  expect((await call).status).toBe('rejected');
+  expect(status).toBe('rejected');
 });
 
 contractCase('A connection reset mid-answer is an error', async ({ serve, agent }) => {
