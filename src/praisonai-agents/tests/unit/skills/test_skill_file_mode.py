@@ -118,6 +118,13 @@ def test_private_skill_md_stays_private(skill):
     assert _mode(skill_dir / ".skill.bak") == 0o600
 
 
+def test_new_dotfile_in_skill_follows_umask(skill):
+    manager, skill_dir = skill
+    result = manager.write_skill_file("demo", "templates/.env.example", "X=1\n")
+    assert result["success"], result
+    assert _mode(skill_dir / "templates" / ".env.example") == 0o644
+
+
 def test_long_file_name_can_be_written(skill):
     manager, skill_dir = skill
     name = "a" * 240 + ".md"

@@ -1376,14 +1376,14 @@ version: 1.0.0
         """Mode for a file written by _write_skill_atomically.
 
         A file being replaced keeps its permission bits. New internal state
-        files (dot-files such as .pending_skills.json and .skill.bak) stay
-        0600; other new files get what open() would give them.
+        files (.pending_skills.json, .skill.bak) stay 0600; other new files,
+        dot-files in a skill included, get what open() would give them.
         """
         try:
             return file_path.stat().st_mode & 0o777
         except FileNotFoundError:
             pass
-        if file_path.name.startswith("."):
+        if file_path.name in (".pending_skills.json", ".skill.bak"):
             return 0o600
         return SkillManager._new_file_mode(file_path.parent)
 
