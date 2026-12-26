@@ -13,6 +13,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[5]
 sys.path.insert(0, str(REPO_ROOT / "src" / "praisonai"))
 sys.path.insert(0, str(REPO_ROOT / "src" / "praisonai-agents"))
+sys.path.insert(0, str(REPO_ROOT / "src" / "praisonai-bot"))
 
 from praisonai_bot.gateway.server import WebSocketGateway
 from praisonai_bot.gateway.supervisor import ChannelState, ChannelStatus
@@ -28,6 +29,11 @@ def _isolated_home(monkeypatch, tmp_path):
 
 def _make_gateway():
     return WebSocketGateway()
+
+
+class _FakeBot:
+    def __init__(self, is_running=True):
+        self.is_running = is_running
 
 
 def test_readiness_startup_pending_before_start():
@@ -177,7 +183,9 @@ def test_ready_route_status_and_body(monkeypatch):
 
     assert down.status_code == 503
     assert down.json()["ready"] is False
-    assert sorted(down.json()["failing"]) == ["channel:discord", "channel:slack"]
+    assert sorted(down.json()["failing"]) == [
+        "all-channels-down", "channel:discord", "channel:slack"
+    ]
 
     assert recovered.status_code == 200
     assert recovered.json()["degraded"] == []
@@ -196,6 +204,74 @@ def test_readiness_failed_channel():
     )
     failing = asyncio.run(gw._readiness_failures())
     assert "channel:telegram" in failing
+
+
+def test_failed_channel_degraded_while_another_serves():
+    """Issue #8521: one FAILED channel must not 503 a serving gateway."""
+    gw = _make_gateway()
+    gw._is_running = True
+    gw._draining = False
+    gw._channel_supervisor._channels["telegram"] = ChannelStatus(
+        state=ChannelState.RUNNING
+    )
+    gw._channel_supervisor._channels["discord"] = ChannelStatus(
+        state=ChannelState.FAILED
+    )
+    gw._channel_bots["telegram"] = _FakeBot(is_running=True)
+    failing, degraded = asyncio.run(gw._readiness_state())
+    assert failing == []
+    assert degraded == ["channel:discord"]
+    assert asyncio.run(gw._readiness_failures()) == []
+
+
+def test_all_channels_failed_is_hard_failure():
+    """No serving channel left -> hard failure, not degraded."""
+    gw = _make_gateway()
+    gw._is_running = True
+    gw._draining = False
+    gw._channel_supervisor._channels["telegram"] = ChannelStatus(
+        state=ChannelState.FAILED
+    )
+    gw._channel_supervisor._channels["discord"] = ChannelStatus(
+        state=ChannelState.PAUSED
+    )
+    failing, degraded = asyncio.run(gw._readiness_state())
+    assert "channel:telegram" in failing
+    assert "all-channels-down" in failing
+    assert degraded == []
+
+
+def test_credential_and_skipped_channels_are_degraded_not_failing():
+    """Credential-unavailable / skipped channels surface as degraded."""
+    gw = _make_gateway()
+    gw._is_running = True
+    gw._draining = False
+    gw._channel_supervisor._channels["telegram"] = ChannelStatus(
+        state=ChannelState.RUNNING
+    )
+    gw._channel_supervisor._channels["slack"] = ChannelStatus(
+        state=ChannelState.CREDENTIAL_UNAVAILABLE
+    )
+    gw._channel_bots["telegram"] = _FakeBot(is_running=True)
+    gw._degraded_channels["discord"] = "credential unavailable"
+    failing, degraded = asyncio.run(gw._readiness_state())
+    assert failing == []
+    assert degraded == ["channel:discord", "channel:slack"]
+
+
+def test_supervisor_error_fails_closed():
+    """Uninspectable supervision stays a hard failure."""
+    gw = _make_gateway()
+    gw._is_running = True
+    gw._draining = False
+
+    def _boom():
+        raise RuntimeError("supervisor down")
+
+    gw._channel_supervisor.get_all_status = _boom
+    failing, degraded = asyncio.run(gw._readiness_state())
+    assert failing == ["channel:supervisor-error"]
+    assert degraded == []
 
 
 def test_paused_channel_does_not_block_readiness():
@@ -274,14 +350,154 @@ def test_health_includes_channel_reason_and_last_inbound():
     assert "last_activity" in ch
 
 
+
+def test_running_supervision_without_transport_is_not_serving():
+    """RUNNING is set before transport start and kept through backoff.
+
+    A channel whose bot never came up must not mask another channel's
+    hard failure: readiness stays 503-tier.
+    """
+    gw = _make_gateway()
+    gw._is_running = True
+    gw._draining = False
+    gw._channel_supervisor._channels["telegram"] = ChannelStatus(
+        state=ChannelState.RUNNING
+    )
+    gw._channel_supervisor._channels["discord"] = ChannelStatus(
+        state=ChannelState.FAILED
+    )
+    gw._channel_bots["telegram"] = _FakeBot(is_running=False)
+    failing, degraded = asyncio.run(gw._readiness_state())
+    assert "channel:discord" in failing
+    assert "all-channels-down" in failing
+    assert degraded == []
+
+
+def test_prune_degraded_channels_drops_removed_only():
+    """Reload removing a skipped channel clears its degraded marker."""
+    gw = _make_gateway()
+    gw._degraded_channels["discord"] = "credential unavailable"
+    gw._degraded_channels["slack"] = "credential unavailable"
+    gw._prune_degraded_channels({"slack": {}})
+    assert gw._degraded_channels == {"slack": "credential unavailable"}
+
+
+def test_redact_readiness_hides_channel_names():
+    """Unauthenticated /ready keeps the verdict, not channel names."""
+    failing, degraded = WebSocketGateway._redact_readiness(
+        ["channel:discord", "all-channels-down"],
+        ["channel:slack", "channel:discord"],
+    )
+    assert failing == ["channel", "all-channels-down"]
+    assert degraded == ["channel"]
+
+
+def test_single_running_channel_without_transport_is_not_ready():
+    """Only channel RUNNING but transport down -> 503 tier, not ready.
+
+    Supervision marks RUNNING before the transport starts and keeps it
+    through recoverable-error backoff; with nothing serving, /ready
+    must not report 200 just because no channel is FAILED yet.
+    """
+    gw = _make_gateway()
+    gw._is_running = True
+    gw._draining = False
+    gw._channel_supervisor._channels["telegram"] = ChannelStatus(
+        state=ChannelState.RUNNING
+    )
+    gw._channel_bots["telegram"] = _FakeBot(is_running=False)
+    failing, degraded = asyncio.run(gw._readiness_state())
+    assert failing == ["channel:telegram", "all-channels-down"]
+    assert degraded == []
+
+
+def test_not_serving_channel_degraded_while_another_serves():
+    """A backoff channel stays visible as degraded, gateway keeps 200."""
+    gw = _make_gateway()
+    gw._is_running = True
+    gw._draining = False
+    gw._channel_supervisor._channels["telegram"] = ChannelStatus(
+        state=ChannelState.RUNNING
+    )
+    gw._channel_supervisor._channels["discord"] = ChannelStatus(
+        state=ChannelState.RUNNING
+    )
+    gw._channel_bots["telegram"] = _FakeBot(is_running=True)
+    gw._channel_bots["discord"] = _FakeBot(is_running=False)
+    failing, degraded = asyncio.run(gw._readiness_state())
+    assert failing == []
+    assert degraded == ["channel:discord"]
+
+
+def test_backoff_channel_stays_degraded_without_serving_channel():
+    """A channel waiting out a scheduled retry can recover on its own:
+    degraded, never a hard failure by itself (main's #8535 contract)."""
+    import time
+
+    gw = _make_gateway()
+    gw._is_running = True
+    gw._draining = False
+    gw._channel_supervisor._channels["telegram"] = ChannelStatus(
+        state=ChannelState.RUNNING, next_retry_at=time.time() + 60
+    )
+    gw._channel_bots["telegram"] = _FakeBot(is_running=False)
+    failing, degraded = asyncio.run(gw._readiness_state())
+    assert failing == []
+    assert degraded == ["channel:telegram"]
+
+
+def test_retry_attempt_in_progress_stays_degraded():
+    """next_retry_at is when the attempt starts, not when it finishes:
+    while the only channel reconnects, /ready must not flap to 503."""
+    import time
+
+    gw = _make_gateway()
+    gw._is_running = True
+    gw._draining = False
+    gw._channel_supervisor._channels["telegram"] = ChannelStatus(
+        state=ChannelState.RUNNING, next_retry_at=time.time() - 5
+    )
+    gw._channel_bots["telegram"] = _FakeBot(is_running=False)
+    failing, degraded = asyncio.run(gw._readiness_state())
+    assert failing == []
+    assert degraded == ["channel:telegram"]
+
+
+def test_stuck_retry_attempt_is_not_ready():
+    """A retry attempt still not serving long past its start is down."""
+    import time
+
+    gw = _make_gateway()
+    gw._is_running = True
+    gw._draining = False
+    gw._channel_supervisor._channels["telegram"] = ChannelStatus(
+        state=ChannelState.RUNNING, next_retry_at=time.time() - 120
+    )
+    gw._channel_bots["telegram"] = _FakeBot(is_running=False)
+    failing, degraded = asyncio.run(gw._readiness_state())
+    assert failing == ["channel:telegram", "all-channels-down"]
+    assert degraded == []
+
+
+def test_first_connect_within_grace_stays_degraded():
+    """Initial connect right after gateway start is not a hard failure."""
+    import time
+
+    gw = _make_gateway()
+    gw._is_running = True
+    gw._draining = False
+    gw._started_at = time.time()
+    gw._channel_supervisor._channels["telegram"] = ChannelStatus(
+        state=ChannelState.RUNNING
+    )
+    gw._channel_bots["telegram"] = _FakeBot(is_running=False)
+    failing, degraded = asyncio.run(gw._readiness_state())
+    assert failing == []
+    assert degraded == ["channel:telegram"]
+
+
 if __name__ == "__main__":
-    test_readiness_startup_pending_before_start()
-    test_readiness_ready_when_running()
-    test_readiness_draining_flag()
-    test_readiness_failed_channel()
-    test_paused_channel_does_not_block_readiness()
-    test_event_loop_responsive_true()
-    test_unhealthy_channels_lists_failed_only()
-    test_draining_does_not_report_startup_pending()
-    test_draining_reset_clears_ready_after_restart()
-    print("All readiness/liveness tests passed")
+    # Delegate to pytest so direct execution runs every test in this
+    # file -- fixtures and parametrized cases included -- instead of
+    # silently skipping (or crashing on) the ones needing arguments.
+    raise SystemExit(pytest.main([__file__, "-q"]))
