@@ -19,6 +19,9 @@ for _pkg in ("praisonai-agents", "praisonai-code", "praisonai-bot"):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
+# LiteLLM reads its bundled price list instead of fetching one, as in praisonai-agents.
+os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+
 
 @pytest.fixture(autouse=True)
 def _keep_registered_secrets_per_test():
