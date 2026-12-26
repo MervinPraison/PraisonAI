@@ -523,8 +523,10 @@ class TestAgentFile:
         with patch("praisonaiagents.Agent") as agent_class:
             path = self._write(tmp_path, {"model": "${BOT_MODEL}", "instructions": "Say ${UNSET_WORD}"})
             self._handler()._load_agent(path, BotCapabilities())
-        kwargs = agent_class.call_args.kwargs
+            self._handler()._load_agent(None, BotCapabilities(), {"model": "auto"})
+        kwargs = agent_class.call_args_list[0].kwargs
         assert (kwargs["llm"], kwargs["instructions"]) == ("m3", "Say ${UNSET_WORD}")
+        assert "llm" not in agent_class.call_args.kwargs  # the core picks the default
 
     def test_the_first_agent_gets_its_tools_and_those_of_the_command_line(self, tmp_path):
         from praisonai_bot.cli.features.bots_cli import BotCapabilities
@@ -574,6 +576,7 @@ class TestAgentFile:
         ("agents: {helper: }", "no agent settings"),
         ("agents: [", "Could not read"),
         ("agents: []", "no agent settings"),
+        ("roles: {writer: {goal: write}}", "no agent settings that a bot uses"),
         ("tools: search_web", "must be a list"),
         ("tools: {}", "must be a list"),
         ("tools: [1]", "must be a list"),

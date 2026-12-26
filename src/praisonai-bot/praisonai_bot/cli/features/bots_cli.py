@@ -1226,11 +1226,15 @@ class BotHandler:
         ignored = [k for k in agent if k not in _AGENT_FILE_KEYS] + [k for k in config if nested and k != "agents"]
         if ignored:
             logger.warning("Settings in %s that a bot does not use: %s", file_path, ", ".join(map(str, ignored)))
-        return _fill_env({k: v for k, v in agent.items() if k in _AGENT_FILE_KEYS})
+        settings = {k: v for k, v in agent.items() if k in _AGENT_FILE_KEYS}
+        if not settings:
+            _fail(f"Error: Agent file {file_path} has no agent settings that a bot uses: {', '.join(_AGENT_FILE_KEYS)}")
+        return _fill_env(settings)
 
     def _agent_from(self, config: Dict[str, Any], tools: List, agent_kwargs: Dict[str, Any]):
         """Build the agent that ``config`` describes. Command line options in ``agent_kwargs`` win."""
         from praisonaiagents import Agent
+        from ..._code_bridge import code_available
         from ...bots._config_schema import AgentConfigSchema, resolve_model_by_provider
 
         yaml_tools = [] if config.get("tools") is None else config["tools"]
@@ -1247,8 +1251,10 @@ class BotHandler:
             agent_kwargs.setdefault("knowledge", knowledge)
         llm = config.get("model") or config.get("llm")
         if llm:
-            auto = str(llm).strip().lower() == "auto"
-            agent_kwargs.setdefault("llm", resolve_model_by_provider() if auto else llm)
+            if str(llm).strip().lower() == "auto":  # without praisonai-code, Agent picks the default
+                llm = resolve_model_by_provider() if code_available() else None
+            if llm:
+                agent_kwargs.setdefault("llm", llm)
         limits = {k: config[k] for k in _LIMIT_KEYS if config.get(k) is not None}
         if limits:
             from praisonaiagents import ExecutionConfig

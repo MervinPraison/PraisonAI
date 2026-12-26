@@ -680,11 +680,11 @@ def dlq_replay(
     import asyncio
     from praisonai_bot.bots import InboundDLQ, BotSessionManager
     from praisonai_bot.bots._config_compose import load_composed_yaml
-    from praisonai_bot.cli.features.bots_cli import BotHandler
+    from praisonai_bot.cli.features.bots_cli import BotHandler, _fill_env
 
     cfg = load_composed_yaml(config) or {}
 
-    agent_config_dict = cfg.get("agent") if isinstance(cfg.get("agent"), dict) else None
+    agent_config_dict = _fill_env(cfg["agent"]) if isinstance(cfg.get("agent"), dict) else None
     agent = BotHandler()._load_agent(config, agent_config_dict=agent_config_dict)
     platform = cfg.get("platform", "")
 
