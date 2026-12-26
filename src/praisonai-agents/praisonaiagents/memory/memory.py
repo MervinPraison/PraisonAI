@@ -41,6 +41,17 @@ _ATLAS_MAX_VECTOR_CANDIDATES = 10_000
 
 
 
+def _mongo_vector_documents(collection, pipeline):
+    """Fall back to text when MongoDB rejects the vector query."""
+    from pymongo.errors import OperationFailure
+
+    try:
+        return list(collection.aggregate(pipeline))
+    except OperationFailure as exc:
+        logger.warning("MongoDB vector search failed (%s); falling back to text search", type(exc).__name__)
+        return []
+
+
 class Memory(MemoryCoreMixin):
     """
     A single-file memory manager covering:
@@ -969,7 +980,7 @@ class Memory(MemoryCoreMixin):
                             }
                         ]
                         
-                        for doc in self.mongo_short_term.aggregate(pipeline):
+                        for doc in _mongo_vector_documents(self.mongo_short_term, pipeline):
                             results.append({
                                 "id": str(doc["_id"]),
                                 "text": doc["content"],
@@ -1328,7 +1339,7 @@ class Memory(MemoryCoreMixin):
                             }
                         ]
                         
-                        for doc in self.mongo_long_term.aggregate(pipeline):
+                        for doc in _mongo_vector_documents(self.mongo_long_term, pipeline):
                             text = doc["content"]
                             # Add memory record citation
                             if "(Memory record:" not in text:

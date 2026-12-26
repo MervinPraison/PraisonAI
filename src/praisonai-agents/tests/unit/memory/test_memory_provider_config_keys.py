@@ -89,3 +89,32 @@ def test_mem0_recall_accepts_list_and_results_envelope(servers, method, wrapped)
     local_client.search.return_value = {"results": [row], "relations": []} if wrapped else [row]
 
     assert getattr(memory, method)("tea", min_quality=0.5, relevance_cutoff=0.5) == [row]
+
+
+@pytest.mark.parametrize("tier", ["short", "long"])
+def test_mongodb_vector_failure_keeps_text_search(servers, monkeypatch, tier):
+    class OperationFailure(Exception):
+        pass
+
+    errors = types.ModuleType("pymongo.errors")
+    errors.OperationFailure = OperationFailure
+    monkeypatch.setitem(sys.modules, "pymongo.errors", errors)
+    agent = Agent(
+        name="t", instructions="x",
+        memory=MemoryConfig(backend="mongodb", config={"use_vector_search": True}),
+    )
+    memory = agent._memory_instance
+    assert memory.provider == "mongodb" and memory.use_vector_search
+    collection = getattr(memory, f"mongo_{tier}_term")
+    collection.aggregate.side_effect = OperationFailure("Vector index is unavailable")
+    collection.find.return_value.limit.return_value = [
+        {"_id": "coffee", "content": "coffee", "metadata": {"quality": 0.8}},
+    ]
+    monkeypatch.setattr(memory, "_get_embedding", lambda _: [0.25, 0.75])
+    monkeypatch.setattr(memory.memory_adapter, "_get_embedding", lambda _: [0.25, 0.75])
+
+    found = getattr(memory, f"search_{tier}_term")("coffee", min_quality=0.7)
+
+    assert [row["id"] for row in found] == ["coffee"]
+    collection.aggregate.assert_called_once()
+    collection.find.assert_called_once_with({"$text": {"$search": "coffee"}, "metadata.quality": {"$gte": 0.7}})
