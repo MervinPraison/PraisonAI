@@ -2121,11 +2121,12 @@ Your Role: {self.role}
         # ``deny`` rules then both hide tools from the advertised schema and
         # block them at call time (native + MCP, uniformly). Failures here are
         # non-fatal — the frozenset tier and call-time gate remain in effect —
-        # except with rules of the user: no agent is built without those.
-        # Rules the user gave the whole process (``set_user_permissions``) apply
-        # to every agent, so they attach a manager even without a block.
-        from ..permissions.user_rules import get_user_permissions
-        if self._approval_permissions or get_user_permissions():
+        # except with rules of the user or operator: no agent is built without those.
+        # Rules the user gave the whole process (``set_user_permissions``) and an
+        # operator policy apply to every agent, so they attach a manager even without a block.
+        from ..permissions.user_rules import get_operator_rules, get_user_permissions
+        _operator_rules = get_operator_rules()  # an unusable policy stops the build here
+        if self._approval_permissions or _operator_rules or get_user_permissions():
             try:
                 from ..permissions.manager import PermissionManager, PermissionRule, working_folder
                 if isinstance(self._approval_permissions, PermissionManager):
@@ -2144,9 +2145,9 @@ Your Role: {self.role}
                                 _mgr.add_rule(_rule, persist=False)  # for this agent only
                 self._permission_manager = _mgr
             except Exception as _e:
-                if get_user_permissions():
+                if _operator_rules or get_user_permissions():
                     raise ValueError(
-                        f"The permission rules of the user could not be applied to agent {self.name!r}: {_e}"
+                        f"The permission rules of the user or operator could not be applied to agent {self.name!r}: {_e}"
                     ) from _e
                 logging.getLogger(__name__).warning(
                     "Could not initialize PermissionManager from permissions config: %s", _e
@@ -2520,8 +2521,8 @@ Your Role: {self.role}
             elif k == "_tool_executor":
                 # Thread pools can't be copied; the clone lazily builds its own.
                 continue
-            elif k in ("_turn_lock", "_turn_loop_locks", "_skill_init_lock"):
-                # Per-agent lazy locks. The clone builds its own if needed.
+            elif k in ("_turn_lock", "_turn_loop_locks", "_skill_init_lock", "_external_events"):
+                # Per-agent lazy locks and turn records. The clone builds its own if needed.
                 continue
             elif k == "_Agent__hook_runner":
                 # Holds locks; rebuilt lazily on first use.

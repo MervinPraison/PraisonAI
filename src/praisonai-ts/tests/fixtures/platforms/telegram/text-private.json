@@ -1,0 +1,39 @@
+{
+  "$source": [
+    "https://core.telegram.org/bots/webhooks#testing-your-bot-with-updates",
+    "https://core.telegram.org/bots/api#message"
+  ],
+  "update_id": 10000,
+  "message": {
+    "message_id": 1365,
+    "from": {
+      "id": 1111111,
+      "is_bot": false,
+      "first_name": "Ann",
+      "last_name": "Example",
+      "username": "ann_example",
+      "language_code": "en"
+    },
+    "chat": {
+      "id": 1111111,
+      "first_name": "Ann",
+      "last_name": "Example",
+      "username": "ann_example",
+      "type": "private"
+    },
+    "date": 1766701365,
+    "text": "Bold and italics",
+    "entities": [
+      {
+        "offset": 0,
+        "length": 4,
+        "type": "bold"
+      },
+      {
+        "offset": 9,
+        "length": 7,
+        "type": "italic"
+      }
+    ]
+  }
+}

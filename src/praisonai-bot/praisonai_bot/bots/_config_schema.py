@@ -636,6 +636,10 @@ class ChannelConfigSchema(BaseModel):
     # channel (default) | gateway | http | webhook
     approval_mode: Optional[str] = None
     approval_webhook_url: Optional[str] = None
+    approval_notify_url: Optional[str] = Field(
+        default=None,
+        description='URL that gets a JSON POST when an approval waits in the gateway queue, such as a phone push relay.',
+    )
     approval_http_host: Optional[str] = None
     approval_http_port: Optional[int] = None
     
@@ -1028,8 +1032,9 @@ class GatewayServerSchema(BaseModel):
     # Per-user inbound request budget (#6215). 0 = unlimited (default).
     per_user_per_minute: Optional[int] = Field(None, ge=0)
     # Shared admission state (#7061): ``{store: {backend: sqlite, path: ...}}``
+    # or ``{store: {backend: redis, url: ...}}``
     admission: Optional[Dict[str, Any]] = Field(
-        None, description="Share per_user_per_minute across workers on one host using a local SQLite file. Store errors temporarily reject new turns.",
+        None, description="Share per_user_per_minute across workers on one host using a local SQLite file, or across replicas on different hosts using Redis. Store errors temporarily reject new turns.",
     )
     preauth_max_connections_per_ip: Optional[int] = Field(None, ge=0)
     max_unauthorized_frames: Optional[int] = Field(None, ge=0)
@@ -1077,6 +1082,8 @@ class GatewayServerSchema(BaseModel):
     # Outbound lifecycle sinks (#6140): shell commands run on core hook events
     # (event JSON on stdin) — the config-only counterpart to inbound ``hooks``.
     hooks_outbound: Optional[List["OutboundHookSchema"]] = None
+    # Installed program that gives the gateway a public address (#8519)
+    tunnel: Optional[Literal["cloudflared", "ngrok"]] = None
 
     @field_validator("overflow_policy")
     @classmethod

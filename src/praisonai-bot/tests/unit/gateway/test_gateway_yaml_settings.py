@@ -46,6 +46,7 @@ def _start(monkeypatch, tmp_path, **gateway):
     {"hooks_idempotency": {"store_backend": "memory"}},
     {"max_concurrent_runs_per_scope": 4},
     {"revoke_on_secret_rotation": False},
+    {"tunnel": "cloudflared"},
 ])
 def test_blocks_the_runtime_reads_are_accepted(block):
     assert WebSocketGateway.load_gateway_config(_cfg(**block))["gateway"] == block

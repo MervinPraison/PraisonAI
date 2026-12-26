@@ -55,6 +55,8 @@ export interface AgentOptions {
   /**
    * What the agent can call: a list of plain functions, `tool({ ... })`, AI SDK tools, `MCP` connections or OpenAI tool
    * definitions; or a named set of tool objects, `{ weather: tool({ ... }) }`. Default: none. Anything else throws.
+   * The model learns the inputs of a plain function from its parameter names. Minified code loses them, and so does
+   * React Native: use `tool({ name, description, parameters, execute })` there.
    */
   tools?: AgentTools;
   /** How much the model thinks before it answers. `'off'` is as little as it allows. Default: the model's own. A model that cannot reason ignores it. */
@@ -93,7 +95,8 @@ export interface AgentOptions {
   auth?: string;
   /**
    * Try again after rate limits, server errors and lost connections, with growing pauses: `true` (3 times, starting at
-   * 5 seconds) or settings. Default: the model client tries three times, quickly.
+   * 5 seconds) or settings. An answer that broke off is asked for again unless a part of it was shown.
+   * Default: the model client tries three times, quickly.
    */
   retry?: boolean | AgentRetryConfig;
 
@@ -420,6 +423,9 @@ export interface AgentRetryConfig {
   maxDelay?: number;
   /** Random part of each pause, from 0 to 1. Default: 0.5. */
   jitterRatio?: number;
-  /** Whether to try again after this error. Default: 408, 409, 429, 5xx and lost connections, unless the account is out of credit. */
+  /**
+   * Whether to try again after this error. Default: 408, 409, 429, 5xx, lost connections and
+   * answers that broke off, unless the account is out of credit. An answer that was shown in part is never asked for again.
+   */
   shouldRetry?: (error: unknown) => boolean;
 }

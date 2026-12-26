@@ -194,6 +194,52 @@ describe('BasePlatformAdapter retry (Python _send_with_retry)', () => {
     expect(adapter.sleeps).toEqual([0.5, 1.0]);
   });
 
+  it('sends no more once its stop signal has fired', async () => {
+    const stop = new AbortController();
+    class Stoppable extends ScriptedAdapter {
+      protected get stopSignal() {
+        return stop.signal;
+      }
+      protected async sleep(seconds: number): Promise<void> {
+        await super.sleep(seconds);
+        stop.abort();
+      }
+    }
+    const adapter = new Stoppable([httpError(503), httpError(503)]);
+    const result = await adapter.deliver('chat', 'hello');
+    expect(result.ok).toBe(false);
+    expect(adapter.sends).toHaveLength(1);
+    expect(adapter.sleeps).toEqual([0.5]);
+    // Stopped already: it does not wait either.
+    await adapter.deliver('chat', 'again');
+    expect(adapter.sends).toHaveLength(2);
+    expect(adapter.sleeps).toEqual([0.5]);
+  });
+
+  it('lets an adapter hand its wait on to the built-in one, typed as Promise<void>', async () => {
+    class Longer extends BasePlatformAdapter {
+      tries = 0;
+      async connect(): Promise<boolean> {
+        return true;
+      }
+      async disconnect(): Promise<void> {}
+      async getChatInfo(): Promise<Record<string, unknown>> {
+        return {};
+      }
+      async send(chatId: ChatId): Promise<SendResult> {
+        if (this.tries++ === 0) throw httpError(503);
+        return new SendResult({ ok: true, chatId });
+      }
+      // The type check of the tests fails here when `sleep` resolves with anything else.
+      protected sleep(seconds: number): Promise<void> {
+        return super.sleep(seconds / 100);
+      }
+    }
+    const adapter = new Longer();
+    expect((await adapter.deliver('chat', 'hello')).ok).toBe(true);
+    expect(adapter.tries).toBe(2);
+  });
+
   it('short-circuits a permanent failure after one attempt and reports the kind', async () => {
     const adapter = new ScriptedAdapter([httpError(403, 'Forbidden: bot was kicked')]);
     const result = await adapter.deliver('chat', 'hello');
