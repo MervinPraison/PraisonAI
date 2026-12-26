@@ -18,70 +18,70 @@ This report compares **Python SDK feature categories** against **Python document
 | Category | Features | Docs | Lines |
 |----------|----------|------|-------|
 | ✅ AGUI | 1 | 2 | 705 |
-| ✅ Agent | 22 | 65 | 20424 |
+| ✅ Agent | 22 | 65 | 20440 |
 | ✅ Agent-to-Agent (A2A) | 1 | 7 | 3459 |
 | ✅ Agent-to-User (A2U) | 1 | 3 | 714 |
-| ✅ Approval | 1 | 10 | 5104 |
+| ✅ Approval | 1 | 10 | 5130 |
 | ✅ Audio | 2 | 12 | 1051 |
 | ✅ Auto Generation | 5 | 12 | 4131 |
-| ✅ Autonomy | 3 | 7 | 3158 |
-| ✅ Bots | 7 | 42 | 17569 |
+| ✅ Autonomy | 3 | 7 | 3172 |
+| ✅ Bots | 7 | 42 | 17565 |
 | ✅ Budget | 1 | 1 | 287 |
-| ✅ CLI | 5 | 128 | 39530 |
+| ✅ CLI | 5 | 128 | 39368 |
 | ✅ Chunking | 2 | 1 | 295 |
 | ✅ Citations | 2 | 1 | 202 |
 | ✅ Code Execution | 2 | 14 | 4710 |
 | ✅ Conditions | 1 | 3 | 1444 |
-| ✅ Configuration | 3 | 8 | 3279 |
+| ✅ Configuration | 3 | 8 | 3275 |
 | ✅ Context Management | 16 | 37 | 13839 |
 | ✅ Deep Research | 8 | 2 | 582 |
 | ✅ Display | 6 | 3 | 867 |
 | ✅ Embeddings | 6 | 23 | 2082 |
-| ✅ Evaluation | 1 | 9 | 3824 |
+| ✅ Evaluation | 1 | 9 | 3755 |
 | ✅ Events | 1 | 2 | 795 |
 | ✅ Execution | 3 | 5 | 1898 |
 | ✅ Failover | 2 | 1 | 621 |
-| ✅ Files | 2 | 7 | 2739 |
+| ✅ Files | 2 | 7 | 2741 |
 | ✅ Flow | 1 | 3 | 815 |
-| ✅ Gateway | 7 | 113 | 42768 |
+| ✅ Gateway | 7 | 113 | 42906 |
 | ✅ Guardrails | 5 | 5 | 2783 |
 | ✅ Handoffs | 11 | 6 | 2724 |
 | ✅ Hooks | 2 | 9 | 5707 |
 | ✅ Image | 1 | 12 | 1880 |
 | ✅ Knowledge | 4 | 17 | 5575 |
-| ✅ LLM | 3 | 19 | 7371 |
+| ✅ LLM | 3 | 19 | 7398 |
 | ✅ Loops | 4 | 5 | 1650 |
-| ✅ MCP | 1 | 71 | 18669 |
-| ✅ Memory | 6 | 17 | 6486 |
+| ✅ MCP | 1 | 71 | 18664 |
+| ✅ Memory | 6 | 17 | 6491 |
 | ✅ OCR | 2 | 1 | 239 |
 | ✅ Observability | 2 | 24 | 2978 |
 | ✅ Optimizer | 1 | 2 | 818 |
 | ✅ Output | 3 | 6 | 1589 |
 | ✅ Parallel Execution | 3 | 2 | 546 |
-| ✅ Planning | 6 | 7 | 2046 |
+| ✅ Planning | 6 | 7 | 2034 |
 | ✅ Plugins | 8 | 8 | 5193 |
 | ✅ Prompts | 2 | 9 | 2166 |
-| ✅ Providers | 1 | 52 | 8959 |
+| ✅ Providers | 1 | 52 | 9029 |
 | ✅ Query | 1 | 2 | 736 |
 | ✅ RAG | 5 | 14 | 2823 |
-| ✅ Realtime | 2 | 5 | 707 |
+| ✅ Realtime | 2 | 5 | 696 |
 | ✅ Reflection | 3 | 3 | 753 |
 | ✅ Retrieval | 2 | 4 | 1051 |
 | ✅ Routing | 1 | 2 | 430 |
-| ✅ Sandbox | 5 | 7 | 3781 |
-| ✅ Security | 1 | 3 | 3429 |
-| ✅ Sessions | 4 | 20 | 8710 |
-| ✅ Skills | 6 | 15 | 5999 |
+| ✅ Sandbox | 5 | 7 | 3772 |
+| ✅ Security | 1 | 3 | 3432 |
+| ✅ Sessions | 4 | 20 | 8697 |
+| ✅ Skills | 6 | 15 | 5949 |
 | ✅ Tasks | 2 | 10 | 3488 |
-| ✅ Telemetry | 1 | 2 | 681 |
-| ✅ Templates | 1 | 8 | 1810 |
-| ✅ Tools | 13 | 137 | 44172 |
+| ✅ Telemetry | 1 | 2 | 644 |
+| ✅ Templates | 1 | 8 | 1811 |
+| ✅ Tools | 13 | 137 | 44174 |
 | ✅ Tracing | 3 | 2 | 139 |
 | ✅ Vector Store | 1 | 12 | 1243 |
 | ✅ Video | 2 | 13 | 1967 |
 | ✅ Vision | 2 | 1 | 335 |
 | ✅ Web | 3 | 10 | 2910 |
-| ✅ Workflows | 5 | 22 | 10314 |
+| ✅ Workflows | 5 | 22 | 10334 |
 
 ## Documentation Without Features
 

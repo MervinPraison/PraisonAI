@@ -3025,7 +3025,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:3115",
+        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:3150",
         "resolved_class": "AgentTeam"
       },
       "ts_only": [
@@ -3979,7 +3979,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/handoff.py:613",
+        "location": "src/praisonai-agents/praisonaiagents/agent/handoff.py:636",
         "resolved_class": "Handoff"
       },
       "ts_only": [
@@ -7635,7 +7635,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/tools/decorator.py:267"
+        "location": "src/praisonai-agents/praisonaiagents/tools/decorator.py:274"
       },
       "ts_only": [
         {
