@@ -8,12 +8,15 @@ module).
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 from praisonai_bot.bots._config_compose import load_composed_yaml
 from praisonai_bot.gateway.port_utils import local_endpoint
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -156,14 +159,16 @@ async def probe_channels_from_config(
     return await probe_channels(channels, timeout=timeout)
 
 
-def _gateway_channels(config_path: str, channels: dict) -> dict:
-    """The channel blocks as the gateway reads them: variables, groups and defaults filled in."""
+def _as_the_gateway_reads(config_path: str, cfg: dict) -> dict:
+    """The file with variables, groups and defaults filled in."""
     from praisonai_bot.gateway.server import WebSocketGateway
 
     try:
-        return {**channels, **WebSocketGateway.load_gateway_config(config_path)["channels"]}
-    except ValueError:  # not a complete gateway file, such as one without agents
-        return channels
+        loaded = WebSocketGateway.load_gateway_config(config_path)
+        return {**cfg, **loaded, "channels": {**cfg["channels"], **loaded["channels"]}}
+    except ValueError as e:  # not a complete gateway file, such as one without agents
+        logger.warning("Checked the channels as they are written: %s", e)
+        return cfg
 
 
 def run_shell_readiness_check(config_path: str) -> ShellReadinessResult:
@@ -190,7 +195,8 @@ def run_shell_readiness_check(config_path: str) -> ShellReadinessResult:
         )
 
     issues: List[str] = []
-    channels = _gateway_channels(config_path, channels)
+    read = _as_the_gateway_reads(config_path, cfg)
+    channels, host = read["channels"], (read.get("gateway") or {}).get("host")
 
     for channel_name in shell_channels:
         ch_cfg = dict(channels[channel_name] or {})
@@ -210,7 +216,8 @@ def run_shell_readiness_check(config_path: str) -> ShellReadinessResult:
             instructions=acfg.get("instructions", ""),
         )
         agent = apply_bot_smart_defaults(agent, bot_config)
-        agent = enable_shell_tools(agent, bot_config, ch_cfg, channel_type=platform)
+        agent = enable_shell_tools(
+            agent, bot_config, ch_cfg, channel_type=platform, gateway_bind_host=host)
 
         tool_names = {
             getattr(t, "name", None) or getattr(t, "__name__", "")
@@ -313,7 +320,7 @@ async def run_turn_test(
     if ch_cfg.get("allow_shell"):
         # The gateway's view of the channel, except that a default group policy does
         # not make this test turn wait for an approval.
-        loaded = {**_gateway_channels(config_path, channels)[channel_name],
+        loaded = {**_as_the_gateway_reads(config_path, cfg)["channels"][channel_name],
                   "group_policy": ch_cfg.get("group_policy")}
         agent = enable_shell_tools(
             agent, BotConfig(**channel_access_kwargs(loaded)), loaded, channel_type=platform)

@@ -120,13 +120,16 @@ def test_a_blocked_user_does_not_answer(channel):
     ("slack", "C0ABC", False), ("slack", "D0ABC", False), ("slack", "#ops", False),
     ("discord", "42", False),
 ])
-def test_the_person_whose_own_chat_is_asked_may_answer(channel, chat, own, from_env, monkeypatch):
+def test_the_person_whose_own_chat_is_asked_may_answer(channel, chat, own, from_env, monkeypatch, caplog):
     if from_env:
         monkeypatch.setenv(CHAT_ENV[channel], chat)
     cfg = {"approval_channel": None if from_env else chat}
     assert _approvers(_wire(channel, {**cfg, "allowed_users": ["3"]})) == ({chat} if own else {"3"})
-    assert _approvers(_wire(channel, {**cfg, "admin_users": ["2"]})) == {"2"}
+    assert _approvers(_wire(channel, {**cfg, "admin_users": ["2"]})) == ({chat} if own else {"2"})
     assert isinstance(_wire(channel, cfg), CallbackBackend) is not own
+    assert "own chat" not in caplog.text
+    assert _approvers(_wire(channel, {**cfg, "approval_users": ["9"]})) == {"9"}
+    assert ("own chat" in caplog.text) is own  # that person sees the question, but may not answer
 
 
 @pytest.mark.parametrize("channel", CHANNELS)
@@ -164,7 +167,7 @@ def test_the_log_names_the_setting_that_decides(channel, caplog):
     with caplog.at_level(logging.INFO):
         _wire(channel, {"admin_users": ["2"], "allowed_users": ["3"]})
         assert f"Approvals on the {channel} channel are answered by: admin_users" in caplog.text
-        _wire(channel, {"approval_users": "@maria"})
+        assert isinstance(_wire(channel, {**ACCESS, "approval_users": "@maria"}), CallbackBackend)
     assert "cannot match anyone: @maria" in caplog.text
 
 

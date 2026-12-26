@@ -489,12 +489,13 @@ def _parse_shell_approvers(
 ) -> List[str]:
     """Who may answer an approval in *chat*: the first of these that names somebody.
 
-    ``approval_users``, the platform's ``*_APPROVERS`` variable, ``owner_user_id``,
-    ``admin_users``, the person whose own chat *chat* is, ``allowed_users``. Users on
-    the blocklist are left out. Empty when nobody is left; approvals are then refused.
+    ``approval_users``, the platform's ``*_APPROVERS`` variable, the person whose own
+    chat *chat* is, ``owner_user_id``, ``admin_users``, ``allowed_users``. Users on the
+    blocklist and entries that are no user id are left out. Empty when nobody is left;
+    approvals are then refused.
     """
     from ._channel_access import (
-        _names_nobody, _warn_unmatched, access_setting, bare_id, is_sender_blocked, split_ids,
+        _can_match, _names_nobody, _warn_unmatched, access_setting, bare_id, is_sender_blocked, split_ids,
     )
 
     if _names_nobody(ch_cfg.get("approval_users")):
@@ -508,12 +509,13 @@ def _parse_shell_approvers(
         return access_setting(config, key) or ch_cfg.get(key)
 
     env_key = _APPROVER_ENV[channel_type]
+    own = chat if re.fullmatch(_OWN_CHAT.get(channel_type, ""), chat) else None
     for key, value in (
         ("approval_users", ch_cfg.get("approval_users")),
         (env_key, os.environ.get(env_key)),
+        ("approval_channel", own),
         ("owner_user_id", setting("owner_user_id")),
         ("admin_users", setting("admin_users")),
-        ("approval_channel", chat if re.fullmatch(_OWN_CHAT.get(channel_type, ""), chat) else None),
         ("allowed_users", [*split_ids(setting("allowed_users")), *split_ids(ch_cfg.get("allowlist"))]),
     ):
         ids = [bare_id(i, channel_type) for i in split_ids(value)]
@@ -521,7 +523,11 @@ def _parse_shell_approvers(
         if ids:  # a blocked approver does not hand the decision to a wider list
             _warn_unmatched(channel_type, key, tuple(ids))
             logger.info("Approvals on the %s channel are answered by: %s.", channel_type, key)
-            return [i for i in ids if not is_sender_blocked(config, i, channel_type)]
+            if own and own not in ids:
+                logger.warning("Approvals on the %s channel are asked in the own chat of user %s, who may "
+                               "not answer them. Add that user to %s.", channel_type, own, key)
+            return [i for i in ids if _can_match(i, channel_type, key)
+                    and not is_sender_blocked(config, i, channel_type)]
     return []
 
 

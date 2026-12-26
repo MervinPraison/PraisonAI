@@ -49,6 +49,8 @@ def test_run_shell_readiness_wires_execute_command(tmp_path):
     ("    approval_users: ${OPS}\n", True),
     ("    approval_users: 7\n", True),
     ("    approval_users: ${UNSET_LIST}\n", False),
+    ("    approval_users: '@maria'\n", False),
+    ("    group_policy: ''\ngateway:\n  host: 0.0.0.0\n", False),
     ("    allowed_users: ${OPS}\n    blocklist: ${OPS}\n", False),
     ("    approval_mode: gateway\n", True),
 ])
