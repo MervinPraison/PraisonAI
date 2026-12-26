@@ -13,7 +13,7 @@
  * is loaded when its bot starts, so a program pays only for what it runs.
  */
 import type { SendResult } from './base';
-import type { BotAgent, BotStartOptions, ChatBot, ChatBotOptions, ChatCommandHandler, ChatMessageHandler } from './chat-bot';
+import type { BotAgent, BotStartOptions, BotStopOptions, ChatBot, ChatBotOptions, ChatCommandHandler, ChatMessageHandler } from './chat-bot';
 import type { DiscordBotOptions } from './discord';
 import type { WebhookHandler } from './http';
 import type { BotOSProtocol } from './protocols';
@@ -23,7 +23,7 @@ import type { WhatsAppBotOptions } from './whatsapp';
 import { requireToolApproval } from './tool-approval';
 import { setHidden } from '../utils/hidden';
 
-export type { BotAgent, BotStartOptions, ChatBotOptions, ChatCommandHandler, ChatMessageHandler, IncomingChatMessage } from './chat-bot';
+export type { BotAgent, BotStartOptions, BotStopOptions, ChatBotOptions, ChatCommandHandler, ChatMessageHandler, IncomingChatMessage } from './chat-bot';
 export type { DiscordBotOptions } from './discord';
 export type { WebhookContext, WebhookHandler } from './http';
 export type { SlackBotOptions } from './slack';
@@ -65,6 +65,8 @@ export class Bot<P extends string = string> {
   private declare loading: Promise<ChatBot> | undefined;
   private declare loaded: ChatBot | undefined;
   private declare readonly setup: Array<(bot: ChatBot) => void>;
+  /** How often `stop()` was called. */
+  private declare stops: number;
 
   constructor(platform: P, options: P extends keyof BotPlatforms ? BotPlatforms[P] : ChatBotOptions & Record<string, unknown> = {} as any) {
     this.platform = platform.toLowerCase() as P;
@@ -73,7 +75,7 @@ export class Bot<P extends string = string> {
     }
     const { agent, routes } = options as ChatBotOptions;
     requireToolApproval(options as ChatBotOptions, agent, routes?.dm, routes?.group);
-    setHidden(this, { options, loading: undefined, loaded: undefined, setup: [] });
+    setHidden(this, { options, loading: undefined, loaded: undefined, setup: [], stops: 0 });
   }
 
   /** The adapter of the platform, for calls that only this platform has. */
@@ -105,16 +107,22 @@ export class Bot<P extends string = string> {
 
   /** Go online. Resolves once the bot receives messages. */
   async start(options?: BotStartOptions): Promise<void> {
-    await (await this.adapter()).start(options);
+    const { stops } = this;
+    const bot = await this.adapter();
+    if (stops === this.stops) await bot.start(options); // Else it was stopped while its code was loaded.
   }
 
   /** Start, and wait until the bot is stopped or Ctrl+C is pressed. */
   async run(): Promise<void> {
-    await (await this.adapter()).run();
+    const { stops } = this;
+    const bot = await this.adapter();
+    if (stops === this.stops) await bot.run();
   }
 
-  async stop(): Promise<void> {
-    await this.loaded?.stop();
+  /** Go offline. Answers being written are cancelled, unless `answers` is `'finish'`. */
+  async stop(options?: BotStopOptions): Promise<void> {
+    this.stops++;
+    await this.loaded?.stop(options);
   }
 
   /** Whether an agent was given. */
@@ -122,11 +130,19 @@ export class Bot<P extends string = string> {
     return this.options.agent !== undefined;
   }
 
-  /** Give the bot its agent, or another one. */
-  setAgent(agent: BotAgent): this {
-    requireToolApproval(this.options, agent);
-    this.options = { ...this.options, agent };
-    return this.configure((bot) => bot.setAgent(this.options.agent!));
+  /** Give the bot its agent, or another one. `routes`, when given, replaces the agents for direct messages and groups. */
+  setAgent(agent: BotAgent, routes?: ChatBotOptions['routes']): this {
+    requireToolApproval(this.options, agent, ...Object.values(routes ?? {}));
+    this.options = { ...this.options, agent, ...(routes && { routes }) };
+    return this.configure((bot) => bot.setAgent(this.options.agent!, routes));
+  }
+
+  /**
+   * Let in only whom `other` lets in as well, until it is called without one.
+   * @internal For a bot whose successor cannot start.
+   */
+  limitTo(other?: Bot): void {
+    this.configure((bot) => bot.limitTo(other?.options));
   }
 
   /** Answer messages yourself, before the agent sees them. */

@@ -338,7 +338,7 @@ export class PraisonAIRuntime implements AgentRuntimeProtocol {
 
   private buildAgentConfig(options: Record<string, unknown>): Record<string, unknown> {
     const agent = (options.agentConfig ?? {}) as Record<string, any>;
-    const { model, reasoningEffort, stream } = agent; // not enumerable, so by name
+    const { model, reasoningEffort, stream, outputContinuation } = agent; // not enumerable, so by name
     const own = connectionOf(options);
     // The key of the agent, and a `fetch` that may sign in, are for its own address, also when that is the usual one.
     const elsewhere = own.baseURL && own.baseURL !== agent.baseURL;
@@ -353,7 +353,7 @@ export class PraisonAIRuntime implements AgentRuntimeProtocol {
       config.llm = { ...settings, ...(modelRef ? { model: modelRef } : {}), ...(maxTokens !== undefined && { maxTokens }) };
     }
     const more = {
-      model, apiKey: own.apiKey ?? apiKey, baseURL: own.baseURL ?? baseURL, fetch: options.fetch ?? fetch, reasoningEffort, stream,
+      model, apiKey: own.apiKey ?? apiKey, baseURL: own.baseURL ?? baseURL, fetch: options.fetch ?? fetch, reasoningEffort, stream, outputContinuation,
       // The system prompt of an agent says already whether it wants markdown.
       markdown: options.agentConfig ? false : undefined,
     };
@@ -391,6 +391,7 @@ export class PraisonAIRuntime implements AgentRuntimeProtocol {
         content: '',
         metadata: { runtime: this.runtimeId },
         error: err instanceof Error ? err.message : String(err),
+        cause: err,
       });
     }
   }

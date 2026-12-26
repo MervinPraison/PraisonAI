@@ -48,6 +48,11 @@ describe('limits of a YAML agent', () => {
     expect(await failure('    max_execution_time: 0.05\n    tasks:\n      t:\n        description: go\n', () => ({ hang: true }), roles)).toMatch(/time limit/);
   });
 
+  it.each([['false', 1], ['off', 1], ['2', 3], ['yes', 4]])('asks for the rest of a cut answer as output_continuation: %s says', async (setting, requests) => {
+    await run(`    execution:\n      output_continuation: ${setting}\n${steps}`, () => ({ text: 'a ', finish: 'length' }));
+    expect(server.requests).toHaveLength(requests);
+  });
+
   it('keeps to max_budget', async () => {
     expect(await failure(`    execution:\n      max_budget: 0.0001\n${steps}`, () => ({ text: 'ok' }))).toMatch(/budget/);
     expect(server.requests).toHaveLength(0);

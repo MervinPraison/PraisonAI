@@ -15,7 +15,7 @@
  */
 import { existsSync, readFileSync, realpathSync } from 'fs';
 import { homedir } from 'os';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { Agent, type SimpleAgentConfig } from '../agent/simple';
 import { loadTools } from '../agent/features/toolsets';
 import { Bot, listBotPlatforms } from '../bots';
@@ -35,6 +35,8 @@ export interface GatewayConfigOptions {
   /** Used in place of what the file says. */
   host?: string;
   port?: number;
+  /** Told of each file that is needed, before it is read: also of one that cannot be read, or is not there. */
+  onFile?: (path: string) => void;
 }
 
 export interface GatewayConfig {
@@ -45,6 +47,23 @@ export interface GatewayConfig {
   notes: string[];
   /** Those of the notes that keep a bot from running. */
   problems: string[];
+  /** What each part was made from, so that `gateway.reload()` sees which one changed. Hidden, because it holds the tokens. */
+  sources: GatewaySources;
+  /** The files that were read, the one with the `$include` first. For `watchGatewayConfig()`. */
+  files: string[];
+}
+
+/**
+ * The settings that have an effect, by the name of their part. Variables, secrets
+ * and access groups are filled in, so a new token in a secret file counts as a change.
+ */
+export interface GatewaySources {
+  agents: Record<string, Record<string, unknown>>;
+  channels: Record<string, Record<string, unknown>>;
+  hooks: Record<string, Record<string, unknown>>;
+  gateway: Record<string, unknown>;
+  /** Every secret that was read. None of them may stand in a message. */
+  secrets: string[];
 }
 
 type Fields = Record<string, any>;
@@ -56,6 +75,7 @@ const PYTHON_ONLY = ['agentmail', 'email', 'linear', 'local', 'signal', 'webhook
 const isMap = (value: unknown): value is Fields => value !== null && typeof value === 'object' && !Array.isArray(value);
 const isUnset = (value: unknown): boolean => value == null || value === '' || value === false
   || (typeof value === 'object' && Object.keys(value as object).length === 0);
+const pick = (from: Fields, fields: string[]): Fields => Object.fromEntries(fields.filter((field) => field in from).map((field) => [field, from[field]]));
 const camel = (name: string): string => name.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase());
 
 // ---- The file ---------------------------------------------------------------
@@ -68,13 +88,15 @@ function merge(base: Fields, over: Fields): Fields {
 }
 
 /** Python parity: `_config_compose.py`. Files under `$include` come first; the including file wins. */
-async function readFileWithIncludes(file: string, root: string, above: string[] = []): Promise<Fields> {
+async function readFileWithIncludes(file: string, root: string, onFile: (path: string) => void, above: string[] = []): Promise<Fields> {
   const { parseYamlDocument } = await import('../workflows/yaml-parser');
   let content: unknown;
   try {
     content = parseYamlDocument(readFileSync(file, 'utf8')) ?? {};
   } catch (error) {
-    throw new Error(`${file} cannot be read: ${(error as Error).message}`);
+    // The parser quotes the line it cannot read, and a token may stand there.
+    const reason = (error as Error).message.replace(/, got '[^]*'$/, '').replace(/(unexpected content) '[^]*'$/, '$1').replace(/ \('[^]*'\) are/, ' are');
+    throw new Error(`${file} cannot be read: ${reason}`);
   }
   if (!isMap(content)) throw new Error(`${file} must hold settings by name, such as 'agents:' and 'channels:'.`);
   const { $include: includes, ...own } = content;
@@ -85,12 +107,17 @@ async function readFileWithIncludes(file: string, root: string, above: string[] 
   let merged: Fields = {};
   for (const name of files as string[]) {
     const path = resolve(dirname(file), name);
-    if (!existsSync(path)) throw new Error(`$include '${name}' in ${file} was not found.`);
-    const real = realpathSync(path);
+    const there = existsSync(path);
+    const folder = dirname(path);
+    const real = there ? realpathSync(path) : existsSync(folder) ? join(realpathSync(folder), basename(path)) : path;
     const inside = relative(root, real);
-    if (inside === '..' || inside.startsWith(`..${sep}`) || isAbsolute(inside)) throw new Error(`$include '${name}' in ${file} is outside of ${root}.`);
+    const outside = inside === '..' || inside.startsWith(`..${sep}`) || isAbsolute(inside);
+    // Also of one that is missing: it may come. One that may not be read is not watched either.
+    if (!outside) onFile(path);
+    if (!there) throw new Error(`$include '${name}' in ${file} was not found.`);
+    if (outside) throw new Error(`$include '${name}' in ${file} is outside of ${root}.`);
     if ([...above, file].includes(real)) throw new Error(`$include goes in a circle: ${[...above, file, real].join(' -> ')}`);
-    merged = merge(merged, await readFileWithIncludes(real, root, [...above, file]));
+    merged = merge(merged, await readFileWithIncludes(real, root, onFile, [...above, file]));
   }
   return merge(merged, own);
 }
@@ -108,6 +135,7 @@ export function findGatewayConfig(): string | undefined {
 class Reader {
   readonly notes: string[] = [];
   readonly problems: string[] = [];
+  readonly secrets: string[] = [];
 
   note(text: string): void {
     if (!this.notes.includes(text)) this.notes.push(text);
@@ -152,6 +180,12 @@ class Reader {
 
   /** A text, or `{ source: env | file, id }`. */
   secret(value: unknown, place: string): string {
+    const found = this.findSecret(value, place);
+    if (found) this.secrets.push(found);
+    return found;
+  }
+
+  private findSecret(value: unknown, place: string): string {
     if (!isMap(value)) return value == null ? '' : String(value).trim();
     const { source, id } = value;
     if (source === 'env') return process.env[String(id)]?.trim() ?? '';
@@ -189,7 +223,7 @@ const AGENT_FIELDS = [
   'memory', 'reflection', 'tools', 'max_budget', 'max_execution_time', 'max_steps',
 ];
 
-async function readAgent(id: string, from: Fields, defaults: Fields, reader: Reader, options: GatewayConfigOptions): Promise<Agent> {
+async function readAgent(id: string, from: Fields, defaults: Fields, reader: Reader, options: GatewayConfigOptions): Promise<{ agent: Agent; source: Fields }> {
   const place = `agents.${id}`;
   reader.unknown(from, place, AGENT_FIELDS);
   const limit = (name: string) => {
@@ -230,7 +264,13 @@ async function readAgent(id: string, from: Fields, defaults: Fields, reader: Rea
     else reader.note(`${place}.tools: '${name}' was not found and is left out${reason || '.'}`);
   }
   if (tools.length) settings.tools = tools as SimpleAgentConfig['tools'];
-  return new Agent(Object.fromEntries(Object.entries(settings).filter(([, value]) => value !== undefined)));
+  return {
+    agent: new Agent(Object.fromEntries(Object.entries(settings).filter(([, value]) => value !== undefined))),
+    source: {
+      ...pick(from, AGENT_FIELDS), api_key: settings.apiKey, guardrails: settings.guardrails,
+      ...(named !== from.model && named !== from.llm && { model: named }),
+    },
+  };
 }
 
 // ---- Channels -----------------------------------------------------------------
@@ -243,7 +283,7 @@ const CHANNEL_FIELDS = [
 
 interface Around { agents: Record<string, Agent>; groups: Fields; anyTools: boolean }
 
-function readChannel(name: string, from: Fields, { agents, groups, anyTools }: Around, reader: Reader): Bot | undefined {
+function readChannel(name: string, from: Fields, { agents, groups, anyTools }: Around, reader: Reader): { bot: Bot; source: Fields } | undefined {
   const place = `channels.${name}`;
   if (from.enabled !== undefined && !reader.flag(from.enabled)) return undefined;
   const skip = (why: string) => void reader.note(`${place} is left out: ${why}`);
@@ -304,11 +344,19 @@ function readChannel(name: string, from: Fields, { agents, groups, anyTools }: A
     if (!['dm', 'group', 'default'].includes(kind)) reader.note(`${place}.routes.${kind} has no effect in JavaScript. A bot knows dm, group and default.`);
   }
 
-  return new Bot<string>(platform, {
+  const secrets = { app_token: secret('app_token'), signing_secret: secret('signing_secret'), verify_token: secret('verify_token'), app_secret: secret('app_secret') };
+  const [dm, group] = [route('dm'), route('group')];
+  const source = {
+    ...pick(from, CHANNEL_FIELDS.filter((field) => !['enabled', 'routing', 'bindings'].includes(field))),
+    ...Object.fromEntries(['allowed_users', 'allowlist', 'blocklist', 'allowed_channels'].map((field) => [field, ids(field)])),
+    token, ...secrets, unknown_user_policy: policy, session: scope, auto_approve_tools: askFirst ? false : undefined,
+    routes: { default: String(wanted), dm: dm && String(routes.dm), group: group && String(routes.group) },
+  };
+  const bot = new Bot<string>(platform, {
     token,
     agent: agents[wanted] as BotAgent,
-    routes: { dm: route('dm'), group: route('group') },
-    appToken: secret('app_token'), signingSecret: secret('signing_secret'), verifyToken: secret('verify_token'), appSecret: secret('app_secret'),
+    routes: { dm, group },
+    appToken: secrets.app_token, signingSecret: secrets.signing_secret, verifyToken: secrets.verify_token, appSecret: secrets.app_secret,
     phoneNumberId: from.phone_number_id ? String(from.phone_number_id) : undefined,
     mode: from.mode || undefined,
     webhookUrl: from.webhook_url || undefined,
@@ -322,6 +370,7 @@ function readChannel(name: string, from: Fields, { agents, groups, anyTools }: A
     silenceToken: from.silence_token || undefined,
     sessionScope: scope === 'per_chat' ? 'per_chat' : 'per_user',
   });
+  return { bot, source };
 }
 
 // ---- Gateway ------------------------------------------------------------------
@@ -354,7 +403,7 @@ function readScopes(gateway: Fields, reader: Reader): Record<string, OperatorGra
   return Object.fromEntries(valid) as Record<string, OperatorGrant>;
 }
 
-function readHooks(config: Fields, reader: Reader): GatewayHook[] {
+function readHooks(config: Fields, reader: Reader, sources: Fields): GatewayHook[] {
   const list = (value: unknown, place: string): Fields[] => {
     if (value == null) return [];
     if (Array.isArray(value)) return value.map((one, i) => reader.map(one, `${place}[${i}]`));
@@ -371,12 +420,14 @@ function readHooks(config: Fields, reader: Reader): GatewayHook[] {
     paths.add(path);
     reader.unknown(from, place, HOOK_FIELDS);
     const hook = Object.fromEntries(Object.entries(from).filter(([key]) => HOOK_FIELDS.includes(key)).map(([key, value]) => {
+      if (key === 'path') return [key, path];
       if (value !== null && (key === 'auth' || key === 'secret')) return [key, reader.secret(value, `${place}.${key}`)];
       if (['deliver_only', 'enabled', 'signature_only'].includes(key) && typeof value === 'string') return [camel(key), reader.flag(value)];
       if (key === 'signature_tolerance_seconds') return [camel(key), reader.number(value, `${place}.${key}`)];
       // An agent or a key may be written as a number.
       return [camel(key), typeof value === 'number' ? String(value) : value];
     })) as unknown as GatewayHook;
+    sources[path] = { ...pick(from, HOOK_FIELDS), auth: hook.auth, secret: hook.secret };
     // Hidden, so that printing the settings does not show them.
     return setHidden(hook, Object.fromEntries((['auth', 'secret'] as const).filter((key) => key in hook).map((key) => [key, hook[key]])));
   });
@@ -388,11 +439,17 @@ function readHooks(config: Fields, reader: Reader): GatewayHook[] {
  */
 export async function readGatewayConfig(source: string | Record<string, unknown>, options: GatewayConfigOptions = {}): Promise<GatewayConfig> {
   const reader = new Reader();
+  const files = new Set<string>();
   let raw: Fields;
   if (typeof source === 'string') {
+    const onFile = (path: string) => {
+      files.add(path);
+      options.onFile?.(path);
+    };
+    onFile(resolve(source));
     if (!existsSync(source)) throw new Error(`There is no file ${source}.`);
     const file = realpathSync(source);
-    raw = await readFileWithIncludes(file, dirname(file));
+    raw = await readFileWithIncludes(file, dirname(file), onFile);
   } else raw = source;
   const config: Fields = reader.fill(raw);
 
@@ -424,18 +481,21 @@ export async function readGatewayConfig(source: string | Record<string, unknown>
   reader.unknown(guardrails, 'guardrails', ['registry']);
   const defaults = { model: provider.model, guardrails: Object.values(reader.map(guardrails.registry, 'guardrails.registry')).filter(isMap) };
 
+  const sources: Pick<GatewaySources, 'agents' | 'channels' | 'hooks'> = { agents: Object.create(null), channels: Object.create(null), hooks: Object.create(null) };
   const agents: Record<string, Agent> = Object.create(null);
-  for (const [id, from] of Object.entries(agentsFrom)) agents[id] = await readAgent(id, reader.map(from, `agents.${id}`), defaults, reader, options);
+  for (const [id, from] of Object.entries(agentsFrom)) {
+    ({ agent: agents[id], source: sources.agents[id] } = await readAgent(id, reader.map(from, `agents.${id}`), defaults, reader, options));
+  }
 
   const channels: Record<string, Bot> = Object.create(null);
   const groups = reader.map(config.access_groups, 'access_groups');
   const anyTools = Object.values(agentsFrom).some((from) => !isUnset(from?.tools));
   for (const [name, from] of Object.entries(reader.map(config.channels, 'channels'))) {
-    const bot = readChannel(name, reader.map(from, `channels.${name}`), { agents, groups, anyTools }, reader);
-    if (bot) channels[name] = bot;
+    const read = readChannel(name, reader.map(from, `channels.${name}`), { agents, groups, anyTools }, reader);
+    if (read) ({ bot: channels[name], source: sources.channels[name] } = read);
   }
 
-  const hooks = readHooks(config, reader);
+  const hooks = readHooks(config, reader, sources.hooks);
   for (const { path, agent, deliverTo } of hooks) {
     if (agent && !agents[agent]) reader.note(`hooks.${path}: there is no agent '${agent}', so it answers with an error.`);
     const channel = deliverTo?.split(':')[0].trim();
@@ -455,19 +515,37 @@ export async function readGatewayConfig(source: string | Record<string, unknown>
     // 0 is "never" in Python.
     sessionTimeout: timeout === 0 ? Infinity : timeout,
   };
-  setHidden(settings, { authScopes, authToken: gateway.auth_token == null ? undefined : reader.secret(gateway.auth_token, 'gateway.auth_token') });
-  return { options: settings, channels, notes: reader.notes, problems: reader.problems };
+  const authToken = gateway.auth_token == null ? undefined : reader.secret(gateway.auth_token, 'gateway.auth_token');
+  setHidden(settings, { authScopes, authToken });
+  const gatewaySource = {
+    ...pick(gateway, GATEWAY_FIELDS.filter((field) => !['hooks', 'session_config', 'auth_scopes', 'ssl_cert', 'ssl_key'].includes(field))),
+    // What counts is the address in use, whatever the file says next to `--port`.
+    host: settings.host === '127.0.0.1' ? undefined : settings.host, port: port === 8765 ? undefined : port,
+    auth_token: authToken, session: timeout === undefined ? undefined : { timeout },
+    // As one text: the names in it are tokens, which must not become part of a path.
+    auth: undefined, [gateway.auth?.tokens ? 'auth' : 'auth_scopes']: authScopes && JSON.stringify(authScopes),
+  };
+  const secrets = [...new Set([...reader.secrets, ...Object.keys(authScopes ?? {})])];
+  return setHidden({ options: settings, channels, notes: reader.notes, problems: reader.problems, files: [...files] } as GatewayConfig, {
+    sources: { ...sources, gateway: gatewaySource, secrets },
+  });
 }
 
-/** The gateway that a `gateway.yaml` describes. Call `start()` on it. What has no effect is logged. */
+/**
+ * The gateway that a `gateway.yaml` describes. Call `start()` on it. What has no effect is logged.
+ * After a change: `gateway.reload(() => readGatewayConfig('gateway.yaml'))`. `watchGatewayConfig` in
+ * `praisonai/gateway/watch` says when there is one.
+ */
 export async function gatewayFromConfig(source: string | Record<string, unknown>, options: GatewayConfigOptions = {}): Promise<WebSocketGateway> {
-  const { notes, ...config } = await readGatewayConfig(source, options);
+  const config = await readGatewayConfig(source, options);
+  const { notes } = config;
   if (notes.length) void Logger.warnAlways(`Gateway configuration:\n${notes.map((note) => `  - ${note}`).join('\n')}`);
   return makeGateway(config);
 }
 
-export function makeGateway({ options, channels }: Pick<GatewayConfig, 'options' | 'channels'>): WebSocketGateway {
-  const gateway = new WebSocketGateway(options);
-  for (const [name, bot] of Object.entries(channels)) gateway.addChannel(bot, undefined, name);
+export function makeGateway(config: Pick<GatewayConfig, 'options' | 'channels'> & Partial<GatewayConfig>): WebSocketGateway {
+  const gateway = new WebSocketGateway(config.options);
+  for (const [name, bot] of Object.entries(config.channels)) gateway.addChannel(bot, undefined, name);
+  gateway['loaded'] = config.sources && (config as GatewayConfig);
   return gateway;
 }
