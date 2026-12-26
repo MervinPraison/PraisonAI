@@ -29,7 +29,7 @@ export interface RouteHandlerConfig {
   streaming?: boolean | 'ui-message';
   /**
    * With `streaming: 'ui-message'`: tell the page which agent and task of a team, or step of a
-   * flow, is at work (default: true). `false` keeps their names from the visitor.
+   * flow, is at work. Every visitor can then read their names. Default: false.
    */
   showTasks?: boolean;
   /**

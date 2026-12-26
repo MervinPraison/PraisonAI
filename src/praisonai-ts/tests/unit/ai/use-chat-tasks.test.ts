@@ -33,7 +33,7 @@ async function read(response: Response) {
   for await (const state of readUIMessageStream<Message>({ stream, onError: (e) => { error = e; } })) message = state;
   return { chunks, parts: message?.parts ?? [], message: message!, error };
 }
-const show = async (source: AsyncIterable<unknown>, options?: object) => read(toUIMessageStreamResponse(source, options));
+const show = async (source: AsyncIterable<unknown>, options: object = { showTasks: true }) => read(toUIMessageStreamResponse(source, options));
 const progress = (chunks: any[]) => chunks.filter((chunk) => chunk.type.startsWith('data-'))
   .map(({ id, data }) => [id, data.task ?? data.step, data.agent, data.status]);
 const shown = (parts: any[]) => parts.filter((part) => part.type.startsWith('data-'));
@@ -100,12 +100,12 @@ describe('a team', () => {
     expect(JSON.stringify(await aiModelMessages([message]))).toContain('Clear.');
   });
 
-  it('shows no agent with showTasks: false, in a route too', async () => {
+  it('shows no agent and no task unless the server says so, in a route too', async () => {
     server.setScript(callsOnce);
     const quiet = () => team('sequential', { agents: [agent('Researcher', lookUp), agent('Writer')] });
-    const route = createRouteHandler({ agent: quiet() as any, streaming: 'ui-message', showTasks: false });
-    const asked = new Request('http://localhost', { method: 'POST', body: JSON.stringify({ message: 'go' }) });
-    for (const response of [toUIMessageStreamResponse(quiet().streamEvents(), { showTasks: false }), await route(asked)]) {
+    const ask = (config: object) => createRouteHandler({ agent: quiet() as any, streaming: 'ui-message', ...config })(
+      new Request('http://localhost', { method: 'POST', body: JSON.stringify({ message: 'go' }) }));
+    for (const response of [toUIMessageStreamResponse(quiet().streamEvents()), await ask({})]) {
       const { chunks } = await read(response);
       expect(chunks.map((chunk) => chunk.type)).toEqual([
         'start', 'start-step', 'tool-input-available', 'tool-output-available', 'finish-step', 'start-step',
@@ -113,6 +113,7 @@ describe('a team', () => {
       ]);
       expect(JSON.stringify(chunks)).not.toMatch(/Researcher|research/);
     }
+    expect(progress((await read(await ask({ showTasks: true }))).chunks)).toHaveLength(4);
   });
 
   it('that is stopped shows its task as cancelled', async () => {

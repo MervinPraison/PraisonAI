@@ -4,12 +4,12 @@ What changed in each release of the `praisonai` npm package.
 
 ## 1.15.0 (unreleased)
 
-- A chat page built with `useChat` shows which agent of a team is at work: `team.streamEvents()`
-  through `toUIMessageStreamResponse()`, `pipeUIMessageStreamToResponse()` or a route with
-  `streaming: 'ui-message'` gives a `data-task` part for each task (`running`, `retrying`,
-  `completed`, `failed` or `cancelled`), and a flow a `data-step` part for each step. A tool call
+- A chat page built with `useChat` can show which agent of a team is at work: with `showTasks: true`,
+  `toUIMessageStreamResponse()`, `pipeUIMessageStreamToResponse()` and a route with
+  `streaming: 'ui-message'` give a `data-task` part for each task (`running`, `retrying`,
+  `completed`, `failed` or `cancelled`), and for a flow a `data-step` part for each step. A tool call
   names its agent in `callProviderMetadata.praisonai`. The types are `TaskDataPart` and
-  `StepDataPart`. `showTasks: false` keeps the names from the visitor.
+  `StepDataPart`. Without the option a page gets what it got before, and no name of an agent or a task.
 - `new ResumableStreams()` lets a page with `useChat({ resume: true })` pick up a running answer
   after a reload or a lost connection. `start(chatId, (signal) => agent.streamEvents(text, { signal }))`
   answers the question, `resume(chatId)` serves `GET /api/chat/:id/stream`, and `stop(chatId)` is
