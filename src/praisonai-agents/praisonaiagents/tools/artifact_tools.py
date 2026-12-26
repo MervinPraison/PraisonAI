@@ -11,11 +11,13 @@ from typing import Optional, List, Dict, Any
 
 from ..context.artifacts import ArtifactRef, GrepMatch
 from .decorator import tool
+from .injected import get_current_state
 
 logger = logging.getLogger(__name__)
 
 
-# Thread-local storage for per-agent artifact stores
+# Stores set by hand with set_artifact_store(), for the thread that set them.
+# Inside an agent run the store of the calling agent comes first.
 _artifact_stores = threading.local()
 
 
@@ -35,7 +37,11 @@ def set_artifact_store(store, agent_id: Optional[str] = None):
 
 
 def _get_artifact_store(agent_id: Optional[str] = None):
-    """Get the artifact store for the current context."""
+    """Get the calling agent's store, else one set with set_artifact_store()."""
+    store = getattr(get_current_state(), 'artifact_store', None)
+    if store is not None:
+        return store
+    
     if not hasattr(_artifact_stores, 'stores'):
         return None
     

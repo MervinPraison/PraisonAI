@@ -66,6 +66,7 @@ class AgentState:
     previous_tool_results: List[Any] = field(default_factory=list)
     metadata: Dict[str, Any] = field(default_factory=dict)
     cancel_event: Optional[Any] = None
+    artifact_store: Optional[Any] = None  # the calling agent's store, for the artifact tools
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for Injected[dict] usage."""
