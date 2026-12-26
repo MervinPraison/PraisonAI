@@ -2,10 +2,11 @@
 
 What changed in each release of the `praisonai` npm package.
 
-## Unreleased
+## 1.15.0 (unreleased)
 
-### Fixes
-
+- `retry` asks again when the stream of an answer broke off before the caller saw a part of it.
+  Before, the run failed with the code `INCOMPLETE`. A tool that ran does not run again. With
+  version 6 of the `ai` package such an error also has this code now, and not `UNKNOWN`.
 - `db('redis://...')` and `memory: 'redis'` work with version 6 of the `redis` package. They
   took it for version 3 and refused it.
 - Redis: programs that change different fields of one run or session at the same time no longer
