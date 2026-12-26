@@ -196,7 +196,8 @@ class WebSocketTransport:
             async for message in self._ws:
                 try:
                     data = json.loads(message)
-                    if not isinstance(data, dict):
+                    # {"error": ...} alone is how receive() is told the socket died
+                    if not isinstance(data, dict) or data.keys() == {"error"}:
                         logger.warning("Skipping invalid JSON-RPC message")
                         continue
                     await self._message_queue.put(data)
@@ -416,12 +417,14 @@ class WebSocketMCPClient:
 
         incoming, read_stream = anyio.create_memory_object_stream(0)
         write_stream, outgoing = anyio.create_memory_object_stream(0)
+        # The tasks must not hold self, or a dropped client is never collected
+        transport = self.transport
 
         async def read():
             async with incoming:
                 try:
-                    while not self._closed:
-                        message = await self.transport.receive()
+                    while not transport._closed:
+                        message = await transport.receive()
                         try:
                             parsed = JSONRPCMessage.model_validate(message)
                         except ValueError:
@@ -429,18 +432,18 @@ class WebSocketMCPClient:
                             continue
                         await incoming.send(SessionMessage(parsed))
                 except Exception as e:
-                    if not self._closed:
+                    if not transport._closed:
                         logger.error(f"Read error: {e}")
 
         async def write():
             async with outgoing:
                 try:
                     async for item in outgoing:
-                        await self.transport.send(
+                        await transport.send(
                             item.message.model_dump(by_alias=True, mode="json", exclude_none=True)
                         )
                 except Exception as e:
-                    if not self._closed:
+                    if not transport._closed:
                         logger.error(f"Write error: {e}")
 
         self._pumps = [asyncio.create_task(read()), asyncio.create_task(write())]

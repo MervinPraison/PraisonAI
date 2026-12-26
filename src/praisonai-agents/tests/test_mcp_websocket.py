@@ -331,6 +331,7 @@ def ws_server():
                 result = {"content": [{"type": "text", "text": f"echo: {text}"}]}
             ws.send('{"jsonrpc": "2.0"}')  # invalid frames; the client must skip them
             ws.send('null')
+            ws.send('{"error": "bad"}')
             ws.send(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}))
 
     # recorded before the handshake response, so the client cannot outrun it
@@ -392,6 +393,29 @@ class TestWebSocketLiveConnection:
         finally:
             mcp.shutdown()
 
+    def test_dropped_mcp_is_collected_and_disconnects(self, ws_server):
+        pytest.importorskip("mcp")
+        import gc
+        import time
+        import weakref
+
+        from praisonaiagents import MCP
+
+        url, _ = ws_server
+        mcp = MCP(url, timeout=10)
+        transport = mcp.websocket_client.transport
+        ref = weakref.ref(mcp)
+        del mcp
+
+        # the finalizer closes on the client's loop, so give it a moment
+        deadline = time.monotonic() + 5
+        while (ref() is not None or transport._ws is not None) and time.monotonic() < deadline:
+            gc.collect()
+            time.sleep(0.05)
+
+        assert ref() is None
+        assert transport._ws is None
+
     async def test_failed_write_ends_the_read_stream(self):
         pytest.importorskip("mcp")
         import asyncio
@@ -401,6 +425,8 @@ class TestWebSocketLiveConnection:
         from praisonaiagents.mcp.mcp_websocket import WebSocketMCPClient
 
         class BrokenTransport:
+            _closed = False
+
             async def receive(self):
                 await asyncio.Event().wait()
 
@@ -408,7 +434,6 @@ class TestWebSocketLiveConnection:
                 raise OSError("broken pipe")
 
         client = object.__new__(WebSocketMCPClient)
-        client._closed = False
         client.transport = BrokenTransport()
         read_stream, write_stream = client._create_streams()
         ping = JSONRPCMessage.model_validate({"jsonrpc": "2.0", "id": 1, "method": "ping"})
