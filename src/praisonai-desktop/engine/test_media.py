@@ -25,6 +25,7 @@ class MediaSupervisorTests(unittest.TestCase):
         home = patch("pathlib.Path.home", return_value=self.home)
         home.start()
         self.addCleanup(home.stop)
+        self.addCleanup(media._VERTEX_BEFORE.clear)
         self.sup = media.MediaSupervisor(self.home)
 
     def _write_praison_env(self, *lines):
@@ -113,6 +114,7 @@ class MediaSupervisorTests(unittest.TestCase):
             (["GOOGLE_APPLICATION_CREDENTIALS"], False),
             (["GOOGLE_APPLICATION_CREDENTIALS", "VERTEXAI_PROJECT"], True),
         ):
+            media._VERTEX_BEFORE.clear()
             with patch.dict(os.environ, dict.fromkeys(keys, "test"), clear=True):
                 vertex = [
                     m["configured"]
@@ -133,7 +135,8 @@ class MediaSupervisorTests(unittest.TestCase):
         self.assertEqual(ready, {"replicate", "vertex_ai"})
         self.assertTrue(caps["video"])
 
-    def test_vertex_video_uses_praison_env_and_a_corrected_line(self):
+    def test_vertex_video_follows_praison_env(self):
+        """Each request uses the file as it is then; without a line, what the engine started with."""
         seen = []
 
         class FakeAgent:
@@ -146,28 +149,36 @@ class MediaSupervisorTests(unittest.TestCase):
                 return b"mp4"
 
         fake_sdk = SimpleNamespace(VideoAgent=FakeAgent)
-        with patch.dict(os.environ, {}, clear=True), \
+        key = "GOOGLE_APPLICATION_CREDENTIALS=/keys/google.json"
+        with patch.dict(os.environ, {"VERTEXAI_PROJECT": "from-the-shell"}, clear=True), \
                 patch.dict(sys.modules, {"praisonaiagents": fake_sdk}):
-            for project in ("mistyped", "demo"):
-                self._write_praison_env(
-                    "GOOGLE_APPLICATION_CREDENTIALS=/keys/google.json",
-                    f"VERTEXAI_PROJECT={project}",
-                )
+            for lines in ([key, "VERTEXAI_PROJECT=mistyped"], [key, "VERTEXAI_PROJECT=demo"], [key], []):
+                self._write_praison_env(*lines)
                 self.sup.generate_video("a cat", settings={}, model="vertex_ai/veo-3.1-generate-001")
-        self.assertEqual(seen, [["/keys/google.json", "mistyped"], ["/keys/google.json", "demo"]])
+            ready = [m["configured"] for m in self.sup.list_video_models() if m["provider"] == "vertex_ai"]
+        self.assertEqual(seen, [
+            ["/keys/google.json", "mistyped"],
+            ["/keys/google.json", "demo"],
+            ["/keys/google.json", "from-the-shell"],
+            [None, "from-the-shell"],
+        ])
+        self.assertEqual(ready, [False, False])
 
-    def test_replicate_video_uses_praison_env(self):
-        self._write_praison_env("REPLICATE_API_TOKEN=r8-test")
+    def test_replicate_video_prefers_praison_env_and_forgets_a_removed_key(self):
+        self._write_praison_env("REPLICATE_API_KEY=r8-file")
         responses = [
             io.BytesIO(json.dumps({"output": "https://files.example/v.mp4"}).encode()),
             io.BytesIO(b"mp4"),
         ]
-        with patch.dict(os.environ, {}, clear=True), \
+        with patch.dict(os.environ, {"REPLICATE_API_TOKEN": "r8-shell"}, clear=True), \
                 patch("media.urllib.request.urlopen", side_effect=responses) as request:
             self.sup.generate_video("a cat", settings={})
         self.assertEqual(
-            request.call_args_list[0].args[0].get_header("Authorization"), "Bearer r8-test"
+            request.call_args_list[0].args[0].get_header("Authorization"), "Bearer r8-file"
         )
+        self._write_praison_env()
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(self.sup.capabilities()["video"])
 
     def test_minimax_is_preset_not_sole_path(self):
         ids = [m["id"] for m in self.sup.list_video_models()]

@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import media  # noqa: E402
 import studio  # noqa: E402
 
 
@@ -42,6 +43,7 @@ class BuildImageKwargsTests(unittest.TestCase):
 
 class VertexSetupTests(unittest.TestCase):
     def test_vertex_video_uses_praison_env(self):
+        self.addCleanup(media._VERTEX_BEFORE.clear)
         seen = []
 
         def create(**params):

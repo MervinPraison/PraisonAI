@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from media import VERTEX_ENV, use_dotenv_keys
+from media import export_vertex_env
 
 DEFAULT_MODELS = [
     {
@@ -219,7 +219,7 @@ def _generate_video_litellm(
         raise RuntimeError("litellm video support is required for studio video") from exc
 
     if model.startswith("vertex_ai/"):
-        use_dotenv_keys(VERTEX_ENV)
+        export_vertex_env()
     params: Dict[str, Any] = {
         "model": model,
         "prompt": prompt,

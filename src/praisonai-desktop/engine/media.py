@@ -34,6 +34,7 @@ YIR_ASPECT_RATIOS = {"1024x1024": "1:1", "1792x1024": "16:9", "1024x1792": "9:16
 
 # Vertex AI needs both: the credentials that sign in to Google, and a project.
 VERTEX_ENV = ("GOOGLE_APPLICATION_CREDENTIALS", "VERTEXAI_PROJECT")
+REPLICATE_ENV = ("REPLICATE_API_TOKEN", "REPLICATE_API_KEY")
 
 # Video model catalog. Each entry declares the env key that unlocks it, so the
 # desktop can show a model picker instead of the old hardcoded Replicate path.
@@ -44,7 +45,7 @@ VIDEO_MODELS = [
         "id": "replicate/minimax/video-01",
         "display_name": "MiniMax video-01 (Replicate)",
         "provider": "replicate",
-        "env": ("REPLICATE_API_TOKEN", "REPLICATE_API_KEY"),
+        "env": REPLICATE_ENV,
     },
     {
         "id": "vertex_ai/veo-3.1-fast-generate-001",
@@ -82,16 +83,14 @@ class MediaSupervisor:
 
     def list_video_models(self) -> list[dict]:
         """Catalog of video models with `configured` set from available env keys."""
-        import os
-
         models = []
         for m in VIDEO_MODELS:
             if m["provider"] == "yir":
                 configured = bool(self._yir_key())
+            elif m["provider"] == "vertex_ai":
+                configured = all(_vertex_env().values())
             else:
-                use_dotenv_keys(m["env"])
-                needed = all if m["provider"] == "vertex_ai" else any
-                configured = needed(os.environ.get(k) for k in m["env"])
+                configured = bool(_first_key(m["env"]))
             models.append(
                 {
                     "id": m["id"],
@@ -103,14 +102,11 @@ class MediaSupervisor:
         return models
 
     def capabilities(self) -> dict:
-        import os
-
-        video_models = self.list_video_models()  # first: it reads ~/.praisonai/.env
         return {
             "image": True,
             "image_models": ["gpt-image-2.5-flare", MINIMAX_IMAGE_MODEL, *MINIMAX_H3_IMAGE_MODELS, *YIR_IMAGE_MODELS],
-            "video": bool(os.environ.get("REPLICATE_API_TOKEN") or os.environ.get("REPLICATE_API_KEY")),
-            "video_models": video_models,
+            "video": bool(_first_key(REPLICATE_ENV)),
+            "video_models": self.list_video_models(),
             "video_hint": (
                 "Set a provider key in ~/.praisonai/.env for video generation "
                 "(REPLICATE_API_TOKEN for MiniMax, GOOGLE_APPLICATION_CREDENTIALS and "
@@ -407,11 +403,10 @@ class MediaSupervisor:
             raise ValueError(
                 f"Unknown video model {model!r}. Choose one of: {', '.join(sorted(known))}"
             )
-        if model.startswith("yir/"):
-            return self._generate_video_yir(prompt, model=model)
-        use_dotenv_keys(next(m["env"] for m in VIDEO_MODELS if m["id"] == model))
         if model == "replicate/minimax/video-01":
             return self._generate_video_replicate(prompt)
+        if model.startswith("yir/"):
+            return self._generate_video_yir(prompt, model=model)
         return self._generate_video_sdk(prompt, model=model)
 
     def _generate_video_sdk(self, prompt: str, *, model: str) -> dict:
@@ -425,6 +420,7 @@ class MediaSupervisor:
                 "Install with: pip install 'praisonaiagents[llm]'"
             ) from exc
 
+        export_vertex_env()
         file_id = f"vid_{int(time.time())}_{uuid.uuid4().hex[:8]}"
         local_path = self.out / "videos" / f"{file_id}.mp4"
         try:
@@ -476,9 +472,7 @@ class MediaSupervisor:
                 "model": model, "prompt": prompt, "provider_job_id": job_id}
 
     def _generate_video_replicate(self, prompt: str) -> dict:
-        import os
-
-        token = os.environ.get("REPLICATE_API_TOKEN") or os.environ.get("REPLICATE_API_KEY")
+        token = _first_key(REPLICATE_ENV)
         if not token:
             raise ValueError(
                 "Video generation needs REPLICATE_API_TOKEN in ~/.praisonai/.env"
@@ -553,14 +547,34 @@ def _dotenv_key(name: str) -> str:
     return key
 
 
-def use_dotenv_keys(names: tuple[str, ...]) -> None:
-    """Copy these variables from ~/.praisonai/.env into the process environment,
-    the only place LiteLLM and Google's sign-in look. The file wins, as it does
-    for the credentials bots.load_dotenv_file() loads."""
-    for name in names:
-        value = _dotenv_key(name)
+def _first_key(names: tuple[str, ...]) -> str:
+    """The first of these keys set in ~/.praisonai/.env, else in the engine
+    environment. The file wins, as it does in bots.load_dotenv_file()."""
+    for read in (_dotenv_key, os.environ.get):
+        for name in names:
+            if value := read(name):
+                return value
+    return ""
+
+
+# What the engine environment held before export_vertex_env() wrote to it.
+_VERTEX_BEFORE: dict[str, str] = {}
+
+
+def _vertex_env() -> dict[str, str]:
+    for name in VERTEX_ENV:
+        _VERTEX_BEFORE.setdefault(name, os.environ.get(name, ""))
+    return {name: _dotenv_key(name) or _VERTEX_BEFORE[name] for name in VERTEX_ENV}
+
+
+def export_vertex_env() -> None:
+    """Put Vertex AI's variables in the process environment, the only place
+    where LiteLLM and Google's sign-in read them."""
+    for name, value in _vertex_env().items():
         if value:
             os.environ[name] = value
+        else:
+            os.environ.pop(name, None)
 
 
 def _yir_call(
