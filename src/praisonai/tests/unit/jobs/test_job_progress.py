@@ -148,6 +148,7 @@ async def test_cancelled_job_stays_cancelled(monkeypatch, tmp_path):
     (SEQUENTIAL, 2),
     (WORKFLOW, 2),
     ("roles: {a: {role: A}, b: {role: B, tasks: {x: {}, y: {}}}}", 3),
+    ("process: workflow\nroles: {a: {role: A}, b: {role: B, tasks: {x: {}, y: {}}}}", 2),
     ("agents: [{name: a}, {name: b}]", 2),
     ("agents: [{name: a}]\ntasks: [{name: x, agent: a}, {name: y, agent: a}]", 2),
     ("topic: nothing to run", None),
