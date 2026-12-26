@@ -92,6 +92,7 @@ class SlowAgent:
                 self.cancelled = True
                 break
             time.sleep(0.005)
+        self.chat_history.append({"role": "user", "content": prompt})
         return f"answer to {prompt}"
 
 
@@ -168,6 +169,25 @@ async def test_stop_finds_the_turn_of_a_route_with_a_profile(start):
         api.say("/stop")
         await api.until(lambda: agent.cancelled)
         await api.until(lambda: any("task cancelled" in text for text in api.sent))
+    finally:
+        await stop()
+
+
+@pytest.mark.parametrize("start", ["standalone"], indirect=True)
+@pytest.mark.asyncio
+async def test_retry_and_recap_use_this_chat(start):
+    api, agent, stop = await start("per_chat", group_policy="respond_all")
+    agent.release.set()
+    try:
+        for text, chat in (("in the group", -77), ("in private", 5)):
+            api.say(text, chat=chat)
+            await api.until(lambda: agent.calls[-1:] and text in agent.calls[-1])
+        api.say("/recap", chat=-77)
+        await api.until(lambda: any("in the group" in text for text in api.sent[2:]))
+        api.say("/retry", chat=-77)
+        await api.until(lambda: len(agent.calls) == 3)
+        assert agent.calls == ["[A] in the group", "in private", "[A] in the group"]
+        assert not any("in private" in text for text in api.sent[2:])
     finally:
         await stop()
 

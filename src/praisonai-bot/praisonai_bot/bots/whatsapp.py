@@ -587,6 +587,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                         response = await self._session_mgr.chat(
                             self._agent, sender_jid, self._with_quote(bot_message, content),
                             chat_id=chat_jid,
+                            chat_type=channel.channel_type,
                             user_name=sender_name or "",
                             message_id=msg_id,
                             account=getattr(self.config, "account", "default"),
@@ -1008,6 +1009,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                 response = await self._session_mgr.chat(
                     self._agent, sender_id, prompt,
                     chat_id=sender_id,
+                    chat_type="dm",
                     user_name=sender.display_name or "",
                     message_id=msg_id,
                     account=getattr(self.config, "account", "default"),

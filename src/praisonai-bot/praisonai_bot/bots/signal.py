@@ -424,6 +424,7 @@ class SignalBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mes
                 response = await self._session.chat(
                     self._agent, source, self._with_quote(bot_message, content),
                     chat_id=chat_id,
+                    chat_type=bot_message.channel.channel_type,
                     user_name=source_name or "",
                     message_id=bot_message.message_id,
                     account=getattr(self.config, "account", "default"),

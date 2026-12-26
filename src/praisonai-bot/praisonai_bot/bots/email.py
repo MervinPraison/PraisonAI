@@ -416,6 +416,7 @@ class EmailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
                     message.sender.user_id,
                     body,
                     chat_id=message.sender.user_id,
+                    chat_type="dm",
                     user_name=message.sender.display_name or "",
                     message_id=message.message_id,
                     account=getattr(self.config, "account", "default"),
