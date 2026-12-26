@@ -143,3 +143,26 @@ if __name__ == "__main__":
     test_draining_does_not_report_startup_pending()
     test_draining_reset_clears_ready_after_restart()
     print("All readiness/liveness tests passed")
+
+
+def test_runtime_vitals_report_cpu_and_loop_delay():
+    gw = _make_gateway()
+    vitals = gw._runtime_vitals()
+    assert vitals["cpu"]["ratio"] >= 0.0
+    assert vitals["event_loop"]["delay_ms"] >= 0.0
+    assert vitals["event_loop"]["delay_seconds"] == vitals["event_loop"]["delay_ms"] / 1000.0
+
+
+def test_metrics_snapshot_exposes_saturation_gauges():
+    gw = _make_gateway()
+    snap = gw.metrics_snapshot()
+    gauges = snap["gauges"]
+    assert gauges["gateway_cpu_ratio"] >= 0.0
+    assert gauges["gateway_event_loop_delay_seconds"] >= 0.0
+
+
+def test_health_includes_runtime_vitals():
+    gw = _make_gateway()
+    data = gw.health()
+    assert "cpu" in data["vitals"]
+    assert "event_loop" in data["vitals"]
