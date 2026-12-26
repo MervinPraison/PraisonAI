@@ -1062,7 +1062,7 @@ class MemoryMixin:
                         with self._history_lock:
                             # Late results of deferred tools are only in chat_history so far.
                             late = [m for m in self.chat_history[getattr(self, "_auto_save_last_index", 0):]
-                                    if m["role"] == "tool"]
+                                    if m["role"] == "tool" and str(m["content"]).startswith("[deferred:")]
                             self._auto_save_last_index = len(self.chat_history) - len(late)
                         if late:
                             self._store_messages(late)
