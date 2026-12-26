@@ -2051,7 +2051,9 @@ class WebSocketGateway:
             # balancer backs off briefly instead of flapping to the watchdog.
             if not failing:
                 try:
-                    delay_ms = self._runtime_vitals()["event_loop"]["delay_ms"]
+                    # Delay only: a public probe must not touch the CPU
+                    # measurement baseline used by the metrics scrape.
+                    delay_ms = self._loop_delay_ms()
                 except Exception:  # pragma: no cover — defensive
                     delay_ms = 0.0
                 if delay_ms >= 500.0:
@@ -9049,7 +9051,9 @@ class WebSocketGateway:
         # Issue #8522: runtime saturation vitals — CPU ratio and loop delay
         # in seconds, so dashboards can alert before the watchdog trips.
         try:
-            vitals = self._runtime_vitals()
+            # Only the authorized metrics scrape advances the CPU baseline;
+            # public /health and /ready reads must not move the window.
+            vitals = self._runtime_vitals(advance_cpu=True)
             self._metrics.set_gauge(
                 "gateway_event_loop_delay_seconds",
                 float(vitals["event_loop"]["delay_seconds"]),
@@ -9060,27 +9064,75 @@ class WebSocketGateway:
         except Exception as e:  # pragma: no cover — defensive
             logger.debug("runtime vitals metric mirror failed: %s", e)
 
-    def _runtime_vitals(self) -> Dict[str, Any]:
-        """Sample runtime saturation vitals (issue #8522).
+    def _loop_delay_ms(self) -> float:
+        """Most recent event-loop scheduling delay in ms (issue #8522).
 
-        Event-loop delay reuses the watchdog's measured lag; CPU ratio is
-        process CPU time over wall time since the previous sample (1.0 =
-        one fully busy core, may exceed 1.0 across threads). The first
-        sample only sets the baseline and reports 0.0. Never raises.
+        Prefers the watchdog's measured lag when it is configured. The
+        watchdog is opt-in, so without it a lightweight self-sampler
+        (started lazily inside the running loop) measures how late its
+        own periodic tick fires; before the first tick this reports the
+        last measured value, initially 0.0. Never raises.
         """
-        delay_ms = 0.0
         watchdog = getattr(self, "_watchdog", None)
         if watchdog is not None:
             try:
-                delay_ms = max(0.0, float(getattr(watchdog, "last_lag_ms", 0.0) or 0.0))
+                return max(0.0, float(getattr(watchdog, "last_lag_ms", 0.0) or 0.0))
             except Exception:  # pragma: no cover — defensive
-                delay_ms = 0.0
+                return 0.0
+        self._ensure_loop_lag_sampler()
+        try:
+            return max(0.0, float(getattr(self, "_loop_lag_ms", 0.0) or 0.0))
+        except Exception:  # pragma: no cover — defensive
+            return 0.0
+
+    def _ensure_loop_lag_sampler(self) -> None:
+        """Start the periodic loop-lag tick if not already running."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return  # sync caller outside the loop; nothing to measure yet
+        handle = getattr(self, "_loop_lag_handle", None)
+        if handle is not None and not handle.cancelled():
+            try:
+                if handle.get_loop() is loop:
+                    return
+            except Exception:  # pragma: no cover — defensive
+                pass
+        interval = 0.1
+
+        def _tick(expected: float) -> None:
+            now = time.monotonic()
+            self._loop_lag_ms = max(0.0, (now - expected) * 1000.0)
+            try:
+                self._loop_lag_handle = loop.call_later(
+                    interval, _tick, now + interval
+                )
+            except RuntimeError:  # loop closed between ticks
+                self._loop_lag_handle = None
+
+        self._loop_lag_handle = loop.call_later(
+            interval, _tick, time.monotonic() + interval
+        )
+
+    def _runtime_vitals(self, advance_cpu: bool = False) -> Dict[str, Any]:
+        """Sample runtime saturation vitals (issue #8522).
+
+        CPU ratio is process CPU time over wall time since the baseline
+        sample (1.0 = one fully busy core, may exceed 1.0 across
+        threads). Only the authorized metrics scrape passes
+        ``advance_cpu=True`` to move the baseline; /health and /ready
+        reads are read-only so public probe callers cannot reset the
+        measurement window. Before the first scrape there is no baseline
+        and the ratio reports 0.0. Never raises.
+        """
+        delay_ms = self._loop_delay_ms()
         ratio = 0.0
         try:
             now_wall = time.monotonic()
             now_cpu = time.process_time()
             prev = getattr(self, "_cpu_sample", None)
-            self._cpu_sample = (now_wall, now_cpu)
+            if advance_cpu:
+                self._cpu_sample = (now_wall, now_cpu)
             if prev is not None:
                 wall_delta = now_wall - prev[0]
                 cpu_delta = now_cpu - prev[1]
