@@ -7,6 +7,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -37,6 +38,40 @@ class BuildImageKwargsTests(unittest.TestCase):
         # Explicit dall-e-3 backward-compat kwarg mapping remains intact
         kw = studio.build_image_kwargs("openai/dall-e-3", quality="high")
         self.assertEqual(kw["quality"], "hd")
+
+
+class VertexSetupTests(unittest.TestCase):
+    def test_vertex_video_uses_praison_env(self):
+        seen = []
+
+        def create(**params):
+            seen.append([
+                os.environ.get(name)
+                for name in studio.credential_hints()["vertex"]["env"]
+            ])
+            return {"id": "video_1"}
+
+        videos = SimpleNamespace(
+            video_generation=create,
+            video_status=lambda video_id: {"status": "completed"},
+            video_content=lambda video_id: b"mp4",
+        )
+        fakes = {"litellm": SimpleNamespace(videos=videos), "litellm.videos": videos}
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".praisonai" / ".env"
+            env_file.parent.mkdir()
+            env_file.write_text(
+                "GOOGLE_APPLICATION_CREDENTIALS=/keys/google.json\nVERTEXAI_PROJECT=demo\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(sys.modules, fakes), \
+                    mock.patch.dict(os.environ, {}, clear=True), \
+                    mock.patch("pathlib.Path.home", return_value=Path(tmp)):
+                clip = studio._generate_video_litellm(
+                    "vertex_ai/veo-3.1-generate-001", "a cat", "8"
+                )
+        self.assertEqual(clip, b"mp4")
+        self.assertEqual(seen, [["/keys/google.json", "demo"]])
 
 
 class StudioProjectTests(unittest.TestCase):

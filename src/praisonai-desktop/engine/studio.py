@@ -19,6 +19,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
+from media import VERTEX_ENV, use_dotenv_keys
+
 DEFAULT_MODELS = [
     {
         "id": "vertex_ai/veo-3.1-generate-001",
@@ -216,6 +218,8 @@ def _generate_video_litellm(
     except ImportError as exc:
         raise RuntimeError("litellm video support is required for studio video") from exc
 
+    if model.startswith("vertex_ai/"):
+        use_dotenv_keys(VERTEX_ENV)
     params: Dict[str, Any] = {
         "model": model,
         "prompt": prompt,

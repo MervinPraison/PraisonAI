@@ -21,7 +21,16 @@ import media
 class MediaSupervisorTests(unittest.TestCase):
     def setUp(self):
         self.home = Path(tempfile.mkdtemp(prefix="desktop-media-"))
+        # The video tab reads ~/.praisonai/.env: keep the developer's own out.
+        home = patch("pathlib.Path.home", return_value=self.home)
+        home.start()
+        self.addCleanup(home.stop)
         self.sup = media.MediaSupervisor(self.home)
+
+    def _write_praison_env(self, *lines):
+        env_file = self.home / ".praisonai" / ".env"
+        env_file.parent.mkdir(exist_ok=True)
+        env_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     def test_app_csp_allows_local_video_data_urls(self):
         conf_path = Path(media.__file__).parent.parent / "src-tauri" / "tauri.conf.json"
@@ -97,19 +106,68 @@ class MediaSupervisorTests(unittest.TestCase):
         self.assertNotIn("Sora", hint)
         self.assertNotIn("GEMINI_API_KEY", hint)
 
-    def test_vertex_models_are_unlocked_by_their_own_variables(self):
-        for key, unlocked in (
-            ("GEMINI_API_KEY", False),
-            ("VERTEXAI_PROJECT", True),
-            ("GOOGLE_APPLICATION_CREDENTIALS", True),
+    def test_vertex_models_need_both_of_their_variables(self):
+        for keys, ready in (
+            (["GEMINI_API_KEY"], False),
+            (["VERTEXAI_PROJECT"], False),
+            (["GOOGLE_APPLICATION_CREDENTIALS"], False),
+            (["GOOGLE_APPLICATION_CREDENTIALS", "VERTEXAI_PROJECT"], True),
         ):
-            with patch.dict(os.environ, {key: "test"}, clear=True):
+            with patch.dict(os.environ, dict.fromkeys(keys, "test"), clear=True):
                 vertex = [
                     m["configured"]
                     for m in self.sup.list_video_models()
                     if m["provider"] == "vertex_ai"
                 ]
-            self.assertEqual(vertex, [unlocked, unlocked], key)
+            self.assertEqual(vertex, [ready, ready], keys)
+
+    def test_video_models_are_configured_from_praison_env(self):
+        self._write_praison_env(
+            "REPLICATE_API_TOKEN=r8-test",
+            "GOOGLE_APPLICATION_CREDENTIALS=/keys/google.json",
+            "VERTEXAI_PROJECT=demo",
+        )
+        with patch.dict(os.environ, {}, clear=True):
+            caps = self.sup.capabilities()
+        ready = {m["provider"] for m in caps["video_models"] if m["configured"]}
+        self.assertEqual(ready, {"replicate", "vertex_ai"})
+        self.assertTrue(caps["video"])
+
+    def test_vertex_video_uses_praison_env_and_a_corrected_line(self):
+        seen = []
+
+        class FakeAgent:
+            def __init__(self, **kwargs):
+                pass
+
+            def start(self, prompt, wait, output):
+                seen.append([os.environ.get(name) for name in media.VERTEX_ENV])
+                Path(output).write_bytes(b"mp4")
+                return b"mp4"
+
+        fake_sdk = SimpleNamespace(VideoAgent=FakeAgent)
+        with patch.dict(os.environ, {}, clear=True), \
+                patch.dict(sys.modules, {"praisonaiagents": fake_sdk}):
+            for project in ("mistyped", "demo"):
+                self._write_praison_env(
+                    "GOOGLE_APPLICATION_CREDENTIALS=/keys/google.json",
+                    f"VERTEXAI_PROJECT={project}",
+                )
+                self.sup.generate_video("a cat", settings={}, model="vertex_ai/veo-3.1-generate-001")
+        self.assertEqual(seen, [["/keys/google.json", "mistyped"], ["/keys/google.json", "demo"]])
+
+    def test_replicate_video_uses_praison_env(self):
+        self._write_praison_env("REPLICATE_API_TOKEN=r8-test")
+        responses = [
+            io.BytesIO(json.dumps({"output": "https://files.example/v.mp4"}).encode()),
+            io.BytesIO(b"mp4"),
+        ]
+        with patch.dict(os.environ, {}, clear=True), \
+                patch("media.urllib.request.urlopen", side_effect=responses) as request:
+            self.sup.generate_video("a cat", settings={})
+        self.assertEqual(
+            request.call_args_list[0].args[0].get_header("Authorization"), "Bearer r8-test"
+        )
 
     def test_minimax_is_preset_not_sole_path(self):
         ids = [m["id"] for m in self.sup.list_video_models()]

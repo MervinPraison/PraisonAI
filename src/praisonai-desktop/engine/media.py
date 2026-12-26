@@ -32,6 +32,9 @@ YIR_IMAGE_MODELS = ("yir/google/nano-banana-2", "yir/openai/gpt-image-2")
 # Yir image models take an aspect ratio rather than exact pixels.
 YIR_ASPECT_RATIOS = {"1024x1024": "1:1", "1792x1024": "16:9", "1024x1792": "9:16"}
 
+# Vertex AI needs both: the credentials that sign in to Google, and a project.
+VERTEX_ENV = ("GOOGLE_APPLICATION_CREDENTIALS", "VERTEXAI_PROJECT")
+
 # Video model catalog. Each entry declares the env key that unlocks it, so the
 # desktop can show a model picker instead of the old hardcoded Replicate path.
 # Replicate stays a preset (not the sole path); SDK providers route through
@@ -47,13 +50,13 @@ VIDEO_MODELS = [
         "id": "vertex_ai/veo-3.1-fast-generate-001",
         "display_name": "Google Veo 3.1 Fast (Vertex AI)",
         "provider": "vertex_ai",
-        "env": ("GOOGLE_APPLICATION_CREDENTIALS", "VERTEXAI_PROJECT"),
+        "env": VERTEX_ENV,
     },
     {
         "id": "vertex_ai/veo-3.1-generate-001",
         "display_name": "Google Veo 3.1 (Vertex AI)",
         "provider": "vertex_ai",
-        "env": ("GOOGLE_APPLICATION_CREDENTIALS", "VERTEXAI_PROJECT"),
+        "env": VERTEX_ENV,
     },
     {
         "id": "yir/bytedance/seedance-2.0-mini",
@@ -83,15 +86,18 @@ class MediaSupervisor:
 
         models = []
         for m in VIDEO_MODELS:
+            if m["provider"] == "yir":
+                configured = bool(self._yir_key())
+            else:
+                use_dotenv_keys(m["env"])
+                needed = all if m["provider"] == "vertex_ai" else any
+                configured = needed(os.environ.get(k) for k in m["env"])
             models.append(
                 {
                     "id": m["id"],
                     "display_name": m["display_name"],
                     "provider": m["provider"],
-                    "configured": (
-                        bool(self._yir_key()) if m["provider"] == "yir"
-                        else any(os.environ.get(k) for k in m["env"])
-                    ),
+                    "configured": configured,
                 }
             )
         return models
@@ -99,11 +105,12 @@ class MediaSupervisor:
     def capabilities(self) -> dict:
         import os
 
+        video_models = self.list_video_models()  # first: it reads ~/.praisonai/.env
         return {
             "image": True,
             "image_models": ["gpt-image-2.5-flare", MINIMAX_IMAGE_MODEL, *MINIMAX_H3_IMAGE_MODELS, *YIR_IMAGE_MODELS],
             "video": bool(os.environ.get("REPLICATE_API_TOKEN") or os.environ.get("REPLICATE_API_KEY")),
-            "video_models": self.list_video_models(),
+            "video_models": video_models,
             "video_hint": (
                 "Set a provider key in ~/.praisonai/.env for video generation "
                 "(REPLICATE_API_TOKEN for MiniMax, GOOGLE_APPLICATION_CREDENTIALS and "
@@ -400,10 +407,11 @@ class MediaSupervisor:
             raise ValueError(
                 f"Unknown video model {model!r}. Choose one of: {', '.join(sorted(known))}"
             )
-        if model == "replicate/minimax/video-01":
-            return self._generate_video_replicate(prompt)
         if model.startswith("yir/"):
             return self._generate_video_yir(prompt, model=model)
+        use_dotenv_keys(next(m["env"] for m in VIDEO_MODELS if m["id"] == model))
+        if model == "replicate/minimax/video-01":
+            return self._generate_video_replicate(prompt)
         return self._generate_video_sdk(prompt, model=model)
 
     def _generate_video_sdk(self, prompt: str, *, model: str) -> dict:
@@ -543,6 +551,16 @@ def _dotenv_key(name: str) -> str:
         if sep and k.strip() == name:
             key = value.strip().strip('"').strip("'")
     return key
+
+
+def use_dotenv_keys(names: tuple[str, ...]) -> None:
+    """Copy these variables from ~/.praisonai/.env into the process environment,
+    the only place LiteLLM and Google's sign-in look. The file wins, as it does
+    for the credentials bots.load_dotenv_file() loads."""
+    for name in names:
+        value = _dotenv_key(name)
+        if value:
+            os.environ[name] = value
 
 
 def _yir_call(
