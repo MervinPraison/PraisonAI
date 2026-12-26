@@ -54,7 +54,10 @@ class GatewayApprovalBackend:
                  Falls back to the global singleton.
         timeout: Seconds to wait for a human decision (default 120).
         notify_url: Optional HTTP endpoint to POST a notification when
-                    a request is pending (e.g. Slack webhook).
+                    a request is pending (e.g. a push relay). Values that
+                    look like secrets are masked, as far as they can be
+                    recognised. In ``gateway.yaml`` it is
+                    ``approval_notify_url`` of a channel.
 
     Example::
 
@@ -174,9 +177,10 @@ class GatewayApprovalBackend:
             run_generation=run_generation,
         )
 
-        # Fire optional notification (fire-and-forget)
+        # Fire optional notification (fire-and-forget). A request that is settled
+        # already (allow-always, superseded turn) has nothing to answer.
         pending_notify = None
-        if self._notify_url:
+        if self._notify_url and not future.done():
             pending_notify = asyncio.create_task(self._notify(request_id, request))
 
         # Wait for resolution (fail-closed on timeout)
@@ -245,12 +249,14 @@ class GatewayApprovalBackend:
         """
         try:
             import aiohttp
+            from praisonaiagents.context.artifacts import redact_content
 
             payload = {
                 "request_id": request_id,
                 "status": status,
                 "tool_name": request.tool_name,
-                "arguments": request.arguments,
+                # The URL may be a third-party relay. The gateway API has the full request.
+                "arguments": redact_content(request.arguments),
                 "agent_name": request.agent_name,
                 "risk_level": request.risk_level,
             }
@@ -263,4 +269,5 @@ class GatewayApprovalBackend:
         except ImportError:
             logger.debug("aiohttp not installed — skipping notify webhook")
         except Exception as exc:
-            logger.warning("Notify webhook failed: %s", exc)
+            # Not the message: it can hold the URL, and that can hold a token.
+            logger.warning("Notify webhook failed: %s", type(exc).__name__)
