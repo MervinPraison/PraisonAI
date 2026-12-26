@@ -328,7 +328,9 @@ class BotHandler:
             knowledge_sources=agent_config_dict.get("knowledge", []) if isinstance(agent_config_dict.get("knowledge"), list) else [],
             web_search=agent_config_dict.get("web_search", False),
             web_search_provider=agent_config_dict.get("web_search_provider", "duckduckgo"),
-            tools=agent_config_dict.get("tools", []) or [],
+            # Taken out of the block: ``_load_agent`` adds the tools of both. A file
+            # tool is a new object each time, so the agent refused the second one.
+            tools=agent_config_dict.pop("tools", None) or [],
             model=agent_config_dict.get("model") or agent_config_dict.get("llm"),
             auto_approve=agent_config_dict.get("auto_approve", False),
             stream=channel.streaming.mode != "off" if channel.streaming else False,
