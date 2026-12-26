@@ -35,7 +35,7 @@ describe('questions to a database in words', () => {
         async connect() { return { query: async () => ({ rows: [{ id: 1 }], rowCount: 1, fields: [] }), release() {} }; }
         async end() {}
       },
-    }), { virtual: true });
+    }));
   });
   afterAll(async () => {
     jest.dontMock('pg');

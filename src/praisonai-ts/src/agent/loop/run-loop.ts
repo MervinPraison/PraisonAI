@@ -29,8 +29,6 @@ export interface LoopInput extends Pick<ModelRequest, 'tools' | 'toolChoice' | '
   replies?: ModelReply[];
   /** Calls at the end of `messages` that have no result yet. They run before the model is asked. */
   unanswered?: LoopToolCall[];
-  /** The ids of all calls of the run so far, when a call may not have one that an earlier round used. */
-  usedIds?: Set<string>;
 }
 
 /** The answer, and how the run came to it. */
@@ -56,7 +54,7 @@ export async function runLoop(run: LoopInput): Promise<LoopEnd> {
       if (partialText || code === 'TOKEN_LIMIT' || code === 'REFUSED') run.replies?.push({ text: partialText ?? '' });
       throw error;
     }
-    if (reply.toolCalls) reply.toolCalls = withOwnIds(reply.toolCalls, run.usedIds);
+    if (reply.toolCalls) reply.toolCalls = withOwnIds(reply.toolCalls);
     run.replies?.push(reply);
     // A model that does not look at the signal answers too late.
     if (signal?.aborted) throw cancelledOr(undefined, signal, reply.text);

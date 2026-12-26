@@ -267,6 +267,27 @@ it('sends the model the conversation that the first process had', async () => {
   expect(second.requests[0].messages).toEqual(whole.requests[2].messages);
 });
 
+it('counts a round of Python that has its result, but not its end', async () => {
+  const id = 'python';
+  await journal.openRun(id, { agent: 'Shop', task: 'Order it' });
+  const message = { role: 'assistant', content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'pay', arguments: '{"n":1}' } }] };
+  await journal.append([
+    { runId: id, seq: 0, kind: 'model_decision', payload: { message } },
+    { runId: id, seq: 0, kind: 'tool_call', payload: { name: 'pay', args: { n: 1 }, tool_call_id: 'c1', idempotency_key: 'k' } },
+    { runId: id, seq: 0, kind: 'tool_result', payload: { tool_call_id: 'c1', result: 'paid 1' } },
+  ]);
+  const model = mockModel(['Ordered.']);
+  // A tool that must be called is for the first round only.
+  await make([], { llm: model }).start('Order it', { resumeRunId: id, toolChoice: 'required' });
+  expect(model.requests[0].params.toolChoice).toBe('auto');
+});
+
+it('is cancelled, when that comes before the model is asked', async () => {
+  const id = await cutOff([call('c1', 'pay', { n: 1 })]);
+  await expect(make([]).start('Order it', { resumeRunId: id, signal: AbortSignal.abort() })).rejects.toMatchObject({ code: 'CANCELLED' });
+  expect((await journal.runMeta(id))?.status).toBe('cancelled');
+});
+
 it('restores once when the answer is asked for again', async () => {
   const id = await cutOff([call('c1', 'pay', { n: 1 })]);
   const model = mockModel([modelError(503), 'bad', call('c2', 'pay', { n: 2 }), 'good']);
@@ -315,7 +336,7 @@ it('tells the whole run in its outcome', async () => {
   expect(run).toMatchObject({ succeeded: true, output: 'Ordered.' });
   expect(run.steps.map(({ toolCalls }) => toolCalls)).toEqual([
     [{ callId: 'call_0', name: 'pay', args: { n: 1 }, ok: true, output: 'paid 1' }],
-    [{ callId: expect.stringMatching(/^call_\w{32}$/), name: 'pay', args: { n: 2 }, ok: true, output: 'paid 2' }], []]);
+    [{ callId: 'call_0', name: 'pay', args: { n: 2 }, ok: true, output: 'paid 2' }], []]);
   expect(run.messages.map(({ role }) => role)).toEqual(['user', 'assistant', 'tool', 'assistant', 'tool', 'assistant']);
 });
 

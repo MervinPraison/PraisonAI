@@ -67,12 +67,12 @@ const around = createAsyncStore<DurableRun>(AsyncLocalStorage);
  * @param task - the prompt as the caller gave it, before hooks and templates
  */
 export async function runDurably(
-  agent: Agent, task: string, options: AgentChatOptions | undefined, run: (options?: AgentChatOptions) => Promise<string>,
+  agent: Agent, task: string, options: AgentChatOptions | undefined, run: (options?: AgentChatOptions) => Promise<string>, signal?: AbortSignal,
 ): Promise<string> {
   const outer = around.getStore();
   const { resumeRunId } = options ?? {};
   if (outer && !outer.over && resumeRunId === undefined) return run(options);
-  const durable = new DurableRun(agent, task);
+  const durable = new DurableRun(agent, task, signal);
   try {
     if (resumeRunId !== undefined) await durable.resume(resumeRunId);
     const answer = await around.run(durable, () => run(withRunMark(options, { durable })));
@@ -89,11 +89,12 @@ export class DurableRun {
   /** Nothing is written any more: what a tool still does after a cancelled run is not part of it. */
   over = false;
   private readonly journal: RunJournal;
-  private signal?: AbortSignal;
   private beginning?: Promise<void>;
   private release?: (over: boolean) => void;
-  /** The calls of this round that have no result yet, with their numbers. */
-  private readonly open = new Map<string, number>();
+  /** The calls of this round that have no result yet, by their id in the conversation. `id` is the one in the journal. */
+  private readonly open = new Map<string, { seq: number; id: string }>();
+  /** The results are written one after the other. */
+  private writing: Promise<unknown> = Promise.resolve();
   private seq = 0;
   private round = 0;
   /** Set when the run goes on: what it did before. The last round may have calls without a result. */
@@ -101,12 +102,15 @@ export class DurableRun {
   /** The calls of that last round. */
   private readonly cutOff = new Map<string, EarlierCall>();
   private unanswered?: LoopToolCall[];
-  /** The ids of all calls. Some servers begin again with `call_0` in each round, and Python finds a result by its id alone. */
-  readonly usedIds = new Set<string>();
+  /**
+   * The ids in the journal. Some servers begin again with `call_0` in each round, and Python finds a result by its id
+   * alone. The conversation keeps the id of the server: providers know their own call by it.
+   */
+  private readonly usedIds = new Set<string>();
   /** The calls that have their result from before, for who reports the steps of the run. */
   readonly restored: RunToolCall[] = [];
 
-  constructor(private readonly agent: Agent, private readonly task: string) {
+  constructor(private readonly agent: Agent, private readonly task: string, private signal?: AbortSignal) {
     this.journal = new RunJournal(agent.journalPath);
   }
 
@@ -177,11 +181,12 @@ export class DurableRun {
       this.unanswered = toolCalls;
       for (const one of calls) {
         this.cutOff.set(one.call.id, one);
-        if (!isAnswered(one)) this.open.set(one.call.id, one.seq);
+        if (!isAnswered(one)) this.open.set(one.call.id, { seq: one.seq, id: one.call.id });
       }
     }
     // Python's rows do not tell which calls were one round, but how many rounds have ended.
-    return Math.min(rounds.length, ended + (this.unanswered ? 1 : 0));
+    // It may have been killed between a result and the end of its round, but the model was asked.
+    return Math.min(rounds.length, Math.max(1, ended + (this.unanswered ? 1 : 0)));
   }
 
   /** The calls at the end of the restored conversation that still need an answer. Given once. */
@@ -236,41 +241,47 @@ export class DurableRun {
     if (this.open.size) return;
     this.cutOff.clear();
     const { round } = this;
-    const events = calls.map((call, at) => {
-      this.open.set(call.id, this.seq + at);
+    const own = withOwnIds([...calls], this.usedIds);
+    const events = own.map((call, at) => {
       // One call in each message, as Python writes it. The whole call: some providers add fields that they want back.
       return this.event(this.seq + at, 'model_decision', { message: { role: 'assistant', content: at === 0 ? text ?? '' : '', tool_calls: [call] }, round });
     });
-    this.seq += calls.length;
     const names = calls.map((call) => `"${call.function.name}"`).join(', ');
     await this.write(`so ${calls.length === 1 ? 'the tool' : 'the tools'} ${names} ${calls.length === 1 ? 'was' : 'were'} not run`,
       () => this.journal.append(events, true));
+    for (const [at, { id }] of calls.entries()) this.open.set(id, { seq: this.seq + at, id: own[at].id });
+    this.seq += calls.length;
   }
 
   /** The tool begins now. */
   async begins({ id, name, args }: { id: string; name: string; args: unknown }): Promise<DurableCall> {
     const late = () => { if (this.over) throw new Error(`The run was over before the tool "${name}" began.`); };
     late();
-    const seq = this.open.get(id)!;
+    const { seq, id: written } = this.open.get(id)!;
     const begun = this.cutOff.get(id)?.begun;
     const idempotencyKey = String(begun?.idempotency_key ?? `${this.runId}:${seq}:${name}`);
     await this.write(`so the tool "${name}" was not run`,
-      () => this.journal.append(this.event(seq, 'tool_call', { name, args, tool_call_id: id, idempotency_key: idempotencyKey }), !begun));
+      () => this.journal.append(this.event(seq, 'tool_call', { name, args, tool_call_id: written, idempotency_key: idempotencyKey }), !begun));
     late();
     return { runId: this.runId, idempotencyKey, ...(begun && { resumed: true }) };
   }
 
   /** The call has its result, also when it was refused or failed: `result` is the text that the model reads. */
-  async ended(id: string, result: string, ok: boolean): Promise<void> {
+  ended(id: string, result: string, ok: boolean): Promise<void> {
+    const work = this.writing.then(() => this.writeResult(id, result, ok));
+    this.writing = work.catch(() => undefined);
+    return work;
+  }
+
+  private async writeResult(id: string, result: string, ok: boolean): Promise<void> {
     if (this.over) return;
-    const seq = this.open.get(id)!;
-    this.open.delete(id);
-    const events = [this.event(seq, 'tool_result', { tool_call_id: id, result, ok })];
-    if (this.open.size === 0) {
-      events.push(this.event(this.round, 'iteration', { index: this.round }));
-      this.round++;
-    }
+    const { seq, id: written } = this.open.get(id)!;
+    const events = [this.event(seq, 'tool_result', { tool_call_id: written, result, ok })];
+    const last = this.open.size === 1;
+    if (last) events.push(this.event(this.round, 'iteration', { index: this.round }));
     await this.write('so the run ends here: a tool has ended whose result is not on the disk', () => this.journal.append(events, true));
+    this.open.delete(id);
+    if (last) this.round++;
   }
 
   /** How a run that threw `error` ended. Undefined: it did not, and can go on later, when a server is back for example. */

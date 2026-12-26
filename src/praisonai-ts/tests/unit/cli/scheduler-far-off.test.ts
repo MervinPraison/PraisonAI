@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { createScheduler, Scheduler } from '../../../src/cli/features/scheduler';
 import { Heartbeat } from '../../../src/agent/heartbeat';
+import { reportUnhandledRejections } from '../../helpers/unhandled-rejections';
 
 const DAY = 24 * 60 * 60 * 1000;
 
@@ -101,5 +102,42 @@ describe('schedules further away than one timer can wait', () => {
     expect(start).toHaveBeenCalledTimes(2);
     heartbeat.stop();
     expect(jest.getTimerCount()).toBe(0);
+  });
+});
+
+describe('a scheduled task that fails in an unusual way', () => {
+  const logged = jest.spyOn(console, 'error');
+  let scheduler: Scheduler;
+  beforeEach(() => {
+    jest.useFakeTimers();
+    logged.mockImplementation(() => undefined);
+    scheduler = createScheduler();
+  });
+  afterEach(() => {
+    scheduler.stop();
+    jest.useRealTimers();
+    logged.mockRestore();
+  });
+
+  it('goes on when async callbacks reject', async () => {
+    const task = jest.fn(async () => { if (task.mock.calls.length > 1) throw new Error('no'); });
+    const callback = jest.fn(async () => { throw new Error('mail is down'); });
+    scheduler.add({ name: 'often', interval: 1000, task, onComplete: callback, onError: callback });
+    scheduler.start();
+    await jest.advanceTimersByTimeAsync(3000);
+    expect(task).toHaveBeenCalledTimes(3);
+    expect(callback).toHaveBeenCalledTimes(3);
+    await reportUnhandledRejections();
+    expect(logged.mock.calls.flat().join('\n')).toContain('mail is down');
+  });
+
+  it('goes on when a task rejects without a reason', async () => {
+    const task = jest.fn(() => Promise.reject());
+    const id = scheduler.add({ name: 'often', interval: 1000, task });
+    scheduler.start();
+    await jest.advanceTimersByTimeAsync(2000);
+    expect(task).toHaveBeenCalledTimes(2);
+    await reportUnhandledRejections();
+    expect(scheduler.getTask(id)).toMatchObject({ status: 'error', lastError: 'undefined' });
   });
 });
