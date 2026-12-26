@@ -250,6 +250,30 @@ class WebSocketTransport:
         
         logger.debug("WebSocket connection closed")
 
+class _OwnedContext:
+    """Enter and exit a context in one task; anyio refuses an exit from another."""
+
+    def __init__(self, context):
+        self._context = context
+
+    async def __aenter__(self):
+        entered = asyncio.get_running_loop().create_future()
+        self._exit = asyncio.Event()
+        async def hold():
+            async with self._context as value:
+                entered.set_result(value)
+                await self._exit.wait()
+        self._task = asyncio.create_task(hold())
+        await asyncio.wait([entered, self._task], return_when=asyncio.FIRST_COMPLETED)
+        if not entered.done():
+            self._task.result()  # raises what stopped the enter
+        return entered.result()
+
+    async def __aexit__(self, *exc_info):
+        self._exit.set()
+        await self._task
+
+
 class WebSocketMCPTool(RemoteMCPTool):
     """
     A wrapper for an MCP tool that can be used with praisonaiagents.
@@ -367,7 +391,7 @@ class WebSocketMCPClient:
             await self.transport.connect()
             read_stream, write_stream = self._create_streams()
             startup.callback(self._cancel_pumps)
-            self._session_context = ClientSession(read_stream, write_stream)
+            self._session_context = _OwnedContext(ClientSession(read_stream, write_stream))
             self.session = await startup.enter_async_context(self._session_context)
             await self.session.initialize()
             logger.debug("Listing tools...")

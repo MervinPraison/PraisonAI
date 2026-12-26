@@ -310,14 +310,13 @@ def ws_server():
     seen = []
 
     def handler(ws):
-        seen.append(ws.request.headers)
         for raw in ws:
             msg = json.loads(raw)
             if "id" not in msg:
                 continue
             if msg["method"] == "initialize":
                 result = {
-                    "protocolVersion": "2025-11-25",
+                    "protocolVersion": msg["params"]["protocolVersion"],
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "test", "version": "1"},
                 }
@@ -329,7 +328,11 @@ def ws_server():
                 result = {"content": [{"type": "text", "text": f"echo: {text}"}]}
             ws.send(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}))
 
-    with serve(handler, "127.0.0.1", 0, subprotocols=["mcp"]) as server:
+    # recorded before the handshake response, so the client cannot outrun it
+    def record(conn, request):
+        seen.append(request.headers)
+
+    with serve(handler, "127.0.0.1", 0, subprotocols=["mcp"], process_request=record) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         yield f"ws://127.0.0.1:{server.socket.getsockname()[1]}", seen
@@ -350,18 +353,22 @@ class TestWebSocketLiveConnection:
 
         assert seen[0]["Mcp-Session-Id"] == "abc"
 
-    def test_mcp_lists_and_calls_tools(self, ws_server):
+    def test_mcp_lists_and_calls_tools(self, ws_server, caplog):
         pytest.importorskip("mcp")
         from praisonaiagents import MCP
+        from praisonaiagents.mcp.mcp_websocket import logger
 
         url, _ = ws_server
         mcp = MCP(url, timeout=10)
+        # set after construction, which resets the logger level
+        caplog.set_level("DEBUG", logger=logger.name)
         try:
             tools = list(mcp)
             assert [t.__name__ for t in tools] == ["echo"]
             assert "echo: hi" in str(tools[0](text="hi"))
         finally:
             mcp.shutdown()
+        assert "session context exit failed" not in caplog.text
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
