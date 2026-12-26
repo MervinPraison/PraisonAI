@@ -2015,12 +2015,22 @@ class WebSocketGateway:
 
             Returns HTTP 200 only when the gateway is fully started and not
             draining. Returns 503 during startup and graceful shutdown so a
-            load balancer stops routing new connections before drain begins.
+            load balancer stops routing new connections before drain begins,
+            and for the other reasons listed at ``_readiness_failures``.
+
+            ``degraded`` lists channels that are down but do not block
+            readiness; they never change the status code.
             """
             failing = await self._readiness_failures()
+            degraded = self._channel_readiness()[1]
             uptime = time.time() - self._started_at if self._started_at else 0
             return JSONResponse(
-                {"ready": not failing, "failing": failing, "uptime": uptime},
+                {
+                    "ready": not failing,
+                    "failing": failing,
+                    "degraded": degraded,
+                    "uptime": uptime,
+                },
                 status_code=200 if not failing else 503,
             )
         
@@ -9485,8 +9495,8 @@ class WebSocketGateway:
     def _unhealthy_channels(self) -> List[Tuple[str, Any]]:
         """Return [(name, status)] for channels in a FAILED supervision state.
 
-        A channel that is paused/stopped is treated as not-blocking readiness;
-        only FAILED channels (unrecoverable or actively erroring) are reported.
+        Only FAILED channels (unrecoverable) are reported. ``_channel_readiness``
+        decides whether they block readiness.
         """
         unhealthy: List[Tuple[str, Any]] = []
         try:
@@ -9532,7 +9542,8 @@ class WebSocketGateway:
         - ``startup-pending`` while the gateway has not finished starting.
         - ``draining`` during graceful shutdown so LBs stop routing first.
         - ``event-loop`` when the asyncio loop is saturated/blocked.
-        - ``channel:<name>`` for each channel in a FAILED supervision state.
+        - ``channel:<name>`` for each FAILED channel, but only when no other
+          channel is serving (see ``_channel_readiness``).
         """
         failing: List[str] = []
         if self._draining:
@@ -9541,8 +9552,46 @@ class WebSocketGateway:
             failing.append("startup-pending")
         if not await self._event_loop_responsive():
             failing.append("event-loop")
-        failing += [f"channel:{name}" for name, _ in self._unhealthy_channels()]
+        failing += self._channel_readiness()[0]
         return failing
+
+    def _channel_readiness(self) -> Tuple[List[str], List[str]]:
+        """Split channels that are down into ``(failing, degraded)``.
+
+        FAILED channels block readiness only while no other channel serves;
+        otherwise they are degraded, so one bad channel does not take the whole
+        gateway out of a load balancer. A channel that waits to reconnect, or
+        for a credential, is degraded and never blocks readiness by itself: it
+        can recover without a restart.
+        """
+        failed = self._unhealthy_channels()
+        failing = [f"channel:{name}" for name, _ in failed]
+        if any(status is None for _, status in failed):
+            return failing, []  # supervision could not be inspected: fail closed
+
+        now = time.time()
+        serving = False
+        degraded = {f"channel:{name}" for name in self._degraded_channels}
+        for name, status in self._channel_supervisor.get_all_status().items():
+            if status.state in (ChannelState.FAILED, ChannelState.PAUSED):
+                continue
+            # The supervisor keeps RUNNING while it backs off before a retry.
+            if status.state == ChannelState.CREDENTIAL_UNAVAILABLE or (
+                status.state == ChannelState.RUNNING
+                and (status.next_retry_at or 0) > now
+            ):
+                degraded.add(f"channel:{name}")
+            # Webhook channels are STOPPED but serving once start() returns. After
+            # an error STOPPED proves nothing: some adapters keep ``is_running``
+            # set when they fail, and then their next start() returns at once.
+            elif getattr(self._channel_bots.get(name), "is_running", False) and (
+                status.state == ChannelState.RUNNING or not status.last_error
+            ):
+                serving = True
+        if serving:
+            degraded.update(failing)
+            failing = []
+        return failing, sorted(degraded)
 
     # ── Scheduled delivery ────────────────────────────────────────────
 
