@@ -3,6 +3,7 @@
  * arrives in small pieces. Reading it must stay cheap and must not change it.
  */
 import { readEventData, withFinishReasons } from '../../../src/llm/sse';
+import { processorTime } from '../../helpers/wait';
 
 /** A response whose body arrives `size` bytes at a time. */
 function inPieces(text: string, size: number): Response {
@@ -35,11 +36,11 @@ describe('event streams that arrive in pieces', () => {
   });
 
   it('take time in proportion to the length of a line', async () => {
-    // Searching the whole pending line for every piece took several seconds.
-    const line = `data: {"x":"${'a'.repeat(4 * 1024 * 1024)}"}`;
-    const started = performance.now();
-    expect((await data(`${line}\n\n`, 1400))[0]).toHaveLength(line.length - 6);
-    expect(await fixed(`${line}\n\n`, 1400)).toHaveLength(line.length + 2);
-    expect(performance.now() - started).toBeLessThan(2500);
+    // Searching the whole pending line for every piece took twenty seconds.
+    const line = `data: {"x":"${'a'.repeat(8 * 1024 * 1024)}"}`;
+    expect(await processorTime(async () => {
+      expect((await data(`${line}\n\n`, 1400))[0]).toHaveLength(line.length - 6);
+      expect(await fixed(`${line}\n\n`, 1400)).toHaveLength(line.length + 2);
+    })).toBeLessThan(5000);
   });
 });
