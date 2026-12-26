@@ -18,16 +18,16 @@ This report compares **Python SDK feature categories** against **Python document
 | Category | Features | Docs | Lines |
 |----------|----------|------|-------|
 | ✅ AGUI | 1 | 2 | 716 |
-| ✅ Agent | 22 | 65 | 20506 |
+| ✅ Agent | 22 | 65 | 20525 |
 | ✅ Agent-to-Agent (A2A) | 1 | 7 | 3459 |
 | ✅ Agent-to-User (A2U) | 1 | 3 | 725 |
-| ✅ Approval | 1 | 10 | 5041 |
+| ✅ Approval | 1 | 10 | 5052 |
 | ✅ Audio | 2 | 12 | 1051 |
 | ✅ Auto Generation | 5 | 12 | 4131 |
 | ✅ Autonomy | 3 | 7 | 3158 |
 | ✅ Bots | 7 | 42 | 17530 |
 | ✅ Budget | 1 | 1 | 287 |
-| ✅ CLI | 5 | 128 | 39488 |
+| ✅ CLI | 5 | 128 | 39522 |
 | ✅ Chunking | 2 | 1 | 295 |
 | ✅ Citations | 2 | 1 | 202 |
 | ✅ Code Execution | 2 | 14 | 4710 |
@@ -40,27 +40,27 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Evaluation | 1 | 9 | 3824 |
 | ✅ Events | 1 | 2 | 795 |
 | ✅ Execution | 3 | 5 | 1898 |
-| ✅ Failover | 2 | 1 | 580 |
+| ✅ Failover | 2 | 1 | 621 |
 | ✅ Files | 2 | 7 | 2734 |
 | ✅ Flow | 1 | 3 | 815 |
 | ✅ Gateway | 7 | 113 | 42632 |
-| ✅ Guardrails | 5 | 5 | 3100 |
+| ✅ Guardrails | 5 | 5 | 3180 |
 | ✅ Handoffs | 11 | 6 | 3216 |
-| ✅ Hooks | 2 | 9 | 5645 |
+| ✅ Hooks | 2 | 9 | 5649 |
 | ✅ Image | 1 | 12 | 1880 |
 | ✅ Knowledge | 4 | 17 | 5654 |
-| ✅ LLM | 3 | 19 | 7737 |
+| ✅ LLM | 3 | 19 | 7744 |
 | ✅ Loops | 4 | 5 | 1650 |
 | ✅ MCP | 1 | 71 | 18669 |
 | ✅ Memory | 6 | 17 | 6833 |
 | ✅ OCR | 2 | 1 | 239 |
-| ✅ Observability | 2 | 24 | 2944 |
+| ✅ Observability | 2 | 24 | 2978 |
 | ✅ Optimizer | 1 | 2 | 794 |
 | ✅ Output | 3 | 6 | 1589 |
 | ✅ Parallel Execution | 3 | 2 | 546 |
-| ✅ Planning | 6 | 7 | 2016 |
+| ✅ Planning | 6 | 7 | 2046 |
 | ✅ Plugins | 8 | 8 | 5191 |
-| ✅ Prompts | 2 | 9 | 2165 |
+| ✅ Prompts | 2 | 9 | 2166 |
 | ✅ Providers | 1 | 52 | 8946 |
 | ✅ Query | 1 | 2 | 736 |
 | ✅ RAG | 5 | 14 | 3131 |
@@ -68,16 +68,16 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Reflection | 3 | 3 | 753 |
 | ✅ Retrieval | 2 | 4 | 1051 |
 | ✅ Routing | 1 | 2 | 430 |
-| ✅ Sandbox | 5 | 7 | 3706 |
-| ✅ Security | 1 | 3 | 3418 |
+| ✅ Sandbox | 5 | 7 | 3781 |
+| ✅ Security | 1 | 3 | 3429 |
 | ✅ Sessions | 4 | 20 | 8704 |
 | ✅ Skills | 6 | 15 | 5995 |
 | ✅ Tasks | 2 | 10 | 3634 |
 | ✅ Telemetry | 1 | 2 | 681 |
 | ✅ Templates | 1 | 8 | 1810 |
-| ✅ Tools | 13 | 136 | 45637 |
+| ✅ Tools | 13 | 137 | 45921 |
 | ✅ Tracing | 3 | 2 | 139 |
-| ✅ Vector Store | 1 | 12 | 1227 |
+| ✅ Vector Store | 1 | 12 | 1243 |
 | ✅ Video | 2 | 13 | 1967 |
 | ✅ Vision | 2 | 1 | 335 |
 | ✅ Web | 3 | 10 | 2908 |
@@ -87,7 +87,7 @@ This report compares **Python SDK feature categories** against **Python document
 
 These docs exist but don't match any implemented feature category:
 
-- ℹ️ Database (35 docs, 7359 lines)
+- ℹ️ Database (35 docs, 7375 lines)
 - ℹ️ Documents (1 docs, 810 lines)
 - ℹ️ Teams (2 docs, 422 lines)
 
