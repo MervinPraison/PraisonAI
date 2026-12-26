@@ -130,7 +130,10 @@ class FunctionTool(BaseTool):
         input_guardrails: Optional[Any] = None,
         output_guardrails: Optional[Any] = None
     ):
-        func = _named_function(func)  # a partial, a callable object or a lambda
+        given_func, func = func, _named_function(func)  # a partial, a callable object or a lambda
+        if name and func is not given_func:
+            # A call also finds a tool by __name__: it must not take the calls of the function behind it.
+            func.__name__ = func.__qualname__ = name
         self._func = func
         # Restart-safety contract for durable resume (see BaseTool.restart_safe).
         self.restart_safe = restart_safe

@@ -109,6 +109,54 @@ def test_the_same_tool_object_twice_is_kept_once(tool_registry):
     assert names(agent.tools) == ["search", "add"]
 
 
+TOOL_FILE = """
+from praisonaiagents import tool
+from praisonaiagents.tools import BaseTool
+
+@tool
+def search(query: str) -> str:
+    return query
+
+def plain(query: str) -> str:
+    return query
+
+class Notes(BaseTool):
+    name = "notes"
+    description = "Notes"
+
+    def run(self, query: str) -> str:
+        return query
+
+notes = Notes()
+"""
+
+
+def _load(path):
+    spec = importlib.util.spec_from_file_location("local_tools", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_tools_of_a_file_loaded_twice_are_kept_once(tool_registry, tmp_path):
+    # `praisonai run --agent X` does this for a tool of .praisonai/tools/ that X lists by name.
+    path = tmp_path / "local_tools.py"
+    path.write_text(TOOL_FILE)
+    first, second = _load(path), _load(path)
+    agent = make(tools=["search", first.plain, first.notes, second.search, second.plain, second.notes])
+    assert agent.tools == [first.search, first.plain, first.notes]
+
+
+@pytest.mark.parametrize("name", ["search", "plain", "notes"])
+def test_same_named_tools_of_two_files_are_refused(tool_registry, tmp_path, name):
+    for folder in ("a", "b"):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / "local_tools.py").write_text(TOOL_FILE)
+    tools = [getattr(_load(tmp_path / folder / "local_tools.py"), name) for folder in ("a", "b")]
+    with pytest.raises(DuplicateToolNameError, match=f"Duplicate tool name {name!r}"):
+        make(tools=tools)
+
+
 def add(a: int, b: int) -> int:
     """Add two numbers.
 
@@ -238,6 +286,14 @@ def test_tool_accepts_a_partial_with_and_without_a_name(tool_registry):
     assert asyncio.run(agent.execute_tool_async("x", {"b": "3"})) == 4
 
 
+def test_named_partial_does_not_take_the_calls_of_its_function(tool_registry):
+    agent = make(tools=[tool(functools.partial(add, 1), name="add_one"), add])
+    arguments = {"a": 5, "b": 3}
+    assert agent.execute_tool("add", dict(arguments)) == 8
+    assert asyncio.run(agent.execute_tool_async("add", dict(arguments))) == 8
+    assert agent.execute_tool("add_one", {"b": 3}) == 4
+
+
 def test_partial_still_asks_for_the_approval_of_its_tool():
     class Mail:
         approval_actions = {"send": "high", "list": None}
@@ -299,6 +355,32 @@ def test_disabled_plugin_revokes_its_lambda_from_a_clone(monkeypatch):
     assert names(clone.tools) == ["lambda_tool"]
     manager.disable("char_tools")
     assert clone._format_tools_for_completion() == []
+
+
+def test_lambda_of_two_plugins_stays_while_one_is_enabled(monkeypatch):
+    echo = lambda text="a": text  # noqa: E731
+
+    class LambdaPlugin(_ToolPlugin):
+        def __init__(self, name):
+            super().__init__()
+            self._name = name
+
+        @property
+        def info(self):
+            return PluginInfo(name=self._name)
+
+        def get_tools(self):
+            return [echo]
+
+    manager = PluginManager()
+    monkeypatch.setattr(manager_mod, "_default_manager", manager)
+    assert manager.register(LambdaPlugin("one")) and manager.register(LambdaPlugin("two"))
+    agent = make()
+    assert names(agent.tools) == ["lambda_tool"]
+    manager.disable("one")
+    assert len(agent._format_tools_for_completion()) == 1
+    manager.disable("two")
+    assert agent._format_tools_for_completion() == []
 
 
 def make(**kwargs):

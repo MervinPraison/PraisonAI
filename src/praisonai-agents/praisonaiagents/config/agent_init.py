@@ -1127,6 +1127,27 @@ class DuplicateToolNameError(ValueError, PraisonAIError):
     """Raised when distinct Python callables share an advertised tool name."""
 
 
+def _loaded_twice(first, second):
+    """Whether both tools are one definition of a file that was loaded twice.
+
+    The CLI does that: ``--agent`` or ``--tools`` names a tool of ``.praisonai/tools/``, and
+    the discovery of that folder loads its files again.
+    """
+    from inspect import isfunction, unwrap
+
+    if type(first).__qualname__ != type(second).__qualname__:
+        return False
+    a, b = (unwrap(getattr(tool, "_func", None) or (tool if isfunction(tool) else getattr(type(tool), "run", None)))
+            for tool in (first, second))
+    return (
+        isfunction(a) and isfunction(b)
+        and a.__globals__ is not b.__globals__
+        and a.__code__ == b.__code__ and a.__code__.co_filename == b.__code__.co_filename
+        and a.__qualname__ == b.__qualname__
+        and "<" not in a.__qualname__ and not a.__code__.co_filename.startswith("<")
+    )
+
+
 def _deduplicate_python_tools(tools, agent_name):
     """Name nameless callables, and check names that both the native and LiteLLM formatters advertise."""
     from inspect import isfunction, ismethod
@@ -1149,13 +1170,13 @@ def _deduplicate_python_tools(tools, agent_name):
             identity = (id(given.__func__), id(given.__self__)) if ismethod(given) else (id(given),)
             previous = names.get(name)
             if previous is not None:
-                if previous != identity:
+                if previous[0] != identity and not _loaded_twice(previous[1], tool):
                     raise DuplicateToolNameError(
                         f"Duplicate tool name {name!r} for agent {agent_name!r}. "
-                        "Rename one of the tools before registering both."
+                        "Rename one of the tools before registering both, for example with tool(func, name=...)."
                     )
                 continue
-            names[name] = identity
+            names[name] = (identity, tool)
         unique.append(tool)
     return unique
 

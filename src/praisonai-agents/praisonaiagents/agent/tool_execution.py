@@ -1234,7 +1234,14 @@ class ToolExecutionMixin:
             for tool in current_tools
             if (name := self._tool_name_for_plugin_merge(tool))
         } | {name for name, _tool in self._iter_active_named_tools()}
+        named = {}  # one function for a lambda that several plugins share
         for owner, tool in plugin_entries:
+            if self._tool_name_for_plugin_merge(tool) == "<lambda>":
+                # Named here and not when the agent is cloned: the owner is recorded by id.
+                from ..tools.schema import _named_function
+                if id(tool) not in named:
+                    named[id(tool)] = _named_function(tool)
+                tool = named[id(tool)]
             if id(tool) in existing_ids:
                 # Multiple enabled plugins may intentionally expose the same
                 # callable or hosted-tool object. Keep every owner so disabling
@@ -1263,11 +1270,6 @@ class ToolExecutionMixin:
                         plugin_owners[id(tool)] = owner_entries
                 continue
             name = self._tool_name_for_plugin_merge(tool)
-            if name == "<lambda>":
-                # Named here and not when the agent is cloned: the owner is recorded by id.
-                from ..tools.schema import _named_function
-                tool = _named_function(tool)
-                name = self._tool_name_for_plugin_merge(tool)
             function = tool.get("function") if isinstance(tool, dict) else None
             if (
                 isinstance(tool, dict)
