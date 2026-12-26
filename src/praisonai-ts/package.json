@@ -813,7 +813,10 @@
     "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\"",
     "prebuild": "npm run clean",
     "check:webview": "node scripts/webview-gate.mjs",
-    "check:examples": "tsc -p tsconfig.examples.json"
+    "check:examples": "tsc -p tsconfig.examples.json",
+    "test:live": "jest -c jest.live.config.ts",
+    "test:live:stand-in": "node -e \"process.env.LIVE_TEST_STAND_IN='1';require('jest').run(['-c','jest.live.config.ts',...process.argv.slice(1)])\" --",
+    "check:docs": "node scripts/check-doc-samples.mjs ."
   },
   "keywords": [
     "ai",
