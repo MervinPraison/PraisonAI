@@ -24,7 +24,7 @@
 |--------|-------|
 | Python Core Features | 435 |
 | Python Wrapper Features | 21 |
-| TypeScript Features | 2274 |
+| TypeScript Features | 2284 |
 | **Gap Count** | **4** |
 | Stub Exported (parity shim only) | 0 |
 | P0 (Critical) | 0 |
@@ -759,7 +759,7 @@ from praisonaiagents import AgentFlow, If, Include, Loop, MAX_NESTING_DEPTH, Par
 **Path:** `src/praisonai-ts/src`
 
 <details>
-<summary><strong>agent</strong> (240 exports)</summary>
+<summary><strong>agent</strong> (241 exports)</summary>
 
 ```typescript
 import { AGENT_RUN_STATUSES, Agent, AgentAnswerEvent, AgentAnswerOptions, AgentAsTool, AgentChatCallOptions, AgentChatOptions, AgentCostSummary, AgentEvent, AgentExecuteTask... } from 'praisonai';
@@ -768,7 +768,7 @@ import { AGENT_RUN_STATUSES, Agent, AgentAnswerEvent, AgentAnswerOptions, AgentA
 </details>
 
 <details>
-<summary><strong>ai</strong> (168 exports)</summary>
+<summary><strong>ai</strong> (173 exports)</summary>
 
 ```typescript
 import { AIAgentStep, AIEmbedManyResult, AIEmbedOptions, AIEmbedResult, AIFilePart, AIGenerateImageOptions, AIGenerateImageResult, AIGenerateObjectOptions, AIGenerateObjectResult, AIGenerateTextOptions... } from 'praisonai';
@@ -921,7 +921,7 @@ import { AgentApp, AgentAppConfig, AgentAppOptions, AgentAppProtocol, AgentOS, A
 </details>
 
 <details>
-<summary><strong>other</strong> (584 exports)</summary>
+<summary><strong>other</strong> (588 exports)</summary>
 
 ```typescript
 import { A2UI, A2UIAdapter, A2UINotInstalledError, A2UISystemPromptOptions, A2UIToolResultProtocol, A2UI_MIME_TYPE, AGENT_ERROR_KINDS, ARITY, AUTONOMY_PRESETS, ActionRecord... } from 'praisonai';

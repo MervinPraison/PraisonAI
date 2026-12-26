@@ -11,6 +11,7 @@ process.env.PRAISONAI_PARITY_SILENT = '1';
 jest.unmock('openai');
 
 import { Agent } from '../../../src/agent/simple';
+import { guardrail } from '../../../src/guardrails';
 import { BudgetExceededError } from '../../../src/tools/registry/types';
 
 const USAGE = { prompt_tokens: 1000, completion_tokens: 1000, total_tokens: 2000 };
@@ -245,4 +246,15 @@ describe('maxBudget on an AI SDK provider', () => {
     await expect(metered.generateText({})).rejects.toBeInstanceOf(BudgetExceededError);
     expect(provider.calls).toBe(2);
   });
+});
+
+test('a guardrail that cannot be judged because the budget is spent ends the run with that error', async () => {
+  const capped = agent({ maxBudget: 0.0014, guardrails: 'It is polite', maxGuardrailRetries: 0 });
+  await expect(capped.start('hi')).rejects.toBeInstanceOf(BudgetExceededError);
+  expect(bodies).toHaveLength(2);
+
+  // One that only warns still lets the answer through.
+  const spent = async () => { throw new BudgetExceededError('Judge', 1, 1); };
+  const warned = agent({ guardrails: [guardrail({ name: 'mild', check: spent, onFail: 'warn' })] });
+  await expect(warned.start('hi')).resolves.toBe('ok');
 });

@@ -368,7 +368,7 @@ export function validateWorkflowDefinition(definition: YAMLWorkflowDefinition): 
 // ============================================================================
 
 import { Agent } from '../agent/simple';
-import { unusedLimits, yamlLimits } from '../agent/features/yaml-limits';
+import { onOff, unusedLimits, yamlLimits } from '../agent/features/yaml-limits';
 import { Loop } from './loop';
 import { Repeat, type RepeatContext } from './repeat';
 import {
@@ -748,10 +748,6 @@ function warnUnsupported(place: string, kind: keyof typeof UNSUPPORTED | 'agent'
     : UNSUPPORTED[kind].filter((key) => config[key]);
   if (found.length > 0) warn(`${place}: ${found.map((key) => `'${key}'`).join(', ')} has no effect in a YAML workflow of the JavaScript SDK`);
 }
-
-/** `yes`, `no`, `on` and `off` where a setting is on or off, as Python reads them. Anything else stays as it is. */
-const onOff = (value: any): any =>
-  (typeof value !== 'string' ? value : /^(yes|on)$/i.test(value) ? true : /^(no|off)$/i.test(value) ? false : value);
 
 const warn = (message: string): void => { void Logger.warnAlways(message); };
 

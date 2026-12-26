@@ -203,6 +203,8 @@ export class Guardrail {
     try {
       return readResult(await this.check(content, context), this.name);
     } catch (error: any) {
+      // No verdict: a spent budget ends the run, not only this answer.
+      if (error?.name === 'BudgetExceededError' && this.onFail === 'block') throw error;
       return {
         status: 'failed',
         message: `Guardrail error: ${error.message}`,
