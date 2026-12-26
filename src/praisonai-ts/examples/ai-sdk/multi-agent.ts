@@ -5,14 +5,15 @@
  * Each agent has its own ID and the context is propagated to LLM calls.
  * 
  * Usage:
- *   npx ts-node examples/ai-sdk/multi-agent.ts
+ *   npm install ai @ai-sdk/openai        (Node 18 and 20: ai@6 @ai-sdk/openai@3)
+ *   npx tsx examples/ai-sdk/multi-agent.ts
  * 
  * Required environment variables:
  *   OPENAI_API_KEY - Your OpenAI API key
  */
 
-import { createAISDKBackend } from '../../src/llm/providers/ai-sdk';
-import type { AttributionContext } from '../../src/llm/providers/ai-sdk/types';
+import { createAISDKBackend } from 'praisonai/llm/providers/ai-sdk';
+import type { AttributionContext } from 'praisonai/llm/providers/ai-sdk/types';
 
 // Simulate multiple agents running in parallel
 async function runAgent(
@@ -35,7 +36,6 @@ async function runAgent(
       { role: 'system', content: `You are agent ${agentId}. Be concise.` },
       { role: 'user', content: task }
     ],
-    temperature: 0.7,
     maxTokens: 1000,
   });
 
