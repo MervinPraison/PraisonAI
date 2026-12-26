@@ -491,6 +491,26 @@ describe('with a sessionId', () => {
     }
   });
 
+  it('does not take a text before a tool for the answer, in a store without a place for tool calls', async () => {
+    const db = await store();
+    const id = await cutOff([{ text: 'I am paying.', toolCalls: [call('c1', 'pay', { n: 1 })] } as any], { db, sessionId: 's' });
+    await db.saveMessage({ id: `durable:${id}:0`, sessionId: 's', role: 'user', content: 'Order it', createdAt: 1 });
+    await db.saveMessage({ id: `durable:${id}:1`, sessionId: 's', role: 'assistant', content: 'I am paying.', createdAt: 2 });
+    await expect(make(['Ordered.'], { db, sessionId: 's' }).start('Order it', { resumeRunId: id })).resolves.toBe('Ordered.');
+  });
+
+  it.each(['stream', 'streamEvents'] as const)('shows an answer that was saved before, with %s', async (method) => {
+    const db = await store();
+    const id = await cutOff([call('c1', 'pay', { n: 1 })], { db, sessionId: 's' });
+    await db.saveMessage({ id: `durable:${id}:answer`, sessionId: 's', role: 'assistant', content: 'Ordered.', createdAt: 2 });
+    let text = '';
+    for await (const piece of make([], { db, sessionId: 's', stream: true })[method]('Order it', { resumeRunId: id })) {
+      if (typeof piece === 'string') text += piece;
+      else if (piece.type === 'text') text += piece.delta;
+    }
+    expect(text).toBe('Ordered.');
+  });
+
   it('leaves a turn out that is half there until its run goes on', async () => {
     const db = await store();
     await db.saveMessage({ id: 'durable:r1:0', sessionId: 's', role: 'user', content: 'Order it', createdAt: 1 });

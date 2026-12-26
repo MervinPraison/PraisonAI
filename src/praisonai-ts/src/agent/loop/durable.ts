@@ -222,12 +222,11 @@ export class DurableRun {
   async savedAnswer(db: DbAdapter, sessionId: string): Promise<string | undefined> {
     if (!this.resumed) return undefined;
     const rows = await db.getMessages(sessionId).catch(() => []);
-    const last = rows.filter(({ id }) => String(id).startsWith(this.rowId(''))).pop();
-    return last?.role === 'assistant' && !(last.toolCalls as unknown[] | undefined)?.length ? last.content ?? undefined : undefined;
+    return rows.find(({ id }) => id === this.rowId('answer'))?.content ?? undefined;
   }
 
-  /** The id of a message of this run in the `db`, the same after a resume, so that it is not kept twice. */
-  rowId(at: number | ''): string {
+  /** The id of a message of this run in the `db`, the same after a resume, so that it is not kept twice. The answer is written last. */
+  rowId(at: number | 'answer'): string {
     return `durable:${this.runId}:${at}`;
   }
 

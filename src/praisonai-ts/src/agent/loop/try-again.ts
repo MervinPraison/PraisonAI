@@ -5,7 +5,8 @@ import { runWithFallback } from '../features/fallback-models';
 import type { Agent } from '../simple';
 
 /** The stream ended before the answer did. By its code: the error may come from the other copy (CommonJS or ES module) of the package. */
-const isCutOff = (error: unknown) => (error as { code?: unknown } | undefined)?.code === 'INCOMPLETE';
+const isCutOff = (error: unknown) => codeOf(error) === 'INCOMPLETE';
+const codeOf = (error: unknown) => (error as { code?: unknown } | undefined)?.code;
 
 /**
  * `run` with the agent, again after each passing failure as `retry` says, and then with each of its
@@ -26,6 +27,8 @@ async function withRetry<T>(agent: Agent, run: () => Promise<T>, mayRepeat: () =
     try {
       return await run();
     } catch (error) {
+      // A durable run ends when its journal cannot be written, whatever `shouldRetry` says: the next step would not be on the disk.
+      if (codeOf(error) === 'JOURNAL_NOT_WRITTEN') throw error;
       const retryable = config.shouldRetry ? config.shouldRetry(error) : isTransientError(error) || isCutOff(error);
       if (!retryable || attempt >= config.maxRetries || !mayRepeat()) throw error;
       const delay = Math.min(config.baseDelay * 2 ** attempt, config.maxDelay);
