@@ -10,6 +10,7 @@ from praisonaiagents.tools import read_file, write_file, list_files
 content = read_file("example.txt")
 """
 
+import errno
 import os
 import json
 import hashlib
@@ -58,6 +59,41 @@ def _new_file_mode(directory: str) -> int:
     finally:
         os.close(fd)
         os.unlink(probe)
+
+
+def _match_existing_file(fd: int, path: str, st: os.stat_result) -> int:
+    """Give the staging file ``fd`` the group and access ACL of ``path``.
+
+    Returns the permission bits to apply. The staging file was created with
+    our group and the directory's default ACL, so copying only the mode
+    could hand the old file's group bits to another group, or widen the ACL
+    mask over named entries the old file never had.
+    """
+    mode = st.st_mode & 0o777
+    if hasattr(os, "fchown") and os.fstat(fd).st_gid != st.st_gid:
+        try:
+            os.fchown(fd, -1, st.st_gid)
+        except OSError:
+            # Can't keep the group, so don't give its bits to ours.
+            mode &= ~0o070
+    if hasattr(os, "getxattr"):
+        name = "system.posix_acl_access"
+        skip = (errno.ENODATA, errno.ENOTSUP, errno.EOPNOTSUPP)
+        try:
+            acl = os.getxattr(path, name)
+        except OSError as e:
+            if e.errno not in skip:
+                raise
+            acl = None
+        try:
+            if acl is None:
+                os.removexattr(fd, name)
+            else:
+                os.setxattr(fd, name, acl)
+        except OSError as e:
+            if e.errno not in skip:
+                raise
+    return mode
 
 
 def _render_with_line_numbers(lines, start_index, max_line_chars):
@@ -647,7 +683,8 @@ class FileTools:
                         # would have given. Set it through the descriptor so
                         # a swapped staging path can't redirect the chmod.
                         if os.path.isfile(safe_path):
-                            mode = os.stat(safe_path).st_mode & 0o777
+                            mode = _match_existing_file(
+                                f.fileno(), safe_path, os.stat(safe_path))
                         else:
                             mode = _new_file_mode(dest_dir)
                         # Flush first so a failing final write raises

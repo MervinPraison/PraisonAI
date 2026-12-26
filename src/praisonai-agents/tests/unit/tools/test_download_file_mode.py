@@ -1,5 +1,6 @@
 """download_file must leave the saved file with normal permissions."""
 import contextlib
+import errno
 import os
 import stat
 import struct
@@ -130,6 +131,79 @@ def test_new_file_mode_does_not_touch_umask(tools, tmp_path, monkeypatch, umask_
     assert calls == []
     assert _mode(tmp_path / "b.txt") == 0o644
     assert sorted(p.name for p in tmp_path.iterdir()) == ["b.txt"]
+
+
+def _acl_xattr(entries):
+    # Binary system.posix_acl_* format, version 2: (tag, perm, id) entries.
+    entry = struct.Struct("<HHI")
+    return struct.pack("<I", 2) + b"".join(entry.pack(*e) for e in entries)
+
+
+def _access_acl(path):
+    try:
+        return os.getxattr(str(path), "system.posix_acl_access")
+    except OSError:
+        return None
+
+
+@pytest.mark.parametrize("named", [None, 12345])
+def test_replacing_keeps_the_old_access_acl(tools, tmp_path, umask_022, named):
+    # The directory grants uid 54321 rw by default; the old file does not.
+    any_id = 0xFFFFFFFF
+    try:
+        os.setxattr(str(tmp_path), "system.posix_acl_default", _acl_xattr(
+            [(0x01, 6, any_id), (0x02, 6, 54321), (0x04, 4, any_id),
+             (0x10, 6, any_id), (0x20, 0, any_id)]))
+    except (AttributeError, OSError):
+        pytest.skip("POSIX ACLs not supported here")
+    target = tmp_path / "shared.txt"
+    target.write_text("old")
+    if named is None:
+        os.removexattr(str(target), "system.posix_acl_access")
+    else:
+        os.setxattr(str(target), "system.posix_acl_access", _acl_xattr(
+            [(0x01, 6, any_id), (0x02, 4, named), (0x04, 4, any_id),
+             (0x10, 4, any_id), (0x20, 0, any_id)]))
+    os.chmod(target, 0o640)
+    before = _access_acl(target)
+    result = tools.download_file("https://example.com/shared.txt", "shared.txt")
+    assert result["success"], result
+    assert target.read_bytes() == b"hello"
+    assert _access_acl(target) == before
+    assert _mode(target) == 0o640
+
+
+def test_replacing_keeps_the_old_group(tools, tmp_path):
+    other = [g for g in os.getgroups() if g != os.getegid()]
+    if not other or not hasattr(os, "chown"):
+        pytest.skip("needs a second group")
+    target = tmp_path / "group.txt"
+    target.write_text("old")
+    os.chown(target, -1, other[0])
+    os.chmod(target, 0o640)
+    result = tools.download_file("https://example.com/group.txt", "group.txt")
+    assert result["success"], result
+    assert os.stat(target).st_gid == other[0]
+    assert _mode(target) == 0o640
+
+
+def test_group_bits_dropped_if_group_cannot_be_kept(tools, tmp_path, monkeypatch):
+    other = [g for g in os.getgroups() if g != os.getegid()]
+    if not other or not hasattr(os, "fchown"):
+        pytest.skip("needs a second group")
+    target = tmp_path / "group.txt"
+    target.write_text("old")
+    os.chown(target, -1, other[0])
+    os.chmod(target, 0o664)
+
+    def fchown(fd, uid, gid):
+        raise PermissionError(errno.EPERM, "not allowed")
+
+    monkeypatch.setattr(os, "fchown", fchown)
+    result = tools.download_file("https://example.com/group.txt", "group.txt")
+    assert result["success"], result
+    assert os.stat(target).st_gid == os.getegid()
+    assert _mode(target) == 0o604
 
 
 def test_new_download_honours_default_acl(tools, tmp_path, umask_022):
