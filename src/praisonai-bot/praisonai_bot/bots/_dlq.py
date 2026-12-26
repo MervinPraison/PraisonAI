@@ -65,8 +65,6 @@ _sending_lock = threading.Lock()
 # A row of another running process counts as being sent for this long. After
 # that its pid may belong to an unrelated program.
 _OWNER_TRUST_SECONDS = 600
-# Own threads: the default pool can be full of agent turns that wait for a send.
-_store_threads = ThreadPoolExecutor(max_workers=4, thread_name_prefix="outbound-store")
 
 _EntryT = TypeVar("_EntryT")
 
@@ -424,6 +422,12 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
     # the durable-outbound contract holds even during recovery.
     _redelivering: Optional[tuple[str, str, str, str]] = None
 
+    def __init__(self, path: Union[str, Path], **limits: int) -> None:
+        # An own thread: the default pool can be full of agent turns that wait
+        # for a send. Only one, so replies are sent in the order they came.
+        self._thread = ThreadPoolExecutor(max_workers=1, thread_name_prefix="outbound-store")
+        super().__init__(path, **limits)
+
     @staticmethod
     def _park_signature(
         platform: str, channel_id: str, reply_text: str, thread_id: str, reply_to: str,
@@ -487,7 +491,7 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
             platform, channel_id, reply_text, thread_id, reply_to
         ):
             return -1
-        insert = asyncio.get_running_loop().run_in_executor(_store_threads, partial(
+        insert = asyncio.get_running_loop().run_in_executor(self._thread, partial(
             self._enqueue_outbound_sync, platform=platform, channel_id=channel_id,
             reply_text=reply_text, error="", thread_id=thread_id, reply_to=reply_to,
             owner_pid=os.getpid(),
@@ -507,12 +511,12 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
         """Delete the row of a reply that was sent."""
         # Shielded: a caller cancelled now must not leave a sent reply stored.
         await asyncio.shield(asyncio.get_running_loop().run_in_executor(
-            _store_threads, self._finish_sync, row_id))
+            self._thread, self._finish_sync, row_id))
 
     async def release_outbound(self, row_id: int, error: str) -> None:
         """Keep the row of a reply that was not sent, with its error, for :meth:`replay`."""
         await asyncio.shield(asyncio.get_running_loop().run_in_executor(
-            _store_threads, self._release_sync, row_id, error))
+            self._thread, self._release_sync, row_id, error))
 
     def _finish_sync(self, row_id: int) -> None:
         # If the delete fails the key stays, so this process does not resend it.

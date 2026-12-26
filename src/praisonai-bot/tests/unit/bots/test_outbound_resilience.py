@@ -8,6 +8,7 @@ instead of silently dropping the agent's reply.
 
 from __future__ import annotations
 
+import hashlib
 from types import SimpleNamespace
 
 import pytest
@@ -404,7 +405,8 @@ async def test_telegram_has_a_default_store(monkeypatch, tmp_path, enabled):
     if not enabled:
         config.outbound_resilience = SimpleNamespace(enabled=False)
     bot = TelegramBot(token="123:synthetic", config=config)
-    path = tmp_path / "state" / "telegram" / "outbound_dlq.sqlite"
+    account = hashlib.sha256(b"123").hexdigest()  # each bot has its own store
+    path = tmp_path / "state" / "telegram" / account / "outbound_dlq.sqlite"
     assert not path.exists()  # opened on first use
     stored = []
 
@@ -422,6 +424,58 @@ async def test_telegram_has_a_default_store(monkeypatch, tmp_path, enabled):
     assert bot._outbound_backoff.max_attempts == 3
     if enabled:
         assert bot._outbound_dlq.size() == 0
+
+
+def test_two_telegram_bots_do_not_share_a_store(monkeypatch, tmp_path):
+    """Or the sweep of one bot would send the replies of the other."""
+    from praisonai_bot.bots.telegram import TelegramBot
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    first, second, new_token = (TelegramBot(token=t) for t in ("1:a", "2:b", "1:c"))
+    for bot in (first, second, new_token):
+        bot._ensure_outbound_resilience()
+    assert first._outbound_dlq.path != second._outbound_dlq.path
+    assert first._outbound_dlq.path == new_token._outbound_dlq.path
+
+
+@pytest.mark.asyncio
+async def test_replies_started_together_are_sent_in_order(tmp_path):
+    import asyncio
+
+    adapter = _FakeAdapter(_resilience_config(tmp_path / "dlq.sqlite"))
+    sent = []
+
+    def sending(n):
+        async def send():
+            sent.append(n)
+
+        return adapter.deliver_outbound(send, channel_id="c1", reply_text=str(n))
+
+    await asyncio.gather(*(sending(n) for n in range(100)))
+    assert sent == list(range(100))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", [RuntimeError("401"), {"commentCreate": {"success": False}}])
+async def test_linear_keeps_a_reply_that_linear_did_not_take(monkeypatch, tmp_path, answer):
+    from praisonaiagents.bots import BotConfig
+    from praisonai_bot.bots.linear import LinearBot
+    from praisonai_bot.gateway.server import WebSocketGateway
+
+    config = BotConfig(token="lin_x", mode="webhook")
+    config.outbound_resilience = SimpleNamespace(max_attempts=1, dlq_path=str(tmp_path / "dlq.sqlite"))
+    bot = LinearBot(token="lin_x", config=config)
+
+    async def query(*args, **kwargs):
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(bot, "_gql_query", query)
+    assert "error" in (await bot.send_message("I1", "the answer")).metadata
+    await WebSocketGateway._replay_outbound_dlq(bot)
+    (row,) = bot._outbound_dlq.list()
+    assert (row.reply_text, row.attempts) == ("the answer", 1)
 
 
 def test_all_shipped_adapters_use_the_mixin():
