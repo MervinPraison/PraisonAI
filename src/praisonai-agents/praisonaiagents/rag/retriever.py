@@ -266,8 +266,8 @@ class SmartRetriever:
         
         for chunk in chunks:
             metadata = chunk.get('metadata', {})
-            filename = metadata.get('filename', '')
-            filepath = metadata.get('filepath', metadata.get('source', ''))
+            filename = metadata.get('filename') or ''
+            filepath = metadata.get('filepath') or metadata.get('source') or ''
             
             # Check include patterns
             if include_glob:
