@@ -69,7 +69,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Retrieval | 2 | 4 | 1051 |
 | ✅ Routing | 1 | 2 | 430 |
 | ✅ Sandbox | 5 | 7 | 3781 |
-| ✅ Security | 1 | 3 | 3429 |
+| ✅ Security | 1 | 3 | 3430 |
 | ✅ Sessions | 4 | 20 | 8710 |
 | ✅ Skills | 6 | 15 | 5999 |
 | ✅ Tasks | 2 | 10 | 3488 |
