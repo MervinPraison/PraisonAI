@@ -2108,7 +2108,7 @@ export class Agent {
     if (options?.resumeRunId !== undefined) this.checkDurable(true);
     else if (!this.durable) return run();
     durableRuns ??= await loadNodeOnly<typeof import('./loop/durable')>('agent/loop/durable');
-    return durableRuns.runDurably(this, previousResult ? prompt.replace('{{previous}}', () => previousResult) : prompt, options, run);
+    return durableRuns.runDurably(this, previousResult ? prompt.replace('{{previous}}', () => previousResult) : prompt, options, run, signal ?? this.signal);
   }
 
   private async runAndRecord(
