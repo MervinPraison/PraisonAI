@@ -36,6 +36,7 @@ What changed in each release of the `praisonai` npm package.
   same one again and again before, and stayed offline.
 - A Discord or Slack bot tries again at once when a connection is refused. Node 22 up to 22.20 does not say that such a
   connection has ended, so the bot waited 30 seconds each time.
+- The gateway client does so too.
 - These failures no longer end the program. They are logged, and the work goes on: a callback
   of `Heartbeat`, `AgentScheduler`, `ScheduleLoop` or `Scheduler` that throws or rejects, an
   async handler of `PubSub` or `AgentEventBus`, a telemetry sink that throws, an automatic
