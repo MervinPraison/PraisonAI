@@ -3297,9 +3297,9 @@ Respond with ONLY a valid JSON tool call in this format:
                 if definition.get("name") == function_name and accepted and extras is False:
                     return {name: value for name, value in arguments.items() if name in accepted}
                 continue
-            tool_name = getattr(tool, '__name__', str(tool))
-            if tool_name == function_name:
-                target_function = tool
+            if function_name in (getattr(tool, 'name', None), getattr(tool, '__name__', None)):
+                target = getattr(tool, '_signature_target', None)
+                target_function = target() if target else tool
                 break
                 
         if not target_function:
@@ -3309,6 +3309,8 @@ Respond with ONLY a valid JSON tool call in this format:
         try:
             # Get function signature
             sig = inspect.signature(target_function)
+            if any(p.kind is p.VAR_KEYWORD for p in sig.parameters.values()):
+                return arguments  # it takes every name
             valid_params = set(sig.parameters.keys())
             
             # Filter arguments to only include valid parameters

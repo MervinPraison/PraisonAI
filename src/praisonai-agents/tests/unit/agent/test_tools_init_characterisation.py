@@ -473,6 +473,8 @@ def test_schema_for_a_name_is_of_the_tool_that_runs(tool_registry, offered_first
     assert offered["function"]["name"] == "search"
     assert list(offered["function"]["parameters"]["properties"]) == ["b"]
     assert agent.execute_tool("search", {"b": "x"}) == "second"
+    filtered = LLM(model="ollama/llama3")._validate_and_filter_ollama_arguments("search", {"a": "1", "b": "2"}, tools)
+    assert filtered == {"b": "2"}
 
 
 def test_function_name_still_finds_a_renamed_tool(tool_registry):
