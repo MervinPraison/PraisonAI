@@ -57,6 +57,7 @@ export interface DurableTeamHost {
   lastDurableRunId?: string;
   getState(): Record<string, unknown>;
   updateState(state: Record<string, unknown>): void;
+  deleteState(key: string): unknown;
   /** The shared context, and how many answers it had before this run. */
   context(): { manager?: ContextManager; earlier: number };
 }
@@ -85,13 +86,16 @@ export class DurableTeam extends DurableRun {
   /** The steps at work. */
   private readonly working = new Set<Step>();
   private stateNumber = 0;
-  private stateWritten = '{}';
+  private stateWritten = '[{},[]]';
+  /** Every value that the state has had: one of them that is gone was deleted. */
+  private readonly stateKeys: Set<string>;
   private readonly warned = new Set<string>();
 
   constructor(private readonly host: DurableTeamHost, input: string, private readonly definition: TeamDefinition) {
     super(host, input);
     this.who = `AgentTeam ${host.name}`;
     this.metadata = { ...this.metadata, team: definition };
+    this.stateKeys = new Set(Object.keys(host.getState()));
   }
 
   /** Begin the run, or go on with `resumeRunId`. Throws before a model is asked when that cannot be. */
@@ -125,7 +129,7 @@ export class DurableTeam extends DurableRun {
 
   protected goOn(events: Rows): void {
     super.goOn([]);
-    let state: { number: number; values: Record<string, unknown> } | undefined;
+    let state: { number: number; values: Record<string, unknown>; deleted?: string[] } | undefined;
     const steps = new Map<number, Step>();
     for (const { seq, kind, payload } of events) {
       const latest = payload.state as typeof state;
@@ -148,8 +152,12 @@ export class DurableTeam extends DurableRun {
     }
     if (!state) return;
     this.stateNumber = state.number;
-    this.stateWritten = JSON.stringify(state.values);
-    this.host.updateState(state.values);
+    const { values, deleted = [] } = state;
+    this.stateWritten = JSON.stringify([values, deleted]);
+    this.host.updateState(values);
+    // The program may have set it again before it went on with the run.
+    for (const key of deleted) this.host.deleteState(key);
+    for (const key of [...Object.keys(values), ...deleted]) this.stateKeys.add(key);
   }
 
   /** The next time that this task, or the manager or planner of that name, has its turn: one from before, or a new one. */
@@ -215,14 +223,17 @@ export class DurableTeam extends DurableRun {
   /** The values of the team's state, when they have changed: a tool that does not run again may have set them. */
   changedState(): { state?: unknown } {
     const values: Record<string, unknown> = {};
-    for (const [key, value] of Object.entries(this.host.getState())) {
+    const state = this.host.getState();
+    for (const [key, value] of Object.entries(state)) {
+      this.stateKeys.add(key);
       if (survives(value)) values[key] = value;
       else this.warn(`the state ${JSON.stringify(key)} holds what JSON cannot, so it is not there after a crash`);
     }
-    const text = JSON.stringify(values);
+    const deleted = [...this.stateKeys].filter((key) => !(key in state));
+    const text = JSON.stringify([values, deleted]);
     if (text === this.stateWritten) return {};
     this.stateWritten = text;
-    return { state: { number: ++this.stateNumber, values: JSON.parse(text) } };
+    return { state: { number: ++this.stateNumber, values: JSON.parse(text)[0], ...(deleted.length > 0 && { deleted }) } };
   }
 
   warn(what: string): void {

@@ -1730,6 +1730,7 @@ export class AgentTeam extends TeamState {
       set lastDurableRunId(id: string | undefined) { runs.last = id; },
       getState: () => this.getAllState(),
       updateState: (state) => this.updateState(state),
+      deleteState: (key) => this.deleteState(key),
       context: () => ({ manager: this.contextManager, earlier: this.contextRunOffset }),
     }, content ?? '', { process: this.process, planning: this.planningSettings.enabled, tasks: this.definition() });
     await run.durable.openOrResume(resumeRunId, run.signal);
