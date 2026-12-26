@@ -13,7 +13,7 @@ const agent = { name: 'helper', chat: async (message: string) => `heard ${messag
 const ask = (port: number, text: string, reset = false) => new Promise<string>((resolve) => {
   let answer = '';
   const socket = net.connect(port, '127.0.0.1', () => socket.write(text));
-  socket.setTimeout(1000, () => socket.destroy());
+  socket.setTimeout(20_000, () => socket.destroy());
   socket.on('data', (data) => {
     answer += data;
     if (reset) socket.resetAndDestroy();

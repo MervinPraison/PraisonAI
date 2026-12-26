@@ -272,7 +272,7 @@ def create_router(store: JobStore, executor: JobExecutor) -> APIRouter:
         
         Events:
         - status: Job status updates
-        - progress: Progress percentage updates
+        - progress: Percentage, step text and step count updates
         - result: Final result (when complete)
         - error: Error message (when failed)
         """
@@ -283,7 +283,7 @@ def create_router(store: JobStore, executor: JobExecutor) -> APIRouter:
         async def event_generator():
             """Generate SSE events for job progress."""
             last_status = None
-            last_progress = -1
+            last_progress = None
             
             # Register for progress updates
             progress_queue = asyncio.Queue()
@@ -313,15 +313,15 @@ def create_router(store: JobStore, executor: JobExecutor) -> APIRouter:
                         }
                     
                     # Send progress update if changed
-                    if current_job.progress_percentage != last_progress:
-                        last_progress = current_job.progress_percentage
-                        yield {
-                            "event": "progress",
-                            "data": json.dumps({
-                                "percentage": current_job.progress_percentage,
-                                "step": current_job.progress_step or "",
-                            }),
-                        }
+                    progress = {
+                        "percentage": current_job.progress_percentage,
+                        "step": current_job.progress_step or "",
+                        "steps_completed": current_job.steps_completed,
+                        "steps_total": current_job.steps_total,
+                    }
+                    if progress != last_progress:
+                        last_progress = progress
+                        yield {"event": "progress", "data": json.dumps(progress)}
                     
                     # Check if complete
                     if current_job.is_terminal:

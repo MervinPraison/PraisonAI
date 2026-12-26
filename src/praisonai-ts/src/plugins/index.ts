@@ -474,7 +474,7 @@ export class PluginManager {
     // Reported here for a caller that does not wait; initializeAll() rejects with it.
     started.catch((error) => {
       console.warn(`[praisonai] Plugin ${name} could not start and was disabled: ${error instanceof Error ? error.message : String(error)}`);
-      if (this._plugins.get(name) === plugin) this.deactivate(name, plugin);
+      if (this._plugins.get(name) === plugin) void this.deactivate(name, plugin); // Gives back `started`, which is handled here.
     });
     return true;
   }

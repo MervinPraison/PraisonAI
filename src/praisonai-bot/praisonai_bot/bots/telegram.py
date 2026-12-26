@@ -8,6 +8,7 @@ command handling, and agent integration.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import os
 import tempfile
@@ -75,6 +76,7 @@ from ._streaming import (
     append_footer,
 )
 from ._rate_limit import RateLimiter
+from ._outbound_resilience import OutboundResilienceMixin
 from ._resilience import deliver_with_retry, BackoffPolicy, TELEGRAM_BACKOFF
 from ._dlq import OutboundDLQ
 from ._media import sticker_label_part
@@ -84,7 +86,7 @@ from ..gateway.pairing import PairingStore
 logger = logging.getLogger(__name__)
 
 
-class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
+class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
     """Telegram bot runtime for PraisonAI agents.
     
     Connects an agent to Telegram, handling messages, commands,
@@ -110,6 +112,8 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
     #: (ConnectionMonitor-based polling in ``start``), so the single-``Bot``
     #: supervision wrapper opts out here to avoid double reconnect layers.
     supervised_inbound: bool = False
+
+    _outbound_platform = "telegram"
 
     def __init__(
         self,
@@ -159,28 +163,11 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
         self._command_handlers: Dict[str, Callable] = {}
         self._started_at: Optional[float] = None
         
-        # Create run control if busy mode is configured
-        run_control = None
-        if hasattr(self.config, 'busy_mode') and self.config.busy_mode != "queue":
-            try:
-                from ._run_control import (
-                    SessionRunControl,
-                    make_approval_supersede_callback,
-                )
-                run_control = SessionRunControl(
-                    busy_mode=self.config.busy_mode,
-                    busy_ack_template=getattr(self.config, 'busy_ack', "⏳ {action} — will be considered next"),
-                    on_supersede=make_approval_supersede_callback(),
-                )
-            except ImportError:
-                logger.warning("Run control not available, falling back to basic session management")
-        
         # Use helper to build session manager
         from ._session import build_session_manager
         self._session: BotSessionManager = build_session_manager(
-            self.config, 
+            self.config,
             platform="telegram",
-            run_control=run_control
         )
         self._debouncer: InboundDebouncer = InboundDebouncer(
             debounce_ms=self.config.debounce_ms,
@@ -239,9 +226,13 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
         self._monitor = None  # Lazy: ConnectionMonitor
         self._stop_event: Optional[asyncio.Event] = None
         
-        # Outbound resilience configuration
+        # Outbound resilience configuration. The store opens on first use, see
+        # _ensure_outbound_resilience; ``enabled: false`` leaves it closed.
         outbound_resilience = getattr(self.config, 'outbound_resilience', None)
-        if outbound_resilience and getattr(outbound_resilience, 'enabled', True):
+        enabled = not outbound_resilience or getattr(outbound_resilience, 'enabled', True)
+        self._outbound_dlq: Optional[OutboundDLQ] = None
+        self._outbound_resilience_ready = not enabled
+        if outbound_resilience and enabled:
             # Use configured values
             self._outbound_backoff: BackoffPolicy = BackoffPolicy(
                 initial_ms=getattr(outbound_resilience, 'initial_ms', 1000),
@@ -250,21 +241,33 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
                 max_attempts=getattr(outbound_resilience, 'max_attempts', 3),
                 jitter=getattr(outbound_resilience, 'jitter', 0.25)
             )
-            # Initialize outbound DLQ if path is configured
-            outbound_dlq_path = getattr(outbound_resilience, 'dlq_path', None)
-            self._outbound_dlq: Optional[OutboundDLQ] = None
-            if outbound_dlq_path:
-                try:
-                    self._outbound_dlq = OutboundDLQ(path=outbound_dlq_path)
-                    logger.info(f"Outbound DLQ initialized at {outbound_dlq_path}")
-                except Exception as e:
-                    logger.warning(f"Failed to initialize outbound DLQ: {e}")
         else:
             # Default resilience settings
             self._outbound_backoff = BackoffPolicy(initial_ms=1000, max_ms=10000, factor=1.5, max_attempts=3)
-            self._outbound_dlq = None
-    
-    
+
+    def _ensure_outbound_resilience(self) -> None:
+        """Open the outbound store once, keeping the retry settings of ``__init__``."""
+        if getattr(self, "_outbound_resilience_ready", True) or self._outbound_dlq is not None:
+            return
+        backoff = self._outbound_backoff
+        super()._ensure_outbound_resilience()
+        self._outbound_backoff = backoff
+
+    def _default_outbound_dlq_path(self) -> Optional[str]:
+        """The default store of this bot account, beside its callback store.
+
+        One store for all Telegram bots would let one bot send another's reply.
+        """
+        path = super()._default_outbound_dlq_path()
+        if path is None:
+            return None
+        account_id = self._token.partition(":")[0]
+        return os.path.join(
+            os.path.dirname(path),
+            hashlib.sha256(account_id.encode("utf-8")).hexdigest(),
+            os.path.basename(path),
+        )
+
     def configure_streaming(self, config: StreamingConfig) -> None:
         """Configure streaming reply mode.
         
@@ -494,24 +497,37 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
             logger.error("Approval callback error: %s", e)
             handled = False
 
+        username = getattr(getattr(query, "from_user", None), "username", None)
+        who = f"@{username}" if username else f"user {ctx.user_id}"
+        verdict = "✅ Approved" if decision in ("allow", "always") else "❌ Denied"
+        note = f"{verdict} by {who}" if handled else (
+            "⚠️ Approval could not be processed "
+            "(expired, already resolved, or not authorised)."
+        )
+        state = "stale"
         try:
-            if handled:
-                verdict = "✅ Approved" if decision in ("allow", "always") else "❌ Denied"
-                await query.edit_message_text(
-                    text=f"{query.message.text}\n\n{verdict}",
-                    parse_mode="Markdown",
-                )
-            else:
-                await query.edit_message_text(
-                    text=(
-                        f"{query.message.text}\n\n"
-                        "⚠️ Approval could not be processed "
-                        "(expired, already resolved, or not authorised)."
-                    ),
-                    parse_mode="Markdown",
-                )
+            if not handled and hasattr(self._approval_backend, "card_state"):
+                state = self._approval_backend.card_state(approval_id, ctx.user_id)
+            if state == "settled":
+                # Keep the outcome on the card, only make sure no button is left.
+                await query.edit_message_reply_markup(reply_markup=None)
+            elif state != "open":  # someone else can still answer an open one
+                body = query.message.text
+                # Telegram counts UTF-16 units. A full card has no room for the note.
+                if len(f"{body}\n\n{note}".encode("utf-16-le")) > 2 * 4096:
+                    body = f"{body[:len(body) // 2]}…"
+                # Plain text, as the card was sent: markup in an argument could
+                # make Telegram refuse the edit and leave the buttons.
+                await query.edit_message_text(text=f"{body}\n\n{note}")
         except Exception as e:  # noqa: BLE001 — message edit is best-effort
-            logger.debug("Failed to update approval message: %s", e)
+            # A settled card usually has no buttons left, which Telegram refuses.
+            level = logging.DEBUG if state == "settled" else logging.WARNING
+            logger.log(level, "Failed to update approval message: %s", e)
+            if handled:
+                try:
+                    await self.send_message(ctx.chat_id, note)
+                except Exception as e2:  # noqa: BLE001 — the decision stands without it
+                    logger.warning("Failed to send approval outcome: %s", e2)
 
         return f"Approval {approval_id} {'resolved' if handled else 'unresolved'}"
 
@@ -569,6 +585,14 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
             else:
                 logger.debug(f"Unhandled callback: {query.data}")
 
+    async def _edit_approval_card(self, target: str, message_id: str, text: str) -> None:
+        """Replace an approval card by *text*. An edit without markup drops its buttons."""
+        await deliver_with_retry(
+            lambda: self.edit_message(target, message_id, text),
+            policy=self._outbound_backoff,
+            platform="telegram",
+        )
+
     def register_approval_backend(self, backend, target: Optional[str] = None) -> None:
         """Wire a durable :class:`PresentationApprovalBackend` to this channel.
 
@@ -577,7 +601,7 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
 
         * gives the backend a ``channel_send_func`` (:meth:`render_presentation`)
           and default ``target`` so it can render Allow/Deny buttons onto the
-          chat; and
+          chat, and a ``channel_edit_func`` to close cards nobody answered; and
         * enables the ``/approve`` interactive route so inbound taps resolve
           against the backend's SQLite-persisted, actor-authorised store.
 
@@ -599,6 +623,7 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
                 backend._channel_send_func = self.render_presentation
                 if target is not None:
                     backend._target = str(target)
+                backend._channel_edit_func = self._edit_approval_card
             except Exception:  # noqa: BLE001
                 pass
         elif target is not None:
@@ -795,6 +820,15 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
                     _record_passive_group_message(self, passive[0])
                 return
 
+            def supersede():
+                # This message waits for earlier turns before it reaches ``chat()``.
+                if self._agent and not message.is_command:
+                    self._session.supersede_run(
+                        message.sender.user_id if message.sender else "unknown",
+                        str(update.message.chat_id or ""),
+                        str(update.message.message_id), message.content,
+                    )
+
             grouped = None
             if self._message_handlers:
                 # Handlers and turn stay one step, as before. A burst is one
@@ -819,6 +853,7 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
                     if batch is None:
                         return
                     grouped = list(batch.items)
+                supersede()
                 await place.reached()
             for handled in grouped or ():
                 for handler in self._message_handlers:
@@ -933,6 +968,7 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
                     # Control/empty/media-bearing message: never held in the
                     # debounce window, dispatch as its own turn.
 
+                    supersede()
                     await place.reached()
 
                     # Check if streaming is enabled and configured
@@ -1848,6 +1884,7 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
             kwargs["message_thread_id"] = int(thread_id)
         
         # Use retry wrapper for reliable delivery
+        self._ensure_outbound_resilience()
         send_kwargs = dict(kwargs)  # Copy to avoid closure issues
         sent = await deliver_with_retry(
             lambda: self._application.bot.send_message(**send_kwargs),
@@ -1879,6 +1916,7 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
         """Send a long message, splitting with markdown-aware chunking."""
         from ._chunk import chunk_message, enforce_hard_cap, _calculate_length
 
+        self._ensure_outbound_resilience()
         max_len = self.config.max_message_length
         # Telegram measures message length in UTF-16 code units, not Python
         # codepoints — a single emoji is 2 UTF-16 units. Measuring in

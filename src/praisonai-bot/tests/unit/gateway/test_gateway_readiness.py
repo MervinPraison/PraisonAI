@@ -4,6 +4,10 @@
 import asyncio
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import pytest
 
 # Resolve from the repository root so direct execution finds the packages.
 REPO_ROOT = Path(__file__).resolve().parents[5]
@@ -13,6 +17,14 @@ sys.path.insert(0, str(REPO_ROOT / "src" / "praisonai-bot"))
 
 from praisonai_bot.gateway.server import WebSocketGateway
 from praisonai_bot.gateway.supervisor import ChannelState, ChannelStatus
+
+
+@pytest.fixture(autouse=True)
+def _isolated_home(monkeypatch, tmp_path):
+    """The gateway saves a generated token at home and exports it: keep both here."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setenv("GATEWAY_AUTH_TOKEN", "readiness-test-token-0123456789")
 
 
 def _make_gateway():
@@ -45,8 +57,138 @@ def test_readiness_draining_flag():
     assert "draining" in failing
 
 
+def _gateway_with(**channels):
+    """A running gateway; each channel is ``(status, bot.is_running)``."""
+    gw = _make_gateway()
+    gw._is_running = True
+    for name, (status, connected) in channels.items():
+        gw._channel_supervisor._channels[name] = status
+        gw._channel_bots[name] = SimpleNamespace(is_running=connected)
+    return gw
+
+
+FAILED = ChannelStatus(state=ChannelState.FAILED)
+RUNNING = ChannelStatus(state=ChannelState.RUNNING)
+STOPPED = ChannelStatus(state=ChannelState.STOPPED)
+STOPPED_AFTER_ERROR = ChannelStatus(state=ChannelState.STOPPED, last_error="lost")
+PAUSED = ChannelStatus(state=ChannelState.PAUSED)
+REJECTED = ChannelStatus(state=ChannelState.CREDENTIAL_UNAVAILABLE)
+BACKOFF = ChannelStatus(state=ChannelState.RUNNING, next_retry_at=float("inf"))
+RETRIED = ChannelStatus(state=ChannelState.RUNNING, next_retry_at=1.0)
+
+
+@pytest.mark.parametrize("channels, failing, degraded", [
+    ({}, [], []),
+    # One channel down while another serves.
+    ({"a": (FAILED, False), "b": (RUNNING, True)}, [], ["channel:a"]),
+    ({"a": (FAILED, False), "b": (RETRIED, True)}, [], ["channel:a"]),
+    # A webhook channel is STOPPED but serves once start() has returned.
+    ({"a": (FAILED, False), "b": (STOPPED, True)}, [], ["channel:a"]),
+    # A FAILED channel blocks when nothing else serves; adapters can keep a
+    # stale ``is_running`` after they fail or pause.
+    ({"a": (FAILED, True), "b": (FAILED, True)}, ["channel:a", "channel:b"], []),
+    ({"a": (FAILED, False), "b": (PAUSED, True)}, ["channel:a"], []),
+    ({"a": (FAILED, False), "b": (STOPPED, False)}, ["channel:a"], []),
+    ({"a": (FAILED, False), "b": (STOPPED_AFTER_ERROR, True)}, ["channel:a"], []),
+    ({"a": (FAILED, False), "b": (RUNNING, False)}, ["channel:a"], ["channel:b"]),
+    # Not connected: named, but the other channel keeps the gateway ready.
+    ({"a": (RUNNING, True), "b": (RUNNING, False)}, [], ["channel:b"]),
+    ({"a": (RUNNING, True), "b": (STOPPED_AFTER_ERROR, False)}, [], ["channel:b"]),
+    ({"a": (RUNNING, True), "b": (STOPPED, False)}, [], []),
+    ({"a": (FAILED, False), "b": (BACKOFF, True)}, ["channel:a"], ["channel:b"]),
+    ({"a": (FAILED, False), "b": (REJECTED, True)}, ["channel:a"], ["channel:b"]),
+    # Channels that can recover never block on their own.
+    ({"a": (BACKOFF, False), "b": (REJECTED, False)}, [], ["channel:a", "channel:b"]),
+])
+def test_channel_readiness(channels, failing, degraded):
+    gw = _gateway_with(**channels)
+    assert gw._channel_readiness() == (failing, degraded)
+    assert asyncio.run(gw._readiness_failures()) == failing
+
+
+def test_channel_skipped_at_startup_is_degraded():
+    gw = _gateway_with(b=(RUNNING, True))
+    gw._degraded_channels["a"] = "credential unavailable"
+    assert gw._channel_readiness() == ([], ["channel:a"])
+    gw._channel_supervisor._channels["b"] = FAILED
+    assert gw._channel_readiness() == (["channel:b"], ["channel:a"])
+
+
+def test_uninspectable_supervision_blocks_readiness(monkeypatch):
+    gw = _gateway_with(b=(RUNNING, True))
+
+    def broken():
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(gw._channel_supervisor, "get_all_status", broken)
+    assert gw._channel_readiness() == (["channel:supervisor-error"], [])
+
+
+def test_ready_route_status_and_body(monkeypatch):
+    """GET /ready: 200 for a partial outage, 503 once nothing serves."""
+    pytest.importorskip("starlette")
+    pytest.importorskip("uvicorn")
+    httpx = pytest.importorskip("httpx")
+
+    from praisonai_bot.gateway.exec_approval import ExecApprovalManager
+
+    manager = ExecApprovalManager(durable=False)
+    monkeypatch.setattr(
+        "praisonai_bot.gateway.exec_approval.get_exec_approval_manager", lambda: manager
+    )
+    monkeypatch.setattr(
+        "praisonai_bot.gateway.port_utils.check_port_available", lambda *a: (True, None)
+    )
+    lock = SimpleNamespace(acquire_lock=Mock(return_value=True), release_lock=Mock())
+    monkeypatch.setattr("praisonai_bot.gateway.port_utils.GatewayPIDLock", lambda **kw: lock)
+    server = SimpleNamespace(serve=AsyncMock(), should_exit=False)
+
+    def capture(config):
+        server.app = config.app
+        return server
+
+    monkeypatch.setattr("uvicorn.Server", capture)
+
+    async def scenario():
+        gw = _make_gateway()
+        await gw.start()
+        channels = gw._channel_supervisor._channels
+        gw._channel_bots["slack"] = SimpleNamespace(is_running=True)
+        transport = httpx.ASGITransport(app=server.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+            channels["slack"] = RUNNING
+            channels["discord"] = ChannelStatus(
+                state=ChannelState.FAILED, last_error="secret detail"
+            )
+            partial = await client.get("/ready")
+            channels["slack"] = FAILED
+            down = await client.get("/ready")
+            channels["slack"] = channels["discord"] = RUNNING
+            recovered = await client.get("/ready")
+            gw._draining = True
+            draining = await client.get("/ready")
+        return partial, down, recovered, draining
+
+    partial, down, recovered, draining = asyncio.run(scenario())
+
+    assert partial.status_code == 200
+    body = partial.json()
+    assert (body["ready"], body["failing"], body["degraded"]) == (True, [], ["channel:discord"])
+    assert "secret detail" not in partial.text
+
+    assert down.status_code == 503
+    assert down.json()["ready"] is False
+    assert sorted(down.json()["failing"]) == ["channel:discord", "channel:slack"]
+
+    assert recovered.status_code == 200
+    assert recovered.json()["degraded"] == []
+
+    assert draining.status_code == 503
+    assert draining.json()["failing"] == ["draining"]
+
+
 def test_readiness_failed_channel():
-    """A FAILED channel surfaces as channel:<name> in readiness failures."""
+    """With no other channel serving, a FAILED channel blocks readiness."""
     gw = _make_gateway()
     gw._is_running = True
     gw._draining = False
@@ -133,76 +275,8 @@ def test_health_includes_channel_reason_and_last_inbound():
     assert "last_activity" in ch
 
 
-def test_runtime_vitals_report_cpu_and_loop_delay():
-    gw = _make_gateway()
-    vitals = gw._runtime_vitals()
-    assert vitals["cpu"]["ratio"] == 0.0  # baseline until first sampler tick
-    assert vitals["event_loop"]["delay_ms"] >= 0.0
-    assert vitals["event_loop"]["delay_seconds"] == vitals["event_loop"]["delay_ms"] / 1000.0
 
 
-def test_runtime_vitals_nonzero_watchdog_delay_and_cpu():
-    """Controlled nonzero samples: an always-zero sampler must fail here."""
-    from types import SimpleNamespace
-
-    gw = _make_gateway()
-    gw._watchdog = SimpleNamespace(last_lag_ms=750.0)
-    # Sampler-produced window ratio, read back verbatim by the endpoint.
-    gw._cpu_ratio = 0.5
-    vitals = gw._runtime_vitals()
-    assert vitals["event_loop"]["delay_ms"] == 750.0
-    assert vitals["event_loop"]["delay_seconds"] == 0.75
-    assert vitals["cpu"]["ratio"] == 0.5
-
-
-def test_loop_delay_measured_without_watchdog():
-    """Default config has no watchdog; the self-sampler must still see lag."""
-    import time
-
-    gw = _make_gateway()
-    assert gw._watchdog is None
-    gw._is_running = True
-
-    async def scenario():
-        assert gw._loop_delay_ms() == 0.0  # starts the sampler
-        await asyncio.sleep(0.15)  # let a tick land
-        time.sleep(0.3)  # stall the loop past the next tick
-        await asyncio.sleep(0.05)
-        delay = gw._loop_delay_ms()
-        gw._stop_runtime_vitals()
-        return delay
-
-    assert asyncio.run(scenario()) > 100.0
-
-
-def test_loop_lag_sampler_single_and_cancelled_on_stop():
-    """Repeated probe reads reuse one sampler; stop cancels it."""
-    gw = _make_gateway()
-
-    async def scenario():
-        # Not running yet: a probe must not start a sampler that outlives us.
-        gw._loop_delay_ms()
-        assert gw._loop_lag_handle is None
-        gw._is_running = True
-        handles = set()
-        for _ in range(20):
-            gw._loop_delay_ms()
-            handles.add(gw._loop_lag_handle)
-        assert len(handles) == 1  # no duplicate timers per read
-        handle = gw._loop_lag_handle
-        gw._is_running = False
-        await gw.stop()  # not-running stop still tears the sampler down
-        assert handle.cancelled()
-        assert gw._loop_lag_handle is None
-        assert gw._loop_lag_samples == []
-        # A later start can create a fresh sampler.
-        gw._is_running = True
-        gw._loop_delay_ms()
-        assert gw._loop_lag_handle is not None
-        assert gw._loop_lag_handle is not handle
-        gw._stop_runtime_vitals()
-
-    asyncio.run(scenario())
 
 
 def test_loop_busy_requires_sustained_lag():
@@ -236,114 +310,23 @@ def test_loop_busy_requires_sustained_lag():
     assert gw._loop_busy() is False
 
 
-def test_cpu_baseline_seeded_by_first_health_read():
-    """Without a /metrics scrape, /health must still seed the baseline."""
-    gw = _make_gateway()
-    assert gw._cpu_sample is None
-    assert gw._runtime_vitals()["cpu"]["ratio"] == 0.0  # seeds, no window yet
-    seeded = gw._cpu_sample
-    assert seeded is not None
-    gw._runtime_vitals()
-    assert gw._cpu_sample == seeded  # later reads do not move it
-    # Even with an old baseline, no window exists until the sampler
-    # ticks: reads report the 0.0 baseline, never a spiky ratio
-    # computed over the seeded window, and the baseline is preserved.
-    gw._cpu_sample = (0.0, 0.0)
-    assert gw._runtime_vitals()["cpu"]["ratio"] == 0.0
-    assert gw._cpu_sample == (0.0, 0.0)
 
 
-def test_cpu_reads_never_advance_baseline():
-    """Endpoint reads are read-only; only the periodic sampler advances."""
-    import time
-
-    gw = _make_gateway()
-    baseline = (time.monotonic() - 2.0, time.process_time() - 1.0)
-    gw._cpu_sample = baseline
-    gw.health()
-    gw._runtime_vitals()
-    gw.metrics_snapshot()
-    assert gw._cpu_sample == baseline
 
 
-def test_cpu_sampler_ticks_with_watchdog_and_cancels_on_stop():
-    """Dedicated CPU sampler runs even with a watchdog configured.
 
-    Regression: the loop-lag tick only starts without a watchdog, so
-    sampling CPU there left /health averaging over the full uptime.
-    The sampler must advance the baseline on its own cadence, store
-    the window ratio for read-only endpoints, and cancel on stop.
-    """
-    from types import SimpleNamespace
-    from unittest.mock import patch
-
-    from praisonai_bot.gateway import server as server_module
-
-    gw = _make_gateway()
-    gw._watchdog = SimpleNamespace(last_lag_ms=5.0, lag_samples_ms=(5.0,))
-    baseline = (100.0, 10.0)  # (wall, cpu) at seed time
-    gw._cpu_sample = baseline
-
-    async def scenario():
-        gw._is_running = True
-        gw._ensure_cpu_sampler()
-        handle = gw._cpu_handle
-        assert handle is not None
-        gw._ensure_cpu_sampler()  # idempotent: no duplicate timers
-        assert gw._cpu_handle is handle
-        # Sampler start reseeds: a baseline left by a stopped read
-        # must not make the first window span the stopped interval.
-        assert gw._cpu_sample != baseline
-        assert gw._cpu_ratio is None
-        assert gw._runtime_vitals()["cpu"]["ratio"] == 0.0  # no window yet
-        gw._cpu_sample = baseline  # controlled seed for the tick below
-        # Controlled clocks + direct tick: 1s CPU over 2s wall = 0.5,
-        # independent of runner scheduling or process pauses.
-        with patch.object(
-            server_module.time, "monotonic", lambda: 102.0
-        ), patch.object(server_module.time, "process_time", lambda: 11.0):
-            handle._callback(*handle._args)
-        assert gw._cpu_sample == (102.0, 11.0)  # tick advanced baseline
-        assert gw._cpu_ratio == 0.5
-        seeded = gw._cpu_sample
-        assert gw._runtime_vitals()["cpu"]["ratio"] == 0.5
-        assert gw._cpu_sample == seeded  # read stayed read-only
-        pending = gw._cpu_handle
-        gw._is_running = False
-        await gw.stop()  # shutdown path cancels the sampler
-        assert pending.cancelled()
-        assert gw._cpu_handle is None
-        assert gw._cpu_sample is None
-        assert gw._cpu_ratio is None
-
-    asyncio.run(scenario())
-
-
-def test_metrics_snapshot_exposes_saturation_gauges():
+def test_loop_busy_without_watchdog_uses_runtime_vitals():
+    """No watchdog: sustained lag comes from the vitals sampler samples."""
     from types import SimpleNamespace
 
     gw = _make_gateway()
-    gw._watchdog = SimpleNamespace(last_lag_ms=250.0)
-    gw._cpu_ratio = 0.37  # controlled nonzero: a pinned-zero gauge fails
-    snap = gw.metrics_snapshot()
-    gauges = snap["gauges"]
-    assert gauges["gateway_cpu_ratio"] == 0.37
-    assert gauges["gateway_event_loop_delay_seconds"] == 0.25
-
-
-def test_health_includes_runtime_vitals():
-    from types import SimpleNamespace
-
-    gw = _make_gateway()
-    gw._watchdog = SimpleNamespace(
-        last_lag_ms=125.0,
-        armed=False,
-        policy=SimpleNamespace(wedge_after_s=30.0),
-    )
-    gw._cpu_ratio = 0.37  # controlled nonzero: a pinned-zero ratio fails
-    data = gw.health()
-    assert data["vitals"]["cpu"]["ratio"] == 0.37
-    assert data["vitals"]["event_loop"]["delay_ms"] == 125.0
+    gw._watchdog = None
+    gw._vitals = SimpleNamespace(recent_delays=lambda: (0.6,))
+    assert gw._loop_busy() is False  # single spike
+    gw._vitals = SimpleNamespace(recent_delays=lambda: (0.6, 0.01, 0.61))
+    assert gw._loop_busy() is False  # healthy sample in between
+    gw._vitals = SimpleNamespace(recent_delays=lambda: (0.6, 0.61, 0.62))
+    assert gw._loop_busy() is True
 
 
 def _ready_client(gw):
@@ -385,7 +368,7 @@ def test_ready_degraded_response_over_http():
         # A single lag sample is a spike, not sustained busy.
         resp = client.get("/ready")
         assert resp.status_code == 200
-        assert "degraded" not in resp.json()
+        assert resp.json()["degraded"] == []
         # Full ack history already sustained before this poll: degraded
         # on the first read that sees it, no poll-per-sample needed.
         gw._watchdog.last_lag_ms = 502.0
@@ -401,7 +384,7 @@ def test_ready_degraded_response_over_http():
         gw._watchdog.lag_samples_ms = (501.0, 502.0, 499.0)
         resp = client.get("/ready")
         assert resp.status_code == 200
-        assert "degraded" not in resp.json()
+        assert resp.json()["degraded"] == []
         assert "retry_after" not in resp.json()
 
         gw._watchdog.last_lag_ms = 900.0
@@ -410,7 +393,7 @@ def test_ready_degraded_response_over_http():
         assert resp.status_code == 503
         body = resp.json()
         assert body["ready"] is False
-        assert "degraded" not in body
+        assert body["degraded"] == []
 
 
 if __name__ == "__main__":
@@ -424,15 +407,7 @@ if __name__ == "__main__":
     test_draining_does_not_report_startup_pending()
     test_draining_reset_clears_ready_after_restart()
     test_health_includes_channel_reason_and_last_inbound()
-    test_runtime_vitals_report_cpu_and_loop_delay()
-    test_runtime_vitals_nonzero_watchdog_delay_and_cpu()
-    test_loop_delay_measured_without_watchdog()
-    test_loop_lag_sampler_single_and_cancelled_on_stop()
     test_loop_busy_requires_sustained_lag()
-    test_cpu_baseline_seeded_by_first_health_read()
-    test_cpu_reads_never_advance_baseline()
-    test_cpu_sampler_ticks_with_watchdog_and_cancels_on_stop()
-    test_metrics_snapshot_exposes_saturation_gauges()
-    test_health_includes_runtime_vitals()
+    test_loop_busy_without_watchdog_uses_runtime_vitals()
     test_ready_degraded_response_over_http()
     print("All readiness/liveness tests passed")

@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import secrets
+import sys
 import time
 import uuid
 from typing import Any, Dict, Iterable, Optional
@@ -286,7 +287,11 @@ async function decide(d) {{
         if token:
             url = f"{url}?token={token}"
         logger.info(f"HTTPApproval: Waiting for decision at {url}")
-        print(f"\n🔗 Open this URL to approve/deny:\n   {url}\n")
+        link = f"\n🔗 Open this URL to approve/deny:\n   {url}\n"
+        print(link)
+        if sys.stdout is not sys.__stdout__ and sys.__stderr__:
+            # A captured stdout, as in `praisonai chat`, may be seen by nobody.
+            print(link, file=sys.__stderr__)
 
         # Poll for decision
         deadline = time.monotonic() + self._timeout
