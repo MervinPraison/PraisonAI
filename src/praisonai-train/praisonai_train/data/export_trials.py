@@ -37,10 +37,13 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from collections.abc import Iterator, Mapping
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Optional
+
+from praisonai_train.data._util import write_text_atomic
 
 
 @dataclass
@@ -293,7 +296,8 @@ def export_trials(
     Args:
         report: a report object, a dict, or a path to serialised report JSON.
         path: destination ``.jsonl`` (a ``{path}.meta.json`` sidecar is written
-            alongside).
+            alongside). With no row to export, nothing is written and existing
+            files stay as they are.
         only_passed: keep only verifier-passed attempts (rejection sampling).
         frontier_only: keep only cases with ``0 < pass_rate < 1``.
         format: ``"messages"`` (ShareGPT ``conversations``) or ``"alpaca"``.
@@ -334,11 +338,11 @@ def export_trials(
         summary.skipped_qc = before - len(lines)
         summary.qc_drops = drops
 
-    out_path = Path(path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with out_path.open("w", encoding="utf-8") as fh:
-        for ln in lines:
-            fh.write(json.dumps(ln.row, ensure_ascii=False) + "\n")
+    if not lines:
+        return summary
+    write_text_atomic(
+        path, "".join(json.dumps(ln.row, ensure_ascii=False) + "\n" for ln in lines)
+    )
     summary.written = len(lines)
 
     meta = {
@@ -356,8 +360,8 @@ def export_trials(
             for ln in lines
         ],
     }
-    Path(f"{out_path}.meta.json").write_text(
-        json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+    write_text_atomic(
+        f"{os.fspath(path)}.meta.json", json.dumps(meta, ensure_ascii=False, indent=2)
     )
     return summary
 

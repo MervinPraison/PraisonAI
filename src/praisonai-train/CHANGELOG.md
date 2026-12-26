@@ -4,6 +4,7 @@
 
 ### Changes
 - `praisonai-train --version` (or `-V`) prints the installed version.
+- `from-trials` and `dedup` keep an existing `--out` file when there is no row to write. Both then end with exit code 1; `dedup` ended with 0 before.
 
 ## 0.3.0
 

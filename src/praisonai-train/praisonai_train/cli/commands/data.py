@@ -13,54 +13,10 @@ from typing import Optional
 import typer
 
 from praisonai_train.cli.commands.train import app
-
-
-def _apply_replacement_mode(tmp_name: str, out_path: str) -> None:
-    """Give an atomically-replaced temp file the permissions a normal write would.
-
-    ``tempfile.mkstemp`` always creates its file 0600, and ``os.replace`` makes
-    that the destination's final mode — silently stripping group/other read
-    access that a plain ``open(path, "w")`` would have granted (via umask), which
-    can lock downstream validation/training jobs out of a shared corpus. Restore
-    the expected mode before the replace: reuse the destination's existing mode
-    when overwriting, otherwise fall back to 0644 masked by the process umask —
-    exactly what ``open`` would have produced for a fresh file.
-    """
-    import os
-
-    try:
-        mode = os.stat(out_path).st_mode & 0o777
-    except OSError:
-        umask = os.umask(0)
-        os.umask(umask)
-        mode = 0o666 & ~umask
-    try:
-        os.chmod(tmp_name, mode)
-    except OSError:
-        pass
-
-
-def _resolve_replace_target(out_path: str) -> str:
-    """Follow a symlink destination so the atomic replace updates its target.
-
-    ``os.replace(tmp, out_path)`` replaces the symlink *itself*, leaving its
-    target holding the stale corpus — downstream jobs reading through the link
-    would then see the old data after a successful command. Resolve the link to
-    its real path (only the final component; parent dirs are left to the OS) so
-    the swap lands on the file consumers actually read. Non-symlinks and broken
-    links are returned unchanged.
-    """
-    import os
-
-    try:
-        if os.path.islink(out_path):
-            target = os.readlink(out_path)
-            if not os.path.isabs(target):
-                target = os.path.join(os.path.dirname(out_path), target)
-            return os.path.realpath(target)
-    except OSError:
-        pass
-    return out_path
+from praisonai_train.data._util import (
+    apply_replacement_mode as _apply_replacement_mode,
+    resolve_replace_target as _resolve_replace_target,
+)
 
 
 def _load_cfg(config: Optional[str], **overrides) -> dict:
@@ -249,8 +205,11 @@ def dedup_data(
             for row in global_dedup(sources, cfg):
                 fh.write(json.dumps(row, ensure_ascii=False) + "\n")
                 kept += 1
-        _apply_replacement_mode(tmp_name, replace_target)
-        os.replace(tmp_name, replace_target)
+        if kept:
+            _apply_replacement_mode(tmp_name, replace_target)
+            os.replace(tmp_name, replace_target)
+        else:
+            os.unlink(tmp_name)
     except BaseException:
         try:
             os.unlink(tmp_name)
@@ -261,6 +220,9 @@ def dedup_data(
     typer.echo(f"\n─── cross-file dedup: {len(sources)} file(s) ───")
     typer.echo(f"  in={total_in}  kept={kept}  removed={removed} "
                f"({100 * removed / max(total_in, 1):.1f}% dup)")
+    if not kept:
+        typer.echo("error: no rows in the input files; nothing written", err=True)
+        raise typer.Exit(1)
     typer.echo(f"  wrote {kept} unique rows -> {out_path}")
 
 
@@ -296,19 +258,20 @@ def from_trials(
     )
     typer.echo(f"\n─── from-trials: {report} ───")
     typer.echo(f"  {summary}")
-    typer.echo(f"  wrote {summary.written} rows -> {out_path}")
-    typer.echo(f"  provenance -> {out_path}.meta.json")
     if summary.written == 0:
         if summary.qc_drops:
             # QC removed every emitted row: name the actual reasons rather than
             # guessing. ``low_script_purity`` here means the target-script floor
             # rejected the trajectory — see 'script_range' in validate.yaml.
             typer.echo(f"error: no rows exported — QC dropped all rows: "
-                       f"{summary.qc_drops}", err=True)
+                       f"{summary.qc_drops}; nothing written", err=True)
         else:
             typer.echo("error: no rows exported — check --all/--include-saturated or "
-                       "whether the report has passing, tool-free attempts", err=True)
+                       "whether the report has passing, tool-free attempts; "
+                       "nothing written", err=True)
         raise typer.Exit(1)
+    typer.echo(f"  wrote {summary.written} rows -> {out_path}")
+    typer.echo(f"  provenance -> {out_path}.meta.json")
 
 
 @app.command("from-docs")
