@@ -1346,18 +1346,22 @@ version: 1.0.0
     
     def _write_skill_atomically(self, file_path, content: str) -> None:
         """Write file content atomically using temp file + rename."""
-        import tempfile
         import os
-        
-        # Create temp file in same directory
-        temp_fd, temp_path = tempfile.mkstemp(
-            dir=file_path.parent, 
-            prefix=f".{file_path.name}.",
-            suffix=".tmp"
-        )
-        
+        import secrets
+        import stat
+
+        # Create the temp file in the same directory. Not mkstemp: its 0600
+        # would be carried over by os.replace, so a patched script loses its
+        # exec bit and SKILL.md turns owner-only. Create it like open() does
+        # (umask applies) and keep the mode of a file being replaced.
+        temp_path = file_path.parent / f".{file_path.name}.{secrets.token_hex(6)}.tmp"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        temp_fd = os.open(temp_path, flags, 0o666)
+
         try:
             with os.fdopen(temp_fd, 'w', encoding='utf-8') as f:
+                if file_path.exists():
+                    os.chmod(temp_path, stat.S_IMODE(file_path.stat().st_mode))
                 f.write(content)
             os.replace(temp_path, file_path)
         except Exception:
