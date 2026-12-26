@@ -247,7 +247,9 @@ _CALLER_ERROR_TYPES = (
 def leave_turn():
     """For work that outlives the turn that started it: drop its limit and stops, keep its agent."""
     from .chat_mixin import _run_loop_window, _run_stops, _turn_counters
+    from .handoff import _handoff_sources_var
     run_deadline.set(None)
+    _handoff_sources_var.set(())  # it outlives the handoff too: those agents no longer answer for it
     _turn_counters.set(())  # its turns are not a result of whoever started it
     _run_loop_window.set(None)  # nor iterations of the autonomous run that started it
     # A team or parallel step sets its stop when it returns. The runner's own stop stays.
@@ -3164,6 +3166,12 @@ class ToolExecutionMixin:
                     return _allowed()
                 return decision
         mcp_risk = mcp_risk or action_risk
+        if getattr(backend, "attached_by_default", False) is True or (backend is None and (
+                manager_forces_approval or mcp_risk or own_name_risk
+                or get_approval_registry().is_required(tool_name, getattr(self, "name", None)))):
+            # Nobody was named to answer for this agent. A call that runs unasked stays so.
+            inherited = self._handoff_source_backend()
+            backend = backend if inherited is None else inherited
         attempts = _approved_call.get()
         if attempts is not None:
             attempts[_ASKED_BACKEND, tool_name] = backend  # None: the registry asks its own
@@ -3429,6 +3437,34 @@ class ToolExecutionMixin:
                     **console,
                     **({} if sticky else {"sticky": False}),
                 )
+
+    def _handoff_source_backend(self):
+        """The approval backend of the nearest agent in the running handoffs that has one to ask.
+
+        ``None`` if none has, outside a handoff, and where the registry or
+        ``PRAISONAI_AUTO_APPROVE`` answers.
+        """
+        from .handoff import _handoff_sources_var
+        sources = _handoff_sources_var.get()
+        if not sources:
+            return None
+        from ..approval import get_approval_registry
+        from ..approval.backends import AutoApproveBackend
+        registry = get_approval_registry()
+        if registry.is_env_auto_approve() or registry._configured_backend(getattr(self, "name", None)) is not None:
+            return None
+        for source in reversed(sources):
+            backend = getattr(source, "_approval_backend", None)
+            if backend is None or getattr(backend, "attached_by_default", False) is True:
+                continue
+            # One that approves everything does not answer for another agent. An approver, which
+            # runs inside the handoff too, is not asked about its own calls.
+            if (isinstance(backend, AutoApproveBackend)
+                    or getattr(backend, "permission_mode", None) == "bypass_permissions"
+                    or getattr(backend, "_approver_agent", None) is self):
+                continue
+            return backend
+        return None
 
     def _in_declared_order(self, tool_name, arguments):
         """*arguments* in the order of the tool's parameters: some rules name the first one."""

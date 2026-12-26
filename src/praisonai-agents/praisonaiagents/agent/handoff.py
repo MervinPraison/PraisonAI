@@ -208,6 +208,12 @@ _handoff_chain_var: "contextvars.ContextVar[Optional[List[str]]]" = contextvars.
     "handoff_chain", default=None
 )
 
+# The agents that handed over, one for each name in the chain (None if not given).
+# Their approval backends answer for a target that has none of its own.
+_handoff_sources_var: "contextvars.ContextVar[tuple[Optional['Agent'], ...]]" = contextvars.ContextVar(
+    "handoff_sources", default=()
+)
+
 # Targets (by id) already running a sync handoff in this context.
 _handoff_targets_var: "contextvars.ContextVar[Dict[int, Optional[float]]]" = contextvars.ContextVar(
     "handoff_targets", default={}
@@ -272,8 +278,8 @@ def _tool_pair_safe_tail(messages: List[Any], n: int) -> List[Any]:
             kept.append(msg)
     return kept
 
-def _push_handoff(agent_name: str) -> None:
-    """Push agent to handoff chain.
+def _push_handoff(agent_name: str, source: Optional['Agent'] = None) -> None:
+    """Push agent to handoff chain, and ``source``, the agent itself, to the sources.
 
     Uses copy-on-write so a push made inside a child task does not leak back
     into the parent task's chain once the child completes.
@@ -281,17 +287,20 @@ def _push_handoff(agent_name: str) -> None:
     chain = list(_get_handoff_chain())
     chain.append(agent_name)
     _handoff_chain_var.set(chain)
+    _handoff_sources_var.set((*_handoff_sources_var.get(), source))
 
 def _pop_handoff() -> Optional[str]:
     """Pop agent from handoff chain."""
     chain = list(_get_handoff_chain())
     popped = chain.pop() if chain else None
     _handoff_chain_var.set(chain)
+    _handoff_sources_var.set(_handoff_sources_var.get()[:-1])
     return popped
 
 def _clear_handoff_chain() -> None:
     """Clear the handoff chain."""
     _handoff_chain_var.set([])
+    _handoff_sources_var.set(())
 
 
 # Serializes lazy creation of each target agent's ``_handoff_seed_lock`` so two
@@ -1270,7 +1279,7 @@ class Handoff:
             self._check_safety(source_agent)
             
             # Track handoff chain
-            _push_handoff(source_agent.name)
+            _push_handoff(source_agent.name, source_agent)
             pushed = True
             self._trace_handoff(source_agent, kwargs, reason=prompt)
             
@@ -1382,7 +1391,7 @@ class Handoff:
             try:
                 # Safety checks (may raise before anything is pushed for this call)
                 self._check_safety(source_agent)
-                _push_handoff(source_agent.name)
+                _push_handoff(source_agent.name, source_agent)
                 pushed = True
                 self._trace_handoff(source_agent, kwargs, reason=prompt)
                 
@@ -1500,7 +1509,7 @@ class Handoff:
                 self._check_safety(source_agent)
                 
                 # Track handoff chain
-                _push_handoff(source_agent.name)
+                _push_handoff(source_agent.name, source_agent)
                 pushed = True
                 self._trace_handoff(source_agent, kwargs, reason=None)
                 
@@ -2123,7 +2132,7 @@ class TypedHandoff(Handoff, Generic[T]):
             self._check_safety(source_agent)
             
             # Track handoff chain
-            _push_handoff(source_agent.name)
+            _push_handoff(source_agent.name, source_agent)
             pushed = True
             self._trace_handoff(source_agent, kwargs, reason=None)
             
@@ -2243,7 +2252,7 @@ class TypedHandoff(Handoff, Generic[T]):
             try:
                 # Safety checks (may raise before anything is pushed for this call)
                 self._check_safety(source_agent)
-                _push_handoff(source_agent.name)
+                _push_handoff(source_agent.name, source_agent)
                 pushed = True
                 self._trace_handoff(source_agent, kwargs, reason=None)
                 
