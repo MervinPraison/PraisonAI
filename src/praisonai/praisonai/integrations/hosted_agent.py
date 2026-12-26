@@ -23,7 +23,7 @@ Usage::
     ))
 
 Architecture: 
-    - Runtime provider axis: anthropic (only supported today), e2b, modal, flyio (future)
+    - Runtime provider axis: anthropic, openai-hosted, and the compute places (docker, e2b, ...)
     - Agent loop runs entirely in the cloud provider's managed runtime
     - Tools are co-located with the provider infrastructure
 
@@ -69,15 +69,15 @@ HostedAgentConfig = ManagedConfig
 class HostedAgent(AnthropicManagedAgent):
     """Canonical hosted agent backend for cloud-based managed runtimes.
     
-    Currently supports only Anthropic's managed runtime, but designed to extend
-    cleanly to other providers (E2B-Managed, Modal-Managed, etc.) in the future.
-    
+    Builds Anthropic's managed runtime itself and resolves every other provider
+    through the managed-backend registry.
+
     Key semantic distinction: the **entire agent loop** runs on the provider's 
     cloud infrastructure, including tools, context, and execution environment.
     
     Args:
-        provider: Runtime provider name. Currently only "anthropic" is supported.
-                 Future: "e2b", "modal", "flyio" when those runtimes are available.
+        provider: Runtime provider name: "anthropic", "openai-hosted" (OpenAI Agents
+                 API), or any other name in the managed-backend registry.
         config: HostedAgentConfig with model, system prompt, tools, etc.
         **kwargs: Additional arguments passed to the underlying provider implementation.
     
@@ -101,7 +101,7 @@ class HostedAgent(AnthropicManagedAgent):
         **kwargs,
     ):
         # Consult the managed-backend registry so entry-point plugins can add
-        # providers without editing this file. "anthropic" is the only builtin.
+        # providers without editing this file.
         from .backend_registry import get_backend_registry
 
         registry = get_backend_registry()

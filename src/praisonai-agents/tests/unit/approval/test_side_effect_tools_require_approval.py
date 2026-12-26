@@ -59,7 +59,7 @@ EXEMPT = {
         "ydc", "ydc_search", "ydc_contents", "ydc_news", "ydc_images",
         "crawl4ai", "crawl4ai_sync", "crawl4ai_many", "crawl4ai_extract",
         "crawl4ai_extract_sync", "crawl4ai_llm_extract", "crawl_web",
-        "web_crawl", "search_web", "extract_links", "extract_text",
+        "web_crawl", "search_web", "web_search", "extract_links", "extract_text",
         "jira_get_issue_info", "jira_search_issues", "jira_watch_issue",
         "jira_watch_project", "lsp_definition", "lsp_references", "lsp_hover",
         "lsp_document_symbols", "lsp_workspace_symbols", "lsp_implementations",

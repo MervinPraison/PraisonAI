@@ -184,7 +184,8 @@ async def test_memory_is_ephemeral_and_empty_group_key_runs_immediately():
         immediate = await client.post("/hooks/github", json={"sha": "now"})
         assert immediate.status_code == 200
         duplicate = await client.post("/hooks/github", json={"sha": "now"})
-        assert duplicate.json() == {"ok": True, "deduplicated": True}
+        body = duplicate.json()
+        assert body["ok"] and body["deduplicated"] and body["state"] == "completed"
         assert len(runs) == 1 and "now" in runs[0]
 
 

@@ -200,6 +200,13 @@ What changed in each release of the `praisonai` npm package.
   message can press it, so look at `action.userId`. A Telegram bot
   now asks for presses as well as messages. If you register its webhook yourself, call `setWebhook()` once more.
 
+### Teams and workflows
+
+- `flow.run(input, { db, runId })` saves a workflow after each step, and
+  `flow.resume(runId, { db })` goes on after the last saved step, also in another process.
+  `variables` given to `resume()` win over the saved ones, so they can answer a step that
+  waited for an approval. `streamEvents()` takes the same options.
+
 ### Fixed
 
 - `onReconnectPaused`, `onFrame` or `onToken` of a `GatewayClient` that throws or rejects no longer

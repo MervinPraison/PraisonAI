@@ -12,10 +12,12 @@ import {
 } from './loop-scope';
 import { throwIfCancelled, untilAborted } from '../agent/cancelled';
 import { answerOf } from '../agent/engine/task-output';
+import type { DbAdapter } from '../db/types';
 import type { WorkflowHooksConfig } from '../hooks/workflow-hooks';
 import { linkAbortSignal } from '../utils/abort-link';
 import { streamRun } from '../utils/event-stream';
 import { expectAbort } from '../utils/log-once';
+import type { FlowCheckpoint } from './flow-checkpoint';
 import type { FlowEvent, FlowHistoryEntry, FlowHooks, FlowResult } from './flow-run';
 import type { WorkflowGraph } from './flow-graph';
 import type { CachedRun, CacheScope, StepCacheProtocol } from './step-cache';
@@ -439,6 +441,19 @@ export interface AgentFlowRunOptions {
   /** Cancels the run when it aborts: `run()` rejects and the agents at work stop. */
   signal?: AbortSignal;
   /**
+   * Save the run here after each step, so that {@link AgentFlow.resume} can go on with it
+   * after a failure or in another process. Needs a `runId`.
+   *
+   * The input, the outputs and the variables are stored as plain text, so keep secrets out of
+   * them. They come back as JSON gives them: a `Date` as its text, an `Error` as an empty
+   * object. A value such as a `Map` or a function, or a failed write, ends the run with an error.
+   */
+  db?: DbAdapter;
+  /** The id to save a new run under, with `db`. */
+  runId?: string;
+  /** The id of a saved run to go on with, with `db` and without an input: see {@link AgentFlow.resume}. */
+  resume?: string;
+  /**
    * Recipes/workflows already on the include stack. Set automatically when a
    * workflow is run through an `Include` step so circular includes are caught
    * across nested runs.
@@ -492,6 +507,8 @@ interface RunRecord {
   results: StepResult[];
   /** What stopped the flow before its last step. */
   failure?: unknown;
+  /** Where the run is saved, with `db`. */
+  checkpoint?: FlowCheckpoint;
 }
 
 /** Outcome of executing one step (leaf or pattern) inside a run. */
@@ -712,6 +729,33 @@ export class AgentFlow<TInput = any, TOutput = any> {
   }
 
   /**
+   * Go on with a run that was saved with `db` and `runId`, also in another process: with a flow
+   * made of the same steps, and after the last step that was saved. A step that failed or was
+   * cut off runs again.
+   *
+   * `variables` win over the saved ones, so they can answer a step that waits for something.
+   *
+   * - A pattern such as `Parallel` or `Loop`, or an included flow, is one step: it runs again as a whole.
+   * - An agent remembers its earlier turns only if it has its own `db` and `sessionId`.
+   * - An agent without a `name` has another one in each process: name it if a later step reads its answer by name.
+   * - Do not resume a run that is still at work: its steps would run twice.
+   *
+   * @example
+   * ```typescript
+   * const store = db('sqlite:./runs.db');
+   * await flow.run('Draft the contract', { db: store, runId: 'contract-7' }); // a step throws: not approved yet
+   * // Later, in another process:
+   * const { output } = await flow.resume('contract-7', { db: store, variables: { approved: true } });
+   * ```
+   */
+  async resume(
+    runId: string,
+    options: AgentFlowRunOptions = {}
+  ): Promise<{ output: TOutput | undefined; results: StepResult[]; context: WorkflowContext }> {
+    return this.run(undefined, { ...options, resume: runId });
+  }
+
+  /**
    * Run the workflow and watch it work: each {@link FlowEvent} says which step it
    * belongs to, also what the agents say and the tools they call. The last event is
    * `finish` or `error` and carries the {@link FlowResult}. Breaking out of the loop,
@@ -771,13 +815,20 @@ export class AgentFlow<TInput = any, TOutput = any> {
     record: RunRecord,
     emit?: (event: FlowEvent) => void
   ): Promise<{ output: TOutput | undefined; results: StepResult[]; context: WorkflowContext }> {
-    const input = (given === undefined || (given as unknown) === '' ? this.defaultInput ?? given : given) as TInput;
+    const isGiven = given !== undefined && (given as unknown) !== '';
+    if (isGiven && options.resume !== undefined) throw new Error(`Run '${options.resume}' goes on with its own input: leave out the input to resume it.`);
+    const input = (isGiven ? given : this.defaultInput ?? given) as TInput;
     const link = options.signal && linkAbortSignal(options.signal);
     try {
-      return await traced('workflow', this.name, () => ({
+      const ended = await traced('workflow', this.name, () => ({
         input,
         outcome: ({ output, results }) => ({ output, failed: results[results.length - 1]?.status === 'failed' }),
       }), () => untilAborted(this.runSteps(input, options, link?.signal, record, emit), link?.signal));
+      if (record.checkpoint && record.failure !== undefined) await record.checkpoint.fail(record.failure);
+      return ended;
+    } catch (error) {
+      if (record.checkpoint) await record.checkpoint.fail(error);
+      throw error;
     } finally {
       link?.unlink();
     }
@@ -796,11 +847,15 @@ export class AgentFlow<TInput = any, TOutput = any> {
     shareFork(options, context);
     context.input = input;
     Object.assign(context.metadata, this.variables, options.metadata, options.variables);
+    if (options.db || options.runId !== undefined || options.resume !== undefined) {
+      const { FlowCheckpoint } = await import('./flow-checkpoint');
+      await FlowCheckpoint.open(this.name, this.steps, context, record, options);
+    }
 
     const hooks = emit || this.hooks || this.keepsHistory ? await this.watch(context, emit) : undefined;
-    await hooks?.started(input);
+    await hooks?.started(context.input);
     try {
-      const output = await this.runEach(input, context, options, record);
+      const output = await this.runEach(context.input, context, options, record);
       await (record.failure === undefined ? hooks?.completed({ output, results: record.results }) : hooks?.failed(toError(record.failure)));
       return { output, results: record.results, context };
     } catch (error) {
@@ -828,11 +883,11 @@ export class AgentFlow<TInput = any, TOutput = any> {
     input: TInput, context: WorkflowContext, options: AgentFlowRunOptions, record: RunRecord
   ): Promise<TOutput | undefined> {
     const state: RunState = { originalInput: input, visitedIncludes: options.includeChain ?? new Set(), position: 0 };
-    let currentInput: any = input;
-    let lastOutput: any = undefined;
+    const { checkpoint } = record;
+    let { next: i, currentInput, lastOutput } = checkpoint?.start ?? { next: 0, currentInput: input as any, lastOutput: undefined as any };
     let jumps = 0;
 
-    for (let i = 0; i < this.steps.length; i++) {
+    for (; i < this.steps.length; i++) {
       state.position = i;
       const outcome = await this.executeStep(this.steps[i], currentInput, context, 0, i, state);
       record.results.push(...outcome.results);
@@ -847,14 +902,16 @@ export class AgentFlow<TInput = any, TOutput = any> {
         lastOutput = outcome.output;
         const step = this.steps[i];
         const next = step instanceof Task ? step.getNextSteps(outcome.output, context) : null;
-        if (next?.length === 0) break;
-        if (next) {
+        if (next?.length === 0) i = this.steps.length - 1;
+        else if (next) {
           i = this.positionOf(next[0], (step as Task).name) - 1;
           if (++jumps > MAX_JUMPS) throw new Error(`The steps of the workflow lead back to '${next[0]}' without an end`);
         }
       }
+      if (checkpoint) await checkpoint.save({ next: i + 1, currentInput, lastOutput }, state.position);
     }
 
+    if (checkpoint) await checkpoint.complete();
     return lastOutput;
   }
 
