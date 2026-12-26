@@ -184,6 +184,23 @@ export class SavedApprovals {
     });
   }
 
+  /**
+   * The request of one of these questions of a run, when all that were asked are answered, and the gateway that
+   * asked is gone. Undefined also when the store cannot say.
+   */
+  async requestOf(questions: ReadonlyArray<{ id: string; isOpen: boolean }>): Promise<ApprovalBackendRequest | undefined> {
+    let request: ApprovalBackendRequest | undefined;
+    for (const { id, isOpen } of questions) {
+      const row = this.store.get && await this.ask(() => this.store.get!(id));
+      if (!row) return undefined;
+      // The gateway ended before it could ask. The run asks again.
+      if (row.value === null) continue;
+      if (isOpen || !['approved', 'denied'].includes(row.value.status) || isRunning(ownerOf(row.value.request))) return undefined;
+      request = row.value.request;
+    }
+    return request;
+  }
+
   /** The gateway stops: from now on questions of durable runs are left open. */
   stop(): void {
     this.stopped = true;

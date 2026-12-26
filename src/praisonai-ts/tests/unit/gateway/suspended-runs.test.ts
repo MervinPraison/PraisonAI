@@ -21,13 +21,13 @@ const authScopes: WebSocketGatewayOptions['authScopes'] = { boss: ['approvals'],
 
 const call = (id: string, n: number) => ({ ...toolCall('pay', { n }), id });
 /** An agent that pays what `rounds` say, and then answers with what the last tool said. */
-const shop = (rounds: Array<Array<ReturnType<typeof call>>> = [[call('c1', 5)]]) => new Agent({
+const shop = (rounds: Array<Array<ReturnType<typeof call>>> = [[call('c1', 5)]], pay = async (): Promise<string> => 'paid') => new Agent({
   name: 'Shop', instructions: 'x', verbose: false, durable: true, onApproval: 'suspend', journalPath: path.join(dir, 'journal.db'),
   llm: mockModel(Array.from({ length: 9 }, () => ({ messages }: any) => {
     const turn = messages.slice(messages.map((m: any) => m.role).lastIndexOf('user'));
     return rounds[turn.filter((m: any) => m.role === 'assistant').length] ?? `Said: ${turn.at(-1).content}`;
   })),
-  tools: [tool({ name: 'pay', approval: true, description: 'x', parameters: { type: 'object', properties: { n: { type: 'number' } } }, execute: async (args) => { paid.push(args); return 'paid'; } })],
+  tools: [tool({ name: 'pay', approval: true, description: 'x', parameters: { type: 'object', properties: { n: { type: 'number' } } }, execute: async (args) => { paid.push(args); return pay(); } })],
 });
 const store = () => new ApprovalStore(path.join(dir, 'approvals.sqlite'));
 const serve = async (options: Partial<WebSocketGatewayOptions> = {}) => {
@@ -105,8 +105,8 @@ it.each([
   expect((await store().get(question.request_id))?.decision?.metadata).toEqual({});
 });
 
-it('goes on after the process was killed, with a session that is made again', async () => {
-  const first = programs.start(`
+/** A gateway in a process of its own. Its tool never ends. */
+const elsewhere = () => programs.start(`
     const { WebSocketGateway } = sdk('gateway/server');
     const { ApprovalStore } = sdk('approval/sqlite-store');
     const { Agent } = sdk('agent/simple');
@@ -115,10 +115,13 @@ it('goes on after the process was killed, with a session that is made again', as
     const { join } = require('path');
     const { DIR } = process.env;
     const agent = new Agent({ name: 'Shop', instructions: 'x', verbose: false, durable: true, onApproval: 'suspend', journalPath: join(DIR, 'journal.db'),
-      llm: mockModel([[{ ...toolCall('pay', { n: 5 }), id: 'c1' }]]), tools: [tool({ name: 'pay', approval: true, description: 'x', parameters: { type: 'object', properties: { n: { type: 'number' } } }, execute: async () => { throw new Error('not here'); } })] });
-    const gateway = new WebSocketGateway({ port: 0, authScopes: { ann: ['read', 'write'] }, agents: { shop: agent }, approvalStore: new ApprovalStore(join(DIR, 'approvals.sqlite')) });
+      llm: mockModel([[{ ...toolCall('pay', { n: 5 }), id: 'c1' }]]), tools: [tool({ name: 'pay', approval: true, description: 'x', parameters: { type: 'object', properties: { n: { type: 'number' } } }, execute: () => { process.stdout.write('paying\\n'); return new Promise((done) => setTimeout(done, 1e6)); } })] });
+    const gateway = new WebSocketGateway({ port: 0, authScopes: { ann: ['read', 'write'], boss: ['approvals'] }, agents: { shop: agent }, approvalStore: new ApprovalStore(join(DIR, 'approvals.sqlite')) });
     gateway.start().then(() => process.stdout.write('port ' + gateway.port + '\\n'));
   `, { DIR: dir });
+
+it('goes on after the process was killed, with a session that is made again', async () => {
+  const first = elsewhere();
   const port = await first.says('port');
   const before = await connect({ url: `ws://127.0.0.1:${port}/ws` } as WebSocketGateway, 'mine');
   await expect(before.client.send('Order it')).rejects.toThrow(WAITS);
@@ -244,5 +247,48 @@ it('keeps the question open when the agent is not there, or the answer cannot be
   expect(await open(gateway)).toHaveLength(1);
   expect((await answer(gateway, id, true)).status).toBe(200);
   await until(() => answers().length === 2);
+  expect(paid).toEqual([{ n: 5 }]);
+});
+
+it('goes on by itself when the process was killed after the answer, and does not pay again', async () => {
+  const first = elsewhere();
+  const port = Number(await first.says('port'));
+  const there = { url: `ws://127.0.0.1:${port}/ws`, port } as WebSocketGateway;
+  await expect((await connect(there, 'mine')).client.send('Order it')).rejects.toThrow(WAITS);
+  const [{ request_id: id }] = await open(there);
+  expect((await answer(there, id, true)).status).toBe(200);
+  await first.says('paying');
+  await first.kill();
+
+  // Of several that start, one goes on.
+  const all = [await serve(), await serve()];
+  const clients = await Promise.all(all.map((gateway) => connect(gateway, 'mine')));
+  const answers = () => clients.flatMap((one) => one.answers());
+  await until(() => answers().length);
+  expect(await open(all[0])).toEqual([]);
+  // Whatever another one says of that turn comes before the answer to this.
+  for (const { client } of clients) await expect(client.send('And now?')).rejects.toThrow(WAITS);
+  expect(answers().filter(([status]) => status !== 'suspended')).toEqual([['ok', expect.stringContaining('NotSafelyResumable')]]);
+  expect(paid).toEqual([]);
+}, 60_000);
+
+it.each(['stopped', 'cancelled'])('after the gateway stopped, a turn that went on and was %s', async (how) => {
+  const gateway = await serve({ agents: { shop: shop(undefined, () => new Promise(() => undefined)) } });
+  const { client, answers } = await connect(gateway, 'mine');
+  await expect(client.send('Order it')).rejects.toThrow(WAITS);
+  const [{ request_id: id }] = await open(gateway);
+  await answer(gateway, id, true);
+  await until(() => paid.length);
+  if (how === 'cancelled') {
+    client.abort();
+    await until(() => answers().length === 2);
+  }
+  await gateway.stop();
+  await until(async () => (await interrupted()).length === (how === 'stopped' ? 1 : 0));
+
+  const next = await serve({ agents: { shop: shop([[call('c1', 5)], [call('c2', 6)]]) } });
+  if (how === 'stopped') expect((await until(async () => (await open(next)).length > 0 && open(next)))[0].arguments).toEqual({ n: 6 });
+  else await connect(next).then(({ client: other }) => expect(other.send('And now?')).rejects.toThrow(WAITS));
+  expect(await open(next)).toHaveLength(1);
   expect(paid).toEqual([{ n: 5 }]);
 });

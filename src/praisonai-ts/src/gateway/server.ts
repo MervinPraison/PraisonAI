@@ -17,7 +17,7 @@
 import type { IncomingMessage, Server, ServerResponse } from 'http';
 import type { Socket } from 'net';
 import { isSdkAgent } from '../agent/fork';
-import { isSuspended } from '../agent/run-suspended';
+import { goesOnLater, isSuspended } from '../agent/run-suspended';
 import type { AgentEvent } from '../agent/simple';
 import type { ApprovalStoreProtocol } from '../approval/store';
 import type { Bot } from '../bots/bot';
@@ -117,6 +117,8 @@ interface Session {
   turn?: AbortController;
   /** The request that the turn answers. */
   turnRequest?: string;
+  /** The turn went on after an approval. */
+  turnGoesOn?: boolean;
   requests: Map<string, string>;
   leftAt: number;
 }
@@ -262,6 +264,7 @@ export class WebSocketGateway {
     this.approvals.open((frame, may) => {
       for (const client of this.clients) if ((client.session || client.watching) && may(client.operator)) this.send(client, frame);
     }, {
+      agents: () => [...this.agents.values()].filter(isSdkAgent),
       agent: (id) => { const agent = this.agents.get(id); return isSdkAgent(agent) ? agent : undefined; },
       goOn: (turn) => this.goOn(turn),
     });
@@ -284,7 +287,7 @@ export class WebSocketGateway {
     clearInterval(this.beat);
     const recorded = this.approvals.close();
     for (const client of this.clients) client.socket.close(1001, 'gateway stopped');
-    for (const session of this.sessions.values()) this.abort(session, true);
+    for (const session of this.sessions.values()) this.abort(session, true, true);
     this.hooks.stop();
     await Promise.all([...this.channels.values()].map((bot) => bot.stop()));
     this.sockets.close();
@@ -688,17 +691,20 @@ export class WebSocketGateway {
     for (let next = session.queue.shift(); next; next = session.queue.shift()) {
       session.turn = new AbortController();
       session.turnRequest = next.requestId;
+      session.turnGoesOn = next.resumeRunId !== undefined;
       const startedAt = Date.now();
       if (!next.resumeRunId) for (const viewer of session.viewers) {
         this.send(viewer, { type: T.MESSAGE, data: { content: next.content, session_id: session.id }, source: 'user', target: session.agentId });
       }
       const outcome = await this.runTurn(session, next, session.turn.signal);
-      this.countTurn('websocket', startedAt, outcome.status);
-      this.deliver(session, {
-        type: 'response', status: 'final', content: outcome.content, session_id: session.id,
-        outcome: { status: outcome.status },
-        ...(next.requestId === undefined ? {} : { request_id: next.requestId }),
-      });
+      if (outcome) {
+        this.countTurn('websocket', startedAt, outcome.status);
+        this.deliver(session, {
+          type: 'response', status: 'final', content: outcome.content, session_id: session.id,
+          outcome: { status: outcome.status },
+          ...(next.requestId === undefined ? {} : { request_id: next.requestId }),
+        });
+      }
       session.turn = undefined;
     }
   }
@@ -709,16 +715,19 @@ export class WebSocketGateway {
     const isIts = known?.agentId === agentId && known.owner === owner;
     // Its client has seen frames with small numbers. It is told that some may be lost, and gets the answer.
     const session: Session = isIts ? known : {
-      id: sessionId, agentId, owner, viewers: new Set(), events: [], cursor: Date.now(), queue: [], requests: new Map(), leftAt: Date.now(),
+      id: sessionId, agentId, owner, viewers: new Set(), events: [], cursor: Date.now(), queue: [],
+      requests: new Map(), leftAt: Date.now(),
     };
     if (!known) this.sessions.set(sessionId, session);
     session.queue.push({ content: task, requestId, resumeRunId: runId });
     if (!session.turn) void this.runQueue(session);
   }
 
-  private async runTurn(session: Session, turn: Turn, signal: AbortSignal): Promise<{ status: string; content: string }> {
+  /** Undefined: another gateway goes on with the turn, or did. */
+  private async runTurn(session: Session, turn: Turn, signal: AbortSignal): Promise<{ status: string; content: string } | undefined> {
     const agent = this.agents.get(session.agentId);
     if (!agent) return { status: 'error', content: 'Agent not available' };
+    const waits = { status: 'suspended', content: 'This waits for an approval. The answer comes when somebody has decided.' };
     try {
       // With several operators, a conversation belongs to the token that started it, also after its session is gone.
       const conversation = session.owner ? `${session.owner}:${session.id}` : session.id;
@@ -730,16 +739,26 @@ export class WebSocketGateway {
         await this.approvals.suspended(error, {
           runId: error.runId, task: turn.content, sessionId: session.id, agentId: session.agentId, owner: session.owner, requestId: turn.requestId,
         });
-        return { status: 'suspended', content: 'This waits for an approval. The answer comes when somebody has decided.' };
+        return waits;
       }
+      if (turn.resumeRunId && ['RUN_IN_USE', 'RUN_ENDED'].includes((error as { code?: string }).code!)) return undefined;
       if (!signal.aborted) {
+        if (turn.resumeRunId) this.endRun(agent, turn.resumeRunId, 'failed');
         // The reason can hold internal detail, so it goes to the log only.
         void Logger.error(`Gateway: agent '${session.agentId}' failed:`, redactError(error));
         this.stream(session, T.STREAM_ERROR, { error: 'The agent failed.' });
         return { status: 'error', content: 'The agent could not answer. Please try again.' };
       }
     }
+    if (turn.resumeRunId && signal.reason?.code !== 'RUN_GOES_ON_LATER') this.endRun(agent, turn.resumeRunId, 'cancelled');
     return { status: 'aborted', content: 'Stopped.' };
+  }
+
+  /** Its client was told that the turn is over, so no gateway goes on with it after a restart. */
+  private endRun(agent: BotAgent | undefined, runId: string, outcome: 'cancelled' | 'failed'): void {
+    if (!isSdkAgent(agent)) return;
+    import('./cut-off-runs').then(({ endRun }) => endRun(agent, runId, outcome))
+      .catch((error) => Logger.error(`Gateway: the end of the run '${runId}' could not be written:`, redactError(error)));
   }
 
   private async ask(session: Session, agent: any, { content, resumeRunId }: Turn, signal: AbortSignal): Promise<string> {
@@ -798,14 +817,15 @@ export class WebSocketGateway {
     for (const viewer of session.viewers) if (viewer.streaming) this.send(viewer, frame);
   }
 
-  private abort(session: Session, all: boolean): { turn_aborted: boolean; pending_cancelled: number } {
+  private abort(session: Session, all: boolean, isStopping = false): { turn_aborted: boolean; pending_cancelled: number } {
     const cancelled = all ? session.queue.splice(0) : [];
     // Nobody waits for ever, also not after a dropped connection.
-    for (const { requestId } of cancelled) if (requestId !== undefined) {
-      this.deliver(session, { type: 'response', status: 'final', content: 'Stopped.', session_id: session.id, outcome: { status: 'aborted' }, request_id: requestId });
+    for (const { requestId, resumeRunId } of cancelled) {
+      if (resumeRunId && !isStopping) this.endRun(this.agents.get(session.agentId), resumeRunId, 'cancelled');
+      if (requestId !== undefined) this.deliver(session, { type: 'response', status: 'final', content: 'Stopped.', session_id: session.id, outcome: { status: 'aborted' }, request_id: requestId });
     }
     const running = session.turn !== undefined && !session.turn.signal.aborted;
-    session.turn?.abort();
+    session.turn?.abort(isStopping && session.turnGoesOn ? goesOnLater() : undefined);
     return { turn_aborted: running, pending_cancelled: cancelled.length };
   }
 
