@@ -93,7 +93,7 @@ export class DurableRun {
   runId: string = randomUUID();
   /** Nothing is written any more: what a tool still does after a cancelled run is not part of it. */
   over = false;
-  protected journal: RunJournal;
+  journal: RunJournal;
   protected metadata: Record<string, unknown> = { version: 1, explicit_resume: false };
   /** Who speaks in the messages. */
   protected who: string;
@@ -313,7 +313,7 @@ export class DurableRun {
     await this.journal.close().catch(() => undefined);
   }
 
-  protected event(seq: number, kind: JournalKind, payload: Record<string, unknown>): JournalEvent {
+  event(seq: number, kind: JournalKind, payload: Record<string, unknown>): JournalEvent {
     return { runId: this.runId, seq, kind, payload };
   }
 
