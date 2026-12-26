@@ -6,22 +6,33 @@ plugin-tool merge, tool output limit) so the block can be moved into a
 ``config/agent_init.py`` resolver without changing behaviour.
 """
 
+import asyncio
+import functools
+import gc
+import importlib.util
 import logging
 import sys
+import weakref
+from typing import Optional
 
 import pytest
 
 import praisonaiagents.plugins as plugins_mod
 import praisonaiagents.plugins.manager as manager_mod
+import praisonaiagents.tools.registry as registry_mod
 import praisonaiagents.toolsets as toolsets_mod
-from praisonaiagents import Agent
+from praisonaiagents import Agent, tool
 from praisonaiagents.agent.autonomy import AutonomyConfig
+from praisonaiagents.approval.utils import action_approval_risk
+from praisonaiagents.config.agent_init import DuplicateToolNameError
 from praisonaiagents.config.feature_configs import OutputConfig, ToolConfig
 from praisonaiagents.config.loader import clear_config_cache
 from praisonaiagents.errors import PraisonAIError
+from praisonaiagents.llm.llm import LLM
 from praisonaiagents.plugins.manager import PluginManager
 from praisonaiagents.plugins.plugin import Plugin, PluginInfo
 from praisonaiagents.tools.resolver import ToolResolutionError
+from praisonaiagents.tools.schema import _named_function, tools_cache_key
 
 
 def my_tool(x: str) -> str:
@@ -68,6 +79,226 @@ def test_repeated_function_or_bound_method_is_advertised_once():
     agent = make(tools=[my_tool, my_tool, inventory.lookup, inventory.lookup])
     assert agent.tools == [my_tool, inventory.lookup]
     assert sorted(schema["function"]["name"] for schema in agent._format_tools_for_completion()) == ["lookup", "my_tool"]
+
+
+@pytest.fixture
+def tool_registry(monkeypatch):
+    """``@tool`` registers globally: keep that out of the other tests."""
+    monkeypatch.setattr(registry_mod, "_global_registry", registry_mod.ToolRegistry())
+
+
+def _plain_search():
+    def search(query: str) -> str:
+        return query
+
+    return search
+
+
+@pytest.mark.parametrize("wrap_first, wrap_second", [(tool, None), (None, tool), (tool, tool)])
+def test_decorated_tools_with_the_same_name_are_refused(tool_registry, wrap_first, wrap_second):
+    first, second = _plain_search(), _plain_search()
+    tools = [wrap_first(first) if wrap_first else first, wrap_second(second) if wrap_second else second]
+    with pytest.raises(DuplicateToolNameError, match="Duplicate tool name 'search'"):
+        make(tools=tools)
+
+
+def test_the_same_tool_object_twice_is_kept_once(tool_registry):
+    decorated, bound = tool(_plain_search()), functools.partial(add, 1)
+    agent = make(tools=[decorated, decorated, bound, bound])
+    assert agent.tools[0] is decorated
+    assert names(agent.tools) == ["search", "add"]
+
+
+def add(a: int, b: int) -> int:
+    """Add two numbers.
+
+    Args:
+        b: The second number.
+    """
+    return a + b
+
+
+class Doubler:
+    """Double a number."""
+
+    def __call__(self, b: "int") -> int:
+        return b * 2
+
+
+class AsyncDoubler:
+    async def __call__(self, b: int) -> int:
+        """Double a number later."""
+        return b * 2
+
+
+async def async_add(a: int, b: int) -> int:
+    return a + b
+
+
+NAMELESS = [
+    pytest.param(lambda: functools.partial(add, 1), "add", "integer", 4, id="partial"),
+    pytest.param(lambda: functools.partial(async_add, 1), "async_add", "integer", 4, id="async partial"),
+    pytest.param(Doubler, "Doubler", "integer", 6, id="object"),
+    pytest.param(AsyncDoubler, "AsyncDoubler", "integer", 6, id="async object"),
+    pytest.param(lambda: lambda b=1: b, "lambda_tool", "integer", 3, id="lambda"),
+]
+
+
+def _both_formats(tools):
+    """The agent and what the native formatter offers, after a check that the LiteLLM one agrees."""
+    agent = make(tools=tools)
+    native = {schema["function"]["name"]: schema["function"] for schema in agent._format_tools_for_completion()}
+    if importlib.util.find_spec("litellm"):
+        formatted = LLM(model="gpt-4o-mini")._format_tools_for_litellm(agent.tools)
+        assert {schema["function"]["name"]: schema["function"]["parameters"] for schema in formatted} == {
+            name: function["parameters"] for name, function in native.items()}
+    return agent, native
+
+
+@pytest.mark.parametrize("as_list", [True, False])
+@pytest.mark.parametrize("build, name, kind, expected", NAMELESS)
+def test_nameless_callable_is_offered_and_runs(build, name, kind, expected, as_list):
+    given = build()
+    agent, offered = _both_formats([given] if as_list else given)
+    assert list(offered) == [name]
+    assert list(offered[name]["parameters"]["properties"]) == ["b"]
+    assert offered[name]["parameters"]["properties"]["b"]["type"] == kind
+    # The model may send the number as text: it is cast to the parameter's type.
+    arguments = {"b": 3 if name == "lambda_tool" else "3"}
+    assert agent.execute_tool(name, dict(arguments)) == expected
+    assert asyncio.run(agent.execute_tool_async(name, dict(arguments))) == expected
+
+
+def test_nameless_callable_keeps_its_description():
+    _, offered = _both_formats([functools.partial(add, 1), Doubler(), AsyncDoubler()])
+    assert offered["add"]["description"] == "Add two numbers."
+    assert offered["add"]["parameters"]["properties"]["b"]["description"] == "The second number."
+    assert offered["Doubler"]["description"] == "Double a number."
+    assert offered["AsyncDoubler"]["description"] == "Double a number later."
+
+
+def load_note(path: str, tenant: str = "none") -> str:
+    return f"{tenant}:{path}"
+
+
+def load_any_note(path: str, tenant: str = "none", **extra) -> str:
+    return f"{tenant}:{path}"
+
+
+# Approval reads "Tenant" and "tenant=" as "tenant", so they are refused as well.
+@pytest.mark.parametrize("spelling", ["tenant", "Tenant", "tenant="])
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("function", [load_note, load_any_note])
+def test_argument_bound_by_keyword_is_hidden_and_fixed(function, mode, spelling):
+    bound = functools.partial(functools.partial(function), tenant="mine")
+    agent, offered = _both_formats([bound])
+    name = function.__name__
+    assert list(offered[name]["parameters"]["properties"]) == ["path"]
+
+    def call(**arguments):
+        if mode == "sync":
+            return agent.execute_tool(name, arguments)
+        return asyncio.run(agent.execute_tool_async(name, arguments))
+
+    assert call(path="a") == "mine:a"
+    assert "tenant" in call(**{"path": "a", spelling: "other"})["error"].lower()
+
+
+@pytest.mark.parametrize("tools", [
+    [functools.partial(add, 1), functools.partial(add, 2)],
+    [lambda b=1: b, lambda b=2: b],
+], ids=["partials", "lambdas"])
+def test_distinct_nameless_callables_with_one_name_are_refused(tools):
+    with pytest.raises(DuplicateToolNameError):
+        make(tools=tools)
+
+
+class Item(dict):
+    pass
+
+
+def store(shelf: str, item: Optional["Item"], count: "int" = 1) -> str:
+    return shelf
+
+
+def test_partial_resolves_forward_references_like_its_function(tool_registry):
+    plain = tool(store).parameters["properties"]
+    assert tool(functools.partial(store, "a"), name="put").parameters["properties"] == {
+        "item": plain["item"], "count": plain["count"]}
+
+
+def test_tool_accepts_a_partial_with_and_without_a_name(tool_registry):
+    unnamed, named = tool(functools.partial(add, 2)), tool(functools.partial(add, 1), name="x")
+    agent, offered = _both_formats([unnamed, named])
+    assert sorted(offered) == ["add", "x"]
+    assert offered["x"]["parameters"]["properties"]["b"]["type"] == "integer"
+    assert offered["x"]["parameters"]["required"] == ["b"]
+    assert agent.execute_tool("add", {"b": 3}) == 5
+    assert agent.execute_tool("x", {"b": 3}) == 4
+    assert asyncio.run(agent.execute_tool_async("x", {"b": "3"})) == 4
+
+
+def test_partial_still_asks_for_the_approval_of_its_tool():
+    class Mail:
+        approval_actions = {"send": "high", "list": None}
+
+        def __call__(self, action: str, to: str = "") -> str:
+            return action
+
+    (send,) = make(tools=[functools.partial(Mail(), "send")]).tools
+    assert action_approval_risk(send, {"to": "a"}) == "high"
+
+
+def test_partial_of_a_tool_object_is_left_alone(tool_registry):
+    # Its approval, guardrails and retry policy would be lost.
+    decorated = tool(_plain_search())
+    for bound in (functools.partial(decorated, query="x"), functools.partial(decorated.run, query="x")):
+        assert make(tools=[bound]).tools[0] is bound
+
+
+class Guarded(Doubler):
+    input_guardrails = [lambda arguments: (False, "not allowed")]
+
+
+def test_guardrail_of_a_nameless_callable_still_applies():
+    agent = make(tools=[Guarded()])
+    assert "not allowed" in str(agent.execute_tool("Guarded", {"b": 3}))
+    assert "not allowed" in str(asyncio.run(agent.execute_tool_async("Guarded", {"b": 3})))
+
+
+def test_setting_given_to_tool_wins_over_the_one_of_the_object(tool_registry):
+    strict = tool(Guarded(), input_guardrails=[lambda arguments: (False, "stricter")])
+    assert "stricter" in str(make(tools=[strict]).execute_tool("Guarded", {"b": 3}))
+
+
+def test_nameless_callable_does_not_keep_its_owner_alive():
+    class Owner:
+        def find(self, query: str, limit: int = 1) -> str:
+            return query
+
+    owner = Owner()
+    owner.tool = _named_function(functools.partial(owner.find, limit=5))
+    tools_cache_key([owner.tool])  # made for every request
+    alive = weakref.ref(owner)
+    del owner
+    gc.collect()
+    assert alive() is None
+
+
+def test_disabled_plugin_revokes_its_lambda_from_a_clone(monkeypatch):
+    echo = lambda text="a": text  # noqa: E731 - the point is a tool without a name
+
+    class LambdaPlugin(_ToolPlugin):
+        def get_tools(self):
+            return [echo]
+
+    manager = PluginManager()
+    monkeypatch.setattr(manager_mod, "_default_manager", manager)
+    assert manager.register(LambdaPlugin())
+    clone = make().clone_for_channel()
+    assert names(clone.tools) == ["lambda_tool"]
+    manager.disable("char_tools")
+    assert clone._format_tools_for_completion() == []
 
 
 def make(**kwargs):

@@ -1128,25 +1128,34 @@ class DuplicateToolNameError(ValueError, PraisonAIError):
 
 
 def _deduplicate_python_tools(tools, agent_name):
-    """Check names that both the native and LiteLLM formatters advertise."""
+    """Name nameless callables, and check names that both the native and LiteLLM formatters advertise."""
     from inspect import isfunction, ismethod
+
+    from ..tools import BaseTool  # the package first: see _lazy._import_module
+    from ..tools.schema import _named_function
 
     names = {}
     unique = []
-    for tool in tools:
+    for given in tools:
+        tool = _named_function(given)
+        name = None
         if isfunction(tool) or ismethod(tool):
-            name = tool.__name__
-            if getattr(tool, "name", None) in (None, "", name):
-                identity = (id(tool.__func__), id(tool.__self__)) if ismethod(tool) else (id(tool),)
-                previous = names.get(name)
-                if previous is not None:
-                    if previous != identity:
-                        raise DuplicateToolNameError(
-                            f"Duplicate tool name {name!r} for agent {agent_name!r}. "
-                            "Rename one of the tools before registering both."
-                        )
-                    continue
-                names[name] = identity
+            if getattr(tool, "name", None) in (None, "", tool.__name__):
+                name = tool.__name__
+        elif isinstance(tool, BaseTool) and isinstance(tool.name, str):
+            name = tool.name
+        if name:
+            # The caller's object: a nameless callable listed twice gets a new function each time.
+            identity = (id(given.__func__), id(given.__self__)) if ismethod(given) else (id(given),)
+            previous = names.get(name)
+            if previous is not None:
+                if previous != identity:
+                    raise DuplicateToolNameError(
+                        f"Duplicate tool name {name!r} for agent {agent_name!r}. "
+                        "Rename one of the tools before registering both."
+                    )
+                continue
+            names[name] = identity
         unique.append(tool)
     return unique
 
@@ -1159,13 +1168,15 @@ def resolve_agent_tools(
 
     A callable is wrapped in a list; a name string, or the name strings inside a
     list/tuple (per element), resolve through *resolve_names* / *resolve_list*.
+    A nameless callable gets a name; two different tools with one name raise
+    ``DuplicateToolNameError``.
     Named ``toolsets`` (ordered for the model family of *llm*) add the tools not
     already present. A ``ToolResolutionError`` propagates unchanged; other
     resolution or import failures are re-raised naming *agent_name*.
     """
     if callable(tools):
         # If a single function/callable is passed, wrap it in a list
-        resolved = [tools]
+        resolved = _deduplicate_python_tools([tools], agent_name)
     elif isinstance(tools, str):
         # Single tool name string - resolve from registry
         resolved = resolve_names([tools])
@@ -1173,18 +1184,14 @@ def resolve_agent_tools(
         # Resolve tool-name strings PER ELEMENT. An all-or-nothing `all(...)`
         # test silently left every name unresolved as soon as one callable
         # was present, so `tools=[my_tool, 'read_file']` dropped 'read_file'.
-        resolved = resolve_list(tools)
-        if len(resolved) > 1:
-            resolved = _deduplicate_python_tools(resolved, agent_name)
+        resolved = _deduplicate_python_tools(resolve_list(tools), agent_name)
     elif (
         tools is not None
         and not isinstance(tools, (bytes, dict, type))
         and hasattr(tools, "as_tools")
         and callable(tools.as_tools)
     ):
-        resolved = resolve_list(list(tools.as_tools()))
-        if len(resolved) > 1:
-            resolved = _deduplicate_python_tools(resolved, agent_name)
+        resolved = _deduplicate_python_tools(resolve_list(list(tools.as_tools())), agent_name)
     else:
         resolved = tools or []
 
