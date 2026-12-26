@@ -507,7 +507,7 @@ def create_a2u_routes(app: Any, event_bus: Optional[A2UEventBus] = None) -> None
         raw = await request.body()
         try:
             body = json.loads(raw) if raw else {}
-        except (json.JSONDecodeError, UnicodeDecodeError):
+        except (ValueError, RecursionError):
             return JSONResponse({"error": "Invalid JSON"}, status_code=400)
         
         stream_name = body.get("stream", "events") if isinstance(body, dict) else None

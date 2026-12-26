@@ -106,6 +106,21 @@ def test_subscribe_rejects_malformed_json(base_url):
     assert error.value.code == 400
 
 
+@pytest.mark.parametrize("failure", [ValueError, RecursionError])
+def test_subscribe_rejects_decoder_errors(base_url, monkeypatch, failure):
+    from types import SimpleNamespace
+
+    from praisonai.endpoints import a2u_server
+
+    def decode(_body):
+        raise failure("decoder limit")
+
+    monkeypatch.setattr(a2u_server, "json", SimpleNamespace(loads=decode, dumps=json.dumps))
+    with pytest.raises(urllib.error.HTTPError) as error:
+        _json(f"{base_url}/a2u/subscribe", {})
+    assert error.value.code == 400
+
+
 @pytest.mark.parametrize("body", [
     [], "events", {"stream": 5}, {"filters": 5}, {"filters": [5]},
     *({"filters": value} for value in (False, 0, "", {}, None)),
