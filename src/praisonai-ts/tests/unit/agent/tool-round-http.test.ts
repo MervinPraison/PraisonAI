@@ -9,8 +9,8 @@ import { HooksManager } from '../../../src/hooks/manager';
 import { AnthropicProvider } from '../../../src/llm/providers/anthropic';
 import { GoogleProvider } from '../../../src/llm/providers/google';
 import { tool } from '../../../src/tools/decorator';
+import { sleep, together, until } from '../../helpers/wait';
 
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 const PATHS = [['openai', 'gpt-4o-mini'], ['another provider', 'nvidia-nim/meta/llama-3']] as const;
 
 let server: ModelServer;
@@ -33,14 +33,16 @@ const agentWith = (config: Partial<SimpleAgentConfig>, script?: ModelScript) => 
 const once = (...tools: Array<{ name: string; args?: unknown }>): ModelScript => (request) =>
   request.toolMessages.length ? { text: request.toolMessages.map((m) => m.content).join('|') } : { tools };
 
-/** Notes when calls start and end, and how many overlapped. */
-function recorder() {
+/** Notes when calls start and end, and how many overlapped. No call ends before `overlap` of them have begun. */
+function recorder(overlap = 1) {
   const log: string[] = [];
   let running = 0;
   const seen = { log, most: 0 };
-  const run = async (label: string, ms = 15) => {
+  const met = together(overlap);
+  const run = async (label: string, ms = 15, meet = met) => {
     seen.most = Math.max(seen.most, ++running);
     log.push(`+${label}`);
+    await meet();
     await sleep(ms);
     log.push(`-${label}`);
     running--;
@@ -53,7 +55,7 @@ const named = (name: string, execute: (args: any, context?: any) => unknown, mor
 
 describe('one round of tool calls', () => {
   it.each(PATHS)('takes as long as its slowest tool, and answers in the order of the calls (%s)', async (_, llm) => {
-    const { seen, run } = recorder();
+    const { seen, run } = recorder(4);
     const agent = agentWith({ llm, tools: [named('slow', ({ n }) => run(n, 200 - 40 * n))] },
       once(...[1, 2, 3, 4].map((n) => ({ name: 'slow', args: { n } }))));
     expect(await agent.chat('go')).toBe('1|2|3|4');
@@ -62,7 +64,7 @@ describe('one round of tool calls', () => {
   });
 
   it('runs at most five at a time', async () => {
-    const { seen, run } = recorder();
+    const { seen, run } = recorder(5);
     await agentWith({ tools: [named('slow', ({ n }) => run(n))] },
       once(...Array.from({ length: 9 }, (_, n) => ({ name: 'slow', args: { n } })))).chat('go');
     expect(seen.most).toBe(5);
@@ -87,7 +89,9 @@ describe('one round of tool calls', () => {
     setApprovalManager(yes);
     try {
       const { seen, run } = recorder();
-      const agent = agentWith({ tools: [named('free', ({ n }) => run(n)), named('click', ({ n }) => run(n), mark)] }, once(
+      const pairs: Record<string, () => Promise<void>> = {};
+      for (const pair of ['ab', 'ef']) pairs[pair[0]] = pairs[pair[1]] = together(2);
+      const agent = agentWith({ tools: [named('free', ({ n }) => run(n, 15, pairs[n])), named('click', ({ n }) => run(n), mark)] }, once(
         { name: 'free', args: { n: 'a' } }, { name: 'free', args: { n: 'b' } },
         { name: 'click', args: { n: 'C' } }, { name: 'click', args: { n: 'D' } },
         { name: 'free', args: { n: 'e' } }, { name: 'free', args: { n: 'f' } },
@@ -100,7 +104,7 @@ describe('one round of tool calls', () => {
   });
 
   it.each([[undefined, 1], [true, 2]])('handoffs overlap only when allowed (allowParallel: %s)', async (allowParallel, most) => {
-    const { seen, run } = recorder();
+    const { seen, run } = recorder(most);
     const target = (name: string) => ({ name, chat: async () => { await run(name); return { text: name }; } });
     const agent = agentWith({ handoffs: ['A', 'B'].map((n) => handoff({ agent: target(n) as any, name: `to_${n}`, allowParallel })) },
       once({ name: 'to_A' , args: {} }, { name: 'to_B', args: {} }));
@@ -118,7 +122,7 @@ describe('one round of tool calls', () => {
     ['writes to two files', ['write_file', 'a.txt'], ['write_file', 'ab.txt'], 2],
     ['two reads of one file', ['read_file', 'a.txt'], ['read_file', 'a.txt'], 2],
   ] as const)('%s', async (_, first, second, most) => {
-    const { seen, run } = recorder();
+    const { seen, run } = recorder(most);
     const names = [...new Set([first[0], second[0]])];
     const agent = agentWith({ tools: names.map((name) => named(name, () => run(name))) },
       once(...[first, second].map(([name, path]) => ({ name, args: { path } }))));
@@ -156,7 +160,7 @@ describe('one round of tool calls', () => {
     });
     const hooks = new HooksManager();
     hooks.register('pre_tool_call', (c: any) => { questions.push(`hook ${c.args.n}`); });
-    const { seen, run } = recorder();
+    const { seen, run } = recorder(2);
     const agent = agentWith({ approval, hooks, tools: [named('slow', ({ n }) => run(n, 40))] },
       once(...[1, 2, 3].map((n) => ({ name: 'slow', args: { n } }))));
     expect(await agent.chat('go')).toMatch(/^1\|Error: .*denied.*\|3$/);
@@ -184,20 +188,22 @@ describe('cancelling while tools run', () => {
   it.each(PATHS)('reaches the tool and the caller at once (%s)', async (_, llm) => {
     const stop = new AbortController();
     const events: string[] = [];
-    const told: number[] = [];
+    let told = 0;
     let begun = 0;
-    let stoppedAt = 0;
+    let finish!: () => void;
+    const held = new Promise<void>((resolve) => { finish = resolve; });
     const slow = named('slow', async (_args, { signal }) => {
-      signal.addEventListener('abort', () => told.push(Date.now()));
-      if (++begun === 2) setTimeout(() => { stoppedAt = Date.now(); stop.abort(); }, 5);
-      await sleep(60);
+      signal.addEventListener('abort', () => { told++; });
+      if (++begun === 2) setTimeout(() => stop.abort(), 5);
+      await held;
       return 'late';
     });
     const agent = agentWith({ llm, tools: [slow] }, () => ({ tools: [{ name: 'slow', args: { n: 1 } }, { name: 'slow', args: { n: 2 } }] }));
     await expect(agent.start('go', undefined, () => undefined, stop.signal, (e) => events.push(e.type))).rejects.toBeDefined();
-    expect(Date.now() - stoppedAt).toBeLessThan(50);
-    expect(told).toHaveLength(2);
+    // The tools are still at work, so the run did not wait for them.
+    expect(told).toBe(2);
     expect(agent.lastStopReason).toBe('cancelled');
+    finish();
     await sleep(80);
     // The tools ended after the run did: nobody hears of it, and nothing leaks.
     expect(events).toEqual(['tool_call', 'tool_call']);
@@ -380,13 +386,12 @@ it('the terminal asks one question at a time, also for two agents', async () => 
   const other = createCLIApprovalPrompt({ input, output, promptMessage: ({ toolName }) => `${toolName}? ` });
   const request = (toolName: string) => ({ requestId: toolName, toolInvocationId: toolName, toolName, input: {}, timestamp: 0 });
   const answers = [ask(request('pay')), other(request('delete'))];
+  await until(() => asked.includes('pay?'));
   await sleep(30);
-  expect(asked).toContain('pay?');
   expect(asked).not.toContain('delete?');
   input.write('y\n');
   expect(await answers[0]).toBe(true);
-  await sleep(30);
-  expect(asked).toContain('delete?');
+  await until(() => asked.includes('delete?'));
   input.write('n\n');
   expect(await answers[1]).toBe(false);
 });

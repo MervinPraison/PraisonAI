@@ -16,7 +16,7 @@ describe('MCPClient stdio protocol with an SDK server', () => {
   // Isolate legacy uncaught JSON parsing errors and supervise stuck handshakes.
   const run = (scenario: string) => new Promise<{ error: Error | null; stderr: string }>(done => {
     execFile(process.execPath, [script, scenario], {
-      timeout: 20000, encoding: 'utf-8', env: { ...process.env, NODE_PATH: join(root, 'node_modules') },
+      timeout: 90000, encoding: 'utf-8', env: { ...process.env, NODE_PATH: join(root, 'node_modules') },
     }, (error, _stdout, stderr) => done({ error, stderr }));
   });
 
@@ -29,7 +29,7 @@ describe('MCPClient stdio protocol with an SDK server', () => {
       bundle: true, platform: 'node', packages: 'external', logLevel: 'error',
       supported: { 'dynamic-import': false }, define: { __dirname: JSON.stringify(fixtures) },
     });
-    // These wait over a second for a slow server, so they do that while the others run.
+    // These wait seconds for a slow server, so they do that while the others run.
     for (const scenario of ['handshake-disconnect', 'request-long']) started.set(scenario, run(scenario));
   });
   afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -37,5 +37,5 @@ describe('MCPClient stdio protocol with an SDK server', () => {
   it.each(['handshake', 'result', 'concurrent', 'large', 'error', 'environment', 'startup-close', 'handshake-disconnect', 'early-disconnect', 'request-long', 'request-timeout', 'discovery-timeout', 'no-tools'])('supports %s across a real child process', async scenario => {
     const { error, stderr } = await (started.get(scenario) ?? run(scenario));
     expect({ error, stderr: stderr.slice(-1500) }).toEqual({ error: null, stderr: '' });
-  }, 25000);
+  }, 120000);
 });
