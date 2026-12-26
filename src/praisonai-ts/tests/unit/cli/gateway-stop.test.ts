@@ -1,4 +1,5 @@
 /** `gateway stop`, and the lock of `gateway start`, each command in a process of its own. */
+import { lookup } from 'dns/promises';
 import * as fs from 'fs';
 import * as net from 'net';
 import * as os from 'os';
@@ -117,11 +118,16 @@ describe('praisonai-ts gateway stop', () => {
     const running = startGateway('--port', String(port), '--host', host);
     await running.printed('Press Ctrl+C');
     const { pid } = running.process;
-    expect(await startGateway('--port', String(port)).ended).toMatchObject({ code: 1, err: `Error: A gateway is already running on 127.0.0.1:${port} (PID ${pid}). Stop it with: praisonai-ts gateway stop --port ${port}\n` });
-    expect((await gateway('status', '--port', String(port)).ended).out).toContain(`PID ${pid}`);
+    // Where `localhost` is ::1 first, such a gateway does not have 127.0.0.1: it is named as it was started.
+    const elsewhere = host === 'localhost' && (await lookup('localhost')).address !== '127.0.0.1';
+    const at = elsewhere ? ['--host', host] : [];
+    const named = `${elsewhere ? host : '127.0.0.1'}:${port}`;
+    const option = elsewhere ? ` --host ${host}` : '';
+    expect(await startGateway('--port', String(port), ...at).ended).toMatchObject({ code: 1, err: `Error: A gateway is already running on ${named} (PID ${pid}). Stop it with: praisonai-ts gateway stop${option} --port ${port}\n` });
+    expect((await gateway('status', '--port', String(port), ...at).ended).out).toContain(`PID ${pid}`);
     // The file of one that ended is not in the way.
     fs.writeFileSync(lockFile, `${2 ** 31 - 1}\n127.0.0.1\n${port}\n1\n\n`);
-    expect(await gateway('stop', '--port', String(port)).ended).toMatchObject({ code: 0, out: `Gateway stopped (PID ${pid})\n` });
+    expect(await gateway('stop', '--port', String(port), ...at).ended).toMatchObject({ code: 0, out: `Gateway stopped (PID ${pid})\n` });
     expect((await running.ended).code).toBe(0);
     expect(fs.readdirSync(path.dirname(lockFile))).toEqual([path.basename(lockFile)]);
   }, 30_000);

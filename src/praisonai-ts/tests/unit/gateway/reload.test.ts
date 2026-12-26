@@ -592,6 +592,8 @@ it('has one connection of a bot that is stopped and started again while the plat
   await Promise.all([first, second]);
   expect(gateway.health()).toMatchObject({ status: 'healthy', channels: { tg: { running: true } } });
   expect(clashes).toBe(0);
+  // Its first poll may still be on the way, and would be counted after the stop.
+  await api.waitFor('getUpdates');
   await gateway.stop();
   const polls = api.to('getUpdates').length;
   await new Promise((resolve) => setTimeout(resolve, 60));
