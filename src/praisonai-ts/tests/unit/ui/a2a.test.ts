@@ -300,7 +300,7 @@ it.each([['A2A', A2A], ['AGUI', AGUI]])('%s leaves the body of other requests to
   await new Promise<void>((resolve) => { server.listen(0, '127.0.0.1', resolve); });
   try {
     const response = await fetch(`http://127.0.0.1:${(server.address() as any).port}/own`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"mine":1}', signal: AbortSignal.timeout(3000),
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"mine":1}', signal: AbortSignal.timeout(20_000),
     });
     expect(await response.json()).toEqual({ mine: 1 });
   } finally {

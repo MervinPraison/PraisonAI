@@ -6,7 +6,9 @@ import {
   AgentScheduler, FileScheduleStore, ScheduleLoop, parseSchedule, parse_schedule, scheduleAdd, scheduleList, scheduleTools, setDefaultStore,
 } from '../../../src/scheduler';
 import { Agent } from '../../../src/agent/simple';
+import { until } from '../../helpers/wait';
 import { startModelServer } from '../../helpers/http-model-server';
+import { reportUnhandledRejections } from '../../helpers/unhandled-rejections';
 
 const NY = 'America/New_York';
 let dir: string;
@@ -21,10 +23,6 @@ afterEach(() => {
   setDefaultStore(undefined);
   fs.rmSync(dir, { recursive: true, force: true });
 });
-
-const until = async (done: () => unknown) => {
-  for (let i = 0; i < 200 && !(await done()); i++) await new Promise((resolve) => setTimeout(resolve, 10));
-};
 
 describe('parseSchedule', () => {
   // What praisonaiagents.scheduler.parser.parse_schedule gives for the same text.
@@ -189,5 +187,47 @@ describe('AgentScheduler', () => {
     expect(dear.getStats()).toMatchObject({ isRunning: false, totalExecutions: 1, totalCost: 2, remainingBudget: 0 });
     expect(said).toHaveBeenCalledWith(expect.stringMatching(/limit is 1/));
     said.mockRestore();
+  });
+});
+
+describe('callbacks that fail', () => {
+  let logged: jest.SpyInstance;
+  beforeEach(() => { logged = jest.spyOn(console, 'error').mockImplementation(() => undefined); });
+  afterEach(() => { logged.mockRestore(); });
+
+  it.each([
+    ['throws', () => { throw new Error('mail is down'); }],
+    ['rejects', async () => { throw new Error('mail is down'); }],
+  ])('ScheduleLoop finishes a job whose onError %s', async (_how, onError) => {
+    const store = new FileScheduleStore(file);
+    await store.add({ name: 'bad', prompt: 'x', at: new Date(Date.now() - 1000).toISOString() });
+    const loop = new ScheduleLoop({ store, tickSeconds: 100, onTrigger: () => { throw new Error('no'); }, onError });
+    loop.start();
+    await until(async () => (await store.list())[0].lastError === 'no');
+    loop.stop();
+    await reportUnhandledRejections();
+    expect(logged.mock.calls.flat().map(String).join('\n')).toContain('mail is down');
+  });
+
+  it('fireDue() resolves although onError throws, and the job has the reason', async () => {
+    const store = new FileScheduleStore(file);
+    await store.add({ name: 'bad', prompt: 'x', at: new Date(Date.now() - 1000).toISOString() });
+    const onError = () => { throw new Error('mail is down'); };
+    await new ScheduleLoop({ store, onTrigger: () => { throw new Error('no'); }, onError }).fireDue();
+    expect((await store.list())[0].lastError).toBe('no');
+  });
+
+  it('AgentScheduler goes on when an async onSuccess or onFailure rejects', async () => {
+    const callback = jest.fn(async () => { throw new Error('mail is down'); });
+    const good = new AgentScheduler({ agent: { start: async () => 'ok' }, task: 'x', onSuccess: callback });
+    const bad = new AgentScheduler({ agent: { start: async () => { throw new Error('no'); } }, task: 'x', onFailure: callback });
+    for (const scheduler of [good, bad]) scheduler.start({ scheduleExpr: 'hourly', runImmediately: true, maxRetries: 1 });
+    await until(() => callback.mock.calls.length === 2);
+    await reportUnhandledRejections();
+    expect(logged.mock.calls.flat().map(String).join('\n')).toContain('mail is down');
+    for (const scheduler of [good, bad]) {
+      expect(scheduler.isRunning).toBe(true);
+      scheduler.stop();
+    }
   });
 });
