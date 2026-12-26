@@ -209,7 +209,7 @@ async def test_request_is_forwarded_without_credentials_or_gateway_addresses(mon
         )
     assert answer.content == b"hello"
     [call] = service.calls
-    assert (call.method, call.url) == ("POST", "http://127.0.0.1:5173/a%20b%2Fc/save?x=1&y=%2F")
+    assert (call.method, str(call.url)) == ("POST", "http://127.0.0.1:5173/a%20b%2Fc/save?x=1&y=%2F")
     assert call.data == b"payload" and call.allow_redirects is False
     assert "Accept-Encoding" in call.skip_auto_headers
     sent = {name.lower(): value for name, value in call.headers}
@@ -223,6 +223,27 @@ async def test_request_is_forwarded_without_credentials_or_gateway_addresses(mon
     assert TOKEN not in repr(call) and token not in repr(call)
     [options] = service.options
     assert options["timeout"].total == 30 and options["auto_decompress"] is False
+
+
+async def test_target_and_size_are_the_ones_of_the_service(monkeypatch):
+    lines = []
+
+    async def answer(reader, writer):
+        lines.append((await reader.readuntil(b"\r\n\r\n")).split(b"\r\n")[0])
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n")
+        writer.write(b"" if lines[-1].startswith(b"HEAD") else b"hello")
+        writer.close()
+
+    gateway, app = await _start(monkeypatch)
+    async with await asyncio.start_server(answer, "127.0.0.1", 0) as server:
+        portal, token = gateway.portals.open(server.sockets[0].getsockname()[1])
+        link = _link(portal, token, "a%2Fb/%7Ec?path=%2Fx%3D%2B1&y=a+b")
+        async with _client(app) as client:
+            got, head = await client.get(link), await client.head(link)
+    target = b"/a%2Fb/%7Ec?path=%2Fx%3D%2B1&y=a+b HTTP/1.1"
+    assert lines == [b"GET " + target, b"HEAD " + target]
+    assert got.content == b"hello" and head.content == b""
+    assert [a.headers.get_list("content-length") for a in (got, head)] == [["5"], ["5"]]
 
 
 async def test_caller_behind_a_trusted_proxy_is_named(monkeypatch, service):
@@ -261,7 +282,7 @@ async def test_path_of_a_link_cannot_leave_the_local_service(monkeypatch, servic
         for rest in ("@other.example/x", "/other.example/x", "http://other.example/", "%3Fa%23b"):
             await client.get(_link(portal, token, rest))
     assert len(service.calls) == 4
-    assert all(httpx.URL(call.url).netloc == b"127.0.0.1:5173" for call in service.calls)
+    assert all(httpx.URL(str(call.url)).netloc == b"127.0.0.1:5173" for call in service.calls)
 
 
 async def test_answer_headers_protect_the_origin_of_the_gateway(monkeypatch, service):

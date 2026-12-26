@@ -12,6 +12,7 @@ import asyncio
 import hashlib
 import logging
 import secrets
+import string
 import threading
 import time
 from dataclasses import asdict, dataclass
@@ -154,6 +155,7 @@ async def proxy_request(portal: Portal, request, client_address: str):
     """Forward one request to the service of ``portal`` and return its answer."""
     import aiohttp
     from starlette.responses import PlainTextResponse, Response
+    from yarl import URL
 
     from ..bots._media import read_body
 
@@ -163,11 +165,14 @@ async def proxy_request(portal: Portal, request, client_address: str):
     headers.append(("X-Forwarded-For", client_address))
     # The raw path keeps an encoded slash; the server has decoded the other one.
     raw = request.scope.get("raw_path", b"").split(b"?")[0].split(b"/", 4)
-    path = raw[4].decode("latin-1") if len(raw) == 5 else quote(request.path_params["path"])
-    url = f"http://127.0.0.1:{portal.target_port}/{path}"
-    query = request.scope.get("query_string", b"").decode("latin-1")
+    target = raw[4] if len(raw) == 5 else quote(request.path_params["path"]).encode()
+    query = request.scope.get("query_string", b"")
     if query:
-        url += f"?{query}"
+        target += b"?" + query
+    # The service gets the target as it was sent: ``%2F`` stays ``%2F``. Only a
+    # byte that a URL cannot have is quoted.
+    target = quote(target, safe=string.punctuation.replace("#", ""))
+    url = URL(f"http://127.0.0.1:{portal.target_port}/{target}", encoded=True)
 
     problem = "The service did not answer"
     status, answer_headers, answer = 0, (), b""
@@ -195,6 +200,9 @@ async def proxy_request(portal: Portal, request, client_address: str):
         value.decode("latin-1") for name, value in named if name == "connection"
     )
     response = Response(answer, status_code=status, headers=_ANSWER_HEADERS)
+    if request.method == "HEAD":  # the size is the one that GET would report
+        del response.headers["content-length"]
+        drop = drop - {"content-length"}
     response.raw_headers.extend((name.encode("latin-1"), value) for name, value in named if name not in drop)
     return response
 
