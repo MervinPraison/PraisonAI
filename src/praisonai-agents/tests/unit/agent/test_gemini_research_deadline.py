@@ -240,13 +240,17 @@ def test_legacy_gemini_does_not_retry_a_stalled_recovery_get(dropped_stream, mon
     assert clock.now == 8
 
 
-def test_legacy_gemini_retries_a_temporary_poll_error_with_the_remaining_time(dropped_stream, monkeypatch):
+@pytest.mark.parametrize("retry_after, delay", [(None, 1), ("invalid", 1), ("5", 5), ("30", None)])
+def test_legacy_gemini_retries_a_temporary_poll_error_with_the_remaining_time(
+    dropped_stream, monkeypatch, retry_after, delay
+):
     genai = pytest.importorskip("google.genai")
     pytest.importorskip("google.genai._interactions")
     import httpx
     from google.oauth2.credentials import Credentials
 
     agent, interactions, clock = dropped_stream
+    agent.max_wait_time = 14
     timeouts = []
 
     def reply(request):
@@ -254,7 +258,8 @@ def test_legacy_gemini_retries_a_temporary_poll_error_with_the_remaining_time(dr
             return httpx.Response(200, headers={"content-type": "text/event-stream"}, text="data: [DONE]\n\n")
         timeouts.append(request.extensions["timeout"]["read"])
         if len(timeouts) == 1:
-            return httpx.Response(503, json={"error": {"message": "temporary"}})
+            headers = {"Retry-After": retry_after} if retry_after else {}
+            return httpx.Response(503, headers=headers, json={"error": {"message": "temporary"}})
         return httpx.Response(200, json={"id": "i1", "status": "completed"})
 
     options = {"client_args": {"transport": httpx.MockTransport(reply)}}
@@ -262,8 +267,12 @@ def test_legacy_gemini_retries_a_temporary_poll_error_with_the_remaining_time(dr
                       credentials=Credentials(token="test-token"), http_options=options) as client:
         monkeypatch.setattr(client.interactions, "create", interactions.create)
         agent._gemini_client = client
-        assert agent.research("question").interaction_id == "i1"
-
-    assert len(timeouts) == 2
-    assert 0 < timeouts[1] < timeouts[0] == 2
-    assert clock.now < 8
+        if delay is None:
+            with pytest.raises(TimeoutError):
+                agent.research("question")
+            assert timeouts == [8]
+            assert clock.now == 14
+        else:
+            assert agent.research("question").interaction_id == "i1"
+            assert timeouts == [8, 8 - delay]
+            assert clock.now == 6 + delay

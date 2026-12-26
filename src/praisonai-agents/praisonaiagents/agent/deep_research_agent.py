@@ -1078,9 +1078,8 @@ You are a professional research analyst. When conducting research:
         max_retries = 3
         poll_retries = 0
         interactions = self.gemini_client.interactions
-        # Legacy google-genai retries each GET with the full timeout. Its
-        # with_options() drops Vertex routing. Bind a fresh resource to a
-        # shallow copy so the shared transport and original retry policy stay intact.
+        # Legacy google-genai reuses the full timeout per attempt. A shallow
+        # copy keeps the Vertex routing that with_options() drops.
         if type(interactions).__module__.startswith("google.genai._interactions."):
             from copy import copy
 
@@ -1145,20 +1144,21 @@ You are a professional research analyst. When conducting research:
         if self.verbose and not saw_completion:
             print("\n⚠️ Streaming failed, falling back to polling...")
 
-        # Only replace SDK retries disabled above when falling back to polling.
         retries_left = max_retries - retry_count if saw_completion else poll_retries
         while True:
             timeout = remaining()
             try:
                 interaction = interactions.get(interaction_id, timeout=timeout)
             except Exception as exc:
-                delay = min(2 if saw_completion else 1, remaining())
+                from ..llm.error_classifier import extract_retry_after
+                budget = remaining()
                 status = getattr(exc, "status_code", None)
                 if not retries_left or (isinstance(status, int) and 400 <= status < 500
                                         and status not in (408, 409, 429)):
                     raise
                 retries_left -= 1
-                time.sleep(delay)
+                hint = extract_retry_after(exc, cap_seconds=budget)
+                time.sleep(hint if hint is not None else min(2 if saw_completion else 1, budget))
                 continue
             remaining()
             if interaction.status == "completed":
