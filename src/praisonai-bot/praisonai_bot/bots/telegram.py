@@ -968,7 +968,7 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
                             presentation = self._session.pop_last_presentation(user_id)
 
                             # Apply message hooks to final response (same as non-streaming path)
-                            send_result = self.fire_message_sending(
+                            send_result = await self.afire_message_sending(
                                 str(update.message.chat_id), str(response),
                                 reply_to=str(update.message.message_id),
                             )
@@ -1038,7 +1038,8 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
                                 logger.debug("presentation render skipped: %s", e)
 
                             # Fire sent hooks
-                            self.fire_message_sent(
+                            self._unanswered.pop(id(update), None)
+                            await self.afire_message_sent(
                                 str(update.message.chat_id), send_result["content"],
                             )
                             
@@ -1086,7 +1087,7 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
                         presentation = self._session.pop_last_presentation(user_id)
 
                         # Normal send flow for non-streaming
-                        send_result = self.fire_message_sending(
+                        send_result = await self.afire_message_sending(
                             str(update.message.chat_id), str(response),
                             reply_to=str(update.message.message_id),
                         )
@@ -1116,7 +1117,8 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
                                 )
                         except Exception as e:  # pragma: no cover — defensive
                             logger.debug("presentation render skipped: %s", e)
-                        self.fire_message_sent(
+                        self._unanswered.pop(id(update), None)
+                        await self.afire_message_sent(
                             str(update.message.chat_id), send_result["content"],
                         )
                     self._unanswered.pop(id(update), None)
@@ -1202,7 +1204,7 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
                         # media/long-response handling all apply (not a bare
                         # reply_text). Pop any agent-attached presentation first.
                         presentation = self._session.pop_last_presentation(user_id)
-                        send_result = self.fire_message_sending(
+                        send_result = await self.afire_message_sending(
                             str(update.message.chat_id), str(response),
                             reply_to=str(update.message.message_id),
                         )
@@ -1221,7 +1223,8 @@ class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
                                 )
                         except Exception as e:  # pragma: no cover — defensive
                             logger.debug("presentation render skipped: %s", e)
-                        self.fire_message_sent(
+                        self._unanswered.pop(id(update), None)
+                        await self.afire_message_sent(
                             str(update.message.chat_id), send_result["content"],
                         )
                     except Exception as e:  # noqa: BLE001 - surface a friendly message
@@ -2824,7 +2827,7 @@ async def process_inbound_telegram_message(
     message._channel_type = "telegram"
     
     # Fire message received event (inbound gate: may drop or redact)
-    if bot.fire_message_received(message).get("drop"):
+    if (await bot.afire_message_received(message)).get("drop"):
         logger.debug("Message dropped by MESSAGE_RECEIVED hook")
         return None
     

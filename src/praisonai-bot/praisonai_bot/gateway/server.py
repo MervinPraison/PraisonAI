@@ -8263,9 +8263,10 @@ class WebSocketGateway:
                 channel,
             )
             return VoicePost(rest=text)
-        gate = getattr(bot, "fire_message_sending", None)
+        gate = getattr(bot, "afire_message_sending", None) or getattr(bot, "fire_message_sending", None)
         if callable(gate):
-            result = gate(chat_id, text) or {}
+            result = gate(chat_id, text)
+            result = (await result if inspect.isawaitable(result) else result) or {}
             if result.get("cancel"):
                 return VoicePost()
             text = result.get("content", text)
@@ -12868,7 +12869,7 @@ class WebSocketGateway:
                 if streamer is not None:
                     from praisonai_bot.bots.media import split_media_from_output
 
-                    send_result = bot.fire_message_sending(
+                    send_result = await bot.afire_message_sending(
                         str(chat_id), str(response), reply_to=str(update.message.message_id)
                     )
                     if send_result["cancel"]:
@@ -12906,9 +12907,9 @@ class WebSocketGateway:
                     if ack_ctx:
                         await bot._ack.clear(ack_ctx, unreact_fn=_tg_unreact)
                     return
-                if streamer is not None:
-                    bot.fire_message_sent(str(chat_id), response)
                 unanswered.pop(id(update), None)
+                if streamer is not None:
+                    await bot.afire_message_sent(str(chat_id), response)
                 # Done reaction
                 if ack_ctx:
                     await bot._ack.done(ack_ctx, react_fn=_tg_react, unreact_fn=_tg_unreact)

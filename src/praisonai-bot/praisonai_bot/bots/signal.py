@@ -392,7 +392,7 @@ class SignalBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mes
                 author="bot" if by_bot else "user",
             )
 
-        decision = self.fire_message_received(bot_message)
+        decision = await self.afire_message_received(bot_message)
         if decision.get("drop"):
             logger.debug("Signal message dropped by MESSAGE_RECEIVED hook")
             return
@@ -429,13 +429,13 @@ class SignalBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mes
                     account=getattr(self.config, "account", "default"),
                 )
                 if response:
-                    send_result = self.fire_message_sending(chat_id, str(response))
+                    send_result = await self.afire_message_sending(chat_id, str(response))
                     if not send_result["cancel"]:
                         await self.send_message(chat_id, send_result["content"], group=is_group)
                         await self._maybe_send_voice_reply(
                             chat_id, send_result["content"], inbound_was_voice=inbound_was_voice,
                         )
-                        self.fire_message_sent(chat_id, send_result["content"])
+                        await self.afire_message_sent(chat_id, send_result["content"])
             except Exception as e:  # noqa: BLE001
                 logger.error("Signal agent chat error: %s", e)
                 await self.send_message(chat_id, failure_reply_text(e), group=is_group)

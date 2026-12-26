@@ -548,7 +548,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                     quoted=_web_quote(ext_text),
                 )
 
-                decision = self.fire_message_received(bot_message)
+                decision = await self.afire_message_received(bot_message)
                 if decision.get("drop"):
                     logger.debug("Message dropped by MESSAGE_RECEIVED hook")
                     return
@@ -587,10 +587,10 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                             account=getattr(self.config, "account", "default"),
                         )
                         if response:
-                            send_result = self.fire_message_sending(chat_jid, str(response))
+                            send_result = await self.afire_message_sending(chat_jid, str(response))
                             if not send_result["cancel"]:
                                 await self._web_send(chat_jid_obj or chat_jid, send_result["content"])
-                                self.fire_message_sent(chat_jid, send_result["content"])
+                                await self.afire_message_sent(chat_jid, send_result["content"])
                     except Exception as e:
                         logger.error(f"Agent chat error: {e}")
                         await self._web_send(chat_jid_obj or chat_jid, failure_reply_text(e))
@@ -895,7 +895,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                 author="user" if context.get("from") == sender_id else "bot",
             )
 
-        decision = self.fire_message_received(bot_message)
+        decision = await self.afire_message_received(bot_message)
         if decision.get("drop"):
             logger.debug("Message dropped by MESSAGE_RECEIVED hook")
             return
@@ -953,13 +953,13 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                     attachments=attachments or None,
                 )
                 if response:
-                    send_result = self.fire_message_sending(sender_id, str(response))
+                    send_result = await self.afire_message_sending(sender_id, str(response))
                     if not send_result["cancel"]:
                         await self.send_message(sender_id, send_result["content"])
                         await self._maybe_send_voice_reply(
                             sender_id, send_result["content"], inbound_was_voice=msg_type == "audio",
                         )
-                        self.fire_message_sent(sender_id, send_result["content"])
+                        await self.afire_message_sent(sender_id, send_result["content"])
                         # Done reaction - show completion
                         if ack_ctx:
                             await self._ack.done(ack_ctx, react_fn=_wa_react, unreact_fn=_wa_unreact)

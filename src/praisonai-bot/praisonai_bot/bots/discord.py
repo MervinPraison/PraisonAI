@@ -304,7 +304,7 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
             # Add channel type for pairing system
             bot_message._channel_type = "discord"
             
-            if self.fire_message_received(bot_message).get("drop"):
+            if (await self.afire_message_received(bot_message)).get("drop"):
                 logger.debug("Message dropped by MESSAGE_RECEIVED hook")
                 return
             
@@ -577,7 +577,7 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
                                     account=getattr(self.config, "account", "default"),
                                     stream_callback=streamer.on_event,
                                 )
-                                send_result = self.fire_message_sending(
+                                send_result = await self.afire_message_sending(
                                     channel_id, str(response),
                                 )
                                 if send_result["cancel"]:
@@ -594,7 +594,7 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
                                 message.channel, final_content,
                                 inbound_was_voice=inbound_was_voice,
                             )
-                            self.fire_message_sent(channel_id, final_content)
+                            await self.afire_message_sent(channel_id, final_content)
                             if ack_ctx:
                                 await self._ack.done(
                                     ack_ctx, react_fn=_discord_react,
@@ -609,7 +609,7 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
                             message_id=str(message.id),
                             account=getattr(self.config, "account", "default"),
                         )
-                        send_result = self.fire_message_sending(
+                        send_result = await self.afire_message_sending(
                             channel_id, str(response),
                         )
                         if send_result["cancel"]:
@@ -619,7 +619,7 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
                             message.channel, send_result["content"],
                             inbound_was_voice=inbound_was_voice,
                         )
-                        self.fire_message_sent(channel_id, send_result["content"])
+                        await self.afire_message_sent(channel_id, send_result["content"])
                         # Done reaction - show completion
                         if ack_ctx:
                             await self._ack.done(ack_ctx, react_fn=_discord_react, unreact_fn=_discord_unreact)

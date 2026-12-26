@@ -306,7 +306,7 @@ class LocalBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
             timestamp=time.time(),
         )
 
-        decision = self.fire_message_received(bot_message)
+        decision = await self.afire_message_received(bot_message)
         if decision.get("drop"):
             logger.debug("Local message dropped by MESSAGE_RECEIVED hook")
             return
@@ -342,10 +342,10 @@ class LocalBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
                     account=getattr(self.config, "account", "default"),
                 )
                 if response:
-                    send_result = self.fire_message_sending(_LOCAL_CHAT_ID, str(response))
+                    send_result = await self.afire_message_sending(_LOCAL_CHAT_ID, str(response))
                     if not send_result["cancel"]:
                         await self.send_message(_LOCAL_CHAT_ID, send_result["content"])
-                        self.fire_message_sent(_LOCAL_CHAT_ID, send_result["content"])
+                        await self.afire_message_sent(_LOCAL_CHAT_ID, send_result["content"])
             except Exception as e:  # noqa: BLE001
                 logger.error("Local agent chat error: %s", e)
                 await self.send_message(_LOCAL_CHAT_ID, failure_reply_text(e))

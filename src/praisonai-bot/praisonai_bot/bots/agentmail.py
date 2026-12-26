@@ -657,7 +657,7 @@ class AgentMailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, 
     async def _handle_message(self, message: BotMessage) -> None:
         """Handle an incoming email message."""
         # Fire message hooks (inbound gate: may drop or redact)
-        if self.fire_message_received(message).get("drop"):
+        if (await self.afire_message_received(message)).get("drop"):
             logger.debug("Message dropped by MESSAGE_RECEIVED hook")
             return
 
@@ -760,7 +760,7 @@ class AgentMailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, 
             body = str(content)
         
         # Fire sending hook
-        send_result = self.fire_message_sending(channel_id, body, reply_to=reply_to)
+        send_result = await self.afire_message_sending(channel_id, body, reply_to=reply_to)
         if send_result.get("cancel"):
             # Honor intentional silence / hook cancellation
             return BotMessage(
@@ -839,7 +839,7 @@ class AgentMailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, 
         )
         
         # Fire sent hook
-        self.fire_message_sent(channel_id, body, message_id)
+        await self.afire_message_sent(channel_id, body, message_id)
         
         return bot_message
     
