@@ -354,6 +354,13 @@ describe('inside', () => {
     expect(ran.filter((name) => name !== 'draft')).toEqual(['one', 'send', 'end']);
   });
 
+  it('an included flow with `cache: true` that is made anew: its steps before the pause are in the cache around it', async () => {
+    let drafts = 0;
+    const inner = () => new AgentFlow({ name: 'inner', cache: true, steps: [step('draft', () => `draft ${++drafts}`), check(), step('send')] });
+    const steps = () => [new Repeat([new Include(null, inner())], { maxIterations: 2 })];
+    expect(await through(steps)).toEqual({ asked: ['Send this?\ndraft 1', 'Send this?\ndraft 2'], output: 'send({"ok":true})', ran: ['draft', 'send', 'draft', 'send'] });
+  });
+
   it('a recipe that is only known when the flow runs', async () => {
     setRecipeResolver(() => new AgentFlow({ name: 'inner', steps: [check(), step('send')] }));
     try {
