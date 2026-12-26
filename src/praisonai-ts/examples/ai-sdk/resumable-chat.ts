@@ -4,7 +4,7 @@
  * The server for a page with `useChat({ resume: true })` of the AI SDK (ai 5 and later).
  *
  * Usage:
- *   npx ts-node examples/ai-sdk/resumable-chat.ts
+ *   npx tsx examples/ai-sdk/resumable-chat.ts
  *
  * Required environment variables:
  *   OPENAI_API_KEY - Your OpenAI API key
@@ -25,7 +25,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { Agent, ResumableStreams } from '../../src';
+import { Agent, ResumableStreams } from 'praisonai';
 
 const streams = new ResumableStreams();
 
@@ -76,7 +76,7 @@ async function send(response: Response, res: ServerResponse): Promise<void> {
   await pipeline(Readable.fromWeb(response.body as any), res).catch(() => {});
 }
 
-export const server = createServer((req, res) => {
+const server = createServer((req, res) => {
   route(req)
     .catch((error) => {
       console.error(error);
@@ -85,6 +85,4 @@ export const server = createServer((req, res) => {
     .then((response) => send(response, res));
 });
 
-if (require.main === module) {
-  server.listen(3000, '127.0.0.1', () => console.log('Listening on http://127.0.0.1:3000/api/chat'));
-}
+server.listen(3000, '127.0.0.1', () => console.log('Listening on http://127.0.0.1:3000/api/chat'));

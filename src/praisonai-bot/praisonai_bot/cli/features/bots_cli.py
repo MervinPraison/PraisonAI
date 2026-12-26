@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import shlex
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, NoReturn, Optional
@@ -54,6 +55,19 @@ def _fail(message: str, *hints: str) -> NoReturn:
     for hint in hints:
         print(hint)
     raise BotStartupError(message)
+
+
+_LIMIT_KEYS = ("max_budget", "max_execution_time", "max_steps")
+_AGENT_FILE_KEYS = ("name", "instructions", "model", "llm", "knowledge", "tools", *_LIMIT_KEYS)
+
+
+def _fill_env(value: Any) -> Any:
+    """Replace ``${VAR}`` as in a bot file, also without praisonai-code; an unset one stays."""
+    if isinstance(value, str):
+        return re.sub(r"\$\{([^}]+)\}", lambda m: os.environ.get(m[1], m[0]), value)
+    if isinstance(value, dict):
+        return {k: _fill_env(v) for k, v in value.items()}
+    return [_fill_env(v) for v in value] if isinstance(value, list) else value
 
 
 async def _serve_bot(bot: Any) -> None:
@@ -1191,8 +1205,6 @@ class BotHandler:
         Returns:
             Configured Agent instance
         """
-        from praisonaiagents import Agent
-        
         # Intercept Recipe Adapter
         if capabilities and capabilities.recipe:
             from praisonaiagents.gateway.adapters.recipe_adapter import RecipeBotAdapter
@@ -1204,110 +1216,83 @@ class BotHandler:
         # Get agent kwargs from capabilities (DRY)
         agent_kwargs = self._get_agent_kwargs(capabilities)
         
-        # If we have a pre-parsed agent config dict (from bot YAML --config),
-        # use it directly instead of loading from file
-        if agent_config_dict:
-            yaml_tools = agent_config_dict.get("tools", [])
-            if isinstance(yaml_tools, list):
-                all_tools = self._resolve_tools(yaml_tools) + tools
-            else:
-                all_tools = tools
-            
-            # Parse capabilities from YAML agent config
-            if agent_config_dict.get("memory") and "memory" not in agent_kwargs:
-                agent_kwargs["memory"] = True
-            if agent_config_dict.get("knowledge"):
-                k = agent_config_dict["knowledge"]
-                if isinstance(k, list) and "knowledge" not in agent_kwargs:
-                    agent_kwargs["knowledge"] = k
-                elif "knowledge" not in agent_kwargs:
-                    agent_kwargs["knowledge"] = True
-            if agent_config_dict.get("llm") and "llm" not in agent_kwargs:
-                agent_kwargs["llm"] = agent_config_dict["llm"]
-            limit_keys = ("max_budget", "max_execution_time", "max_steps")
-            limits = {k: agent_config_dict[k] for k in limit_keys if agent_config_dict.get(k) is not None}
-            if limits:
-                from praisonaiagents import ExecutionConfig
+        if not agent_config_dict and file_path:
+            agent_config_dict = self._read_agent_file(file_path)
 
-                agent_kwargs["execution"] = ExecutionConfig(**limits)
-            
-            return Agent(
-                name=agent_config_dict.get("name", "assistant"),
-                instructions=agent_config_dict.get("instructions", "You are a helpful assistant."),
-                tools=all_tools if all_tools else None,
-                **agent_kwargs,
-            )
-        
-        # Default agent if no file
-        if not file_path:
-            return Agent(
-                name="assistant",
-                instructions="You are a helpful assistant.",
-                tools=tools if tools else None,
-                **agent_kwargs,
-            )
-        
-        # Resolve file path - try current dir first, then check if it's absolute
-        resolved_path = file_path
-        if not os.path.isabs(file_path):
-            # Try relative to current working directory
-            cwd_path = os.path.join(os.getcwd(), file_path)
-            if os.path.exists(cwd_path):
-                resolved_path = cwd_path
-        
-        if not os.path.exists(resolved_path):
-            print(f"Warning: Agent file not found: {file_path} (resolved: {resolved_path})")
-            return Agent(
-                name="assistant",
-                instructions="You are a helpful assistant.",
-                tools=tools if tools else None,
-                **agent_kwargs,
-            )
-        
+        # Neither a file nor a block gives the default assistant
+        return self._agent_from(agent_config_dict or {}, tools, agent_kwargs)
+
+    @staticmethod
+    def _read_agent_file(file_path: str) -> Dict[str, Any]:
+        """Return the settings of the first agent in ``file_path``, or exit with a message."""
+        from ...bots._config_compose import load_composed_yaml
+
+        if not os.path.exists(file_path):
+            _fail(f"Error: Agent file not found: {file_path}")
         try:
-            from ...bots._config_compose import load_composed_yaml
-            config = load_composed_yaml(resolved_path)
-            
-            # Support both list-style and dict-style YAML agents
-            agent_config = None
-            if "agents" in config and config["agents"]:
-                agents = config["agents"]
-                if isinstance(agents, list):
-                    # List style: agents: - name: foo
-                    agent_config = agents[0]
-                elif isinstance(agents, dict):
-                    # Dict style: agents: searcher: name: foo
-                    first_key = next(iter(agents))
-                    agent_config = agents[first_key]
-            
-            if not agent_config:
-                agent_config = config
-            
-            # Merge tools from YAML and capabilities
-            yaml_tools = agent_config.get("tools", [])
-            all_tools = self._resolve_tools(yaml_tools) + tools
-            
-            # Override llm from YAML if not provided in capabilities
-            if "llm" not in agent_kwargs and agent_config.get("llm"):
-                agent_kwargs["llm"] = agent_config.get("llm")
-            
-            return Agent(
-                name=agent_config.get("name", "assistant"),
-                instructions=agent_config.get("instructions", "You are a helpful assistant."),
-                tools=all_tools if all_tools else None,
-                **agent_kwargs,
-            )
+            config = load_composed_yaml(file_path)
         except Exception as e:
-            import traceback
-            print(f"Error loading agent: {e}")
-            traceback.print_exc()
-            return Agent(
-                name="assistant",
-                instructions="You are a helpful assistant.",
-                tools=tools if tools else None,
-                **agent_kwargs,
-            )
-    
+            _fail(f"Error: Could not read agent file {file_path}: {' '.join(str(e).split())}")
+        nested = isinstance(config, dict) and "agents" in config
+        agent = config["agents"] if nested else config
+        if nested and isinstance(agent, dict):
+            agent = list(agent.values())
+        if nested and isinstance(agent, list):
+            agent = agent[0] if agent else None
+        if not agent or not isinstance(agent, dict):
+            _fail(f"Error: Agent file {file_path} has no agent settings")
+        ignored = [k for k in agent if k not in _AGENT_FILE_KEYS] + [k for k in config if nested and k != "agents"]
+        if ignored:
+            logger.warning("Settings in %s that a bot does not use: %s", file_path, ", ".join(map(str, ignored)))
+        settings = {k: v for k, v in agent.items() if k in _AGENT_FILE_KEYS}
+        if not settings:
+            _fail(f"Error: Agent file {file_path} has no agent settings that a bot uses: {', '.join(_AGENT_FILE_KEYS)}")
+        return _fill_env(settings)
+
+    def _agent_from(self, config: Dict[str, Any], tools: List, agent_kwargs: Dict[str, Any]):
+        """Build the agent that ``config`` describes. Command line options in ``agent_kwargs`` win."""
+        from praisonaiagents import Agent
+        from ..._code_bridge import code_available
+        from ...bots._config_schema import AgentConfigSchema, resolve_model_by_provider
+
+        yaml_tools = [] if config.get("tools") is None else config["tools"]
+        if not isinstance(yaml_tools, list) or not all(isinstance(t, str) for t in yaml_tools):
+            _fail("Error: `tools` in the agent settings must be a list of tool names")
+        all_tools = self._resolve_tools(yaml_tools) + tools
+
+        if config.get("memory"):
+            agent_kwargs.setdefault("memory", True)
+        knowledge = config.get("knowledge") or None
+        if isinstance(knowledge, str):
+            knowledge = [knowledge]
+        if knowledge:
+            if knowledge is not True and not (isinstance(knowledge, list) and all(isinstance(k, str) for k in knowledge)):
+                _fail("Error: `knowledge` in the agent settings must be true or a list of files")
+            agent_kwargs.setdefault("knowledge", knowledge)
+        llm = config.get("model") or config.get("llm")
+        if llm:
+            if str(llm).strip().lower() == "auto":  # without praisonai-code, Agent picks the default
+                llm = resolve_model_by_provider() if code_available() else None
+            if llm:
+                agent_kwargs.setdefault("llm", llm)
+        limits = {k: config[k] for k in _LIMIT_KEYS if config.get(k) is not None}
+        if limits:
+            from praisonaiagents import ExecutionConfig
+
+            try:  # the core takes a limit of the wrong type and fails, or ignores it, in each chat
+                AgentConfigSchema(**limits)
+            except ValueError as e:
+                _fail("Error: Invalid agent settings: " + "; ".join(f"`{x['loc'][0]}`: {x['msg']}" for x in e.errors()))
+            agent_kwargs["execution"] = ExecutionConfig(**limits)
+
+        instructions = config.get("instructions")
+        return Agent(
+            name=config.get("name") or "assistant",
+            instructions="You are a helpful assistant." if instructions is None else instructions,
+            tools=all_tools or None,
+            **agent_kwargs,
+        )
+
     def _build_tools(self, capabilities: BotCapabilities) -> List:
         """Build tools list from capabilities."""
         import os
