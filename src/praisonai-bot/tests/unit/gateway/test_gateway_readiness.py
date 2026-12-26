@@ -347,6 +347,11 @@ def _ready_client(gw):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, Mock, patch
 
+    pytest.importorskip("starlette")
+    pytest.importorskip("uvicorn")
+    # starlette.testclient needs httpx and raises RuntimeError without it,
+    # which importorskip("starlette.testclient") would not turn into a skip.
+    pytest.importorskip("httpx")
     from starlette.testclient import TestClient
 
     lock = SimpleNamespace(acquire_lock=Mock(return_value=True), release_lock=Mock())
