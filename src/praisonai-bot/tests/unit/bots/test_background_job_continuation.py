@@ -327,6 +327,41 @@ def test_a_reset_or_restart_while_the_turn_waits_sends_the_result_as_text(end):
     assert sent == [("123", JOB["fallback"], "9")]
 
 
+def test_a_stop_while_the_turn_waits_sends_the_result_as_text():
+    """The job ends while the turn that launched it still runs; then comes ``/stop``."""
+    waiting, release = threading.Event(), threading.Event()
+
+    async def run():
+        loop = asyncio.get_running_loop()
+
+        def during(prompt, _):
+            if prompt == "job done":
+                return
+            assert asyncio.run_coroutine_threadsafe(
+                get_outbound_messenger().continue_turn("job done", **JOB), loop
+            ).result(5)
+            waiting.set()
+            assert release.wait(5)
+
+        manager, bot = _session()
+        agent = _Agent(during=during)
+        running = asyncio.create_task(
+            manager.chat(agent, "u1", "start the job", chat_id="123", thread_id="9"))
+        try:
+            assert await asyncio.to_thread(waiting.wait, 5)
+            await asyncio.sleep(0.05)  # the job's turn waits for the running one
+            assert manager.cancel_run("u1", chat_id="123") is True
+        finally:
+            release.set()
+        await asyncio.gather(running, return_exceptions=True)
+        await _settle(manager)
+        return agent.prompts, bot.sent
+
+    prompts, sent = asyncio.run(run())
+    assert prompts == ["start the job"]
+    assert sent == [("123", JOB["fallback"], "9")]
+
+
 def test_a_reset_and_then_a_message_that_interrupts_the_turn():
     """``busy_mode: interrupt`` keeps the cut turn in the history, but not after ``/new``."""
     entered, release = threading.Event(), threading.Event()

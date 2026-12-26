@@ -77,7 +77,7 @@ RESTART_NOTICE = _TurnNotice("🔄 I'm restarting. Please send your message agai
 # a turn that launches several jobs cannot multiply them.
 _MAX_JOB_TURNS = 10
 _JOB_TURNS: "contextvars.ContextVar[Any]" = contextvars.ContextVar("praisonai_bot_job_turns", default=())
-# The controllers of the turn that launched the job, see ``_was_reset()``.
+# The controllers of the turn that launched the job, see ``_launcher_ended()``.
 _JOB_LAUNCHED_BY: "contextvars.ContextVar[Any]" = contextvars.ContextVar("praisonai_bot_job_launched_by", default=())
 
 # A reply leaves just after its turn ends, so a drain waits this long after the last turn.
@@ -1937,9 +1937,7 @@ class BotSessionManager:
             return True  # nothing is sent either
         if (
             self._draining
-            or self._delivery_router is None  # the gateway stopped this channel
-            or any(controller.is_set() for controller in controllers)  # /stop
-            or self._was_reset(controllers)
+            or self._launcher_ended(controllers)
             or len(started) >= _MAX_JOB_TURNS
             or asyncio.get_running_loop() is not loop  # the bot's own loop has ended
         ):
@@ -1954,6 +1952,14 @@ class BotSessionManager:
         self._job_turn_tasks.add(task)  # the loop keeps only a weak reference
         task.add_done_callback(self._job_turn_tasks.discard)
         return True
+
+    def _launcher_ended(self, controllers: list) -> bool:
+        """Whether a job of these runs may no longer start a turn in their session."""
+        return (
+            self._delivery_router is None  # the gateway stopped this channel
+            or any(controller.is_set() for controller in controllers)  # /stop
+            or self._was_reset(controllers)
+        )
 
     def _was_reset(self, controllers: list) -> bool:
         """Whether ``/new`` cleared the conversation since these runs started."""
@@ -2485,12 +2491,9 @@ class BotSessionManager:
                         if self._drop_turn and self._drop_turn(str(user_id), str(chat_id)):
                             logger.info("Dropped a waiting message: its run was cancelled")
                             raise InterruptedError("Run cancelled")
-                        if job_turn and (
-                            self._delivery_router is None or self._was_reset(_JOB_LAUNCHED_BY.get())
-                        ):
-                            # A restart of the channel or ``/new`` came while this turn
-                            # waited: its result goes out as text.
-                            raise RuntimeError("The conversation was reset or the channel restarted")
+                        if job_turn and self._launcher_ended(_JOB_LAUNCHED_BY.get()):
+                            # While this turn waited: its result goes out as text.
+                            raise RuntimeError("Stopped, reset or restarted in the meantime")
                         saved_history = agent.chat_history
                         storage_key = self._storage_key(user_id)
                         controller = None
